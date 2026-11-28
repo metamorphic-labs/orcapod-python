@@ -279,7 +279,7 @@ class TestInstanceId:
         root = Path(__file__).resolve().parents[2]
         for guide in ("CLAUDE.md", ".zed/rules"):
             text = (root / guide).read_text()
-            guidance = text.split("- The instance id reads a row's tokens", 1)[1].split(
+            guidance = text.split("For the same entry and token values", 1)[1].split(
                 "\n- A trace resolves", 1
             )[0]
             assert "fixed-size list" in guidance, guide

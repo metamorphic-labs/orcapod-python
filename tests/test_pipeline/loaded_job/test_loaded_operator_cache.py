@@ -773,7 +773,7 @@ def test_arrow_dataframe_job_pins_ids_for_nullable_input(
         job.run()
     store.flush()
 
-    (pipeline_path,) = [p for p in store.list_table_paths() if p[-1] == "pdb_v2"]
+    (pipeline_path,) = [p for p in store.list_table_paths() if p[-1] == "pdb_v3"]
     (result_path,) = [p for p in store.list_table_paths() if p[-1] == "rdb_v1"]
     records = store.get_all_records(pipeline_path, record_id_column="key")
     results = store.get_all_records(result_path, record_id_column="key")
@@ -787,23 +787,23 @@ def test_arrow_dataframe_job_pins_ids_for_nullable_input(
     expected_ids = {
         (False, False): (
             "00000229127efd218e1c4d9b1e8059f1bb89a6402189b5af3289a346d3afc088d28924",
-            "0000024377751a82a42ab9ddfa0925e57c971b7277a067b7da53f89ac28330b288dc62",
-            "00000270ae6160cd399cde2ef0751ef670de8350f6daec711dfbd733744d0d027ed630",
+            "0000022d5d60e9b7af6a249a28089c0f868ee17e89c2d2586c02a2e1c149e848192c2f",
+            "00000205b4ec77a6ed41c78bf518d6f2383521e1c64d7aecc4cb1f1bc413d0a1162b4d",
         ),
         (False, True): (
             "0000023351fc9a0df93ca8ab202dff6db47d9baaf18a12ff46a80b7939a97afe31adf9",
-            "000002302f9cec6defc62ffb06763a1568739b4885813b1ada445f94f19a446aae12c9",
-            "00000236c42c633c2ebb4c8ff2e7a046c701c249d4311534f553fa90a45392b1d800b5",
+            "00000266a27429e3e8a93a953828067cde789b6a9bd6821ad414f3d6fa10ad2286e5d8",
+            "000002fcc4fc16f796fa31335800f55ff669187f7a0850294825d5c2c5c1f7f5066221",
         ),
         (True, False): (
             "00000280719058733166e7e3090cabd1b0268ca8a4a411f587537b5527f6765db921fa",
-            "000002ebecd3c8f65f1adaf01e5bdc65d960515b6b434334d5668a73e8036a9ea9091c",
-            "00000215ea315dc569242851a52858d41641c70c600feac2648bdb3c05bc9cbef45dae",
+            "000002b188e9a7937f76b9d7b8cd270300d966b40f75b1b877f44cf5e75ce6d7119618",
+            "000002f775efe3a4877dc95e1b7a5e748853b830ee0b775280aea101716754f634fb1c",
         ),
         (True, True): (
             "0000024b66a701276fafd90f9da4b27e7a7878324384d720885a3a23c090ff5093e43c",
-            "0000029153133eba81a1ee1c2f7f5fef995d8a960a293f9930f4dd914d9cfbc9b64579",
-            "000002ca6e07c11ab0f5ab67b0ac09ad27a2a2200ae0f7e1856c92a1216bc7311bdfa9",
+            "000002a87ecd62bdab371bc753347423b358ad1d479c1ee43b096c6b21819b4389d3f6",
+            "000002c0f45761c708c91809ff46185db7e94157eb767a84187c3f3e8f7e60245cdc22",
         ),
     }
     wanted_entry, wanted_instance, wanted_record = expected_ids[
@@ -830,5 +830,5 @@ def test_arrow_dataframe_job_pins_ids_for_nullable_input(
         if data_tag
         else "schema:c176c6181dd962538daa5559149fecd0ef6c858cb8b455154e16cfaf14cb0ea2"
     )
-    assert pipeline_path == ("df", *common, schema, "pdb_v2")
+    assert pipeline_path == ("df", *common, schema, "pdb_v3")
     assert result_path == ("df", "_result", *common, "rev1", "rdb_v1")
