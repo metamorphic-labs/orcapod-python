@@ -5,11 +5,13 @@ from __future__ import annotations
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from types import UnionType
+from typing import Any, cast, final
 
 import numpy as np
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod.contexts import get_default_context
 from orcapod.core.datagrams import Data, Datagram, Tag
@@ -184,6 +186,44 @@ def test_rewrapped_float32_tag_stays_quiet_with_or_without_copying_rows(
 @dataclass
 class _Reading:
     value: np.float32
+
+
+@final
+class _StrictMeta(type):
+    @override
+    def __eq__(cls, other: object) -> bool:
+        if isinstance(other, UnionType):
+            raise TypeError("Class comparisons only support classes")
+        return super().__eq__(other)
+
+    __hash__ = type.__hash__
+
+
+@dataclass
+class _StrictReading(metaclass=_StrictMeta):
+    value: int
+
+
+@pytest.mark.parametrize("source_type", [DictSource, ListSource])
+def test_non_float_schema_type_is_not_compared_to_union(
+    source_type: type[DictSource | ListSource],
+) -> None:
+    reading = cast(DataValue, cast(object, _StrictReading(2)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        if source_type is DictSource:
+            source = DictSource(
+                [{"id": 1, "reading": reading}],
+                data_schema={"id": int, "reading": _StrictReading},
+            )
+        else:
+            source = ListSource(
+                "reading",
+                [reading],
+                data_schema={"element_index": int, "reading": _StrictReading},
+            )
+
+    assert source.as_table()["reading"].to_pylist() == [{"value": 2}]
 
 
 def test_nested_only_float32_uses_arrow_conversion_without_a_warning() -> None:

@@ -1,12 +1,31 @@
 """Report Python float narrowing at the Python source boundary."""
 
+import typing
 import warnings
 from collections.abc import Mapping
+from types import UnionType
 
 import numpy as np
 
 from orcapod.core.datagrams import Datagram
 from orcapod.errors import ValueConversionWarning
+
+
+def _is_float32_annotation(annotation: object) -> bool:
+    """Match float32 and its nullable form by type identity."""
+    if annotation is np.float32:
+        return True
+    origin = typing.get_origin(annotation)
+    # typing.Union is the origin of legacy Union and Optional annotations.
+    if origin is not UnionType and origin is not typing.Union:  # pyright: ignore[reportDeprecated]
+        return False
+    args: tuple[object, ...] = typing.get_args(annotation)
+    if len(args) != 2:
+        return False
+    first, second = args
+    return (first is np.float32 and second is type(None)) or (
+        first is type(None) and second is np.float32
+    )
 
 
 def float32_column_names(schema: Mapping[str, object] | None) -> tuple[str, ...]:
@@ -16,7 +35,7 @@ def float32_column_names(schema: Mapping[str, object] | None) -> tuple[str, ...]
     return tuple(
         name
         for name, annotation in schema.items()
-        if annotation is np.float32 or annotation == (np.float32 | None)
+        if _is_float32_annotation(annotation)
     )
 
 
