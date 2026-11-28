@@ -10,13 +10,10 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Sized
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
 
-import pandas as pd
-import polars as pl
 import pyarrow as pa
 
 from orcapod.core.sources.source_ids import (
@@ -37,81 +34,9 @@ from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.schema_utils import compute_source_schema_hash
 
 if TYPE_CHECKING:
-    from polars._typing import (
-        ArrowArrayExportable,
-        ArrowStreamExportable,
-        FrameInitTypes,
-    )
-
     from orcapod.config import OrcapodConfig
     from orcapod.contexts import DataContext
     from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
-
-
-def dataframe_from_source_input(data: FrameInitTypes) -> pl.DataFrame:
-    """Convert source input to Polars, checking its Arrow schema at import.
-
-    Polars can discard Arrow extension identities and field metadata on import.
-    Import Arrow providers with PyArrow first. For column containers, read the
-    exported Arrow columns together, leaving the conversion of other columns to
-    Polars so its dtype inference (including empty pandas columns) is preserved.
-    """
-    schema = None
-    column_items: Iterable[tuple[object, object]] = ()
-    if isinstance(data, (Mapping, pd.DataFrame)):
-        column_items = cast("Mapping[object, object]", data).items()
-    elif isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
-        schema = data.schema
-    elif isinstance(data, Sequence):
-        if len(data) and isinstance(data[0], (pd.Series, pd.Index)):
-            column_items = ((column.name, column) for column in data)
-    elif not isinstance(data, (pl.DataFrame, pl.Series)):
-        if hasattr(data, "__arrow_c_array__"):
-            # PyArrow accepts a capsule provider without an explicit type.
-            array: pa.Array[pa.Scalar[pa.DataType]] = pa.array(  # pyright: ignore[reportCallIssue]
-                cast("ArrowArrayExportable", data)  # pyright: ignore[reportArgumentType]
-            )
-            if isinstance(array.type, pa.StructType):
-                schema = pa.schema(list(array.type))
-            data = array
-        elif hasattr(data, "__arrow_c_stream__"):
-            # Import the stream once and let Polars consume that same reader.
-            data = pa.RecordBatchReader.from_stream(cast("ArrowStreamExportable", data))
-            schema = data.schema
-        elif isinstance(data, Iterable) and not isinstance(data, Sized):
-            # Polars also treats an iterator starting with a pandas column as a
-            # column container. Keep ordinary row iterators lazy.
-            iterator = iter(data)
-            head = tuple(islice(iterator, 1))
-            restored = chain(head, iterator)
-            if head and isinstance(head[0], (pd.Series, pd.Index)):
-                columns = list(restored)
-                column_items = ((column.name, column) for column in columns)
-                data = iter(columns)
-            else:
-                data = restored
-    if schema is None:
-        fields: list[pa.Field[pa.DataType]] = []
-        for name, column in column_items:
-            exported = (
-                cast("object", column.array)
-                if isinstance(column, (pd.Series, pd.Index))
-                else column
-            )
-            if isinstance(exported, (pa.Array, pa.ChunkedArray)):
-                arrow_type = cast("pa.DataType", exported.type)
-            else:
-                export = cast(
-                    "Callable[[], pa.Array[pa.Scalar[pa.DataType]] | pa.ChunkedArray[pa.Scalar[pa.DataType]]] | None",
-                    getattr(exported, "__arrow_array__", None),
-                )
-                if export is None:
-                    continue
-                arrow_type = export().type
-            fields.append(pa.field(str(name), arrow_type))
-        schema = pa.schema(fields)
-    require_schema_without_narrow_float_keys(schema, source_input=True)
-    return pl.DataFrame(data)
 
 
 def _contains_null_type(arrow_type: pa.DataType) -> bool:
@@ -546,6 +471,7 @@ class SourceStreamBuilder:
         *,
         hash_in_key_order: bool = False,
         inherited_types: bool = False,
+        input_types_checked: bool = False,
     ) -> SourceStreamResult:
         """Run the full enrichment pipeline.
 
@@ -567,6 +493,8 @@ class SourceStreamBuilder:
                 reordering.
             inherited_types: The table retains already-built upstream types, as
                 when a derived source copies a tag into data.
+            input_types_checked: The source already checked the declarations using
+                the original Arrow types and metadata retained during import.
             record_id_columns: The key columns whose values identify a row, in key
                 order: the row identifier is their canonical JSON
                 (``key_row_identifier``), which follows the row regardless of its
@@ -642,7 +570,7 @@ class SourceStreamBuilder:
             )
         # Nor is a dict keyed by, or a set of, float32 or float16 (ITL-1591): refused
         # here first, as the stream refuses it, before any key column or hash.
-        if not inherited_types:
+        if not inherited_types and not input_types_checked:
             require_schema_without_narrow_float_keys(table.schema, source_input=True)
 
         # 1. Drop system columns from raw input.

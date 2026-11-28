@@ -25,13 +25,16 @@ from typing_extensions import override
 from orcapod.semantic_types.narrow_float_keys import (
     require_schema_without_narrow_float_keys,
 )
+from orcapod.core.sources.polars_input import (
+    dataframe_with_input_schema,
+    require_polars_input_types,
+)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
-    dataframe_from_source_input,
     require_supported_nullable_types,
 )
 from orcapod.core.streams.view import (
@@ -879,16 +882,18 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
-        df = dataframe_from_source_input(data)
+        df, input_schema = dataframe_with_input_schema(data)
         if len(df.columns) == 0:
             logger.debug(
                 "PollingSource %r: fetch returned data with no columns — skipping stream build",
                 self.source_id,
             )
             return None
-        return self._build_stream_from_df(df)
+        return self._build_stream_from_df(df, input_schema)
 
-    def _build_stream_from_df(self, df: pl.DataFrame) -> ArrowTableStream | None:
+    def _build_stream_from_df(
+        self, df: pl.DataFrame, input_schema: pa.Schema | None
+    ) -> ArrowTableStream | None:
         """Build an ``ArrowTableStream`` from a Polars DataFrame.
 
         Returns ``None`` on the infer-once path when the batch has zero rows and
@@ -905,6 +910,7 @@ class PollingSource(RootSource, Generic[T]):
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
         raw = df.to_arrow()
+        require_polars_input_types(raw.schema, input_schema)
         require_supported_nullable_types(raw.schema)
         arrow_table = arrow_utils.drop_system_columns(raw)
 
@@ -951,6 +957,7 @@ class PollingSource(RootSource, Generic[T]):
         builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
         result = builder.build(
             arrow_table,
+            input_types_checked=True,
             tag_columns=self._tag_columns,
             source_name=self._source_name,
             kind_part=self.kind_part(),

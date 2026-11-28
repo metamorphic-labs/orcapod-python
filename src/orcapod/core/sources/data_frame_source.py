@@ -10,13 +10,16 @@ import pyarrow as pa
 from orcapod.semantic_types.narrow_float_keys import (
     require_schema_without_narrow_float_keys,
 )
+from orcapod.core.sources.polars_input import (
+    dataframe_with_input_schema,
+    require_polars_input_types,
+)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.stream_builder import SourceStreamBuilder
 from orcapod.core.sources.stream_builder import (
     normalize_record_id_columns,
     require_custom_system_tags,
-    dataframe_from_source_input,
     require_supported_nullable_types,
 )
 from orcapod.utils import arrow_utils, polars_data_utils
@@ -71,7 +74,7 @@ class DataFrameSource(RootSource):
 
         if schema is not None:
             require_schema_without_narrow_float_keys(schema)
-        df = dataframe_from_source_input(data)
+        df, input_schema = dataframe_with_input_schema(data)
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
@@ -96,6 +99,7 @@ class DataFrameSource(RootSource):
             raise ValueError(f"TagProtocol column(s) not found in data: {missing}")
 
         arrow_table = df.to_arrow()
+        require_polars_input_types(arrow_table.schema, input_schema)
         if schema is not None:
             require_supported_nullable_types(schema)
             require_custom_system_tags(arrow_table, system_tag_columns, schema=schema)
@@ -112,6 +116,7 @@ class DataFrameSource(RootSource):
         builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
         result = builder.build(
             arrow_table,
+            input_types_checked=True,
             tag_columns=tag_columns,
             data_tags=source_data_tags(tag_columns, tag_only_columns),
             source_name=self._source_name,

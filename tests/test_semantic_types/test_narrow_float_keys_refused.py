@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -896,6 +898,27 @@ def test_legacy_spiral_job_keeps_its_source_bound(
                 ]
 
 
+def test_direct_spiral_source_reports_narrow_schema(tmp_path: Path) -> None:
+    from orcapod.sources import SpiralDBTableSource
+    from tests.test_databases import fake_spiral_sdk
+
+    with fake_spiral_sdk.install(tmp_path):
+        project = fake_spiral_sdk.ExternalProject("p")
+        table = project.create_table(
+            "default.pairs", key_schema=pa.schema([("id", pa.string())])
+        )
+        table.write(
+            pa.table(
+                {
+                    "id": ["a"],
+                    "k": pa.array([[{"key": 0.5, "value": 1}]], _dict_of(pa.float32())),
+                }
+            )
+        )
+        with pytest.raises(NarrowFloatKeyError, match=r"(?s)table 'pairs'.*column 'k'"):
+            SpiralDBTableSource("p", "pairs", tag_columns="id", tag_only_columns=True)
+
+
 @pytest.mark.parametrize("declared_in_arrow", [False, True])
 def test_pipeline_input_slot_refuses_declared_narrow_type(
     declared_in_arrow: bool,
@@ -1103,6 +1126,82 @@ def test_arrow_sources_refuse_narrow_set_before_polars(
             DataFrameSource(table, tag_columns="id", source_id="dataframe")
 
 
+def _polars_source_table(data: Any, *, polling: bool) -> pa.Table:
+    from unittest.mock import Mock
+
+    from orcapod.sources import PollingSource
+    from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
+    from orcapod.types import Cursor
+
+    if polling:
+        impl = Mock(spec=DynamicSourceProtocol)
+        impl.schema.return_value = None
+        impl.fetch.return_value = (Cursor(value=1), data)
+        source = PollingSource(impl, "id", source_id="poll", record_id_columns="id")
+    else:
+        source = DataFrameSource(
+            data, tag_columns="id", source_id="dataframe", tag_only_columns=True
+        )
+    return source.as_table()
+
+
+@pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])
+def test_portable_native_list_of_pairs_keeps_its_rows(polling: bool) -> None:
+    written = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            """
+from dataclasses import dataclass
+import sys
+
+import numpy as np
+import pyarrow as pa
+from orcapod import contexts
+
+@dataclass(frozen=True)
+class PortablePair:
+    key: np.float32
+    value: int
+
+table = contexts.resolve_context(None).type_converter.python_dicts_to_arrow_table(
+    [{"id": 1, "k": [PortablePair(np.float32(0.5), 1)]}],
+    python_schema={"id": int, "k": list[PortablePair]},
+)
+with pa.ipc.new_file(sys.stdout.buffer, table.schema) as writer:
+    writer.write(table)
+""",
+        ]
+    )
+    table = pa.ipc.open_file(pa.BufferReader(written)).read_all()
+    metadata = table.schema.field("k").metadata
+    assert metadata is not None
+    assert bytes(metadata[b"ARROW:extension:name"]).startswith(b"list[")
+    result = _polars_source_table(table, polling=polling)
+    assert result["k"].type == table["k"].type
+    assert result["k"].to_pylist() == [[{"key": 0.5, "value": 1}]]
+
+
+@pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])
+def test_pandas_python_string_is_exported_once(
+    polling: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = pd.DataFrame(
+        {"id": [1, 2], "k": pd.Series(["a", None], dtype="string[python]")}
+    )
+    string_array = pd.arrays.StringArray
+    export = string_array.__arrow_array__
+    exports = []
+
+    def count_export(array, *args, **kwargs):
+        exports.append(len(array))
+        return export(array, *args, **kwargs)
+
+    monkeypatch.setattr(string_array, "__arrow_array__", count_export)
+    assert _polars_source_table(data, polling=polling)["k"].to_pylist() == ["a", None]
+    assert exports == [2]
+
+
 @pytest.mark.parametrize(
     "python_narrow,arrow_narrow", [(True, True), (True, False), (False, True)]
 )
@@ -1146,6 +1245,7 @@ def test_datagram_checks_narrow_arrow_declaration_before_values(
         "reader",
         "mapping",
         "capsule",
+        "array_capsule",
         "pandas",
         "pandas_nested",
         "pandas_in_mapping",
@@ -1171,6 +1271,10 @@ def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, poll
         def __arrow_c_stream__(self, requested_schema=None):
             return table.__arrow_c_stream__(requested_schema)
 
+    class ArrowArray:
+        def __arrow_c_array__(self, requested_schema=None):
+            return table.to_batches()[0].__arrow_c_array__(requested_schema)
+
     if input_kind == "mapping":
         data = {"id": [1], "k": table["k"]}
     elif input_kind == "reader":
@@ -1194,6 +1298,8 @@ def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, poll
         data = pd.DataFrame(
             {"id": [1], "k": pd.Series(nested, dtype=pd.ArrowDtype(nested.type))}
         )
+    elif input_kind == "array_capsule":
+        data = ArrowArray()
     else:
         data = ArrowStream()
 

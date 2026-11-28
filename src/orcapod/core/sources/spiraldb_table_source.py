@@ -78,6 +78,7 @@ from orcapod.databases.spiraldb_connector import (
     require_same_process,
 )
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
+from orcapod.semantic_types.narrow_float_keys import NarrowFloatKeyError
 from orcapod.types import ColumnConfig, Condition
 from orcapod.types.condition import check_float_equalities, check_restriction
 from orcapod.utils import arrow_utils
@@ -436,6 +437,10 @@ class SpiralDBTableSource(RootSource):
                     ),
                     data_tags=self._data_tags,
                 )
+            except NarrowFloatKeyError as exc:
+                raise NarrowFloatKeyError(
+                    f"{location}, table {table_name!r}: {exc}"
+                ) from exc
             except ValueError as exc:
                 raise ValueError(f"{location}, table {table_name!r}: {exc}") from exc
             self._table_schema: pa.Schema = arrow_utils.drop_system_columns(

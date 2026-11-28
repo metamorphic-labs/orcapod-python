@@ -24,9 +24,10 @@ builder checks schemas at source ingestion. Explicit Arrow schemas are also chec
 source value conversion, when a datagram adds a column with a declared type, and when a
 saved source declaration is restored. The converter checks explicit Arrow declarations
 before converting Python rows, and checks Python set types even without a logical type
-registry. The shared source input adapter checks imported Arrow schemas before Polars
-can drop native set identity, including Arrow-backed pandas columns passed in
-mappings, sequences and iterators.
+registry. The Polars-backed sources keep the incoming Arrow declarations for the schema check
+when importing arrays or streams, including Arrow-backed pandas columns passed in
+mappings, sequences and iterators. The check uses those declarations and inferred
+Arrow fields before building the stream. The input data follows its usual conversion path.
 The saved-source resolver keeps input types when the rebuilt source matches its saved
 pipeline hash. A narrow key in a changed input schema raises a declaration error during
 job load. Saved pipeline input slots record
