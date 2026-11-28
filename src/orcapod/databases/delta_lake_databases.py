@@ -1739,6 +1739,25 @@ class _CompositeIdKey:
         return self.value.decode("utf-8")
 
 
+@dataclass(frozen=True)
+class _ArrowIdKey:
+    """A primitive storage value outside its Python counterpart's domain."""
+
+    scalar: pa.Scalar[Any]
+
+    def __repr__(self) -> str:
+        """Describe the ID without converting it to an out-of-range value."""
+        return f"<{self.scalar.type} storage value>"
+
+
+def _primitive_id_value(scalar: pa.Scalar[Any]) -> Hashable:
+    """Preserve Arrow values that cannot be represented as Python objects."""
+    try:
+        return scalar.as_py()
+    except (OverflowError, ValueError):
+        return _ArrowIdKey(scalar)
+
+
 def _composite_id_value(scalar: pa.Scalar[Any] | None) -> object:
     """Represent a nested Arrow value independently of its physical layout."""
     if scalar is None or not scalar.is_valid:
@@ -1756,6 +1775,8 @@ def _composite_id_value(scalar: pa.Scalar[Any] | None) -> object:
         values = cast("pa.Array[Any] | None", scalar.values)
         assert values is not None
         return [_composite_id_value(item) for item in values]
+    if isinstance(scalar, pa.Date32Scalar):
+        return scalar.cast(pa.int32()).as_py()
     if isinstance(
         scalar,
         (
@@ -3080,6 +3101,26 @@ class DeltaTableDatabase:
             mask = pa.array(
                 [key not in all_existing for key in id_keys], type=pa.bool_()
             )
+        elif isinstance(
+            table.schema.field(self.RECORD_ID_COLUMN).type, pa.BaseExtensionType
+        ) or any(isinstance(key, _ArrowIdKey) for key in all_existing):
+            pending = self._pending_batches.get(record_key)
+            pending_ids = (
+                self._id_storage(pending)
+                if pending is not None and existing_in_pending
+                else None
+            )
+            matches = self._match_primitive_ids(
+                ids,
+                pending_ids,
+                existing_in_delta if pending_ids is not None else all_existing,
+            )
+            if matches is None:
+                matches = pc.is_in(
+                    table[self.RECORD_ID_COLUMN],
+                    pa.array(cast("list[Any]", list(all_existing))),
+                )
+            mask = pc.invert(matches)
         else:
             values = cast("list[Any]", list(all_existing))
             mask = pc.invert(pc.is_in(ids, pa.array(values)))
@@ -3097,6 +3138,13 @@ class DeltaTableDatabase:
         pending_conflicts = input_ids.intersection(
             self._pending_record_ids.get(record_key, ())
         )
+        if pending_conflicts and self._has_primitive_extension_id(table):
+            pending_ids = self._id_storage(self._pending_batches[record_key])
+            matches = self._match_primitive_ids(
+                self._id_storage(table), pending_ids, set()
+            )
+            if matches is not None and not pc.any(matches).as_py():
+                pending_conflicts.clear()
         if pending_conflicts:
             raise ValueError(
                 f"Records with IDs {pending_conflicts} already exist in the pending "
@@ -3119,6 +3167,12 @@ class DeltaTableDatabase:
                 to_delta_layout(table.select([self.RECORD_ID_COLUMN]))
             )
         delta_conflicts = input_ids.intersection(stored_ids)
+        if delta_conflicts and self._has_primitive_extension_id(table):
+            matches = self._match_primitive_ids(
+                self._id_storage(table), None, delta_conflicts
+            )
+            if matches is not None and not pc.any(matches).as_py():
+                delta_conflicts.clear()
         if delta_conflicts:
             raise ValueError(
                 f"Records with IDs {delta_conflicts} already exist in the stored "
@@ -4070,13 +4124,12 @@ class DeltaTableDatabase:
                 source_alias="source",
                 target_alias="target",
                 merge_schema=self.allow_schema_evolution,
-                # The pending rows are in memory already. Not streaming them lets
-                # delta-rs read their id range first and plan the join with it: a
-                # one-row commit to a 10M-row table took 270 ms instead of 400 ms
-                # (ITL-1377). New tables exclude the id column from file statistics
-                # (ITL-1444), so no file is skipped, and a concurrent commit of any
-                # id still makes this commit fail.
-                streamed_exec=False,
+                # A non-streamed MERGE translates the source's ID range to SQL.
+                # Delta cannot express nested ID literals there, but can still
+                # compare those IDs in the join. For primitive IDs, keep range
+                # planning (ITL-1377). New tables exclude IDs from file statistics
+                # (ITL-1444), so the commit still checks for concurrent writes.
+                streamed_exec=pa.types.is_nested(self._id_storage(combined_table).type),
             ).when_not_matched_insert_all().execute()
         except CommitFailedError as conflict:
             raise _LostCommitRace(conflict) from conflict
@@ -4154,7 +4207,13 @@ class DeltaTableDatabase:
     def _id_keys(ids: pa.ChunkedArray[Any]) -> Sequence[Hashable]:
         """Build row-aligned comparison keys from the unwrapped ID column."""
         if not pa.types.is_nested(ids.type):
-            return ids.to_pylist()
+            try:
+                return ids.to_pylist()
+            except (OverflowError, ValueError):
+                return [
+                    _primitive_id_value(scalar)
+                    for scalar in cast("Iterator[pa.Scalar[Any]]", iter(ids))
+                ]
         # List/struct set lookup has no Arrow kernel, and the hash of a ListScalar
         # only distinguishes its length. Encode the value tree (ordered lists and
         # structs in name order) as bytes for the in-memory duplicate indexes.
@@ -4165,6 +4224,38 @@ class DeltaTableDatabase:
             else None
             for scalar in scalars
         ]
+
+    @classmethod
+    def _has_primitive_extension_id(cls, table: pa.Table) -> bool:
+        """Return whether Arrow can compare this ID after unwrapping it."""
+        return isinstance(
+            table.schema.field(cls.RECORD_ID_COLUMN).type, pa.BaseExtensionType
+        ) and not pa.types.is_nested(cls._id_storage(table).type)
+
+    @staticmethod
+    def _match_primitive_ids(
+        ids: pa.ChunkedArray[Any],
+        pending: pa.ChunkedArray[Any] | None,
+        stored: set[Hashable],
+    ) -> pa.Array[Any] | None:
+        """Compare primitive IDs in Arrow, preserving the storage type."""
+        if pending is not None and not pending.type.equals(ids.type):
+            return None
+        candidates = pa.array(
+            [
+                key.scalar
+                if isinstance(key, _ArrowIdKey)
+                else pa.scalar(key, type=ids.type)
+                for key in stored
+            ],
+            type=ids.type,
+        )
+        if pending is not None:
+            candidates = pa.concat_arrays([pending.combine_chunks(), candidates])
+        try:
+            return pc.is_in(ids, candidates)
+        except pa.ArrowNotImplementedError:
+            return None
 
     @classmethod
     def _non_null_ids(cls, table: pa.Table) -> set[Hashable]:

@@ -1,5 +1,7 @@
 """Write conflicts are checked when rows are added (ITL-1386, ITL-1487)."""
 
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from sqlite3 import IntegrityError
@@ -139,6 +141,299 @@ class _CompositeKeyType(pa.ExtensionType):
     @override
     def __arrow_ext_scalar_class__(self) -> type[_CompositeKeyScalar]:
         return _CompositeKeyScalar
+
+
+class _OrdinalDateScalar(pa.ExtensionScalar):
+    @override
+    def as_py(self, **kwargs: object) -> int | None:
+        """Expose Arrow's entire date32 domain as integer day counts."""
+        value = cast("pa.Date32Scalar | None", self.value)
+        return None if value is None else value.cast(pa.int32()).as_py()
+
+
+class _OrdinalDateType(pa.ExtensionType):
+    def __init__(self) -> None:
+        super().__init__(pa.date32(), "orcapod.tests.write_conflicts.ordinal_date")
+
+    @override
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    @override
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> "_OrdinalDateType":
+        return cls()
+
+    @override
+    def __arrow_ext_scalar_class__(self) -> type[_OrdinalDateScalar]:
+        return _OrdinalDateScalar
+
+
+class _NativeIdType(pa.ExtensionType):
+    def __init__(self, storage_type: pa.DataType) -> None:
+        super().__init__(storage_type, "orcapod.tests.write_conflicts.native_id")
+
+    @override
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    @override
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> "_NativeIdType":
+        return cls(storage_type)
+
+
+_PRIMITIVE_IDS = [
+    pytest.param(pa.bool_(), True, id="bool"),
+    *[
+        pytest.param(storage_type, 1, id=str(storage_type))
+        for storage_type in (
+            pa.int8(),
+            pa.int16(),
+            pa.int32(),
+            pa.int64(),
+            pa.uint8(),
+            pa.uint16(),
+            pa.uint32(),
+            pa.uint64(),
+        )
+    ],
+    pytest.param(pa.float16(), 1.5, id="float16"),
+    pytest.param(pa.float32(), 1.5, id="float32"),
+    pytest.param(pa.float64(), 1.5, id="float64"),
+    pytest.param(pa.string(), "key", id="string"),
+    pytest.param(pa.large_string(), "key", id="large-string"),
+    pytest.param(pa.binary(), b"key", id="binary"),
+    pytest.param(pa.large_binary(), b"key", id="large-binary"),
+    pytest.param(pa.binary(3), b"key", id="fixed-binary"),
+    pytest.param(pa.date32(), date(2026, 1, 2), id="date32"),
+    pytest.param(pa.date64(), date(2026, 1, 2), id="date64"),
+    pytest.param(pa.time32("ms"), time(1, 2, 3), id="time32"),
+    pytest.param(pa.time64("ns"), time(1, 2, 3), id="time64"),
+    pytest.param(pa.duration("ns"), timedelta(seconds=1), id="duration"),
+    *[
+        pytest.param(pa.timestamp(unit), datetime(2026, 1, 2), id=f"timestamp-{unit}")
+        for unit in ("s", "ms", "us", "ns")
+    ],
+    pytest.param(
+        pa.timestamp("us", tz="UTC"),
+        datetime(2026, 1, 2, tzinfo=timezone.utc),
+        id="timestamp-utc",
+    ),
+    pytest.param(pa.decimal128(20, 4), Decimal("1.2500"), id="decimal"),
+    pytest.param(pa.dictionary(pa.int8(), pa.string()), "key", id="dictionary"),
+]
+
+
+@pytest.mark.parametrize(("storage_type", "value"), _PRIMITIVE_IDS)
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_delta_duplicate_policy_for_primitive_id_storage(
+    tmp_path: Path,
+    storage_type: pa.DataType,
+    value: object,
+    skip_duplicates: bool,
+    reopen: bool,
+) -> None:
+    """Exercise the primitive ID types that support a first write on main."""
+    ids = pa.array([value], type=storage_type)
+    first = pa.table(
+        {"id": ids, "tag_a": ["a"], "tag_b": ["b"], "v": ["first"], "w": [1]}
+    )
+    repeat = first.set_column(3, "v", pa.array(["repeat"]))
+    writer = DeltaTableDatabase(tmp_path)
+    writer.add_records(PATH, first, skip_duplicates=skip_duplicates, flush=True)
+    db = DeltaTableDatabase(tmp_path) if reopen else writer
+    if skip_duplicates:
+        if pa.types.is_float16(storage_type):
+            # Main's Arrow lookup has no half-float kernel. The first write
+            # succeeds, and a repeat without coercion still reports that error.
+            with pytest.raises(pa.ArrowNotImplementedError, match="is_in"):
+                db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
+        else:
+            db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
+    else:
+        with pytest.raises(ValueError, match="already exist.*stored"):
+            db.add_records(PATH, repeat)
+    stored = db.get_all_records(PATH, record_id_column="id")
+    assert stored is not None
+    assert stored.to_pylist() == first.to_pylist()
+
+
+@pytest.mark.parametrize(
+    ("storage_type", "value"),
+    [
+        case
+        for case in _PRIMITIVE_IDS
+        # These storage types either require Orcapod's plain-type encoding or
+        # do not read back with an extension registered over the native type.
+        if case.id
+        not in {
+            "float16",
+            "string",
+            "binary",
+            "fixed-binary",
+            "time32",
+            "time64",
+            "duration",
+            "dictionary",
+        }
+    ],
+)
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_delta_duplicate_policy_for_primitive_extension_id_storage(
+    tmp_path: Path,
+    storage_type: pa.DataType,
+    value: object,
+    skip_duplicates: bool,
+    reopen: bool,
+) -> None:
+    """Compare typed storage on the writing handle and a fresh handle."""
+    extension = _NativeIdType(storage_type)
+    ids = pa.ExtensionArray.from_storage(
+        extension, pa.array([value], type=storage_type)
+    )
+    first = pa.table(
+        {"id": ids, "tag_a": ["a"], "tag_b": ["b"], "v": ["first"], "w": [1]}
+    )
+    repeat = first.set_column(3, "v", pa.array(["repeat"]))
+    pa.register_extension_type(cast(Any, extension))
+    try:
+        writer = DeltaTableDatabase(tmp_path)
+        writer.add_records(PATH, first, skip_duplicates=skip_duplicates, flush=True)
+        db = DeltaTableDatabase(tmp_path) if reopen else writer
+        if skip_duplicates:
+            db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
+        else:
+            with pytest.raises(ValueError, match="already exist.*stored"):
+                db.add_records(PATH, repeat)
+        stored = db.get_all_records(PATH, record_id_column="id")
+        assert stored is not None
+        assert stored.to_pylist() == first.to_pylist()
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
+
+
+def test_delta_skip_pending_timestamp_extension_id_preserves_nanoseconds(
+    tmp_path: Path,
+) -> None:
+    """A pending extension ID is matched at its Arrow timestamp resolution."""
+    storage_type = pa.timestamp("ns")
+    extension = _NativeIdType(storage_type)
+    ids = pa.ExtensionArray.from_storage(extension, pa.array([1001], type=storage_type))
+    first = pa.table(
+        {"id": ids, "tag_a": ["a"], "tag_b": ["b"], "v": ["first"], "w": [1]}
+    )
+    repeat = first.set_column(3, "v", pa.array(["repeat"]))
+    pa.register_extension_type(cast(Any, extension))
+    try:
+        db = DeltaTableDatabase(tmp_path)
+        db.add_records(PATH, first, skip_duplicates=True)
+        db.add_records(PATH, repeat, skip_duplicates=True)
+        pending = db.get_all_records(PATH, record_id_column="id")
+        assert pending is not None
+        assert pending.equals(first)
+        db.flush()
+        stored = db.get_all_records(PATH)
+        assert stored is not None
+        assert stored["v"].to_pylist() == ["first"]
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
+
+
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("handle", ["pending", "writer", "reopened"])
+def test_delta_date_extension_id_outside_python_date_range(
+    tmp_path: Path, skip_duplicates: bool, handle: str
+) -> None:
+    """Write and compare an ordinal ID that Python's date cannot represent."""
+    extension = _OrdinalDateType()
+    ids = pa.ExtensionArray.from_storage(
+        extension, pa.array([4_000_000], type=extension.storage_type)
+    )
+    # Main's statistics selection also excludes this field name in a payload
+    # struct, so its create is readable for a date outside Python's range.
+    first = pa.table(
+        {
+            "id": ids,
+            "tag_a": ["a"],
+            "tag_b": ["b"],
+            "v": ["first"],
+            "w": [{"__record_id": 1}],
+        }
+    )
+    repeat = first.set_column(3, "v", pa.array(["repeat"]))
+    pa.register_extension_type(cast(Any, extension))
+    try:
+        writer = DeltaTableDatabase(tmp_path)
+        writer.add_records(
+            PATH, first, skip_duplicates=skip_duplicates, flush=handle != "pending"
+        )
+        db = DeltaTableDatabase(tmp_path) if handle == "reopened" else writer
+        if skip_duplicates:
+            db.add_records(PATH, repeat, skip_duplicates=True)
+        else:
+            location = "pending" if handle == "pending" else "stored"
+            with pytest.raises(ValueError, match=f"already exist.*{location}"):
+                db.add_records(PATH, repeat)
+        db.flush()
+        stored = db.get_all_records(PATH, record_id_column="id")
+        assert stored is not None
+        assert stored.to_pylist() == first.to_pylist()
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
+
+
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("nested_type", ["list", "struct"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_delta_nested_extension_id_loses_at_flush(
+    tmp_path: Path,
+    skip_duplicates: bool,
+    nested_type: str,
+    mixed: bool,
+) -> None:
+    """A duplicate queued before the winner commits is skipped at flush."""
+    if nested_type == "list":
+        storage = pa.array([[1, 2]], type=pa.large_list(pa.int64()))
+        new_storage = pa.array([[3, 4]], type=storage.type)
+    else:
+        storage = pa.array(
+            [{"x": 1, "y": 2}], type=pa.struct([("x", pa.int64()), ("y", pa.int64())])
+        )
+        new_storage = pa.array([{"x": 3, "y": 4}], type=storage.type)
+    extension = _CompositeKeyType(storage.type)
+    ids = pa.ExtensionArray.from_storage(extension, storage)
+    first = pa.table(
+        {"id": ids, "tag_a": ["a"], "tag_b": ["b"], "v": ["winner"], "w": [1]}
+    )
+    repeat = first.set_column(3, "v", pa.array(["loser"]))
+    new = first.set_column(3, "v", pa.array(["new"])).set_column(
+        0, "id", pa.ExtensionArray.from_storage(extension, new_storage)
+    )
+    pa.register_extension_type(cast(Any, extension))
+    try:
+        loser = DeltaTableDatabase(tmp_path)
+        winner = DeltaTableDatabase(tmp_path)
+        loser.add_records(PATH, repeat, skip_duplicates=skip_duplicates)
+        if mixed:
+            loser.add_records(PATH, new, skip_duplicates=skip_duplicates)
+        winner.add_records(PATH, first, skip_duplicates=skip_duplicates, flush=True)
+        loser.flush()
+        stored = loser.get_all_records(PATH, record_id_column="id")
+        assert stored is not None
+        expected = pa.concat_tables([first, new]) if mixed else first
+        assert sorted(stored.to_pylist(), key=lambda row: row["v"]) == sorted(
+            expected.to_pylist(), key=lambda row: row["v"]
+        )
+        loser.flush()
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
 
 
 @pytest.mark.parametrize(
