@@ -137,10 +137,9 @@ def test_log_keeps_its_entry_id_preimage(
     node.clear_cache()
     _ = job.run(orchestrator=orchestrator())
     assert delivered == []
-    assert sorted(tag.as_dict()["subject"] for tag, _ in node.iter_data()) == [
-        "albatross",
-        "petrel",
-    ]
+    returned = [tag.as_dict()["subject"] for tag, _ in node.iter_data()]
+    assert len(returned) == 2
+    assert set(returned) == {"albatross", "petrel"}
     unchanged = store.get_all_records(path, record_id_column="key")
     assert unchanged is not None and unchanged.equals(log)
 
