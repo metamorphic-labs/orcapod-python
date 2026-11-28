@@ -96,13 +96,28 @@ class _CheckedSetColumn(NamedTuple):
 
 
 def _override_plan_type(declared: pa.DataType, target: pa.DataType) -> pa.DataType:
-    """Use target field types while retaining the containers and field order."""
+    """Use stored target fields in declared order and retain internal list storage."""
     if declared.equals(target):
         return declared
     if isinstance(declared, pa.LargeListType):
-        if isinstance(target, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)):
+        if isinstance(
+            target,
+            (
+                pa.ListType,
+                pa.LargeListType,
+                pa.FixedSizeListType,
+                pa.ListViewType,
+                pa.LargeListViewType,
+            ),
+        ):
             return pa.large_list(
                 _override_plan_type(declared.value_type, target.value_type)
+            )
+        if isinstance(target, pa.MapType) and isinstance(
+            declared.value_type, pa.StructType
+        ):
+            return pa.large_list(
+                _override_plan_type(declared.value_type, target.field(0).type)
             )
         return declared
     if isinstance(declared, pa.StructType):
@@ -112,10 +127,9 @@ def _override_plan_type(declared: pa.DataType, target: pa.DataType) -> pa.DataTy
         for field in declared:
             index = target.get_field_index(field.name)
             if index >= 0:
-                field = field.with_type(
-                    _override_plan_type(field.type, target[index].type)
+                fields.append(
+                    field.with_type(_override_plan_type(field.type, target[index].type))
                 )
-            fields.append(field)
         return pa.struct(fields)
     return target
 
@@ -1513,7 +1527,8 @@ class UniversalTypeConverter:
         if cached is not None and arrow_schema is cached[1] and fields == cached[0]:
             return cached[2]
         checked_columns = self._checked_set_columns(python_schema, arrow_schema)
-        self._last_explicit_table_schema = (fields, arrow_schema, checked_columns)
+        if checked_columns:
+            self._last_explicit_table_schema = (fields, arrow_schema, checked_columns)
         return checked_columns
 
     def _set_storage_plan(
@@ -1618,12 +1633,21 @@ class UniversalTypeConverter:
             annotation = python_schema.get(field.name)
             if annotation is None:
                 continue
-            if (
-                annotation not in self._python_to_arrow_types
-                and isinstance(field.type, pa.ExtensionType)
-                and self._contains_checked_set(annotation, field.type.storage_type)
-            ):
-                self.python_type_to_arrow_type(annotation)
+            if annotation not in self._python_to_arrow_types:
+                # Explicit writes do not register classes. An already registered
+                # annotation can still be cold in the Python-to-Arrow cache.
+                base = (
+                    next(arg for arg in get_args(annotation) if arg is not type(None))
+                    if _is_optional_type(annotation)
+                    else annotation
+                )
+                logical_type = self._logical_type_registry.get_by_python_type(
+                    typing.cast(type, base)
+                )
+                if logical_type is not None and self._contains_checked_set(
+                    annotation, logical_type.get_arrow_extension_type().storage_type
+                ):
+                    self.python_type_to_arrow_type(annotation)
             declared = self._checked_set_storage.get(annotation)
             if declared is None:
                 continue

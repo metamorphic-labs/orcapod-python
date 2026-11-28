@@ -171,6 +171,11 @@ class SemanticSchemaConverter:
                 flags that differ from what was inferred at construction time.
         """
         schema = arrow_schema or self.arrow_schema
+        if not self._checked_columns:
+            return pa.Table.from_pylist(
+                self.python_dicts_to_struct_dicts(data), schema=schema
+            )
+
         checked_columns = (
             self._checked_columns
             if schema is self.arrow_schema

@@ -138,6 +138,10 @@ def _sort_columns(array: pa.Array[Any]) -> list[pa.Array[Any]]:
         for child in array.flatten():
             columns.extend(_sort_columns(child))
         return columns
+    if isinstance(array, pa.MapArray):
+        # Map storage is a list of non-null entry structs. View it as a list so
+        # the same comparison kernels can process the stored entries.
+        array = array.view(pa.list_(array.type.field(0)))
     if isinstance(array, _LIST_ARRAY_TYPES):
         return [_list_sort_column(array)]
     if isinstance(array, pa.ExtensionArray):
@@ -390,23 +394,6 @@ class _StoragePlan:
             raise LogicalSetCanonicalOrderError("values cannot be ordered") from exc
 
 
-class _FieldEncoder:
-    """Supply prepared field encoders to a user class's existing storage method."""
-
-    def __init__(
-        self, converter: TypeConverterProtocol, fields: dict[Any, _Encode]
-    ) -> None:
-        self._converter = converter
-        self._fields = fields
-
-    def python_to_storage(self, value: Any, annotation: Any) -> Any:
-        """Convert a field with its resolved converter."""
-        return self._fields[annotation](value)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._converter, name)
-
-
 def _stored_keys(array: pa.Array[Any]) -> list[Any]:
     """Extract exact Arrow equality keys for a small eagerly validated row."""
     if array.null_count == len(array):
@@ -603,37 +590,28 @@ def storage_plan(
     if isinstance(logical_type, UserClassLogicalType) and isinstance(
         kind, pa.StructType
     ):
+        annotations = dict(logical_type.field_annotations)
         fields = [
-            resolve(field_annotation, kind.field(name).type)
-            for name, field_annotation in logical_type.field_annotations
+            (field.name, resolve(annotations[field.name], field.type)) for field in kind
         ]
         operations = {
             i: field.normalize
-            for i, field in enumerate(fields)
+            for i, (_, field) in enumerate(fields)
             if field.normalize is not None
         }
-        if canonical or operations:
-            field_encoder = _FieldEncoder(
-                converter,
-                {
-                    field_annotation: field.encode
-                    for (_, field_annotation), field in zip(
-                        logical_type.field_annotations, fields, strict=True
-                    )
-                },
-            )
+        if canonical or operations or len(fields) != len(annotations):
+            encoders = [(name, field.encode) for name, field in fields]
 
             def encode_struct(value: Any) -> Any:
                 if value is None:
                     raise _none_not_admitted(annotation)
-                return logical_type.python_to_storage(
-                    value, cast("TypeConverterProtocol", cast(object, field_encoder))
-                )
+                logical_type._require_storage_instance(value, converter)
+                return {name: encode(getattr(value, name)) for name, encode in encoders}
 
-            keys = [field.keys or _stored_keys for field in fields]
+            keys = [field.keys or _stored_keys for _, field in fields]
             validations = [
                 (i, field.validate)
-                for i, field in enumerate(fields)
+                for i, (_, field) in enumerate(fields)
                 if field.validate is not None
             ]
 
@@ -658,23 +636,33 @@ def storage_plan(
             if not canonical:
                 return _StoragePlan(fallback(annotation))
             entry = cast(pa.StructType, kind.value_type)
+            if entry.get_field_index("key") < 0:
+                # With no stored key, retain the original dictionary conversion
+                # order. The enclosing set compares only the projected entries.
+                return _StoragePlan(fallback(annotation))
             key = resolve(args[0], entry.field("key").type)
-            item = resolve(args[1], entry.field("value").type)
+            value_index = entry.get_field_index("value")
+            item = (
+                resolve(args[1], entry[value_index].type) if value_index >= 0 else None
+            )
 
             def encode_dict(value: Any) -> list[dict[str, Any]]:
                 if value is None:
                     raise _none_not_admitted(annotation)
+                if item is None:
+                    return [{"key": key.encode(k)} for k in value]
                 return [
                     {"key": key.encode(k), "value": item.encode(v)}
                     for k, v in value.items()
                 ]
 
+            fields = (key,) if item is None else (key, item)
             operations = {
                 i: field.normalize
-                for i, field in enumerate((key, item))
+                for i, field in enumerate(fields)
                 if field.normalize is not None
             }
-            entry_keys = [key.keys or _stored_keys, item.keys or _stored_keys]
+            entry_keys = [field.keys or _stored_keys for field in fields]
             return _list_plan(
                 encode_dict,
                 _struct_normalizer(entry, operations),

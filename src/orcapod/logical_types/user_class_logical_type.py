@@ -188,16 +188,22 @@ class UserClassLogicalType(BaseLogicalType):
                 f"{type(self).__name__}.python_to_storage requires a converter — "
                 "pass a TypeConverterProtocol instance for field-level conversion."
             )
+        self._require_storage_instance(value, converter)
+        return {
+            name: converter.python_to_storage(getattr(value, name), annotation)
+            for name, annotation in self._field_annotations
+        }
+
+    def _require_storage_instance(
+        self, value: Any, converter: TypeConverterProtocol
+    ) -> None:
+        """Validate the value before extracting its stored fields."""
         if not self.accepts_instance(value, converter):
             raise TypeError(
                 f"Cannot store a value of class {uci.class_path(type(value))} as "
                 f"{uci.class_path(self._python_type)}: "
                 f"{self.instance_requirement}"
             )
-        return {
-            name: converter.python_to_storage(getattr(value, name), annotation)
-            for name, annotation in self._field_annotations
-        }
 
     #: What ``accepts_instance`` requires, for the error message.
     instance_requirement: str = (
