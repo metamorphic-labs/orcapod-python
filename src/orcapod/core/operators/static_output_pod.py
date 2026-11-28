@@ -327,7 +327,7 @@ class StaticOutputOperatorPod(TraceableBase):
             upstreams=streams,
             label=label,
         )
-        return output_stream
+        return output_stream._mark_recorded(self.tracker_manager)
 
     def to_config(self) -> dict[str, Any]:
         """Serialize this operator to a JSON-compatible config dict.
@@ -1167,7 +1167,10 @@ reading.
 
 
 def stream_from_batches(
-    stream: StreamProtocol, batches: Sequence[pa.RecordBatch]
+    stream: StreamProtocol,
+    batches: Sequence[pa.RecordBatch],
+    *,
+    declared_schema: pa.Schema | None = None,
 ) -> StreamProtocol:
     """Return the Arrow record batches of ``stream``'s rows as a stream.
 
@@ -1177,37 +1180,40 @@ def stream_from_batches(
     applied to. The batches are put under one another in the order given, and the
     table is handed on as a node hands its rows to its successors
     (``_output_stream``): declared system-tag flags are restored, and source-info
-    fields are nullable and keep the types declared by the batches.
+    fields are nullable and keep the stream's declared types. If the stream
+    has no token types yet, the populated batches establish them.
     The result keeps ``stream``'s producer, upstreams, pipeline hash and data context.
-    With no batch it is ``stream``'s zero-row input,
-    typed by its description and never by rows.
+    With no batch it is ``stream``'s zero-row input, or the accepted channel schema
+    if the stream cannot supply a typed zero-row input.
 
     Args:
         stream: The describing stream: the node or stream the rows are of.
         batches: Its rows (``row_built_columns``), in order.
+        declared_schema: The declaration already accepted by an output channel.
 
     Returns:
         A complete, re-readable stream over the rows.
     """
-    if not batches:
-        return StaticOutputOperatorPod._materialize_upstream([], stream)  # pyright: ignore[reportPrivateUsage]  # the zero-row input of an operator
-    table = concatenate_batches(batches)
+    typed = typed_zero_row_table(stream)
+    if declared_schema is None and typed is not None:
+        declared_schema = typed.schema
+    if declared_schema is None and batches:
+        declared_schema = batches[0].schema
+    table = concatenate_batches(
+        batches,
+        declared_schema=declared_schema,
+        declared_tokens=declared_token_types(stream),
+    )
     if table is None:
-        return StaticOutputOperatorPod._materialize_upstream([], stream)  # pyright: ignore[reportPrivateUsage]  # the zero-row input of an operator
-    declared = typed_zero_row_table(stream)
-    fields = []
-    for field, column in zip(table.schema, table.columns, strict=True):
-        if field.name.startswith(constants.SYSTEM_TAG_PREFIX):
-            typed = (
-                declared.schema.field(field.name)
-                if declared is not None and field.name in declared.column_names
-                else None
-            )
-            field = field.with_nullable(
-                typed.nullable if typed is not None else column.null_count > 0
-            )
-        fields.append(field)
-    table = pa.Table.from_arrays(table.columns, schema=pa.schema(fields))
+        if typed is not None or declared_schema is None:
+            return StaticOutputOperatorPod._materialize_upstream([], stream)  # pyright: ignore[reportPrivateUsage]  # the zero-row input of an operator
+        table = declared_schema.empty_table()
+        tag_keys, data_keys = _keys_in_delivered_order(
+            stream.keys(), table.column_names
+        )
+        return StaticOutputOperatorPod._as_upstream_stream(  # pyright: ignore[reportPrivateUsage]  # the zero-row result under the channel declaration
+            table, tag_keys, data_tag_names(tag_keys, data_keys), stream
+        )
     return StaticOutputOperatorPod._output_stream(  # pyright: ignore[reportPrivateUsage]  # F and the identity, stage 2's
         table, _keys_in_delivered_order(stream.keys(), table.column_names), stream
     )
@@ -1243,8 +1249,33 @@ def _keys_in_delivered_order(
     return ordered_tags, data_tags + plain
 
 
+def declared_token_types(
+    stream: StreamProtocol, schema: pa.Schema | None = None
+) -> dict[str, pa.DataType]:
+    """Return the concrete stream's token types, if known before reading a batch."""
+    from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
+
+    if isinstance(stream, SourceNode):
+        return {}
+    if isinstance(stream, SourceJobNode):
+        bound = stream.bound_source
+        return {} if bound is None else declared_token_types(bound)
+    if not stream.arrow_types_declared:
+        return {}
+    if schema is None:
+        schema = stream.arrow_schema()
+    return {
+        field.name: field.type
+        for field in schema
+        if field.name.startswith(constants.SOURCE_PREFIX)
+    }
+
+
 def settle_token_types(
-    batch: pa.RecordBatch, accepted: Mapping[str, pa.DataType]
+    batch: pa.RecordBatch,
+    accepted: Mapping[str, pa.DataType],
+    *,
+    check_empty: bool = False,
 ) -> dict[str, pa.DataType]:
     """Each source-info column's token type, settled with the batches accepted so far.
 
@@ -1254,11 +1285,12 @@ def settle_token_types(
     strictly (list kind, depth, and each item field's name, nullability and
     metadata), so that the order of the batches never decides the table's type; a
     batch that declares another is refused. A batch with no rows has no token and settles
-    nothing (its column may be of the ``null`` type of a zero-row form).
+    nothing. When the stream declares its type, even empty batches must match.
 
     Args:
         batch: A record batch of a stream's rows.
-        accepted: Each column's token type from the batches accepted so far.
+        accepted: Each column's declared type or its type from accepted batches.
+        check_empty: Check the types of empty batches against the declaration.
 
     Returns:
         The token types with this batch accepted.
@@ -1268,7 +1300,7 @@ def settle_token_types(
             type other than the accepted batches'.
     """
     settled = dict(accepted)
-    if not batch.num_rows:
+    if not batch.num_rows and not check_empty:
         return settled  # no token: nothing to learn
     for field in batch.schema:
         if not field.name.startswith(constants.SOURCE_PREFIX):
@@ -1282,14 +1314,22 @@ def settle_token_types(
     return settled
 
 
-def concatenate_batches(batches: Sequence[pa.RecordBatch]) -> pa.Table | None:
+def concatenate_batches(
+    batches: Sequence[pa.RecordBatch],
+    *,
+    declared_schema: pa.Schema | None = None,
+    declared_tokens: Mapping[str, pa.DataType] | None = None,
+) -> pa.Table | None:
     """Put a stream's record batches under one another, or ``None`` with no row.
 
-    System tags are opened to nullable while joining batches, and each source-info
-    column keeps the type every batch declares. Batches with no rows are skipped.
+    System tags keep their declared fields, and each source-info column keeps the
+    type every batch declares. Batches with no rows contribute no values.
 
     Args:
         batches: Record batches of one stream's rows, in order.
+        declared_schema: The stream or channel declaration, or the first batch's
+            schema when no earlier declaration is available.
+        declared_tokens: Concrete token types the batches must match, when known.
 
     Returns:
         The table, or ``None`` when no batch has a row.
@@ -1300,14 +1340,16 @@ def concatenate_batches(batches: Sequence[pa.RecordBatch]) -> pa.Table | None:
     """
     from orcapod.utils import arrow_utils
 
+    settled = dict(declared_tokens or {})
+    for batch in batches:
+        settled = settle_token_types(batch, settled, check_empty=bool(declared_tokens))
     rows = [batch for batch in batches if batch.num_rows]
     if not rows:
         return None
 
-    settled: dict[str, pa.DataType] = {}
-    for batch in rows:
-        settled = settle_token_types(batch, settled)
-    opened: list[pa.RecordBatch] = []
+    if declared_schema is None:
+        declared_schema = batches[0].schema
+    aligned: list[pa.RecordBatch] = []
     for batch in rows:
         columns: list[Any] = []  # pyright: ignore[reportExplicitAny]  # any column
         fields: list[pa.Field[Any]] = []  # pyright: ignore[reportExplicitAny]  # any field
@@ -1315,11 +1357,26 @@ def concatenate_batches(batches: Sequence[pa.RecordBatch]) -> pa.Table | None:
             if field.name in settled:
                 field = arrow_utils.source_info_field(field.name, settled[field.name])
             if field.name.startswith(constants.SYSTEM_TAG_PREFIX):
-                field = field.with_nullable(True)
+                if field.name not in declared_schema.names:
+                    raise ValueError(
+                        f"System-tag field {field.name!r} has no declaration."
+                    )
+                expected = declared_schema.field(field.name)
+                if not expected.equals(
+                    field.with_nullable(expected.nullable), check_metadata=True
+                ):
+                    raise ValueError(
+                        f"System-tag field {field.name!r} differs from its declaration."
+                    )
+                if not expected.nullable and column.null_count:
+                    raise ValueError(
+                        f"Required system-tag field {field.name!r} contains nulls."
+                    )
+                field = expected
             columns.append(column)
             fields.append(field)
-        opened.append(pa.RecordBatch.from_arrays(columns, schema=pa.schema(fields)))
-    return pa.Table.from_batches(opened)
+        aligned.append(pa.RecordBatch.from_arrays(columns, schema=pa.schema(fields)))
+    return pa.Table.from_batches(aligned)
 
 
 class RowsOnRead:

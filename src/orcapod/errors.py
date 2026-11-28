@@ -379,16 +379,17 @@ class DataFunctionUnavailableError(RuntimeError):
 class ValueConversionWarning(UserWarning):
     """Orcapod accepted a value and stored a converted form of it.
 
-    Example: a torch tensor on a GPU or with autograd history (a ``grad_fn``), which
-    is stored as a CPU tensor without that history. The message names who gave the value (a function pod's output, a source's
-    column), what was converted and how to avoid the conversion. A value passed in by
-    the caller is never modified. The code that issues the warning issues it once per
-    (function or source, output or column, conversion), however many rows a run has,
-    and does not rely on Python's warning registry to do so. To make it an error, call
-    ``warnings.simplefilter("error", ValueConversionWarning)``: every conversion then
-    raises, on every row, and in a pipeline that row fails. Python's ``-W`` option
-    and ``PYTHONWARNINGS`` cannot name this class: they are read before installed
-    packages can be imported.
+    Python-schema float32 warnings use Python's warning registry and appear once
+    per user call site under the default filter.
+
+    Tensor conversion warnings name the function output or source column and the
+    conversion, such as moving a GPU tensor to the CPU. They are issued once per
+    function or source, output or column, and conversion. With the error filter,
+    each affected tensor conversion raises, and in a pipeline that row fails.
+
+    Use ``warnings.simplefilter("error", ValueConversionWarning)`` to turn these
+    warnings into errors. Python reads ``-W`` and ``PYTHONWARNINGS`` before it can
+    import this class.
     """
 
 
@@ -429,11 +430,11 @@ class OutputTypeError(TypeError, ValueError):
 
     Attributes:
         function_name: Name of the function pod's function.
-        output_key: Name of the output column; ``None`` for ``NoOutputsDeclaredError``
-            (the function declares no output).
-        declared_type: The declared type of that output; ``None`` for
-            ``NoOutputsDeclaredError``.
-        value: The value the function returned for that output.
+        output_key: Name of the output column, or ``None`` if the error concerns
+            the whole return.
+        declared_type: The declared type of the output or the whole return, if annotated.
+        value: The value the function returned for that output. Container mismatches
+            retain only the returned type's name.
         detail: Where inside the value the mismatch is, when that is not the whole
             value; ``None`` otherwise.
         hint: What the function should return instead, when there is a specific fix.
@@ -487,6 +488,72 @@ class OutputTypeError(TypeError, ValueError):
                 self.value,
                 self.detail,
                 self.hint,
+            ),
+        )
+
+
+class OutputContainerTypeError(OutputTypeError):
+    """A function with multiple output keys returned the wrong container (ITL-1254).
+
+    The mismatch applies to the whole return, before individual outputs are selected.
+    Only the returned type is retained, since the invalid value may be a generator or
+    another object that cannot cross an executor boundary.
+
+    Attributes:
+        returned_type: Display name of the returned value's type.
+        return_container: Runtime type required for the returned value.
+    """
+
+    def __init__(
+        self,
+        function_name: str,
+        returned_type: str,
+        return_container: type,
+        annotation: object | None,
+    ) -> None:
+        """Create the error for the returned container.
+
+        Args:
+            function_name: Name of the function pod's function.
+            returned_type: Display name of the returned value's type.
+            return_container: Runtime type required for the returned value.
+            annotation: Declared return annotation, or None if there is none.
+        """
+        self.function_name = function_name
+        self.output_key = None
+        self.declared_type = annotation
+        self.value = None
+        self.detail = None
+        self.returned_type = returned_type
+        self.return_container = return_container
+        container = type_text(return_container)
+        target = (
+            f"a {container}"
+            if return_container in (tuple, list)
+            else f"an instance of {container}"
+        )
+        hint = f"Return {target} with one value per output key, in the order of output_keys"
+        if annotation is None:
+            declaration = "has no return annotation"
+            hint += ", or annotate the return type"
+        else:
+            declaration = f"declares {type_text(annotation)}"
+        self.hint = hint
+        TypeError.__init__(
+            self,
+            f"Function {function_name!r} returned {returned_type} for multiple "
+            f"output keys and {declaration}. {self.hint}.",
+        )
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Pickle the diagnostic without serializing the invalid returned value."""
+        return (
+            type(self),
+            (
+                self.function_name,
+                self.returned_type,
+                self.return_container,
+                self.declared_type,
             ),
         )
 
@@ -546,28 +613,41 @@ class UnboundSourceError(RuntimeError):
 
 
 class SourceSpecMismatchError(InputValidationError, ValueError):
-    """Raised when a concrete source's schema differs from a source slot's declared schema.
+    """Raised for an incompatible source binding or a cycle in live inputs.
 
     A source fits a slot when its tag and data columns have the slot's names, roles and
     Python types (ITL-1112): those are what every downstream pipeline hash, and so every
     stored path, is built from. The message names the slot and the column, and for a type
-    difference both types. Raised by ``PipelineJob.bind(sources=...)`` and by assigning a
-    source node's ``bound_source``, before anything is bound.
+    difference both types. For a slot-dependent source, the message names the
+    dependency and any known receiving slot (ITL-1559). The error is raised before
+    installing, reading or running with an invalid binding.
     """
 
 
+def live_input_cycle_error(
+    label: str | None = None, *, slots: tuple[str, ...] = ()
+) -> SourceSpecMismatchError:
+    """Report a cycle found while following live and stored-result inputs."""
+    if slots:
+        location = " through source slots " + ", ".join(map(repr, slots))
+    else:
+        location = "" if label is None else f" at {label!r}"
+    return SourceSpecMismatchError(
+        f"A cycle in the live input graph{location} is not supported (ITL-1559). "
+        "Remove the circular input or replace it with an independent source."
+    )
+
+
 class InconsistentSourceError(ValueError):
-    """Raised when two source nodes in the same pipeline share a name but differ in schema.
+    """Raised when sources conflict in a pipeline or job.
 
-    Source node names are identity-forming: the same name in a given pipeline
-    must always refer to the same input slot (same schema).  If ``compile()``
-    finds two source nodes with identical names but different schemas — which
-    can happen when two ``RootSource`` objects share the same ``source_id`` but
-    produce different column sets — it raises this error rather than silently
-    renaming one of them.
+    Each content hash can be registered by one source object. Sources
+    sharing a ``source_id`` must have the same schema and key columns
+    (ITL-1506). Two different schemas competing for one input slot also
+    raise this error.
 
-    Resolution: assign distinct ``source_id`` values to the conflicting sources
-    so each slot has a unique, stable identity.
+    Build a source once and reuse that object. Distinct ``source_id`` values
+    give sources distinct hashes only when the ID contributes to the hash.
     """
 
 
@@ -861,6 +941,28 @@ class SemiJoinIgnoredColumnWarning(UserWarning):
     (``map_data``, ``drop_data_columns``, ``select_data_columns``, or ``map_tags``
     for a tag), or call ``warnings.filterwarnings("ignore",
     category=SemiJoinIgnoredColumnWarning)``.
+    """
+
+
+class PolarsFilterWarning(UserWarning):
+    """A ``PolarsFilter`` was built: it can change the values it passes through.
+
+    ``PolarsFilter`` passes every column of its input through Polars, also the columns
+    its predicates do not read, and Polars does not hold every Arrow type exactly. The
+    known case: a ``date64`` value that is not at midnight comes back at midnight, with
+    no error (ITL-1296). A ``decimal256`` column, read by a predicate or not, makes
+    Polars panic: the filter raises ``pyo3_runtime.PanicException``, a
+    ``BaseException`` that ``except Exception`` does not catch, and returns no row.
+    ``PolarsFilter`` is not recommended. ``Filter``
+    (``stream.filter(...)``) is the operator to use: it chooses rows with an Arrow mask
+    and passes every value through as it is.
+
+    The warning is issued every time a ``PolarsFilter`` is built (the class, or
+    ``stream.polars_filter(...)``), not once per process, in addition to the
+    ``ProvisionalHashWarning`` of a provisional operator.
+
+    To silence it, call ``warnings.filterwarnings("ignore",
+    category=PolarsFilterWarning)`` after importing Orcapod.
     """
 
 

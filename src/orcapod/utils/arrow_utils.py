@@ -386,6 +386,83 @@ def shared_arrow_type(
     return None
 
 
+def nested_nullability_differences(
+    left_type: pa.DataType, right_type: pa.DataType
+) -> tuple[str, ...]:
+    """Find relative child paths when nested nullability is the only difference.
+
+    Compare large-normalized containers. Type widths, struct field names and
+    order, list length, map ordering, and logical identifiers still distinguish
+    types. For matching logical identifiers, compare the declared storage types
+    recursively.
+
+    Args:
+        left_type: The first declared Arrow type.
+        right_type: The second declared Arrow type.
+
+    Returns:
+        Paths to the differing fields, or an empty tuple if the types agree or
+        have any difference beyond nested nullability.
+    """
+    from orcapod.logical_types.canonical_form import (
+        EXTENSION_METADATA_KEY,
+        EXTENSION_NAME_KEY,
+    )
+    from orcapod.logical_types.identifier import arrow_type_identifier
+
+    paths: list[str] = []
+
+    def compare(left: pa.DataType, right: pa.DataType, prefix: str) -> bool:
+        if isinstance(left, pa.ExtensionType) and isinstance(right, pa.ExtensionType):
+            if arrow_type_identifier(left) != arrow_type_identifier(right):
+                return False
+            return compare(left.storage_type, right.storage_type, prefix)
+        if left.id != right.id or left.num_fields != right.num_fields:
+            return False
+        if (
+            isinstance(left, pa.FixedSizeListType)
+            and isinstance(right, pa.FixedSizeListType)
+            and left.list_size != right.list_size
+        ):
+            return False
+        if (
+            isinstance(left, pa.MapType)
+            and isinstance(right, pa.MapType)
+            and left.keys_sorted != right.keys_sorted
+        ):
+            return False
+        if not isinstance(
+            left,
+            (
+                pa.StructType,
+                pa.ListType,
+                pa.LargeListType,
+                pa.FixedSizeListType,
+                pa.MapType,
+            ),
+        ):
+            return shared_arrow_type(left, right) is not None
+        for index in range(left.num_fields):
+            a, b = left.field(index), right.field(index)
+            if isinstance(left, pa.StructType) and a.name != b.name:
+                return False
+            if any(
+                (a.metadata or {}).get(key) != (b.metadata or {}).get(key)
+                for key in (EXTENSION_NAME_KEY, EXTENSION_METADATA_KEY)
+            ):
+                return False
+            path = f"{prefix}{a.name}"
+            if not compare(a.type, b.type, f"{path}."):
+                return False
+            if a.nullable != b.nullable:
+                paths.append(path)
+        return True
+
+    left = normalize_to_large_types(left_type, keep_null=True)
+    right = normalize_to_large_types(right_type, keep_null=True)
+    return tuple(paths) if compare(left, right, "") else ()
+
+
 def normalize_table_to_large_types(
     table: "pa.Table", *, keep_null: bool = False
 ) -> "pa.Table":
@@ -977,7 +1054,10 @@ def _source_info_arrow_type_and_depth_known(
 
 
 def source_info_field(name: str, kind: "pa.DataType") -> "pa.Field[Any]":
-    """Declare a source-info field, whose token can always be absent.
+    """Declare a nullable Arrow field for a source-info token.
+
+    Stream construction separately validates token values. Only string leaves
+    may be null. Every list layer of a list-valued token must be present.
 
     Args:
         name: The prefixed column name.
@@ -987,6 +1067,48 @@ def source_info_field(name: str, kind: "pa.DataType") -> "pa.Field[Any]":
         A field whose top-level nullability is always true.
     """
     return pa.field(name, kind, nullable=True)
+
+
+def source_info_replacement(
+    token: SourceInfoValue, kind: "pa.DataType", num_rows: int = 1
+) -> "pa.Array[Any]":
+    """Write a Python replacement under an existing token type.
+
+    Args:
+        token: The replacement token.
+        kind: The declared Arrow type, including any list item fields.
+        num_rows: The number of rows to fill with the replacement.
+
+    Returns:
+        An array of the declared type.
+
+    Raises:
+        pa.ArrowTypeError: If a token cannot fit the declaration, also a null
+            given for a list type: a list token is never null.
+    """
+
+    def require_fit(value: SourceInfoValue, data_type: "pa.DataType") -> None:
+        """Check nested nullability and reject strings that Arrow would split."""
+        if not isinstance(
+            data_type, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+        ):
+            return
+        if value is None:
+            raise pa.ArrowTypeError(
+                f"A list token is never null: no null replacement for type {data_type}"
+            )
+        if not isinstance(value, list):
+            raise pa.ArrowTypeError(f"Expected a list token for type {data_type}")
+        child = data_type.value_field
+        for item in value:
+            if item is None and not child.nullable:
+                raise pa.ArrowTypeError(
+                    f"Token item {child.name!r} does not allow nulls"
+                )
+            require_fit(item, child.type)
+
+    require_fit(token, kind)
+    return pa.array([token] * num_rows, type=kind)
 
 
 def prepare_prefixed_columns(
@@ -1692,9 +1814,9 @@ def _system_tag_position_groups(
 def sorted_system_tag_nullability(
     nullable_by_name: Mapping[str, bool],
 ) -> dict[str, bool]:
-    """Return nullability for the source/record fields rebuilt by a tied sort."""
-    nullable: dict[str, bool] = {}
-    for positions in _system_tag_position_groups(nullable_by_name.keys()).values():
+    """Give each movable system-tag field the nullability of all its inputs."""
+    nullable = dict(nullable_by_name)
+    for positions in _system_tag_position_groups(nullable).values():
         if len(positions) <= 1:
             continue
         for prefix in (
@@ -1708,11 +1830,6 @@ def sorted_system_tag_nullability(
             )
             nullable.update(dict.fromkeys(names, can_hold_null))
     return nullable
-
-
-def sorted_system_tag_field(field: "pa.Field[Any]", nullable: bool) -> "pa.Field[Any]":
-    """Declare a tied field without metadata from any one operand."""
-    return field.with_nullable(nullable).remove_metadata()
 
 
 def sort_system_tag_values(table: "pa.Table") -> "pa.Table":
@@ -1804,8 +1921,8 @@ def sort_system_tag_values(table: "pa.Table") -> "pa.Table":
             ):
                 if name is not None:
                     index = table.schema.get_field_index(name)
-                    field = sorted_system_tag_field(
-                        table.schema.field(index), nullable[name]
+                    field = pa.field(
+                        name, table.schema.field(index).type, nullable=nullable[name]
                     )
                     table = table.set_column(
                         index, field, pa.array(values, type=field.type)

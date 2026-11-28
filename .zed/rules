@@ -822,15 +822,15 @@ convenient call and pod.process(a, b) the exact primitive:
   must equal those of a pipeline with that select written by hand (the stream's
   `select_data_columns` method builds the same operator, and `a.join(b)` the same `Join`).
   Nothing to drop means no step. One info log names the dropped columns; it is not a warning.
-- pod(a, b, strict=True) and pod.process(a, b) reject an extra column. strict is part of
-  no identity. process never takes a strict argument and never drops a column.
+- pod(a, b, strict_columns=True) and pod.process(a, b) reject an extra column.
+  strict_columns is part of no identity. process always uses the exact column contract.
 - A missing required column is an error in every form. Tags are never dropped. A data column
   shared by two inputs fails at the join, used or not: no special handling.
 - No select is added when the data function's accepts_arbitrary_keywords is true (no kind
   today; PythonDataFunction rejects variadic keyword arguments).
 - Function pods only. An operator's and a SideEffectPod's __call__ stay aliases of
-  process with no strict argument. There is no global setting.
-- A test of the exact input contract uses process or strict=True.
+  process with no strict_columns argument. There is no global setting.
+- A test of the exact input contract uses process or strict_columns=True.
 
 Operator (core/operators/) — structural pod transforming streams without adding or
 synthesizing data; it may add a tag (AddTags). All subclass StaticOutputPod:
@@ -1132,9 +1132,17 @@ these preimages anywhere else.
   list layer removed, as an Arrow scalar (`with_source_info` keeps a scalar's type). The
   one exception: a token is typed from its value (`arrow_utils.source_info_arrow_type`)
   only where it is first created and no Arrow type exists: a `Data` built by hand from
-  Python values or given a Python value by `with_source_info`, and the string tokens
-  Orcapod itself creates (a source's, a function output's, `Pick`'s, `Index`'s over a
-  string token, a placeholder's).
+  Python values, or given a Python value by `with_source_info` for a column it holds no
+  Arrow token column for, and the string tokens Orcapod itself creates (a source's, a
+  function output's, `Pick`'s, `Index`'s over a string token, a placeholder's).
+  `with_source_info` writes a Python replacement under the row's held token type and
+  preserves the item name, nullability and metadata (`arrow_utils.source_info_replacement`,
+  ITL-1557). It refuses a string for a list, a list for a string, a wrong depth, a null item
+  under a required item field, and `None` for a list type at any depth. Under a held string type,
+  `with_source_info(x=None)` writes a `large_string` null in both `as_table` and
+  `source_info_table`. The `Data` constructor also checks non-`None` replacements against
+  the held type. `Data(table, source_info={"x": None})` keeps the token the table already
+  holds for `x`.
 - **A token's shape is its data's shape** (developer, November 27, 2026, ITL-1491). A token
   column's type is some list layers on top of `large_string`. Those layers must match
   EXACTLY the outer list layers of its data column's type, kind for kind: a `large_list`
@@ -1212,7 +1220,11 @@ these preimages anywhere else.
   type, compared strictly (`settle_token_types`: list kind, depth, and each item field's
   name, nullability and metadata), so the order of the batches never decides a type; a
   batch that declares another is refused, and a streaming-join kernel holds every batch to
-  its input stream's token type. A token column may carry metadata on a list's item field,
+  its input stream's token type. The first-batch rule (ITL-1557): the token type an output
+  channel's stream declares (`declared_token_types`) binds every batch sent into it, the
+  first and an empty one included, so a batch never replaces a declared token type (item
+  metadata included); the first batch settles a token column's type only where the stream
+  declares none for it. A token column may carry metadata on a list's item field,
   as its stream declares it.
 - The instance id and the pipeline table use the same `_input_source_<column>` fields from
   `row_ids.input_source_info_table`. The helper takes the typed columns from
@@ -1223,15 +1235,15 @@ these preimages anywhere else.
   rewrite of a null in a column declared otherwise matters only for a `Data` built by hand
   from a table outside a stream. A rename moves a column's token with it; a token held for
   the destination name before is dropped. There is one column per data column: a data
-  column with no token has a null token, so a row built from values and the same row read
-  from a table have one instance id whenever the values' own types
-  (`source_info_arrow_type`) are the table's: always for string and null tokens, and for a
-  list token that shows every list level of its column. A hand-built row whose list token
-  shows fewer levels than a table declares for it (`[[]]` in a three-level column) is typed
-  from that value and is another instance. Ids are a function of the row alone, never of
-  the order sessions ran in. A pipeline table keeps one type per token column: a row whose
-  token column has another type than the rows recorded (a list token beside a string or
-  null token) is refused, naming the column and both types
+  column with no token has a null token. For the same entry and token values, a row built
+  from Python values and a row read from a table have one instance id when
+  `source_info_arrow_type` infers the table's declared Arrow token types. For example,
+  Python `["a", "b"]` infers a large list of strings. The same values in a fixed-size list
+  give another instance id. A value with fewer visible list levels than its declared
+  type (`[[]]` in a three-level column) also gives another instance id. Ids are a function
+  of the row alone, independent of session order. A pipeline table keeps one type per token
+  column. A row whose token column has another type than the rows recorded (a list token
+  beside a string or null token) is refused, naming the column and both types
   (`_require_one_type_per_token_column`), and the write fails as a database write error; it
   is the safety net for a hand-built row given straight to a node and for an
   implementation bug. A lookup must never fail on a row its stream holds as valid Arrow.
@@ -1460,12 +1472,16 @@ data. The rules:
   A source's custom system-tag names must each identify an existing non-nullable text
   column with no null values and no Arrow field metadata. Remove field metadata before
   building the source. This restriction is a stopgap pending ITL-1561. System-tag fields on
-  a raw ArrowTableStream keep their metadata. When Join sorts tied system tags, it declares
-  the rebuilt fields without operand metadata. A rebuilt field is nullable if any of the
-  corresponding input fields can hold a null.
-  A raw `ArrowTableStream` still preserves `null` in its table in ITL-1543 part A.
-  A row's system-tag fields come from its stream, including raw streams. Join
-  uses those declarations on the async row path as well as in its tables.
+  a raw ArrowTableStream keep their metadata. DataFrameSource uses an explicit schema for
+  custom system-tag nullability and validates the raw values, types and metadata before casting.
+  Join's sync and batch sort pairs source and record IDs within each printed
+  provenance path. The rebuilt ID field can hold nulls when any corresponding
+  input field can hold nulls or an input lacks that field. Custom tags keep their
+  input positions in these tables. Standalone row channels sort the custom tags
+  of a tied path with its IDs at every link. Join rows infer tied system-tag
+  fields from values. Non-tied system-tag fields keep their Arrow declarations.
+  A raw `ArrowTableStream` preserves the system-tag fields in its table and
+  rows, including the Arrow Null type (ITL-1543).
   Streams, rows and record batches declare every `_source_*` token field nullable (ITL-1557).
   The top-level flag comes from `arrow_utils.source_info_field` and is independent
   of the token values and of any list item fields. CachedSource writes these fields
@@ -1474,7 +1490,13 @@ data. The rules:
   A row built by `Data` still gives an untyped null the `large_string` type.
   PolarsFilter is the one operator that still round-trips its columns through Polars; it
   casts them back to the normalized input types (arrow_utils.restore_column_types and
-  restore_schema_nullability). Every other operator takes its values from the input's Arrow
+  restore_schema_nullability). The round trip changes values (a date64 off midnight comes
+  back at midnight) and is not fixed (ITL-1296, deferred; developer, November 28, 2026):
+  building a PolarsFilter issues PolarsFilterWarning every time (not once per process; a
+  load warns once per saved PolarsFilter node, rebuilt or kept read-only; one helper,
+  filters.warn_polars_filter_values),
+  Filter is the filter the user documentation shows, and PolarsFilter is mentioned there
+  only with that warning. Every other operator takes its values from the input's Arrow
   arrays (take, a slice, list offsets; Join, SemiJoin, MergeJoin and GroupBy give
   Polars only prepared keys and row numbers), so its values are the input's, bit for bit.
   This holds for every operator, also one that passes its rows through unchanged (select,
@@ -1537,6 +1559,15 @@ data. The rules:
 - The type converter keys synthesized struct classes by the large-normalized struct, so
   struct<b: string> and struct<b: large_string> are one Python type (a workaround,
   TODO(ITL-841)).
+- Data context v1 gives nested fields produced from Python declarations implicit nullability
+  (developer, November 28, 2026, ITL-445/ITL-842). For example, `list[int]` and
+  `list[int | None]` give the same Arrow type. Sources, datagrams and function inputs can
+  carry a nested null where the codec supports it. A function checks nested values against
+  each declared output type, using the explicit `output_schema` for that output when
+  specified and the return annotation otherwise. A plain `T` at any depth refuses `None`.
+  Top-level flags distinguish T from T | None. An explicit nested Arrow flag is
+  kept as declared and enters the Arrow schema hash. Strict checking of Python input
+  annotations at nested positions is a later opt-in (ITL-1584).
 - normalize_to_large_types changes layouts only: every nested field (list items, struct
   children, map keys and items) keeps its name, nullability and metadata, so it never changes
   a schema or value hash. Never rebuild a nested type as pa.large_list(element_type), which
@@ -1722,6 +1753,33 @@ data. The rules:
   match its previous one (bind does not compare the two), but bind refuses, before replacing
   any binding, a bind after which two slots would read one source identity under different
   restrictions (below). A job run over a restricted source feeding GroupBy, Batch or MergeJoin issues one RestrictedAggregationWarning.
+  Each source content hash belongs to one source object per pipeline or job
+  (ITL-1469). Capture, compile, binding through either API, loading and running
+  check the sources the graph reads. A slot binding replaces its former source.
+  A job accepts new steps only while every slot holds the exact source object
+  it held when that slot was first compiled. A slot originally compiled unbound
+  must be unbound. Rebinding or unbinding a slot blocks recording until all
+  original bindings are restored. InconsistentSourceError names the changed
+  slots. Restore the original bindings or build a new job. A job can compile
+  and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
+  As a stopgap pending ITL-1559, a job refuses another job's or a standalone
+  SourceJobNode, including through prebuilt streams. Its bound_source can change
+  even if currently unbound. Pass the source itself, or use node.as_source()
+  for another job's stored results. The job's own slots are allowed with their
+  original bindings. A schema-only SourceNode declares a new unbound slot.
+  The ITL-1559 stopgap also refuses prebuilt streams over the job's own slots.
+  Build the step inside the job from the slot, or pass the source itself.
+  A slot binding must be independent of every bindable slot and every node
+  of its own job, including through stored-result sources and other wrappers
+  (ITL-1559). Binding, direct reads, and both job and node runs (including
+  load-only) report a dependency as SourceSpecMismatchError. Pass the
+  underlying source or use another job's node.as_source() for stored results.
+  A stored-result source still uses its origin's schema and keys. Binding checks
+  follow the origin's inputs through other jobs and refuse cycles, naming the
+  slots involved. A one-way stored-result binding stays supported.
+  Call where() once and reuse the resulting object. A source object conflict
+  raises InconsistentSourceError before the separate restriction check, which
+  can see restrictions beneath wrappers.
   A pipeline keeps one restriction (or none) per source identity (a restriction leaves the
   identity unchanged), so one table restricted two ways (or with and without a restriction) in
   one pipeline is refused (restrictions.require_one_restriction, over the sources the streams
@@ -1729,9 +1787,11 @@ data. The rules:
   what they read) at capture, at compile, by bind before it binds and at the start of every
   run (refuse_restriction_conflicts), whatever streams lead there: projections, operator
   chains, streams built before the capture. A bind's walk matches the job's own slots by object
-  (Rebinding), never by name. RunSummary keeps one condition and one limit per slot (ITL-1293). Every restriction walk goes through a slot's bound source,
-  a SourceProxy's delegate and a CachedSource's source (_streams_beneath); a
-  DerivedSource is a root. A CachedSource
+  (Rebinding), never by name. RunSummary keeps one condition and one limit per slot (ITL-1293).
+  Capture and restriction checks follow job bindings and the live_source_inputs
+  declared by wrappers. A wrapper over stored results ends this walk. Source
+  registration uses the wrapper itself and its content hash.
+  A CachedSource
   over a restricted source is refused at construction (a cache is kept under the table's
   identity; developer, November 18, 2026), and so is an operator job node that caches (LOG or
   REPLAY) over a restricted source (developer, November 19, 2026: its cache is kept under the
@@ -1850,7 +1910,9 @@ data. The rules:
   tag on one side and data on the other, is ignored (by name only); the right input's data
   columns are never read. No shared tag column: every left row is returned. Ignored names
   raise `SemiJoinIgnoredColumnWarning` once per operator and set of names (provisional in
-  v0.3: may become an error); the async path warns only when no validation ran.
+  v0.3: may become an error); the job's async path warns only without validation of the
+  current pair. Direct row-channel calls always require `validate_inputs(left, right)`
+  for that exact pair.
 - `Join`, `MergeJoin` and `SemiJoin` accept a shared TAG key whose types differ only in
   nullability (`T` against `T | None`), because a null key matches nothing (developer,
   November 13, 2026, ITL-829). `Join` and `MergeJoin` give the key `T` when any input has it

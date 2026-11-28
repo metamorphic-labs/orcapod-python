@@ -10,6 +10,7 @@ from typing import Any, TypedDict
 from uuid import UUID
 
 import deltalake
+import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pyarrow.csv as pa_csv
@@ -626,7 +627,18 @@ def test_dataframe_source_validates_arrow_inputs_before_polars(
         assert data.stream_exports == 0
 
 
-@pytest.mark.parametrize("route", ["table", "rows", "async_rows", "head"])
+@pytest.mark.parametrize(
+    "route",
+    [
+        "bind",
+        "table",
+        "table_with_tags",
+        "rows",
+        "async_rows",
+        "head",
+        "head_with_tags",
+    ],
+)
 def test_bound_proxy_refuses_delegated_system_tag_metadata(
     route: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -646,7 +658,8 @@ def test_bound_proxy_refuses_delegated_system_tag_metadata(
         tags,
         data,
     )
-    proxy.bind(source)
+    if route != "bind":
+        proxy.bind(source)
     columns = {"system_tags": True}
     table = source.as_table(columns=columns)
     pos = table.schema.get_field_index("_tag_extra")
@@ -665,14 +678,16 @@ def test_bound_proxy_refuses_delegated_system_tag_metadata(
     with pytest.raises(
         InputValidationError, match=r"'_tag_extra'.*[Rr]emove.*field metadata"
     ):
-        if route == "table":
-            proxy.as_table(columns=columns)
+        if route == "bind":
+            proxy.bind(source)
+        elif route in ("table", "table_with_tags"):
+            proxy.as_table(columns=columns if route == "table_with_tags" else None)
         elif route == "rows":
             list(proxy.iter_data())
         elif route == "async_rows":
             asyncio.run(consume())
         else:
-            proxy.head(columns=columns)
+            proxy.head(columns=columns if route == "head_with_tags" else None)
 
 
 @pytest.mark.parametrize("stored_flag", [False, True])
@@ -855,3 +870,173 @@ def test_spiral_validates_reserved_null_in_an_empty_scan_batch(
             InputValidationError, match=r"'__unused'.*declare a supported nullable type"
         ):
             source.as_table()
+
+
+def test_bound_proxy_keeps_projections_row_order() -> None:
+    """Hidden tags used for validation do not become sort keys for the table."""
+    source = ArrowTableSource(
+        pa.table({"x": [9, 1, 4]}), tag_columns=[], record_id_columns=["x"]
+    )
+    proxy = SourceProxy(
+        source.source_id,
+        source.content_hash().to_string(),
+        source.pipeline_hash().to_string(),
+        *source.output_schema(),
+    )
+    proxy.bind(source)
+    config = {"sort_by_tags": True}
+    table = proxy.as_table(columns=config)
+    assert table.equals(source.as_table(columns=config), check_metadata=True)
+    assert proxy.head(2, columns=config).table.equals(
+        table.slice(0, 2), check_metadata=True
+    )
+
+
+@pytest.mark.parametrize("representation", ["table", "reader", "stream"])
+def test_dataframe_source_refuses_nullable_arrow_custom_system_tag(
+    representation: str,
+) -> None:
+    """Converting a declared nullable custom system tag never makes it required."""
+    table = _table(pa.field("extra", pa.string(), nullable=True), ["a", "b"])
+    if representation == "reader":
+        data = table.to_reader()
+    elif representation == "stream":
+        data = _ArrowStreamExporter(table)
+    else:
+        data = table
+    with pytest.raises(InputValidationError, match=r"'extra'.*nullable"):
+        ArrowTableSource(table, tag_columns=TAGS, system_tag_columns=["extra"])
+    with pytest.raises(InputValidationError, match=r"'extra'.*nullable"):
+        DataFrameSource(data, tag_columns=TAGS, system_tag_columns=["extra"])
+
+
+@pytest.mark.parametrize("representation", ["table", "reader", "stream"])
+@pytest.mark.parametrize("raw", ["text", "integer", "null", "metadata"])
+def test_dataframe_source_uses_explicit_custom_system_tag_declaration(
+    representation: str, raw: str
+) -> None:
+    base = pa.field("extra", pa.string(), nullable=True)
+    match = "non-text values"
+    if raw == "integer":
+        table = _table(pa.field("extra", pa.int64()), [1, 2])
+    elif raw == "null":
+        table = _table(base, ["a", None])
+        match = "contains null values"
+    elif raw == "metadata":
+        table = _table(base.with_metadata({b"origin": b"raw"}), ["a", "b"])
+        match = "field metadata"
+    else:
+        table = _table(base, ["a", "b"])
+    if representation == "reader":
+        data = table.to_reader()
+    elif representation == "stream":
+        data = _ArrowStreamExporter(table)
+    else:
+        data = table
+    schema = table.schema.set(
+        table.schema.get_field_index("extra"), base.with_nullable(False)
+    )
+    if raw != "text":
+        with pytest.raises(InputValidationError, match=match):
+            DataFrameSource(
+                data, schema=schema, tag_columns=TAGS, system_tag_columns=["extra"]
+            )
+        return
+    source = DataFrameSource(
+        data, schema=schema, tag_columns=TAGS, system_tag_columns=["extra"]
+    )
+    result = source.as_table(columns={"system_tags": True})
+    assert not result.schema.field("_tag_extra").nullable
+    assert result["_tag_extra"].to_pylist() == ["a", "b"]
+
+
+@pytest.mark.parametrize("representation", ["pandas", "polars"])
+def test_dataframe_source_declares_native_custom_system_tag_required_large_string(
+    representation: str,
+) -> None:
+    """Native frame system tags have a value-independent declared field."""
+    values = {
+        "g": ["a", "b"],
+        "k": ["a", "b"],
+        "x": [1, 2],
+        "extra": ["one", "two"],
+    }
+    data = pd.DataFrame(values) if representation == "pandas" else pl.DataFrame(values)
+    source = DataFrameSource(data, tag_columns=TAGS, system_tag_columns=["extra"])
+    field = source.as_table(columns={"system_tags": True}).schema.field("_tag_extra")
+    assert field.type == pa.large_string()
+    assert not field.nullable
+
+
+@pytest.mark.parametrize("representation", ["pandas", "polars"])
+@pytest.mark.parametrize("values", [["one", None], [1, 2]])
+@pytest.mark.parametrize("explicit_schema", [False, True])
+def test_dataframe_source_rejects_invalid_native_custom_system_tag(
+    representation: str, values: list[object], explicit_schema: bool
+) -> None:
+    """Native custom system tags reject null and non-text values."""
+    data_values = {
+        "g": ["a", "b"],
+        "k": ["a", "b"],
+        "x": [1, 2],
+        "extra": values,
+    }
+    data = (
+        pd.DataFrame(data_values)
+        if representation == "pandas"
+        else pl.DataFrame(data_values)
+    )
+    schema = (
+        pa.schema(
+            [
+                pa.field("g", pa.large_string()),
+                pa.field("k", pa.large_string()),
+                pa.field("x", pa.int64()),
+                pa.field("extra", pa.large_string(), nullable=False),
+            ]
+        )
+        if explicit_schema
+        else None
+    )
+    expected_type = "int64" if isinstance(values[0], int) else "large_string"
+    with pytest.raises(InputValidationError, match=rf"'extra'.*type {expected_type}"):
+        DataFrameSource(
+            data, schema=schema, tag_columns=TAGS, system_tag_columns=["extra"]
+        )
+
+
+def test_dataframe_source_preserves_declared_arrow_data_field() -> None:
+    field = pa.field("x", pa.int64(), nullable=True, metadata={b"unit": b"kg"})
+    table = pa.Table.from_arrays(
+        [pa.array([1], type=pa.int64())], schema=pa.schema([field])
+    )
+    source = DataFrameSource(table, source_id="declared")
+    assert source.as_table().schema.field("x").equals(field, check_metadata=True)
+
+
+def test_dict_source_declares_custom_system_tag_required_large_string() -> None:
+    """Dict system tags use the same fixed declaration as native frames."""
+    source = DictSource(
+        [
+            {"g": "a", "k": "a", "x": 1, "extra": "one"},
+            {"g": "b", "k": "b", "x": 2, "extra": "two"},
+        ],
+        tag_columns=TAGS,
+        system_tag_columns=["extra"],
+    )
+    field = source.as_table(columns={"system_tags": True}).schema.field("_tag_extra")
+    assert field.type == pa.large_string()
+    assert not field.nullable
+
+
+@pytest.mark.parametrize("values", [["one", None], [1, 2]])
+def test_dict_source_rejects_invalid_custom_system_tag(
+    values: list[str | None | int],
+) -> None:
+    """Dict system tags reject null and non-text values."""
+    rows = [
+        {"g": "a", "k": "a", "x": 1, "extra": values[0]},
+        {"g": "b", "k": "b", "x": 2, "extra": values[1]},
+    ]
+    with pytest.raises(InputValidationError, match=r"'extra'"):
+        _ = DictSource(rows, tag_columns=TAGS, system_tag_columns=["extra"])

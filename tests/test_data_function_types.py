@@ -34,9 +34,11 @@ from orcapod.core.data_function import (
     declaration_for,
 )
 from orcapod.core.datagrams import Data
+from orcapod.core.executors import LocalPythonFunctionExecutor
+from orcapod.core.executors.ray import RayExecutor
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.data_function_types import snapshot_path
-from orcapod.core.result_cache import COMMON_RESULT_COLUMNS
+from orcapod.core.result_cache import COMMON_RESULT_COLUMNS, RESULT_TOKEN_COLUMN
 from orcapod.core.sources import DictSource
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
@@ -118,7 +120,7 @@ def _expected_result_columns(
         ),
         *((f.name, str(f.type), f.nullable) for f in output_types),
         *(
-            (f"{constants.SOURCE_PREFIX}{f.name}", "large_string", True)
+            entry(f"{constants.SOURCE_PREFIX}{f.name}", RESULT_TOKEN_COLUMN)
             for f in output_types
         ),
         entry(constants.POD_TIMESTAMP, common[constants.POD_TIMESTAMP]),
@@ -146,6 +148,18 @@ def test_the_python_function_type_is_v1_rev1() -> None:
     assert set(DECLARATIONS) == {"python.function.v1"}
     with pytest.raises(ValueError, match="python.function.v0"):
         declaration_for("python.function.v0")
+
+
+def test_the_declared_executor_type_meaning_lists_the_stored_values() -> None:
+    column = next(c for c in PYTHON_FUNCTION.execution if c.name == "executor_type")
+    declared_values = column.meaning.split("(", 1)[1].removesuffix(")").split(", ")
+    # Reading the identifier does not require initializing a Ray executor.
+    ray_executor = RayExecutor.__new__(RayExecutor)
+    assert set(declared_values) == {
+        LocalPythonFunctionExecutor().executor_type_id,
+        ray_executor.executor_type_id,
+        "none",
+    }
 
 
 @pytest.mark.parametrize("name", list(FUNCTIONS))
@@ -472,7 +486,7 @@ def test_the_reference_page_lists_the_declared_record() -> None:
 def test_the_reference_page_lists_the_common_columns() -> None:
     rows = _page_rows("## The common columns, `rdb_v1`", 4)
     fixed = {row[0]: row for row in rows}
-    for column in COMMON_RESULT_COLUMNS:
+    for column in (*COMMON_RESULT_COLUMNS, RESULT_TOKEN_COLUMN):
         row = fixed[column.name]
         assert row[1] == column.arrow_type
         assert (row[2] == "yes") == column.nullable

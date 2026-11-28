@@ -81,6 +81,9 @@ print(job.nodes["fahrenheit"].as_table().sort_by("experiment").to_pylist())
 # [{'experiment': 'exp_001', 'temp_fahrenheit': 68.9}, {'experiment': 'exp_002', 'temp_fahrenheit': 72.14}]
 ```
 
+A function pod drops unused data columns by default. Pass `strict_columns=True` to reject
+them.
+
 Add a row and run a new job over the same database. The two stored results are found again
 by their input values, and only the new row is computed:
 
@@ -121,7 +124,7 @@ Orcapod is before version 1.0. In the development version (0.4.0 is next):
   stored results again, so a hash value released in 0.4.0 will not change in a later release
   of the same data context; CI checks this. Until 0.4.0 a v1 hash may still change, only by
   an approved and explained change (0.3.0, which first shipped v1, was withdrawn). This
-  does not cover a provisional operator (such as `PolarsFilter` and `Filter`): its identity, and every hash
+  does not cover a provisional operator (such as `Filter` and `GroupBy`): its identity, and every hash
   downstream of it, may still change in a later release of v1. See
   [Golden hashes](https://github.com/metamorphic-labs/orcapod-python/blob/main/docs/reference/golden-hashes.md)
   and

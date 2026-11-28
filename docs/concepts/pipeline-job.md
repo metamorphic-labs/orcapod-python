@@ -111,6 +111,17 @@ Three more things a job node offers:
   the node has run in this process, to use as the input of another pipeline.
 - **`upstreams`** and **`label`** let you walk the pipeline backwards.
 
+As a stopgap pending ITL-1559, a job cannot absorb steps from another job by
+capturing compiled nodes or other streams that depend on the other job's
+bindable source slots (`SourceJobNode`). The same restriction applies to
+standalone `SourceJobNode` objects, even when unbound. Pass the source itself to
+record a new chain, or use `node.as_source()` to read the stored results of an
+earlier job. A job can pass its own slots directly into new steps while their
+original bindings are in place. The ITL-1559 stopgap refuses streams built
+outside the job over one of its own slots. Build the step from the slot inside
+the job, or pass the source itself. A schema-only `SourceNode` declares an
+independent slot for each job.
+
 ## The database
 
 Any Orcapod database can hold a job's results. Two are used most:
@@ -243,8 +254,10 @@ A non-null column is created `NOT NULL` and reads back non-null. SQLite refuses 
 `double` column holding a NaN or `-0.0`, which it would read back as NULL and `0.0`. Any
 other type (lists,
 structs, dates or timestamps on SQLite, narrower integers and floats, logical types) is
-refused. PostgreSQL also refuses a column name or a table name longer than
-63 bytes, which it would truncate (`UnstorableTableNameError` for a table). A database on
+refused. PostgreSQL also refuses column names and explicit table identifiers longer than
+63 bytes, which it would truncate (`UnstorableTableNameError` for a table).
+SQLite and PostgreSQL stores generate table names within 63 bytes from the node's
+path, using a readable hint and a digest of the full path. A database on
 `SpiralDBConnector` refuses every write for now (`SpiralDBWriteNotSupportedError`): Orcapod
 reads SpiralDB only. The full list,
 type by type, is [Data types per database](../reference/database-types.md).
@@ -265,11 +278,10 @@ is attached to them, before anything runs:
 An operator cache or cached source on a SQL connector is also refused when it is written, before
 anything is stored, if one of its own columns has a type or name the connector does not store. On
 PostgreSQL that is every operator cache with caching on: its system-tag column names
-(`_tag_source_id::` and a 64-character hash) are longer than 63 bytes.
-A table's name is its Orcapod path joined by `__`, and every node table and cached source path
-holds a 64-character hash, so on PostgreSQL only tables you write through `ConnectorArrowDatabase`
-yourself under short paths fit; reading an existing table with `PostgreSQLTableSource` is
-unaffected. Use
+(`_tag_source_id::` and a 64-character hash) are longer than 63 bytes. Connector store table names
+use a readable path hint and a digest of the full path, so long paths fit the SQLite and PostgreSQL
+table-name limits. These generated names do not change the separate column-name restrictions.
+Reading an existing table with `PostgreSQLTableSource` is unaffected. Use
 `InMemoryArrowDatabase` or `DeltaTableDatabase` for such jobs. Storing these columns on
 connector databases is planned for a later release.
 
@@ -370,6 +382,31 @@ tag_schema=Schema({...}), data_schema=Schema({...}))`) means one Arrow type per 
 (`int` is `int64`, `datetime` is `timestamp[us, tz=UTC]`); to accept other widths, units or
 zones, declare the slot with Arrow schemas (`tag_schema=pa.schema([...])`). Binding a source
 never changes a node's schema or where its results are stored.
+
+A binding must be independent of every bindable source slot and every node
+of its own job, including dependencies reached through operators,
+`node.as_source()`, or other source wrappers. As a stopgap pending ITL-1559,
+Orcapod checks this when binding, when reading the slot directly, and before
+each job or node run, including a load-only run. This also protects the schema
+and hash lookups needed to construct an `as_source()` result. Pass the
+underlying source, or use another job's `node.as_source()` to read stored results.
+The stored-result source still uses its origin's schema and keys, so Orcapod
+checks the origin's inputs across jobs. If those inputs reach another node in
+the receiving job, the error names that node and the receiving slot. If those
+inputs form a cycle, the error names the slots in the cycle. A side-effect node
+also checks its bindings when read before its first run.
+
+```python
+from orcapod.errors import SourceSpecMismatchError
+from orcapod.operators import SelectDataColumns
+
+projection = SelectDataColumns(["weight", "height"])(job_b.nodes["mice"])
+try:
+    job_a.bind(sources={"mice": projection})
+except SourceSpecMismatchError as error:
+    print(error)
+# Binding source slot 'mice' to a source that depends on source slot 'mice' is not supported yet (ITL-1559). Pass the underlying source, or use a non-slot node's as_source() to read stored results.
+```
 
 A job made without sources has **unbound** slots. It can still be run: nodes that depend on
 an unbound source are skipped, and `job.unbound_sources` lists what is missing. Bind later

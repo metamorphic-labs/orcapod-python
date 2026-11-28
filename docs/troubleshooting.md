@@ -126,7 +126,7 @@ the message names the first offending column:
   `pa.table(...)` without a schema has nullable columns.
 - `column 'q' is not a parameter of the function`: the stream has a column the function
   does not take. `pod(stream)` drops such columns for you (it adds a `SelectDataColumns`
-  step), so you see this only from `pod.process(stream)`, from `pod(stream, strict=True)`,
+  step), so you see this only from `pod.process(stream)`, from `pod(stream, strict_columns=True)`,
   or when **no** column of the stream is a parameter.
 
 **Fix.** For a missing column, rename with `stream.map_data({"old": "new"})`. For a type
@@ -152,14 +152,16 @@ are *list-valued tag columns*, the stream came from `batch`; group before batchi
 
 ### `ValueError: Cannot hash the Polars expression '...' for an Orcapod identity`
 
-**Cause.** A `polars_filter` predicate calls a Python function (`map_elements`,
+**Cause.** A `polars_filter` predicate (`polars_filter` is not recommended, see the fix) calls a Python function (`map_elements`,
 `map_batches`) or uses another expression Orcapod cannot identify. The message lists what it
 can. Ordinary comparisons such as `pl.col("x") > 1` work everywhere.
 
 **Fix.** Use `filter` (`stream.filter(column=value)`, `stream.filter(col("x") > 1)`), which
 takes equalities, comparisons, `is_in`, `between` and null tests and needs no Polars
 expression, or compute a boolean column in a function pod and filter on it. See
-[Filter](concepts/operators.md#filter) and [PolarsFilter](concepts/operators.md#polarsfilter).
+[Filter](concepts/operators.md#filter). `polars_filter` is not recommended: it can change
+the values it passes through, and warns every time one is built; see the warning in
+[PolarsFilter](concepts/operators.md#polarsfilter).
 
 ### `AttributeError: 'PipelineJob' has no attribute 'show_graph'. Available node labels: [...]`
 

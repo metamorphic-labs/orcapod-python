@@ -62,9 +62,8 @@ How a kernel stays equal to the sync path:
   position, field flags, merged source info, system-tag value sorting, merged lists),
   with the sync path's helpers. Each of them works row by row, so applying them per
   batch of pairs gives the sync rows.
-- **Field flags.** Source-info fields are always nullable. The input layouts open
-  system tags to nullable where needed to admit batches. Join's sorted system tags
-  keep their declared nullability when the kernel emits them.
+- **Field flags.** Source-info fields are always nullable. Each kernel keeps the
+  declared system-tag nullability using the sync operator's rules.
 
 A kernel holds only what can still match: a side's rows are dropped when the other side
 closes (nothing can arrive to match them), and an arriving row is not kept once the
@@ -77,7 +76,7 @@ except those the sync path still merges before it (``StreamingJoin._close``).
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any, ClassVar
 
 import numpy as np
@@ -95,12 +94,14 @@ from orcapod.core.operators.join import (
     _matched_pairs,  # pyright: ignore[reportPrivateUsage]  # Join's one rule
     _with_common_key,  # pyright: ignore[reportPrivateUsage]  # Join's one rule
     null_token_list_error,
+    repeated_system_tag_suffixes,
 )
 from orcapod.core.operators.base import require_shared_arrow_type
-from orcapod.core.operators.key_nullability import key_nullable
 from orcapod.core.operators.merge_join import (
     MergeJoin,
     _merged_list,  # pyright: ignore[reportPrivateUsage]  # MergeJoin's one rule
+    _output_nullability,  # pyright: ignore[reportPrivateUsage]  # MergeJoin's one rule
+    _output_schema,  # pyright: ignore[reportPrivateUsage]  # MergeJoin's one rule
     _output_types,  # pyright: ignore[reportPrivateUsage]  # MergeJoin's one rule
 )
 from orcapod.core.operators.rejoin import (
@@ -129,20 +130,8 @@ TRANSPORT_COLUMNS: dict[str, bool] = {"source": True, "system_tags": True}
 _ROW = ("__streaming_left_row", "__streaming_right_row")
 
 
-def _nullable_system_tags(schema: pa.Schema) -> pa.Schema:
-    """Make system-tag fields nullable for kernels that settle them by values."""
-    return pa.schema(
-        [
-            field.with_nullable(True)
-            if field.name.startswith(constants.SYSTEM_TAG_PREFIX)
-            else field
-            for field in schema
-        ]
-    )
-
-
 def _row_built_zero_rows(
-    stream: StreamProtocol, *, keep_system_tag_flags: bool = False
+    stream: StreamProtocol, *, strip_system_tag_metadata: bool = False
 ) -> tuple[StreamProtocol, bool]:
     """``stream`` with no rows, as an input rebuilt from rows of it reads.
 
@@ -151,7 +140,7 @@ def _row_built_zero_rows(
 
     Args:
         stream: An input stream (its description).
-        keep_system_tag_flags: Use the input's declared system-tag nullability.
+        strip_system_tag_metadata: Use the row-built fields of a tied Join input.
 
     Returns:
         The zero-row stream in the row-built form, and whether its Arrow types differ
@@ -162,9 +151,9 @@ def _row_built_zero_rows(
     zero = pod._materialize_upstream([], stream)  # pyright: ignore[reportPrivateUsage]  # the operators' one form of an input
     table = zero.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
     row_built = row_built_columns(table, stream.keys()).replace_schema_metadata(None)
-    if not keep_system_tag_flags:
+    if strip_system_tag_metadata:
         fields = [
-            field.with_nullable(False)
+            field.remove_metadata()
             if field.name.startswith(constants.SYSTEM_TAG_PREFIX)
             else field
             for field in row_built.schema
@@ -417,10 +406,13 @@ class StreamingJoinKernel(ABC):
 
     # How many inputs the operator takes; ``None`` for one or more.
     ARITY: ClassVar[int | None] = None
-    KEEP_SYSTEM_TAG_FLAGS: ClassVar[bool] = False
 
     def __init__(
-        self, operator: StaticOutputOperatorPod, inputs: Sequence[StreamProtocol]
+        self,
+        operator: StaticOutputOperatorPod,
+        inputs: Sequence[StreamProtocol],
+        *,
+        strip_system_tag_metadata: Collection[int] = (),
     ) -> None:
         if not inputs or (self.ARITY is not None and len(inputs) != self.ARITY):
             raise ValueError(
@@ -434,19 +426,16 @@ class StreamingJoinKernel(ABC):
         # form), and whether that differs from how it reads the input with none.
         built = [
             _row_built_zero_rows(
-                stream, keep_system_tag_flags=self.KEEP_SYSTEM_TAG_FLAGS
+                stream, strip_system_tag_metadata=index in strip_system_tag_metadata
             )
-            for stream in self.inputs
+            for index, stream in enumerate(self.inputs)
         ]
         self._zero_rows: tuple[StreamProtocol, ...] = tuple(z for z, _ in built)
         self._null_typed: tuple[bool, ...] = tuple(d for _, d in built)
-        # The schema of every batch of an input, in its row-built layout.
+        # Every batch uses its input's declared fields in the row-built layout.
         self._layouts: tuple[pa.Schema, ...] = tuple(
-            schema if self.KEEP_SYSTEM_TAG_FLAGS else _nullable_system_tags(schema)
-            for schema in (
-                stream.as_table(columns=TRANSPORT_COLUMNS).schema
-                for stream in self._zero_rows
-            )
+            stream.as_table(columns=TRANSPORT_COLUMNS).schema
+            for stream in self._zero_rows
         )
         self._closed: list[bool] = [False] * len(self.inputs)
         self._received: list[bool] = [False] * len(self.inputs)
@@ -601,7 +590,8 @@ class StreamingJoinKernel(ABC):
         The schema is the input's row-built form (``null`` columns as ``large_string``,
         ITL-1319), with nullable source-info fields and system-tag flags from the
         input layout. A batch with no rows may also carry a column in the type of the
-        input's zero-row form (``null``): it holds no value.
+        input's zero-row form (``null``). A token field can use that exception only
+        when the stream declares that token field as ``null``.
         """
         layout = self._layouts[input_index]
         # Tokens that cannot make one table with the input's earlier batches are
@@ -624,7 +614,13 @@ class StreamingJoinKernel(ABC):
             ):
                 continue
             if not table.num_rows and pa.types.is_null(actual.type):
-                continue
+                if not field.name.startswith(constants.SOURCE_PREFIX):
+                    continue
+                declared = self.inputs[input_index].arrow_schema()
+                if field.name in declared.names and pa.types.is_null(
+                    declared.field(field.name).type
+                ):
+                    continue
             # A source-info column is held to its stream's type like any other
             # column: the pipeline determines it, and a batch never brings its own
             # (ITL-1491).
@@ -670,9 +666,8 @@ class StreamingJoinKernel(ABC):
 
     def _suffix(self, input_index: int, position: int) -> str:
         """What an input's system-tag column names gain: ``{pipeline hash}:{position}``."""
-        n_char = self.operator.orcapod_config.hashing.system_tag_n_char
         pipeline_hash = self.inputs[input_index].pipeline_hash()
-        return f"{pipeline_hash.to_hex(n_char)}:{position}"
+        return f"{pipeline_hash.to_hex()}:{position}"
 
 
 class StreamingJoin(StreamingJoinKernel):
@@ -690,14 +685,21 @@ class StreamingJoin(StreamingJoinKernel):
         inputs: Its input streams, in call order.
     """
 
-    KEEP_SYSTEM_TAG_FLAGS: ClassVar[bool] = True
-
     def __init__(self, operator: Join, inputs: Sequence[StreamProtocol]) -> None:
-        super().__init__(operator, inputs)
-        self._join = operator
-        order = sorted(
-            range(len(inputs)), key=lambda i: inputs[i].pipeline_hash().to_hex()
+        hashes = [stream.pipeline_hash() for stream in inputs]
+        suffixes = operator._compute_system_tag_suffixes(hashes)  # pyright: ignore[reportPrivateUsage]  # Join's naming rule
+        repeated = repeated_system_tag_suffixes(suffixes)
+        super().__init__(
+            operator,
+            inputs,
+            strip_system_tag_metadata={
+                i
+                for i, suffix in enumerate(suffixes)
+                if constants.BLOCK_SEPARATOR + suffix in repeated
+            },
         )
+        self._join = operator
+        order = sorted(range(len(inputs)), key=lambda i: hashes[i].to_hex())
         self._position = {index: position for position, index in enumerate(order)}
         self._renames: dict[int, dict[str, str]] = {}
         self._links: list[_BinaryLink] = []
@@ -873,9 +875,6 @@ class StreamingMergeJoin(StreamingJoinKernel):
             if f"{constants.SOURCE_PREFIX}{name}" in right_names
         }
         self._colliding = (set(left_data) & set(right_data)) - merged
-        self._captured = (
-            set(left_tags) | set(left_data) | set(right_tags) | set(right_data)
-        )
         # The left input's converter, as the sync path takes it.
         self._type_converter = StaticOutputOperatorPod._upstream_context(  # pyright: ignore[reportPrivateUsage]  # the operators' one rule
             left
@@ -944,24 +943,9 @@ class StreamingMergeJoin(StreamingJoinKernel):
             {f.name: f.type for f in left_schema},
             {f.name: f.type for f in right_schema},
         )
-        left_nullable = {
-            f.name: f.nullable for f in left_schema if f.name in self._captured
-        }
-        right_nullable = {
-            f.name: f.nullable for f in right_schema if f.name in self._captured
-        }
-        output_nullable = {**right_nullable, **left_nullable}
-        for name in self._shared_tags:
-            output_nullable[name] = key_nullable(
-                left_nullable[name], right_nullable[name]
-            )
-        for name in self._colliding:
-            output_nullable[name] = False
-        # The system tags the sync path does not capture are nullable in a batch.
-        for schema in (right_schema, left_schema):
-            for field in schema:
-                if field.name.startswith(constants.SYSTEM_TAG_PREFIX):
-                    output_nullable.setdefault(field.name, True)
+        output_nullable = _output_nullability(
+            left_schema, right_schema, self._shared_tags, self._colliding
+        )
         left_names = set(left_schema.names)
         suffixed = (set(right_schema.names) & left_names) - self._shared_tags
         for left_name, right_name in self._rename.items():
@@ -1002,13 +986,11 @@ class StreamingMergeJoin(StreamingJoinKernel):
                 joined = joined.add_column(index, base_name, column_data)
             else:
                 joined = joined.drop_columns([suffixed_name])
-        schema = pa.schema(
-            [
-                arrow_utils.source_info_field(name, output_types[name])
-                if name.startswith(constants.SOURCE_PREFIX)
-                else pa.field(name, output_types[name], nullable=output_nullable[name])
-                for name in joined.column_names
-            ]
+        schema = _output_schema(
+            joined.column_names,
+            output_types,
+            output_nullable,
+            (right_schema, left_schema),
         )
         return pa.Table.from_arrays(
             [

@@ -37,7 +37,12 @@ from orcapod.core.streams.view import (
     StreamView,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
-from orcapod.errors import OrcapodDatabaseError, TypeIdentityError
+from orcapod.errors import (
+    InconsistentSourceError,
+    InputValidationError,
+    OrcapodDatabaseError,
+    TypeIdentityError,
+)
 from orcapod.utils.database_errors import keep_database_error, note_callback_failure
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
@@ -303,7 +308,7 @@ class _FunctionPodBase(TraceableBase):
             raise ValueError(
                 f"{error}. {unread} are data-tags of the input (each a tag "
                 "and a data column of one name) that the function does not read, and "
-                "the exact form, pod.process(stream) or pod(stream, strict=True), "
+                "the exact form, pod.process(stream) or pod(stream, strict_columns=True), "
                 f"hands every data column to the function: {way_out}"
             ) from error
         self._validate_output_keys(tag_schema.keys())
@@ -768,7 +773,7 @@ class _FunctionPodBase(TraceableBase):
         self,
         *streams: StreamProtocol,
         label: str | None = None,
-        strict: bool = False,
+        strict_columns: bool = False,
     ) -> StreamProtocol:
         """Apply the pod, dropping the data columns its function does not take.
 
@@ -784,7 +789,7 @@ class _FunctionPodBase(TraceableBase):
         Args:
             *streams: Input streams to process.
             label: Optional label for tracking.
-            strict: If ``True``, an extra data column is an error, as in
+            strict_columns: If ``True``, an extra data column is an error, as in
                 ``process``. It decides only that; it is part of no identity.
 
         Returns:
@@ -792,14 +797,14 @@ class _FunctionPodBase(TraceableBase):
 
         Raises:
             ValueError: If a parameter without a default has no column, a column's
-                type is incompatible with its parameter, or (``strict=True``) the
+                type is incompatible with its parameter, or (``strict_columns=True``) the
                 input carries a data column that is not a parameter.
         """
         logger.debug("Invoking pod %s on streams through __call__: %s", self, streams)
         # A function that accepts arbitrary keywords takes every column, so
         # nothing is unused and no select is added (developer, November 12, 2026,
         # ITL-807). No data function kind accepts them today.
-        if strict or self.data_function.accepts_arbitrary_keywords:
+        if strict_columns or self.data_function.accepts_arbitrary_keywords:
             return self.process(*streams, label=label)
 
         input_stream = self.handle_input_streams(*streams)
@@ -851,7 +856,12 @@ class _FunctionPodBase(TraceableBase):
             # The select is Orcapod's own step: the data-tags it turns into
             # plain tags are not reported (ITL-1023).
             with materialization_diagnostic_off():
-                input_stream = SelectDataColumns(columns=kept)(input_stream)
+                try:
+                    input_stream = SelectDataColumns(columns=kept)(input_stream)
+                except InconsistentSourceError as exc:
+                    raise InconsistentSourceError(
+                        f"While capturing step {label or self.label!r}: {exc}"
+                    ) from exc
         if fall_through_pod is not None and data_tags:
             return FallThroughPod(fall_through_pod, data_tags).process(
                 input_stream, label=label
@@ -976,13 +986,13 @@ class FunctionPod(_FunctionPodBase):
             input_stream=input_stream,
             label=label,
         )
-        return output_stream
+        return output_stream._mark_recorded(self.tracker_manager)
 
     def __call__(
         self,
         *streams: StreamProtocol,
         label: str | None = None,
-        strict: bool = False,
+        strict_columns: bool = False,
     ) -> FunctionPodStream:
         """Apply the pod, dropping the data columns its function does not take.
 
@@ -992,13 +1002,14 @@ class FunctionPod(_FunctionPodBase):
         Args:
             *streams: Input streams to process.
             label: Optional label for tracking.
-            strict: If ``True``, an extra data column is an error, as in ``process``.
+            strict_columns: If ``True``, an extra data column is an error, as in ``process``.
 
         Returns:
             A ``FunctionPodStream`` wrapping the computation.
         """
         return cast(
-            FunctionPodStream, super().__call__(*streams, label=label, strict=strict)
+            FunctionPodStream,
+            super().__call__(*streams, label=label, strict_columns=strict_columns),
         )
 
     def to_config(self) -> dict[str, Any]:
@@ -1144,26 +1155,40 @@ def _token_rows(rows: "Sequence[pa.Table]") -> pa.Table:
     Returns:
         The table of every row's source-info columns, in first-seen column order,
         every field nullable.
+
+    Raises:
+        InputValidationError: If any two rows declare different types for a token,
+            including the metadata or nullability of any nested item field.
     """
     types: dict[str, pa.DataType] = {}
     for row in rows:
         for field in row.schema:
-            _ = types.setdefault(field.name, field.type)
-    schema = pa.schema([pa.field(name, kind) for name, kind in types.items()])
-    return pa.concat_tables(
-        [
+            expected = types.setdefault(field.name, field.type)
+            if not expected.equals(field.type, check_metadata=True):
+                raise InputValidationError(
+                    f"Function output rows disagree on token {field.name!r}: "
+                    f"{arrow_utils.describe_arrow_type(expected)} vs "
+                    f"{arrow_utils.describe_arrow_type(field.type)}."
+                )
+    schema = pa.schema(
+        [arrow_utils.source_info_field(name, kind) for name, kind in types.items()]
+    )
+    tables = []
+    for row in rows:
+        if row.schema.equals(schema, check_metadata=True):
+            tables.append(row)
+            continue
+        columns = dict(zip(row.column_names, row.columns, strict=True))
+        tables.append(
             pa.Table.from_arrays(
                 [
-                    row.column(name)
-                    if name in row.column_names
-                    else pa.nulls(row.num_rows, kind)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes any type; the stubs say an extension type
+                    columns[name] if name in columns else pa.nulls(row.num_rows, kind)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes any type; the stubs say an extension type
                     for name, kind in types.items()
                 ],
                 schema=schema,
             )
-            for row in rows
-        ]
-    )
+        )
+    return pa.concat_tables(tables)
 
 
 class FunctionPodStream(StreamBase):
@@ -2247,7 +2272,7 @@ class FallThroughPod(WrappedFunctionPod):
         )
         return FunctionPodStream(
             function_pod=self, input_stream=input_stream, label=label
-        )
+        )._mark_recorded(self.tracker_manager)
 
     def process_data(
         self,

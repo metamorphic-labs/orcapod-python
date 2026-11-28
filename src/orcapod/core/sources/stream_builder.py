@@ -28,10 +28,9 @@ from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash
 from orcapod.utils import arrow_utils, schema_utils
-from orcapod.utils.schema_utils import compute_source_schema_hash
+from orcapod.utils.schema_utils import compute_schema_hash
 
 if TYPE_CHECKING:
-    from orcapod.config import OrcapodConfig
     from orcapod.contexts import DataContext
     from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
 
@@ -143,6 +142,74 @@ def require_custom_system_tags(
                 f"Custom system-tag column {name!r} has type {field.type} "
                 f"({'nullable' if field.nullable else 'non-nullable'}"
                 f"{', contains null values' if has_nulls else ''}). "
+                "Declare a non-nullable string column with no null values "
+                "and convert its values to text first."
+            )
+
+
+def declare_native_custom_system_tags(
+    table: pa.Table, names: Collection[str]
+) -> pa.Table:
+    """Declare native custom system tags as required large strings.
+
+    Args:
+        table: A table inferred from native Python values.
+        names: The columns nominated as custom system tags.
+
+    Returns:
+        The table with nominated fields declared as non-nullable large strings.
+
+    Raises:
+        InputValidationError: If a nominated column is not text or contains nulls.
+    """
+    if not names:
+        return table
+    require_custom_system_tags_values(table, names)
+    schema = pa.schema(
+        [
+            pa.field(
+                field.name,
+                pa.large_string(),
+                nullable=False,
+                metadata=field.metadata,
+            )
+            if field.name in names
+            else field
+            for field in table.schema
+        ],
+        metadata=cast(dict[bytes | str, bytes | str] | None, table.schema.metadata),
+    )
+    return table.cast(schema)
+
+
+def require_custom_system_tags_values(table: pa.Table, names: Collection[str]) -> None:
+    """Validate values and types before declaring native custom system tags.
+
+    Args:
+        table: A table inferred from native Python values.
+        names: The columns nominated as custom system tags.
+
+    Raises:
+        ValueError: If a nominated column is missing.
+        InputValidationError: If a nominated column is not text or contains nulls.
+    """
+    if missing := sorted(set(names) - set(table.column_names)):
+        raise ValueError(
+            f"system_tag_columns not found in table: {missing}. "
+            f"Available columns: {sorted(table.column_names)}"
+        )
+    for name in names:
+        field = table.schema.field(name)
+        require_system_tag_without_field_metadata(field)
+        has_nulls = table.column(name).null_count > 0
+        if has_nulls or not (
+            pa.types.is_string(field.type)
+            or pa.types.is_large_string(field.type)
+            or pa.types.is_string_view(field.type)
+        ):
+            raise InputValidationError(
+                f"Custom system-tag column {name!r} has type {field.type} "
+                f"({'contains null values' if has_nulls else 'non-text values'}). "
                 "Declare a non-nullable string column with no null values "
                 "and convert its values to text first."
             )
@@ -487,12 +554,10 @@ class SourceStreamBuilder:
 
     Args:
         data_context: Provides type_converter, semantic_hasher, arrow_hasher.
-        config: Orcapod config (controls hash character counts).
     """
 
-    def __init__(self, data_context: DataContext, config: OrcapodConfig) -> None:
+    def __init__(self, data_context: DataContext) -> None:
         self._data_context = data_context
-        self._config = config
 
     def build(
         self,
@@ -629,11 +694,10 @@ class SourceStreamBuilder:
         tag_schema = non_sys.select(list(tag_columns_tuple)).schema
         data_schema = non_sys.drop(list(tag_only_tuple)).schema
         try:
-            schema_hash = compute_source_schema_hash(
+            schema_hash = compute_schema_hash(
                 tag_schema,
                 data_schema,
                 self._data_context,
-                self._config,
             )
         except ValueError as exc:
             # A type the Arrow hasher cannot hash fails here first, at its schema

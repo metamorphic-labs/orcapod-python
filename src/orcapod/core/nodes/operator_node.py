@@ -146,10 +146,16 @@ class _InputTap:
 
     Attributes:
         rows: The kept rows, in arrival order.
+        stream: The upstream stream describing the rows.
     """
 
-    def __init__(self, reader: ReadableChannel[tuple[TagProtocol, DataProtocol]]):
+    def __init__(
+        self,
+        reader: ReadableChannel[tuple[TagProtocol, DataProtocol]],
+        stream: StreamProtocol,
+    ) -> None:
         self._reader = reader
+        self.stream = stream
         self.rows: list[tuple[TagProtocol, DataProtocol]] = []
         self._null_sources: set[str] = set()
 
@@ -178,6 +184,13 @@ class _InputTap:
     async def collect(self) -> list[tuple[TagProtocol, DataProtocol]]:
         """Drain every remaining row."""
         return [item async for item in self]
+
+
+def job_input_stream(
+    reader: ReadableChannel[tuple[TagProtocol, DataProtocol]],
+) -> StreamProtocol | None:
+    """Return the upstream description carried by an operator job's input tap."""
+    return reader.stream if type(reader) is _InputTap else None
 
 
 # ---------------------------------------------------------------------------
@@ -744,17 +757,10 @@ class OperatorNode(OperatorNodeBase):
         node._label = descriptor.get("label")
 
         # From DataContextMixin
-        from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
-
         node._data_context = contexts.resolve_saved_context(
             descriptor.get("data_context_key")
         )
-        config_dict = descriptor.get("config")
-        node._orcapod_config = (
-            OrcapodConfig.from_dict(config_dict)
-            if config_dict is not None
-            else DEFAULT_CONFIG
-        )
+        node._orcapod_config = OrcapodConfig.from_node_descriptor(descriptor)
 
         # From ContentIdentifiableBase
         node._content_hash_cache = {}
@@ -1136,17 +1142,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         node._label = descriptor.get("label")
 
         # From DataContextMixin
-        from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
-
         node._data_context = contexts.resolve_saved_context(
             descriptor.get("data_context_key")
         )
-        config_dict = descriptor.get("config")
-        node._orcapod_config = (
-            OrcapodConfig.from_dict(config_dict)
-            if config_dict is not None
-            else DEFAULT_CONFIG
-        )
+        node._orcapod_config = OrcapodConfig.from_node_descriptor(descriptor)
 
         # From ContentIdentifiableBase
         node._content_hash_cache = {}
@@ -1422,6 +1421,39 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         for row_context_key in row_context_keys:
             require_same_data_context(row_context_key, self.data_context_key)
         output_table = output_table.drop([constants.CONTEXT_KEY])
+
+        declared = self._typed_zero_row_table()
+        if declared is not None:
+            from orcapod.core.operators.join import Join
+
+            # On tied Join paths, the table describes the input declarations
+            # while rows infer their own provenance fields from the values.
+            row_inferred = (
+                self._operator.row_inferred_system_tags(
+                    self._input_streams, declared.column_names
+                )
+                if isinstance(self._operator, Join)
+                else frozenset()
+            )
+            expected_fields = {field.name: field for field in declared.schema}
+            actual_fields = {field.name: field for field in output_table.schema}
+            for name in sorted(expected_fields.keys() | actual_fields.keys()):
+                expected = expected_fields.get(name)
+                actual = actual_fields.get(name)
+                if (
+                    expected is not None
+                    and actual is not None
+                    and (
+                        name in row_inferred
+                        or expected.equals(actual, check_metadata=True)
+                    )
+                ):
+                    continue
+                raise InputValidationError(
+                    f"OperatorJobNode {self.label!r} output field {name!r} differs "
+                    f"from its declared type, nullability or metadata. "
+                    f"Declared {expected!r}; materialized {actual!r}."
+                )
 
         # The entry id of each row (ITL-1471) is computed from the row as the stream
         # gives it, before the bookkeeping columns are added.
@@ -1956,6 +1988,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 ``load_only`` is false.
             ValueError: If this node or one it depends on caches (``LOG`` or
                 ``REPLAY``) over a restricted source (ITL-1218); nothing has run.
+            InconsistentSourceError: If distinct source objects share a content
+                hash, or sources with one ID differ in schema or key columns.
+            SourceSpecMismatchError: If a bound source now depends on a bindable slot
+                or the live inputs contain a cycle (ITL-1559).
         """
         from orcapod.pipeline.node_run import (
             check_sources,
@@ -1965,9 +2001,15 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         )
         from orcapod.pipeline.restrictions import refuse_restriction_conflicts
         from orcapod.pipeline.run_summary import warn_row_failures
+        from orcapod.pipeline.source_consistency import (
+            require_consistent_sources,
+            require_live_source_bindings,
+        )
 
         if self._loaded and not load_only:
             raise self._cannot_compute_error()
+        require_live_source_bindings([self])
+        require_consistent_sources([(f"node {self.label!r}", self)])
         # A source read under two restrictions, or a caching operator over a restricted
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
@@ -2069,7 +2111,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         operator changed since). Before a run in this process it holds none, whatever
         its cache mode and database hold (ITL-1095).
         """
-        if self._cached_output_stream is None or self.is_stale:
+        from orcapod.pipeline.source_consistency import require_live_source_bindings
+
+        if self._cached_output_stream is None:
+            require_live_source_bindings((self,))
+            return None
+        if self.is_stale:
             return None
         return self._cached_output_stream
 
@@ -2152,16 +2199,15 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
-        if self._cached_output_stream is None:
-            return self._head_without_rows(
-                config, ViewStatus.NOT_COMPUTED, note=JOB_NODE_NOT_RUN_NOTE
+        current = self._current_output()
+        if current is None:
+            note = (
+                JOB_NODE_NOT_RUN_NOTE
+                if self._cached_output_stream is None
+                else STALE_NOTE
             )
-        if self.is_stale:
-            # run() would recompute; the kept rows are not the current result.
-            return self._head_without_rows(
-                config, ViewStatus.NOT_COMPUTED, note=STALE_NOTE
-            )
-        head = head_of(self._cached_output_stream.head(n, columns=config), self)
+            return self._head_without_rows(config, ViewStatus.NOT_COMPUTED, note=note)
+        head = head_of(current.head(n, columns=config), self)
         if self._run_load_only:
             # Output of a load-only run: its input may lack rows (ITL-1095).
             return dataclasses.replace(
@@ -2395,7 +2441,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
             hashes = [s.pipeline_hash() for s in self._input_streams]
             operator = cast(StaticOutputOperatorPod, self._operator)
-            taps = [_InputTap(reader) for reader in inputs]
+            taps = [
+                _InputTap(reader, stream)
+                for reader, stream in zip(inputs, self._input_streams, strict=True)
+            ]
             try:
                 async with asyncio.TaskGroup() as tg:
                     tg.create_task(

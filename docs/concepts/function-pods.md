@@ -23,7 +23,12 @@ def compute_bmi(weight: float, height: float) -> float:
 Key points:
 
 - **`output_keys`** names the output data column(s). A single string means one output
-  column; a list of strings means the function returns multiple values. A function with
+  column. With two or more keys, Orcapod assigns returned values in key order. The
+  returned container must be an instance of the annotated container, so
+  `-> tuple[int, str]` accepts a tuple or a named tuple. Each position needs a
+  declared type, so `list[int]` cannot declare several outputs. If you supply
+  `output_schema` without a return annotation, return a tuple. A container mismatch
+  raises `OutputContainerTypeError` before any outputs are stored. A function with
   no outputs (it only reads its inputs) is annotated `-> None`, or not annotated, and
   takes no `output_keys`; its pod has no output columns. `-> None` together with
   `output_keys` raises `ValueError` when the pod is created, and a value other than
@@ -158,14 +163,14 @@ Each call that drops columns logs one message at `INFO` level (logger
 value: a misspelt column (`Height` for a parameter `height=1.0`) is dropped like any other
 unused column and the default is used, and that message is the only trace.
 
-### Exact calls: `strict=True` and `.process()`
+### Exact calls: `strict_columns=True` and `.process()`
 
-To have an extra column rejected instead of dropped, pass `strict=True`, or call
+To have an extra column rejected instead of dropped, pass `strict_columns=True`, or call
 `.process()`, which is the exact primitive and never drops a column:
 
 ```python
 try:
-    compute_bmi.pod(wide, strict=True)
+    compute_bmi.pod(wide, strict_columns=True)
 except ValueError as err:
     print(type(err).__name__)
 # ValueError
@@ -182,9 +187,9 @@ The error message names both schemas and the first column that does not fit, for
 compatible with expected input schema Schema({'weight': float, 'height': float}): column
 'age' is not a parameter of the function`.
 
-`strict` decides only whether an extra column is an error. It is not part of any hash: when
-there is nothing to drop, `pod(stream)`, `pod(stream, strict=True)` and `pod.process(stream)`
-build the same pipeline.
+`strict_columns` controls whether an extra column is an error. When there is nothing to
+drop, `pod(stream)`, `pod(stream, strict_columns=True)` and `pod.process(stream)` build
+the same pipeline and produce identical hashes.
 
 ### What is an error in every form
 
@@ -204,10 +209,11 @@ untouched.
 ## Return values must match the declared type
 
 Each value the function returns is checked against its declared output type before it is
-stored or hashed. A `float` returned for an output declared `int` is rejected; it is not
-truncated. The `OutputTypeError` names the function, the output, the declared type and the
-type of the value (never the value itself, which stays on the error's `value` attribute),
-and says what to return instead:
+stored or hashed. An explicit `output_schema` supplies the type for each output it declares.
+For any other output, the type comes from the return annotation. Returning a `float`
+for an output declared `int` raises `OutputTypeError`. The error names the function,
+the output, the declared type and the type of the value. The value itself stays on the
+error's `value` attribute. The error also says what to return instead.
 
 ```python
 from orcapod.errors import OutputTypeError
@@ -1317,7 +1323,22 @@ for tag, data in count_rows.pod(readings):
 
 ### A `None` inside a container
 
-A `None` inside a list, a set, a dict value or a class field is accepted where its type is
+In data context v1, top-level `T` and `T | None` are distinct. Inside a column, Python
+declarations produce nullable Arrow fields. For example, `list[int]` and
+`list[int | None]` produce the same Arrow type. A function with a `list[int]` parameter
+can receive a list containing `None` from a source or datagram. An explicit Arrow
+non-null item flag is preserved by the source.
+
+The declared output type constrains values at every depth. For example, a pod with
+`-> list[int]` that returns `[1, None]` raises `OutputTypeError` naming the nested
+position. If its explicit `output_schema` declares that output as `list[int | None]`,
+the pod stores the list with the missing item. A declared `set[int]` similarly rejects
+`{None}`, while `set[int | None]` accepts it. Fixed and heterogeneous tuples are
+unsupported as a single pod output. A tuple annotation can describe several separate
+outputs.
+
+When the position admits `None`, it can be stored and read in a list, a set, a dict
+value or a class field where its type is
 a scalar (`int`, `float`, `str`, `bool`, `bytes`, `datetime`, ...) or a class of your own
 (a dataclass, an `orcapod.dataclass` or a pydantic model): `list[int | None]`,
 `dict[str, float | None]`, `list[MyData | None]` and a field `x: int | None` store and read
