@@ -12,7 +12,10 @@ from typing import TYPE_CHECKING, Any
 
 from orcapod.contexts import resolve_context
 from orcapod.core.base import ContentIdentifiableBase, PipelineElementBase
-from orcapod.core.identity_chains import IdentityChainsMixin
+from orcapod.core.identity_chains import (
+    IdentityChainsMixin,
+    require_builtin_operator_identity,
+)
 
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import (
@@ -84,6 +87,8 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
 
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """Return the recorded arguments in order."""
+        if isinstance(self, OperatorInvocation):
+            require_builtin_operator_identity(self._pod)
         return self.input_streams
 
     def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
@@ -104,6 +109,8 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         This matches the identity structure of the corresponding compiled
         node, ensuring hash equality between invocation and node.
         """
+        if isinstance(self, OperatorInvocation):
+            require_builtin_operator_identity(self._pod)
         return (self._pod, self._pod.argument_symmetry(self._input_streams))
 
     def pipeline_identity_structure(self) -> Any:

@@ -47,8 +47,24 @@ def _identity_read() -> Iterator[None]:
 
 def refuse_identity_io(reason: str = "this source requires a schema") -> None:
     """Report why an identity read would need rows or a source callback."""
-    if _reading_chains.get():
+    if reading_identity_chains():
         raise ValueError(f"Pipeline identity is undefined: {reason}.")
+
+
+def reading_identity_chains() -> bool:
+    """Whether a legacy hash is being resolved for a step 1 chain."""
+    return _reading_chains.get()
+
+
+def require_builtin_operator_identity(operator: object) -> None:
+    """Refuse custom operators before resolving identity for a step 1 chain."""
+    if reading_identity_chains():
+        from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
+
+        if type(operator) not in BUILTIN_OPERATOR_TYPES:
+            raise ValueError(
+                "Pipeline identity is undefined for a custom operator in this step."
+            )
 
 
 _binding_hash_walk: ContextVar[IdentityWalk | None] = ContextVar(

@@ -225,6 +225,11 @@ class ArrowTableStream(StreamBase):
         self._cached_elements: list[tuple[TagProtocol, Data]] | None = None
         self._update_modified_time()  # set modified time to now
 
+    @property
+    def _content_hash_depends_on_bindings(self) -> bool:
+        """Raw tables have no producer or upstream bindings in their legacy hash."""
+        return self._producer is not None
+
     def identity_structure(self) -> Any:
         if self._producer is not None:
             return super().identity_structure()

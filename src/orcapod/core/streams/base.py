@@ -25,7 +25,11 @@ import pyarrow as pa
 
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
-from orcapod.core.identity_chains import IdentityChainsMixin
+from orcapod.core.identity_chains import (
+    IdentityChainsMixin,
+    reading_identity_chains,
+    require_builtin_operator_identity,
+)
 from orcapod.core.streams.record_batch_input import SOURCE_BATCH_ROWS, InputChannel
 from orcapod.core.streams.view import (
     SCHEMA_NEEDS_POLL_NOTE,
@@ -775,7 +779,14 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         self, walk: IdentityWalkProtocol
     ) -> tuple[str | None, ContentHash | None] | None:
         """A named source stands for its slot; a raw input has no slot name."""
-        if self.producer is not None or self._identity_inputs():
+        producer = self.producer
+        if producer is not None:
+            from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
+
+            if isinstance(producer, StaticOutputOperatorPod):
+                require_builtin_operator_identity(producer)
+            return None
+        if self._identity_inputs():
             return None
         from orcapod.core.sources.base import RootSource
 
@@ -799,8 +810,16 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def upstreams(self) -> tuple[StreamProtocol, ...]: ...
 
     def identity_structure(self) -> Any:
-        if self.producer is not None:
-            return (self.producer, self.producer.argument_symmetry(self.upstreams))
+        producer = self.producer
+        if producer is not None:
+            if reading_identity_chains():
+                from orcapod.core.operators.static_output_pod import (
+                    StaticOutputOperatorPod,
+                )
+
+                if isinstance(producer, StaticOutputOperatorPod):
+                    require_builtin_operator_identity(producer)
+            return (producer, producer.argument_symmetry(self.upstreams))
 
         raise NotImplementedError("StreamBase.identity_structure")
 

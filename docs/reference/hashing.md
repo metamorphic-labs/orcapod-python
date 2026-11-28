@@ -314,8 +314,10 @@ contributing slot is unbound. The chain-based content hash is available internal
 the existing hashes for graph keys and persistence. ITL-1590 tracks cases where the
 existing pipeline hash depends on source equality within a commutative input tie.
 The saved job format does not carry input symmetry yet. A loaded built-in `Index`
-uses the saved pipeline hash and passes through the chains of its single input.
-Other unavailable operators raise an error for either chain or combined hash.
+or `Pick` uses the saved pipeline hash and passes through the chains of its single
+input. Other unavailable operators raise an error for either chain or combined hash.
+Custom operators also report an undefined identity for all four new accessors in
+step 1. Legacy hashing can still call their argument symmetry method.
 The legacy pipeline and content hashes are available from the descriptor.
 
 A polling source, including one wrapped in a cache, can report its source chain,
@@ -324,15 +326,17 @@ pending polling-source structure term with the name chain without polling. Once 
 supplies the schema, the node hash combines the pipeline hash with the same name
 chain. The chain-based content hash requires the schema. Downstream identities that
 need the pipeline hash report that it is undefined until the schema is known.
-Polling source chain reads use the memoized legacy content hash when available.
+Polling source chain reads use the memoized legacy content hash when available,
+including when only the wrapped polling source has memoized it.
 If computing that hash would call the polling implementation, the identity read
 raises an undefined-identity error.
 
 A plain derived source, including one wrapped in a cache, has no source chain while
 a contributing slot of its origin is unbound. Chain accessors report an undefined
 identity when they would have to build a lazy upstream from rows or hash a raw
-Arrow stream's rows. A raw Arrow stream itself can report its node hash from its
-schema and anonymous name.
+Arrow stream's rows. A raw Arrow stream can report its node hash from its schema
+and anonymous name. Once the raw stream has memoized its legacy content hash,
+the new chains can reuse that digest.
 
 ## Hash site inventory
 

@@ -27,7 +27,7 @@ from orcapod.sources import DictSource, SourceProxy
 from orcapod.types import ContentHash
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
     from orcapod.protocols.core_protocols import ArgumentGroup
     from orcapod.protocols.hashing_protocols import (
@@ -309,6 +309,35 @@ def test_loaded_index_job_chains_survive_rebinding(tmp_path: Path) -> None:
     assert restored.node_hash() == original.node_hash()
 
 
+@pytest.mark.filterwarnings("ignore:Pick is provisional")
+def test_loaded_pick_job_chains_survive_rebinding(tmp_path: Path) -> None:
+    """The saved structure and single input suffice for a read-only Pick."""
+    source = DictSource(
+        [{"item": 1, "payload": {"count": 4}}],
+        tag_columns="item",
+        tag_only_columns=True,
+        source_id="input",
+    )
+    job = PipelineJob(name="saved_pick", database=InMemoryArrowDatabase())
+    with job:
+        _ = source.pick("payload", "count", label="answer")
+    _ = job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+    loaded = PipelineJob.load(path, database=job.database)
+    original, restored = job.nodes["answer"], loaded.nodes["answer"]
+    assert restored.producer is None
+    assert restored.pipeline_hash() == original.pipeline_hash()
+    assert restored.content_hash() == original.content_hash()
+    assert restored.source_chain() is None
+    with pytest.raises(UnboundSourceError, match="unbound.*input"):
+        _ = restored._chain_content_hash()
+    loaded.bind(sources={"input": source})
+    assert restored.source_chain() == original.source_chain()
+    assert restored.name_chain() == original.name_chain()
+    assert _hashes(restored) == _hashes(original)
+
+
 def _data_tags(name: str, reverse: bool = False) -> DictSource:
     """A source on which two inputs with identical structure can be joined."""
     tags = ["region", "item", "x", "y"]
@@ -448,7 +477,24 @@ def test_saved_job_bytes_match_main(
     assert path.read_bytes() == expected.read_bytes()
 
 
-def test_nested_symmetry_keeps_repeated_ordered_pairs() -> None:
+@pytest.fixture
+def allow_synthetic_symmetry(monkeypatch: pytest.MonkeyPatch) -> Callable[[type], None]:
+    """Exercise nested pooling with a grouping no built-in operator produces."""
+    from orcapod.core import operators
+
+    def allow(operator: type) -> None:
+        monkeypatch.setattr(
+            operators,
+            "BUILTIN_OPERATOR_TYPES",
+            operators.BUILTIN_OPERATOR_TYPES | {operator},
+        )
+
+    return allow
+
+
+def test_nested_symmetry_keeps_repeated_ordered_pairs(
+    allow_synthetic_symmetry: Callable[[type], None],
+) -> None:
     """Each ordered pair contributes to the enclosing symmetric pool."""
 
     class PairJoin(Join):
@@ -459,6 +505,7 @@ def test_nested_symmetry_keeps_repeated_ordered_pairs() -> None:
             a, b, c, d = streams
             return frozenset(((a, b), (c, d)))
 
+    allow_synthetic_symmetry(PairJoin)
     left, right = _data_tags("a"), _data_tags("b")
     result = PairJoin()(left, right, left, right)
     pair = MergeJoin()(left, right)
@@ -470,7 +517,9 @@ def test_nested_symmetry_keeps_repeated_ordered_pairs() -> None:
         assert result_chain == hasher.hash_object((group_chain, group_chain))
 
 
-def test_mixed_nested_symmetry_uses_pipeline_order() -> None:
+def test_mixed_nested_symmetry_uses_pipeline_order(
+    allow_synthetic_symmetry: Callable[[type], None],
+) -> None:
     """Canonical pipeline order puts a hash leaf before an ordered subgroup."""
 
     class MixedJoin(Join):
@@ -481,6 +530,7 @@ def test_mixed_nested_symmetry_uses_pipeline_order() -> None:
             a, b, c = streams
             return frozenset((a, (b, c)))
 
+    allow_synthetic_symmetry(MixedJoin)
     a, b, c = (_data_tags(name) for name in "abc")
     result, pair = MixedJoin()(a, b, c), MergeJoin()(b, c)
     for label, leaf_chain, pair_chain, result_chain in (
@@ -498,7 +548,9 @@ def test_mixed_nested_symmetry_uses_pipeline_order() -> None:
 
 
 @pytest.fixture
-def collapsed_nested_pair() -> tuple[StreamProtocol, StreamProtocol]:
+def collapsed_nested_pair(
+    allow_synthetic_symmetry: Callable[[type], None],
+) -> tuple[StreamProtocol, StreamProtocol]:
     """Build the review's two orderings of content-equal, differently named slots."""
     from orcapod.operators import SelectDataColumns
 
@@ -510,6 +562,7 @@ def collapsed_nested_pair() -> tuple[StreamProtocol, StreamProtocol]:
             a, b, c, d = streams
             return frozenset(((a, b), (d, c)))
 
+    allow_synthetic_symmetry(ReversedPairJoin)
     source = _data_tags("reading")
     job = PipelineJob(name="nested_pairs", database=InMemoryArrowDatabase())
     with job:
@@ -564,13 +617,6 @@ def test_permutations_in_nested_operator_trees(seed: int) -> None:
     """Every commutative permutation keeps identity; an ordered swap changes it."""
     from orcapod.core.nodes.source_node import SourceJobNode
 
-    class OrderedJoin(Join):
-        @override
-        def argument_symmetry(
-            self, streams: Collection[StreamProtocol]
-        ) -> ArgumentGroup:
-            return tuple(streams)
-
     rng = Random(seed)
     leaves: list[SourceJobNode] = []
     for index in range(6):
@@ -584,15 +630,18 @@ def test_permutations_in_nested_operator_trees(seed: int) -> None:
     def build_tree(streams: list[SourceJobNode]) -> StreamProtocol:
         if len(streams) == 1:
             return streams[0]
+        commutative = rng.choice([True, False])
         splits = sorted(
-            rng.sample(range(1, len(streams)), rng.randint(1, min(2, len(streams) - 1)))
+            rng.sample(
+                range(1, len(streams)),
+                rng.randint(1, min(2, len(streams) - 1)) if commutative else 1,
+            )
         )
         edges = [0, *splits, len(streams)]
         children = [
             build_tree(streams[start:stop]) for start, stop in zip(edges, edges[1:])
         ]
-        commutative = rng.choice([True, False])
-        operator = Join() if commutative else OrderedJoin()
+        operator = Join() if commutative else MergeJoin()
         original = operator(*children)
         hashes = (original.pipeline_hash(), *_hashes(original))
         if commutative:
@@ -699,6 +748,25 @@ def test_raw_arrow_identities_do_not_hash_rows(
             with pytest.raises(ValueError, match="undefined.*hashing Arrow rows"):
                 _ = accessor()
     assert joined.pipeline_hash()
+
+
+def test_raw_arrow_chains_reuse_warm_legacy_content_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A warmed raw leaf can contribute its digest without revisiting rows."""
+    import pyarrow as pa
+
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+
+    raw = ArrowTableStream(pa.table({"k": [1], "x": [2]}), tag_columns=["k"])
+    expected = raw.content_hash()
+
+    def unexpected_row_hash(*args: object) -> None:
+        pytest.fail("identity must reuse the warm Arrow digest")
+
+    monkeypatch.setattr(ArrowTableStream, "_identity_table", unexpected_row_hash)
+    assert raw.source_chain() == expected
+    assert raw._chain_content_hash()
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -955,28 +1023,50 @@ def test_copying_a_slot_under_a_new_name_recomputes_the_name_chain() -> None:
 
 
 def test_custom_operator_symmetry_receives_streams(tmp_path: Path) -> None:
-    """A custom operator can require concrete stream objects in its callback."""
+    """Legacy hashing and save pass concrete streams to a custom callback."""
     from orcapod.core.nodes.source_node import SourceNodeBase
 
     class StreamCheckingJoin(Join):
+        calls: int = 0
+
+        @override
         def argument_symmetry(
             self, streams: Collection[StreamProtocol]
         ) -> ArgumentGroup:
             assert all(
                 isinstance(stream, (DictSource, SourceNodeBase)) for stream in streams
             )
+            self.calls += 1
             return super().argument_symmetry(streams)
 
     left = _source("left", False)
     right = _source("right", False, right=True)
+    operator = StreamCheckingJoin()
+    plain = operator(left, right)
     job = PipelineJob(name="custom_symmetry", database=InMemoryArrowDatabase())
     with job:
-        StreamCheckingJoin()(left, right, label="joined")
-    job.run()
+        _ = operator(left, right, label="joined")
+    invocation = next(
+        inv for inv in job._invocation_lut.values() if inv.label == "joined"
+    )
+    _ = job.run()
     path = tmp_path / "job.json"
     job.save(path)
     assert path.is_file()
-    assert job.nodes["joined"].node_hash()
+    _ = left.content_hash(), right.content_hash()
+    for element in (plain, invocation, job.nodes["joined"]):
+        legacy = element.pipeline_hash()
+        before = operator.calls
+        assert element.pipeline_hash() == legacy
+        for accessor in (
+            element.node_hash,
+            element.name_chain,
+            element.source_chain,
+            element._chain_content_hash,
+        ):
+            with pytest.raises(ValueError, match="undefined.*custom operator"):
+                _ = accessor()
+        assert operator.calls == before
 
 
 def test_overlapping_identity_read_cannot_publish_stale_chain(

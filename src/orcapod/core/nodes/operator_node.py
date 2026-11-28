@@ -40,6 +40,7 @@ from orcapod.core.data_tags import (
 )
 from orcapod.channels import Channel, ChannelClosed, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
+from orcapod.core.identity_chains import require_builtin_operator_identity
 from orcapod.core.operators.static_output_pod import (
     RowBuiltFormUnavailable,
     StaticOutputOperatorPod,
@@ -298,31 +299,36 @@ class OperatorNodeBase(StreamBase):
 
     def _identity_leaf(self, walk: IdentityWalkProtocol) -> None:
         """Require the operator's grouping unless the saved unary form suffices."""
-        if self._operator is None:
-            from orcapod.core.operators.index import Index
+        if self._operator is not None:
+            require_builtin_operator_identity(self._operator)
+            return None
+        from orcapod.core.operators import Index, Pick
 
-            saved_config: object = self._descriptor.get("operator_config")
-            config = (
-                cast("dict[str, object]", saved_config)
-                if isinstance(saved_config, dict)
-                else {}
+        saved_config: object = self._descriptor.get("operator_config")
+        config = (
+            cast("dict[str, object]", saved_config)
+            if isinstance(saved_config, dict)
+            else {}
+        )
+        if (
+            self._stored_pipeline_hash is not None
+            and len(self._identity_inputs()) == 1
+            and any(
+                config.get("class_name") == operator.__name__
+                and config.get("module_path") == operator.__module__
+                for operator in (Index, Pick)
             )
-            if (
-                config.get("class_name") == Index.__name__
-                and config.get("module_path") == Index.__module__
-                and self._stored_pipeline_hash is not None
-                and len(self._identity_inputs()) == 1
-            ):
-                # Index contributes no chain terms and has exactly one input,
-                # so the saved structure and the input's chains suffice.
-                return None
-            raise ValueError(
-                "Cannot compute operator identity chains because the saved form "
-                "does not carry input symmetry yet and the operator is unavailable."
-            )
-        return None
+        ):
+            # These built-ins add no chain terms. Their saved structure and
+            # single input's chains suffice.
+            return None
+        raise ValueError(
+            "Cannot compute operator identity chains because the saved form "
+            "does not carry input symmetry yet and the operator is unavailable."
+        )
 
     def pipeline_identity_structure(self) -> Any:
+        require_builtin_operator_identity(self._operator)
         return (self._operator, self._operator.argument_symmetry(self._input_streams))
 
     # ------------------------------------------------------------------

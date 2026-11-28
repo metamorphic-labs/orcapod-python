@@ -12,6 +12,7 @@ from typing_extensions import override
 from orcapod import contexts
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.config import OrcapodConfig
+from orcapod.core.identity_chains import reading_identity_chains
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import require_supported_nullable_types
@@ -267,6 +268,24 @@ class CachedSource(RootSource):
 
     def identity_structure(self) -> Any:
         return self._source.identity_structure()
+
+    @override
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Reuse a polling delegate's preimage digest during a chain read."""
+        if type(self) is CachedSource and reading_identity_chains():
+            from orcapod.core.sources.polling_source import PollingSource
+
+            if hasher is None:
+                hasher = self.data_context.semantic_hasher
+            source = self._source
+            while type(source) is CachedSource:
+                source = source._source
+            if type(source) is PollingSource:
+                cached = source._content_hash_cache.get(hasher.hasher_id)
+                if cached is not None:
+                    source._note_provisional_identity_use()
+                    return cached
+        return super().content_hash(hasher)
 
     @property
     def source_id(self) -> str:

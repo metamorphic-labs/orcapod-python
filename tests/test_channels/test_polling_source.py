@@ -1858,6 +1858,35 @@ def test_polling_chain_reads_do_not_call_user_code(
         assert stream._chain_content_hash()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_cached_polling_chains_reuse_warm_delegate_hash(
+    monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    """A new cache around a warm polling source can reuse its source digest."""
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.sources import CachedSource
+
+    impl = FakeDynamicSource(
+        batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
+    )
+    source = PollingSource(
+        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+    )
+    expected = source.content_hash()
+    database = InMemoryArrowDatabase()
+    cached = CachedSource(source, database)
+    if nested:
+        cached = CachedSource(cached, database)
+
+    def unexpected_callback(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a new identity read called the polling implementation")
+
+    for method in ("identity", "schema", "poll", "fetch"):
+        monkeypatch.setattr(impl, method, unexpected_callback)
+    assert cached.source_chain() == expected
+    assert cached._chain_content_hash() == source._chain_content_hash()
+
+
 def test_polling_leaf_chains_are_available_before_schema(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

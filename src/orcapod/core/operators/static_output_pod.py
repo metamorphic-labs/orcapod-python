@@ -36,7 +36,10 @@ from orcapod.core.data_tags import (
     stream_data_tags,
 )
 from orcapod.core.function_pod import FunctionPodStream
-from orcapod.core.identity_chains import refuse_identity_io
+from orcapod.core.identity_chains import (
+    refuse_identity_io,
+    require_builtin_operator_identity,
+)
 from orcapod.core.operators.provisional import (
     provisional_operator_name,
     warn_provisional_operator,
@@ -1903,6 +1906,7 @@ class DynamicPodStream(StreamBase):
         return super().pipeline_hash(hasher)
 
     def identity_structure(self) -> Any:
+        require_builtin_operator_identity(self._pod)
         self._pod._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
         structure = (self._pod,)
         if self._upstreams:
@@ -1910,6 +1914,7 @@ class DynamicPodStream(StreamBase):
         return structure
 
     def pipeline_identity_structure(self) -> Any:
+        require_builtin_operator_identity(self._pod)
         self._pod._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
         structure = (self._pod,)
         if self._upstreams:
