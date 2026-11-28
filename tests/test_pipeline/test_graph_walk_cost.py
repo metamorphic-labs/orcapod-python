@@ -615,8 +615,11 @@ class TestMemoInvalidation:
         with pytest.raises(ValueError, match="'renamed'") as error:
             node.upstreams = (other,)
 
+        columns = {"system_tags": True}
         for original, replacement in zip(
-            upstreams[0].output_schema(), other.output_schema()
+            upstreams[0].output_schema(columns=columns),
+            other.output_schema(columns=columns),
+            strict=True,
         ):
             assert repr(original) in str(error.value)
             assert repr(replacement) in str(error.value)
@@ -643,10 +646,10 @@ class TestMemoInvalidation:
         assert node.upstreams[0] is before
         assert node.output_schema()[0]["id"] is int
 
-    def test_rewiring_refuses_a_different_arrow_type_for_the_same_python_type(
+    def test_rewiring_refuses_changed_system_tag_names_from_arrow_types(
         self,
     ) -> None:
-        """A change of integer width is also a change of input schema."""
+        """A source's Arrow width can change the names in its declared tag schema."""
         node = _rename_job().nodes["renamed"]
         assert isinstance(node, OperatorJobNode)
         before = node.upstreams
@@ -664,8 +667,12 @@ class TestMemoInvalidation:
             tag_only_columns=True,
         )
         assert other.output_schema() == before[0].output_schema()
+        columns = {"system_tags": True}
+        assert other.output_schema(columns=columns) != before[0].output_schema(
+            columns=columns
+        )
 
-        with pytest.raises(ValueError, match=r"(?s)'renamed'.*int64.*int32"):
+        with pytest.raises(ValueError, match=r"'renamed'.*system-tag"):
             node.upstreams = (other,)
 
         assert node.upstreams is before

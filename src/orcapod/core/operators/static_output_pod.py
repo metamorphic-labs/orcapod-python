@@ -41,6 +41,7 @@ from orcapod.core.operators.provisional import (
     warn_provisional_operator,
 )
 from orcapod.utils.provisional import note_provisional_use, provisional_class_name
+from orcapod.core.schema_read import require_schema_work_allowed
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -1580,6 +1581,7 @@ class RowsOnRead:
     def built(self) -> StreamProtocol:
         """The stream, built from the rows on the first call (``main``'s row path)."""
         if self._stream is None:
+            require_schema_work_allowed()
             self._stream = StaticOutputOperatorPod._materialize_upstream(
                 self._rows, self._node
             )

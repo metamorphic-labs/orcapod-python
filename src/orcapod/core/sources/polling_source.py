@@ -22,6 +22,7 @@ import polars as pl
 import pyarrow as pa
 from typing_extensions import override
 
+from orcapod.core.schema_read import require_schema_work_allowed
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.logical_types.canonical_form import declaration_form_schema
@@ -767,6 +768,7 @@ class PollingSource(RootSource, Generic[T]):
 
         Safe to call concurrently with ``async_iter_data``.
         """
+        require_schema_work_allowed()
         with self._state_lock:
             cursor_snapshot = self._cursor
 

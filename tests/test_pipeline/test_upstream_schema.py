@@ -13,7 +13,7 @@ from orcapod.core.nodes import (
     OperatorJobNode,
     OperatorNode,
 )
-from orcapod.core.operators import Index, Join, MapData
+from orcapod.core.operators import Index, Join, MapData, MergeJoin
 from orcapod.core.sources import DictSource, PollingSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
@@ -168,7 +168,7 @@ def test_function_rewiring_arity_error_includes_node_and_schemas(
 
 @pytest.mark.parametrize("wrong_arity", [False, True])
 def test_rewiring_loaded_function_blueprint(tmp_path: Path, wrong_arity: bool) -> None:
-    """A loaded function with a missing live input still accepts one upstream."""
+    """A loaded function accepts one upstream on every assignment, as on main."""
     source = DictSource(
         [{"id": 1, "group": "a", "x": 2, "y": 5}],
         tag_columns=["id", "group"],
@@ -189,17 +189,23 @@ def test_rewiring_loaded_function_blueprint(tmp_path: Path, wrong_arity: bool) -
     )
 
     if wrong_arity:
-        with pytest.raises(ValueError, match="different upstream count") as error:
+        with pytest.raises(ValueError, match="FunctionPod can only have one upstream"):
             node.upstreams = ()
-        assert "unavailable" in str(error.value)
         assert node.upstreams == original
     else:
         node.upstreams = (source,)
         assert node.upstreams[0] is source
+        different = DictSource(
+            [{"id": 1, "group": "a", "x": "two", "y": 5}],
+            tag_columns=["id", "group"],
+            tag_only_columns=True,
+        )
+        node.upstreams = (different,)
+        assert node.upstreams[0] is different
 
 
 def test_rewiring_loaded_operator_blueprint(tmp_path: Path) -> None:
-    """A loaded Index can take the predecessor serialized with its blueprint."""
+    """A loaded Index accepts both initial and subsequent assignments as on main."""
     source = DictSource(
         [{"id": 1, "group": "a", "x": [2], "y": 5}],
         tag_columns=["id", "group"],
@@ -220,6 +226,16 @@ def test_rewiring_loaded_operator_blueprint(tmp_path: Path) -> None:
     node.upstreams = (predecessor,)
 
     assert node.upstreams[0] is predecessor
+    assert node.output_schema() == schema
+    different = DictSource(
+        [{"id": 1, "group": "a", "x": [2], "y": "five"}],
+        tag_columns=["id", "group"],
+        tag_only_columns=True,
+    )
+
+    node.upstreams = (different,)
+
+    assert node.upstreams[0] is different
     assert node.output_schema() == schema
 
 
@@ -258,30 +274,28 @@ def test_rewiring_raw_stream_ignores_data_meta(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_rewiring_refuses_system_tag_arrow_width(reverse: bool) -> None:
-    """Equal Python hints can conceal a change to a system-tag Arrow field."""
+def test_rewiring_accepts_undeclared_system_tag_arrow_width(reverse: bool) -> None:
+    """The declared schema does not expose a system-tag field's Arrow width."""
     before = _raw(4, reverse, system_type=pa.int32())
     after = _raw(14, not reverse, system_type=pa.int64())
     assert before.output_schema(columns=_SYSTEM_TAGS) == after.output_schema(
         columns=_SYSTEM_TAGS
     )
     node = OperatorJobNode(MapData({"x": "xx", "y": "yy"}), (before,), label="step")
-    original = node.upstreams
-    schema = node.output_schema(columns=_SYSTEM_TAGS)
-    identity = node.node_identity_path
-
-    with pytest.raises(ValueError, match=r"(?s)'step'.*system-tag.*int32.*int64"):
-        node.upstreams = (after,)
-
-    assert node.upstreams is original
-    assert node.output_schema(columns=_SYSTEM_TAGS) is schema
-    assert node.node_identity_path == identity
     assert (
         before.as_table(columns=_SYSTEM_TAGS).schema.field("_tag_custom_id").type
         == pa.int32()
     )
-    node.run()
-    assert node.as_table().column("xx").to_pylist() == [4]
+    assert (
+        after.as_table(columns=_SYSTEM_TAGS).schema.field("_tag_custom_id").type
+        == pa.int64()
+    )
+
+    node.upstreams = (after,)
+
+    assert node.upstreams[0] is after
+    _ = node.run()
+    assert node.as_table().column("xx").to_pylist() == [14]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -470,7 +484,7 @@ def test_refused_multi_input_rewire_preserves_job_output(
     pipeline_hash = downstream.pipeline_hash()
     path = downstream.node_identity_path
 
-    with pytest.raises(ValueError, match=r"'join'.*upstream 1"):
+    with pytest.raises(ValueError, match=r"'join'.*different schema multiset"):
         node.upstreams = (first_replacement, upstreams[0])
 
     assert node.upstreams is upstreams
@@ -504,3 +518,111 @@ def test_rewiring_refuses_a_different_input_count() -> None:
         node.upstreams = sources
 
     assert node.upstreams is original
+
+
+def test_rewiring_join_accepts_permuted_filter_replacement() -> None:
+    """A same-schema Filter can replace either position of a permuted Join."""
+    left = DictSource(
+        [{"id": 1, "group": "a", "x": 1, "y": 2}],
+        tag_columns=["id", "group"],
+        tag_only_columns=True,
+    )
+    right = DictSource(
+        [{"id": 1, "group": "a", "q": 3, "z": 4}],
+        tag_columns=["id", "group"],
+        tag_only_columns=True,
+    )
+    job = PipelineJob(name="filter")
+    with job:
+        _ = left.filter(id=1, label="filtered")
+    filtered = job.nodes["filtered"]
+    assert isinstance(filtered, OperatorJobNode)
+    assert left.output_schema(columns=_SYSTEM_TAGS) == filtered.output_schema(
+        columns=_SYSTEM_TAGS
+    )
+
+    schemas: list[tuple[Schema, Schema]] = []
+    rows: list[list[dict[str, object]]] = []
+    for replacements in ((filtered, right), (right, filtered)):
+        node = OperatorJobNode(
+            Join(),
+            (left, right),
+            label="join",
+            pipeline_database=InMemoryArrowDatabase(),
+            cache_mode=CacheMode.LOG,
+        )
+        node.upstreams = replacements
+        _ = node.run()
+        schemas.append(node.output_schema(columns=_SYSTEM_TAGS))
+        rows.append(node.as_table().to_pylist())
+
+    assert schemas[0] == schemas[1]
+    assert (
+        rows[0] == rows[1] == [{"id": 1, "group": "a", "x": 1, "y": 2, "q": 3, "z": 4}]
+    )
+
+
+def test_rewiring_below_cold_merge_join_does_not_read_arrow_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Typing a replacement cannot run a MergeJoin or hash its nested raw inputs."""
+
+    def merge(value: int) -> OperatorNode:
+        left = _raw(value, False)
+        right = ArrowTableStream(
+            pa.table({"id": [1], "group": ["a"], "q": [3], "z": [4]}),
+            tag_columns=["id", "group"],
+        )
+        inner = OperatorNode(Join(), (left, right), label="inner")
+        last = ArrowTableStream(
+            pa.table({"id": [1], "group": ["a"], "h": [8], "k": [9]}),
+            tag_columns=["id", "group"],
+        )
+        return OperatorNode(MergeJoin(), (inner, last), label="middle")
+
+    node = OperatorNode(MapData({"x": "xx"}), (merge(1),), label="map")
+    replacement = merge(20)
+
+    def require_no_hash(self: ArrowTableStream) -> pa.Table:
+        raise AssertionError("The setter hashed raw input rows")
+
+    def require_no_table(self: ArrowTableStream, **columns: object) -> pa.Table:
+        raise AssertionError("The setter materialized an Arrow table")
+
+    monkeypatch.setattr(ArrowTableStream, "_identity_table", require_no_hash)
+    monkeypatch.setattr(ArrowTableStream, "as_table", require_no_table)
+    node.upstreams = (replacement,)
+
+    assert node.upstreams[0] is replacement
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_rewiring_with_an_unavailable_schema_skips_the_whole_comparison(
+    swapped: bool,
+) -> None:
+    """An unpolled operand makes the multiset unavailable in either order."""
+    before = _raw(2, False)
+    bad = ArrowTableStream(
+        pa.table({"id": [1], "group": ["a"], "x": ["four"], "y": [5]}),
+        tag_columns=["id", "group"],
+    )
+    feed = _PollingFeed(4)
+    opaque = PollingSource(feed, ["id", "group"], record_id_columns="id")
+    right = DictSource(
+        [{"id": 1, "group": "a", "q": 3, "z": 4}],
+        tag_columns=["id", "group"],
+        tag_only_columns=True,
+    )
+    node = OperatorNode(Join(), (before, right), label="join")
+    node.upstreams = (before, opaque)
+    replacements = (opaque, bad) if swapped else (bad, opaque)
+
+    node.upstreams = replacements
+
+    assert node.upstreams is replacements
+    assert (feed.polls, feed.fetches) == (0, 0)
+
+    node.upstreams = (opaque,)
+
+    assert node.upstreams[0] is opaque
+    assert (feed.polls, feed.fetches) == (0, 0)

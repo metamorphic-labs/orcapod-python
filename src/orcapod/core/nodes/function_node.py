@@ -560,7 +560,10 @@ class FunctionNodeBase(StreamBase):
         Raises:
             ValueError: If there is not exactly one input or the known schemas differ.
         """
-        require_same_upstream_schemas(self, value)
+        if self._function_pod is not None and self._input_stream is not None:
+            require_same_upstream_schemas(self, value, fixed_arity=True)
+        elif len(value) != 1:
+            raise ValueError("FunctionPod can only have one upstream")
         self._input_stream = value[0]
         self._forget_output_schema()
 

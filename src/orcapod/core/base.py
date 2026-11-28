@@ -7,6 +7,7 @@ from typing import Any
 
 import orcapod.contexts as contexts
 from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
+from orcapod.core.schema_read import require_schema_work_allowed
 from orcapod.types import ContentHash
 
 logger = logging.getLogger(__name__)
@@ -269,6 +270,9 @@ class PipelineElementBase(DataContextMixin, ABC):
             hasher = self.data_context.semantic_hasher
         cache_key = hasher.hasher_id
         if cache_key not in self._pipeline_hash_cache:
+            # Predictions can need a pipeline hash for system-tag names. A cold
+            # hash may compute content hashes while building a symmetric input set.
+            require_schema_work_allowed()
             from orcapod.protocols.hashing_protocols import PipelineElementProtocol
 
             def pipeline_resolver(obj: Any) -> ContentHash:

@@ -495,7 +495,9 @@ def test_semijoin_rejects_a_new_right_schema_atomically() -> None:
     filtered = left.polars_filter(x=10)
     before = node.upstreams
 
-    with pytest.raises(ValueError, match=r"'step'.*upstream 1.*'z'.*'y'"):
+    with pytest.raises(
+        ValueError, match=r"'step'.*different schema multiset.*'z'.*'y'"
+    ):
         node.upstreams = (filtered, right)
 
     assert node.upstreams is before
