@@ -140,20 +140,92 @@ def test_numpy_float32_and_arrow_schema_stay_quiet() -> None:
 
 
 @pytest.mark.parametrize("row_type", [Datagram, Tag, Data])
+@pytest.mark.parametrize("nullable", [False, True], ids=["required", "nullable"])
 def test_datagram_ingestion_warns_when_construction_or_update_supplies_a_float(
     row_type: type[Datagram],
+    nullable: bool,
 ) -> None:
+    annotation = np.float32 | None if nullable else np.float32
     with pytest.warns(ValueConversionWarning):
-        row = row_type({"x": 0.1}, python_schema={"x": np.float32})
+        row = row_type({"x": 0.1}, python_schema={"x": annotation})
     with pytest.warns(ValueConversionWarning):
         updated = row.update(x=0.2)
     with pytest.warns(ValueConversionWarning):
-        expanded = updated.with_columns({"y": np.float32}, y=0.3)
+        expanded = updated.with_columns({"y": annotation}, y=0.3)
     with warnings.catch_warnings():
         warnings.simplefilter("error", ValueConversionWarning)
         table = expanded.as_table()
     assert table["x"].to_pylist() == [float(np.float32(0.2))]
     assert table["y"].to_pylist() == [float(np.float32(0.3))]
+    assert table.schema.field("x").nullable is nullable
+    assert table.schema.field("y").nullable is nullable
+
+
+@pytest.mark.parametrize("source_type", [DictSource, ListSource])
+def test_source_warning_uses_first_non_null_value_per_float32_column(
+    source_type: type[DictSource | ListSource],
+) -> None:
+    def convert(values: list[float | np.float32 | None]) -> pa.Table:
+        schema = {"element_index": int, "x": np.float32 | None}
+        if source_type is DictSource:
+            source = DictSource(
+                [
+                    {"element_index": i, "x": cast(DataValue, x)}
+                    for i, x in enumerate(values)
+                ],
+                data_schema=schema,
+            )
+        else:
+            source = ListSource("x", values, data_schema=schema)
+        return source.as_table()
+
+    with pytest.warns(ValueConversionWarning) as caught:
+        warned = convert([None, 0.1, np.float32(0.2)])
+    assert len(caught) == 1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
+        quiet = convert([None, np.float32(0.1), 0.2])
+        all_null = convert([None, None])
+    assert quiet["x"].equals(warned["x"])
+    assert all_null["x"].null_count == 2
+
+
+@pytest.mark.parametrize("source_type", [DictSource, ListSource])
+def test_late_python_float_does_not_change_source_warning(
+    source_type: type[DictSource | ListSource],
+) -> None:
+    values = [np.float32(0.1)] * 128 + [0.2]
+    schema = {"element_index": int, "x": np.float32}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
+        if source_type is DictSource:
+            source = DictSource(
+                [
+                    {"element_index": i, "x": cast(DataValue, x)}
+                    for i, x in enumerate(values)
+                ],
+                data_schema=schema,
+            )
+        else:
+            source = ListSource("x", values, data_schema=schema)
+    assert source.as_table()["x"].to_pylist()[-1] == float(np.float32(0.2))
+
+
+def test_datagram_warnings_use_distinct_user_call_sites() -> None:
+    schema = {"x": np.float32}
+    data = Data({"id": 1})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default", ValueConversionWarning)
+        _ = Tag({"x": 0.1}, python_schema=schema)
+        _ = Tag({"x": 0.1}, python_schema=schema)
+        _ = Data({"x": 0.1}, python_schema=schema)
+        _ = Data({"x": 0.1}, python_schema=schema)
+        _ = data.with_columns(schema, x=0.1)
+        _ = data.with_columns(schema, x=0.1)
+
+    assert {warning.filename for warning in caught} == {__file__}
+    assert len({warning.lineno for warning in caught}) == len(caught) == 6
 
 
 @pytest.mark.parametrize("row_type", [Tag, Data])

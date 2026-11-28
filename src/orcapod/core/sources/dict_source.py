@@ -12,7 +12,11 @@ from orcapod.core.sources.stream_builder import (
     normalize_record_id_columns,
     require_supported_nullable_types,
 )
-from orcapod.semantic_types.float_narrowing import warn_float32_narrowing
+from orcapod.semantic_types.float_narrowing import (
+    first_value_needs_warning,
+    float32_column_names,
+    warn_float32_narrowing,
+)
 from orcapod.types import DataValue, SchemaLike
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
@@ -64,15 +68,28 @@ class DictSource(RootSource):
 
         # Accept either a Python SchemaLike (Mapping[str, type]) or a
         # pa.Schema directly via data_schema; route to the converter accordingly.
-        rows = [dict(row) for row in data]
         if isinstance(data_schema, pa.Schema):
+            rows = [dict(row) for row in data]
             require_supported_nullable_types(data_schema)
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
                 rows,
                 arrow_schema=data_schema,
             )
         else:
-            warn_float32_narrowing(rows, data_schema)
+            pending_columns = float32_column_names(data_schema)
+            should_warn = False
+            entries = iter(data)
+            rows = []
+            if pending_columns:
+                for entry in entries:
+                    row = dict(entry)
+                    rows.append(row)
+                    should_warn = first_value_needs_warning(row, pending_columns)
+                    if not pending_columns:
+                        break
+            rows.extend(map(dict, entries))
+            if should_warn:
+                warn_float32_narrowing()
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
                 rows,
                 python_schema=data_schema,

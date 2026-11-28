@@ -37,7 +37,7 @@ from orcapod.errors import CanonicalOrderError
 from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.semantic_types.canonical_order import canonical_python_value
-from orcapod.semantic_types.float_narrowing import warn_float32_narrowing
+from orcapod.semantic_types.float_narrowing import warn_float32_row
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, DataType, DataValue, Schema, SchemaLike
 from orcapod.utils import arrow_utils
@@ -154,7 +154,7 @@ class Datagram(ContentIdentifiableBase):
             )
             if _warn_on_float_narrowing and python_schema is not None:
                 assert self._data_dict is not None
-                warn_float32_narrowing((self._data_dict,), python_schema)
+                warn_float32_row(self._data_dict, python_schema)
 
     def _init_from_dict(
         self,
@@ -1027,7 +1027,7 @@ class Datagram(ContentIdentifiableBase):
         else:
             assert self._data_dict is not None
             schema = self._ensure_python_schema()
-            warn_float32_narrowing((updates,), schema)
+            warn_float32_row(updates, schema)
             # Updated dict values are held in canonical key order, as at
             # construction (ITL-905); the caller's dicts are copied, not mutated.
             canonical_updates = self._canonical_dict_values(updates, schema)
@@ -1155,7 +1155,7 @@ class Datagram(ContentIdentifiableBase):
                 f"Use update() to modify existing columns."
             )
 
-        warn_float32_narrowing((updates,), column_types)
+        warn_float32_row(updates, column_types)
         has_arrow_types = column_types is not None and any(
             isinstance(t, (pa.DataType, pa.Field)) for t in column_types.values()
         )

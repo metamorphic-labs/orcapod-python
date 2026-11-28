@@ -9,7 +9,12 @@ from orcapod.core.sources.stream_builder import (
     normalize_record_id_columns,
 )
 from orcapod.protocols.core_protocols import TagProtocol
-from orcapod.semantic_types.float_narrowing import warn_float32_narrowing
+from orcapod.semantic_types.float_narrowing import (
+    array_needs_warning,
+    first_value_needs_warning,
+    float32_column_names,
+    warn_float32_narrowing,
+)
 from orcapod.types import SchemaLike
 from orcapod.utils import arrow_utils
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
@@ -94,6 +99,15 @@ class ListSource(RootSource):
         )
 
         # Build rows: each row is tag_fields merged with {name: element}.
+        pending_columns = float32_column_names(data_schema)
+        should_warn = False
+        if name in pending_columns:
+            array_warning = array_needs_warning(data)
+            if array_warning is not None:
+                should_warn = array_warning
+                pending_columns.remove(name)
+                if should_warn:
+                    pending_columns.clear()
         rows = []
         for idx, element in enumerate(self._elements):
             tag_fields = tag_function(element, idx)
@@ -102,6 +116,8 @@ class ListSource(RootSource):
             row = dict(tag_fields)
             row[name] = element
             rows.append(row)
+            if pending_columns:
+                should_warn = first_value_needs_warning(row, pending_columns)
 
         tag_columns = (
             list(self._expected_tag_keys)
@@ -109,7 +125,8 @@ class ListSource(RootSource):
             else [k for k in (rows[0].keys() if rows else []) if k != name]
         )
 
-        warn_float32_narrowing(rows, data_schema)
+        if should_warn:
+            warn_float32_narrowing()
         arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
             rows, python_schema=data_schema
         )

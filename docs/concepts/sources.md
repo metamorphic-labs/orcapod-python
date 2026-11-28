@@ -141,8 +141,10 @@ required items. That field has a different Arrow schema identity from the defaul
 nullable item. Use matching nested flags when joining sources or binding a slot.
 
 When a Python source or datagram receives a Python `float` for a top-level
-column declared `numpy.float32`, Orcapod issues a `ValueConversionWarning`.
-Python shows the warning once per location by default. Arrow
+column declared `numpy.float32` or `numpy.float32 | None`, Orcapod issues a
+`ValueConversionWarning`. For a column supplied as Python values in a source,
+the first non-null value determines whether it warns. Python shows the warning
+once per call site by default. Arrow
 can round values such as `0.1` to `0.10000000149011612` or `1e-50` to `0.0`.
 Pass `numpy.float32` values to control the conversion, or declare the column
 `float` to retain Python float precision. A `ListSource` that reuses an

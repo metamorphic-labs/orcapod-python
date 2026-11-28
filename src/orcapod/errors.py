@@ -379,16 +379,17 @@ class DataFunctionUnavailableError(RuntimeError):
 class ValueConversionWarning(UserWarning):
     """Orcapod accepted a value and stored a converted form of it.
 
-    Example: a torch tensor on a GPU or with autograd history (a ``grad_fn``), which
-    is stored as a CPU tensor without that history. The message names who gave the value (a function pod's output, a source's
-    column), what was converted and how to avoid the conversion. A value passed in by
-    the caller is never modified. The code that issues the warning issues it once per
-    (function or source, output or column, conversion), however many rows a run has,
-    and does not rely on Python's warning registry to do so. To make it an error, call
-    ``warnings.simplefilter("error", ValueConversionWarning)``: every conversion then
-    raises, on every row, and in a pipeline that row fails. Python's ``-W`` option
-    and ``PYTHONWARNINGS`` cannot name this class: they are read before installed
-    packages can be imported.
+    Python-schema float32 warnings use Python's warning registry and appear once
+    per user call site under the default filter.
+
+    Tensor conversion warnings name the function output or source column and the
+    conversion, such as moving a GPU tensor to the CPU. They are issued once per
+    function or source, output or column, and conversion. With the error filter,
+    each affected tensor conversion raises, and in a pipeline that row fails.
+
+    Use ``warnings.simplefilter("error", ValueConversionWarning)`` to turn these
+    warnings into errors. Python reads ``-W`` and ``PYTHONWARNINGS`` before it can
+    import this class.
     """
 
 
