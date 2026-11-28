@@ -140,17 +140,17 @@ For example, `pa.large_list(pa.field("item", pa.int64(), nullable=False))` decla
 required items. That field has a different Arrow schema identity from the default
 nullable item. Use matching nested flags when joining sources or binding a slot.
 
-When a Python source or datagram receives a Python `float` for a top-level
-column declared `numpy.float32` or `numpy.float32 | None`, Orcapod issues a
-`ValueConversionWarning`. For a source, the warning is best-effort and checks
-only the first element of each declared column. If that element is null, the
-column does not warn. Python shows the warning once per call site by default. Arrow
-can round values such as `0.1` to `0.10000000149011612` or `1e-50` to `0.0`.
+When `DictSource` or `ListSource` builds a source from Python values, it checks the
+first row for a Python `float` in a top-level column declared `numpy.float32` or
+`numpy.float32 | None` in the Python schema. If it finds one, Orcapod issues a
+`ValueConversionWarning` at the caller's line. Python shows it once per call site
+by default. Arrow can round values such as `0.1` to `0.10000000149011612` or
+`1e-50` to `0.0`.
 Pass `numpy.float32` values to control the conversion, or declare the column
-`float` to retain Python float precision. Reusing an Arrow-backed float32 tag
-in a `ListSource` is quiet. A datagram keeps its explicit Python float32
-declarations for updates after materialization. Nested float32 positions and
-columns declared only through an Arrow schema can narrow silently.
+`float` to retain Python float precision. A null or missing first value leaves
+the column quiet. NumPy scalars, Arrow input (including reused Arrow-backed rows
+or tags), Arrow schema declarations, and nested float32 elements are quiet.
+Datagram construction, updates, and transforms are quiet.
 
 Dictionary-encoded columns are not currently supported in Orcapod, tags and data alike. A
 column whose Arrow type is a `dictionary`, or holds one inside it (a list of dictionary values,

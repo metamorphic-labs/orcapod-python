@@ -3,18 +3,18 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from orcapod.core.datagrams import Tag
+import pyarrow as pa
+
+from orcapod.core.sources._float_narrowing import (
+    float32_column_names,
+    warn_first_python_float,
+)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
 )
 from orcapod.protocols.core_protocols import TagProtocol
-from orcapod.semantic_types.float_narrowing import (
-    first_value_needs_warning,
-    float32_column_names,
-    warn_float32_narrowing,
-)
 from orcapod.types import SchemaLike
 from orcapod.utils import arrow_utils
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
@@ -99,24 +99,24 @@ class ListSource(RootSource):
         )
 
         # Build rows: each row is tag_fields merged with {name: element}.
-        float32_columns = float32_column_names(data_schema)
-        should_warn = False
+        float32_columns = (
+            ()
+            if isinstance(data, (pa.Array, pa.ChunkedArray))
+            else float32_column_names(data_schema)
+        )
         rows: list[dict[str, Any]] = []
         elements = enumerate(self._elements)
+        first_tag = None
         if float32_columns and self._elements:
             idx, element = next(elements)
-            tag = tag_function(element, idx)
-            if isinstance(tag, Tag) and float32_columns - {name}:
-                # as_dict() widens stored Arrow float32 scalars to Python floats.
-                stored = tag._stored_float32_columns()  # pyright: ignore[reportPrivateUsage]  # Read the loaded schema without materializing the tag.
-                float32_columns -= stored - {name}
-            if hasattr(tag, "as_dict"):
-                row = dict(cast(TagProtocol, tag).as_dict())
-            else:
-                row = dict(cast(dict[str, Any], tag))
+            first_tag = tag_function(element, idx)
+            row = dict(
+                cast(TagProtocol, first_tag).as_dict()
+                if hasattr(first_tag, "as_dict")
+                else first_tag
+            )
             row[name] = element
             rows.append(row)
-            should_warn = first_value_needs_warning(row, float32_columns)
 
         for idx, element in elements:
             tag_fields = tag_function(element, idx)
@@ -132,8 +132,10 @@ class ListSource(RootSource):
             else [k for k in (rows[0].keys() if rows else []) if k != name]
         )
 
-        if should_warn:
-            warn_float32_narrowing()
+        if float32_columns and rows:
+            warn_first_python_float(
+                rows[0], float32_columns, first_tag, python_column=name
+            )
         arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
             rows, python_schema=data_schema
         )

@@ -5,17 +5,16 @@ from typing import Any, ClassVar
 
 import pyarrow as pa
 
-from orcapod.core.sources.base import RootSource
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.stream_builder import SourceStreamBuilder
+from orcapod.core.sources._float_narrowing import (
+    float32_column_names,
+    warn_first_python_float,
+)
+from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
+    SourceStreamBuilder,
     normalize_record_id_columns,
     require_supported_nullable_types,
-)
-from orcapod.semantic_types.float_narrowing import (
-    first_value_needs_warning,
-    float32_column_names,
-    warn_float32_narrowing,
 )
 from orcapod.types import DataValue, SchemaLike
 from orcapod.utils import arrow_utils
@@ -66,24 +65,32 @@ class DictSource(RootSource):
         super().__init__(source_id=source_id, **kwargs)
         tag_columns = _normalize_column_list(tag_columns)
 
+        # Read the first input row before its origin is erased by dict(row).
+        float32_columns = (
+            ()
+            if isinstance(data_schema, pa.Schema)
+            else float32_column_names(data_schema)
+        )
+        if float32_columns:
+            rows = []
+            remaining = iter(data)
+            for first in remaining:
+                rows.append(dict(first))
+                rows.extend(map(dict, remaining))
+                warn_first_python_float(rows[0], float32_columns, first)
+                break
+        else:
+            rows = [dict(row) for row in data]
+
         # Accept either a Python SchemaLike (Mapping[str, type]) or a
         # pa.Schema directly via data_schema; route to the converter accordingly.
         if isinstance(data_schema, pa.Schema):
-            rows = [dict(row) for row in data]
             require_supported_nullable_types(data_schema)
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
                 rows,
                 arrow_schema=data_schema,
             )
         else:
-            rows = [dict(row) for row in data]
-            float32_columns = float32_column_names(data_schema)
-            if (
-                float32_columns
-                and rows
-                and first_value_needs_warning(rows[0], float32_columns)
-            ):
-                warn_float32_narrowing()
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
                 rows,
                 python_schema=data_schema,

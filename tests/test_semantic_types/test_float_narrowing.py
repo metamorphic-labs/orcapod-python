@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
@@ -14,7 +15,7 @@ from orcapod.contexts import get_default_context
 from orcapod.core.datagrams import Data, Datagram, Tag
 from orcapod.errors import ValueConversionWarning
 from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
-from orcapod.sources import DictSource, ListSource
+from orcapod.sources import ArrowTableSource, DictSource, ListSource
 from orcapod.types import DataValue, SchemaLike
 
 
@@ -50,23 +51,100 @@ def test_warns_for_python_float_and_stores_arrow_bits() -> None:
     )
 
 
-@pytest.mark.parametrize("materialize", [False, True], ids=["lazy", "materialized"])
-def test_list_source_warns_for_float64_tag(materialize: bool) -> None:
-    tag = Tag({"key": 1, "tag": 0.1}, python_schema={"key": int, "tag": float})
-    if materialize:
-        assert tag.as_table()["tag"].type == pa.float64()
-
+def test_list_source_warns_for_python_float_tag() -> None:
     with pytest.warns(ValueConversionWarning) as caught:
+        source = ListSource(
+            "x",
+            [3],
+            tag_function=lambda *_: {"key": 1, "tag": 0.1},
+            data_schema={"key": int, "tag": np.float32, "x": int},
+        )
+
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    assert source.as_table()["tag"].type == pa.float32()
+    assert source.as_table()["tag"].to_pylist() == [float(np.float32(0.1))]
+
+
+@pytest.mark.parametrize("float_type", [pa.float32(), pa.float64()])
+@pytest.mark.parametrize("row_type", [Datagram, Tag, Data])
+@pytest.mark.parametrize("warm_cache", [False, True])
+def test_dict_source_reuses_arrow_rows_quietly(
+    row_type: type[Datagram], warm_cache: bool, float_type: pa.DataType
+) -> None:
+    table = pa.table({"id": [1], "x": pa.array([0.1], type=float_type)})
+    if row_type is Data:
+        _, streamed_row = next(ArrowTableSource(table, tag_columns=["id"]).iter_data())
+        row = cast(Datagram, streamed_row)
+    else:
+        row = row_type(table)
+    if warm_cache:
+        assert row.as_dict()["x"] == table["x"][0].as_py()
+    schema = {"id": int, "x": np.float32}
+    expected = DictSource(
+        [{"id": 1, "x": cast(DataValue, cast(object, np.float32(0.1)))}],
+        tag_columns=["id"],
+        data_schema=schema,
+        record_id_columns="id",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
+        source = DictSource(
+            [cast(Mapping[str, DataValue], cast(object, row))],
+            tag_columns=["id"],
+            data_schema=schema,
+            record_id_columns="id",
+        )
+    assert source.as_table()["x"].equals(table["x"].cast(pa.float32()))
+    assert source.source_id == expected.source_id
+    assert source.content_hash() == expected.content_hash()
+
+
+def test_list_source_reuses_arrow_float64_tag_quietly() -> None:
+    tag = Tag(pa.table({"key": [1], "tag": [0.1]}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
         source = ListSource(
             "x",
             [3],
             tag_function=lambda *_: tag,
             data_schema={"key": int, "tag": np.float32, "x": int},
         )
+    assert source.as_table()["tag"].equals(pa.chunked_array([[0.1]], type=pa.float32()))
 
-    assert len(caught) == 1
-    assert source.as_table()["tag"].type == pa.float32()
-    assert source.as_table()["tag"].to_pylist() == [float(np.float32(0.1))]
+
+def test_list_source_numpy_float64_stays_quiet() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
+        table = ListSource(
+            "x",
+            [np.float64(0.5)],
+            data_schema={"x": np.float32, "element_index": int},
+        ).as_table()
+    assert table["x"].equals(pa.chunked_array([[0.5]], type=pa.float32()))
+
+
+@pytest.mark.parametrize("row_type", [Datagram, Tag, Data])
+def test_datagram_construction_and_updates_stay_quiet(row_type: type[Datagram]) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
+        row = row_type({"x": 0.1}, python_schema={"x": np.float32 | None})
+        assert row.as_table()["x"].type == pa.float32()
+        row = row.update(x=0.2).with_columns({"y": np.float32}, y=0.3)
+        table = row.as_table()
+    assert table["x"].equals(pa.chunked_array([[0.2]], type=pa.float32()))
+    assert table["y"].equals(pa.chunked_array([[0.3]], type=pa.float32()))
+
+
+def test_renamed_datagram_updates_surviving_float64_column_quietly() -> None:
+    row = Datagram(
+        {"narrow": cast(DataValue, cast(object, np.float32(0.1))), "x": 0.2},
+        python_schema={"narrow": np.float32, "x": float},
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
+        table = row.rename({"narrow": "x"}).update(x=0.3).as_table()
+    assert table["x"].equals(pa.chunked_array([[0.3]], type=pa.float64()))
 
 
 @pytest.mark.parametrize("read_dict_first", [False, True])
@@ -144,50 +222,6 @@ def test_numpy_float32_and_arrow_schema_stay_quiet() -> None:
     assert arrow_only["x"].equals(declared["x"])
 
 
-@pytest.mark.parametrize("row_type", [Datagram, Tag, Data])
-@pytest.mark.parametrize("nullable", [False, True], ids=["required", "nullable"])
-def test_datagram_ingestion_warns_when_construction_or_update_supplies_a_float(
-    row_type: type[Datagram],
-    nullable: bool,
-) -> None:
-    annotation = np.float32 | None if nullable else np.float32
-    with pytest.warns(ValueConversionWarning):
-        row = row_type({"x": 0.1}, python_schema={"x": annotation})
-    with pytest.warns(ValueConversionWarning):
-        updated = row.update(x=0.2)
-    with pytest.warns(ValueConversionWarning):
-        expanded = updated.with_columns({"y": annotation}, y=0.3)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", ValueConversionWarning)
-        table = expanded.as_table()
-    assert table["x"].to_pylist() == [float(np.float32(0.2))]
-    assert table["y"].to_pylist() == [float(np.float32(0.3))]
-    assert table.schema.field("x").nullable is nullable
-    assert table.schema.field("y").nullable is nullable
-
-
-@pytest.mark.parametrize("row_type", [Datagram, Tag, Data])
-def test_materialized_datagram_updates_keep_python_float32_declarations(
-    row_type: type[Datagram],
-) -> None:
-    row = row_type(
-        {"x": cast(DataValue, cast(object, np.float32(0.1)))},
-        python_schema={"x": np.float32 | None},
-    )
-    original = row.as_table()
-    row = row.rename({"x": "reading"}).select("reading")
-    with pytest.warns(ValueConversionWarning) as caught:
-        updated = row.update(reading=0.2)
-    with pytest.warns(ValueConversionWarning):
-        updated = updated.update(reading=0.3)
-
-    assert len(caught) == 1
-    assert caught[0].filename == __file__
-    table = updated.as_table()
-    assert table["reading"].equals(pa.chunked_array([[0.3]], type=pa.float32()))
-    assert table.schema.field("reading").nullable == original.schema.field("x").nullable
-
-
 def test_arrow_only_datagram_update_stays_quiet_after_reading_python_schema() -> None:
     row = Datagram(pa.table({"x": pa.array([0.1], type=pa.float32())}))
     assert "x" in row.schema()
@@ -251,22 +285,6 @@ def test_late_python_float_does_not_change_source_warning(
         else:
             source = ListSource("x", values, data_schema=schema)
     assert source.as_table()["x"].to_pylist()[-1] == float(np.float32(0.2))
-
-
-def test_datagram_warnings_use_distinct_user_call_sites() -> None:
-    schema = {"x": np.float32}
-    data = Data({"id": 1})
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("default", ValueConversionWarning)
-        _ = Tag({"x": 0.1}, python_schema=schema)
-        _ = Tag({"x": 0.1}, python_schema=schema)
-        _ = Data({"x": 0.1}, python_schema=schema)
-        _ = Data({"x": 0.1}, python_schema=schema)
-        _ = data.with_columns(schema, x=0.1)
-        _ = data.with_columns(schema, x=0.1)
-
-    assert {warning.filename for warning in caught} == {__file__}
-    assert len({warning.lineno for warning in caught}) == len(caught) == 6
 
 
 @pytest.mark.parametrize("row_type", [Tag, Data])
