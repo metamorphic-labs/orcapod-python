@@ -74,13 +74,19 @@ class SemanticSchemaConverter:
         """
         Convert a list of Python dictionaries to a list of Arrow-compatible struct dictionaries.
         """
+        return self._convert_rows(data, self._python_to_arrow_converters)
+
+    def _convert_rows(
+        self, data: list[dict[str, Any]], converters: dict[str, Callable[[Any], Any]]
+    ) -> list[dict[str, Any]]:
+        """Apply the selected precomputed converters, keeping missing cells null."""
         if not data:
             raise ValueError("Cannot convert empty data list")
 
         converted_data = []
         for record in data:
             converted_record = {}
-            for field_name, converter in self._python_to_arrow_converters.items():
+            for field_name, converter in converters.items():
                 # TODO: test the case of None/missing value
                 value = record.get(field_name)
                 if value is None:
@@ -147,9 +153,22 @@ class SemanticSchemaConverter:
                 when the caller needs to enforce specific field types or nullable
                 flags that differ from what was inferred at construction time.
         """
+        schema = arrow_schema or self.arrow_schema
+        encoded_columns = self.universal_converter._encode_set_columns(
+            data, self.python_schema, schema, allow_explicit_null=True
+        )
+        converters = self._python_to_arrow_converters
+        if encoded_columns:
+            encoded_names = {schema.field(index).name for index in encoded_columns}
+            converters = {
+                name: converter
+                for name, converter in converters.items()
+                if name not in encoded_names
+            }
         return table_from_storage(
-            self.python_dicts_to_struct_dicts(data),
-            arrow_schema or self.arrow_schema,
+            self._convert_rows(data, converters),
+            schema,
+            encoded_columns=encoded_columns,
         )
 
     def arrow_table_to_python_dicts(self, table: pa.Table) -> list[dict[str, Any]]:

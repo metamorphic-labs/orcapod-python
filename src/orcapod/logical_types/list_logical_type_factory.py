@@ -65,6 +65,7 @@ from orcapod.logical_types.registry import (
 from orcapod.semantic_types.canonical_order import (
     _in_logical_set,
     _ordered_set_column,
+    _validate_set_storage,
     ordered_set_storage,
     sort_set_elements,
 )
@@ -389,11 +390,7 @@ class ListLogicalType(BaseLogicalType):
         if value is None:
             return []
         if self._orders_stored_sets:
-            token = _in_logical_set.set(True)
-            try:
-                elements = self._encode_elements(value, converter)
-            finally:
-                _in_logical_set.reset(token)
+            elements = self._encode_set_elements(value, converter)
             return ordered_set_storage(elements, self._storage_type.value_type)
 
         if converter is None:
@@ -411,6 +408,24 @@ class ListLogicalType(BaseLogicalType):
             return sorted(elements)
 
         return sort_set_elements(elements)
+
+    def _encode_set_elements(
+        self, value: Any, converter: TypeConverterProtocol | None
+    ) -> list[Any]:
+        """Encode elements with storage-based ordering for nested containers."""
+        token = _in_logical_set.set(True)
+        try:
+            return self._encode_elements(value, converter)
+        finally:
+            _in_logical_set.reset(token)
+
+    def _validate_python_set(
+        self, value: Any, converter: TypeConverterProtocol
+    ) -> None:
+        """Validate one set after Arrow coercion so it can be emitted as a Python value."""
+        _validate_set_storage(
+            self._encode_set_elements(value, converter), self._storage_type.value_type
+        )
 
     def _encode_elements(
         self, value: Any, converter: TypeConverterProtocol | None

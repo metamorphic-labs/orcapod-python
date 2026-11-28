@@ -46,6 +46,7 @@ from orcapod.semantic_types.output_conformance import (
     check_conformance,
     normalize_output_numbers,
 )
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.types import ContentHash, DataValue, Schema, SchemaLike
 from orcapod.utils import schema_utils
 from orcapod.utils.canonical_type_names import stabilize_type_names
@@ -1062,7 +1063,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             )
         # Validate storage eagerly, but retain compatible user-class instances. Reading
         # the table back here would rebind structural objects to the registry's class.
-        self._convert_outputs(output_data, output_schema)
+        self._validate_output_storage(output_data, output_schema)
         normalized = {
             key: typing.cast(
                 DataValue, normalize_output_numbers(value, output_schema[key])
@@ -1096,17 +1097,14 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             return self._executor.return_container_options(self._return_container)
         return None
 
-    def _convert_outputs(
+    def _validate_output_storage(
         self, output_data: dict[str, DataValue], output_schema: Schema
-    ) -> pa.Table:
-        """Convert checked outputs to a one-row Arrow table with the declared types.
+    ) -> None:
+        """Check that the outputs can be stored with their declared Arrow types.
 
         Args:
             output_data: The parsed outputs, already checked against ``output_schema``.
             output_schema: The declared output types.
-
-        Returns:
-            The one-row table, typed by the declared schema.
 
         Raises:
             LogicalSetCanonicalOrderError: If an output's logical set has no canonical
@@ -1117,9 +1115,12 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         """
         converter = self.data_context.type_converter
         try:
-            return converter.python_dicts_to_arrow_table(
-                [output_data], python_schema=output_schema
-            )
+            if isinstance(converter, UniversalTypeConverter):
+                converter._validate_output_storage(output_data, output_schema)
+            else:
+                converter.python_dicts_to_arrow_table(
+                    [output_data], python_schema=output_schema
+                )
         except LogicalSetCanonicalOrderError:
             raise
         except Exception as exc:

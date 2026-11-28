@@ -1405,15 +1405,74 @@ class UniversalTypeConverter:
         arrow_schema: pa.Schema,
     ) -> pa.Table:
         """Batch logical set columns and convert the remaining cells as usual."""
+        encoded_columns = self._encode_set_columns(rows, python_schema, arrow_schema)
+        encoded_names = {arrow_schema.field(index).name for index in encoded_columns}
+        remaining_schema = (
+            {
+                name: annotation
+                for name, annotation in python_schema.items()
+                if name not in encoded_names
+            }
+            if encoded_columns
+            else python_schema
+        )
+        struct_dicts = self.python_dicts_to_struct_dicts(rows, remaining_schema)
+        return arrow_utils.table_from_storage(
+            struct_dicts, arrow_schema, encoded_columns=encoded_columns
+        )
+
+    def _validate_output_storage(
+        self, row: dict[str, Any], python_schema: SchemaLike
+    ) -> None:
+        """Validate a function's output row before exposing its Python values."""
+        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+
+        validated = set()
+        for name, annotation in python_schema.items():
+            value = row.get(name)
+            if not isinstance(value, set):
+                continue
+            if get_origin(annotation) in (typing.Union, types.UnionType):
+                args = get_args(annotation)
+                if len(args) == 2 and type(None) in args:
+                    annotation = next(arg for arg in args if arg is not type(None))
+            logical_type = self.get_logical_type(typing.cast(type, annotation))
+            if (
+                not isinstance(logical_type, ListLogicalType)
+                or not logical_type._orders_stored_sets
+            ):
+                continue
+            try:
+                logical_type._validate_python_set(value, self)
+            except CanonicalOrderError as exc:
+                raise type(exc)(f"Column {name!r}: {exc}") from exc
+            validated.add(name)
+
+        if not validated:
+            self.python_dicts_to_arrow_table([row], python_schema=python_schema)
+        elif len(validated) != len(python_schema):
+            remaining = {
+                name: annotation
+                for name, annotation in python_schema.items()
+                if name not in validated
+            }
+            self.python_dicts_to_arrow_table([row], python_schema=remaining)
+
+    def _encode_set_columns(
+        self,
+        rows: list[dict[str, Any]],
+        python_schema: SchemaLike,
+        arrow_schema: pa.Schema,
+        *,
+        allow_explicit_null: bool = False,
+    ) -> dict[int, pa.Array[Any]]:
+        """Encode each canonical set column in one pass, by Arrow field index."""
         if len(rows) <= 1 or self._logical_type_registry is None:
-            return arrow_utils.table_from_storage(
-                self.python_dicts_to_struct_dicts(rows, python_schema), arrow_schema
-            )
+            return {}
 
         from orcapod.logical_types.list_logical_type_factory import ListLogicalType
 
         encoded_columns: dict[int, pa.Array[Any]] = {}
-        remaining_schema = dict(python_schema)
         registry = self._logical_type_registry
         for index, field in enumerate(arrow_schema):
             field_type = field.type
@@ -1421,8 +1480,8 @@ class UniversalTypeConverter:
                 field_type, pa.ExtensionType
             ) or not field_type.extension_name.startswith("set["):
                 continue
-            annotation = remaining_schema.get(field.name)
-            nullable = False
+            annotation = python_schema.get(field.name)
+            nullable = allow_explicit_null
             if get_origin(annotation) in (typing.Union, types.UnionType):
                 args = get_args(annotation)
                 if len(args) == 2 and type(None) in args:
@@ -1452,12 +1511,7 @@ class UniversalTypeConverter:
             except UnsupportedValueError as exc:
                 raise UnsupportedValueError(f"Column {field.name!r}: {exc}") from exc
             encoded_columns[index] = pa.ExtensionArray.from_storage(field_type, storage)
-            del remaining_schema[field.name]
-
-        struct_dicts = self.python_dicts_to_struct_dicts(rows, remaining_schema)
-        return arrow_utils.table_from_storage(
-            struct_dicts, arrow_schema, encoded_columns=encoded_columns
-        )
+        return encoded_columns
 
     def arrow_table_to_python_dicts(
         self, arrow_table: pa.Table

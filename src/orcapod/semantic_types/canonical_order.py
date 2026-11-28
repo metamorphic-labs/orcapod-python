@@ -150,18 +150,47 @@ def _list_sort_column(
 ) -> pa.Array[Any]:
     """Use one lexicographic key per stored list, comparing only its own children."""
     children = _sort_columns(array.flatten())
-    lengths = pc.list_value_length(array)
     if len(children) == 1 and (
         pa.types.is_integer(children[0].type)
         or pa.types.is_floating(children[0].type)
         or pa.types.is_boolean(children[0].type)
+        or pa.types.is_string(children[0].type)
+        or pa.types.is_large_string(children[0].type)
     ):
         # Dense rank compares list items lexicographically, with null items first
         # and equal lists sharing a rank. List validity stays separate from length.
+        if isinstance(array, pa.LargeListArray) and not array.null_count:
+            offsets = array.offsets
+            if array.offset or offsets[0].as_py() != 0:
+                offsets = pc.subtract(offsets, offsets[0])
+            child = children[0]
+            if pa.types.is_integer(child.type) and not child.null_count:
+                # Rank short, fixed-width keys as scalar fields. This avoids
+                # comparing and hashing a separate list for every child.
+                width, remainder = divmod(len(child), len(array))
+                if 1 < width <= 4 and not remainder:
+                    lengths_match = pc.equal(
+                        pc.list_value_length(array), pa.scalar(width)
+                    )
+                    if pc.all(lengths_match).as_py():
+                        items = child.to_numpy().reshape(-1, width)
+                        return (
+                            pl.DataFrame(
+                                {f"item_{i}": items[:, i] for i in range(width)}
+                            )
+                            .to_struct()
+                            .rank("dense")
+                            .to_arrow()
+                        )
+            lists = pa.LargeListArray.from_arrays(offsets, children[0])
+            return pl.Series(lists).rank("dense").to_arrow()
         # Rebuild offsets over the flattened children, which omit null parent lists.
         offsets = pc.cumulative_sum(
             pa.concat_arrays(
-                [pa.array([0], type=pa.int64()), lengths.cast(pa.int64()).fill_null(0)]
+                [
+                    pa.array([0], type=pa.int64()),
+                    pc.list_value_length(array).cast(pa.int64()).fill_null(0),
+                ]
             )
         )
         lists = pa.LargeListArray.from_arrays(
@@ -179,7 +208,7 @@ def _list_sort_column(
     )
     keys = [
         None if length is None else tuple(islice(child_keys, length))
-        for length in lengths.to_pylist()
+        for length in pc.list_value_length(array).to_pylist()
     ]
     return _ordinal_column(keys)
 
@@ -270,6 +299,21 @@ def ordered_set_storage(
         array = pa.array(elements, type=storage_type)
         columns = _sort_columns(array)
         return _sort_set_array(array, columns) if len(array) > 1 else array
+    except (TypeError, pa.ArrowException) as exc:
+        raise LogicalSetCanonicalOrderError("values cannot be ordered") from exc
+
+
+def _validate_set_storage(elements: list[Any], storage_type: pa.DataType) -> None:
+    """Check an output row's stored keys for collisions without ordering the row."""
+    if not elements:
+        return
+    try:
+        array = pa.array(elements, type=storage_type)
+        columns = _sort_columns(array)
+        if len(array) > 1:
+            keys = zip(*(column.to_pylist() for column in columns), strict=True)
+            if len(set(keys)) != len(array):
+                raise LogicalSetCanonicalOrderError("duplicate key or set element")
     except (TypeError, pa.ArrowException) as exc:
         raise LogicalSetCanonicalOrderError("values cannot be ordered") from exc
 

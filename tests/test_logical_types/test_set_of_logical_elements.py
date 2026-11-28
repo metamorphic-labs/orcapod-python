@@ -29,6 +29,7 @@ from typing import Any, Never, cast
 import numpy as np
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 import pydantic
 import pytest
 from typing_extensions import override
@@ -870,44 +871,84 @@ def test_precomputed_converter_names_logical_set_column() -> None:
         writer.python_dicts_to_arrow_table([{"bad": {WithDict({float("nan"): 1})}}])
 
 
-def test_numeric_list_keys_skip_python_ranking(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Rank variable-width nullable numeric list keys without decoding Python values."""
+@pytest.mark.parametrize(
+    ("item_type", "low", "high"),
+    [(pa.float64(), -2.0, 1.0), (pa.large_string(), "A", "火")],
+)
+def test_list_keys_skip_python_ranking(
+    monkeypatch: pytest.MonkeyPatch, item_type: pa.DataType, low: Any, high: Any
+) -> None:
+    """Rank variable-width nullable list keys without decoding Python values."""
     from orcapod.semantic_types import canonical_order
 
     def unexpected(_keys: object) -> Never:
-        pytest.fail("numeric list keys entered Python ranking")
+        pytest.fail("scalar list keys entered Python ranking")
 
     monkeypatch.setattr(canonical_order, "_ordinal_column", unexpected)
-    shape = pa.struct([("items", pa.large_list(pa.float64())), ("value", pa.int64())])
+    shape = pa.struct([("items", pa.large_list(item_type)), ("value", pa.int64())])
+    tied = -0.0 if pa.types.is_floating(item_type) else low
+    first = 0.0 if pa.types.is_floating(item_type) else low
     rows = [
-        {"items": [0.0, 1.0], "value": 0},
+        {"items": [first, high], "value": 0},
         {"items": [None], "value": 0},
         {"items": None, "value": 0},
-        {"items": [-0.0], "value": 2},
+        {"items": [tied], "value": 2},
         {"items": [], "value": 0},
-        {"items": [0.0], "value": 1},
-        {"items": [None, -2.0], "value": 0},
+        {"items": [first], "value": 1},
+        {"items": [None, low], "value": 0},
     ]
     result = ordered_set_storage(rows, shape)
     assert result.equals(pa.array([rows[i] for i in (2, 4, 1, 6, 5, 3, 0)], type=shape))
 
 
-def test_small_logical_sets_share_one_sort(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_small_logical_sets_share_one_sort(
+    monkeypatch: pytest.MonkeyPatch, precomputed: bool
+) -> None:
     """Sort all rows of a flat set column in one pass without mixing their values."""
-    from orcapod.semantic_types import canonical_order
+    from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
 
-    sort_indices = canonical_order.pc.sort_indices
+    sort_indices = pc.sort_indices
     sizes: list[int] = []
 
     def record_size(table: pa.Table, *args: Any, **kwargs: Any) -> Any:
         sizes.append(table.num_rows)
         return sort_indices(table, *args, **kwargs)
 
-    monkeypatch.setattr(canonical_order.pc, "sort_indices", record_size)
+    monkeypatch.setattr(pc, "sort_indices", record_size)
     small = ExactPoint(2, "x")
     large = ExactPoint(10, "y")
-    table = get_default_context().type_converter.python_dicts_to_arrow_table(
-        [{"s": {small, large}} for _ in range(32)], python_schema={"s": set[ExactPoint]}
-    )
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    schema: dict[str, Any] = {"s": set[ExactPoint]}
+    rows = [{"s": {small, large}} for _ in range(32)]
+    converter.ensure_types_registered_for_schemas(Schema(schema))
+    if precomputed:
+        writer = SemanticSchemaConverter(converter, python_schema=schema)
+        table = writer.python_dicts_to_arrow_table(rows)
+    else:
+        table = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
     assert sizes == [64]
     assert table["s"].to_pylist() == [[{"a": 2, "b": "x"}, {"a": 10, "b": "y"}]] * 32
+
+
+def test_fixed_width_integer_list_keys_rank_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Project uniform integer lists into native scalar columns before ranking."""
+    rank = pl.Series.rank
+    ranked_types: list[pl.DataType] = []
+
+    def record_type(series: pl.Series, *args: Any, **kwargs: Any) -> pl.Series:
+        ranked_types.append(series.dtype)
+        return rank(series, *args, **kwargs)
+
+    monkeypatch.setattr(pl.Series, "rank", record_type)
+    shape = pa.large_list(pa.large_list(pa.int64()))
+    rows = [[[0, -7], [5, 0]], [[0, -7]], [[-5, 500]], [[0, -8]]]
+    result = ordered_set_storage(rows, shape)
+    assert result.equals(pa.array([rows[i] for i in (2, 3, 1, 0)], type=shape))
+    assert ranked_types == [
+        pl.Struct({"item_0": pl.Int64, "item_1": pl.Int64}),
+        pl.List(pl.UInt32),
+    ]

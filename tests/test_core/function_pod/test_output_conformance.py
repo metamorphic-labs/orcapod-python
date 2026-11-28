@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from pydantic import BaseModel
@@ -1281,3 +1283,43 @@ def test_logical_set_output_reports_nested_dict_nan() -> None:
     ).pod(make_source())
     with pytest.raises(errors.CanonicalOrderError, match=r"Column 'y': .*NaN"):
         list(stream.iter_data())
+
+
+@dataclass(frozen=True)
+class SetOutputPoint:
+    value: int
+
+
+def test_function_table_sorts_logical_sets_by_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Table assembly orders the populated stream in one column-wide pass."""
+    stream = make_pod(
+        set[SetOutputPoint], {SetOutputPoint(10), SetOutputPoint(2)}, name="points"
+    ).pod(make_source(tuple(range(32))))
+    sort_indices = pc.sort_indices
+    sizes: list[int] = []
+
+    def record_size(table: pa.Table, *args: Any, **kwargs: Any) -> Any:
+        sizes.append(table.num_rows)
+        return sort_indices(table, *args, **kwargs)
+
+    monkeypatch.setattr(pc, "sort_indices", record_size)
+    assert len(list(stream.iter_data())) == 32
+    table = stream.as_table()
+    assert sizes == [64]
+    assert table["y"].to_pylist() == [[{"value": 2}, {"value": 10}]] * 32
+
+
+@dataclass(frozen=True, eq=False)
+class SetOutputFloat:
+    value: float
+
+
+def test_function_iteration_refuses_equal_logical_set_storage() -> None:
+    """A row-only consumer still sees a column-qualified duplicate error."""
+    stream = make_pod(
+        set[SetOutputFloat], {SetOutputFloat(-0.0), SetOutputFloat(0.0)}, name="points"
+    ).pod(make_source())
+    with pytest.raises(errors.CanonicalOrderError, match=r"Column 'y': .*duplicate"):
+        next(stream.iter_data())
