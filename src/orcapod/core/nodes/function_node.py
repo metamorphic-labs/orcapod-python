@@ -331,7 +331,8 @@ def run_job_node(
 ) -> None:
     """Run a job node as its ``run()`` does (developer, November 13, 2026; ITL-1095).
 
-    Every source feeding the node is first checked for new data (``check_sources``,
+    Source bindings and registrations are checked as in ``job.run()``. Every
+    source feeding the node is then checked for new data (``check_sources``,
     ITL-1102). Nothing runs when the node then holds a current run
     (``holds_current_run``). Otherwise a node that depends on job nodes runs with them
     (``run_with_dependencies``) and one built over streams outside a job runs alone
@@ -354,7 +355,13 @@ def run_job_node(
     )
     from orcapod.pipeline.restrictions import refuse_restriction_conflicts
     from orcapod.pipeline.run_summary import warn_row_failures
+    from orcapod.pipeline.source_consistency import (
+        require_consistent_sources,
+        require_live_source_bindings,
+    )
 
+    require_live_source_bindings([node])
+    require_consistent_sources([(f"node {node.label!r}", node)])
     # A source read under two restrictions, or a caching operator over a restricted
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).
@@ -1095,14 +1102,7 @@ class FunctionNode(FunctionNodeBase):
         node._data_context = contexts.resolve_saved_context(
             descriptor.get("data_context_key")
         )
-        from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
-
-        config_dict = descriptor.get("config")
-        node._orcapod_config = (
-            OrcapodConfig.from_dict(config_dict)
-            if config_dict is not None
-            else DEFAULT_CONFIG
-        )
+        node._orcapod_config = OrcapodConfig.from_node_descriptor(descriptor)
 
         # From ContentIdentifiableBase
         node._content_hash_cache = {}
@@ -1286,6 +1286,14 @@ class _JoinedRecords(NamedTuple):
 _TAGINFO_ROW = "__fetch_taginfo_row"
 _RESULT_ROW = "__fetch_result_row"
 _EPHEMERAL_RESULT_ROW = "__fetch_ephemeral_result_row"
+
+# Logged for inputs with persistent records and no matching result in either store.
+_NO_STORED_RESULT_MESSAGE = (
+    "%d inputs have persistent pipeline records but no stored result matching their "
+    "records in either result database (the results may have been deleted externally). "
+    "A full run takes the result the store holds for the input, or computes it when "
+    "there is none; a load-only run skips it."
+)
 
 # The pipeline-table columns the fetch filters, joins and reads entries by.
 _TAGINFO_MATCH_COLUMNS = (
@@ -1823,7 +1831,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             A ``FunctionJobNode`` in read-only stub mode
             (``load_status=UNAVAILABLE``).
         """
-        from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
         from orcapod.pipeline.serialization import LoadStatus
 
         if "table_scope" not in descriptor:
@@ -1848,12 +1855,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._data_context = contexts.resolve_saved_context(
             descriptor.get("data_context_key")
         )
-        config_dict = descriptor.get("config")
-        node._orcapod_config = (
-            OrcapodConfig.from_dict(config_dict)
-            if config_dict is not None
-            else DEFAULT_CONFIG
-        )
+        node._orcapod_config = OrcapodConfig.from_node_descriptor(descriptor)
 
         # From ContentIdentifiableBase
         node._content_hash_cache = {}
@@ -3655,10 +3657,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Partition the pipeline rows by ``IS_EPHEMERAL_COL`` and join each group
         to its result database by the exact result id. Keep all matched rows
-        from both databases. Log a warning for persistent rows with a missing
-        result. For ephemeral rows with a missing result, keep a placeholder
-        per instance from the latest record, breaking ties by the greater
-        result id.
+        from both databases. Warn for inputs with persistent records and no
+        match in either database. For ephemeral rows with a missing result,
+        keep a placeholder per instance from the latest record, breaking ties
+        by the greater result id.
 
         If ``instance_ids`` is provided, filter joined rows to matching
         ``INSTANCE_ID_COL`` values before conversion to Arrow.
@@ -3742,31 +3744,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 results = keep_rows_of_data_context(results, context_key).drop(
                     [constants.DATA_CONTEXT_COL]
                 )
-            if results is None:
-                # Tag table has persistent entries but result DB is empty — data loss
-                logger.warning(
-                    "%d pipeline DB entries have no match in persistent result DB "
-                    "— data may have been deleted externally. "
-                    "These inputs will be recomputed.",
-                    persistent_taginfo_df.height,
-                )
-            else:
                 results_schema = results.schema
-                full_persistent_df = persistent_taginfo_df.join(
+                persistent_df = persistent_taginfo_df.join(
                     _row_frame(results, (constants.DATA_RECORD_ID,), _RESULT_ROW),
                     on=constants.DATA_RECORD_ID,
                     how="inner",
                 )
-                # Warn about persistent tag rows that found no match in the result DB
-                missing_count = persistent_taginfo_df.height - full_persistent_df.height
-                if missing_count > 0:
-                    logger.warning(
-                        "%d pipeline DB entries have no match in persistent result DB "
-                        "— data may have been deleted externally. "
-                        "These inputs will be recomputed.",
-                        missing_count,
-                    )
-                persistent_df = full_persistent_df
 
         # ------------------------------------------------------------------
         # Ephemeral join
@@ -3860,9 +3843,23 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             merged_df = pl.concat([ephemeral_df, persistent_df], how="diagonal")
         elif ephemeral_df.height > 0:
             merged_df = ephemeral_df
-        elif persistent_df.height > 0:
-            merged_df = persistent_df
         else:
+            merged_df = persistent_df
+
+        if persistent_taginfo_df.height > 0:
+            # A match in either store serves the input (ITL-1525).
+            missing_instances = persistent_taginfo_df.select(INSTANCE_ID_COL)
+            if merged_df.height > 0:
+                missing_instances = missing_instances.join(
+                    merged_df.select(INSTANCE_ID_COL), on=INSTANCE_ID_COL, how="anti"
+                )
+            if missing_instances.height > 0:
+                logger.warning(
+                    _NO_STORED_RESULT_MESSAGE,
+                    missing_instances.get_column(INSTANCE_ID_COL).n_unique(),
+                )
+
+        if merged_df.height == 0:
             # No results found in either database — return empty table preserving taginfo schema
             empty_table = taginfo.slice(0, 0)
             return _JoinedRecords(
@@ -4215,6 +4212,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 config, ViewStatus.UNAVAILABLE, note="no database attached"
             )
         if self._run_entry_counts is None:
+            if status != LoadStatus.CACHE_ONLY:
+                self._require_live_bindings()
             return self._head_without_rows(
                 config, ViewStatus.NOT_COMPUTED, note=JOB_NODE_NOT_RUN_NOTE
             )
@@ -4340,6 +4339,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 compute (loaded without a function pod, or a placeholder pod) and
                 ``load_only`` is false; or if its input is unavailable
                 (``CACHE_ONLY``): read its stored rows with ``as_source()``.
+            InconsistentSourceError: If distinct source objects share a content
+                hash, or sources with one ID differ in schema or key columns.
+            SourceSpecMismatchError: If a bound source now depends on a bindable slot
+                or the live inputs contain a cycle (ITL-1559).
         """
         from orcapod.pipeline.serialization import LoadStatus
 

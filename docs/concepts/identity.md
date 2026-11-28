@@ -13,7 +13,7 @@ The content hash captures schema, topology, and the **identity of the sources** 
 pipeline. It is computed recursively: each element's content hash depends on its own identity
 plus the content hashes of all its upstream elements, all the way back to the sources.
 
-A source's identity is its class, its schema, its `source_id` and its key columns (the
+Most sources use their schema, `source_id` and key columns in their identity (the
 `record_id_columns` that name its rows, or none when rows are named by position). What the
 `source_id` is depends on how the source was created:
 
@@ -23,13 +23,18 @@ A source's identity is its class, its schema, its `source_id` and its key column
 - File- and table-backed sources default to a name derived from their location (the file
   path for `CSVSource`, the table folder's path or URI for `DeltaTableSource`), not from the
   rows.
-- If you pass `source_id` yourself, you are naming the source: two sources with the same
-  class, schema, `source_id` and key columns have the same content hash even when their rows
-  differ.
+- If you pass `source_id` yourself, you are naming the source. The kind is part of the
+  canonical ID. For sources whose identity uses only the ID, schema and key columns,
+  matching those fields gives the same content hash even when the rows differ.
+  `DerivedSource(tags_as_data=...)` also hashes the tag-copy mapping. A derived source
+  without tag copies takes its identity from the producing node's content hash.
+  A pipeline or job registers one source object per content hash at capture, binding,
+  loading and execution.
+  See [source consistency](sources.md#source-ids-name-the-kind-that-reads-the-data).
 
 Two sources that differ only in their key columns name the same rows differently, so they
-are two sources: different content hashes (each gets its own cache), the same pipeline hash
-and the same `source_id`.
+have different content hashes and the same pipeline hash and `source_id`. A pipeline or
+job currently refuses to use both readings under that shared ID (ITL-1506).
 
 Rows are still identified individually. Each row carries its own content hash, and that
 per-row hash is what caching uses.
@@ -274,7 +279,7 @@ hashes:
 - the order of the names, mapping entries or keywords of an argument that names several:
   the columns of `select_columns`, `drop_columns`, `drop_nulls` and the other selections,
   the entries of `map_tags`, `map_data` and `map_columns`, the constraints of
-  `polars_filter`, the conditions and keywords of `filter` (and the operands of its `&` and
+  `polars_filter` (not recommended: see [PolarsFilter](operators.md#polarsfilter)), the conditions and keywords of `filter` (and the operands of its `&` and
   `|` and the values of its `is_in`), `tag_only_columns`, `tags_as_data`;
 - the order of the inputs of an operator that declares itself commutative (`Join`), and of
   the inputs of a function pod (for the ordered operators, see the table of orders that
@@ -350,7 +355,8 @@ source and stream kind, the function pod forms and a job. Today these cases stil
 (the test marks each as an expected failure naming its issue); they are being fixed before
 data context v1 is frozen:
 
-- the order of `polars_filter`'s predicates is in its identity (ITL-1247, undecided);
+- the order of `polars_filter`'s predicates is in its identity (ITL-1247, undecided;
+  `polars_filter` is not recommended: see [PolarsFilter](operators.md#polarsfilter));
 - a function pod over data-tags: its content and pipeline hash and its node's stored paths
   depend on the input's tag order and table layout (ITL-1246);
 - a stream built directly from a table (`ArrowTableStream`): its content hash depends on
