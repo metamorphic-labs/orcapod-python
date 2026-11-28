@@ -5,10 +5,14 @@ from typing import Any, ClassVar
 
 import pyarrow as pa
 
-from orcapod.core.sources.base import RootSource
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.stream_builder import SourceStreamBuilder
+from orcapod.core.sources._float_narrowing import (
+    float32_column_names,
+    warn_first_python_float,
+)
+from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
+    SourceStreamBuilder,
     normalize_record_id_columns,
     require_source_column_names,
     require_supported_nullable_types,
@@ -62,8 +66,6 @@ class DictSource(RootSource):
         super().__init__(source_id=source_id, **kwargs)
         tag_columns = _normalize_column_list(tag_columns)
 
-        # Accept either a Python SchemaLike (Mapping[str, type]) or a
-        # pa.Schema directly via data_schema; route to the converter accordingly.
         if data_schema is not None:
             names = (
                 data_schema.names
@@ -71,6 +73,8 @@ class DictSource(RootSource):
                 else data_schema.keys()
             )
             require_source_column_names(names, system_tag_columns)
+        # Retain the first mapping's origin if dict(row) would erase it.
+        first_row = None
         if type(data) in (list, tuple) and all(type(row) is dict for row in data):
             # All keys are already available without advancing a user iterator.
             require_source_column_names(
@@ -81,7 +85,12 @@ class DictSource(RootSource):
             rows = []
             for row in data:
                 require_source_column_names(row.keys(), system_tag_columns)
+                if not rows:
+                    first_row = row
                 rows.append(dict(row))
+
+        # Accept either a Python SchemaLike (Mapping[str, type]) or a
+        # pa.Schema directly via data_schema; route to the converter accordingly.
         if isinstance(data_schema, pa.Schema):
             require_supported_nullable_types(data_schema)
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
@@ -89,6 +98,9 @@ class DictSource(RootSource):
                 arrow_schema=data_schema,
             )
         else:
+            float32_columns = float32_column_names(data_schema)
+            if float32_columns and rows:
+                warn_first_python_float(rows[0], float32_columns, first_row)
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
                 rows,
                 python_schema=data_schema,
@@ -102,7 +114,7 @@ class DictSource(RootSource):
                 )
 
         self._key_columns = normalize_record_id_columns(record_id_columns) or ()
-        builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
+        builder = SourceStreamBuilder(self.data_context)
         result = builder.build(
             arrow_table,
             tag_columns=tag_columns,

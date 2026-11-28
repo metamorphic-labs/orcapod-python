@@ -430,7 +430,7 @@ class SpiralDBTableSource(RootSource):
             self._data_tags = source_data_tags(resolved_tags, tag_only_columns)
 
             # A zero-row stream with the table's columns answers every schema question.
-            self._builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
+            self._builder = SourceStreamBuilder(self.data_context)
             try:
                 template = self._builder.build(
                     schema.empty_table(),
@@ -579,9 +579,10 @@ class SpiralDBTableSource(RootSource):
         built beforehand is accepted as it is. The source's ``limit`` is its own and
         is not changed.
 
-        This source is not changed. ``where`` is a copy of the source with the
-        restriction applied to the copy in place; a later version offers those two
-        steps (``copy()`` and ``apply_restriction``) on their own.
+        Each call to ``where()`` makes a new source object. Call it once and reuse
+        the resulting object when the same restriction feeds multiple parts of a
+        pipeline. A later version offers ``copy()`` and ``apply_restriction`` as
+        separate steps.
 
         Args:
             *conditions: Mappings of column name to value, and conditions (built with
