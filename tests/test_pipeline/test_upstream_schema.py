@@ -389,6 +389,41 @@ def test_rewiring_join_accepts_permutation_with_replacement(reverse: bool) -> No
     ]
 
 
+def test_rewiring_join_permutation_does_not_hash_nested_raw_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cold nested Join's pipeline hash can require hashing the raw input rows."""
+
+    def inner(value: int) -> OperatorNode:
+        left = ArrowTableStream(
+            pa.table({"id": [1], "group": ["a"], "x": [value], "y": [2]}),
+            tag_columns=["id", "group"],
+        )
+        right = ArrowTableStream(
+            pa.table({"id": [1], "group": ["a"], "q": [3], "z": [4]}),
+            tag_columns=["id", "group"],
+        )
+        return OperatorNode(Join(), (left, right), label="inner")
+
+    original = inner(1)
+    replacement = inner(20)
+    right = DictSource(
+        [{"id": 1, "group": "a", "r": 8, "s": 9}],
+        tag_columns=["id", "group"],
+        tag_only_columns=True,
+    )
+    node = OperatorNode(Join(), (original, right), label="outer")
+
+    def require_no_rows(self: ArrowTableStream) -> pa.Table:
+        raise AssertionError("The setter hashed raw input rows")
+
+    monkeypatch.setattr(ArrowTableStream, "_identity_table", require_no_rows)
+    node.upstreams = (right, replacement)
+
+    assert node.upstreams[0] is right
+    assert node.upstreams[1] is replacement
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     "orchestrator", [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]

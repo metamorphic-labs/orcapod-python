@@ -4,6 +4,7 @@ from typing import cast
 
 import pyarrow as pa
 
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     StreamBase,
     schema_requires_io,
@@ -110,12 +111,15 @@ def _matches_after_permutation(
                 and not schema_requires_io(replacement, _SCHEMA_COLUMNS)
                 and _schema_difference(node, upstream, replacement) is None
             ):
-                remaining.pop(index)
+                _ = remaining.pop(index)
                 break
         else:
             return False
 
-    if any(schema_requires_io(s, _SCHEMA_COLUMNS) for s in (*upstreams, *replacements)):
+    inputs = (*upstreams, *replacements)
+    if any(schema_requires_io(s, _SCHEMA_COLUMNS) for s in inputs) or (
+        _has_nested_raw_arrow(inputs)
+    ):
         return True
 
     old_tag, old_data = operator.output_schema(*upstreams)
@@ -127,6 +131,26 @@ def _matches_after_permutation(
         and _same_fields(old_data, new_data)
         and set(old_with_system) - set(old_tag) == set(new_with_system) - set(new_tag)
     )
+
+
+def _has_nested_raw_arrow(inputs: tuple[StreamProtocol, ...]) -> bool:
+    """Find raw tables that an input's pipeline hash may hash by contents.
+
+    A direct raw input's pipeline hash uses only its schema. A nested Join builds
+    a frozenset of its operands, which can hash raw Arrow rows before computing
+    the pipeline hash. Treat a prediction above nested raw inputs as unavailable.
+    """
+    pending = [child for stream in inputs for child in stream.upstreams]
+    seen: set[int] = set()
+    while pending:
+        stream = pending.pop()
+        if id(stream) in seen:
+            continue
+        seen.add(id(stream))
+        if isinstance(stream, ArrowTableStream) and stream.producer is None:
+            return True
+        pending.extend(stream.upstreams)
+    return False
 
 
 def _same_fields(old: Schema, new: Schema) -> bool:
