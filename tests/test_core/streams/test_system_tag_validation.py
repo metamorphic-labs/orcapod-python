@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import cast
 
 import pyarrow as pa
 import pytest
@@ -91,3 +92,110 @@ def test_join_extends_complete_pairs_and_custom_system_tags() -> None:
     assert len(system_names) == 5
     custom = next(name for name in system_names if name.startswith("_tag_label::"))
     assert joined.column(custom).to_pylist() == ["custom"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_name", ["source_id", "record_id"])
+@pytest.mark.parametrize("operation", ["join", "merge_join", "batch", "group_by"])
+@pytest.mark.parametrize("execution", ["sync", "async"])
+@pytest.mark.parametrize("raw", [False, True], ids=["source", "raw"])
+async def test_extended_custom_id_tags_survive_operator_log(
+    custom_name: str, operation: str, execution: str, raw: bool
+) -> None:
+    """An ordinary custom string tag survives extension, LOG and further operators."""
+    from orcapod.channels import Channel, ReadableChannel
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.operators import Batch, GroupBy, MergeJoin, SelectDataColumns
+    from orcapod.protocols.core_protocols import (
+        DataProtocol,
+        StreamProtocol,
+        TagProtocol,
+    )
+    from orcapod.sources import ArrowTableSource
+    from orcapod.types import CacheMode
+
+    table = pa.table({"k": [1, 2], "x": [3, 4]}).append_column(
+        pa.field(custom_name, pa.string(), nullable=False), pa.array(["a", "b"])
+    )
+    left: StreamProtocol = (
+        ArrowTableStream(table, tag_columns=["k"], system_tag_columns=[custom_name])
+        if raw
+        else ArrowTableSource(
+            table,
+            tag_columns=["k"],
+            tag_only_columns=True,
+            system_tag_columns=[custom_name],
+        )
+    )
+    right: StreamProtocol = ArrowTableSource(
+        pa.table({"k": [1, 2], "y": [5, 6]}),
+        tag_columns=["k"],
+        tag_only_columns=True,
+    )
+    if operation == "join":
+        operator, inputs = Join(), (left, right)
+    elif operation == "merge_join":
+        operator, inputs = MergeJoin(), (left, right)
+    elif operation == "batch":
+        operator, inputs = Batch(batch_size=1), (left,)
+    else:
+        operator, inputs = GroupBy(by=["k"]), (left,)
+
+    config = {"system_tags": True}
+    expected = operator(*inputs).as_table(columns=config)
+    suffix = left.pipeline_hash().to_hex()
+    prefix = f"{constants.SYSTEM_TAG_PREFIX}{custom_name}{constants.BLOCK_SEPARATOR}"
+    [extended_name] = [
+        name
+        for name in expected.column_names
+        if name == prefix + suffix
+        or name.startswith(prefix + suffix + constants.FIELD_SEPARATOR)
+        and constants.BLOCK_SEPARATOR not in name[len(prefix) :]
+    ]
+    assert expected[extended_name].null_count == 0
+    projected = SelectDataColumns(["x"])(operator(*inputs)).as_table(columns=config)
+    assert projected[extended_name].equals(expected[extended_name])
+
+    store = InMemoryArrowDatabase()
+    node = OperatorJobNode(
+        operator, inputs, pipeline_database=store, cache_mode=CacheMode.LOG
+    )
+    if execution == "sync":
+        output = node.execute(*inputs).as_table(columns=config)
+    else:
+        readers: list[ReadableChannel[tuple[TagProtocol, DataProtocol]]] = []
+        for stream in inputs:
+            incoming = Channel[tuple[TagProtocol, DataProtocol]](buffer_size=4)
+            for row in stream.iter_data():
+                await incoming.writer.send(row)
+            await incoming.writer.close()
+            readers.append(incoming.reader)
+        outgoing = Channel[tuple[TagProtocol, DataProtocol]](buffer_size=4)
+        await node.async_execute(readers, outgoing.writer)
+        assert len(await outgoing.reader.collect()) == expected.num_rows
+        output = node.as_table(columns=config)
+    store.flush()
+    [path] = store.list_table_paths()
+    stored = store.get_all_records(path, record_id_column="_record_hash")
+    assert stored is not None
+    for actual in (output, stored):
+        assert actual.schema.field(extended_name).equals(
+            expected.schema.field(extended_name), check_metadata=True
+        )
+        assert sorted(cast("list[str]", actual[extended_name].to_pylist())) == sorted(
+            cast("list[str]", expected[extended_name].to_pylist())
+        )
+
+
+def test_detached_custom_id_tag_read_as_raw_requires_its_partner() -> None:
+    """A detached table can no longer distinguish a custom tag from a raw ID."""
+    from orcapod.operators import Batch
+
+    table = pa.table({"x": [1], "source_id": ["custom"]})
+    source = ArrowTableStream(table, system_tag_columns=["source_id"])
+    detached = Batch(batch_size=1)(source).as_table(columns={"system_tags": True})
+    _, partner = system_tag_column_names(source.pipeline_hash().to_hex())
+
+    with pytest.raises(InputValidationError, match=re.escape(partner)):
+        _ = ArrowTableStream(detached)
