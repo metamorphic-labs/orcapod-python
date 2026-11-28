@@ -1,13 +1,8 @@
 """The stored order of a ``set[T]`` whose element ``T`` is a logical type (ITL-922).
 
-A set has no order, so the order it is stored in, and with it the row hash, must come
-from its elements' values alone. A set of a logical type whose storage value is a scalar
-(text, bytes, a number) is put in the canonical order of
-``canonical_order.sort_set_elements``, as a set of a plain Arrow type is: a NaN, two
-elements with one storage value and elements that cannot be ordered are refused.
-
 Struct storage is compared by declared field order, recursively through lists and
-nested structs.
+nested structs. Scalar-stored logical sets retain their native comparison. For
+user-defined scalar types, a NaN or two elements with one storage value are refused.
 """
 
 from __future__ import annotations
@@ -873,7 +868,16 @@ def test_precomputed_converter_names_logical_set_column() -> None:
 
 @pytest.mark.parametrize(
     ("item_type", "low", "high"),
-    [(pa.float64(), -2.0, 1.0), (pa.large_string(), "A", "火")],
+    [
+        (pa.float64(), -2.0, 1.0),
+        (pa.large_string(), "A", "火"),
+        (pa.large_binary(), b"A", b"\xff"),
+        (
+            pa.struct([("n", pa.int64()), ("s", pa.large_string())]),
+            {"n": 2, "s": "z"},
+            {"n": 10, "s": "a"},
+        ),
+    ],
 )
 def test_list_keys_skip_python_ranking(
     monkeypatch: pytest.MonkeyPatch, item_type: pa.DataType, low: Any, high: Any
@@ -882,7 +886,7 @@ def test_list_keys_skip_python_ranking(
     from orcapod.semantic_types import canonical_order
 
     def unexpected(_keys: object) -> Never:
-        pytest.fail("scalar list keys entered Python ranking")
+        pytest.fail("list keys entered Python ranking")
 
     monkeypatch.setattr(canonical_order, "_ordinal_column", unexpected)
     shape = pa.struct([("items", pa.large_list(item_type)), ("value", pa.int64())])
@@ -952,3 +956,119 @@ def test_fixed_width_integer_list_keys_rank_columns(
         pl.Struct({"item_0": pl.Int64, "item_1": pl.Int64}),
         pl.List(pl.UInt32),
     ]
+
+
+def test_nested_dicts_share_one_sort(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Order all dict fields in one pass, keeping entries with their parent."""
+
+    @op.dataclass(frozen=True, eq=False)
+    class Mapping:
+        items: dict[str, int]
+
+    sort_indices = pc.sort_indices
+    sizes: list[int] = []
+
+    def record_size(table: pa.Table, *args: Any, **kwargs: Any) -> Any:
+        sizes.append(table.num_rows)
+        return sort_indices(table, *args, **kwargs)
+
+    monkeypatch.setattr(pc, "sort_indices", record_size)
+    stored = _stored(_source([{Mapping({"z": 2, "a": i}) for i in range(8)}], Mapping))
+    assert sizes == [16, 8]
+    assert stored["site0"] == [
+        {"items": [{"key": "a", "value": i}, {"key": "z", "value": 2}]}
+        for i in range(8)
+    ]
+
+
+def test_list_of_struct_sets_shares_one_sort(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch the sets in a list, preserving the list order and empty sets."""
+    sort_indices = pc.sort_indices
+    sizes: list[int] = []
+
+    def record_size(table: pa.Table, *args: Any, **kwargs: Any) -> Any:
+        sizes.append(table.num_rows)
+        return sort_indices(table, *args, **kwargs)
+
+    monkeypatch.setattr(pc, "sort_indices", record_size)
+    converter = get_default_context().type_converter
+    schema = {"s": list[set[ExactPoint]]}
+    converter.ensure_types_registered_for_schemas(Schema(schema))
+    data = [
+        {
+            "s": [{ExactPoint(i + 10, "z"), ExactPoint(i + 2, "a")} for i in range(8)]
+            + [set()]
+        }
+    ]
+    result = converter.python_dicts_to_arrow_table(data, python_schema=schema)
+    assert sizes == [16]
+    assert result["s"].to_pylist() == [
+        [[{"a": i + 2, "b": "a"}, {"a": i + 10, "b": "z"}] for i in range(8)] + [[]]
+    ]
+
+
+@pytest.mark.usefixtures("registered_types")
+def test_non_struct_sets_and_containers_skip_storage_ordering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep native order for primitive containers and scalar logical sets."""
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Never:
+        pytest.fail("a non-struct set entered storage ordering")
+
+    monkeypatch.setattr(pc, "sort_indices", unexpected)
+    converter = get_default_context().type_converter
+    schema: dict[str, Any] = {
+        "text": str,
+        "dict": dict[str, int],
+        "list": list[bytes],
+        "set": set[int],
+        "builtin": list[set[Path]],
+        "custom": list[set[Reading]],
+    }
+    converter.ensure_types_registered_for_schemas(Schema(schema))
+    row = {
+        "text": "value",
+        "dict": {"z": 2, "a": 1},
+        "list": [b"z", b"a"],
+        "set": {2, 1},
+        "builtin": [{Path("/z"), Path("/a")}],
+        "custom": [{Reading(2), Reading(-1)}],
+    }
+    expected = {
+        "text": "value",
+        "dict": [{"key": "a", "value": 1}, {"key": "z", "value": 2}],
+        "list": [b"z", b"a"],
+        "set": [1, 2],
+        "builtin": [["/a", "/z"]],
+        "custom": [[-1.0, 2.0]],
+    }
+    for count in (1, 2):
+        table = converter.python_dicts_to_arrow_table(
+            [row] * count, python_schema=schema
+        )
+        assert table.to_pylist() == [expected] * count
+
+
+@pytest.mark.usefixtures("registered_types")
+def test_scalar_logical_sets_validate_once_per_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check for duplicates across a column without mixing set rows."""
+    from orcapod.semantic_types import canonical_order
+
+    require_distinct = canonical_order._require_distinct
+    sizes: list[int] = []
+
+    def record_size(columns: list[pa.Array[Any]]) -> None:
+        sizes.append(len(columns[0]))
+        require_distinct(columns)
+
+    monkeypatch.setattr(canonical_order, "_require_distinct", record_size)
+    converter = get_default_context().type_converter
+    schema = {"s": set[Word]}
+    converter.ensure_types_registered_for_schemas(Schema(schema))
+    rows = [{"s": {Word("z"), Word("A")}} for _ in range(8)]
+    table = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
+    assert table["s"].to_pylist() == [["a", "z"]] * 8
+    assert sizes == [16]

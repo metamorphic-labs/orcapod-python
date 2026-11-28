@@ -30,11 +30,11 @@ import math
 import numbers
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from decimal import Decimal
-from itertools import islice, pairwise
-from typing import Any, TypeVar, cast, get_args, get_origin
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
 
 import polars as pl
 import pyarrow as pa
@@ -42,7 +42,14 @@ import pyarrow.compute as pc
 
 from orcapod.errors import CanonicalOrderError, LogicalSetCanonicalOrderError
 
+if TYPE_CHECKING:
+    from orcapod.logical_types.protocols import (
+        LogicalTypeProtocol,
+        TypeConverterProtocol,
+    )
+
 _T = TypeVar("_T")
+_StorageNormalizer = Callable[["pa.Array[Any]"], "pa.Array[Any]"]
 
 # A sort key: ``(0,)`` for None, ``(1, value)`` otherwise.
 _Rank = tuple[Any, ...]
@@ -150,67 +157,73 @@ def _list_sort_column(
 ) -> pa.Array[Any]:
     """Use one lexicographic key per stored list, comparing only its own children."""
     children = _sort_columns(array.flatten())
-    if len(children) == 1 and (
-        pa.types.is_integer(children[0].type)
-        or pa.types.is_floating(children[0].type)
-        or pa.types.is_boolean(children[0].type)
-        or pa.types.is_string(children[0].type)
-        or pa.types.is_large_string(children[0].type)
-    ):
-        # Dense rank compares list items lexicographically, with null items first
-        # and equal lists sharing a rank. List validity stays separate from length.
-        if isinstance(array, pa.LargeListArray) and not array.null_count:
-            offsets = array.offsets
-            if array.offset or offsets[0].as_py() != 0:
-                offsets = pc.subtract(offsets, offsets[0])
-            child = children[0]
-            if pa.types.is_integer(child.type) and not child.null_count:
-                # Rank short, fixed-width keys as scalar fields. This avoids
-                # comparing and hashing a separate list for every child.
-                width, remainder = divmod(len(child), len(array))
-                if 1 < width <= 4 and not remainder:
-                    lengths_match = pc.equal(
-                        pc.list_value_length(array), pa.scalar(width)
-                    )
-                    if pc.all(lengths_match).as_py():
-                        items = child.to_numpy().reshape(-1, width)
-                        return (
-                            pl.DataFrame(
-                                {f"item_{i}": items[:, i] for i in range(width)}
-                            )
-                            .to_struct()
-                            .rank("dense")
-                            .to_arrow()
-                        )
-            lists = pa.LargeListArray.from_arrays(offsets, children[0])
-            return pl.Series(lists).rank("dense").to_arrow()
-        # Rebuild offsets over the flattened children, which omit null parent lists.
-        offsets = pc.cumulative_sum(
-            pa.concat_arrays(
-                [
-                    pa.array([0], type=pa.int64()),
-                    pc.list_value_length(array).cast(pa.int64()).fill_null(0),
-                ]
-            )
+    # Polars ranks lists of native scalar keys. Use Arrow dense ranks for
+    # child types whose representation Polars cannot rank inside a list.
+    children = [
+        child
+        if (
+            pa.types.is_integer(child.type)
+            or pa.types.is_floating(child.type)
+            or pa.types.is_boolean(child.type)
+            or pa.types.is_string(child.type)
+            or pa.types.is_large_string(child.type)
+            or pa.types.is_binary(child.type)
+            or pa.types.is_large_binary(child.type)
         )
-        lists = pa.LargeListArray.from_arrays(
-            cast(pa.Int64Array, offsets), children[0], mask=pc.is_null(array)
-        )
-        return pl.Series(lists).rank("dense").to_arrow()
-    # All child columns hold built-in scalars. Tag nulls to put them first, including
-    # inside nested lists. The tuple comparison gives a proper prefix precedence.
-    child_keys = zip(
-        *(
-            [(value is not None, value) for value in column.to_pylist()]
-            for column in children
-        ),
-        strict=True,
-    )
-    keys = [
-        None if length is None else tuple(islice(child_keys, length))
-        for length in pc.list_value_length(array).to_pylist()
+        else pc.rank(child, tiebreaker="dense", null_placement="at_start")
+        for child in children
     ]
-    return _ordinal_column(keys)
+    if len(children) == 1:
+        child = children[0]
+    else:
+        # A list of struct-key ranks preserves the original lexicographic
+        # order. Rank the columns before putting them inside a list.
+        child = (
+            pl.DataFrame(pa.table({str(i): col for i, col in enumerate(children)}))
+            .to_struct()
+            .rank("dense")
+            .to_arrow()
+        )
+    if isinstance(array, pa.LargeListArray) and not array.null_count:
+        offsets = array.offsets
+        if array.offset or offsets[0].as_py() != 0:
+            offsets = pc.subtract(offsets, offsets[0])
+        if (
+            len(children) == 1
+            and pa.types.is_integer(child.type)
+            and not child.null_count
+        ):
+            # Rank short, fixed-width keys as scalar fields instead of lists.
+            width, remainder = divmod(len(child), len(array))
+            if 1 < width <= 4 and not remainder:
+                lengths_match = pc.equal(pc.list_value_length(array), pa.scalar(width))
+                if pc.all(lengths_match).as_py():
+                    items = child.to_numpy().reshape(-1, width)
+                    return (
+                        pl.DataFrame({f"item_{i}": items[:, i] for i in range(width)})
+                        .to_struct()
+                        .rank("dense")
+                        .to_arrow()
+                    )
+        return (
+            pl.Series(pa.LargeListArray.from_arrays(offsets, child))
+            .rank("dense")
+            .to_arrow()
+        )
+
+    # Rebuild offsets over the flattened children, which omit null parent lists.
+    offsets = pc.cumulative_sum(
+        pa.concat_arrays(
+            [
+                pa.array([0], type=pa.int64()),
+                pc.list_value_length(array).cast(pa.int64()).fill_null(0),
+            ]
+        )
+    )
+    lists = pa.LargeListArray.from_arrays(
+        cast(pa.Int64Array, offsets), child, mask=pc.is_null(array)
+    )
+    return pl.Series(lists).rank("dense").to_arrow()
 
 
 def _sort_columns(array: pa.Array[Any]) -> list[pa.Array[Any]]:
@@ -280,13 +293,17 @@ def _adjacent_equal(array: pa.Array[Any]) -> pa.BooleanArray:
 
 
 def ordered_set_storage(
-    elements: list[Any], storage_type: pa.DataType
+    elements: list[Any],
+    storage_type: pa.DataType,
+    *,
+    normalize: _StorageNormalizer | None = None,
 ) -> pa.Array[Any]:
     """Encode a logical set's elements once and return them in canonical order.
 
     Args:
         elements: The converted elements of one logical set.
         storage_type: The declared Arrow element storage type.
+        normalize: Orders nested unordered fields once their values are encoded.
 
     Returns:
         The exact Arrow storage values, in canonical order.
@@ -297,62 +314,181 @@ def ordered_set_storage(
     """
     try:
         array = pa.array(elements, type=storage_type)
+        if normalize is not None:
+            array = normalize(array)
         columns = _sort_columns(array)
         return _sort_set_array(array, columns) if len(array) > 1 else array
     except (TypeError, pa.ArrowException) as exc:
         raise LogicalSetCanonicalOrderError("values cannot be ordered") from exc
 
 
-def _validate_set_storage(elements: list[Any], storage_type: pa.DataType) -> None:
-    """Check an output row's stored keys for collisions without ordering the row."""
-    if not elements:
-        return
+def _validate_set_storage(
+    elements: list[Any],
+    storage_type: pa.DataType,
+    *,
+    normalize: _StorageNormalizer | None = None,
+    struct_elements: bool = False,
+) -> pa.Array[Any]:
+    """Validate the stored keys of one set without changing its order."""
     try:
         array = pa.array(elements, type=storage_type)
-        columns = _sort_columns(array)
-        if len(array) > 1:
-            keys = zip(*(column.to_pylist() for column in columns), strict=True)
-            if len(set(keys)) != len(array):
+        keys = _sort_columns(normalize(array) if normalize is not None else array)
+        if struct_elements and len(array) > 1:
+            # Eager function output validates one row before it can be yielded.
+            # Hashing its flat keys avoids setting up a second Arrow table per row.
+            tuples = zip(*(key.to_pylist() for key in keys), strict=True)
+            if len(set(tuples)) != len(array):
                 raise LogicalSetCanonicalOrderError("duplicate key or set element")
+        elif not struct_elements:
+            _require_distinct(keys)
+        return array
     except (TypeError, pa.ArrowException) as exc:
         raise LogicalSetCanonicalOrderError("values cannot be ordered") from exc
 
 
-def _ordered_dict_storage(
-    entries: list[dict[str, Any]], entry_type: pa.DataType
-) -> pa.Array[Any]:
-    """Order typed dict entries by their keys and reject equal stored keys."""
-    try:
-        array = cast(pa.StructArray, pa.array(entries, type=entry_type))
-        columns = _sort_columns(array.field("key"))
-        return _sort_set_array(array, columns) if len(array) > 1 else array
-    except (TypeError, pa.ArrowException) as exc:
-        raise LogicalSetCanonicalOrderError("values cannot be ordered") from exc
+def _require_distinct(columns: list[pa.Array[Any]]) -> None:
+    """Check stored equality, with nulls and both signs of zero comparing equal."""
+    if len(columns[0]) <= 1:
+        return
+    # Arrow grouping distinguishes IEEE zero bit patterns. Normalize only the
+    # comparison key so storage keeps the original sign.
+    keys = [
+        pc.if_else(
+            pc.equal(column, pa.scalar(0.0, type=column.type)),
+            pa.scalar(0.0, type=column.type),
+            column,
+        )
+        if pa.types.is_floating(column.type)
+        else column
+        for column in columns
+    ]
+    names = [str(i) for i in range(len(keys))]
+    table = pa.Table.from_arrays(keys, names=names)
+    if (
+        table.group_by(names, use_threads=False).aggregate([]).num_rows
+        != table.num_rows
+    ):
+        raise LogicalSetCanonicalOrderError("duplicate key or set element")
+
+
+def _list_with_values(
+    storage: pa.LargeListArray[Any], values: pa.Array[Any]
+) -> pa.LargeListArray[Any]:
+    """Rebuild list storage with the same offsets, type and validity."""
+    return pa.LargeListArray.from_arrays(
+        storage.offsets, values, type=storage.type, mask=pc.is_null(storage)
+    )
 
 
 def _ordered_set_column(
-    rows: list[list[Any] | None], storage_type: pa.LargeListType[Any]
+    rows: list[list[Any] | None],
+    storage_type: pa.LargeListType[Any],
+    *,
+    normalize: _StorageNormalizer | None = None,
+    order: bool = True,
 ) -> pa.LargeListArray[Any]:
-    """Encode and sort the elements of a column, keeping each set in its row."""
+    """Encode a column of sets, keeping each set in its row."""
     try:
         storage = cast("pa.LargeListArray[Any]", pa.array(rows, type=storage_type))
-        elements = storage.values
-        if len(elements) == 0:
-            return storage
-        columns = _sort_columns(elements)
-        if pc.max(pc.list_value_length(storage)).as_py() <= 1:
-            return storage
-        sorted_elements = _sort_set_array(
-            elements, [pc.list_parent_indices(storage), *columns]
-        )
-        return pa.LargeListArray.from_arrays(
-            storage.offsets,
-            sorted_elements,
-            type=storage_type,
-            mask=pc.is_null(storage),
-        )
+        if normalize is not None:
+            storage = _list_with_values(storage, normalize(storage.values))
+        if order:
+            return _order_unordered_lists(storage)
+        if len(storage.values):
+            columns = _sort_columns(storage.values)
+            if pc.max(pc.list_value_length(storage)).as_py() > 1:
+                _require_distinct([pc.list_parent_indices(storage), *columns])
+        return storage
     except (TypeError, pa.ArrowException) as exc:
         raise LogicalSetCanonicalOrderError("values cannot be ordered") from exc
+
+
+def _order_unordered_lists(
+    storage: pa.LargeListArray[Any], *, dict_keys: bool = False
+) -> pa.LargeListArray[Any]:
+    """Sort and check dict keys or set items in one pass across their parents."""
+    elements = storage.values
+    if not len(elements):
+        return storage
+    keys = cast(pa.StructArray, elements).field("key") if dict_keys else elements
+    columns = _sort_columns(keys)
+    if pc.max(pc.list_value_length(storage)).as_py() <= 1:
+        return storage
+    return _list_with_values(
+        storage, _sort_set_array(elements, [pc.list_parent_indices(storage), *columns])
+    )
+
+
+def _nested_unordered_order(
+    logical_type: LogicalTypeProtocol, converter: TypeConverterProtocol
+) -> _StorageNormalizer | None:
+    """Resolve the unordered fields of a struct from its declared Python annotations."""
+    from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
+
+    def struct_order(
+        kind: pa.StructType, fields: Sequence[tuple[str, Any]]
+    ) -> _StorageNormalizer | None:
+        operations = {
+            i: operation
+            for i, (name, annotation) in enumerate(fields)
+            if (operation := resolve(kind.field(name).type, annotation)) is not None
+        }
+        if not operations:
+            return None
+
+        def normalize_struct(array: pa.Array[Any]) -> pa.StructArray:
+            struct = cast(pa.StructArray, array)
+            children = [struct.field(i) for i in range(kind.num_fields)]
+            for i, operation in operations.items():
+                children[i] = operation(children[i])
+            return pa.StructArray.from_arrays(
+                children, fields=list(kind), mask=pc.is_null(struct)
+            )
+
+        return normalize_struct
+
+    def resolve(kind: pa.DataType, annotation: Any) -> _StorageNormalizer | None:
+        if not isinstance(kind, (pa.LargeListType, pa.StructType)):
+            return None
+        origin = get_origin(annotation)
+        args = get_args(annotation)
+        if origin in (typing.Union, types.UnionType):
+            return resolve(kind, next(arg for arg in args if arg is not type(None)))
+        if isinstance(kind, pa.StructType):
+            if origin is tuple:
+                return struct_order(
+                    kind, [(f"f{i}", arg) for i, arg in enumerate(args)]
+                )
+            child_type = converter.get_logical_type_for_python_type(annotation)
+            if isinstance(child_type, UserClassLogicalType):
+                return struct_order(kind, child_type.field_annotations)
+            return None
+        if origin not in (list, tuple, dict, set) or not args:
+            return None
+        if origin is dict:
+            entry_type = cast(pa.StructType, kind.value_type)
+            normalize_items = struct_order(
+                entry_type, [("key", args[0]), ("value", args[1])]
+            )
+        else:
+            normalize_items = resolve(kind.value_type, args[0])
+        unordered = origin in (dict, set)
+        if not unordered and normalize_items is None:
+            return None
+
+        def normalize_list(array: pa.Array[Any]) -> pa.LargeListArray[Any]:
+            storage = cast("pa.LargeListArray[Any]", array)
+            if normalize_items is not None:
+                storage = _list_with_values(storage, normalize_items(storage.values))
+            if unordered:
+                storage = _order_unordered_lists(storage, dict_keys=origin is dict)
+            return storage
+
+        return normalize_list
+
+    if isinstance(logical_type, UserClassLogicalType):
+        return struct_order(logical_type.storage_type, logical_type.field_annotations)
+    return None
 
 
 def _sort_set_array(

@@ -10,15 +10,15 @@ Struct storage fell back to representation-text order, which put a field with
 enter storage. A scalar-stored logical type could also admit NaNs and equal
 storage values.
 
-**Fix:** Apply canonical order after coercion to the declared Arrow element type.
+**Fix:** Apply canonical order to struct-stored elements after Arrow coercion.
 Sort the struct fields in declared order and use a lexicographic key for each
 list field. Sort nested dict keys and set items in their own declared storage
 types before comparing the enclosing elements. Check adjacent sorted values
 for duplicates within each set. Multi-row table conversion encodes and sorts
 each set column in one pass, including precomputed and function-stream tables.
 Function iteration validates each row's stored keys before yielding it.
-The five built-in scalar-stored types keep their
-native sort for standalone sets. The same order applies to classes rebuilt
-from metadata. Reject NaNs at any depth, incomparable values and duplicate
-storage values. The conversion boundary supplies the column name. Rebuilding
-sets of user classes can change affected row hashes.
+Sets of other logical types keep their native sort. For user-defined scalar
+storage, one Arrow pass per table column rejects NaNs and duplicate stored
+values. The same ordering rules apply to classes rebuilt from metadata.
+The conversion boundary supplies the column name. Rebuilding sets of user
+classes can change affected row hashes.

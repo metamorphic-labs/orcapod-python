@@ -58,7 +58,7 @@ def table_from_storage(
             continue
         kind = field.type
         if not isinstance(kind, pa.ExtensionType) or not kind.extension_name.startswith(
-            "set["
+            ("set[", "list[")
         ):
             continue
         storage_type = kind.storage_type

@@ -35,7 +35,6 @@ from orcapod.errors import (
 )
 from orcapod.semantic_types.canonical_order import (
     _in_logical_set,
-    _ordered_dict_storage,
     ordered_set_storage,
     sort_dict_entries,
     sort_set_elements,
@@ -1478,7 +1477,7 @@ class UniversalTypeConverter:
             field_type = field.type
             if not isinstance(
                 field_type, pa.ExtensionType
-            ) or not field_type.extension_name.startswith("set["):
+            ) or not field_type.extension_name.startswith(("set[", "list[")):
                 continue
             annotation = python_schema.get(field.name)
             nullable = allow_explicit_null
@@ -1487,12 +1486,12 @@ class UniversalTypeConverter:
                 if len(args) == 2 and type(None) in args:
                     annotation = next(arg for arg in args if arg is not type(None))
                     nullable = True
-            if get_origin(annotation) is not set:
+            if get_origin(annotation) not in (set, list):
                 continue
             logical_type = registry.get_by_python_type(typing.cast(type, annotation))
             if (
                 not isinstance(logical_type, ListLogicalType)
-                or not logical_type._orders_stored_sets
+                or not logical_type._batches_sets
                 or not field_type.equals(logical_type.get_arrow_extension_type())
             ):
                 continue
@@ -1505,7 +1504,7 @@ class UniversalTypeConverter:
             ):
                 continue
             try:
-                storage = logical_type._python_sets_to_storage(values, self)
+                storage = logical_type._python_values_to_storage(values, self)
             except CanonicalOrderError as exc:
                 raise type(exc)(f"Column {field.name!r}: {exc}") from exc
             except UnsupportedValueError as exc:
@@ -2041,18 +2040,14 @@ class UniversalTypeConverter:
 
             # A dict is order independent: entries are stored in canonical key order
             # so equal dicts store and hash identically (ITL-905).
-            def convert_dict(value: Any) -> list[dict[str, Any]] | pa.Array[Any]:
+            def convert_dict(value: Any) -> list[dict[str, Any]]:
                 if value is None:
                     raise _none_not_admitted(python_type)
                 entries = [
                     {"key": key_converter(k), "value": value_converter(v)}
                     for k, v in value.items()
                 ]
-                if _in_logical_set.get():
-                    storage_type = self.python_type_to_arrow_type(python_type)
-                    assert isinstance(storage_type, pa.LargeListType)
-                    return _ordered_dict_storage(entries, storage_type.value_type)
-                return sort_dict_entries(entries)
+                return entries if _in_logical_set.get() else sort_dict_entries(entries)
 
             return convert_dict
 
@@ -2061,15 +2056,13 @@ class UniversalTypeConverter:
             # order, which depends on PYTHONHASHSEED for str and bytes (ITL-905).
             element_converter = self.get_python_to_arrow_converter(args[0])
 
-            def convert_set(value: Any) -> list[Any] | pa.Array[Any]:
+            def convert_set(value: Any) -> list[Any]:
                 if value is None:
                     raise _none_not_admitted(python_type)
                 elements = [element_converter(item) for item in value]
-                if _in_logical_set.get():
-                    return ordered_set_storage(
-                        elements, self.python_type_to_arrow_type(args[0])
-                    )
-                return sort_set_elements(elements)
+                return (
+                    elements if _in_logical_set.get() else sort_set_elements(elements)
+                )
 
             return convert_set
 

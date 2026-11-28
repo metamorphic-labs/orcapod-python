@@ -114,7 +114,7 @@ class UserClassLogicalType(BaseLogicalType):
         self._logical_name = logical_name
         self._python_type = python_type
         self._storage_type = storage_type
-        self._field_annotations = field_annotations
+        self._field_annotations = tuple(field_annotations)
         self._identity_record = identity_record
 
         metadata: dict[str, Any] = {"category": self.category}
@@ -143,6 +143,11 @@ class UserClassLogicalType(BaseLogicalType):
     def identity_record(self) -> dict[str, Any] | None:
         """The identity record, or ``None`` for a logical type built without one."""
         return self._identity_record
+
+    @property
+    def field_annotations(self) -> tuple[tuple[str, Any], ...]:
+        """The declared annotations of stored fields, in storage order."""
+        return self._field_annotations
 
     @property
     def storage_type(self) -> pa.StructType:
