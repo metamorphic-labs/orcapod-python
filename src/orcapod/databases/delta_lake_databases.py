@@ -26,7 +26,11 @@ from orcapod.databases._row_index import (
     matching_rows,
     rows_at,
 )
-from orcapod.databases._write_tracking import note_queued_write
+from orcapod.databases._write_tracking import (
+    finish_whole_flush,
+    note_queued_write,
+    note_whole_flush,
+)
 from orcapod.databases.delta_arrow_types import (
     ARROW_TYPE_KEY,
     first_column_out_of_stored_range,
@@ -3485,6 +3489,7 @@ class DeltaTableDatabase:
             RuntimeError: If batches failed with other errors only, naming the
                 failed batches, with the first failure as its ``__cause__``.
         """
+        note_whole_flush(self._pending_commits)
         # A flush is where this database looks at the store again (ITL-1173).
         self._absent_tables.clear()
         errors: list[tuple[str, Exception]] = []
@@ -3512,6 +3517,7 @@ class DeltaTableDatabase:
             raise RuntimeError(
                 f"Failed to flush {len(errors)} batch(es): {failed_keys}"
             ) from errors[0][1]
+        finish_whole_flush(self._pending_commits)
 
     def pending_result(
         self, record_path: tuple[str, ...], record_id: bytes
@@ -3519,6 +3525,7 @@ class DeltaTableDatabase:
         """Return a commit dependency for a buffered result, or verify it is stored."""
         key = self._get_record_key(record_path)
         if record_id in self._pending_record_ids.get(key, ()):
+            note_queued_write(self._pending_commits)
             return self._pending_commits.attempt(key)
         if record_id not in self._stored_ids(record_path):
             raise ValueError("The referenced result is neither stored nor pending.")

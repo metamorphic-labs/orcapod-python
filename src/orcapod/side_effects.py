@@ -459,12 +459,16 @@ def _execute_side_effect_row(
     ):
         try:
             prior = pipeline_database.get_record_by_id(table_path, entry_id)
+            if prior is not None:
+                with track_database_write(
+                    pipeline_database, table_path, (entry_id,), retry=True
+                ):
+                    # A buffered receipt suppresses delivery but still needs a commit.
+                    return (tag, data)
         except OrcapodDatabaseError as exc:
             # A failed lookup fails the run like a failed write: name pod and row.
             exc.add_context(node_label=pod_name, tag=tag.as_dict())
             raise
-        if prior is not None:
-            return (tag, data)  # already completed — re-emit without re-delivery
 
     # 3. Build InvocationContext (invocation_hash derived lazily via format_id()).
     ctx = InvocationContext(

@@ -10,7 +10,11 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.core.operators import GroupBy, SelectDataColumns
-from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    DeltaTableDatabase,
+    InMemoryArrowDatabase,
+)
 from orcapod.errors import OrcapodDatabaseWriteError
 from orcapod.invocation import InvocationContext
 from orcapod.pipeline import AsyncPipelineOrchestrator
@@ -21,7 +25,7 @@ from orcapod.side_effects import SideEffectPod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
 
-from .test_mixed_function_commits import ProtocolDatabase
+from .test_mixed_function_commits import CommitConnector, ProtocolDatabase
 
 JOB_RUNNERS = ("sync", "async", "run_async")
 RUNNERS = (*JOB_RUNNERS, "node")
@@ -74,7 +78,9 @@ async def _run(
 
 
 def _make_job(
-    store: DeltaTableDatabase, attached: ArrowDatabaseProtocol, source: ArrowTableSource
+    store: ArrowDatabaseProtocol,
+    attached: ArrowDatabaseProtocol,
+    source: ArrowTableSource,
 ) -> PipelineJob:
     """Route an operator's log to an independently constructed database."""
     job = PipelineJob(name="job", database=store)
@@ -111,24 +117,27 @@ async def test_a_run_commits_a_manually_attached_operator_log(
         assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_manually_attached_function_store_is_committed(
-    tmp_path: Path, source: ArrowTableSource, *, asynchronous: bool
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_a_manually_attached_function_store_is_committed(
+    tmp_path: Path, runner: str, source: ArrowTableSource
 ) -> None:
-    """Function nodes already commit both their result and pipeline tables."""
+    """The job flushes the attachment even after its function tables committed."""
     job = PipelineJob(name="job", database=DeltaTableDatabase(tmp_path))
     with job:
         total.pod(source, label="sum")
-    job.nodes["sum"].attach_databases(
-        pipeline_database=DeltaTableDatabase(tmp_path).at("mine")
-    )
-    orchestrator = AsyncPipelineOrchestrator() if asynchronous else None
-    job.run(orchestrator=orchestrator)
+    attachment = DeltaTableDatabase(tmp_path).at("mine")
+    job.nodes["sum"].attach_databases(pipeline_database=attachment)
+    attachment.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+
+    await _run(job, runner)
+    assert (tmp_path / "mine" / "pending" / "_delta_log").is_dir()
     logs = list((tmp_path / "mine").rglob("_delta_log"))
-    assert {log.parent.name for log in logs} == {"pdb_v2", "rdb_v1"}
+    assert {log.parent.name for log in logs} == {"pdb_v2", "rdb_v1", "pending"}
     assert all(
         deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
         for log in logs
+        if log.parent.name != "pending"
     )
 
 
@@ -363,6 +372,67 @@ async def test_duplicate_operator_logs_do_not_flush_an_attached_store(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_durable_connector_duplicates_leave_the_attachment_unflushed(
+    tmp_path: Path, runner: str, source: ArrowTableSource
+) -> None:
+    """A connector defers durable duplicate checking to the upsert."""
+    connector = CommitConnector()
+    attachment = ConnectorArrowDatabase(connector)
+    job = _make_job(DeltaTableDatabase(tmp_path), attachment, source)
+    await _run(job, runner)
+    attachment.flush()
+    reopened = ConnectorArrowDatabase(connector)
+    existing_paths = reopened.list_table_paths()
+    assert len(existing_paths) == 1
+    for label in ("other", "grouped"):
+        job.nodes[label].clear_cache()
+    attachment.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+
+    for _ in range(2):
+        await _run(job, runner)
+        assert job.nodes["grouped"].as_table().num_rows == 2
+        assert reopened.list_table_paths() == existing_paths
+        job.nodes["grouped"].clear_cache()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("fail_run", [False, True])
+async def test_an_alias_of_a_wrapped_job_store_keeps_main_flush_order(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_run: bool,
+) -> None:
+    """The existing whole flushes cover an alias behind a protocol wrapper."""
+    store = ProtocolDatabase(DeltaTableDatabase(tmp_path))
+    job = _make_job(store, store.at("alias"), source)
+    original_flush = DeltaTableDatabase.flush
+    paths: list[tuple[str, ...]] = []
+
+    def record_flush(database: DeltaTableDatabase) -> None:
+        paths.append(database.base_path)
+        original_flush(database)
+
+    class FailRun(NoOpObserver):
+        def on_run_end(self, run_id: str) -> None:
+            raise RuntimeError("observer failed")
+
+    monkeypatch.setattr(DeltaTableDatabase, "flush", record_flush)
+    if fail_run:
+        with pytest.raises(RuntimeError, match="observer failed"):
+            await _run(job, runner, observer=FailRun())
+    else:
+        await _run(job, runner)
+    assert paths == [("job",), ("job", "_result")]
+    (log,) = (tmp_path / "alias").rglob("_delta_log")
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
 @pytest.mark.parametrize("wrapped", [False, True], ids=["native", "protocol"])
 async def test_retry_commits_operator_logs_left_pending_by_a_failed_flush(
     tmp_path: Path,
@@ -427,3 +497,48 @@ async def test_a_side_effect_log_is_committed_to_its_attachment(
     await _run(job, runner)
     (log,) = tmp_path.rglob("_delta_log")
     assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("wrapped", [False, True], ids=["native", "protocol"])
+async def test_retry_commits_a_pending_side_effect_receipt_without_redelivery(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    wrapped: bool,
+) -> None:
+    """A remembered delivery remains eligible for commit until it is durable."""
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    delivered: list[tuple[int, int]] = []
+
+    def deliver(ctx: InvocationContext, x: int, y: int) -> None:
+        """Record each delivery to detect a repeated call."""
+        delivered.append((x, y))
+
+    with job:
+        _ = SideEffectPod(deliver)(source, label="delivery")
+    store = DeltaTableDatabase(tmp_path)
+    attachment = ProtocolDatabase(store) if wrapped else store
+    job.nodes["delivery"].attach_databases(attachment)
+
+    def fail() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attachment, "flush", fail)
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+    assert not list(tmp_path.rglob("_delta_log"))
+
+    await _run(job, runner)
+    assert sorted(delivered) == [(1, 3), (2, 4)]
+    (log,) = tmp_path.rglob("_delta_log")
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+    attachment.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+    job.nodes["delivery"].clear_cache()
+    await _run(job, runner)
+    assert sorted(delivered) == [(1, 3), (2, 4)]
+    assert not (tmp_path / "pending" / "_delta_log").exists()

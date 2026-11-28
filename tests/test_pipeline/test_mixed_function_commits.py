@@ -171,6 +171,7 @@ def test_mixed_database_batches_keep_main_cadence(
     )
     whole_flushes: dict[type, int] = defaultdict(int)
     promotions: dict[str, list[int]] = defaultdict(list)
+    attached_result_flushes = 0
     flush_memory = InMemoryArrowDatabase.flush
     flush_noop = NoOpArrowDatabase.flush
     promote = getattr(InMemoryArrowDatabase, "flush_pending_table", None)
@@ -186,7 +187,11 @@ def test_mixed_database_batches_keep_main_cadence(
                 promotions[key.split("/")[-1]].append(inserted)
 
     def observe_memory(db: InMemoryArrowDatabase) -> None:
-        whole_flushes[InMemoryArrowDatabase] += 1
+        nonlocal attached_result_flushes
+        if db is results:
+            attached_result_flushes += 1
+        else:
+            whole_flushes[InMemoryArrowDatabase] += 1
         before = heap_rows(db)
         flush_memory(db)
         record_promotions(db, before)
@@ -214,6 +219,9 @@ def test_mixed_database_batches_keep_main_cadence(
     # Main flushes once per full batch, once at node end and twice at job end
     # for in-memory and no-op pipeline stores, even when the last batch is empty.
     expected_whole = 3 + (5 // every if every is not None else 0)
+    assert attached_result_flushes == int(
+        result_kind == "memory" and pipeline_kind != "noop"
+    )
     if pipeline_kind == "memory":
         assert whole_flushes[InMemoryArrowDatabase] == expected_whole
         assert promotions[PIPELINE] == pipeline_batches
@@ -614,4 +622,8 @@ def test_complete_protocol_database_preserves_main_rows_and_flushes(
         19,
         22,
     ]
-    assert calls == [("pipeline", "mixed")] * 4 + [("pipeline", "mixed", "_result")]
+    expected: list[tuple[str, ...]] = [("pipeline", "mixed")] * 4
+    expected.append(("pipeline", "mixed", "_result"))
+    if placement != "shared":
+        expected.append(("result",))
+    assert calls == expected

@@ -19,7 +19,11 @@ from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.databases._write_tracking import collect_database_writes, database_queue
+from orcapod.databases._write_tracking import (
+    collect_database_writes,
+    collect_owned_flush_queues,
+    database_queue,
+)
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -108,9 +112,11 @@ class _PreparedRun:
     owned_queues: tuple[object, ...]
     pending_node_writes: "DatabaseWrites" = field(default_factory=dict)
 
-    def additional_databases(self) -> "Iterator[ArrowDatabaseProtocol]":
+    def additional_databases(
+        self, covered_queues: set[int]
+    ) -> "Iterator[ArrowDatabaseProtocol]":
         """Yield one view per additional database queue the job wrote to."""
-        covered = {id(queue) for queue in self.owned_queues}
+        covered = set(covered_queues)
         for queue, database in self.pending_node_writes.values():
             if id(queue) in covered or id(database) in covered:
                 continue
@@ -1475,9 +1481,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             commit_every_rows: As for ``run``.
             load_only: As for ``run``.
         """
+        covered_queues = {id(queue) for queue in prepared.owned_queues}
         try:
             with (
-                collect_database_writes(prepared.pending_node_writes),
+                collect_database_writes(prepared.pending_node_writes, covered_queues),
                 contextlib.ExitStack() as batched,
             ):
                 # Function nodes commit every commit_every_rows rows (ITL-919).
@@ -1492,17 +1499,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             # been withdrawn, and pending results still gate their dependent records.
             # A cancelled or interrupted run clears its nodes without flushing here.
             if isinstance(run_error, Exception) and not load_only:
+                with collect_owned_flush_queues(covered_queues):
+                    flush_best_effort(
+                        run_error,
+                        prepared.pipeline_db,
+                        prepared.result_db,
+                        # Records a separate result database's flush released (ITL-1408).
+                        *(
+                            (prepared.pipeline_db,)
+                            if self._result_database is not None
+                            else ()
+                        ),
+                    )
                 flush_best_effort(
-                    run_error,
-                    prepared.pipeline_db,
-                    prepared.result_db,
-                    # Records a separate result database's flush released (ITL-1408).
-                    *(
-                        (prepared.pipeline_db,)
-                        if self._result_database is not None
-                        else ()
-                    ),
-                    *prepared.additional_databases(),
+                    run_error, *prepared.additional_databases(covered_queues)
                 )
             clear_run_rows(plan.to_run)
             raise
@@ -1554,16 +1564,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Pending results gate the pipeline records that name them (ITL-1412),
                 # across databases too, so no order of these flushes publishes a record
                 # before its result.
-                database.flush()
-                database = result_db
-                database.flush()
-                if self._result_database is not None:
-                    # A separate result database (ITL-1408): records the result flush
-                    # just released are still queued in the pipeline database.
-                    database = pipeline_db
+                covered_queues = {id(queue) for queue in prepared.owned_queues}
+                with collect_owned_flush_queues(covered_queues):
                     database.flush()
+                    database = result_db
+                    database.flush()
+                    if self._result_database is not None:
+                        # A separate result database (ITL-1408): records the result flush
+                        # just released are still queued in the pipeline database.
+                        database = pipeline_db
+                        database.flush()
                 # Node writes can target their own database objects (ITL-1383).
-                for database in prepared.additional_databases():
+                for database in prepared.additional_databases(covered_queues):
                     database.flush()
         except OrcapodDatabaseReadError as exc:
             # A stored table could not be read: report the read failure itself.

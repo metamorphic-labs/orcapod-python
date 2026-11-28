@@ -73,7 +73,7 @@ from orcapod.core.data_function import output_source_info
 from orcapod.core.datagrams.tag_data import Data, EmptyData, Tag
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
 from orcapod.databases._write_tracking import (
-    finish_database_table_write,
+    discard_dry_run_write,
     track_database_write,
 )
 from orcapod.errors import (
@@ -2442,7 +2442,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 flush=True,
                 table_flush=True,
             ) from exc
-        finish_database_table_write(database, path)
+        if result and not publish_records:
+            discard_dry_run_write(database, path)
 
     def _commit_pending_writes(self) -> None:
         """Commit results before publishing any records that depend on them."""

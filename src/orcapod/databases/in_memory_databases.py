@@ -11,7 +11,11 @@ import pyarrow.compute as pc
 
 from orcapod.databases._pending_commits import PendingCommit, PendingCommits
 from orcapod.databases._row_index import KeyIndex, compact_tail, matching_rows
-from orcapod.databases._write_tracking import note_queued_write
+from orcapod.databases._write_tracking import (
+    finish_whole_flush,
+    note_queued_write,
+    note_whole_flush,
+)
 from orcapod.databases.utils import (
     coerce_record_id,
     first_changed_column,
@@ -360,6 +364,7 @@ class InMemoryArrowDatabase:
         """Return a commit dependency for a buffered result, or verify it is stored."""
         key = self._get_record_key(record_path)
         if record_id in self._pending_record_ids.get(key, ()):
+            note_queued_write(self._pending_commits)
             return self._pending_commits.attempt(key)
         if record_id not in self._committed_id_index(key):
             raise ValueError("The referenced result is neither stored nor pending.")
@@ -390,8 +395,10 @@ class InMemoryArrowDatabase:
 
     def flush(self) -> None:
         """Promote the ready batches in the shared queue."""
+        note_whole_flush(self._pending_commits)
         for record_key in list(self._pending_batches):
             self._flush_by_key(record_key)
+        finish_whole_flush(self._pending_commits)
 
     def refresh_table(self, record_path: tuple[str, ...]) -> None:
         """Nothing to refresh: every view reads the one shared store (ITL-1408).
