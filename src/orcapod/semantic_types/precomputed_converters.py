@@ -170,11 +170,12 @@ class SemanticSchemaConverter:
                 when the caller needs to enforce specific field types or nullable
                 flags that differ from what was inferred at construction time.
         """
-        schema, checked_columns = (
-            (self.arrow_schema, self._checked_columns)
-            if not arrow_schema or arrow_schema is self.arrow_schema
-            else self.universal_converter._prepare_table_schema(
-                self.python_schema, arrow_schema
+        schema = arrow_schema or self.arrow_schema
+        checked_columns = (
+            self._checked_columns
+            if schema is self.arrow_schema
+            else self.universal_converter._explicit_checked_columns(
+                self.python_schema, schema
             )
         )
         encoded_columns = (

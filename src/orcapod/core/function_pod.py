@@ -1575,9 +1575,13 @@ class FunctionPodStream(StreamBase):
         python_schema.update(self.output_schema()[1])
         all_tags_as_tables = arrow_utils.concat_tables_by_name(tag_tables)
         assert data_schema is not None
-        if isinstance(converter, UniversalTypeConverter):
+        if isinstance(converter, UniversalTypeConverter) and (
+            checked_columns := converter._explicit_checked_columns(
+                python_schema, data_schema
+            )
+        ):
             all_data_as_tables = converter._storage_table(
-                all_data, python_schema, data_schema
+                all_data, python_schema, data_schema, checked_columns
             )
         else:
             struct_data = converter.python_dicts_to_struct_dicts(

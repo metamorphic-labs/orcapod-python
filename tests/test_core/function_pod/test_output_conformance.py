@@ -1366,3 +1366,45 @@ def test_plain_output_iteration_uses_native_storage() -> None:
         sys.setprofile(previous)
 
     assert entered == set()
+
+
+@dataclass
+class WrappedOutputSet:
+    entries: set[WithDict]
+    score: float = 0.0
+
+
+def test_wrapped_function_set_sorts_only_during_table_assembly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager iteration validates wrapped sets and table assembly orders the column."""
+    sizes: list[int] = []
+    original_sort = pc.sort_indices
+
+    def record_size(values: Any, *args: Any, **kwargs: Any) -> Any:
+        sizes.append(len(values))
+        return original_sort(values, *args, **kwargs)
+
+    monkeypatch.setattr(pc, "sort_indices", record_size)
+    # A NaN outside the set is an ordinary field, not an ordering key.
+    value = WrappedOutputSet(
+        {WithDict({5.0: 0, 2.0: 3, 3.0: 4}), WithDict({8.0: 2})},
+        score=float("nan"),
+    )
+    stream = make_pod(list[WrappedOutputSet], [value]).pod(
+        make_source(tuple(range(32)))
+    )
+    assert len(list(stream.iter_data())) == 32
+    assert sizes == []
+    table = stream.as_table()
+    assert sizes == [128, 64]
+    first = table["y"].to_pylist()[0][0]["entries"]
+    assert [entry["d"][0]["key"] for entry in first] == [2, 8]
+
+
+def test_wrapped_function_set_refuses_duplicate_storage_eagerly() -> None:
+    """Eager validation retains duplicate checks through a list and a struct."""
+    value = WrappedOutputSet({WithDict({-0.0: 1}), WithDict({0.0: 1})})
+    stream = make_pod(list[WrappedOutputSet], [value]).pod(make_source())
+    with pytest.raises(errors.CanonicalOrderError, match=r"Column 'y': .*duplicate"):
+        next(stream.iter_data())

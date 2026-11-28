@@ -359,6 +359,7 @@ def _sort_set_array(
 
 _Encode = Callable[[Any], Any]
 _Keys = Callable[["pa.Array[Any]"], list[Any]]
+_Validate = Callable[["pa.Array[Any]"], None]
 
 
 @dataclass(frozen=True)
@@ -369,6 +370,7 @@ class _StoragePlan:
     normalize: _StorageNormalizer | None = None
     keys: _Keys | None = None
     element_keys: _Keys | None = None
+    validate: _Validate | None = None
 
     def encode_column(
         self, values: list[Any], storage_type: pa.DataType
@@ -521,6 +523,7 @@ def _list_plan(
     canonical_dict: bool = False,
     scalar_set: bool = False,
     small_struct_keys: bool = False,
+    validate_child: _Validate | None = None,
 ) -> _StoragePlan:
     """Resolve an ordered list or an unordered container and its descendants."""
 
@@ -539,6 +542,15 @@ def _list_plan(
     collect = (
         _dict_key if canonical_dict else _validate_unique if canonical_set else tuple
     )
+
+    def validate(array: pa.Array[Any]) -> None:
+        if canonical_set:
+            _list_keys(array, child_keys, _validate_unique)
+        elif scalar_set:
+            _validate_scalar_column(cast("pa.LargeListArray[Any]", array))
+        elif validate_child is not None:
+            validate_child(cast("pa.LargeListArray[Any]", array).values)
+
     return _StoragePlan(
         encode,
         normalize
@@ -546,6 +558,7 @@ def _list_plan(
         else None,
         lambda array: _list_keys(array, child_keys, collect),
         child_keys if canonical_set else None,
+        validate if canonical_set or scalar_set or validate_child is not None else None,
     )
 
 
@@ -583,6 +596,8 @@ def storage_plan(
             lambda value: None if value is None else child.encode(value),
             child.normalize,
             child.keys,
+            child.element_keys,
+            child.validate,
         )
 
     if isinstance(logical_type, UserClassLogicalType) and isinstance(
@@ -616,10 +631,22 @@ def storage_plan(
                 )
 
             keys = [field.keys or _stored_keys for field in fields]
+            validations = [
+                (i, field.validate)
+                for i, field in enumerate(fields)
+                if field.validate is not None
+            ]
+
+            def validate_fields(array: pa.Array[Any]) -> None:
+                struct = cast(pa.StructArray, array)
+                for i, validate in validations:
+                    validate(struct.field(i))
+
             return _StoragePlan(
                 encode_struct,
                 _struct_normalizer(kind, operations),
                 lambda array: _struct_keys(cast(pa.StructArray, array), keys),
+                validate=validate_fields if validations else None,
             )
 
     if (
@@ -685,6 +712,7 @@ def storage_plan(
                 canonical_set=struct_set or (canonical and origin is set),
                 scalar_set=scalar_set and not canonical,
                 small_struct_keys=struct_set and _has_flat_exact_keys(kind.value_type),
+                validate_child=child.validate,
             )
 
     if canonical and origin is tuple and isinstance(kind, pa.StructType):
@@ -728,18 +756,23 @@ def _has_flat_exact_keys(kind: pa.DataType) -> bool:
     )
 
 
-def validate_struct_set(
-    plan: _StoragePlan, value: Any, storage_type: pa.LargeListType[Any]
+def validate_set_output(
+    plan: _StoragePlan, value: Any, storage_type: pa.DataType
 ) -> None:
-    """Refuse invalid stored keys before exposing a function's Python output."""
-    if not value:
+    """Validate declared storage without ordering the function's output row."""
+    if value is None:
         return
     try:
         encoded = plan.encode(value)
-        array = pa.array(encoded, type=storage_type.value_type)
-        assert plan.element_keys is not None
-        keys = plan.element_keys(array)
-        if len(keys) > 1:
-            _validate_unique(keys)
+        if plan.element_keys is not None:
+            assert isinstance(storage_type, pa.LargeListType)
+            if encoded:
+                array = pa.array(encoded, type=storage_type.value_type)
+                keys = plan.element_keys(array)
+                if len(keys) > 1:
+                    _validate_unique(keys)
+        else:
+            assert plan.validate is not None
+            plan.validate(pa.array([encoded], type=storage_type))
     except (TypeError, pa.ArrowException) as exc:
         raise LogicalSetCanonicalOrderError("values cannot be ordered") from exc

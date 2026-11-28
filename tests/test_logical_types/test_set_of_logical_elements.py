@@ -1277,3 +1277,98 @@ def test_short_scalar_sets_validate_without_grouping(
     rows[1]["s"] = {Word("Z"), Word("z")}
     with pytest.raises(CanonicalOrderError, match=r"Column 's': duplicate"):
         converter.python_dicts_to_arrow_table(rows, python_schema=schema)
+
+
+@dataclasses.dataclass(frozen=True)
+class OverridePoint:
+    z: int
+    label: str
+
+
+@pytest.mark.parametrize(
+    "override_type",
+    [
+        pa.large_list(pa.struct([("z", pa.int64()), ("label", pa.large_string())])),
+        pa.large_list(pa.struct([("z", pa.int32()), ("label", pa.large_string())])),
+        pa.list_(pa.struct([("z", pa.float64()), ("label", pa.string())])),
+        pa.list_(pa.struct([("z", pa.int16()), ("label", pa.string())]), 2),
+        pa.large_list(pa.struct([("label", pa.string()), ("z", pa.int32())])),
+        pa.large_list(pa.struct([("z", pa.int32())])),
+    ],
+)
+def test_precomputed_logical_set_arrow_override(override_type: pa.DataType) -> None:
+    """An explicit Arrow builder can coerce the stored values to another type."""
+    from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
+
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    python_schema = {"s": set[OverridePoint]}
+    converter.ensure_types_registered_for_schemas(Schema(python_schema))
+    writer = SemanticSchemaConverter(converter, python_schema)
+    schema = pa.schema([("s", override_type)], metadata={b"override": b"yes"})
+    # These values have the same order under main's repr sort and the declared
+    # struct order, so the same assertions exercise both revisions.
+    values = [{"s": {OverridePoint(12, "b"), OverridePoint(11, "a")}}]
+    expected = pa.Table.from_pylist(
+        [{"s": [{"z": 11, "label": "a"}, {"z": 12, "label": "b"}]}],
+        schema=schema,
+    )
+    assert writer.python_dicts_to_arrow_table(values, schema).equals(
+        expected, check_metadata=True
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class OverrideDate:
+    day: date
+
+
+def test_precomputed_logical_set_override_keeps_timestamp_precision() -> None:
+    """The override can store precision that the inferred field would discard."""
+    from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
+
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    python_schema = {"s": set[OverrideDate]}
+    converter.ensure_types_registered_for_schemas(Schema(python_schema))
+    writer = SemanticSchemaConverter(converter, python_schema)
+    schema = pa.schema([("s", pa.list_(pa.struct([("day", pa.timestamp("us"))])))])
+    first, second = datetime(2026, 1, 1, 11), datetime(2026, 1, 1, 15)
+    expected = pa.Table.from_pylist(
+        [{"s": [{"day": first}, {"day": second}]}], schema=schema
+    )
+    rows = [{"s": {OverrideDate(second), OverrideDate(first)}}]
+    assert writer.python_dicts_to_arrow_table(rows, schema).equals(expected)
+
+
+def test_alternating_native_writes_skip_checked_set_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native columns bypass checked-set dispatch even when schemas alternate."""
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    cases: list[tuple[list[dict[str, Any]], dict[str, type]]] = [
+        ([{"p": set()}], {"p": set[Path]}),
+        ([{"d": {}}], {"d": dict[int, int]}),
+        ([{"items": [1]}], {"items": list[int]}),
+        ([{"items": ["x"]}], {"items": list[str]}),
+    ]
+    expected = [
+        converter.python_dicts_to_arrow_table(rows, python_schema=schema)
+        for rows, schema in cases
+    ]
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Never:
+        pytest.fail("native write entered checked-set dispatch")
+
+    for name in ("_checked_set_columns", "_encode_set_columns", "_storage_table"):
+        monkeypatch.setattr(converter, name, unexpected, raising=False)
+    for _ in range(2):
+        for (rows, schema), table in zip(cases, expected, strict=True):
+            assert converter.python_dicts_to_arrow_table(
+                rows, python_schema=schema
+            ).equals(table)
+    # A previously unseen native list schema also skips specialization.
+    assert converter.python_dicts_to_arrow_table(
+        [{"extra": [2]}], python_schema={"extra": list[int]}
+    ).to_pylist() == [{"extra": [2]}]

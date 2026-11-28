@@ -20,7 +20,9 @@ Small sets with flat exact keys compare the coerced Arrow values without
 constructing a sort table. Direct structural-dictionary reads pass Python
 storage values to each logical decoder.
 Function iteration checks the coerced storage keys for NaNs and duplicates
-without sorting the row.
+without sorting the row, including when a list or class wraps the set.
+An explicit Arrow schema override uses its target field types and keeps the
+user class's declared field order for comparison.
 Sets of other logical types keep their native sort. For user-defined scalar
 storage, one Arrow pass per table column rejects NaNs and duplicate stored
 values. The same ordering rules apply to classes rebuilt from metadata.
