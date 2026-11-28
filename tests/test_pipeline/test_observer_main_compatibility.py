@@ -56,8 +56,8 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(orcapod.__file__).resolve().parent
-# origin/main at the independent review. Keep the same comparison after main advances.
-BASE = "37f784318931e5e276203c44277571b042057145"
+# Compare against the merged main, which no longer requires xxhash (PR 629).
+BASE = "17fc28ebb8ddf789ed4e924f918f6d0be0b25fa3"
 PATHS = ("sync", "async", "run_async")
 SCENARIOS = (
     "success",

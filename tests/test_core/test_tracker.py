@@ -16,9 +16,12 @@ Tests for the tracker module covering:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 import pyarrow as pa
 import pytest
 
+from orcapod import side_effect_pod
 from orcapod.core.function_pod import FunctionPod, function_pod
 from orcapod.core.nodes import FunctionNode, OperatorNode, SourceNode
 from orcapod.core.nodes.source_node import SourceJobNode
@@ -26,8 +29,11 @@ from orcapod.core.operators import Join, SelectTagColumns
 from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.sources.arrow_table_source import ArrowTableSource
 from orcapod.core.streams import ArrowTableStream
-from orcapod.core.tracker import BasicTrackerManager
+from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER, BasicTrackerManager
 from orcapod.pipeline import Pipeline
+from orcapod.protocols import core_protocols as cp
+from orcapod.side_effects import SideEffectPod
+from orcapod.sources import DictSource
 from orcapod.types import Schema
 
 # ---------------------------------------------------------------------------
@@ -52,6 +58,144 @@ def _make_pipeline(
         tracker_manager=tracker_manager,
         auto_compile=False,
     )
+
+
+def test_capture_calls_existing_tracker_callbacks_in_registration_order() -> None:
+    callbacks: list[tuple[str, str | None]] = []
+
+    class RecordingPipeline(Pipeline):
+        def record_operator_pod_invocation(
+            self,
+            pod: cp.OperatorPodProtocol,
+            upstreams: tuple[cp.StreamProtocol, ...] = (),
+            label: str | None = None,
+        ) -> None:
+            callbacks.append((self.name[0], label))
+            super().record_operator_pod_invocation(pod, upstreams, label=label)
+
+        def record_function_pod_invocation(
+            self,
+            pod: cp.FunctionPodProtocol,
+            input_stream: cp.StreamProtocol,
+            label: str | None = None,
+        ) -> None:
+            callbacks.append((self.name[0], label))
+            super().record_function_pod_invocation(pod, input_stream, label=label)
+
+        def record_side_effect_pod_invocation(
+            self,
+            pod: cp.SideEffectPodProtocol,
+            input_stream: cp.StreamProtocol,
+            label: str | None = None,
+        ) -> None:
+            callbacks.append((self.name[0], label))
+            super().record_side_effect_pod_invocation(pod, input_stream, label=label)
+
+    @function_pod(output_keys="value")
+    def transform(x: int) -> int:
+        return x * 2
+
+    @side_effect_pod
+    def deliver(x: int) -> None:
+        pytest.fail("Capturing a side effect must never deliver")
+
+    assert isinstance(deliver, SideEffectPod)
+    source = DictSource([{"x": 1}])
+    with RecordingPipeline("first") as first, RecordingPipeline("second") as second:
+        _ = source.map_data({"x": "value"}, label="operator")
+        _ = transform.pod(source, label="function")
+        _ = deliver.process(source, label="side_effect")
+
+    assert callbacks == [
+        (name, label)
+        for label in ("operator", "function", "side_effect")
+        for name in ("first", "second")
+    ]
+    assert {"operator", "function", "side_effect"} <= first.nodes.keys()
+    assert first.nodes.keys() == second.nodes.keys()
+
+
+@dataclass(slots=True, eq=False)
+class InvocationLog:
+    """Record tracker notifications in arrival order."""
+
+    events: list[tuple[str, str | None]] = field(default_factory=list)
+    active: bool = True
+
+    def set_active(self, active: bool = True) -> None:
+        """Set whether this tracker accepts notifications."""
+        self.active = active
+
+    def is_active(self) -> bool:
+        """Return whether this tracker accepts notifications."""
+        return self.active
+
+    def record_operator_pod_invocation(
+        self,
+        pod: cp.OperatorPodProtocol,
+        upstreams: tuple[cp.StreamProtocol, ...] = (),
+        label: str | None = None,
+    ) -> None:
+        """Log an operator notification."""
+        self.events.append(("operator", label))
+
+    def record_function_pod_invocation(
+        self,
+        pod: cp.FunctionPodProtocol,
+        input_stream: cp.StreamProtocol,
+        label: str | None = None,
+    ) -> None:
+        """Log a function notification."""
+        self.events.append(("function", label))
+
+    def record_side_effect_pod_invocation(
+        self,
+        pod: cp.SideEffectPodProtocol,
+        input_stream: cp.StreamProtocol,
+        label: str | None = None,
+    ) -> None:
+        """Log a side-effect notification."""
+        self.events.append(("side_effect", label))
+
+
+def test_source_pod_notification_reaches_both_passive_trackers() -> None:
+    """Forward an empty-upstream notification to both protocol-only trackers."""
+    manager = BasicTrackerManager()
+    first, second = InvocationLog(), InvocationLog()
+    manager.register_tracker(first)
+    manager.register_tracker(second)
+    manager.record_operator_pod_invocation(SelectTagColumns(["id"]), label="source")
+    assert first.events == second.events == [("operator", "source")]
+
+
+@pytest.mark.parametrize("kind", ["operator", "function", "side_effect"])
+def test_capture_accepts_trackers_without_weak_reference_support(kind: str) -> None:
+    """Record each invocation even when the tracker cannot be weakly referenced."""
+
+    @function_pod(output_keys="value")
+    def transform(x: int) -> int:
+        return x * 2
+
+    @side_effect_pod
+    def deliver(x: int) -> None:
+        pytest.fail("Capturing a side effect must never deliver")
+
+    assert isinstance(deliver, SideEffectPod)
+    tracker = InvocationLog()
+    source = DictSource([{"x": 1}])
+    DEFAULT_TRACKER_MANAGER.register_tracker(tracker)
+    try:
+        if kind == "operator":
+            stream = source.map_data({"x": "value"}, label="mapped")
+        elif kind == "function":
+            stream = transform.pod(source, label="mapped")
+        else:
+            stream = deliver.process(source, label="mapped")
+    finally:
+        DEFAULT_TRACKER_MANAGER.deregister_tracker(tracker)
+
+    assert stream.label == "mapped"
+    assert tracker.events == [(kind, "mapped")]
 
 
 def _make_source_node(name: str = "test_spec") -> SourceNode:
