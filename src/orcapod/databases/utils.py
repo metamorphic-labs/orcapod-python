@@ -181,15 +181,21 @@ def _child_change(
 ) -> str | None:
     if not metadata_only and held.name != incoming.name:
         return f"{path} is named {incoming.name!r}, the stored column's {held.name!r}"
-    if check_metadata:
-        incoming_metadata = metadata_bytes(incoming.metadata)
-        if delta_log_storage and metadata_only and _EXTENSION_NAME in incoming_metadata:
-            # The physical Delta schema omits these keys to prevent Arrow from
-            # decoding the extension. The identity check uses the raw log instead.
-            del incoming_metadata[_EXTENSION_NAME]
-            incoming_metadata.pop(_EXTENSION_METADATA, None)
-        if metadata_bytes(held.metadata) != incoming_metadata:
-            return f"{path} has other field metadata than the stored column"
+    held_metadata = metadata_bytes(held.metadata)
+    incoming_metadata = metadata_bytes(incoming.metadata)
+    storage_unknown = False
+    if metadata_only:
+        for field, metadata in ((held, held_metadata), (incoming, incoming_metadata)):
+            if _EXTENSION_NAME in metadata:
+                # The identifier check owns these annotations. A decoded field
+                # with only the annotation cannot establish the storage schema.
+                del metadata[_EXTENSION_NAME]
+                metadata.pop(_EXTENSION_METADATA, None)
+                storage_unknown |= not isinstance(field.type, pa.BaseExtensionType)
+    if check_metadata and held_metadata != incoming_metadata:
+        return f"{path} has other field metadata than the stored column"
+    if storage_unknown:
+        return None
     return _nested_change(
         held.type,
         incoming.type,

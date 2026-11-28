@@ -270,6 +270,21 @@ class _StructExtension(pa.ExtensionType):
         return cls(storage_type)
 
 
+class _NestedExtension(_StructExtension):
+    """An extension with its own identity for use inside another extension."""
+
+    def __init__(self, storage_type: pa.DataType) -> None:
+        pa.ExtensionType.__init__(self, storage_type, "itl1415.nested")
+
+
+def _ipc_round_trip(table: pa.Table) -> pa.Table:
+    """Deserialize the table with the current Arrow extension registry."""
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    return pa.ipc.open_stream(sink.getvalue()).read_all()
+
+
 def _extension_rows(rid: bytes, value: int, extension: _StructExtension) -> pa.Table:
     """Build a row with the extension's struct storage and field metadata."""
     storage = pa.array([{"a": value}], type=extension.storage_type)
@@ -349,10 +364,7 @@ def test_delta_appends_ipc_decoded_unregistered_extension_child(
     )
     pa.register_extension_type(extension)  # pyright: ignore[reportArgumentType]  # Arrow accepts ExtensionType
     try:
-        sink = pa.BufferOutputStream()
-        with pa.ipc.new_stream(sink, first.schema) as writer:
-            writer.write_table(first)
-        decoded = pa.ipc.open_stream(sink.getvalue()).read_all()
+        decoded = _ipc_round_trip(first)
         decoded_type = decoded.schema.field("x").type
         assert isinstance(decoded_type, _StructExtension)
         decoded_child = decoded_type.storage_type.field(0)
@@ -375,6 +387,107 @@ def test_delta_appends_ipc_decoded_unregistered_extension_child(
         assert stored.sort_by("id")["id"].to_pylist() == [b"a", b"b"]
     finally:
         pa.unregister_extension_type(extension.extension_name)
+
+
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("round_trip", [False, True], ids=["direct", "ipc"])
+@pytest.mark.parametrize(
+    "registered", [False, True], ids=["unregistered", "registered"]
+)
+@pytest.mark.parametrize("shape", ["list", "struct", "nested"])
+def test_delta_appends_extension_storage_before_and_after_ipc(
+    tmp_path: Path,
+    skip_duplicates: bool,
+    round_trip: bool,
+    registered: bool,
+    shape: str,
+) -> None:
+    """Delta accepts the same storage through native and IPC-decoded Arrow columns."""
+
+    storage: pa.Array[Any] = pa.array([[1]], type=pa.large_list(I64))
+    if shape == "struct":
+        storage = pa.StructArray.from_arrays([pa.array([1])], names=["a"])
+    nested = _NestedExtension(storage.type)
+    if shape == "nested":
+        child = pa.ExtensionArray.from_storage(nested, storage)
+        storage = pa.StructArray.from_arrays([child], names=["a"])
+    outer = _StructExtension(storage.type)
+    first = pa.table(
+        {"id": [b"a"], "x": pa.ExtensionArray.from_storage(outer, storage)}
+    )
+    extensions = (outer, nested) if shape == "nested" else (outer,)
+    if registered:
+        for extension in extensions:
+            pa.register_extension_type(extension)  # pyright: ignore[reportArgumentType]  # Arrow accepts ExtensionType
+    try:
+        incoming = first.set_column(0, "id", pa.array([b"b"]))
+        if round_trip:
+            incoming = _ipc_round_trip(incoming)
+            decoded = incoming.schema.field("x")
+            assert isinstance(decoded.type, pa.ExtensionType) == registered
+            if not registered:
+                metadata = decoded.metadata
+                assert metadata is not None
+                assert metadata[b"ARROW:extension:name"] == b"itl1415.struct"
+        DeltaTableDatabase(tmp_path).add_records(PATH, first, flush=True)
+        reopened = DeltaTableDatabase(tmp_path)
+        reopened.add_records(
+            PATH, incoming, skip_duplicates=skip_duplicates, flush=True
+        )
+    finally:
+        if registered:
+            for extension in extensions:
+                pa.unregister_extension_type(extension.extension_name)
+    # Read IDs with the registry cleared: Delta can normalize the nested list's
+    # physical type, which Arrow cannot cast between two registered extensions.
+    stored = DeltaTableDatabase(tmp_path).get_all_records(PATH, record_id_column="id")
+    assert stored is not None
+    assert stored.sort_by("id")["id"].to_pylist() == [b"a", b"b"]
+
+
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("nested", [False, True], ids=["outer", "child"])
+def test_delta_appends_when_ipc_extension_storage_metadata_is_unknown(
+    tmp_path: Path, skip_duplicates: bool, nested: bool
+) -> None:
+    """Storage attributes below an annotation alone cannot establish a mismatch."""
+
+    def rows(rid: bytes, unit: str | None) -> pa.Table:
+        storage = pa.array([{"a": 1}], type=_struct_child(unit).type)
+        if nested:
+            child = pa.ExtensionArray.from_storage(
+                _NestedExtension(storage.type), storage
+            )
+            storage = pa.StructArray.from_arrays([child], names=["child"])
+        extension = _StructExtension(storage.type)
+        return pa.table(
+            {"id": [rid], "x": pa.ExtensionArray.from_storage(extension, storage)}
+        )
+
+    first = rows(b"a", "m")
+    outer = first.schema.field("x").type
+    assert isinstance(outer, _StructExtension)
+    if nested:
+        pa.register_extension_type(outer)  # pyright: ignore[reportArgumentType]  # Arrow accepts ExtensionType
+    try:
+        DeltaTableDatabase(tmp_path).add_records(PATH, first, flush=True)
+        incoming = _ipc_round_trip(rows(b"b", None))
+        decoded = incoming.schema.field("x")
+        if nested:
+            assert isinstance(decoded.type, _StructExtension)
+            decoded = decoded.type.storage_type.field(0)
+        assert not isinstance(decoded.type, pa.BaseExtensionType)
+        metadata = decoded.metadata
+        assert metadata is not None and b"ARROW:extension:name" in metadata
+        DeltaTableDatabase(tmp_path).add_records(
+            PATH, incoming, skip_duplicates=skip_duplicates, flush=True
+        )
+    finally:
+        if nested:
+            pa.unregister_extension_type(outer.extension_name)
+    stored = DeltaTableDatabase(tmp_path).get_all_records(PATH, record_id_column="id")
+    assert stored is not None
+    assert stored.sort_by("id")["id"].to_pylist() == [b"a", b"b"]
 
 
 @pytest.mark.parametrize("skip_duplicates", [False, True])

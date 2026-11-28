@@ -933,12 +933,26 @@ def _column_change(
         The reason, naming the path, or ``None``.
     """
     held_metadata = metadata_bytes(held.metadata)
+    logical = _is_logical(field) or _is_logical(held)
+    if logical and (
+        not isinstance(field.type, pa.BaseExtensionType)
+        or (
+            not isinstance(held.type, pa.BaseExtensionType)
+            and (not from_delta_log or _EXTENSION_KEYS[1] not in held_metadata)
+        )
+    ):
+        # An annotated storage array does not supply the extension's storage
+        # schema. The physical log can supply struct metadata for a concrete
+        # incoming extension when it has the stored extension annotation.
+        if _metadata(held_metadata) != _metadata(field.metadata):
+            return f"{field.name} has other field metadata than the stored column"
+        return None
     changed = appended_field_change(
         held.with_metadata(cast(Any, _metadata(held_metadata))),
         field.with_metadata(cast(Any, _metadata(field.metadata))),
         delta_log_storage=from_delta_log and ARROW_TYPE_KEY not in held_metadata,
     )
-    if changed is not None or _is_logical(field) or _is_logical(held):
+    if changed is not None or logical:
         return changed
     return _evolution_change(
         arrow_utils.normalize_to_large_types(held.type, keep_null=True),
