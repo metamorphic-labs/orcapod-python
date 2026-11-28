@@ -1,10 +1,11 @@
 """Check the function node's stored records row by row (ITL-1034).
 
-A joined record of ``scaled`` holds the input row's tags and system tags, the output,
-and bookkeeping. The input's source-info token is checked in the pipeline table.
+A joined record of ``scaled`` holds the input row's tags, system tags and source-info
+token, the output, and bookkeeping. The source-info token is also checked in the
+pipeline table.
 Each per-row column is recomputed from the record and its origin row:
 
-* the record id is the origin row's, the stored input token names that row;
+* the record id is the origin row's, and both copies of the input token name that row;
 * ``y`` is ``gated_scale`` of the origin's ``x``;
 * ``__output_data_hash`` is the Arrow hash of the record's own ``y``;
 * ``__input_data_hash`` (and its ``_right`` copy) is the Arrow hash of the origin's ``x``,
@@ -99,10 +100,12 @@ def assert_records_aligned(
         for c in records.column_names
         if c.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX)
     ]
+    input_token = constants.INPUT_SOURCE_PREFIX + "x"
     covered = {
         *tag_keys,
         source_id_column,
         record_id_column,
+        input_token,
         "y",
         "_source_y",
         "__data_id",
@@ -143,7 +146,6 @@ def assert_records_aligned(
         f"{sum((stored - wanted).values())} extra or repeated"
     )
     assert Counter(pipeline.column(record_id_column).to_pylist()) == wanted
-    input_token = constants.INPUT_SOURCE_PREFIX + "x"
     input_tokens = {
         row[record_id_column]: row[input_token] for row in pipeline.to_pylist()
     }
@@ -162,9 +164,18 @@ def assert_records_aligned(
         for tag in tag_keys:
             if row[tag] != origin.values[tag]:
                 fail(tag, f"{row[tag]!r}, its row has {origin.values[tag]!r}")
-        token = input_tokens[row[record_id_column]]
-        if token != f"{origin.source_id}::{origin.token}::x":
-            fail(input_token, f"{token!r} does not name row {origin.token!r}")
+        expected_token = f"{origin.source_id}::{origin.token}::x"
+        if row[input_token] != expected_token:
+            fail(
+                input_token,
+                f"joined token {row[input_token]!r} should be {expected_token!r}",
+            )
+        pipeline_token = input_tokens[row[record_id_column]]
+        if pipeline_token != expected_token:
+            fail(
+                input_token,
+                f"pipeline token {pipeline_token!r} should be {expected_token!r}",
+            )
         if row["y"] != oracle.expected_value("y", origin):
             fail("y", f"{row['y']!r} is not the output for row {origin.token!r}")
         _, datagram, column = split_token(row["_source_y"])
