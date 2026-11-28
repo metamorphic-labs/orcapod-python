@@ -14,6 +14,7 @@ Run with:  uv run pytest tests/test_databases/test_delta_table_database_s3.py -v
 """
 
 import json
+from pathlib import Path
 
 import deltalake
 import pyarrow as pa
@@ -21,9 +22,45 @@ import pytest
 import s3fs
 from upath import UPath
 
+from orcapod import PipelineJob
 from orcapod.databases import DeltaTableDatabase
+from orcapod.sources import ArrowTableSource
 
 pytestmark = pytest.mark.s3
+
+
+def test_saved_job_reopens_s3_tables_with_environment_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    s3_base_uri: str,
+    s3_storage_options: dict[str, str],
+) -> None:
+    options = {
+        **s3_storage_options,
+        "AWS_ENDPOINT_URL_STS": "https://sts.example.test",
+        "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
+    }
+    database = DeltaTableDatabase(s3_base_uri, storage_options=options)
+    database.add_record(("table",), b"id", pa.table({"x": [1]}), flush=True)
+    path = tmp_path / "job.json"
+    with PipelineJob(database=database) as job:
+        source = ArrowTableSource(
+            pa.table({"tag": [1], "x": [1]}),
+            source_id="data",
+            tag_columns=["tag"],
+            tag_only_columns=True,
+        )
+        _ = source.select_data_columns(["x"], label="selected")
+    job.save(path)
+
+    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(key, options.pop(key))
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    rows = loaded.get_record_by_id(("table",), b"id")
+    assert rows is not None
+    assert rows["x"].to_pylist() == [1]
+    assert loaded.to_config()["storage_options"] == options
 
 
 # ---------------------------------------------------------------------------

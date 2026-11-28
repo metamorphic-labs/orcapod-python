@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
+from urllib.parse import urlsplit
 
 import polars as pl
 import pyarrow as pa
@@ -1771,25 +1772,208 @@ class _CommittedSnapshot:
     dataset_filesystem: "pa_fs.FileSystem | None" = None
 
 
-# Only these deltalake S3 settings keep their values in a saved config. Orcapod
-# has no provider-specific option mapping for Azure or GCS.
-_SAVED_STORAGE_OPTION_VALUES = frozenset(
+# Credential material and paths to it must come from the caller or credential provider.
+_CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
     {
-        "aws_region",
-        "region",
-        "aws_default_region",
-        "default_region",
-        "aws_endpoint_url",
-        "aws_endpoint",
-        "endpoint_url",
-        "endpoint",
-        "aws_endpoint_url_s3",
-        "aws_allow_http",
-        "allow_http",
-        "aws_virtual_hosted_style_request",
-        "virtual_hosted_style_request",
+        "access_key",
+        "access_key_id",
+        "account_key",
+        "application_credentials",
+        "aws_access_key_id",
+        "aws_access_key_id_dynamodb",
+        "aws_container_authorization_token_file",
+        "aws_secret_access_key",
+        "aws_secret_access_key_dynamodb",
+        "aws_session_token",
+        "aws_session_token_dynamodb",
+        "aws_sse_customer_key_base64",
+        "aws_token",
+        "aws_web_identity_token_file",
+        "azure_client_secret",
+        "azure_fabric_session_token",
+        "azure_federated_token_file",
+        "azure_storage_access_key",
+        "azure_storage_account_key",
+        "azure_storage_client_secret",
+        "azure_storage_master_key",
+        "azure_storage_sas_key",
+        "azure_storage_sas_token",
+        "azure_storage_token",
+        "bearer_token",
+        "certificate_password",
+        "client_secret",
+        "container_authorization_token_file",
+        "fabric_session_token",
+        "federated_token_file",
+        "google_application_credentials",
+        "google_bearer_token",
+        "google_service_account",
+        "google_service_account_key",
+        "google_service_account_path",
+        "master_key",
+        "sas_key",
+        "sas_token",
+        "secret_access_key",
+        "service_account",
+        "service_account_key",
+        "service_account_path",
+        "session_token",
+        "sse_customer_key_base64",
+        "token",
+        "web_identity_token_file",
     }
 )
+
+# Keep recognized identifiers, routing and behavior settings so the store can be reopened.
+# Spellings come from object_store 0.13.2's S3, Azure, GCS and HTTP client key parsers
+# and Delta Lake's storage configuration. Unknown keys have their values dropped.
+_SAVED_STORAGE_OPTION_VALUES = (
+    frozenset(
+        {
+            # S3 spellings with no simple prefixed/unprefixed pair.
+            "aws_endpoint_url",
+            "endpoint_url",
+            "aws_endpoint_url_s3",
+            # Azure.
+            "account_name",
+            "azure_storage_account_name",
+            "azure_storage_client_id",
+            "azure_client_id",
+            "client_id",
+            "azure_storage_tenant_id",
+            "azure_storage_authority_id",
+            "azure_tenant_id",
+            "azure_authority_id",
+            "tenant_id",
+            "authority_id",
+            "azure_storage_authority_host",
+            "azure_authority_host",
+            "authority_host",
+            "azure_storage_use_emulator",
+            "use_emulator",
+            "azure_storage_endpoint",
+            "azure_endpoint",
+            "azure_msi_endpoint",
+            "azure_identity_endpoint",
+            "identity_endpoint",
+            "msi_endpoint",
+            "azure_object_id",
+            "object_id",
+            "azure_msi_resource_id",
+            "msi_resource_id",
+            "azure_use_fabric_endpoint",
+            "use_fabric_endpoint",
+            "azure_use_azure_cli",
+            "use_azure_cli",
+            "azure_skip_signature",
+            "azure_container_name",
+            "container_name",
+            "azure_disable_tagging",
+            "azure_fabric_token_service_url",
+            "fabric_token_service_url",
+            "azure_fabric_workload_host",
+            "fabric_workload_host",
+            "azure_fabric_cluster_identifier",
+            "fabric_cluster_identifier",
+            # GCS.
+            "google_bucket",
+            "google_bucket_name",
+            "google_base_url",
+            "base_url",
+            "google_skip_signature",
+            # Delta Lake options outside the object_store key parsers.
+            "aws_force_credential_load",
+            "aws_s3_allow_unsafe_rename",
+            "aws_s3_locking_provider",
+            "backoff_config.base",
+            "backoff_config.init_backoff",
+            "backoff_config.max_backoff",
+            "certificate_path",
+            "concurrency_limit",
+            "enable_io",
+            "enable_time",
+            "max_concurrency",
+            "max_retries",
+            "multi_threaded",
+            "retry_timeout",
+            "thread_name",
+            "worker_threads",
+        }
+        | {
+            prefix + key
+            for prefix in ("", "aws_")
+            for key in (
+                "bucket",
+                "bucket_name",
+                "checksum_algorithm",
+                "conditional_put",
+                "container_credentials_full_uri",
+                "container_credentials_relative_uri",
+                "copy_if_not_exists",
+                "default_region",
+                "disable_tagging",
+                "endpoint",
+                "endpoint_url_sts",
+                "imdsv1_fallback",
+                "metadata_endpoint",
+                "region",
+                "request_payer",
+                "role_arn",
+                "role_session_name",
+                "s3_express",
+                "server_side_encryption",
+                "skip_signature",
+                "sse_bucket_key_enabled",
+                "sse_kms_key_id",
+                "unsigned_payload",
+                "virtual_hosted_style_request",
+            )
+        }
+        | {
+            prefix + key
+            for prefix in ("", "aws_", "azure_", "google_")
+            for key in (
+                "allow_http",
+                "allow_invalid_certificates",
+                "connect_timeout",
+                "default_content_type",
+                "http1_only",
+                "http2_only",
+                "http2_keep_alive_interval",
+                "http2_keep_alive_timeout",
+                "http2_keep_alive_while_idle",
+                "http2_max_frame_size",
+                "pool_idle_timeout",
+                "pool_max_idle_per_host",
+                "proxy_url",
+                "proxy_ca_certificate",
+                "proxy_excludes",
+                "randomize_addresses",
+                "timeout",
+                "user_agent",
+            )
+        }
+    )
+    - _CREDENTIAL_STORAGE_OPTION_KEYS
+)
+_PROXY_URL_OPTION_KEYS = frozenset(
+    {"proxy_url", "aws_proxy_url", "azure_proxy_url", "google_proxy_url"}
+)
+
+
+def _saved_storage_option_value(key: str, value: Any) -> Any:
+    key = key.lower()
+    if key not in _SAVED_STORAGE_OPTION_VALUES:
+        return None
+    if key in _PROXY_URL_OPTION_KEYS and isinstance(value, str):
+        # The HTTP client also accepts proxy URLs carrying login credentials.
+        try:
+            proxy = urlsplit(value if "://" in value else f"//{value}")
+            if proxy.username is not None:
+                return None
+        except ValueError:
+            return None
+    return value
 
 
 class DeltaTableDatabase:
@@ -3544,7 +3728,7 @@ class DeltaTableDatabase:
         return {
             **config,
             "storage_options": {
-                name: value if name.lower() in _SAVED_STORAGE_OPTION_VALUES else None
+                name: _saved_storage_option_value(name, value)
                 for name, value in cast("dict[str, Any]", options).items()
             },
         }

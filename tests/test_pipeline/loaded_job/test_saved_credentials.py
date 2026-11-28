@@ -10,6 +10,8 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
+from deltalake.exceptions import TableNotFoundError
+from deltalake.fs import DeltaStorageHandler
 from psycopg.conninfo import conninfo_to_dict
 from upath import UPath
 
@@ -141,6 +143,140 @@ def test_delta_job_and_cached_source(
     bindings = _save(path, CachedSource(_arrow_source(), cache_database=database))
     (cached,) = bindings["sources"].values()
     assert cached["cache_database"]["storage_options"] == public | private
+
+
+@pytest.mark.parametrize(
+    ("uri", "public", "private_keys"),
+    [
+        pytest.param(
+            "az://fixtures/data",
+            {
+                "azure_storage_account_name": "fixtureaccount",
+                "AZURE_STORAGE_ENDPOINT": "http://127.0.0.1:10000/fixtureaccount",
+                "azure_allow_http": "true",
+                "account_name": "fixtureaccount",
+                "azure_endpoint": "http://127.0.0.1:10000/fixtureaccount",
+                "azure_client_id": "fixtureclientid",
+                "tenant_id": "fixturetenantid",
+                "azure_container_name": "fixtures",
+                "azure_identity_endpoint": "http://localhost:10001",
+                "azure_use_fabric_endpoint": "false",
+                "disable_tagging": "true",
+                "azure_connect_timeout": "10s",
+            },
+            (
+                "account_key",
+                "azure_storage_access_key",
+                "sas_token",
+                "bearer_token",
+                "azure_client_secret",
+                "federated_token_file",
+                "azure_fabric_session_token",
+            ),
+            id="azure",
+        ),
+        pytest.param(
+            "gs://fixtures/data",
+            {
+                "google_base_url": "http://localhost:4443",
+                "base_url": "http://localhost:4443",
+                "GOOGLE_ALLOW_HTTP": "true",
+                "google_bucket_name": "fixtures",
+                "google_skip_signature": "false",
+                "google_pool_max_idle_per_host": "3",
+                "google_proxy_url": "http://proxy.example.test:8080",
+            },
+            (
+                "google_service_account",
+                "service_account_path",
+                "google_service_account_path",
+                "google_service_account_key",
+                "application_credentials",
+                "google_bearer_token",
+                "certificate_password",
+            ),
+            id="gcs",
+        ),
+        pytest.param(
+            "s3://fixtures/data",
+            {
+                "AWS_ENDPOINT_URL_STS": "https://sts.example.test",
+                "endpoint_url_sts": "https://sts.example.test",
+                "aws_region": "us-east-2",
+                "aws_bucket_name": "fixtures",
+                "aws_metadata_endpoint": "http://localhost:10002",
+                "aws_container_credentials_relative_uri": "/v2/credentials/fixture",
+                "aws_role_arn": "arn:aws:iam::123456789012:role/fixture",
+                "role_session_name": "fixture-session",
+                "aws_request_payer": "true",
+                "aws_virtual_hosted_style_request": "false",
+                "aws_skip_signature": "false",
+                "aws_sse_kms_key_id": "alias/test-key",
+                "aws_connect_timeout": "5s",
+            },
+            (
+                "access_key_id",
+                "secret_access_key",
+                "aws_token",
+                "aws_web_identity_token_file",
+                "container_authorization_token_file",
+                "aws_sse_customer_key_base64",
+            ),
+            id="s3",
+        ),
+    ],
+)
+def test_delta_cloud_options_reach_backend_after_round_trip(
+    tmp_path: Path, uri: str, public: dict[str, str], private_keys: tuple[str, ...]
+) -> None:
+    path = tmp_path / "job.json"
+    private = dict.fromkeys((*private_keys, "unknown_option"), SECRET)
+    if uri.startswith("gs://"):
+        private["proxy_url"] = f"http://fixture-user:{SECRET}@proxy.example.test:8080"
+    database = DeltaTableDatabase(uri, storage_options=public | private)
+    with PipelineJob(database=database) as job:
+        _ = _arrow_source().select_data_columns(["x", "y"], label="selected")
+    job.save(path)
+
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:
+        assert not loaded.table_exists(("table",))
+        open_table.assert_called_once_with(f"{uri}/table", storage_options=public)
+    raw = path.read_text()
+    assert SECRET not in raw
+    assert json.loads(raw)["bindings"]["database"]["storage_options"] == (
+        public | dict.fromkeys(private)
+    )
+
+
+def test_delta_azure_round_trip_uses_environment_access_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri = "az://fixtures/data"
+    database = DeltaTableDatabase(
+        uri,
+        storage_options={
+            "azure_storage_account_name": "fixtureaccount",
+            "azure_storage_endpoint": "http://127.0.0.1:10000/fixtureaccount",
+            "azure_allow_http": "true",
+        },
+    )
+    path = tmp_path / "job.json"
+    _ = _save(path, _arrow_source(), database)
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+
+    monkeypatch.setenv("AZURE_STORAGE_ACCESS_KEY", "ZmFrZS1rZXk=")
+
+    def open_table(table_uri: str, storage_options: dict[str, str]) -> None:
+        # Construct the real storage handler without making a request.
+        _ = DeltaStorageHandler(table_uri, options=storage_options)
+        raise TableNotFoundError(table_uri)
+
+    with patch("deltalake.DeltaTable", side_effect=open_table) as open_delta:
+        assert not loaded.table_exists(("table",))
+        open_delta.assert_called_once()
 
 
 @pytest.mark.usefixtures("postgres")
