@@ -1100,6 +1100,37 @@ def test_a_case_using_an_undeclared_provisional_operator_is_refused(
         _ = cases.compute_group_kinds("semantic")
 
 
+@pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+def test_a_case_using_a_sink_requires_a_provisional_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orcapod.invocation import InvocationContext
+    from orcapod.side_effects import SideEffectPod, sink_pod
+    from orcapod.sources import DictSource
+
+    def sink_case() -> dict[str, str]:
+        def deliver(_ctx: InvocationContext, _age: int) -> None:
+            pass
+
+        sink = sink_pod(deliver)
+        assert isinstance(sink, SideEffectPod)
+        source = DictSource([{"age": 2}], source_id="sink_input")
+        downstream = sink(source).select_data_columns(["age"])
+        return {"hash": downstream.pipeline_hash().to_string()}
+
+    monkeypatch.setitem(cases._CASES, "pipeline", [("sink", sink_case, ())])
+    with pytest.raises(
+        ValueError, match=re.escape("uses the provisional ['SideEffectPod']")
+    ):
+        _ = cases.compute_group_kinds("pipeline")
+
+    monkeypatch.setitem(
+        cases._CASES, "pipeline", [("sink", sink_case, ("SideEffectPod",))]
+    )
+    values, provisional = cases.compute_group_kinds("pipeline")
+    assert set(values) == provisional == {"sink.hash"}
+
+
 def _prebuilt_inputs() -> tuple[Any, Any]:
     """Two inputs with two tags and two data columns, colliding on ``age``."""
     from orcapod.sources import ArrowTableSource

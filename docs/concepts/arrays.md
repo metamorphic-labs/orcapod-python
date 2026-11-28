@@ -42,6 +42,12 @@ for tag, data in scale.pod(source):
     The v0.2 tables and rows stay on disk unchanged, readable with v0.2. A migration is
     planned after v0.3 (ITL-889).
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 ## Provisional value hashes
 
 The value hashes and stored identities of the library value types are provisional in v0.3:

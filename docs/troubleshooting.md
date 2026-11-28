@@ -209,6 +209,12 @@ same (`Run of job '...': 1 row failed.`).
 
 ### `TypeError: ...() got an unexpected keyword argument 'ctx'` from a `sink_pod`
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 **Cause.** A function decorated with `@sink_pod`, `@tap_pod` or `@side_effect_pod` must
 accept the invocation context as a parameter named `ctx`. It is checked when the job runs,
 not when the function is decorated. This is a known defect.

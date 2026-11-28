@@ -113,13 +113,14 @@ DECLARABLE_PROVISIONAL_SOURCES = frozenset({"DerivedSource"})
 
 def declarable_provisional_names() -> frozenset[str]:
     """The names a case may declare provisional: the provisional operators (ITL-1266),
-    ``DECLARABLE_PROVISIONAL_SOURCES`` (ITL-1331) and the provisional library value
-    types, by extension name (the ``provisional`` list of ``contexts/logical_types.json``;
-    ITL-1324). ``PollingSource`` is not declarable: a case that builds one is refused,
-    declared or not (ITL-1314)."""
+    ``DECLARABLE_PROVISIONAL_SOURCES`` (ITL-1331), provisional pods (ITL-555), and the
+    provisional library value types, by extension name (the ``provisional`` list of
+    ``contexts/logical_types.json``; ITL-1324). A case that builds a ``PollingSource`` is
+    refused regardless of its declaration (ITL-1314)."""
     import importlib.resources
 
     from orcapod.core.operators.provisional import PROVISIONAL_OPERATORS
+    from orcapod.side_effects import PROVISIONAL_PODS
 
     registration = json.loads(
         importlib.resources.files("orcapod.contexts")
@@ -129,6 +130,7 @@ def declarable_provisional_names() -> frozenset[str]:
     return (
         frozenset(PROVISIONAL_OPERATORS)
         | DECLARABLE_PROVISIONAL_SOURCES
+        | frozenset(PROVISIONAL_PODS)
         | frozenset(registration.get("provisional", []))
     )
 
@@ -243,7 +245,8 @@ def compute_group_kinds(
     previewed. A provisional source is recorded when it is built or loaded and when its
     ``source_id``, hashes or identity structure is read (a ``DerivedSource`` also when its
     rows are read or previewed). So an operator or source built before the case (at module
-    level) is recorded too. A provisional library value type is recorded when it is
+    level) is recorded too. A provisional pod is recorded when it is built, applied or
+    its identity structure is read. A provisional library value type is recorded when it is
     resolved. A case that uses one it does not declare, or declares a name
     ``declarable_provisional_names`` does not hold (``PollingSource`` among them), is
     refused. The fixtures are registered first, outside every record, so registering one
@@ -251,10 +254,10 @@ def compute_group_kinds(
 
     Limits: the guard sees a provisional object built or read inside the case, not one
     hidden behind a hash computed before the case. A stream, source or node downstream of
-    a provisional operator or source that was built and hashed, or computed, before the
+    a provisional operator, source or pod that was built and hashed, or computed, before the
     case returns its cached hash or kept result without reaching it, so it records
     nothing. The convention that makes the guard enough: every case builds its sources,
-    operators and jobs inside the case function, which
+    operators, side-effect pods and jobs inside the case function, which
     ``test_golden_store.test_cases_hold_no_prebuilt_pipeline_objects`` checks. A user class with a
     field of a provisional library type embeds that type's identifier in its identity,
     which is built once, at registration, and cached; a later use of the class records
@@ -286,8 +289,7 @@ def compute_group_kinds(
             if unknown:
                 raise ValueError(
                     f"golden case {group}:{name} declares {unknown} provisional, but "
-                    "they are not provisional (orcapod.operators.PROVISIONAL_OPERATORS, "
-                    "or 'provisional' of contexts/logical_types.json)"
+                    "they are not in declarable_provisional_names()"
                 )
         try:
             with _recording() as used:

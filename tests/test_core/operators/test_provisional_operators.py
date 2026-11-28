@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import inspect
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any, ClassVar
 
 import pyarrow as pa
 import pytest
 
 import orcapod.operators as operators
+import orcapod.side_effects as side_effects
+from orcapod.core.function_pod import FunctionPod
 from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.operators.provisional import (
     PROVISIONAL_OPERATORS,
@@ -20,9 +22,10 @@ from orcapod.core.operators.provisional import (
 )
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
 from orcapod.errors import ProvisionalHashWarning
+from orcapod.invocation import InvocationContext
 from orcapod.operators import PolarsFilter
 from orcapod.sources import ArrowTableSource
-from orcapod.utils.provisional import recording_provisional_uses
+from orcapod.utils.provisional import provisional_class_name, recording_provisional_uses
 
 # PolarsFilter is built here on purpose; the warning of every construction is tested in
 # test_polars_filter_warning.py (ITL-1296).
@@ -112,6 +115,56 @@ def test_the_list_and_the_markers_agree() -> None:
     for name, cls in exported.items():
         expected = name if name in PROVISIONAL_OPERATORS else None
         assert provisional_operator_name(cls) == expected, name
+
+
+def test_the_pod_list_and_the_markers_agree() -> None:
+    marked = {
+        name
+        for name, cls in vars(side_effects).items()
+        if inspect.isclass(cls) and cls.__dict__.get("PROVISIONAL") is True
+    }
+    assert marked == set(side_effects.PROVISIONAL_PODS)
+    assert dict(side_effects.PROVISIONAL_PODS) == {"SideEffectPod": "ITL-947"}
+    assert provisional_class_name(FunctionPod) is None
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        side_effects.SideEffectPod,
+        side_effects.side_effect_pod,
+        side_effects.sink_pod,
+        side_effects.tap_pod,
+    ],
+)
+def test_side_effect_pod_warns_once_across_entry_routes(
+    first: Callable[[Callable[[InvocationContext, int], None]], object],
+) -> None:
+    def deliver(_ctx: InvocationContext, _age: int) -> None:
+        pass
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ProvisionalHashWarning)
+        assert isinstance(first(deliver), side_effects.SideEffectPod)
+        assert len(caught) == 1
+        assert caught[0].filename == __file__
+        for decorator in (
+            side_effects.side_effect_pod,
+            side_effects.sink_pod,
+            side_effects.tap_pod,
+        ):
+            assert isinstance(decorator(deliver), side_effects.SideEffectPod)
+            wrapped = decorator()
+            assert not isinstance(wrapped, side_effects.SideEffectPod)
+            assert isinstance(wrapped(deliver), side_effects.SideEffectPod)
+        _ = side_effects.SideEffectPod(deliver)
+
+    assert _provisional_warnings(caught) == [
+        "SideEffectPod is provisional. Its identity, when it delivers, and "
+        "the layout of its delivery log may change in a later version. Stored "
+        "tables at this pod and downstream may move, and a delivery may be "
+        "repeated once after an upgrade."
+    ]
 
 
 # The developer-approved list (2026-11-19, ITL-1279), each with the issue that decides

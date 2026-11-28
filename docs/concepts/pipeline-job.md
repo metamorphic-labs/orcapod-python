@@ -200,6 +200,12 @@ A `CachedSource` is not a node of the job: its cache is kept in the cache databa
 the path it was created with, whatever job reads it, so two jobs given one `CachedSource`
 (or one cache database and path) share its cache.
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 Every run reads a function node's stored tables (its result table and its pipeline
 records) as they are when the node starts: results that another job, or another handle on
 the same database (a second `DeltaTableDatabase` over the same directory, another

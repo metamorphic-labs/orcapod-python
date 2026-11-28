@@ -5,10 +5,8 @@ orcapod-python framework. For conceptual background on the two identity chains
 (`content_hash` and `pipeline_hash`), see [Identity & Hashing](../concepts/identity.md).
 Every hash listed here that Orcapod stores or embeds in a name is pinned as a golden value;
 how released values are protected is described in [Golden Hashes](golden-hashes.md). A
-release freezes every golden value except those of the provisional operators
-(`orcapod.operators.PROVISIONAL_OPERATORS`, such as `Filter` and `GroupBy`) and of every step downstream
-of one: their identity may still change in a later release (see
-[Provisional operators](../concepts/operators.md#provisional-operators)).
+release freezes the golden values outside the [provisional files](golden-hashes.md#provisional-files).
+The identities of provisional features and hashes downstream may change in a later release.
 
 ---
 
@@ -1455,6 +1453,14 @@ November 26, 2026; to be reconsidered in ITL-1475).
 
 ## 4. Side-Effect Log Key & Invocation Hash
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
+A function pod that takes the invocation context follows the ordinary function-pod freeze.
+
 Side-effect pods (and `FunctionPod` instances with a `ctx_arg_name`) are keyed by the entry id
 of §3 (site 7), computed by the same function. Pod-version scoping is handled at the delivery
 log's table-path level via `pipeline_hash()` and `uri`, not at the preimage level — consistent
@@ -2021,9 +2027,9 @@ a null. A source whose table has such a column fails when it is constructed.
 A label names the algorithm that produced one hash. It does not say which generation of
 Orcapod's hashing a stored row belongs to. That is the **data context**: one key that changes
 whenever any existing hash value can change (the hashers, the identity definitions, the
-record-id recipes, the libraries behind them). This does not cover a provisional operator:
-its identity, and every hash downstream of one, can change in a later release under the same
-key ([Provisional operators](../concepts/operators.md#provisional-operators)). Orcapod v0.3
+record-id recipes, the libraries behind them). Provisional features and their downstream
+hashes can change in a later release under the same key
+([Provisional files](golden-hashes.md#provisional-files)). Orcapod v0.3
 writes `std:v1:default`; everything stored before v0.3 is the earlier generation,
 `std:v0.1:default`. The manifest of
 the current data context is `orcapod/contexts/data/v1.json`. It is frozen at the release of
@@ -2043,7 +2049,7 @@ Every row Orcapod stores names its data context in the column `__data_context`:
 | Function result table | `rdb_v1`, after the revision of the data function type's record (`.../python.function.v1/rev1/rdb_v1`; see [Data function types](data-function-types.md)) |
 | Operator-node cache table | `odb_v3` |
 | Cached-source table | `sdb_v2` |
-| Side-effect invocation log | `tdb_v2` |
+| Side-effect invocation log | `tdb_v2` (provisional in 0.4.0) |
 
 The layout component is always the last component of a table's path, also when a
 `CachedSource` is given an explicit `cache_path`. The `sdb_v2` layout stores

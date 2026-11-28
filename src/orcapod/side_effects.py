@@ -12,8 +12,9 @@ import asyncio
 import dataclasses
 import datetime
 import logging
-from collections.abc import Callable, Collection, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import pyarrow as pa
 from typing_extensions import override
@@ -64,6 +65,11 @@ from orcapod.system_constants import (
 from orcapod.types import ColumnConfig
 from orcapod.utils import arrow_utils
 from orcapod.utils.database_errors import flush_best_effort
+from orcapod.utils.provisional import (
+    note_provisional_use,
+    provisional_class_name,
+    warn_provisional_use,
+)
 
 if TYPE_CHECKING:
     from orcapod.channels import ReadableChannel, WritableChannel
@@ -82,6 +88,9 @@ logger = logging.getLogger(__name__)
 
 # The invocation log's column holding the row's entry id, which is also its key.
 INVOCATION_LOG_ENTRY_ID_COL = "entry_id"
+
+PROVISIONAL_PODS: Mapping[str, str] = MappingProxyType({"SideEffectPod": "ITL-947"})
+"""The provisional pods: class name to the issue that decides its identity."""
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +590,8 @@ def _write_invocation_row(
 class SideEffectPod(TraceableBase):
     """A pipeline node whose primary purpose is a side effect.
 
+    Provisional in 0.4.0: its identity, delivery rules and log layout may change.
+
     Wraps a ``(data: T, ctx: InvocationContext) -> None`` callable.
     ``InvocationContext`` is always constructed and passed — it is part of
     the function contract. Callees that do not need it may ignore it (name
@@ -608,6 +619,8 @@ class SideEffectPod(TraceableBase):
         data_context: Optional data context override.
     """
 
+    PROVISIONAL: ClassVar[bool] = True
+
     def __init__(
         self,
         fn: Callable,
@@ -618,6 +631,15 @@ class SideEffectPod(TraceableBase):
         data_context: Any = None,
         ctx_arg_name: str = "ctx",
     ) -> None:
+        provisional = provisional_class_name(type(self))
+        if provisional is not None:
+            warn_provisional_use(
+                provisional,
+                f"{provisional} is provisional. Its identity, when it delivers, and "
+                "the layout of its delivery log may change in a later version. Stored "
+                "tables at this pod and downstream may move, and a delivery may be "
+                "repeated once after an upgrade.",
+            )
         super().__init__(label=label, data_context=data_context)
         self._fn = fn
         self._name: str = (
@@ -646,7 +668,13 @@ class SideEffectPod(TraceableBase):
         """Use the callable's ``__name__`` as the default label."""
         return getattr(self._fn, "__name__", None)
 
+    def _note_provisional_use(self) -> None:
+        provisional = provisional_class_name(type(self))
+        if provisional is not None:
+            note_provisional_use(provisional)
+
     def identity_structure(self) -> Any:
+        self._note_provisional_use()
         return (
             self.uri,
             self._ctx_arg_name,
@@ -708,6 +736,7 @@ class SideEffectPod(TraceableBase):
             raise ValueError(
                 f"SideEffectPod.process() expects exactly 1 stream; got {len(streams)}."
             )
+        self._note_provisional_use()
         input_stream = streams[0]
         self.tracker_manager.record_side_effect_pod_invocation(
             self, input_stream, label=label

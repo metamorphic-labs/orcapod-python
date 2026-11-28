@@ -36,7 +36,7 @@ Key points:
   `OutputTypeError`): to keep the value, declare an output key with its type (a return
   annotation or `output_schema`), or return nothing. Such a pod is
   limited for now: in a job its rows fail, over data-tags and before an operator it
-  raises (ITL-1260); for a function run for its effect, use a `SideEffectPod`. An
+  raises (ITL-1260). For a function run for its effect, use a provisional `SideEffectPod`. An
   output that may be
   missing is not "no outputs": it is one output key typed `T | None`, and a returned
   `None` is stored as a null.
@@ -1018,6 +1018,14 @@ This is the contract for now. An opt-in mode that tolerates database failures ma
 later.
 
 ### Side effects in a job: delivered by a run, never by a read
+
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
+A function pod that takes the invocation context follows the ordinary function-pod freeze.
 
 A `SideEffectPod` (or `side_effect_pod`, `sink_pod`, `tap_pod`) calls its function for every
 row for what the call does outside Orcapod (send an email, write a file) and passes the row

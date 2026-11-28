@@ -508,9 +508,9 @@ as a bare `pa.Table` (which the semantic hasher hashes as a value).
 
 ## Golden hash values
 
-Hash values must stay identical across releases (developer, November 10, 2026). Not covered:
-a provisional operator's identity and every hash downstream of it (ITL-1266, below). Every hash
-Orcapod stores or embeds in a name is pinned in the golden folder of the current data context,
+Frozen hash values must stay identical across releases (developer, November 10, 2026).
+Provisional features and their downstream hashes are outside the freeze as described below.
+Orcapod pins the hashes it stores or embeds in names in the golden folder of the current data context,
 `tests/test_hashing/golden/data/<folder>/<group>-NN.json`, and checked by
 `tests/test_hashing/golden/test_golden_hashes.py`. The mechanism is
 `docs/reference/golden-hashes.md` (developer, November 15, 2026, ITL-946).
@@ -561,6 +561,12 @@ Orcapod stores or embeds in a name is pinned in the golden folder of the current
   The refusal sees a direct use only: a user class with a field of such a type embeds its
   identifier in an identity built once and cached, so golden items are split by
   `cases.provisional_types_of` (checked against every fixture class's identity record).
+- `SideEffectPod` and its decorators (`@side_effect_pod`, `@sink_pod`, `@tap_pod`) are
+  provisional as a whole in 0.4.0 (developer, November 28, 2026, ITL-555). The pod's
+  identity, firing rule, `tdb` log layout and all hashes downstream are outside the freeze.
+  `side_effects.PROVISIONAL_PODS` maps the class to ITL-947. Building the pod uses the shared
+  `warn_provisional_use` helper. Golden cases that use it declare `provisional=("SideEffectPod",)`.
+  A function pod that takes the invocation context follows the ordinary function-pod freeze.
 - Provisional sources are outside the freeze too (developer, November 21, 2026, ITL-1314:
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`
@@ -1009,6 +1015,10 @@ current data context are the current entries.
 | Side-effect log | `tdb_v2` | `TRACKING_DB_SCHEMA_VERSION` |
 | Operator cache | `odb_v3` | `OPERATOR_DB_SCHEMA_VERSION` |
 | Cached source | `sdb_v2` | `SOURCE_DB_SCHEMA_VERSION` |
+
+The `tdb` layout and the `SideEffectPod` identity are outside the 0.4.0 freeze while the
+pod is provisional. A function pod that takes the invocation context follows the ordinary
+function-pod freeze.
 
 - Every layout marker started at `v1` for the first release, 0.4.0 (developer, November 18,
   2026, ITL-1259; 0.3.0 was withdrawn). The pipeline, side-effect log and operator cache

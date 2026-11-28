@@ -8,6 +8,12 @@ code. See site/README.md.
 
 Function pods wrap Python functions to transform individual data in a stream.
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 ::: orcapod.core.function_pod.FunctionPod
 
 ::: orcapod.core.function_pod.function_pod
