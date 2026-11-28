@@ -2326,8 +2326,7 @@ class DeltaTableDatabase:
             [id_field.with_type(arrow_utils.normalize_to_large_types(id_field.type))]
         )
         dataset = delta_to_pyarrow_dataset(delta_table, schema=id_schema)
-        ids = dataset.to_table()[cls.RECORD_ID_COLUMN]
-        return {record_id for record_id in ids.to_pylist() if record_id is not None}
+        return cls._non_null_ids(dataset.to_table())
 
     @staticmethod
     def _scan_rows(
@@ -3004,7 +3003,8 @@ class DeltaTableDatabase:
         self, record_path: tuple[str, ...], table: pa.Table
     ) -> pa.Table:
         """Filter out records that already exist (for skip_duplicates=True)."""
-        input_ids = set(table[self.RECORD_ID_COLUMN].to_pylist())
+        ids = self._id_storage(table)
+        input_ids = set(ids.to_pylist())
         record_key = self._get_record_key(record_path)
 
         # Get IDs that already exist in pending batch or Delta table
@@ -3027,9 +3027,7 @@ class DeltaTableDatabase:
             return table  # No duplicates found
 
         # Filter out existing records
-        mask = pc.invert(
-            pc.is_in(table[self.RECORD_ID_COLUMN], pa.array(list(all_existing)))
-        )
+        mask = pc.invert(pc.is_in(ids, pa.array(list(all_existing))))
         filtered = table.filter(mask)
 
         logger.debug(f"Skipped {len(all_existing)} duplicate records")
@@ -3039,7 +3037,7 @@ class DeltaTableDatabase:
         self, record_path: tuple[str, ...], table: pa.Table
     ) -> None:
         """Check for conflicts with both pending batch and Delta table."""
-        input_ids = set(table[self.RECORD_ID_COLUMN].to_pylist())
+        input_ids = set(self._id_storage(table).to_pylist())
         record_key = self._get_record_key(record_path)
         pending_conflicts = input_ids.intersection(
             self._pending_record_ids.get(record_key, ())
@@ -3175,7 +3173,7 @@ class DeltaTableDatabase:
             if index is not None and index.table is pending_batch:
                 index.append(table, grown)
 
-        pending_ids = cast(list[bytes], table[self.RECORD_ID_COLUMN].to_pylist())
+        pending_ids = cast(list[bytes], self._id_storage(table).to_pylist())
         self._pending_record_ids[record_key].update(pending_ids)
 
     def _should_auto_flush(self, record_path: tuple[str, ...]) -> bool:
@@ -4073,11 +4071,36 @@ class DeltaTableDatabase:
         return rows_at(rows.table, sorted(positions))
 
     @classmethod
+    def _id_storage(cls, table: pa.Table) -> pa.ChunkedArray[Any]:
+        """Return the ID column as storage values for duplicate checks.
+
+        A Delta scan reads storage values. A buffered or just-committed Arrow
+        column may still be wrapped in an extension or dictionary encoding.
+        """
+        ids = table[cls.RECORD_ID_COLUMN]
+        while True:
+            id_type = ids.type
+            if isinstance(id_type, pa.BaseExtensionType):
+                # The stubs cannot infer the storage type from the extension.
+                storage_type: Any = id_type.storage_type
+                ids = pa.chunked_array(
+                    [
+                        cast("pa.ExtensionArray[Any]", chunk).storage
+                        for chunk in ids.chunks
+                    ],
+                    type=storage_type,
+                )
+            elif isinstance(id_type, pa.DictionaryType):
+                ids = ids.cast(id_type.value_type)
+            else:
+                return ids
+
+    @classmethod
     def _non_null_ids(cls, table: pa.Table) -> set[bytes]:
         """Return the record ids of ``table``'s rows, nulls left out."""
         return {
             record_id
-            for record_id in table[cls.RECORD_ID_COLUMN].to_pylist()
+            for record_id in cls._id_storage(table).to_pylist()
             if record_id is not None
         }
 

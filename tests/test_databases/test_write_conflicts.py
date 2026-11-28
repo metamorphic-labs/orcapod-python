@@ -1,10 +1,13 @@
 """Write conflicts are checked when rows are added (ITL-1386, ITL-1487)."""
 
+from enum import Enum
 from pathlib import Path
 from sqlite3 import IntegrityError
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod.databases import (
     ConnectorArrowDatabase,
@@ -15,6 +18,91 @@ from orcapod.databases import (
 from tests.test_databases.test_connector_arrow_database import MockDBConnector
 
 PATH = ("records",)
+
+
+class _RecordKey(Enum):
+    FIRST = 1
+    SECOND = 2
+
+
+class _RecordKeyScalar(pa.ExtensionScalar):
+    @override
+    def as_py(self, **kwargs: object) -> _RecordKey | None:
+        """Decode the stored integer to a distinct Python value."""
+        value = cast("pa.Int64Scalar | None", self.value)
+        return None if value is None else _RecordKey(value.as_py())
+
+
+class _RecordKeyType(pa.ExtensionType):
+    def __init__(self) -> None:
+        super().__init__(pa.int64(), "orcapod.tests.write_conflicts.record_key")
+
+    @override
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    @override
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> "_RecordKeyType":
+        return cls()
+
+    @override
+    def __arrow_ext_scalar_class__(self) -> type[_RecordKeyScalar]:
+        return _RecordKeyScalar
+
+
+@pytest.mark.parametrize("encoding", ["extension", "dictionary", "plain"])
+@pytest.mark.parametrize("handle", ["pending", "writer", "reopened"])
+def test_delta_strict_add_compares_id_storage(
+    tmp_path: Path, encoding: str, handle: str
+) -> None:
+    """Strict writes check IDs even if a reader sees different Arrow encodings."""
+    writer = DeltaTableDatabase(tmp_path)
+    extension = _RecordKeyType()
+
+    def rows(
+        key: _RecordKey, label: str, *, reverse_dictionary: bool = False
+    ) -> pa.Table:
+        storage = pa.array([key.value], type=pa.int64())
+        if encoding == "extension":
+            ids = pa.ExtensionArray.from_storage(extension, storage)
+        elif encoding == "dictionary":
+            dictionary = [1, 2] if reverse_dictionary else [2, 1]
+            ids = pa.DictionaryArray.from_arrays(
+                pa.array([dictionary.index(key.value)], type=pa.int8()),
+                pa.array(dictionary, type=pa.int64()),
+            )
+        else:
+            ids = storage
+        return pa.table({"id": ids, "v": [label]})
+
+    pa.register_extension_type(cast(Any, extension))
+    try:
+        writer.add_records(
+            PATH, rows(_RecordKey.FIRST, "first"), flush=handle != "pending"
+        )
+        db = DeltaTableDatabase(tmp_path) if handle == "reopened" else writer
+        if handle == "reopened":
+            visible = db.get_all_records(PATH, record_id_column="id")
+            assert visible is not None
+            assert visible["id"].to_pylist() == [
+                _RecordKey.FIRST if encoding == "extension" else _RecordKey.FIRST.value
+            ]
+        location = "pending" if handle == "pending" else "stored"
+        with pytest.raises(ValueError, match=f"already exist.*{location}"):
+            db.add_records(
+                PATH, rows(_RecordKey.FIRST, "duplicate", reverse_dictionary=True)
+            )
+        db.add_records(PATH, rows(_RecordKey.SECOND, "second"))
+        db.flush()
+        stored = db.get_all_records(PATH)
+        assert stored is not None
+        assert stored.num_rows == 2
+        assert set(stored["v"].to_pylist()) == {"first", "second"}
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
 
 
 @pytest.mark.parametrize("backend", ["delta", "memory", "sqlite", "connector"])
