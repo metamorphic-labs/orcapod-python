@@ -495,6 +495,8 @@ def test_semijoin_rejects_a_new_right_schema_atomically() -> None:
     filtered = left.polars_filter(x=10)
     before = node.upstreams
 
+    for stream in (*before, filtered, right):
+        _ = stream.output_schema(columns={"system_tags": True})
     with pytest.raises(
         ValueError, match=r"'step'.*different schema multiset.*'z'.*'y'"
     ):

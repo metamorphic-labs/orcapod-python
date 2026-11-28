@@ -31,6 +31,7 @@ import pyarrow.compute as pc
 from orcapod import contexts
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.nodes.upstream_schema import require_same_upstream_schemas
+from orcapod.core.schema_read import require_schema_work_allowed
 from orcapod.core.data_tags import (
     mark_data_tags,
     data_tag_names,
@@ -479,6 +480,7 @@ class OperatorNodeBase(StreamBase):
                 restored to a Python type (an unregistered logical type).
         """
         if self._operator is None:
+            require_schema_work_allowed()
             from orcapod.pipeline.serialization import (
                 deserialize_output_schema,
                 SavedSchemaVersionError,

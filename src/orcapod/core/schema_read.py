@@ -23,5 +23,10 @@ def declared_schema_only() -> Iterator[None]:
 
 def require_schema_work_allowed() -> None:
     """Raise when a declared-schema read tries to perform additional work."""
-    if _declared_only.get():
+    if is_declared_schema_only():
         raise SchemaWorkRequired
+
+
+def is_declared_schema_only() -> bool:
+    """Whether the caller can use existing Python schemas only."""
+    return _declared_only.get()

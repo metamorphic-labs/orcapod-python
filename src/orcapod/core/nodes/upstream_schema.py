@@ -2,7 +2,6 @@
 
 from orcapod.core.schema_read import declared_schema_only
 from orcapod.core.streams.base import StreamBase, temporary_output_schema_memos
-from orcapod.logical_types.user_class_identity import equivalent_hints
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, Schema
@@ -11,9 +10,13 @@ _SCHEMA_COLUMNS = ColumnConfig(system_tags=True)
 _SchemaPair = tuple[Schema, Schema]
 
 
-def _available_schema(stream: StreamProtocol | None) -> _SchemaPair | None:
+def _available_schema(
+    node: StreamBase, stream: StreamProtocol | None
+) -> _SchemaPair | None:
     """Read the tag and data declarations, omitting data-only meta fields."""
-    if stream is None:
+    # The node's current output describes its old wiring. It cannot declare its
+    # own prospective input schema. The run diagnoses cycles.
+    if stream is None or stream is node:
         return None
     with declared_schema_only(), temporary_output_schema_memos():
         try:
@@ -37,13 +40,6 @@ def _describe(schemas: tuple[_SchemaPair | None, ...]) -> tuple[_SchemaPair | st
     )
 
 
-def _same_fields(old: Schema, new: Schema) -> bool:
-    """Compare column names and type hints, including nullability, in any order."""
-    return set(old) == set(new) and all(
-        equivalent_hints(old[name], new[name]) for name in old
-    )
-
-
 def require_same_upstream_schemas(
     node: StreamBase,
     replacements: tuple[StreamProtocol, ...],
@@ -62,8 +58,8 @@ def require_same_upstream_schemas(
         ValueError: If all schemas are available and their counts or schema pairs
             differ, or if the node has fixed arity and the count changes.
     """
-    current = tuple(_available_schema(stream) for stream in node.upstreams)
-    proposed = tuple(_available_schema(stream) for stream in replacements)
+    current = tuple(_available_schema(node, stream) for stream in node.upstreams)
+    proposed = tuple(_available_schema(node, stream) for stream in replacements)
     available = all(schema is not None for schema in (*current, *proposed))
     if len(current) != len(proposed) and (available or fixed_arity):
         raise ValueError(
@@ -78,7 +74,7 @@ def require_same_upstream_schemas(
     for old in current:
         assert old is not None
         for index, new in enumerate(remaining):
-            if _same_fields(old[0], new[0]) and _same_fields(old[1], new[1]):
+            if old == new:
                 _ = remaining.pop(index)
                 break
         else:

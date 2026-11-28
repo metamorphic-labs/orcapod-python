@@ -35,6 +35,7 @@ import pyarrow as pa
 from orcapod import contexts
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.nodes.upstream_schema import require_same_upstream_schemas
+from orcapod.core.schema_read import require_schema_work_allowed
 from orcapod.core.function_pod import (
     fall_through_tags,
     function_input,
@@ -607,6 +608,7 @@ class FunctionNodeBase(StreamBase):
                 restored to a Python type (an unregistered logical type).
         """
         if self._function_pod is None:
+            require_schema_work_allowed()
             from orcapod.pipeline.serialization import (
                 deserialize_output_schema,
                 SavedSchemaVersionError,

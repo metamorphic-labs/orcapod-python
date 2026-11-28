@@ -17,6 +17,9 @@ nullability. Data meta fields and input order do not enter the comparison. The s
 read existing schema predictions and keep any new predictions local to the check.
 A source whose system-tag schema hash has not been computed is unavailable to the
 comparison. Assigning an upstream leaves that computation to an explicit schema read.
+Arrow-backed streams provide a Python declaration after a schema read with system
+tags. The comparison does not run Arrow conversion. A node's own output declaration
+describes its prior wiring, so a self-reference is left to the run's cycle diagnostic.
 A refusal preserves the wiring. Unavailable declarations and read-only
 blueprints retain the previous setter behavior, including function nodes' one-input
 requirement. An exception during a schema read makes the declaration unavailable

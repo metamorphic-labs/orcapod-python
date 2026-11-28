@@ -1,6 +1,8 @@
 """The upstream setters preserve the schemas of a wired node (ITL-1125)."""
 
 from pathlib import Path
+from typing import cast
+from unittest.mock import MagicMock, call, patch
 
 import pyarrow as pa
 import pytest
@@ -19,8 +21,9 @@ from orcapod.core.sources import DictSource, PollingSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION
-from orcapod.types import CacheMode, Cursor, Schema
+from orcapod.types import CacheMode, ColumnConfig, Cursor, Schema
 
 _SYSTEM_TAGS = {"system_tags": True}
 
@@ -130,6 +133,7 @@ def test_rewiring_refuses_different_declared_polling_schema_without_fetch() -> N
     )
     feed = _PollingFeed("four", Schema({"id": int, "group": str, "x": str, "y": int}))
     after = PollingSource(feed, ["id", "group"], record_id_columns="id")
+    _ = before.output_schema(columns=_SYSTEM_TAGS)
     _ = after.output_schema(columns=_SYSTEM_TAGS)
     node = OperatorNode(MapData({"x": "xx"}), (before,), label="step")
 
@@ -196,6 +200,9 @@ def test_function_rewiring_arity_error_includes_node_and_schemas(
         if known_schema
         else PollingSource(feed, ["id", "group"], record_id_columns="id")
     )
+    _ = before.output_schema(columns=_SYSTEM_TAGS)
+    if known_schema:
+        _ = after.output_schema(columns=_SYSTEM_TAGS)
     pod = _total.pod
     assert isinstance(pod, FunctionPod)
     node = FunctionNode(pod, before, label="named")
@@ -294,6 +301,8 @@ def test_rewiring_raw_stream_ignores_data_meta(
     """A raw stream's data meta columns do not restrict a replacement."""
     before = _raw(4, reverse, note=8 if kind == "operator" else None)
     after = _raw(14, not reverse, note="replacement" if reverse else 18)
+    _ = before.output_schema(columns=_SYSTEM_TAGS)
+    _ = after.output_schema(columns=_SYSTEM_TAGS)
     if kind == "operator":
         node_class = OperatorNode if blueprint else OperatorJobNode
         node = node_class(MapData({"x": "xx", "y": "yy"}), (before,), label="step")
@@ -557,6 +566,8 @@ def test_rewiring_refuses_a_different_input_count() -> None:
         )
         for name in ("left", "right")
     )
+    for source in sources:
+        _ = source.output_schema(columns=_SYSTEM_TAGS)
     node = OperatorJobNode(Join(), sources[:1], label="step")
     original = node.upstreams
 
@@ -811,3 +822,64 @@ def test_rewiring_with_an_unavailable_schema_skips_the_whole_comparison(
 
     assert node.upstreams[0] is opaque
     assert (feed.polls, feed.fetches) == (0, 0)
+
+
+def test_rewiring_only_requests_declared_output_schemas(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only the schema read is attempted, and assignment never converts Arrow types."""
+    current = _raw(2, False)
+    compatible = _raw(4, True)
+    incompatible = ArrowTableStream(
+        pa.table({"id": [1], "group": ["a"], "x": ["four"], "y": [5]}),
+        tag_columns=["id", "group"],
+    )
+    cold = ArrowTableStream(
+        pa.table(
+            {
+                "id": [1],
+                "group": ["a"],
+                "x": [4],
+                "y": [5],
+                "__note": pa.array([0], type=pa.duration("ms")),
+            }
+        ),
+        tag_columns=["id", "group"],
+    )
+    for stream in (current, compatible, incompatible):
+        _ = stream.output_schema(columns=_SYSTEM_TAGS)
+
+    converter = current.data_context.type_converter
+    for replacement, refused in (
+        (compatible, False),
+        (incompatible, True),
+        (cold, False),
+    ):
+        old_spy = MagicMock(spec_set=StreamProtocol, wraps=current)
+        new_spy = MagicMock(spec_set=StreamProtocol, wraps=replacement)
+        original = (cast(StreamProtocol, old_spy),)
+        proposed = (cast(StreamProtocol, new_spy),)
+        node = OperatorNode(MapData({"x": "xx"}), original, label="step")
+        old_spy.reset_mock()
+        with (
+            caplog.at_level("DEBUG"),
+            patch.object(
+                converter,
+                "arrow_schema_to_python_schema",
+                wraps=converter.arrow_schema_to_python_schema,
+            ) as convert,
+        ):
+            caplog.clear()
+            if refused:
+                with pytest.raises(ValueError, match="different schema multiset"):
+                    node.upstreams = proposed
+            else:
+                node.upstreams = proposed
+
+            convert.assert_not_called()
+        assert not caplog.records
+        assert node.upstreams is (original if refused else proposed)
+        for spy in (old_spy, new_spy):
+            assert spy.mock_calls == [
+                call.output_schema(columns=ColumnConfig(system_tags=True))
+            ]

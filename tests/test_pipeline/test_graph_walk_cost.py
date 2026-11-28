@@ -612,10 +612,12 @@ class TestMemoInvalidation:
         ]
         assert before[1][0][1]["z"] is int
 
+        columns = {"system_tags": True}
+        _ = upstreams[0].output_schema(columns=columns)
+        _ = other.output_schema(columns=columns)
         with pytest.raises(ValueError, match="'renamed'") as error:
             node.upstreams = (other,)
 
-        columns = {"system_tags": True}
         for original, replacement in zip(
             upstreams[0].output_schema(columns=columns),
             other.output_schema(columns=columns),
@@ -640,6 +642,8 @@ class TestMemoInvalidation:
             source_id="other",
         )
 
+        _ = before.output_schema(columns={"system_tags": True})
+        _ = other.output_schema(columns={"system_tags": True})
         with pytest.raises(ValueError, match="'plus_one'"):
             node.upstreams = (other,)
 

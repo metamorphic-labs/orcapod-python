@@ -14,6 +14,7 @@ from orcapod.core.data_tags import (
 )
 from typing_extensions import override
 
+from orcapod.core.schema_read import require_schema_work_allowed
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.provisional import warn_provisional_source
 from orcapod.core.sources.reload import same_rows
@@ -469,6 +470,7 @@ class DerivedSource(RootSource):
         if self._cached_stream is not None:
             return self._cached_stream
         if self._zero_row_stream is None:
+            require_schema_work_allowed()
             self._zero_row_stream = self._derive_from(
                 self._empty_origin_table(), tags_as_data
             )

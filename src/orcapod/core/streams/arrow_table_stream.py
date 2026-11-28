@@ -10,6 +10,7 @@ import pyarrow as pa
 from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod import contexts
 from orcapod.core.datagrams import Data, Tag
+from orcapod.core.schema_read import SchemaWorkRequired, is_declared_schema_only
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -216,6 +217,9 @@ class ArrowTableStream(StreamBase):
         self._system_tag_schema = system_tag_schema
         self._all_tag_schema = all_tag_schema
         self._data_schema = data_schema
+        self._python_schemas: dict[
+            bool, tuple[contexts.DataContext, tuple[Schema, Schema]]
+        ] = {}
 
         self._cached_elements: list[tuple[TagProtocol, Data]] | None = None
         self._update_modified_time()  # set modified time to now
@@ -325,18 +329,33 @@ class ArrowTableStream(StreamBase):
         Returns the types of the tag and data columns in the stream.
         This is useful for accessing the types of the columns in the stream.
         """
-        # normalize column config
-        columns_config = ColumnConfig.handle_config(columns, all_info=all_info)
-        # TODO: consider using MappingProxyType to avoid copying the dicts
-        converter = self.data_context.type_converter
-        if columns_config.system_tags:
-            tag_schema = self._all_tag_schema
-        else:
-            tag_schema = self._tag_schema
-        return (
-            converter.arrow_schema_to_python_schema(tag_schema),
+        include_system_tags = ColumnConfig.handle_config(
+            columns, all_info=all_info
+        ).system_tags
+        context = self.data_context
+        if is_declared_schema_only():
+            cached = self._python_schemas.get(include_system_tags)
+            if cached is not None and cached[0] is context:
+                return cached[1]
+            raise SchemaWorkRequired
+
+        converter = context.type_converter
+        schemas = (
+            converter.arrow_schema_to_python_schema(
+                self._all_tag_schema if include_system_tags else self._tag_schema
+            ),
             converter.arrow_schema_to_python_schema(self._data_schema),
         )
+        # Retain the declaration for inspection without another Arrow conversion.
+        self._python_schemas[include_system_tags] = (context, schemas)
+        if include_system_tags:
+            self._python_schemas[False] = (
+                context,
+                (schemas[0].select(*self._tag_schema.names), schemas[1]),
+            )
+        elif not self._system_tag_schema:
+            self._python_schemas[True] = (context, schemas)
+        return schemas
 
     def as_table(
         self,
