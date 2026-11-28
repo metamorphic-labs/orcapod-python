@@ -3442,11 +3442,8 @@ class DeltaTableDatabase:
                 scan_columns = [name for name in required if name in fields]
                 # Use the same conversion as a full Delta read, including registered
                 # extensions, but convert only the fields the scan needs.
-                scan_schema = pa.schema(  # pyright: ignore[reportArgumentType]  # Arrow C data interface
-                    deltalake.Schema([fields[name] for name in scan_columns]).to_arrow(
-                        as_large_types=True
-                    )
-                )
+                delta_schema = deltalake.Schema([fields[name] for name in scan_columns])
+                scan_schema = pa.schema(delta_schema.to_arrow(as_large_types=True))  # pyright: ignore[reportArgumentType]  # Arrow C data interface
                 restored = from_delta_layout(
                     pa.Table.from_batches([], schema=scan_schema)
                 )
