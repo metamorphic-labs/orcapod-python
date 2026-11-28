@@ -26,6 +26,7 @@ from orcapod.config import OrcapodConfig
 from orcapod.core.base import TraceableBase
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
+from orcapod.core.schema_read import require_schema_work_allowed
 from orcapod.core.sources.base import table_is_rows
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
@@ -679,6 +680,7 @@ class SourceNodeBase(TraceableBase, ABC):
         texts = self._saved_arrow_texts
         if texts is None:
             return True
+        require_schema_work_allowed()
         # Local import: orcapod.pipeline imports the node modules.
         from orcapod.pipeline.serialization import (
             arrow_schema_from_texts,
@@ -877,6 +879,7 @@ class SourceNodeBase(TraceableBase, ABC):
         Returns:
             Hex string schema hash.
         """
+        require_schema_work_allowed()
         if not self._resolve():
             # The saved type text stands in until the class is registered (ITL-1138).
             return self.data_context.semantic_hasher.hash_object(

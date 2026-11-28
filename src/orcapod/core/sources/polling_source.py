@@ -400,6 +400,7 @@ class PollingSource(RootSource, Generic[T]):
             Hex schema-hash string, or ``None`` if ``impl.schema()`` returned
             ``None`` (schema not yet known).
         """
+        require_schema_work_allowed()
         declared = self._declared_arrow_pair()
         if declared is None:
             return None

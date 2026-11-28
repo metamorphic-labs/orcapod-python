@@ -12,6 +12,7 @@ from orcapod.core.nodes import (
     FunctionNode,
     OperatorJobNode,
     OperatorNode,
+    SourceNode,
 )
 from orcapod.core.operators import Index, Join, MapData, MergeJoin, SemiJoin
 from orcapod.core.sources import DictSource, PollingSource
@@ -121,7 +122,7 @@ def test_rewiring_to_unpolled_source_does_not_fetch(
 
 
 def test_rewiring_refuses_different_declared_polling_schema_without_fetch() -> None:
-    """An unpolled source can still have a schema known at assignment time."""
+    """A prior schema read makes a declared mismatch detectable without fetching."""
     before = DictSource(
         [{"id": 1, "group": "a", "x": 2, "y": 5}],
         tag_columns=["id", "group"],
@@ -129,6 +130,7 @@ def test_rewiring_refuses_different_declared_polling_schema_without_fetch() -> N
     )
     feed = _PollingFeed("four", Schema({"id": int, "group": str, "x": str, "y": int}))
     after = PollingSource(feed, ["id", "group"], record_id_columns="id")
+    _ = after.output_schema(columns=_SYSTEM_TAGS)
     node = OperatorNode(MapData({"x": "xx"}), (before,), label="step")
 
     with pytest.raises(ValueError, match=r"'step'.*different schema"):
@@ -136,6 +138,50 @@ def test_rewiring_refuses_different_declared_polling_schema_without_fetch() -> N
 
     assert node.upstreams == (before,)
     assert (feed.polls, feed.fetches) == (0, 0)
+
+
+@pytest.mark.parametrize("source_kind", ["polling", "slot"])
+@pytest.mark.parametrize("assignment", ["compatible", "incompatible", "wrong_arity"])
+def test_rewiring_leaves_cold_source_schema_memos_untouched(
+    source_kind: str, assignment: str
+) -> None:
+    """Assignments leave source schema memos as they were before the call."""
+    tags = Schema(id=int, group=str)
+    old_data = Schema(x=int, y=int)
+    new_data = Schema(x=int if assignment == "compatible" else str, y=int)
+    if source_kind == "polling":
+        old_feed = _PollingFeed(4, Schema({**tags, **old_data}))
+        new_feed = _PollingFeed(None, Schema({**tags, **new_data}))
+        original = PollingSource(old_feed, ["id", "group"], record_id_columns="id")
+        replacement = PollingSource(new_feed, ["id", "group"], record_id_columns="id")
+        hash_memo = "_declared_schema_hash"
+    else:
+        original = SourceNode("original", tags, old_data)
+        replacement = SourceNode("replacement", tags, new_data)
+        hash_memo = "_schema_hash_str"
+
+    if assignment == "wrong_arity":
+        pod = _total.pod
+        assert isinstance(pod, FunctionPod)
+        node = FunctionNode(pod, original, label="step")
+    else:
+        node = OperatorNode(MapData({"x": "xx"}), (original,), label="step")
+    memos = (hash_memo, "_output_schema_memo")
+    for stream in (original, replacement):
+        assert all(name not in vars(stream) for name in memos)
+
+    if assignment == "wrong_arity":
+        with pytest.raises(ValueError):
+            node.upstreams = (replacement, original)
+        assert node.upstreams[0] is original
+    else:
+        node.upstreams = (replacement,)
+        assert node.upstreams[0] is replacement
+
+    for stream in (original, replacement):
+        assert all(name not in vars(stream) for name in memos)
+    _ = replacement.output_schema(columns=_SYSTEM_TAGS)
+    assert hash_memo in vars(replacement)
 
 
 @pytest.mark.parametrize("known_schema", [False, True])
