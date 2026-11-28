@@ -131,7 +131,7 @@ def _with_counter(
 
 
 def _warn_run_completion(summary: RunSummary, caller: FrameType) -> None:
-    """Issue both completion warnings, giving any row-reporting error precedence."""
+    """Issue both completion warnings, preserving interrupts and reporting errors."""
     row_error: BaseException | None = None
     if not summary.ok:
         try:
@@ -144,6 +144,10 @@ def _warn_run_completion(summary: RunSummary, caller: FrameType) -> None:
         except BaseException as error:
             if row_error is None:
                 raise
+            if isinstance(error, (KeyboardInterrupt, SystemExit)) and isinstance(
+                row_error, Exception
+            ):
+                raise error from row_error
             raise row_error from error
     if row_error is not None:
         raise row_error

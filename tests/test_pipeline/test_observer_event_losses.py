@@ -692,6 +692,41 @@ def test_completion_warning_interrupt_propagates_after_report(
         assert caplog.text.count("Observer events were not recorded in this run:") == 1
 
 
+@pytest.mark.parametrize("interrupt_type", [KeyboardInterrupt, SystemExit])
+def test_observer_warning_interrupt_takes_precedence_over_promoted_row_warning(
+    arrangement: Arrangement,
+    run_job: Callable[[PipelineJob, Any], RunSummary],
+    interrupt_type: type[BaseException],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A completion interrupt keeps the promoted row warning as its cause."""
+    job = _job(arrangement, pod=describe_except_first)
+    observer = StatusObserver(_database())
+    interrupt = interrupt_type("observer warning interrupted")
+
+    def interrupt_observer_warning(
+        _message: Warning, category: type[Warning], *args: object
+    ) -> None:
+        assert category is ObserverEventsLostWarning
+        raise interrupt
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always", ObserverEventsLostWarning)
+        warnings.simplefilter("error", RowFailuresWarning)
+        monkeypatch.setattr(warnings, "showwarning", interrupt_observer_warning)
+        with pytest.raises(interrupt_type) as raised:
+            _ = run_job(job, observer)
+
+    assert raised.value is interrupt
+    assert isinstance(interrupt.__cause__, RowFailuresWarning)
+    summary = job.last_run
+    assert summary is not None
+    assert summary.nodes[LABEL].failed == 1
+    assert summary.lost_observer_events["status"].count == 2 * N_ROWS
+    assert caplog.text.count("Observer events were not recorded in this run:") == 1
+
+
 @pytest.mark.parametrize("promote_observer_warning", [False, True])
 def test_unprintable_row_error_still_reports_observer_losses(
     arrangement: Arrangement,

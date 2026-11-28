@@ -32,8 +32,10 @@ The run issues one `ObserverEventsLostWarning` after
 keeping the completed summary. The warning points to the `run()` call, the
 `run_async()` await, or the event loop's resumption site for a separately scheduled
 coroutine. A completed run reports observer losses even when preparing or issuing the
-row-failure warning raises. The earlier error still propagates.
-An interrupt during delivery of the observer warning logs the totals and propagates.
+row-failure warning raises. When both warnings raise ordinary exceptions, the
+row-warning error propagates. An interrupt during delivery of the observer warning
+logs the totals and propagates. If a `KeyboardInterrupt` or `SystemExit` follows an
+ordinary row-warning error, it propagates with the row-warning error as its cause.
 
 A run that raises before keeping a summary reports the losses in the logs. A job
 node's own `run()` takes no observer. Observers passed directly to an orchestrator or
