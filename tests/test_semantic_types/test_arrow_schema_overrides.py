@@ -256,7 +256,7 @@ def test_universal_native_override_reuses_type_resolution(
     """Explicit native writes reuse type resolution even in a registry with sets."""
     converter = create_registry().get_context().type_converter
     assert isinstance(converter, UniversalTypeConverter)
-    converter.ensure_types_registered_for_schemas({"data": set[Reading]})
+    converter.ensure_types_registered_for_schemas(Schema({"data": set[Reading]}))
     native = pa.schema([("data", pa.int64())])
     marked = native.with_metadata({b"version": b"second"})
     rows = [{"data": 42}]
