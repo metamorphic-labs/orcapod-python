@@ -495,12 +495,7 @@ def warn_lost_observer_events(summary: RunSummary, caller: FrameType | None) -> 
     )
     warning = ObserverEventsLostWarning(message)
     try:
-        if caller is None:
-            warnings.warn_explicit(
-                warning, ObserverEventsLostWarning, __file__, 1, module=__name__
-            )
-        else:
-            warn_at_frame(warning, ObserverEventsLostWarning, caller)
+        warn_at_frame(warning, ObserverEventsLostWarning, caller)
     except BaseException as error:
         # Python dispatches accepted warnings through _showwarnmsg. An error filter
         # raises the instance before that dispatch, even through forwarding wrappers.
