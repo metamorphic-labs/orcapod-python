@@ -724,6 +724,14 @@ PYTHON_FUNCTION = DataFunctionTypeDeclaration(
             "the git commit of the function's file or working directory, with "
             + "-dirty, -untracked and -<source> suffixes; unknown outside git",
         ),
+        StoredColumn(
+            "output_keys",
+            list[str],
+            "large_list<item: large_string>",
+            False,
+            "the output names in declared order, recorded for a later opt-in check. "
+            + "Nothing compares this column today",
+        ),
     ),
     execution=(
         StoredColumn(
@@ -960,6 +968,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             "function_signature_hash": self._function_signature_hash,
             "function_content_hash": self._function_content_hash,
             "git_hash": self._git_hash,
+            "output_keys": list(self._output_keys),
         }
 
     def get_function_variation_data_schema(self) -> Schema:
@@ -1594,10 +1603,12 @@ class CachedDataFunction(DataFunctionWrapper):
         super().__init__(data_function, **kwargs)
         self._result_database = result_database
         self._record_path_prefix = record_path_prefix
+        declaration = self.declaration
         self._cache = ResultCache(
             result_database=result_database,
             record_path=record_path_prefix + self.uri,
-            revision=self.declaration.revision_component,
+            revision=declaration.revision_component,
+            variation_columns=declaration.variation,
             auto_flush=True,
             # The first uri component is the function's name; no hash before it.
             name_path=record_path_prefix + self.uri[:1],

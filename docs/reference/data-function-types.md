@@ -106,6 +106,7 @@ Each result row holds these columns about the function (`__pf_var_` prefix):
 | `function_signature_hash` | `bytes` | `large_binary` | yes | the hash of the function's declared interface |
 | `function_content_hash` | `bytes \| None` | `large_binary` | yes | the hash of the function as written (a lambda: its enclosing lines); absent when its source cannot be read (a plain REPL, `python -c`, `exec`) or, for a function other than a lambda, does not start at a `def` statement |
 | `git_hash` | `str` | `large_string` | yes | the git commit of the function's file or working directory, with `-dirty`, `-untracked` and `-<source>` suffixes; `unknown` outside git |
+| `output_keys` | `list[str]` | `large_list<item: large_string>` | no | the output names in declared order, recorded for a later opt-in check. Nothing compares this column today |
 
 and these about how it was computed (`__pf_exec_` prefix):
 
@@ -172,7 +173,7 @@ stored = types_store.get_all_records(next(p for p in types_store.list_sources() 
 print([name for name in stored.column_names if not name.startswith("__pf_")])
 # ['__input_data_hash', 'total', 'label', '_source_total', '_source_label', '__pod_ts', '__data_context']
 print([name for name in stored.column_names if name.startswith("__pf_var_")])
-# ['__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash']
+# ['__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash', '__pf_var_output_keys']
 ```
 
 ## The pipeline columns, `pdb_v2`

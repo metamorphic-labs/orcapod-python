@@ -263,7 +263,7 @@ reads SpiralDB only. The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds
-list-valued executor columns and `__`-prefixed columns. A side-effect node's log holds a UTC
+list-valued columns for the declared output names and executor details. A side-effect node's log holds a UTC
 timestamp and `__data_context`. An operator cache holds `__data_context`, the row's entry id
 and a UTC timestamp, the time the row was first stored (`__recorded_at`). A cached source
 holds `__data_context` too. So a job refuses these nodes when it is built, or when a database
@@ -296,7 +296,7 @@ try:
         compute_bmi.pod(mice(cohort_a), label="bmi")
 except UnstorableColumnError as exc:
     print(exc)
-# node 'bmi': a SQLiteConnector database cannot store column '__pf_exec_executor_info' of Arrow type large_list<...>: SQLite has no column type for it. Use an InMemoryArrowDatabase instead; docs/reference/database-types.md lists what each database keeps.
+# node 'bmi': a SQLiteConnector database cannot store column '__pf_var_output_keys' of Arrow type large_list<...>: SQLite has no column type for it. Use an InMemoryArrowDatabase instead; docs/reference/database-types.md lists what each database keeps.
 ```
 
 ## What a re-run computes

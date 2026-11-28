@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
@@ -54,6 +55,7 @@ SCRIPT = REPO_ROOT / "scripts" / "data_function_types.py"
 GATE = REPO_ROOT / "scripts" / "check_golden_tags.py"
 SNAPSHOTS = REPO_ROOT / "src" / "orcapod" / "data_function_types"
 RECORD_ID = "_record_id"
+OUTPUT_KEYS = "__pf_var_output_keys"
 
 
 # Functions with one, two and three outputs of different types.
@@ -247,6 +249,70 @@ def test_a_job_writes_its_result_and_pipeline_tables_at_the_declared_paths(
     assert _stored_columns(database, result[0]) == _expected_result_columns(
         PythonDataFunction(fn, output_keys=keys)
     )
+    stored = database.get_all_records(result[0])
+    assert stored is not None
+    field = stored.schema.field(OUTPUT_KEYS)
+    assert field.type == pa.large_list(pa.large_string())
+    assert not field.nullable
+    assert stored[OUTPUT_KEYS].to_pylist() == [keys, keys]
+
+    records = job.nodes["fn"].get_all_records()
+    assert records is not None
+    expected = {
+        "one": [(7,), (11,)],
+        "two": [(12, "3-4"), (30, "5-6")],
+        "three": [(-1, 0.75, "4"), (-1, 1.25, "6")],
+    }
+    assert (
+        sorted(tuple(row[k] for k in keys) for row in records.to_pylist())
+        == (expected[name])
+    )
+
+
+@pytest.mark.parametrize(
+    "orchestrator",
+    [SyncPipelineOrchestrator, AsyncPipelineOrchestrator],
+    ids=["sync", "async"],
+)
+def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
+    orchestrator: type, tmp_path: Path
+) -> None:
+    """A prerelease result table is read as stored, with no output order metadata."""
+    pod = FunctionPod.from_fn(two, output_keys=["product", "label"])
+
+    def build_job(database: InMemoryArrowDatabase) -> PipelineJob:
+        job = PipelineJob(name="types", database=database)
+        with job:
+            pod(_source(), label="fn")
+        return job
+
+    database = InMemoryArrowDatabase()
+    job = build_job(database)
+    job.run(orchestrator=orchestrator())
+    path = tmp_path / "job.json"
+    job.save(path)
+
+    old_database = InMemoryArrowDatabase()
+    for table_path in database.list_table_paths():
+        stored = database.get_all_records(table_path, record_id_column=RECORD_ID)
+        assert stored is not None
+        if "_result" in table_path:
+            stored = stored.drop_columns([OUTPUT_KEYS])
+        old_database.add_records(table_path, stored, record_id_column=RECORD_ID)
+    old_database.flush()
+
+    loaded = PipelineJob.load(path, database=old_database)
+    records = loaded.nodes["fn"].get_all_records(columns={"meta": True})
+    assert records is not None
+    assert OUTPUT_KEYS not in records.column_names
+    assert sorted((r["product"], r["label"]) for r in records.to_pylist()) == [
+        (12, "3-4"),
+        (30, "5-6"),
+    ]
+
+    replay = build_job(old_database)
+    counts = replay.run(orchestrator=orchestrator()).nodes["fn"]
+    assert (counts.computed, counts.reused) == (0, 2)
 
 
 # ---------------------------------------------------------------------------
