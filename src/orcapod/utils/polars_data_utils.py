@@ -1,9 +1,10 @@
 # Collection of functions to work with Arrow table data that underlies streams and/or datagrams
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
+import pandas as pd
 import polars as pl
 import pyarrow as pa
 
@@ -32,7 +33,9 @@ def dataframe_from_source_input(data: FrameInitTypes) -> pl.DataFrame:
             require_schema_without_narrow_float_keys(pa.schema(fields))
     elif isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
         require_schema_without_narrow_float_keys(data.schema)
-    elif not isinstance(data, (pl.DataFrame, pl.Series)):
+    elif not isinstance(data, (pd.DataFrame, pl.DataFrame, pl.Series, Sequence)):
+        # Polars handles these frame and sequence types before falling back to
+        # Arrow capsules. In particular, pandas' export erases empty object dtypes.
         if hasattr(data, "__arrow_c_array__"):
             # PyArrow accepts a capsule provider without an explicit type.
             array: pa.Array[pa.Scalar[pa.DataType]] = pa.array(  # pyright: ignore[reportCallIssue]
