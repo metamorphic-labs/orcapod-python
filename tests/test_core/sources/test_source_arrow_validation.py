@@ -465,12 +465,16 @@ class _NestedFrameValue:
 @dataclass
 class _NestedFrameRow:
     k: int
+    g: int
     x: _NestedFrameValue
+    y: int
 
 
 @dataclass
 class _ReorderedNestedFrameRow:
+    y: int
     x: _NestedFrameValue
+    g: int
     k: int
 
 
@@ -1616,51 +1620,79 @@ def test_dataframe_source_preserves_polars_numeric_inference(
 
 
 @pytest.mark.parametrize(
-    "kind", ["tuple", "list", "numpy", "reordered-model", "reordered-nested-dataclass"]
+    "kind,reverse",
+    [
+        ("tuple", False),
+        ("list", False),
+        ("numpy", False),
+        ("model", False),
+        ("model", True),
+        ("nested-dataclass", False),
+        ("nested-dataclass", True),
+    ],
 )
 @pytest.mark.parametrize("iterator", [False, True], ids=["sequence", "iterator"])
 @pytest.mark.parametrize("path", ["frame", "poll-sync", "poll-async"])
 def test_frame_preserves_mixed_rows_with_the_same_columns(
-    kind: str, iterator: bool, path: str
+    kind: str, reverse: bool, iterator: bool, path: str
 ) -> None:
     from collections import namedtuple
 
     import numpy as np
 
-    class ReverseModel(BaseModel):
+    class Model(BaseModel):
+        k: int
+        g: int
         x: int
+        y: int
+
+    class ReverseModel(BaseModel):
+        y: int
+        x: int
+        g: int
         k: int
 
     rows: list[Any]
-    if kind == "reordered-model":
-        rows = [_PlainFrameModel(k=1, x=2), ReverseModel(k=3, x=4)]
-    elif kind == "reordered-nested-dataclass":
+    tags = ["k", "g"]
+    if kind == "model":
+        rows = [Model(k=1, g=2, x=3, y=4), ReverseModel(k=5, g=6, x=7, y=8)]
+        expected = [{"k": 1, "g": 2, "x": 3, "y": 4}, {"k": 5, "g": 6, "x": 7, "y": 8}]
+    elif kind == "nested-dataclass":
         rows = [
-            _NestedFrameRow(1, _NestedFrameValue(2)),
-            _ReorderedNestedFrameRow(_NestedFrameValue(4), 3),
+            _NestedFrameRow(1, 2, _NestedFrameValue(3), 4),
+            _ReorderedNestedFrameRow(8, _NestedFrameValue(7), 6, 5),
+        ]
+        expected = [
+            {"k": 1, "g": 2, "x": {"value": 3}, "y": 4},
+            {"k": 5, "g": 6, "x": {"value": 7}, "y": 8},
         ]
     else:
+        tags = ["k"]
         record = namedtuple("Record", ["k", "x"])
         rows = [
             record(1, 2),
             {"tuple": tuple, "list": list, "numpy": np.array}[kind]((3, 4)),
         ]
+        expected = [{"k": 1, "x": 2}, {"k": 3, "x": 4}]
+    if reverse:
+        rows.reverse()
+        expected.reverse()
+        tags.reverse()
     frame = pl.DataFrame(iter(rows) if iterator else rows)
-    expected = [{"k": 1, "x": 2}, {"k": 3, "x": 4}]
-    if kind == "reordered-nested-dataclass":
-        expected = [{"k": 1, "x": {"value": 2}}, {"k": 3, "x": {"value": 4}}]
     assert frame.to_dicts() == expected
     data = iter(rows) if iterator else rows
     if path == "frame":
-        source = DataFrameSource(data, ["k"], tag_only_columns=True)
-        control = DataFrameSource(frame, ["k"], tag_only_columns=True)
-        assert source.as_table().equals(control.as_table(), check_metadata=True)
+        source = DataFrameSource(data, tags, tag_only_columns=True)
+        control = DataFrameSource(frame, tags, tag_only_columns=True)
+        table = source.as_table()
+        assert table.to_pylist() == expected
+        assert table.equals(control.as_table(), check_metadata=True)
         assert source.source_id == control.source_id
         assert source.content_hash() == control.content_hash()
         assert source.pipeline_hash() == control.pipeline_hash()
     else:
         poll = PollingSource(
-            _Poll(None, data), ["k"], source_id="poll", record_id_columns="k"
+            _Poll(None, data), tags, source_id="poll", record_id_columns="k"
         )
         assert _read_frame_poll(poll, path, 2) == expected
 
