@@ -713,6 +713,89 @@ def test_saving_a_loaded_job_keeps_the_expected_rows(
         assert node.as_source().as_table().num_rows == 0
 
 
+@pytest.mark.parametrize(
+    ("slots", "rebind"),
+    [
+        pytest.param(("xs",), False, id="in-memory"),
+        pytest.param(("csv",), False, id="rebuildable"),
+        pytest.param(("xs", "csv"), False, id="mixed"),
+        pytest.param(("ys", "xs"), False, id="two-in-memory"),
+        pytest.param(("ys", "xs"), True, id="rebind-one"),
+    ],
+)
+def test_a_loaded_job_saved_again_keeps_the_record_of_a_source_it_could_not_rebuild(
+    tmp_path: pathlib.Path, slots: tuple[str, ...], rebind: bool
+) -> None:
+    """Source configs and the saved run survive two fresh-process resaves."""
+    from orcapod.sources import CSVSource, ListSource
+
+    csv_path = tmp_path / "input.csv"
+    _ = csv_path.write_text("x\n7\n")
+
+    @function_pod(output_keys="doubled")
+    def double(x: int | None) -> int:
+        """Double the input value."""
+        return 2 * (x or 0)
+
+    sources = {
+        "xs": ListSource("x", [5], source_id="xs"),
+        "ys": ListSource("x", [6], source_id="ys"),
+        "csv": CSVSource(str(csv_path), tag_only_columns=True, source_id="csv"),
+    }
+
+    def record() -> None:
+        """Record one stored result for each input."""
+        for slot in slots:
+            _ = double.pod(sources[slot], label=f"double_{slot}")
+
+    first = pathlib.Path(_save_small_job(tmp_path, record))
+    second = tmp_path / "second.json"
+    third = tmp_path / "third.json"
+    resave = """
+import sys
+from orcapod import PipelineJob
+from orcapod.sources import ListSource
+
+original, target, rebind, *slots = sys.argv[1:]
+job = PipelineJob.load(original)
+assert set(job.unbound_sources) == set(slots) - {"csv"}
+for slot in slots:
+    assert job.nodes[f"double_{slot}"].as_source().as_table().num_rows == 1
+if rebind == "True":
+    job.bind(sources={"xs": ListSource("x", [99], source_id="replacement")})
+    assert job.unbound_sources == ["ys"]
+job.save(target)
+"""
+    for original, target, bind in ((first, second, rebind), (second, third, False)):
+        _ = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                resave,
+                str(original),
+                str(target),
+                str(bind),
+                *slots,
+            ],
+            check=True,
+        )
+
+    first_data = json.loads(first.read_text())
+    assert first_data["run"]["status"] == "complete"
+    assert first_data["run"]["unbound_sources"] == []
+    expected_sources = first_data["bindings"]["sources"]
+    assert list(expected_sources) == sorted(slots)
+    if rebind:
+        replacement = ListSource("x", [99], source_id="replacement").to_config()
+        assert replacement != expected_sources["xs"]
+        expected_sources["xs"] = replacement
+    for path in (second, third):
+        data = json.loads(path.read_text())
+        # Compare the order of both slot names and keys inside each config.
+        assert json.dumps(data["bindings"]["sources"]) == json.dumps(expected_sources)
+        assert data["run"] == first_data["run"]
+
+
 def test_loaded_function_node_with_nothing_stored_returns_zero_rows(
     saved: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
