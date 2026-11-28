@@ -313,9 +313,11 @@ contributing slot is unbound. The chain-based content hash is available internal
 `_chain_content_hash()` until the switch to `content_hash()`. Orcapod continues to use
 the existing hashes for graph keys and persistence. ITL-1590 tracks cases where the
 existing pipeline hash depends on source equality within a commutative input tie.
-The saved job format does not carry input symmetry yet. A loaded built-in `Index`
-or `Pick` uses the saved pipeline hash and passes through the chains of its single
-input. Other unavailable operators raise an error for either chain or combined hash.
+The saved job format does not carry input symmetry yet. A loaded built-in with one
+input uses the saved pipeline hash and passes through that input's chains, even when
+its operator implementation is unavailable. An unavailable operator with multiple
+inputs needs its input symmetry and reports an undefined identity for either chain
+or combined hash.
 Custom operators also report an undefined identity for all four new accessors in
 step 1. Legacy hashing can still call their argument symmetry method.
 The legacy pipeline and content hashes are available from the descriptor.
