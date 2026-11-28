@@ -499,14 +499,17 @@ class SpiralDBTable:
         """The primary-key column names in declaration order (no round trip)."""
         return list(self._table.key_columns)
 
-    def arrow_schema(self) -> pa.Schema:
+    def arrow_schema(self, *, asof: int | None = None) -> pa.Schema:
         """The schema of the batches ``scan_batches`` yields (``get_arrow_schema``).
+
+        Args:
+            asof: Read this version, or the version of the lookup if omitted.
 
         Raises:
             TableSchemaError: If the table's row in the schema table cannot be read, or
                 disagrees with the table.
         """
-        return self._reading(self._table).schema
+        return self._reading(self._at(asof)).schema
 
     def version(self) -> int:
         """The table's version at the lookup (``get_table_version``)."""

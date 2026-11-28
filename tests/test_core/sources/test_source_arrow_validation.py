@@ -1391,6 +1391,35 @@ def test_spiral_validates_reserved_null_in_an_empty_scan_batch(
             source.as_table()
 
 
+def test_spiral_validates_reserved_names_at_the_pinned_version(tmp_path: Path) -> None:
+    """Columns added later cannot block an older SpiralDB snapshot."""
+    rows = pa.table({"k": ["a"], "x": [1]})
+    with fake_spiral_sdk.install(tmp_path):
+        project = fake_spiral_sdk.ExternalProject("project")
+        external = project.create_table(
+            "default.rows", key_schema=pa.schema([rows.schema.field("k")])
+        )
+        external.write(rows)
+        before = external.last_modified_at()
+        external.write(pa.table({"k": ["b"], "x": [2], "_tag_extra": [3]}))
+        after = external.last_modified_at()
+
+        historical = SpiralDBTableSource(
+            "project", "rows", asof=before, tag_only_columns=True
+        )
+        assert historical.as_table().to_pylist() == [{"k": "a", "x": 1}]
+        empty = SpiralDBTableSource("project", "rows", asof=0, tag_only_columns=True)
+        assert empty.as_table().column_names == ["k", "x"]
+        assert empty.as_table().num_rows == 0
+        for version in (None, after):
+            with pytest.raises(
+                InputValidationError, match="'_tag_extra'.*drop them first"
+            ):
+                SpiralDBTableSource(
+                    "project", "rows", asof=version, tag_only_columns=True
+                )
+
+
 @pytest.mark.parametrize(
     "kind", ["arrow", "arrow-infer", "dict-schema", "frame-schema", "poll-declaration"]
 )
@@ -1402,6 +1431,16 @@ def test_raw_reserved_names_precede_arrow_type_validation(kind: str) -> None:
         if kind == "poll-declaration":
             PollingSource(
                 _Poll(table.schema, []), ["k"], source_id="poll", record_id_columns="k"
+            )
+        elif kind == "dict-schema":
+            DictSource(
+                table.select(["k", "x"]).to_pylist(),
+                tag_columns=["k"],
+                data_schema=table.schema,
+            )
+        elif kind == "frame-schema":
+            DataFrameSource(
+                pl.from_arrow(table.select(["k", "x"])), ["k"], schema=table.schema
             )
         else:
             ArrowTableSource(table, ["k"], infer_nullable=kind == "arrow-infer")

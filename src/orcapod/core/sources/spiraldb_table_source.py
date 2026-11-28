@@ -386,7 +386,14 @@ class SpiralDBTableSource(RootSource):
                     "record_id_columns=[...]."
                 )
             self._table_id = table.table_id
-            schema = table.arrow_schema()
+            schema = table.arrow_schema(asof=asof)
+            if asof is not None and set(schema.names) == set(primary_key):
+                # Before the first write SpiralDB exposes only the keys. Keep the
+                # empty result's data columns from the current schema.
+                require_source_column_names(schema.names, system_tag_columns)
+                schema = arrow_utils.drop_system_columns(
+                    table.arrow_schema().empty_table()
+                ).schema
             require_supported_nullable_types(schema)
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.
