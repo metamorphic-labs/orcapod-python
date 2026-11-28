@@ -139,7 +139,7 @@ class TestJobRefusesUpFront:
 
         err = exc_info.value
         assert err.node_label == "out"
-        assert err.column == "executed_at"
+        assert err.column == "__recorded_at"
         assert err.arrow_type == pa.timestamp("us", tz="UTC")
         assert DELIVERED == []
         assert database.list_table_paths() == []
@@ -438,7 +438,7 @@ class TestEveryTableChecked:
                 _ = deliver.process(_source(), label="out")
 
         assert exc_info.value.node_label == "out"
-        assert exc_info.value.column == "executed_at"
+        assert exc_info.value.column == "__recorded_at"
         assert DELIVERED == []
 
     def test_extension_aware_wrapper_over_in_memory_not_checked(self):

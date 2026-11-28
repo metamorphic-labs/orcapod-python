@@ -539,9 +539,9 @@ class TestLockstepPropertyRandomized:
 
 
 class TestTdbVersioning:
-    """``SideEffectJobNode.attach_databases()`` must write to the tdb_v2 path."""
+    """``SideEffectJobNode.attach_databases()`` must write to the tdb_v1 path."""
 
-    def test_tdb_v2_path_used_after_attach(self):
+    def test_tdb_v1_path_used_after_attach(self):
         """After attaching a DB, ``_table_path`` ends with ``TRACKING_DB_SCHEMA_VERSION``."""
         import pyarrow as pa
         from orcapod.core.sources.arrow_table_source import ArrowTableSource
@@ -571,7 +571,7 @@ class TestTdbVersioning:
     def test_tdb_v0_entries_not_visible_to_new_code(self):
         """Entries written at the bare (tdb_v0) path are not seen by the new code.
 
-        ``SideEffectJobNode`` now reads/writes at ``...(tdb_v2,)`` — any entries
+        ``SideEffectJobNode`` now reads/writes at ``...(tdb_v1,)`` — any entries
         at the old bare path are orphaned and cause no error.
         """
         import pyarrow as pa
@@ -599,7 +599,7 @@ class TestTdbVersioning:
         )
         db.add_record(old_path, fake_record_id, fake_row)
 
-        # Attach — the new code uses the tdb_v2 path, not old_path.
+        # Attach — the new code uses the tdb_v1 path, not old_path.
         node.attach_databases(db)
 
         # The new _table_path is different from old_path → old entry is orphaned.

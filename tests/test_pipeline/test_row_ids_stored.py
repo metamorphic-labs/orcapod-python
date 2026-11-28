@@ -2,7 +2,7 @@
 
 A function node's pipeline table (``pdb_v2``) holds, for every row, its instance id
 (``__pipeline_instance_id``) and, as its key, its record id. A side-effect log
-(``tdb_v2``) is keyed by the entry id. The operator cache (``odb_v2``) stores the entry
+(``tdb_v1``) is keyed by the entry id. The operator cache (``odb_v2``) stores the entry
 id and an insertion time beside its row key.
 
 The job is ``rows -> f -> g -> tell``: ``f`` has two outputs, so ``g``'s input has two
@@ -297,7 +297,7 @@ def test_the_two_arrangements_store_the_same_instance_ids(orchestrator: str) -> 
 def test_the_side_effect_log_is_keyed_by_the_entry_ids_of_its_rows(
     orchestrator: str, arrangement: str
 ) -> None:
-    """The log's keys and its ``entry_id`` column are the entry ids of ``g``'s rows."""
+    """The log's keys and its ``__pipeline_entry_id`` column are the entry ids of ``g``'s rows."""
     database = InMemoryArrowDatabase()
     job = _job(database, InMemoryArrowDatabase(), arrangement)
     _run(job, orchestrator)
@@ -306,11 +306,11 @@ def test_the_side_effect_log_is_keyed_by_the_entry_ids_of_its_rows(
         for tag, data in job.nodes["g"].iter_data()
     }
     assert len(entries) == 3
-    log = _table(database, "tdb_v2")
+    log = _table(database, "tdb_v1")
     assert log.column_names[:1] == [KEY]
-    assert "entry_id" in log.column_names
+    assert "__pipeline_entry_id" in log.column_names
     assert "record_id_hash" not in log.column_names
-    assert _values(log, KEY) == _values(log, "entry_id")
+    assert _values(log, KEY) == _values(log, "__pipeline_entry_id")
     assert set(_values(log, KEY)) == entries
     assert sorted(delivered) == [112, 222, 332]
 
@@ -374,7 +374,7 @@ def test_a_token_only_change_records_new_instances_and_computes_and_delivers_not
     assert (calls["f"], calls["g"], len(delivered)) == (3, 3, 3)
     g_before = _table(database, "add", "pdb_v2")
     f_before = _table(database, "inc", "pdb_v2")
-    log_before = _table(database, "tdb_v2")
+    log_before = _table(database, "tdb_v1")
 
     # A later session: the ephemeral results of ``f`` are gone, so ``f`` computes
     # them again; ``g``'s inputs have the same values and new tokens.
@@ -422,7 +422,7 @@ def test_a_token_only_change_records_new_instances_and_computes_and_delivers_not
     assert len(set(_values(f_after, "__data_id"))) == 6
 
     # The log holds the three entries, as before.
-    log_after = _table(database, "tdb_v2")
+    log_after = _table(database, "tdb_v1")
     assert sorted(_values(log_after, KEY)) == sorted(_values(log_before, KEY))
 
 

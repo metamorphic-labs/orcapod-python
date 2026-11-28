@@ -99,7 +99,7 @@ Where a hash appears, and in which form:
 
 | Form | Where |
 |---|---|
-| Labelled value | `__input_data_hash`, `__output_data_hash`, `__node_content_hash`, `__pipeline_instance_id`, the pipeline table's record id (`__pipeline_record_id`), the side-effect log's key and its `entry_id` column, the operator cache's `__pipeline_entry_id`, the record id (`_record_hash`) of operator-node and cached-source tables, the `_content_hash` column, the hashes in a saved job file, `InvocationContext.invocation_hash` |
+| Labelled value | `__input_data_hash`, `__output_data_hash`, `__node_content_hash`, `__pipeline_instance_id`, the pipeline table's record id (`__pipeline_record_id`), the side-effect log's key and its `__pipeline_entry_id` column, the operator cache's `__pipeline_entry_id`, the record id (`_record_hash`) of operator-node and cached-source tables, the `_content_hash` column, the hashes in a saved job file, `InvocationContext.invocation_hash` |
 | Labelled, inside a hash input | a nested hash in a structure: `{"__type__": "hash", "label": "<label>", "digest": "<hex>"}`; a value-hashed cell in a table: `b"<extension name>;<hex of the extension metadata>::<label>:" + digest` (the logical type's whole identifier, which the hashed field also keeps as its extension name and metadata, so the type is part of the hash of a column with no value too); the input data hash in the entry-id preimage, the entry id in the instance-id preimage and the instance id in the record-id preimage (§3); the node content hash in the operator-node record hash; the sink hashes of the run snapshot (site 13); the ordered Arrow digest in a pandas value hash (§10); a file's hash in a directory entry |
 | Bare digest in a name | the function `uri` (its second component), the path components `schema:<pipeline digest>`, `instance:<content digest>` and `node:<content digest>`, system-tag column names, the operator `uri`, the function `uri` at the start of a function output's source-info token, source-node slot names, the run URI (`<job>@<snapshot>`) |
 | Labelled hash inside a source id | every default source id built from a hash: `<kind part>:<label>:<hex>` for an in-memory source (`arrow_table_v1:`, `dict_v1:`, `list_v1:`, `data_frame_v1:`, then the labelled table hash) and a `DerivedSource` (`derived_v1:`, then the node's labelled content hash; also what `node.as_source()` returns), the name defined once by `hash_source_name` in `core/sources/source_ids.py`; `<fold label>:<hex>` of a folded source id (`fold_system_tag_values`) |
@@ -344,7 +344,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | schema identity | the `arrow_schema_v1` hashes of a source's or slot's Arrow tag and data schemas, or of a function's output Arrow schema | a source's content and pipeline identity, system-tag column names, the function `uri` | the `ContentHash` objects, nested | `utils/schema_utils.py:arrow_schema_identity`, `utils/schema_utils.py:compute_schema_hash`, `core/data_function.py:DataFunctionBase.output_data_schema_hash` |
 | union and generic alias arguments | argument type hashes, sorted by digest, then label (ordering only) | the type hash, via the nested form | as above | `hashing/semantic_hashing/builtin_handlers.py:_sorted_hashes`, `hashing/semantic_hashing/builtin_handlers.py:_sorted_hashes.<locals>.<lambda>` |
 | logical-type cell, scalar and container | a value-hashed cell's value hash | the Arrow table hash | `<identifier>::<label>:<digest>`; a container cell: count, then per element a marker, a u64 length and the element token | `hashing/visitors.py:SemanticHashingVisitor.visit_extension` |
-| entry-id preimage | the input row's data hash | the entry id, and through it the instance id, the record id and the side-effect log key | `b"<label>:" + digest` | `core/row_ids.py:entry_id_preimage` |
+| entry-id preimage | the input row's data hash | the entry id, and through it the instance id, the record id and the side-effect log key | `b"<label>:" + digest` | `core/row_ids.py:entry_id_preimage`, `side_effects.py:_execute_side_effect_row` |
 | instance-id preimage | the row's entry id | the instance id | `b"<label>:" + digest` | `core/row_ids.py:instance_id_preimage` |
 | record-id preimage | the recording node's content hash, the row's instance id | the pipeline record id | `b"<label>:" + digest` | `core/row_ids.py:record_id_preimage` |
 | operator-cache row | the node content hash | `_record_hash` | `b"<label>:" + digest` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream` |
@@ -362,7 +362,9 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | `__node_content_hash` | `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._fetch_joined_records`, `core/nodes/function_node.py:FunctionJobNode._stored_record_count`, `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/nodes/operator_node.py:OperatorJobNode._filter_by_content_hash` |
 | `__pipeline_instance_id`, the pipeline record id | `core/nodes/function_node.py:FunctionJobNode.compute_instance_id`, `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record` |
 | `_record_hash` of operator-cache and cached-source tables; the operator cache's `__pipeline_entry_id` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/sources/cached_source.py:CachedSource._live_records` |
-| side-effect log key and `entry_id` | `side_effects.py:_execute_side_effect_row` |
+| side-effect log key and `__pipeline_entry_id` | `side_effects.py:_execute_side_effect_row` |
+| side-effect log `__input_data_hash` | `core/row_ids.py:entry_id_preimage` (stored as part of the preimage) |
+| side-effect log `__node_content_hash` | `side_effects.py:_write_invocation_row` |
 | the `_content_hash` column | `core/streams/arrow_table_stream.py:ArrowTableStream._assemble_table.<locals>.hashes`, `core/function_pod.py:FunctionPodStream.as_table.<locals>.all_content_hashes`, `core/function_pod.py:FunctionPodStream.head.<locals>.shown_content_hashes`, `core/function_pod.py:FunctionPodStream.head.<locals>.<lambda>`, `core/nodes/function_node.py:FunctionNodeBase.as_table.<locals>.all_content_hashes`, `core/nodes/function_node.py:FunctionNodeBase._head_of_pairs.<locals>.<lambda>`, `side_effects.py:_table_of_rows` |
 | `__pf_var_function_signature_hash`, `__pf_var_function_content_hash` | `core/data_function.py:function_signature_hash`, `core/data_function.py:function_content_hash`, `core/data_function.py:PythonDataFunction.__init__` |
 | saved pipeline and job files | `pipeline/graph.py:Pipeline.save`, `pipeline/job.py:PipelineJob.save`, `pipeline/job.py:PipelineJob.as_pipeline`, `core/sources/base.py:RootSource._identity_config` |
@@ -1210,7 +1212,7 @@ next preimage with its label (`to_prefixed_digest()`).
 
 | Id | Hash of | Used by | Stored |
 |---|---|---|---|
-| **entry id** | the row's user tags, its system tags and its labelled input data hash | side effects and functions that take the invocation context: hit or miss, `invocation_hash` | the side-effect log (its row key and its `entry_id` column); the operator cache's `__pipeline_entry_id` column |
+| **entry id** | the row's user tags, its system tags and its labelled input data hash | side effects and functions that take the invocation context: hit or miss, `invocation_hash` | the side-effect log (its row key and its `__pipeline_entry_id` column); the operator cache's `__pipeline_entry_id` column |
 | **instance id** | the entry id and the source-info tokens of the row's data, in name order | a function node's lookup: is this instance stored? | the pipeline table's plain column `__pipeline_instance_id` |
 | **record id** | the recording node's content hash (`__node_content_hash`), the instance id and the result id (`__data_id`) | names a pipeline table row | the pipeline table's key and its column `__pipeline_record_id` |
 
@@ -1894,7 +1896,7 @@ Every row Orcapod stores names its data context in the column `__data_context`:
 | Function result table | `rdb_v1`, after the revision of the data function type's record (`.../python.function.v1/rev1/rdb_v1`; see [Data function types](data-function-types.md)) |
 | Operator-node cache table | `odb_v2` |
 | Cached-source table | `sdb_v1` |
-| Side-effect invocation log | `tdb_v2` |
+| Side-effect invocation log | `tdb_v1` |
 
 The layout component is always the last component of a table's path, also when a
 `CachedSource` is given an explicit `cache_path`.
@@ -1943,7 +1945,12 @@ completions of another data context in its current tables. Because every such ta
 the name counts, an unrelated pod of the same name in the same job raises the error too;
 the error names every table so that you can tell. When the database cannot list its tables,
 the node logs one warning saying that it could not look for older completions, and
-proceeds.
+proceeds. If an unreleased build left an older schema at the current `tdb_v1` path,
+the sink raises `StoredTableSchemaError` before it reads completions or delivers.
+
+The [side-effect invocation log](../concepts/function-pods.md#side-effect-invocation-log)
+stores the entry-id preimage in order before its bookkeeping fields. Hashing those
+columns for one row reproduces its key.
 
 A node stores rows for inputs of its own data context only: an input of another data context
 raises `InputValidationError` naming both keys before anything is written. This holds for

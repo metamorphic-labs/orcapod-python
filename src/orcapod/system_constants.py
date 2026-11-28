@@ -23,14 +23,14 @@ IS_EPHEMERAL_COL = "is_ephemeral"
 # Table layout versions: the last component of every stored table's path. A layout
 # version moves whenever the common bookkeeping columns of that table kind change. All
 # started at v1 for the first release, 0.4.0 (developer, November 18, 2026, ITL-1259; 0.3.0
-# was withdrawn, so nothing released used v2). The pipeline, tracking and operator layouts
+# was withdrawn, so nothing released used v2). The pipeline and operator layouts
 # moved to v2 before that release, with the three nested row ids (developer, November 25,
-# 2026, ITL-1471). A function result table has one more
-# component before its layout: the revision of its data function type's own record
+# 2026, ITL-1471). The side-effect log uses tdb_v1 for its final layout (ITL-947).
+# A function result table has one more component before its layout: the revision of its data function type's own record
 # (``rev1``, declared by the type, ``core/data_function_types.py``).
 PIPELINE_DB_SCHEMA_VERSION = "pdb_v2"
 RESULT_DB_SCHEMA_VERSION = "rdb_v1"
-TRACKING_DB_SCHEMA_VERSION = "tdb_v2"
+TRACKING_DB_SCHEMA_VERSION = "tdb_v1"
 OPERATOR_DB_SCHEMA_VERSION = "odb_v2"
 SOURCE_DB_SCHEMA_VERSION = "sdb_v1"
 STORED_DATA_CONTEXT = "data_context"

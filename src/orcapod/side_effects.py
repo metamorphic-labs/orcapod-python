@@ -22,6 +22,9 @@ from orcapod.core.base import TraceableBase
 from orcapod.core.nodes.staleness import RunHoldingNode
 import orcapod.core.row_ids as row_ids
 from orcapod.core.nodes.function_node import (
+    PIPELINE_RECORDED_AT_COL,
+    PIPELINE_RECORDING_FIELDS,
+    PIPELINE_RUN_ID_COL,
     rows_as_output_stream,
     run_job_node,
 )
@@ -29,6 +32,7 @@ from orcapod.core.streams.base import (
     StreamBase,
     check_head_size,
     schema_requires_io,
+    stream_arrow_schema,
     typed_zero_row_input,
 )
 from orcapod.core.streams.view import (
@@ -42,12 +46,14 @@ from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
+    StoredTableSchemaError,
     UnstorableColumnError,
 )
 from orcapod.contexts.stored import (
     StaleTables,
     account_for_stale_tables,
     data_context_field,
+    describe_database_table,
     find_stale_tables,
     require_same_data_context,
     require_storable,
@@ -79,10 +85,6 @@ if TYPE_CHECKING:
     from orcapod.types import ContentHash, Schema
 
 logger = logging.getLogger(__name__)
-
-# The invocation log's column holding the row's entry id, which is also its key.
-INVOCATION_LOG_ENTRY_ID_COL = "entry_id"
-
 
 # ---------------------------------------------------------------------------
 # SideEffectPodConfig
@@ -414,6 +416,7 @@ def _execute_side_effect_row(
     ctx_arg_name: str = "ctx",
     pipeline_database: ArrowDatabaseProtocol | None = None,
     table_path: tuple[str, ...] | None = None,
+    node_content_hash: ContentHash | None = None,
 ) -> tuple[TagProtocol, DataProtocol] | None:
     """Execute delivery for one (tag, data) row.
 
@@ -440,6 +443,7 @@ def _execute_side_effect_row(
         data_context_key: Key of the pod's data context, stored on the log row.
         pipeline_database: Attached DB (or ``None`` for standalone mode).
         table_path: Path tuple for the invocation log table.
+        node_content_hash: Identity of the writing job node, when logging.
 
     Returns:
         ``(tag, data)`` to emit downstream, or ``None`` to drop the row.
@@ -447,7 +451,8 @@ def _execute_side_effect_row(
     require_same_data_context(data.data_context_key, data_context_key)
 
     # 1. The row's entry id: the key of its delivery.
-    entry_id_hash: ContentHash = row_ids.entry_id(arrow_hasher, tag, data)
+    preimage = row_ids.entry_id_preimage(tag, data)
+    entry_id_hash: ContentHash = arrow_hasher.hash_table(preimage)
     entry_id: bytes = entry_id_hash.to_prefixed_digest()
 
     # 2. Completion check — look up by the entry id.
@@ -482,13 +487,23 @@ def _execute_side_effect_row(
             f"ctx_arg_name {ctx_arg_name!r} collides with a data column of the same name. "
             f"Choose a different ctx_arg_name or rename the data column."
         )
+    if pipeline_database is not None:
+        try:
+            # A stream may only know its actual tag types once it produces rows.
+            require_storable(pipeline_database, preimage.schema)
+        except UnstorableColumnError as exc:
+            exc.add_context(node_label=pod_name)
+            raise
     try:
         fn(**{ctx_arg_name: ctx, **data_dict})
         if pipeline_database is not None and table_path is not None:
+            assert node_content_hash is not None
             _write_invocation_row(
                 pipeline_database=pipeline_database,
                 table_path=table_path,
+                preimage=preimage,
                 entry_id=entry_id,
+                node_content_hash=node_content_hash,
                 run_id=run_id,
                 data_context_key=data_context_key,
             )
@@ -508,64 +523,48 @@ def _execute_side_effect_row(
         return (tag, data)
 
 
-def _invocation_log_schema() -> pa.Schema:
-    """The columns of an invocation log row, before ``__data_context`` is appended."""
-    return pa.schema(
-        [
-            pa.field(INVOCATION_LOG_ENTRY_ID_COL, pa.large_binary()),
-            pa.field("pipeline_run_id", pa.large_string()),
-            pa.field("executed_at", pa.timestamp("us", tz="UTC")),
-        ]
-    )
-
-
-def _stored_invocation_log_schema() -> pa.Schema:
-    """The columns of an invocation log row as stored, ``__data_context`` included."""
-    return _invocation_log_schema().append(data_context_field())
+_INVOCATION_LOG_FIELDS = (
+    pa.field(row_ids.ENTRY_ID_COL, pa.large_binary(), nullable=False),
+    pa.field(constants.NODE_CONTENT_HASH_COL, pa.large_binary(), nullable=False),
+    *PIPELINE_RECORDING_FIELDS,
+)
 
 
 def _write_invocation_row(
     *,
     pipeline_database: ArrowDatabaseProtocol,
     table_path: tuple[str, ...],
+    preimage: pa.Table,
     entry_id: bytes,
+    node_content_hash: ContentHash,
     run_id: str | None,
     data_context_key: str,
 ) -> None:
-    """Write one success row to the side-effect invocation log table.
-
-    Only called on successful delivery. The row's key is the entry id of the
-    delivered row, so that ``get_record_by_id`` can look up prior completions
-    without a column scan; the ``entry_id`` column holds the same value, for a
-    reader of the table.
+    """Record one successful delivery, keyed by its labelled entry id.
 
     Args:
         pipeline_database: The attached pipeline database.
         table_path: Path tuple for the invocation log table.
-        entry_id: The delivered row's entry id, as its labelled digest
-            (``ContentHash.from_prefixed_digest`` reads it back).
-        run_id: Pipeline run identifier (or ``None`` for standalone mode).
-        data_context_key: Key of the data context whose hasher produced
-            ``entry_id``; stored on the row as ``__data_context``.
+        preimage: The tag columns and labelled data hash that give the entry id.
+        entry_id: The delivered row's labelled entry id, also stored as a column.
+        node_content_hash: Content identity of the node that delivered the row.
+        run_id: Pipeline run identifier, or None if the node ran alone.
+        data_context_key: Key of the data context that produced the entry id.
     """
-    executed_at = datetime.datetime.now(datetime.timezone.utc)
-    record = pa.Table.from_pylist(
-        [
-            {
-                INVOCATION_LOG_ENTRY_ID_COL: entry_id,
-                "pipeline_run_id": run_id,
-                "executed_at": executed_at,
-            }
-        ],
-        schema=_invocation_log_schema(),
+    meta = pa.Table.from_pydict(
+        {
+            row_ids.ENTRY_ID_COL: [entry_id],
+            constants.NODE_CONTENT_HASH_COL: [node_content_hash.to_prefixed_digest()],
+            PIPELINE_RUN_ID_COL: [run_id],
+            PIPELINE_RECORDED_AT_COL: [datetime.datetime.now(datetime.timezone.utc)],
+        },
+        schema=pa.schema(_INVOCATION_LOG_FIELDS),
+    )
+    record = with_data_context(
+        arrow_utils.hstack_tables(preimage, meta), data_context_key
     )
     try:
-        pipeline_database.add_record(
-            table_path,
-            entry_id,
-            with_data_context(record, data_context_key),
-            skip_duplicates=True,
-        )
+        pipeline_database.add_record(table_path, entry_id, record, skip_duplicates=True)
     except OrcapodDatabaseReadError:
         # The stored table could not be read: report the read failure itself.
         raise
@@ -1119,13 +1118,10 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         A delivery already made is found by a record id hashed under this node's
         data context, so deliveries logged under another one would not be found and
         every side effect would be delivered again (ITL-944). Two cases: a log at an
-        older table layout (written by Orcapod up to v0.2), and rows of another data
-        context in the current log. An older log is looked for at this node's own
-        path and, because the hash in the path can differ between versions, anywhere
-        under the pod's name in the database (ITL-954). Checked at the start of every
-        run, so a log that appears between two runs of one node object is found too.
-        The current log is read and counted by data context the first time only;
-        the later runs list the database, which reads no table.
+        older table layout anywhere under the pod's name (ITL-954), and rows of
+        another data context in the current log. The current path also gets a schema
+        check because pre-release builds reused the first-release marker. The
+        current log is read and counted by data context the first time only.
 
         Raises:
             SideEffectLogDataContextError: If such deliveries are found; nothing has
@@ -1134,19 +1130,31 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         if self._pipeline_database is None or self._table_path is None:
             return
         current = self._pod.data_context_key
-        found = find_stale_tables(
-            self._pipeline_database,
-            current=None if self._current_log_checked else (self._table_path, current),
-            # ("side_effects", <pod name>): the part of the path that holds no hash.
-            name_path=self.node_uri,
-        )
-        if found.unlisted:
-            # The check runs before every run; that the database cannot list its tables
-            # is reported once per node object and attached database.
-            if self._unlisted_store_reported:
-                found = StaleTables(tables=found.tables)
-            self._unlisted_store_reported = True
         try:
+            schema = self._pipeline_database.get_table_schema(self._table_path)
+            if schema is not None and row_ids.ENTRY_ID_COL not in schema.names:
+                table = describe_database_table(
+                    self._pipeline_database, self._table_path
+                )
+                raise StoredTableSchemaError(
+                    f"The side-effect log at {table} uses incompatible columns "
+                    f"under {TRACKING_DB_SCHEMA_VERSION!r}: missing {row_ids.ENTRY_ID_COL!r}. "
+                    "Keep using the version of Orcapod that wrote this log until its "
+                    "completions can be migrated. Nothing was delivered or written."
+                )
+            found = find_stale_tables(
+                self._pipeline_database,
+                current=None
+                if self._current_log_checked
+                else (self._table_path, current),
+                # ("side_effects", <pod name>): the part of the path that holds no hash.
+                name_path=self.node_uri,
+            )
+            if found.unlisted:
+                # Report an unlistable database once per node and attachment.
+                if self._unlisted_store_reported:
+                    found = StaleTables(tables=found.tables)
+                self._unlisted_store_reported = True
             account_for_stale_tables(
                 found, delivers_side_effects=True, current_context=current
             )
@@ -1162,7 +1170,8 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
     def require_storable_tables(self, pipeline_database: ArrowDatabaseProtocol) -> None:
         """Refuse a database that cannot store this node's invocation log (ITL-1162).
 
-        Nothing is delivered and nothing changes.
+        Checks the input's known tag schema without running or polling it. The
+        row's actual tag types are also checked before a new delivery.
 
         Args:
             pipeline_database: The database for the invocation log.
@@ -1172,7 +1181,23 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
                 this node.
         """
         try:
-            require_storable(pipeline_database, _stored_invocation_log_schema())
+            input_schema = stream_arrow_schema(self._input_stream)
+            tag_names = (
+                self._input_stream.keys(columns={"system_tags": True})[0]
+                if len(input_schema)
+                else ()
+            )
+            require_storable(
+                pipeline_database,
+                pa.schema(
+                    [
+                        *(input_schema.field(name) for name in tag_names),
+                        row_ids.INPUT_DATA_HASH_FIELD,
+                        *_INVOCATION_LOG_FIELDS,
+                        data_context_field(),
+                    ]
+                ),
+            )
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
@@ -1278,6 +1303,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
     ) -> list[tuple[TagProtocol, DataProtocol]]:
         """Deliver every row of ``input_stream``; return the rows passed on."""
         self._refuse_log_of_another_data_context()
+        writer = self.content_hash() if self._pipeline_database is not None else None
         results: list[tuple[TagProtocol, DataProtocol]] = []
         for tag, data in input_stream.iter_data():
             result = _execute_side_effect_row(
@@ -1293,6 +1319,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
                 ctx_arg_name=self._pod.ctx_arg_name,
                 pipeline_database=self._pipeline_database,
                 table_path=self._table_path,
+                node_content_hash=writer,
             )
             if result is not None:
                 results.append(result)
@@ -1538,6 +1565,9 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         send_lock = asyncio.Lock()
         try:
             self._refuse_log_of_another_data_context()
+            writer = (
+                self.content_hash() if self._pipeline_database is not None else None
+            )
 
             async def process_one(tag: TagProtocol, data: DataProtocol) -> None:
                 try:
@@ -1554,6 +1584,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
                         ctx_arg_name=self._pod.ctx_arg_name,
                         pipeline_database=self._pipeline_database,
                         table_path=self._table_path,
+                        node_content_hash=writer,
                     )
                     if result is not None:
                         async with send_lock:

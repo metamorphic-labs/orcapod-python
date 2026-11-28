@@ -1006,16 +1006,24 @@ current data context are the current entries.
 |---|---|---|
 | Function pipeline | `pdb_v2` | `PIPELINE_DB_SCHEMA_VERSION` |
 | Function result | `rdb_v1` (after the type's revision, `rev1`) | `RESULT_DB_SCHEMA_VERSION` |
-| Side-effect log | `tdb_v2` | `TRACKING_DB_SCHEMA_VERSION` |
+| Side-effect log | `tdb_v1` | `TRACKING_DB_SCHEMA_VERSION` |
 | Operator cache | `odb_v2` | `OPERATOR_DB_SCHEMA_VERSION` |
 | Cached source | `sdb_v1` | `SOURCE_DB_SCHEMA_VERSION` |
 
 - Every layout marker started at `v1` for the first release, 0.4.0 (developer, November 18,
-  2026, ITL-1259; 0.3.0 was withdrawn). The pipeline, side-effect log and operator cache
+  2026, ITL-1259; 0.3.0 was withdrawn). The pipeline and operator cache
   layouts moved to `v2` before that release, with the three row ids (developer, November 25,
   2026, ITL-1471; below, "Row ids"). A change to the common
   bookkeeping columns of a table kind moves its layout version, so the table gets a new path.
   Never add, rename or retype a stored column without it.
+- The side-effect log (`tdb_v1`, ITL-947) belongs to a `SideEffectPod` job node. Its
+  key is the labelled entry id. It stores the complete entry-id preimage (user tags,
+  including data-tags, system tags, and the labelled `__input_data_hash`, declared nullable
+  as in the function pipeline table). In order after those columns it stores
+  `__pipeline_entry_id` (the key), `__node_content_hash` (the writer),
+  `__pipeline_run_id`, `__recorded_at` and `__data_context`. The run id is nullable.
+  The current path's schema is checked before counting or looking up completions, to
+  refuse older pre-release columns under the reused marker.
 - A function result table is at
   `<function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1`, three
   components with three owners (`docs/reference/data-function-types.md`):
@@ -1114,7 +1122,7 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
   recompute has a new result id, so it writes a new row. There is no recomputation index:
   among the rows of one instance, `__recorded_at` says which is the latest.
 - Only side effects and functions that take the invocation context are keyed by the **entry
-  id**: the side-effect log's row key and its `entry_id` column, and
+  id**: the side-effect log's row key and its `__pipeline_entry_id` column, and
   `InvocationContext._entry_id_hash_ch` (`invocation_hash` is `pipeline_hash :: entry id`). A
   token never reaches that key, so a token-only change upstream delivers nothing again.
 - The operator cache keeps its whole-row key (`_record_hash`) and stores, outside that key,

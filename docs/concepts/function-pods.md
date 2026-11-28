@@ -1065,6 +1065,35 @@ print(len(sent))
   side effect again; its `head()` and notebook preview deliver nothing and show no rows. See
   [Streams](streams.md#computing-a-stream-outside-a-job-run).
 
+### Side-effect invocation log
+
+A `SideEffectPod` in a job records successful deliveries in a `tdb_v1` table scoped
+to the pod name and pipeline hash. A function pod that takes the invocation context
+records its work in its ordinary pipeline and result tables.
+
+| Column in stored order | Arrow type and nullability |
+|---|---|
+| Record key | Labelled entry id, `large_binary`, always present |
+| User tags, including data-tags | Each tag retains its Arrow type and nullability |
+| System tags, including source and record identifiers | `large_string`, non-null |
+| `__input_data_hash` | Labelled digest of the input data, `large_binary`, declared nullable as in the function pipeline table and populated on every delivery |
+| `__pipeline_entry_id` | Labelled entry id, `large_binary`, non-null and equal to the key |
+| `__node_content_hash` | Labelled content hash of the delivering node, `large_binary`, non-null |
+| `__pipeline_run_id` | `large_string`, nullable when the node runs on its own |
+| `__recorded_at` | `timestamp[us, tz=UTC]`, non-null, recorded after the delivery returns |
+| `__data_context` | `large_string`, non-null |
+
+The user tags, system tags and `__input_data_hash` are the exact entry-id preimage.
+Hash those columns together for one stored row to reproduce its key. Two nodes can
+share a log when they have the same pod name and pipeline hash. Each successful row
+records the content hash of the node that delivered it.
+
+With completion tracking enabled, a stored key skips delivery and the input row
+still passes downstream. With tracking disabled, the first success for a key stays
+in the log and a later run delivers the row again. A load-only run passes inputs
+through without reading or writing the log. The attached database must support the
+log's Arrow types, including the input's tag types.
+
 ### Saving and loading a job
 
 `job.save(path)` writes the job to a JSON file: the graph, the database's location and how each
