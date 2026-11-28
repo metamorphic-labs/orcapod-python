@@ -190,6 +190,14 @@ class _PreparedRun:
     writes: DatabaseWrites
 
 
+@dataclass(frozen=True)
+class _AttachmentRetry:
+    """A failed whole flush, with any pending logs that could make it redundant."""
+
+    database: ArrowDatabaseProtocol
+    logs: dict[tuple[str, ...], set[bytes]]
+
+
 def _with_counter(
     observer: "ExecutionObserverProtocol | None", counter: RunCountingObserver
 ) -> "ExecutionObserverProtocol":
@@ -265,7 +273,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._database = database
         self._result_database: "ArrowDatabaseProtocol | None" = result_database
         self._node_database_views: "tuple[ArrowDatabaseProtocol, ...]" = ()
-        self._retry_attachment_flushes: "dict[int, ArrowDatabaseProtocol]" = {}
+        self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
         # that saved configuration. Its function nodes get no database rather than the
@@ -1597,11 +1605,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         function = cast(
             "dict[int, ArrowDatabaseProtocol]", prepared.writes.function_databases()
         )
-        additional = self._retry_attachment_flushes | current
-        self._retry_attachment_flushes.update(function)
+        retries: dict[int, ArrowDatabaseProtocol] = {}
+        for queue, retry in list(self._retry_attachment_flushes.items()):
+            if queue not in current and prepared.writes.replayed_durable_logs(
+                queue, retry.logs
+            ):
+                # A second handle already published the logs. A duplicate-only
+                # replay leaves this attachment's other pending writes alone.
+                del self._retry_attachment_flushes[queue]
+            else:
+                retries[queue] = retry.database
+        for queue, database in function.items():
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(database, {})
         return {
             queue: database
-            for queue, database in additional.items()
+            for queue, database in (retries | current).items()
             if not prepared.writes.covers(queue)
         }
 
@@ -1615,19 +1633,31 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _flush_attachment(
         self, queue: int, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
     ) -> None:
-        """Keep a failed whole flush eligible even if its logs are already durable."""
+        """Keep a failed whole flush eligible across source or database bindings."""
         try:
             database.flush()
         except Exception:
-            # Logs still pending are enrolled by replay, unless another handle
-            # makes them durable first. Remember logs already durable here,
-            # because replay alone cannot recover the failed whole flush.
-            if queue not in self._retry_attachment_flushes and writes.has_durable_logs(
-                queue
-            ):
-                self._retry_attachment_flushes[queue] = database
+            self._retain_attachment_flush(queue, database, writes)
             raise
         _ = self._retry_attachment_flushes.pop(queue, None)
+
+    def _retain_attachment_flush(
+        self, queue: int, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Remember an attachment that the run could not finish flushing."""
+        previous = self._retry_attachment_flushes.get(queue)
+        if previous is not None and not previous.logs:
+            return
+        logs = writes.logs_to_replay(queue)
+        if previous is None:
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(
+                database, logs or {}
+            )
+        elif logs is not None:
+            if logs:
+                for path, ids in previous.logs.items():
+                    logs.setdefault(path, set()).update(ids)
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(database, logs)
 
     def _finish_run(
         self,
@@ -1669,6 +1699,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             + "have been stored."
         )
         database = pipeline_db
+        additional: dict[int, ArrowDatabaseProtocol] = {}
         try:
             if not load_only and plan.to_run:
                 # A load-only run writes nothing and commits nothing, and a run that
@@ -1686,20 +1717,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     database = pipeline_db
                     self._flush_owned(database, prepared.writes)
                 # Node writes can target their own database objects (ITL-1383).
-                for queue, database in additional.items():
+                for queue in tuple(additional):
+                    database = additional.pop(queue)
                     self._flush_attachment(queue, database, prepared.writes)
-        except OrcapodDatabaseReadError as exc:
-            # A stored table could not be read: report the read failure itself.
-            exc.add_note(pending_note)
-            # A run whose commit failed did not complete: no node holds its rows.
-            clear_run_rows(plan.to_run)
-            raise
         except Exception as exc:
+            for queue, attachment in additional.items():
+                self._retain_attachment_flush(queue, attachment, prepared.writes)
+            clear_run_rows(plan.to_run)
+            if isinstance(exc, OrcapodDatabaseReadError):
+                # A stored table could not be read: report the read failure itself.
+                exc.add_note(pending_note)
+                raise
             flush_error = OrcapodDatabaseWriteError(
                 database_write_path(database), flush=True
             )
             flush_error.add_note(pending_note)
-            clear_run_rows(plan.to_run)
             raise flush_error from exc
         except BaseException:
             # An interruption (KeyboardInterrupt, cancellation) leaves the commit's

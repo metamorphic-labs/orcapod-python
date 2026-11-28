@@ -6,7 +6,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 from orcapod.errors import OrcapodDatabaseError
 
@@ -39,7 +39,10 @@ class WriteDatabase(Protocol):
         ...
 
     def get_records_by_ids(
-        self, record_path: tuple[str, ...], record_ids: Collection[bytes]
+        self,
+        record_path: tuple[str, ...],
+        record_ids: Collection[bytes],
+        record_id_column: str | None = None,
     ) -> pa.Table | None:
         """Look up the given rows, including buffered rows."""
         ...
@@ -87,6 +90,9 @@ class DatabaseWrites:
         ] = all_durable
         self._covered: set[int] = {self.queue_id(database) for database in owned}
         self._writes: dict[tuple[int, tuple[str, ...]], _Write] = {}
+        self._duplicate_logs: dict[
+            tuple[int, tuple[str, ...]], tuple[WriteDatabase, set[bytes]]
+        ] = {}
 
     def _queue(self, database: WriteDatabase) -> object | None:
         """Resolve each view once and keep it alive while its identity is in use."""
@@ -151,22 +157,45 @@ class DatabaseWrites:
             if write.function
         }
 
-    def has_durable_logs(self, queue: int) -> bool:
-        """Check if a failed whole flush leaves a log whose replay needs no insert."""
+    def logs_to_replay(self, queue: int) -> dict[tuple[str, ...], set[bytes]] | None:
+        """Identify pending logs, or return None when the run wrote no logs here."""
+        logs: dict[tuple[str, ...], set[bytes]] = {}
         for (identity, full_path), write in self._writes.items():
             if identity != queue or not write.log_ids:
                 continue
             try:
                 path = full_path[len(write.database.base_path) :]
                 if self._all_durable(write.database, path, write.log_ids):
-                    return True
+                    # The whole flush was owed even with this log already durable.
+                    return {}
             except Exception:
                 # Preserve the original flush failure if the table cannot be read.
                 logger.debug(
                     "Could not check log durability after a flush failure",
                     exc_info=True,
                 )
-        return False
+                return {}
+            logs[full_path] = write.log_ids
+        return logs or None
+
+    def replayed_durable_logs(
+        self,
+        queue: int,
+        logs: dict[tuple[str, ...], set[bytes]],
+    ) -> bool:
+        """A duplicate-only replay can find the failed logs now durable elsewhere."""
+        try:
+            for full_path, ids in logs.items():
+                replay = self._duplicate_logs.get((queue, full_path))
+                if replay is None:
+                    return False
+                database, duplicates = replay
+                path = full_path[len(database.base_path) :]
+                if not ids <= duplicates or not self._all_durable(database, path, ids):
+                    return False
+        except (ValueError, OrcapodDatabaseError):
+            return False
+        return bool(logs)
 
     @contextmanager
     def track(
@@ -178,22 +207,39 @@ class DatabaseWrites:
         skip_duplicates: bool,
         function: bool,
     ) -> Iterator[None]:
-        """Enroll a write unless every ID is already committed."""
+        """Enroll a write if it has a record the database did not already hold."""
         key = (self.queue_id(database), database.base_path + path)
         if self.covers(key[0]):
             yield
             return
         previous = self._writes.get(key)
-        if previous is not None:
-            yield
-            if not function:
-                previous.log_ids.update(record_ids)
-            return
-        if skip_duplicates and self._all_durable(database, path, record_ids):
+        if previous is not None and function:
             yield
             return
+        if skip_duplicates:
+            # Connector reads can return both a durable record and its buffered
+            # duplicate. Count distinct IDs so those copies cannot mask a new row.
+            id_column = "__record_id"
+            rows = database.get_records_by_ids(path, set(record_ids), id_column)
+            existing: set[bytes] = (
+                set()
+                if rows is None
+                else set(cast("list[bytes]", rows[id_column].to_pylist()))
+            )
+            record_ids = [row for row in record_ids if row not in existing]
+            if not record_ids:
+                yield
+                if not function:
+                    self._duplicate_logs.setdefault(key, (database, set()))[1].update(
+                        existing
+                    )
+                return
 
         log_ids: set[bytes] = set() if function else set(record_ids)
+        if previous is not None:
+            yield
+            previous.log_ids.update(log_ids)
+            return
         try:
             yield
         except Exception:

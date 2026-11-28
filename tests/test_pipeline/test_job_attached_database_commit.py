@@ -464,27 +464,27 @@ async def test_retry_flushes_function_attachment_after_its_tables_are_durable(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("wrapped", [False, True], ids=["native", "protocol"])
 async def test_durable_connector_duplicates_leave_the_attachment_unflushed(
-    tmp_path: Path, runner: str, source: ArrowTableSource
+    tmp_path: Path, runner: str, source: ArrowTableSource, *, wrapped: bool
 ) -> None:
     """A connector defers durable duplicate checking to the upsert."""
     connector = CommitConnector()
-    attachment = ConnectorArrowDatabase(connector)
+    store = ConnectorArrowDatabase(connector)
+    attachment = ProtocolDatabase(store) if wrapped else store
     job = _make_job(DeltaTableDatabase(tmp_path), attachment, source)
-    await _run(job, runner)
-    attachment.flush()
+    job.nodes["grouped"].run()
     reopened = ConnectorArrowDatabase(connector)
     existing_paths = reopened.list_table_paths()
     assert len(existing_paths) == 1
-    for label in ("other", "grouped"):
-        job.nodes[label].clear_cache()
     attachment.add_record(("pending",), b"pending", pa.table({"value": [3]}))
 
     for _ in range(2):
+        for label in ("other", "grouped"):
+            job.nodes[label].clear_cache()
         await _run(job, runner)
         assert job.nodes["grouped"].as_table().num_rows == 2
         assert reopened.list_table_paths() == existing_paths
-        job.nodes["grouped"].clear_cache()
 
 
 @pytest.mark.asyncio
@@ -561,6 +561,67 @@ async def test_retry_commits_operator_logs_left_pending_by_a_failed_flush(
     await _run(job, runner)
     (log,) = (tmp_path / "attached").rglob("_delta_log")
     assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("rebind", ["empty_source", "new_attachment"])
+async def test_retry_commits_pending_operator_logs_after_rebinding(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+    rebind: str,
+) -> None:
+    """A failed attachment remains pending even when the node writes elsewhere."""
+    old_root = tmp_path / "old"
+    attached = DeltaTableDatabase(old_root)
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    tags, data = source.output_schema()
+    with job:
+        _ = SelectDataColumns(list(data))(source, label="sink")
+    sink = job.nodes["sink"]
+    assert isinstance(sink, OperatorJobNode)
+    sink.attach_databases(pipeline_database=attached, cache_mode=CacheMode.LOG)
+
+    def fail() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", fail)
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+    assert not list(old_root.rglob("_delta_log"))
+
+    new_root = tmp_path / "new"
+    if rebind == "empty_source":
+        empty = ArrowTableSource(
+            source.table.select([*tags, *data]).slice(0, 0),
+            tag_columns=list(tags),
+            tag_only_columns=True,
+            source_id="empty",
+        )
+        job.bind(sources={next(iter(job.sources)): empty})
+    else:
+        sink.attach_databases(
+            pipeline_database=DeltaTableDatabase(new_root), cache_mode=CacheMode.LOG
+        )
+
+    await _run(job, runner)
+    (log,) = old_root.rglob("_delta_log")
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+    if rebind == "empty_source":
+        assert sink.as_table().num_rows == 0
+    else:
+        (new_log,) = new_root.rglob("_delta_log")
+        assert (
+            deltalake.DeltaTable(str(new_log.parent)).to_pyarrow_table().num_rows == 2
+        )
+
+    attached.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+    sink.clear_cache()
+    await _run(job, runner)
+    assert not (old_root / "pending" / "_delta_log").exists()
 
 
 @pytest.mark.asyncio
