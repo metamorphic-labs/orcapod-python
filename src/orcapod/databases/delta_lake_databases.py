@@ -2973,6 +2973,14 @@ class DeltaTableDatabase:
         if identity is not None:
             raise InputValidationError(identity)
 
+        id_type = records.schema.field(self.RECORD_ID_COLUMN).type
+        storage_type = self._id_storage_type(id_type)
+        # Main also refuses cross-schema plain nested IDs in write-if-missing mode.
+        if pa.types.is_nested(storage_type) and (
+            not skip_duplicates or pa.types.is_nested(id_type)
+        ):
+            self._require_matching_nested_id_type(record_path, storage_type)
+
         # Step 2: Deduplicate within input table (keep last occurrence)
         deduplicated_table = self._deduplicate_within_table(records)
 
@@ -3124,6 +3132,49 @@ class DeltaTableDatabase:
         logger.debug(f"Skipped {len(all_existing)} duplicate records")
         return filtered
 
+    def _require_matching_nested_id_type(
+        self, record_path: tuple[str, ...], incoming_type: pa.DataType
+    ) -> None:
+        """Refuse nested IDs that schema handling could change after lookup."""
+        pending = self._pending_batches.get(self._get_record_key(record_path))
+        if pending is not None:
+            pending_type = self._id_storage_type(
+                pending.schema.field(self.RECORD_ID_COLUMN).type
+            )
+            if not incoming_type.equals(pending_type):
+                raise InputValidationError(
+                    f"Record ID storage type {incoming_type} differs from the "
+                    f"pending batch's record ID storage type {pending_type}."
+                )
+
+        try:
+            delta_table = self._get_delta_table(record_path)
+        except OrcapodDatabaseReadError:
+            # The duplicate scan and flush already handle a failed table read.
+            return
+        if delta_table is None:
+            return
+        for field in delta_table.schema().fields:
+            if field.name != self.RECORD_ID_COLUMN:
+                continue
+            recorded = _recorded_field(field.name, field.metadata)
+            if recorded is not None:
+                stored_type = self._id_storage_type(recorded.type)
+                matches = incoming_type.equals(stored_type)
+            else:
+                stored_type = _stored_arrow_schema(delta_table).field(field.name).type
+                # The Delta log alone does not preserve Arrow offset widths.
+                normalize = arrow_utils.normalize_to_large_types
+                matches = normalize(incoming_type, keep_null=True).equals(
+                    normalize(stored_type, keep_null=True)
+                )
+            if not matches:
+                raise InputValidationError(
+                    f"Record ID storage type {incoming_type} differs from the "
+                    f"stored table's record ID storage type {stored_type}."
+                )
+            return
+
     def _check_all_conflicts(
         self, record_path: tuple[str, ...], table: pa.Table
     ) -> None:
@@ -3155,17 +3206,7 @@ class DeltaTableDatabase:
         if not stored_ids:
             return
         field = table.schema.field(self.RECORD_ID_COLUMN)
-        if pa.types.is_struct(field.type):
-            # The commit fills in omitted nullable fields before comparing IDs.
-            delta_table = self._get_delta_table(record_path)
-            assert delta_table is not None  # stored_ids came from its snapshot
-            written = to_delta_layout(table.select([self.RECORD_ID_COLUMN]))
-            input_ids = self._non_null_ids(
-                _conformed_to_stored(
-                    delta_table, written, self._get_table_uri(record_path)
-                )
-            )
-        elif not field.type.equals(written_field(field).type):
+        if not field.type.equals(written_field(field).type):
             # The ID cache holds the values in the physical Delta layout, e.g.
             # integer ticks for a nanosecond timestamp.
             input_ids = self._non_null_ids(
@@ -4207,6 +4248,16 @@ class DeltaTableDatabase:
                 ids = ids.cast(id_type.value_type)
             else:
                 return ids
+
+    @staticmethod
+    def _id_storage_type(arrow_type: pa.DataType) -> pa.DataType:
+        """Return the type read by the duplicate index after decoding the ID."""
+        while isinstance(arrow_type, (pa.BaseExtensionType, pa.DictionaryType)):
+            if isinstance(arrow_type, pa.BaseExtensionType):
+                arrow_type = arrow_type.storage_type
+            else:
+                arrow_type = arrow_type.value_type
+        return arrow_type
 
     @staticmethod
     def _id_keys(ids: pa.ChunkedArray[Any]) -> Sequence[Hashable]:

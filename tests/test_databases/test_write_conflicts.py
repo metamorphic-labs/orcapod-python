@@ -1,5 +1,6 @@
 """Write conflicts are checked when rows are added (ITL-1386, ITL-1487)."""
 
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -17,6 +18,7 @@ from orcapod.databases import (
     InMemoryArrowDatabase,
     SQLiteConnector,
 )
+from orcapod.errors import InputValidationError
 from tests.test_databases.test_connector_arrow_database import MockDBConnector
 
 PATH = ("records",)
@@ -555,29 +557,80 @@ def test_delta_add_sees_id_committed_since_its_last_read(
         a.add_record(PATH, b"x", pa.table({"v": [2]}))
 
 
-def test_delta_strict_add_compares_struct_id_in_stored_layout(tmp_path: Path) -> None:
-    """Omitting a nullable ID field is equivalent to providing its stored null."""
+@pytest.mark.parametrize("container", ["struct", "list", "map"])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+def test_delta_refuses_changed_nested_id_type_against_stored(
+    tmp_path: Path, container: str, skip_duplicates: bool
+) -> None:
+    """Main refuses the repeat. A rejected add must leave the original row intact."""
     stored_type = pa.struct([("key", pa.int64()), ("extra", pa.int64())])
     incoming_type = pa.struct([("key", pa.int64())])
+    key: dict[str, int] | list[dict[str, int]] | list[tuple[str, dict[str, int]]]
+    distinct_key: (
+        dict[str, int] | list[dict[str, int]] | list[tuple[str, dict[str, int]]]
+    )
+    key = {"key": 1}
+    distinct_key = {"key": 2}
+    if container == "list":
+        stored_type, incoming_type = pa.list_(stored_type), pa.list_(incoming_type)
+        key, distinct_key = [key], [distinct_key]
+    elif container == "map":
+        stored_type = pa.map_(pa.string(), stored_type)
+        incoming_type = pa.map_(pa.string(), incoming_type)
+        key, distinct_key = [("a", key)], [("a", distinct_key)]
+    first = pa.table({"id": pa.array([key], type=stored_type), "v": [1]})
+    repeat = pa.table({"id": pa.array([key], type=incoming_type), "v": [2]})
     writer = DeltaTableDatabase(tmp_path)
-    writer.add_records(
-        PATH,
-        pa.table({"id": pa.array([{"key": 1}], type=stored_type), "v": [1]}),
-        flush=True,
-    )
+    writer.add_records(PATH, first, flush=True, record_id_column="id")
     reopened = DeltaTableDatabase(tmp_path)
-    with pytest.raises(ValueError, match="already exist.*stored"):
+    initial = reopened.get_all_records(PATH, record_id_column="id")
+    assert initial is not None
+    with pytest.raises(
+        InputValidationError,
+        match=rf"{re.escape(str(incoming_type))}.*stored table.*{re.escape(str(stored_type))}",
+    ):
         reopened.add_records(
-            PATH, pa.table({"id": pa.array([{"key": 1}], type=incoming_type), "v": [3]})
+            PATH, repeat, record_id_column="id", skip_duplicates=skip_duplicates
         )
-    reopened.add_records(
-        PATH,
-        pa.table({"id": pa.array([{"key": 2}], type=incoming_type), "v": [4]}),
-        flush=True,
-    )
+    # MERGE would also keep just the first row if the mismatched add had queued.
+    # An add using the original type must still be able to queue and flush.
+    distinct = pa.table({"id": pa.array([distinct_key], type=stored_type), "v": [3]})
+    reopened.add_records(PATH, distinct, record_id_column="id", flush=True)
     stored = reopened.get_all_records(PATH, record_id_column="id")
     assert stored is not None
-    assert stored.sort_by("v")["v"].to_pylist() == [1, 4]
+    assert stored.sort_by("v")["v"].to_pylist() == [1, 3]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+def test_delta_refuses_pending_struct_id_coercion(
+    tmp_path: Path, committed: bool, skip_duplicates: bool
+) -> None:
+    """Main refuses the repeat, and the original pending rows still flush."""
+    pending_type = pa.struct([("key", pa.int64()), ("extra", pa.int64())])
+    incoming_type = pa.struct([("key", pa.int64())])
+    db = DeltaTableDatabase(tmp_path)
+    if committed:
+        seed = pa.table({"id": pa.array([{"key": 0}], type=pending_type), "v": [0]})
+        db.add_records(PATH, seed, record_id_column="id", flush=True)
+    first = pa.table({"id": pa.array([{"key": 1}], type=pending_type), "v": [1]})
+    repeat = pa.table({"id": pa.array([{"key": 1}], type=incoming_type), "v": [2]})
+    db.add_records(PATH, first, record_id_column="id")
+    with pytest.raises(
+        InputValidationError,
+        match=rf"{re.escape(str(incoming_type))}.*pending batch.*{re.escape(str(pending_type))}",
+    ):
+        db.add_records(
+            PATH,
+            repeat,
+            record_id_column="id",
+            schema_handling="coerce",
+            skip_duplicates=skip_duplicates,
+        )
+    db.flush()
+    stored = db.get_all_records(PATH, record_id_column="id")
+    assert stored is not None
+    assert stored.sort_by("v")["v"].to_pylist() == ([0, 1] if committed else [1])
 
 
 def test_strict_sqlite_insert_reports_a_constraint_error() -> None:
