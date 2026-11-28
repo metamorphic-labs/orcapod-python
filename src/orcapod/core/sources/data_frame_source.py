@@ -52,11 +52,11 @@ def _require_data_frame(data: object) -> None:
     """Refuse an input that is not a data frame (ITL-1330).
 
     A data frame is a pandas ``DataFrame``, a Polars ``DataFrame``, or an object that
-    exports an Arrow C stream or an Arrow C array (a pyarrow ``Table``, ``RecordBatch``
-    or ``RecordBatchReader``, a struct array, a frame of another library). Nothing else
-    is: a Polars ``Series`` exports an Arrow C stream and is refused all the same.
+    exports an Arrow C stream or array of structs (a pyarrow ``Table``, ``RecordBatch``
+    or ``RecordBatchReader``, a struct array, a frame of another library). A Polars
+    ``Series`` is refused even when it exports a struct stream.
 
-    Nothing of ``data`` is read: the decision is made from its type.
+    The Arrow import checks the struct schema when materializing the exporter.
 
     Raises:
         TypeError: When ``data`` is not a data frame. The message names the type given
@@ -84,9 +84,30 @@ def _require_data_frame(data: object) -> None:
         )
     raise TypeError(
         "DataFrameSource accepts a data frame only (a pandas or Polars DataFrame, or "
-        "an object that exports an Arrow C stream or C array, such as a pyarrow "
+        "an object that exports an Arrow C stream or array of structs, such as a pyarrow "
         f"Table); got {_type_name(type(data))}. {remedy}"
     )
+
+
+def _import_arrow_frame(data: ArrowArrayExportable | ArrowStreamExportable) -> pa.Table:
+    """Materialize an exporter once and give an actionable error for a non-frame."""
+    try:
+        # Like Polars, prefer the array export when both are available.
+        if hasattr(data, "__arrow_c_array__"):
+            batch = pa.record_batch(cast("ArrowArrayExportable", data))
+            return pa.Table.from_batches([batch])
+        return pa.table(cast("ArrowStreamExportable", data))
+    except pa.ArrowInvalid as exc:
+        if not str(exc).startswith(
+            "Cannot import schema: ArrowSchema describes non-struct type "
+        ):
+            raise
+        raise TypeError(
+            f"DataFrameSource got {_type_name(type(data))}, which exports non-struct "
+            "Arrow data. DataFrameSource accepts data frames only. "
+            "Wrap the values in a named column of an Arrow table and use ArrowTableSource, "
+            "for example ArrowTableSource(pa.table({'column': data}))."
+        ) from exc
 
 
 def _require_declared_pandas_columns(
@@ -120,10 +141,10 @@ def _require_declared_pandas_columns(
 
 def _object_value_matches(value: Any, converted: Any, field: pa.Field[Any]) -> bool:
     """Check an Arrow conversion for changes to the original Python value."""
+    if converted is None and pd.api.types.is_scalar(value) and pd.isna(value):
+        return field.nullable
     if isinstance(value, np.datetime64):
         value = pd.Timestamp(value)
-    if value is None or value is pd.NA or value is pd.NaT:
-        return field.nullable and converted is None
     if isinstance(value, datetime) and isinstance(converted, datetime):
         instant = instant_microseconds(value)
         result = instant_microseconds(converted)
@@ -188,8 +209,7 @@ def _pandas_object_array(values: pd.Series, field: pa.Field[Any]) -> pa.Array[An
     scalars = []
     for row, value in enumerate(values):
         try:
-            missing = value is pd.NA or value is pd.NaT
-            scalar = pa.scalar(None if missing else value, type=field.type)
+            scalar = pa.scalar(value, type=field.type, from_pandas=True)
             if not scalar.is_valid and not field.nullable:
                 raise ValueError("the field is non-nullable")
             if not _object_value_matches(value, scalar.as_py(), field):
@@ -298,12 +318,7 @@ class DataFrameSource(RootSource):
             arrow_table = data.to_arrow()
         else:
             # Materialize once before Polars drops Arrow field metadata.
-            # Like Polars, prefer the array export when both are available.
-            if hasattr(data, "__arrow_c_array__"):
-                batch = pa.record_batch(cast("ArrowArrayExportable", data))
-                arrow_input = pa.Table.from_batches([batch])
-            else:
-                arrow_input = pa.table(cast("ArrowStreamExportable", data))
+            arrow_input = _import_arrow_frame(data)
             if schema is None:
                 require_custom_system_tags(arrow_input, system_tag_columns)
             else:

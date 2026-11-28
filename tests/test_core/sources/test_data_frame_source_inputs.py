@@ -9,7 +9,8 @@ the source is built, with a ``TypeError`` that names the type given and the reme
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from typing import Any
 
 import numpy as np
@@ -18,7 +19,7 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
-from orcapod.core.sources import DataFrameSource, DictSource
+from orcapod.core.sources import ArrowTableSource, DataFrameSource, DictSource
 from orcapod.errors import (
     InputValidationError,
     NaiveDatetimeError,
@@ -187,6 +188,24 @@ def test_a_generator_is_refused_without_being_read() -> None:
     with pytest.raises(TypeError, match="got generator"):
         DataFrameSource(rows, tag_columns=["g", "k"])
     assert list(rows) == _ROWS
+
+
+@pytest.mark.parametrize(
+    ("make", "type_name"),
+    [
+        (lambda: pa.array([1, 2]), "pyarrow.Int64Array"),
+        (lambda: pa.chunked_array([[1], [2]]), "pyarrow.ChunkedArray"),
+    ],
+)
+def test_non_struct_arrow_exporters_are_refused_with_a_remedy(
+    make: Callable[[], Any], type_name: str
+) -> None:
+    """Both Arrow C export routes name the type and give a working migration."""
+    data = make()
+    with pytest.raises(TypeError, match=rf"got {type_name!s}.*ArrowTableSource"):
+        DataFrameSource(data)
+    migrated = ArrowTableSource(pa.table({"x": data}))
+    assert migrated.as_table().column("x").to_pylist() == [1, 2]
 
 
 @pytest.mark.parametrize(
@@ -406,6 +425,83 @@ def test_pandas_object_column_requires_its_own_schema_field(
     assert actual.source_id == expected.source_id
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+@pytest.mark.parametrize("role", [*ROLES, "kg_other_plain"])
+@pytest.mark.parametrize("reverse_keys", [False, True])
+async def test_several_declared_pandas_object_columns(
+    layout: str, role: str, reverse_keys: bool
+) -> None:
+    """Several object declarations preserve each column role and both row paths."""
+    columns = {
+        **_COLUMNS,
+        "origin": ["left", "right"],
+        "revision": ["v1", "v2"],
+        "key": [91, 92],
+    }
+    names = (
+        ["origin", *LAYOUTS[layout], "key", "revision"]
+        if layout == "tags_first"
+        else ["key", "revision", *LAYOUTS[layout], "origin"]
+    )
+    fields = {
+        **{field.name: field for field in _SCHEMA},
+        "origin": pa.field("origin", pa.large_string(), nullable=False),
+        "revision": pa.field("revision", pa.large_string(), nullable=False),
+        "key": pa.field("key", pa.int64(), nullable=False),
+    }
+    schema = pa.schema([fields[name] for name in names])
+    typed = pd.DataFrame({name: columns[name] for name in names}).astype(
+        {name: "string" for name in ("g", "y", "origin", "revision")}
+    )
+    keys = ["g", "key"]
+    system_tags = ["origin", "revision"]
+    if reverse_keys:
+        keys.reverse()
+        system_tags.reverse()
+    options = ROLES.get(role, {"tag_columns": ["k", "g"], "tag_only_columns": ["g"]})
+    kwargs: dict[str, Any] = {
+        **options,
+        "schema": schema,
+        "system_tag_columns": system_tags,
+        "record_id_columns": keys,
+    }
+    actual = DataFrameSource(typed.astype(object), **kwargs)
+    expected = DataFrameSource(typed, **kwargs)
+    assert actual.keys() == expected.keys()
+    table = actual.as_table(all_info=True)
+    assert table.equals(expected.as_table(all_info=True), check_metadata=True)
+    assert actual.source_id == expected.source_id
+    assert actual.content_hash() == expected.content_hash()
+    assert actual.pipeline_hash() == expected.pipeline_hash()
+
+    def row_signature(tag: Any, row: Any) -> tuple[dict[str, Any], str]:
+        return dict(tag.system_tags()), row.content_hash()
+
+    sync_rows = [row_signature(tag, row) for tag, row in actual.iter_data()]
+    async_rows = [
+        row_signature(tag, row) async for tag, row in actual.async_iter_data()
+    ]
+    assert (
+        sync_rows
+        == async_rows
+        == [row_signature(tag, row) for tag, row in expected.iter_data()]
+    )
+    assert [(tags["_tag_origin"], tags["_tag_revision"]) for tags, _ in sync_rows] == [
+        ("left", "v1"),
+        ("right", "v2"),
+    ]
+    record_ids = next(
+        table.column(name).to_pylist()
+        for name in table.column_names
+        if name.startswith("_tag_record_id")
+    )
+    assert record_ids == [
+        "{" + ",".join(_json_entry(key, columns[key][index]) for key in keys) + "}"
+        for index in range(2)
+    ]
+
+
 @pytest.mark.parametrize("with_schema", [False, True])
 @pytest.mark.parametrize("values", [["a", "b"], [1, 2]])
 def test_pandas_categorical_with_object_categories_is_refused(
@@ -449,6 +545,74 @@ def test_pandas_all_none_object_column_requires_a_nullable_type() -> None:
         .column("missing")
         .equals(pa.chunked_array([[None, None]], type=pa.int64()))
     )
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), pd.NA, pd.NaT])
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        (pa.int64(), 1),
+        (pa.float32(), 1.5),
+        (pa.float64(), 1.5),
+        (pa.string(), "abc"),
+        (pa.bool_(), True),
+        (pa.binary(), b"abc"),
+        (pa.decimal128(10, 2), Decimal("1.25")),
+        (pa.date32(), date(2026, 1, 2)),
+        (pa.time64("ns"), time(3, 4, 5)),
+        (pa.timestamp("ns", tz="UTC"), pd.Timestamp("2026-01-02T03:04:05Z")),
+        (pa.duration("ns"), timedelta(seconds=1)),
+    ],
+)
+@pytest.mark.parametrize("shape", ["scalar", "list", "fixed_list", "struct"])
+def test_declared_pandas_object_columns_convert_missing_values_to_nulls(
+    shape: str, kind: pa.DataType, value: Any, missing: Any
+) -> None:
+    """The declared field determines storage for pandas missing values at each depth."""
+    if shape == "list":
+        kind = pa.list_(kind)
+        values = [[value, missing], []]
+        expected = [[value, None], []]
+    elif shape == "fixed_list":
+        kind = pa.list_(kind, 2)
+        values = [[value, missing], [value, value]]
+        expected = [[value, None], [value, value]]
+    elif shape == "struct":
+        kind = pa.struct([("a", kind), ("b", kind)])
+        values = [{"a": value, "b": missing}, {"a": value, "b": value}]
+        expected = [{"a": value, "b": None}, {"a": value, "b": value}]
+    else:
+        values = [value, missing]
+        expected = [value, None]
+    schema = pa.schema([("x", kind)])
+    frame = pd.DataFrame({"x": pd.Series(values, dtype=object)})
+    actual = DataFrameSource(frame, schema=schema)
+    expected_frame = pd.DataFrame({"x": pd.Series(expected, dtype=object)})
+    clean = DataFrameSource(expected_frame, schema=schema)
+    assert actual.as_table(all_info=True).equals(clean.as_table(all_info=True))
+    assert actual.as_table().column("x").to_pylist() == expected
+    assert actual.source_id == clean.source_id
+    assert actual.content_hash() == clean.content_hash()
+    assert actual.pipeline_hash() == clean.pipeline_hash()
+
+
+@pytest.mark.parametrize(
+    ("field", "values"),
+    [
+        (pa.field("x", pa.float64(), nullable=False), [1.5, float("nan")]),
+        (
+            pa.field("x", pa.list_(pa.field("item", pa.int64(), nullable=False))),
+            [[1], [pd.NA]],
+        ),
+    ],
+)
+def test_declared_pandas_missing_values_require_nullable_fields(
+    field: pa.Field[Any], values: list[Any]
+) -> None:
+    """A missing value must fail even when it can convert to a null."""
+    frame = pd.DataFrame({"x": pd.Series(values, dtype=object)})
+    with pytest.raises(InputValidationError, match=r"'x'.*row 1"):
+        DataFrameSource(frame, schema=pa.schema([field]))
 
 
 @pytest.mark.parametrize("zone", [None, "UTC"])
