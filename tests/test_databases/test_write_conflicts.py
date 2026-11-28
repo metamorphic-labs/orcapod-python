@@ -38,11 +38,14 @@ class _RecordKeyScalar(pa.ExtensionScalar):
 
 
 class _RecordKeyType(pa.ExtensionType):
+    """Use fixed integer storage for the enum record IDs."""
+
     def __init__(self) -> None:
         super().__init__(pa.int64(), "orcapod.tests.write_conflicts.record_key")
 
     @override
     def __arrow_ext_serialize__(self) -> bytes:
+        """Serialize without a payload because the storage type is fixed."""
         return b""
 
     @classmethod
@@ -50,10 +53,12 @@ class _RecordKeyType(pa.ExtensionType):
     def __arrow_ext_deserialize__(
         cls, storage_type: pa.DataType, serialized: bytes
     ) -> "_RecordKeyType":
+        """Restore the fixed int64 extension type."""
         return cls()
 
     @override
     def __arrow_ext_scalar_class__(self) -> type[_RecordKeyScalar]:
+        """Decode storage integers as enum members."""
         return _RecordKeyScalar
 
 
@@ -121,11 +126,14 @@ class _CompositeKeyScalar(pa.ExtensionScalar):
 
 
 class _CompositeKeyType(pa.ExtensionType):
+    """Expose a hashable ID backed by a list or struct."""
+
     def __init__(self, storage_type: pa.DataType) -> None:
         super().__init__(storage_type, "orcapod.tests.write_conflicts.composite_key")
 
     @override
     def __arrow_ext_serialize__(self) -> bytes:
+        """Use the supplied Arrow storage type instead of a serialized payload."""
         return b""
 
     @classmethod
@@ -133,7 +141,7 @@ class _CompositeKeyType(pa.ExtensionType):
     def __arrow_ext_deserialize__(
         cls, storage_type: pa.DataType, serialized: bytes
     ) -> "_CompositeKeyType":
-        # Delta may expose different list offsets or item names on disk.
+        """Preserve struct storage and normalize Delta list offsets and item names."""
         return cls(
             pa.list_(pa.int64())
             if pa.types.is_list(storage_type) or pa.types.is_large_list(storage_type)
@@ -142,6 +150,7 @@ class _CompositeKeyType(pa.ExtensionType):
 
     @override
     def __arrow_ext_scalar_class__(self) -> type[_CompositeKeyScalar]:
+        """Decode nested storage to a hashable tuple."""
         return _CompositeKeyScalar
 
 
@@ -154,11 +163,14 @@ class _OrdinalDateScalar(pa.ExtensionScalar):
 
 
 class _OrdinalDateType(pa.ExtensionType):
+    """Use fixed date32 storage for day counts outside Python's date range."""
+
     def __init__(self) -> None:
         super().__init__(pa.date32(), "orcapod.tests.write_conflicts.ordinal_date")
 
     @override
     def __arrow_ext_serialize__(self) -> bytes:
+        """Serialize without a payload because the storage type is fixed."""
         return b""
 
     @classmethod
@@ -166,19 +178,24 @@ class _OrdinalDateType(pa.ExtensionType):
     def __arrow_ext_deserialize__(
         cls, storage_type: pa.DataType, serialized: bytes
     ) -> "_OrdinalDateType":
+        """Restore the fixed date32 extension type."""
         return cls()
 
     @override
     def __arrow_ext_scalar_class__(self) -> type[_OrdinalDateScalar]:
+        """Decode dates as integer day counts."""
         return _OrdinalDateScalar
 
 
 class _NativeIdType(pa.ExtensionType):
+    """Wrap the supplied Arrow storage type for primitive ID comparisons."""
+
     def __init__(self, storage_type: pa.DataType) -> None:
         super().__init__(storage_type, "orcapod.tests.write_conflicts.native_id")
 
     @override
     def __arrow_ext_serialize__(self) -> bytes:
+        """Use the supplied Arrow storage type instead of a serialized payload."""
         return b""
 
     @classmethod
@@ -186,6 +203,7 @@ class _NativeIdType(pa.ExtensionType):
     def __arrow_ext_deserialize__(
         cls, storage_type: pa.DataType, serialized: bytes
     ) -> "_NativeIdType":
+        """Rebuild the extension over the storage type supplied by Arrow."""
         return cls(storage_type)
 
 
@@ -535,10 +553,17 @@ def test_conflict_at_flush_keeps_first_commit(
         }[backend]
         a.add_record(PATH, b"x", pa.table({"v": [1]}), skip_duplicates=skip_duplicates)
         b.add_record(PATH, b"x", pa.table({"v": [2]}), flush=True)
+        if backend == "delta":
+            a.add_record(
+                PATH, b"y", pa.table({"v": [3]}), skip_duplicates=skip_duplicates
+            )
         a.flush()
-        stored = b.get_all_records(PATH)
+        reader = DeltaTableDatabase(tmp_path) if backend == "delta" else b
+        stored = reader.get_all_records(PATH)
         assert stored is not None
-        assert stored.to_pylist() == [{"v": 2}]
+        assert stored.sort_by("v").to_pylist() == (
+            [{"v": 2}, {"v": 3}] if backend == "delta" else [{"v": 2}]
+        )
 
 
 @pytest.mark.parametrize("initial", ["absent", "existing", "replaced"])
