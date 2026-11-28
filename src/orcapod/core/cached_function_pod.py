@@ -43,7 +43,9 @@ if TYPE_CHECKING:
 
 module_logger = logging.getLogger(__name__)
 
-_InFlight: TypeAlias = dict[tuple[str, ContentHash], asyncio.Future[None]]
+_InFlight: TypeAlias = dict[
+    tuple[str, ContentHash], asyncio.Future[DataProtocol | None]
+]
 
 
 class CachedFunctionPod(WrappedFunctionPod):
@@ -288,12 +290,19 @@ class CachedFunctionPod(WrappedFunctionPod):
             A ``(tag, output_data)`` tuple; output_data is ``None``
             if the inner function filters the data out.
         """
-        cached = self._cache.lookup(data, data_context_key=self.data_context_key)
-        if cached is not None:
-            module_logger.info("Pod-level cache hit")
-            cached = cached.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
-            return tag, cached
+        return await self._async_process_once(
+            None, tag, data, logger=logger, run_id=run_id
+        )
 
+    async def _async_compute_and_store(
+        self,
+        tag: TagProtocol,
+        data: DataProtocol,
+        *,
+        logger: DataExecutionLoggerProtocol | None,
+        run_id: str | None,
+    ) -> tuple[TagProtocol, DataProtocol | None]:
+        """Run one invocation after a cache miss and conditionally store its result."""
         tag, output = await self._function_pod.async_process_data(
             tag, data, logger=logger, run_id=run_id
         )
@@ -412,42 +421,57 @@ class CachedFunctionPod(WrappedFunctionPod):
 
     async def _async_process_once(
         self,
-        in_flight: _InFlight,
+        in_flight: _InFlight | None,
         tag: TagProtocol,
         data: DataProtocol,
         *,
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
-        """Wait for an equal input's lookup, computation and store if in flight."""
-        key = (data.data_context_key, data.content_hash())
-        pending = in_flight.get(key)
-        if pending is not None:
-            # Cancelling a waiter must leave the shared call available to others.
-            await asyncio.shield(pending)
-            # Read back through the normal cache-hit path. Stores that discard
-            # results still compute each row, as in a sync run.
-            return await self.async_process_data(
+        """Reuse successful work and leave failed invocations local to their rows."""
+        cached = self.lookup_cached_data(data)
+        if cached is not None:
+            module_logger.info("Pod-level cache hit")
+            return tag, cached
+        if in_flight is None:
+            return await self._async_compute_and_store(
                 tag, data, logger=logger, run_id=run_id
             )
 
-        pending = asyncio.get_running_loop().create_future()
-        in_flight[key] = pending
+        key = (data.data_context_key, data.content_hash())
+        retains_results = self.result_database.stores_records
+        pending = in_flight.get(key)
+        if pending is not None:
+            result = await asyncio.shield(pending)
+            if result is not None:
+                if retains_results:
+                    cached = self._cache.lookup(
+                        data,
+                        data_context_key=self.data_context_key,
+                        result_id=result.datagram_uuid.bytes,
+                    )
+                    if cached is not None:
+                        return tag, cached
+                return tag, result.with_meta_columns(
+                    **{self.RESULT_COMPUTED_FLAG: False}
+                )
+
+        # An unsuccessful leader leaves each waiting row at its original cache miss.
+        completion = asyncio.get_running_loop().create_future()
+        if pending is None:
+            in_flight[key] = completion
+        result = None
         try:
-            out_tag, result = await self.async_process_data(
+            out_tag, result = await self._async_compute_and_store(
                 tag, data, logger=logger, run_id=run_id
             )
-            pending.set_result(None)
             return out_tag, result
-        except Exception as exc:
-            pending.set_exception(exc)
-            # The row re-raises either way, including when there were no waiters.
-            _ = pending.exception()
-            raise
         finally:
-            if not pending.done():
-                _ = pending.cancel()
-            del in_flight[key]
+            completion.set_result(result)
+            if pending is None and (retains_results or result is None):
+                del in_flight[key]
+            elif result is not None and not retains_results:
+                in_flight.setdefault(key, completion)
 
     async def _async_invoke_with_hooks(
         self,
