@@ -15,8 +15,9 @@ Sort the struct fields in declared order and use a lexicographic key for each
 list field. Sort nested dict keys and set items in their own declared storage
 types before comparing the enclosing elements. Check adjacent sorted values
 for duplicates within each set. Multi-row table conversion encodes and sorts
-each set column in one pass, including precomputed and function-stream tables.
-Function iteration validates each row's stored keys before yielding it.
+each set column in one pass, including sets nested in lists and user classes.
+Function iteration checks the coerced storage keys for NaNs and duplicates
+without sorting the row.
 Sets of other logical types keep their native sort. For user-defined scalar
 storage, one Arrow pass per table column rejects NaNs and duplicate stored
 values. The same ordering rules apply to classes rebuilt from metadata.

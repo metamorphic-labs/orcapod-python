@@ -50,14 +50,33 @@ class SemanticSchemaConverter:
         self._arrow_to_python_converters: dict[str, Callable[[Any], Any]] = {}
 
         for field_name, python_type in self.python_schema.items():
-            self._python_to_arrow_converters[field_name] = (
-                self.universal_converter.get_python_to_arrow_converter(python_type)
+            encode = self.universal_converter.get_python_to_arrow_converter(python_type)
+            field_type = self.arrow_schema.field(field_name).type
+            storage = (
+                field_type.storage_type
+                if isinstance(field_type, pa.ExtensionType)
+                else field_type
             )
+            if self.universal_converter._contains_checked_set(python_type, storage):
+                encode = self._with_column(encode, field_name)
+            self._python_to_arrow_converters[field_name] = encode
 
         for field in self.arrow_schema:
             self._arrow_to_python_converters[field.name] = (
                 self.universal_converter.get_arrow_to_python_converter(field.type)
             )
+
+    @staticmethod
+    def _with_column(encode: Callable[[Any], Any], name: str) -> Callable[[Any], Any]:
+        """Add the column to errors from a logical-set converter."""
+
+        def convert(value: Any) -> Any:
+            try:
+                return encode(value)
+            except LogicalSetCanonicalOrderError as exc:
+                raise LogicalSetCanonicalOrderError(f"Column {name!r}: {exc}") from exc
+
+        return convert
 
     def python_dict_to_struct_dict(self, record: dict[str, Any]) -> dict[str, Any]:
         """
@@ -93,12 +112,7 @@ class SemanticSchemaConverter:
                     converted_record[field_name] = None
                 else:
                     # Convert using the pre-computed converter
-                    try:
-                        converted_record[field_name] = converter(value)
-                    except LogicalSetCanonicalOrderError as exc:
-                        raise LogicalSetCanonicalOrderError(
-                            f"Column {field_name!r}: {exc}"
-                        ) from exc
+                    converted_record[field_name] = converter(value)
             converted_data.append(converted_record)
 
         return converted_data
@@ -157,14 +171,17 @@ class SemanticSchemaConverter:
         encoded_columns = self.universal_converter._encode_set_columns(
             data, self.python_schema, schema, allow_explicit_null=True
         )
-        converters = self._python_to_arrow_converters
-        if encoded_columns:
-            encoded_names = {schema.field(index).name for index in encoded_columns}
-            converters = {
-                name: converter
-                for name, converter in converters.items()
-                if name not in encoded_names
-            }
+        if not encoded_columns:
+            return pa.Table.from_pylist(
+                self.python_dicts_to_struct_dicts(data), schema=schema
+            )
+
+        encoded_names = {schema.field(index).name for index in encoded_columns}
+        converters = {
+            name: converter
+            for name, converter in self._python_to_arrow_converters.items()
+            if name not in encoded_names
+        }
         return table_from_storage(
             self._convert_rows(data, converters),
             schema,

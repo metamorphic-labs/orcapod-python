@@ -42,6 +42,7 @@ from orcapod.protocols.core_protocols.executor import (
     PythonFunctionReturnCheckProtocol,
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types.output_conformance import (
     check_conformance,
     normalize_output_numbers,
@@ -766,6 +767,9 @@ def output_source_info(
     return {column: f"{source}::{result_id}::{column}" for column in columns}
 
 
+_OutputTableConverter = Callable[[list[dict[str, Any]], SchemaLike], pa.Table | None]
+
+
 class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
     @property
     def data_function_type_id(self) -> str:
@@ -846,6 +850,9 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         self._function_name = function_name
         # (output key, conversion) pairs already reported with ValueConversionWarning.
         self._reported_conversions: set[tuple[str, str]] = set()
+        self._output_table_converter: (
+            tuple[TypeConverterProtocol, _OutputTableConverter] | None
+        ) = None
 
         super().__init__(
             label=label,
@@ -1063,7 +1070,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             )
         # Validate storage eagerly, but retain compatible user-class instances. Reading
         # the table back here would rebind structural objects to the registry's class.
-        self._validate_output_storage(output_data, output_schema)
+        self._convert_outputs(output_data, output_schema)
         normalized = {
             key: typing.cast(
                 DataValue, normalize_output_numbers(value, output_schema[key])
@@ -1097,10 +1104,20 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             return self._executor.return_container_options(self._return_container)
         return None
 
-    def _validate_output_storage(
+    def _resolve_output_table_converter(
+        self, converter: TypeConverterProtocol
+    ) -> _OutputTableConverter:
+        """Keep native output conversion unless the schema has a struct set."""
+        if isinstance(converter, UniversalTypeConverter):
+            validate = converter._eager_set_output_validator(self.output_data_schema)
+            if validate is not None:
+                return validate
+        return converter.python_dicts_to_arrow_table
+
+    def _convert_outputs(
         self, output_data: dict[str, DataValue], output_schema: Schema
     ) -> None:
-        """Check that the outputs can be stored with their declared Arrow types.
+        """Check that outputs can be stored with their declared Arrow types.
 
         Args:
             output_data: The parsed outputs, already checked against ``output_schema``.
@@ -1110,17 +1127,15 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             LogicalSetCanonicalOrderError: If an output's logical set has no canonical
                 storage order. The converter names the column.
             OutputTypeError: If an output cannot be converted, for example an integer
-                out of range for its declared width, a ``datetime`` without a time zone
-                or one with a part below one microsecond; it names that output.
+                out of range for its declared width or a datetime without a time zone.
         """
         converter = self.data_context.type_converter
         try:
-            if isinstance(converter, UniversalTypeConverter):
-                converter._validate_output_storage(output_data, output_schema)
-            else:
-                converter.python_dicts_to_arrow_table(
-                    [output_data], python_schema=output_schema
-                )
+            cached = self._output_table_converter
+            if cached is None or cached[0] is not converter:
+                cached = (converter, self._resolve_output_table_converter(converter))
+                self._output_table_converter = cached
+            cached[1]([output_data], output_schema)
         except LogicalSetCanonicalOrderError:
             raise
         except Exception as exc:

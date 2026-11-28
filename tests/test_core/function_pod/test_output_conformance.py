@@ -1323,3 +1323,46 @@ def test_function_iteration_refuses_equal_logical_set_storage() -> None:
     ).pod(make_source())
     with pytest.raises(errors.CanonicalOrderError, match=r"Column 'y': .*duplicate"):
         next(stream.iter_data())
+
+
+def test_eager_nested_dict_set_validation_does_not_sort_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager iteration checks the stored keys without sorting Arrow arrays."""
+    sorts: list[int] = []
+    original_sort = pc.sort_indices
+
+    def record_size(values: Any, *args: Any, **kwargs: Any) -> Any:
+        sorts.append(len(values))
+        return original_sort(values, *args, **kwargs)
+
+    monkeypatch.setattr(pc, "sort_indices", record_size)
+    pod = make_pod(set[WithDict], {WithDict({2.0: 2, 1.0: 1})}, name="result")
+    assert len(list(pod.pod(make_source((0, 1))).iter_data())) == 2
+    assert sorts == []
+
+
+def test_plain_output_iteration_uses_native_storage() -> None:
+    """Ordinary function outputs retain their native row converter."""
+    import sys
+
+    pod = make_pod(dict[int, int], {2: 3}, name="mapping")
+    stream = pod.pod(make_source((0, 1)))
+    entered: set[str] = set()
+
+    def record_call(frame: types.FrameType, event: str, _arg: Any) -> None:
+        if event == "call":
+            code = frame.f_code
+            if code.co_filename.endswith("/logical_set_storage.py") or code.co_name == (
+                "_validate_output_storage"
+            ):
+                entered.add(code.co_name)
+
+    previous = sys.getprofile()
+    sys.setprofile(record_call)
+    try:
+        assert len(list(stream.iter_data())) == 2
+    finally:
+        sys.setprofile(previous)
+
+    assert entered == set()

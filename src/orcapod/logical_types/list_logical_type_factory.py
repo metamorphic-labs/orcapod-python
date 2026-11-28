@@ -52,7 +52,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import polars as pl
 import pyarrow as pa
@@ -61,15 +61,6 @@ from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
-)
-from orcapod.semantic_types.canonical_order import (
-    _StorageNormalizer,
-    _in_logical_set,
-    _nested_unordered_order,
-    _ordered_set_column,
-    _validate_set_storage,
-    ordered_set_storage,
-    sort_set_elements,
 )
 
 if TYPE_CHECKING:
@@ -122,7 +113,7 @@ class ListLogicalType(BaseLogicalType):
             Python type and Arrow extension type are derived, or an ``ArrowElement``
             for a set of a plain Arrow type.
         is_set: If ``True``, uses ``set[T]`` semantics (``storage_to_python`` returns a
-            ``set``; ``python_to_storage`` stores the elements in canonical order). Defaults to
+            ``set``; ``python_to_storage`` sorts storage values for determinism). Defaults to
             ``False`` (``list[T]`` semantics).
 
     Attributes:
@@ -165,6 +156,28 @@ class ListLogicalType(BaseLogicalType):
         )
     )
 
+    _orders_stored_sets = False
+    _validates_scalar_sets = False
+
+    def __new__(
+        cls,
+        element_logical_type: LogicalTypeProtocol | ArrowElement,
+        *,
+        is_set: bool = False,
+    ) -> ListLogicalType:
+        """Choose the storage encoder once, when the logical set is registered."""
+        if (
+            cls is ListLogicalType
+            and is_set
+            and not isinstance(element_logical_type, (ArrowElement, ListLogicalType))
+        ):
+            element = element_logical_type.get_arrow_extension_type()
+            if pa.types.is_struct(element.storage_type):
+                return object.__new__(_StructSetLogicalType)
+            if element.extension_name not in cls._BUILTIN_ELEMENTS:
+                return object.__new__(_ScalarSetLogicalType)
+        return super().__new__(cls)
+
     def __init__(
         self,
         element_logical_type: "LogicalTypeProtocol | ArrowElement",
@@ -172,9 +185,6 @@ class ListLogicalType(BaseLogicalType):
         is_set: bool = False,
     ) -> None:
         self._is_set = is_set
-        self._orders_stored_sets = False
-        self._batches_sets = False
-        self._batched_element: ListLogicalType | None = None
         self._arrow_ext: pa.ExtensionType | None = None
         self._polars_ext: pl.BaseExtension | None = None
 
@@ -241,21 +251,6 @@ class ListLogicalType(BaseLogicalType):
         # Derive storage type: large_list of the element's storage type (not extension type).
         element_storage = element_ext_type.storage_type
         self._storage_type = pa.large_list(element_storage)
-        self._orders_stored_sets = is_set and pa.types.is_struct(element_storage)
-        self._batches_sets = is_set and (
-            self._orders_stored_sets
-            or (
-                not isinstance(element_logical_type, ListLogicalType)
-                and element_ext_name not in self._BUILTIN_ELEMENTS
-            )
-        )
-        if (
-            not is_set
-            and isinstance(element_logical_type, ListLogicalType)
-            and element_logical_type._batches_sets
-        ):
-            self._batched_element = element_logical_type
-            self._batches_sets = True
 
         # Compose the extension name from the category and element extension name.
         self._logical_type_name = f"{category}[{element_ext_name}]"
@@ -380,15 +375,17 @@ class ListLogicalType(BaseLogicalType):
 
     def python_to_storage(
         self, value: Any, converter: TypeConverterProtocol | None
-    ) -> list | pa.Array[Any]:
+    ) -> list:
         """Convert a Python list or set to its Arrow storage representation.
 
         Delegates per-element conversion to ``converter.python_to_storage`` using
         the element Python type. If ``value`` is ``None``, returns an empty list.
 
-        A set of user-registered logical values is ordered after encoding into
-        Arrow storage. Struct fields are compared in declared order and list
-        items in sequence, recursively (ITL-922).
+        For ``set[T]`` (``is_set=True``), the resulting list is sorted to guarantee
+        deterministic storage order regardless of Python set iteration order. For a
+        logical element sorting is attempted naturally; if elements are not comparable
+        (``TypeError``), falls back to ``repr``-based ordering. A plain Arrow element is
+        put in the canonical order of ``canonical_order.sort_set_elements``.
 
         Args:
             value: A Python list (or set) of elements of type ``element_python_type``,
@@ -396,138 +393,35 @@ class ListLogicalType(BaseLogicalType):
             converter: The active ``TypeConverterProtocol`` for per-element delegation.
 
         Returns:
-            A Python list or Arrow array suitable for Arrow large_list storage.
-            For set semantics the elements are sorted.
+            A plain Python list of storage values suitable for Arrow large_list storage.
+            For set semantics the list is sorted.
 
         Raises:
-            CanonicalOrderError: For a NaN at any depth, elements that cannot be
-                ordered, or two elements with one storage value.
+            CanonicalOrderError: For a set of a plain Arrow type holding a NaN, elements
+                that cannot be ordered, or two elements with one storage value.
         """
         if value is None:
             return []
-        if self._batches_sets and not _in_logical_set.get():
-            if self._batched_element is not None:
-                if converter is None:
-                    return list(value)
-                return self._batched_element._python_values_to_storage(
-                    list(value), converter, nested=True
-                )
-            if self._orders_stored_sets:
-                elements = self._encode_struct_set(value, converter)
-                return ordered_set_storage(
-                    elements,
-                    self._storage_type.value_type,
-                    normalize=self._normalizer(converter),
-                )
-            elements = self._native_sort(self._encode_elements(value, converter))
-            return _validate_set_storage(elements, self._storage_type.value_type)
-
-        elements = self._encode_elements(value, converter)
-        if self._is_set:
-            if _in_logical_set.get():
-                return elements
-            if self._element_logical_type is None:
-                return sort_set_elements(elements)
-            return self._native_sort(elements)
-        return elements
-
-    @staticmethod
-    def _native_sort(elements: list[Any]) -> list[Any]:
-        """Keep the original logical set order for non-struct elements."""
-        try:
-            return sorted(elements)
-        except TypeError:
-            return sorted(elements, key=repr)
-
-    def _normalizer(
-        self, converter: TypeConverterProtocol | None
-    ) -> _StorageNormalizer | None:
-        """Resolve only fields whose declared containers are unordered."""
-        if converter is None or self._element_logical_type is None:
-            return None
-        return _nested_unordered_order(self._element_logical_type, converter)
-
-    def _encode_struct_set(
-        self, value: Any, converter: TypeConverterProtocol | None
-    ) -> list[Any]:
-        """Encode a struct set, deferring nested ordering until Arrow coercion."""
-        token = _in_logical_set.set(True)
-        try:
-            return self._encode_elements(value, converter)
-        finally:
-            _in_logical_set.reset(token)
-
-    def _validate_python_set(
-        self, value: Any, converter: TypeConverterProtocol
-    ) -> None:
-        """Validate a struct set before it is emitted as a Python value."""
-        if value:
-            _validate_set_storage(
-                self._encode_struct_set(value, converter),
-                self._storage_type.value_type,
-                normalize=self._normalizer(converter),
-                struct_elements=True,
-            )
-
-    def _encode_elements(
-        self, value: Any, converter: TypeConverterProtocol | None
-    ) -> list[Any]:
-        """Convert elements using their declared logical type."""
         if converter is None:
-            return list(value)
-        return [
-            converter.python_to_storage(item, self._element_python_type)
-            for item in value
-        ]
+            elements = list(value)
+        else:
+            elements = [
+                converter.python_to_storage(item, self._element_python_type)
+                for item in value
+            ]
+        if self._is_set:
+            if self._element_logical_type is None:
+                # A set of a plain Arrow type keeps the canonical order a plain set
+                # had before it was a native container (ITL-905), so the stored
+                # elements are unchanged (ITL-611).
+                from orcapod.semantic_types.canonical_order import sort_set_elements
 
-    def _python_values_to_storage(
-        self,
-        values: list[Any],
-        converter: TypeConverterProtocol,
-        *,
-        nested: bool = False,
-    ) -> pa.LargeListArray[Any]:
-        """Encode all sets at this nesting level in one Arrow pass."""
-        if nested and any(value is None for value in values):
-            # The ordinary converter rejects null elements of these declared
-            # lists before calling their registered storage encoder.
-            converter.python_to_storage(None, self.python_type)
-        if self._batched_element is not None:
-            offsets = [0]
-            items: list[Any] = []
-            for value in values:
-                if value is not None:
-                    items.extend(value)
-                offsets.append(len(items))
-            return pa.LargeListArray.from_arrays(
-                pa.array(offsets, type=pa.int64()),
-                self._batched_element._python_values_to_storage(
-                    items, converter, nested=True
-                ),
-                type=self._storage_type,
-                mask=pa.array([value is None for value in values], type=pa.bool_()),
-            )
-
-        if self._orders_stored_sets:
-            token = _in_logical_set.set(True)
+                return sort_set_elements(elements)
             try:
-                rows = [
-                    None if value is None else self._encode_elements(value, converter)
-                    for value in values
-                ]
-            finally:
-                _in_logical_set.reset(token)
-            return _ordered_set_column(
-                rows, self._storage_type, normalize=self._normalizer(converter)
-            )
-
-        rows = [
-            None
-            if value is None
-            else self._native_sort(self._encode_elements(value, converter))
-            for value in values
-        ]
-        return _ordered_set_column(rows, self._storage_type, order=False)
+                elements = sorted(elements)
+            except TypeError:
+                elements = sorted(elements, key=repr)
+        return elements
 
     def storage_to_python(
         self, storage_value: Any, converter: TypeConverterProtocol | None
@@ -557,6 +451,63 @@ class ListLogicalType(BaseLogicalType):
                 for item in storage_value
             ]
         return set(elements) if self._is_set else elements
+
+
+class _ValidatedSetLogicalType(ListLogicalType):
+    """A logical set whose storage must be checked after Arrow conversion."""
+
+    def python_to_storage(
+        self, value: Any, converter: TypeConverterProtocol | None
+    ) -> Any:
+        """Convert and validate one set for callers outside the table writer."""
+        from functools import partial
+
+        from orcapod.semantic_types.logical_set_storage import (
+            _validate_scalar_column,
+            ordered_set_storage,
+            storage_plan,
+        )
+        from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+
+        if value is None:
+            return []
+        if isinstance(converter, UniversalTypeConverter):
+            plan = converter._set_storage_plan(self.python_type, self._storage_type)
+        elif converter is not None:
+            plan = storage_plan(
+                self.python_type,
+                self._storage_type,
+                converter,
+                lambda annotation: partial(
+                    converter.python_to_storage, annotation=annotation
+                ),
+            )
+        elif self._orders_stored_sets:
+            return ordered_set_storage(list(value), self._storage_type.value_type)
+        else:
+            storage = cast(
+                "pa.LargeListArray[Any]",
+                pa.array(
+                    [super().python_to_storage(value, None)], type=self._storage_type
+                ),
+            )
+            return _validate_scalar_column(storage).values
+        storage = cast(
+            "pa.LargeListArray[Any]", plan.encode_column([value], self._storage_type)
+        )
+        return storage.values
+
+
+class _StructSetLogicalType(_ValidatedSetLogicalType):
+    """A set ordered by its struct elements' declared Arrow storage."""
+
+    _orders_stored_sets = True
+
+
+class _ScalarSetLogicalType(_ValidatedSetLogicalType):
+    """A custom scalar set with native ordering and storage validation."""
+
+    _validates_scalar_sets = True
 
 
 class ListLogicalTypeFactory:

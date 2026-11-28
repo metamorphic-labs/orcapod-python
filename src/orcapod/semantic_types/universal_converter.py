@@ -34,8 +34,6 @@ from orcapod.errors import (
     UnsupportedValueError,
 )
 from orcapod.semantic_types.canonical_order import (
-    _in_logical_set,
-    ordered_set_storage,
     sort_dict_entries,
     sort_set_elements,
 )
@@ -55,6 +53,7 @@ from orcapod.types import DataType, Schema, SchemaLike
 from orcapod.utils import arrow_utils
 
 if TYPE_CHECKING:
+    from orcapod.semantic_types.logical_set_storage import _StoragePlan
     from orcapod.logical_types.registry import LogicalTypeRegistry
     from orcapod.logical_types.protocols import (
         LogicalTypeFactoryProtocol,
@@ -276,6 +275,8 @@ class UniversalTypeConverter:
         # Cache for conversion functions
         self._python_to_arrow_converters: dict[DataType, Callable] = {}
         self._arrow_to_python_converters: dict[pa.DataType, Callable] = {}
+
+        self._set_storage_plans: dict[tuple[DataType, pa.DataType], _StoragePlan] = {}
 
         # Cache for type mappings
         self._python_to_arrow_types: dict[DataType, pa.DataType] = {}
@@ -1405,57 +1406,128 @@ class UniversalTypeConverter:
     ) -> pa.Table:
         """Batch logical set columns and convert the remaining cells as usual."""
         encoded_columns = self._encode_set_columns(rows, python_schema, arrow_schema)
+        if not encoded_columns:
+            struct_dicts = self.python_dicts_to_struct_dicts(
+                rows, python_schema=python_schema
+            )
+            return pa.Table.from_pylist(struct_dicts, schema=arrow_schema)
+
         encoded_names = {arrow_schema.field(index).name for index in encoded_columns}
-        remaining_schema = (
-            {
-                name: annotation
-                for name, annotation in python_schema.items()
-                if name not in encoded_names
-            }
-            if encoded_columns
-            else python_schema
-        )
+        remaining_schema = {
+            name: annotation
+            for name, annotation in python_schema.items()
+            if name not in encoded_names
+        }
         struct_dicts = self.python_dicts_to_struct_dicts(rows, remaining_schema)
         return arrow_utils.table_from_storage(
             struct_dicts, arrow_schema, encoded_columns=encoded_columns
         )
 
-    def _validate_output_storage(
-        self, row: dict[str, Any], python_schema: SchemaLike
-    ) -> None:
-        """Validate a function's output row before exposing its Python values."""
+    def _set_storage_plan(
+        self, annotation: DataType, storage_type: pa.DataType
+    ) -> _StoragePlan:
+        """Resolve and cache the converters for a logical-set column."""
+        from orcapod.semantic_types.logical_set_storage import storage_plan
+
+        key = (annotation, storage_type)
+        plan = self._set_storage_plans.get(key)
+        if plan is None:
+            plan = storage_plan(
+                annotation, storage_type, self, self.get_python_to_arrow_converter
+            )
+            self._set_storage_plans[key] = plan
+        return plan
+
+    def _contains_checked_set(self, annotation: DataType, kind: pa.DataType) -> bool:
+        """Select specialized storage at the schema boundary."""
+        if not isinstance(kind, (pa.LargeListType, pa.StructType)):
+            return False
+        if self._logical_type_registry is None:
+            return False
+
+        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+        from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
+
+        origin = get_origin(annotation)
+        args = get_args(annotation)
+        if (
+            origin in (typing.Union, types.UnionType)
+            and len(args) == 2
+            and type(None) in args
+        ):
+            return self._contains_checked_set(
+                next(arg for arg in args if arg is not type(None)), kind
+            )
+        if isinstance(kind, pa.LargeListType):
+            if origin is set:
+                logical_type = self._logical_type_registry.get_by_python_type(
+                    typing.cast(type, annotation)
+                )
+                return isinstance(logical_type, ListLogicalType) and (
+                    logical_type._orders_stored_sets
+                    or logical_type._validates_scalar_sets
+                )
+            return (
+                origin is list
+                and bool(args)
+                and self._contains_checked_set(args[0], kind.value_type)
+            )
+
+        logical_type = self._logical_type_registry.get_by_python_type(
+            typing.cast(type, annotation)
+        )
+        return isinstance(logical_type, UserClassLogicalType) and any(
+            self._contains_checked_set(field_annotation, kind.field(name).type)
+            for name, field_annotation in logical_type.field_annotations
+        )
+
+    def _eager_set_output_validator(
+        self, python_schema: SchemaLike
+    ) -> Callable[[list[dict[str, Any]], SchemaLike], None] | None:
+        """Resolve eager struct-set validation once for a function's output schema."""
         from orcapod.logical_types.list_logical_type_factory import ListLogicalType
 
-        validated = set()
+        checked: dict[str, tuple[_StoragePlan, pa.LargeListType[Any]]] = {}
         for name, annotation in python_schema.items():
-            value = row.get(name)
-            if not isinstance(value, set):
-                continue
-            if get_origin(annotation) in (typing.Union, types.UnionType):
+            origin = get_origin(annotation)
+            if origin in (typing.Union, types.UnionType):
                 args = get_args(annotation)
                 if len(args) == 2 and type(None) in args:
                     annotation = next(arg for arg in args if arg is not type(None))
+            if get_origin(annotation) is not set:
+                continue
             logical_type = self.get_logical_type(typing.cast(type, annotation))
             if (
                 not isinstance(logical_type, ListLogicalType)
                 or not logical_type._orders_stored_sets
             ):
                 continue
-            try:
-                logical_type._validate_python_set(value, self)
-            except CanonicalOrderError as exc:
-                raise type(exc)(f"Column {name!r}: {exc}") from exc
-            validated.add(name)
+            storage = logical_type.get_arrow_extension_type().storage_type
+            assert isinstance(storage, pa.LargeListType)
+            checked[name] = (self._set_storage_plan(annotation, storage), storage)
 
-        if not validated:
-            self.python_dicts_to_arrow_table([row], python_schema=python_schema)
-        elif len(validated) != len(python_schema):
-            remaining = {
-                name: annotation
-                for name, annotation in python_schema.items()
-                if name not in validated
-            }
-            self.python_dicts_to_arrow_table([row], python_schema=remaining)
+        if not checked:
+            return None
+
+        from orcapod.semantic_types.logical_set_storage import validate_struct_set
+
+        remaining = {
+            name: annotation
+            for name, annotation in python_schema.items()
+            if name not in checked
+        }
+
+        def validate(rows: list[dict[str, Any]], _schema: SchemaLike) -> None:
+            row = rows[0]
+            for name, (plan, storage) in checked.items():
+                try:
+                    validate_struct_set(plan, row.get(name), storage)
+                except CanonicalOrderError as exc:
+                    raise type(exc)(f"Column {name!r}: {exc}") from exc
+            if remaining:
+                self.python_dicts_to_arrow_table(rows, python_schema=remaining)
+
+        return validate
 
     def _encode_set_columns(
         self,
@@ -1465,51 +1537,50 @@ class UniversalTypeConverter:
         *,
         allow_explicit_null: bool = False,
     ) -> dict[int, pa.Array[Any]]:
-        """Encode each canonical set column in one pass, by Arrow field index."""
-        if len(rows) <= 1 or self._logical_type_registry is None:
+        """Encode each eligible column once, by Arrow field index."""
+        if not rows or self._logical_type_registry is None:
             return {}
 
-        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
-
         encoded_columns: dict[int, pa.Array[Any]] = {}
-        registry = self._logical_type_registry
         for index, field in enumerate(arrow_schema):
             field_type = field.type
-            if not isinstance(
-                field_type, pa.ExtensionType
-            ) or not field_type.extension_name.startswith(("set[", "list[")):
-                continue
+            storage_type = (
+                field_type.storage_type
+                if isinstance(field_type, pa.ExtensionType)
+                else field_type
+            )
             annotation = python_schema.get(field.name)
-            nullable = allow_explicit_null
-            if get_origin(annotation) in (typing.Union, types.UnionType):
-                args = get_args(annotation)
-                if len(args) == 2 and type(None) in args:
-                    annotation = next(arg for arg in args if arg is not type(None))
-                    nullable = True
-            if get_origin(annotation) not in (set, list):
-                continue
-            logical_type = registry.get_by_python_type(typing.cast(type, annotation))
-            if (
-                not isinstance(logical_type, ListLogicalType)
-                or not logical_type._batches_sets
-                or not field_type.equals(logical_type.get_arrow_extension_type())
+            if annotation is None or not self._contains_checked_set(
+                annotation, storage_type
             ):
                 continue
+            if not field_type.equals(self.python_type_to_arrow_type(annotation)):
+                continue
+            args = get_args(annotation)
+            nullable = allow_explicit_null or (
+                get_origin(annotation) in (typing.Union, types.UnionType)
+                and len(args) == 2
+                and type(None) in args
+            )
             values = [row.get(field.name) for row in rows]
-            # A present None for a required type still takes the converter's
-            # usual error path. A missing cell is handled as a null as before.
+            # The ordinary converter diagnoses a present null of a required type.
             if not nullable and any(
                 value is None and field.name in row
                 for value, row in zip(values, rows, strict=True)
             ):
                 continue
             try:
-                storage = logical_type._python_values_to_storage(values, self)
+                plan = self._set_storage_plan(annotation, storage_type)
+                storage = plan.encode_column(values, storage_type)
             except CanonicalOrderError as exc:
                 raise type(exc)(f"Column {field.name!r}: {exc}") from exc
             except UnsupportedValueError as exc:
                 raise UnsupportedValueError(f"Column {field.name!r}: {exc}") from exc
-            encoded_columns[index] = pa.ExtensionArray.from_storage(field_type, storage)
+            encoded_columns[index] = (
+                pa.ExtensionArray.from_storage(field_type, storage)
+                if isinstance(field_type, pa.ExtensionType)
+                else storage
+            )
         return encoded_columns
 
     def arrow_table_to_python_dicts(
@@ -2017,20 +2088,16 @@ class UniversalTypeConverter:
         elif origin is list:
             element_converter = self.get_python_to_arrow_converter(args[0])
 
-            def convert_list(value: Any) -> list[Any] | pa.Array[Any]:
+            def convert_list(value: Any) -> list[Any]:
                 """Convert list storage, preserving set order independence on updates."""
                 if value is None:
                     raise _none_not_admitted(python_type)
                 elements = [element_converter(item) for item in value]
                 # An Arrow schema remembers a plain set only as a list. Python set
                 # inputs still need canonical storage order; actual lists keep theirs.
-                if not isinstance(value, set):
-                    return elements
-                if _in_logical_set.get():
-                    return ordered_set_storage(
-                        elements, self.python_type_to_arrow_type(args[0])
-                    )
-                return sort_set_elements(elements)
+                return (
+                    sort_set_elements(elements) if isinstance(value, set) else elements
+                )
 
             return convert_list
 
@@ -2043,11 +2110,12 @@ class UniversalTypeConverter:
             def convert_dict(value: Any) -> list[dict[str, Any]]:
                 if value is None:
                     raise _none_not_admitted(python_type)
-                entries = [
-                    {"key": key_converter(k), "value": value_converter(v)}
-                    for k, v in value.items()
-                ]
-                return entries if _in_logical_set.get() else sort_dict_entries(entries)
+                return sort_dict_entries(
+                    [
+                        {"key": key_converter(k), "value": value_converter(v)}
+                        for k, v in value.items()
+                    ]
+                )
 
             return convert_dict
 
@@ -2059,10 +2127,7 @@ class UniversalTypeConverter:
             def convert_set(value: Any) -> list[Any]:
                 if value is None:
                     raise _none_not_admitted(python_type)
-                elements = [element_converter(item) for item in value]
-                return (
-                    elements if _in_logical_set.get() else sort_set_elements(elements)
-                )
+                return sort_set_elements([element_converter(item) for item in value])
 
             return convert_set
 
@@ -2279,6 +2344,7 @@ class UniversalTypeConverter:
         self._typeddict_to_struct_signature.clear()
         self._created_type_names.clear()
         self._python_to_arrow_converters.clear()
+        self._set_storage_plans.clear()
         self._arrow_to_python_converters.clear()
         self._python_to_arrow_types.clear()
         self._arrow_to_python_types.clear()

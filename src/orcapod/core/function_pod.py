@@ -1548,7 +1548,6 @@ class FunctionPodStream(StreamBase):
         tag_tables: list[pa.Table] = []
         all_data = []
         data_schema = None
-        tag_columns = ColumnConfig(system_tags=True)
         # A data-tag that falls through the pod is one column: it is laid
         # out from the tags, with its exact Arrow type, never converted from its
         # Python value (ITL-1023).
@@ -1560,11 +1559,9 @@ class FunctionPodStream(StreamBase):
                 data_schema = pa.schema(f for f in data_schema if f.name not in shared)
             # Tags are passed through untouched: each row's own Arrow table keeps
             # the input's tag types, a logical type included (ITL-928).
-            tag_tables.append(tag.as_table(columns=tag_columns))
+            tag_tables.append(tag.as_table(columns={"system_tags": True}))
             row = data.as_dict(all_info=True)
-            all_data.append(
-                {k: v for k, v in row.items() if k not in shared} if shared else row
-            )
+            all_data.append({k: v for k, v in row.items() if k not in shared})
 
         # TODO: re-verify the implemetation of this conversion
         converter = self.data_context.type_converter
@@ -1586,9 +1583,7 @@ class FunctionPodStream(StreamBase):
             struct_data = converter.python_dicts_to_struct_dicts(
                 all_data, python_schema=python_schema
             )
-            all_data_as_tables = arrow_utils.table_from_storage(
-                struct_data, data_schema
-            )
+            all_data_as_tables = pa.Table.from_pylist(struct_data, schema=data_schema)
         return arrow_utils.hstack_tables(all_tags_as_tables, all_data_as_tables)
 
     def as_table(

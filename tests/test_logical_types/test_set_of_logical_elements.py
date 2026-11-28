@@ -40,10 +40,8 @@ from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
 )
-from orcapod.semantic_types.canonical_order import (
-    ordered_set_storage,
-    sort_set_elements,
-)
+from orcapod.semantic_types.canonical_order import sort_set_elements
+from orcapod.semantic_types.logical_set_storage import ordered_set_storage
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import DictSource
 from orcapod.types import Schema
@@ -883,12 +881,12 @@ def test_list_keys_skip_python_ranking(
     monkeypatch: pytest.MonkeyPatch, item_type: pa.DataType, low: Any, high: Any
 ) -> None:
     """Rank variable-width nullable list keys without decoding Python values."""
-    from orcapod.semantic_types import canonical_order
+    from orcapod.semantic_types import logical_set_storage
 
     def unexpected(_keys: object) -> Never:
         pytest.fail("list keys entered Python ranking")
 
-    monkeypatch.setattr(canonical_order, "_ordinal_column", unexpected)
+    monkeypatch.setattr(logical_set_storage, "_ordinal_column", unexpected)
     shape = pa.struct([("items", pa.large_list(item_type)), ("value", pa.int64())])
     tied = -0.0 if pa.types.is_floating(item_type) else low
     first = 0.0 if pa.types.is_floating(item_type) else low
@@ -1055,16 +1053,16 @@ def test_scalar_logical_sets_validate_once_per_column(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check for duplicates across a column without mixing set rows."""
-    from orcapod.semantic_types import canonical_order
+    from orcapod.semantic_types import logical_set_storage
 
-    require_distinct = canonical_order._require_distinct
+    validate = logical_set_storage._validate_scalar_column
     sizes: list[int] = []
 
-    def record_size(columns: list[pa.Array[Any]]) -> None:
-        sizes.append(len(columns[0]))
-        require_distinct(columns)
+    def record_size(storage: pa.LargeListArray[Any]) -> pa.LargeListArray[Any]:
+        sizes.append(len(storage.values))
+        return validate(storage)
 
-    monkeypatch.setattr(canonical_order, "_require_distinct", record_size)
+    monkeypatch.setattr(logical_set_storage, "_validate_scalar_column", record_size)
     converter = get_default_context().type_converter
     schema = {"s": set[Word]}
     converter.ensure_types_registered_for_schemas(Schema(schema))
@@ -1072,3 +1070,111 @@ def test_scalar_logical_sets_validate_once_per_column(
     table = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
     assert table["s"].to_pylist() == [["a", "z"]] * 8
     assert sizes == [16]
+
+
+@dataclasses.dataclass
+class PointSetWrapper:
+    """A user class nesting a logical set inside an ordered list column."""
+
+    entries: set[ExactPoint]
+
+
+def test_wrapped_struct_sets_share_one_sort(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch an array of wrapper structs without changing list positions."""
+    original_sort = pc.sort_indices
+    sort_sizes: list[int] = []
+
+    def record_size(values: Any, *args: Any, **kwargs: Any) -> Any:
+        sort_sizes.append(len(values))
+        return original_sort(values, *args, **kwargs)
+
+    monkeypatch.setattr(pc, "sort_indices", record_size)
+    converter = get_default_context().type_converter
+    schema = {"s": list[PointSetWrapper]}
+    values = [
+        PointSetWrapper({ExactPoint(i + 10, "z"), ExactPoint(i + 2, "a")})
+        for i in range(32)
+    ] + [PointSetWrapper(set())]
+    result = converter.python_dicts_to_arrow_table(
+        [{"s": values}], python_schema=schema
+    )
+    assert sort_sizes == [64]
+    assert result["s"].to_pylist() == [
+        [
+            {"entries": [{"a": i + 2, "b": "a"}, {"a": i + 10, "b": "z"}]}
+            for i in range(32)
+        ]
+        + [{"entries": []}]
+    ]
+
+
+def test_plain_columns_use_native_converters() -> None:
+    """Keep built-in sets and plain values out of the logical-set implementation."""
+    from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
+
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    schema = {
+        "path": set[Path],
+        "mapping": dict[int, int],
+        "items": list[int],
+        "binary": bytes,
+        "scalar": int,
+    }
+    converter.ensure_types_registered_for_schemas(Schema(schema))
+    writer = SemanticSchemaConverter(converter, schema)
+    rows = [
+        {
+            "path": {Path("/b")},
+            "mapping": {},
+            "items": [2],
+            "binary": b"b",
+            "scalar": 7,
+        },
+        {"path": set(), "mapping": {1: 2}, "items": [], "binary": b"a", "scalar": 2},
+    ]
+    entered: set[str] = set()
+
+    def record_call(frame: Any, event: str, _arg: Any) -> None:
+        if event == "call":
+            code = frame.f_code
+            if code.co_filename.endswith("/logical_set_storage.py") or code.co_name in {
+                "_encode_elements",
+                "_native_sort",
+                "table_from_storage",
+            }:
+                entered.add(code.co_name)
+
+    previous = sys.getprofile()
+    sys.setprofile(record_call)
+    try:
+        result = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
+        precomputed = writer.python_dicts_to_arrow_table(rows)
+    finally:
+        sys.setprofile(previous)
+
+    assert result["path"].to_pylist() == [["/b"], []]
+    assert result.equals(precomputed)
+    assert entered == set()
+
+
+@pytest.mark.usefixtures("registered_types")
+def test_short_scalar_sets_validate_without_grouping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One- and two-item sets use column-wide adjacency with row boundaries."""
+    from orcapod.semantic_types import logical_set_storage
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Never:
+        pytest.fail("small custom scalar sets entered Arrow grouping")
+
+    monkeypatch.setattr(logical_set_storage, "_require_distinct", unexpected)
+    converter = get_default_context().type_converter
+    schema = {"s": set[Word]}
+    rows = [{"s": {Word("z"), Word("A")}}, {"s": {Word("Z")}}, {"s": set()}]
+    result = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
+    assert result["s"].to_pylist() == [["a", "z"], ["z"], []]
+
+    rows[1]["s"] = {Word("Z"), Word("z")}
+    with pytest.raises(CanonicalOrderError, match=r"Column 's': duplicate"):
+        converter.python_dicts_to_arrow_table(rows, python_schema=schema)
