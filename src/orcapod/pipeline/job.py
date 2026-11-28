@@ -6,7 +6,7 @@ import contextlib
 import enum
 import logging
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -46,7 +46,7 @@ from orcapod.pipeline.run_summary import (
     warn_row_failures,
 )
 from orcapod.protocols import core_protocols as cp
-from orcapod.databases.utils import as_table_committing
+from orcapod.databases.utils import as_table_committing, sql_table_identifier
 from orcapod.types import NodeConfig
 from orcapod.utils.database_errors import (
     commit_best_effort,
@@ -57,6 +57,7 @@ from orcapod.utils.database_errors import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from orcapod.core.database_writes import WriteDatabase
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import Pipeline
@@ -65,6 +66,58 @@ if TYPE_CHECKING:
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 logger = logging.getLogger(__name__)
+
+
+def _backend(database: WriteDatabase) -> WriteDatabase:
+    """Unwrap library views that forward operations to a backend."""
+    while isinstance(database, orcapod.databases.ExtensionAwareDatabase):
+        database = database._db  # pyright: ignore[reportPrivateUsage]
+    return database
+
+
+def _shared_queue(database: WriteDatabase) -> object | None:
+    """Use the shared queue as the identity of a built-in store and its views."""
+    backend = _backend(database)
+    return getattr(backend, "_pending_commits", None)
+
+
+def _all_records_durable(
+    database: WriteDatabase, path: tuple[str, ...], ids: Sequence[bytes]
+) -> bool:
+    """Check committed IDs separately from buffered retries and duplicate upserts."""
+    backend = _backend(database)
+    unique_ids = set(ids)
+    if isinstance(backend, orcapod.databases.DeltaTableDatabase):
+        return unique_ids.issubset(backend._stored_ids(path))  # pyright: ignore[reportPrivateUsage]
+    if isinstance(backend, orcapod.databases.InMemoryArrowDatabase):
+        key = backend._get_record_key(path)  # pyright: ignore[reportPrivateUsage]
+        return unique_ids.issubset(backend._committed_id_index(key))  # pyright: ignore[reportPrivateUsage]
+    if isinstance(backend, orcapod.databases.ConnectorArrowDatabase):
+        key = backend._get_record_key(path)  # pyright: ignore[reportPrivateUsage]
+        schema = backend._schema_from_record_key(key)  # pyright: ignore[reportPrivateUsage]
+        full_path = backend.base_path + path
+        name = backend._path_to_table_name(full_path)  # pyright: ignore[reportPrivateUsage]
+        table = backend._find_committed_table(  # pyright: ignore[reportPrivateUsage]
+            name, full_path, schema=schema
+        )
+        if table is None:
+            return False
+        schema, name = table
+        column = backend.RECORD_ID_COLUMN
+        batches = backend._connector.iter_batches(  # pyright: ignore[reportPrivateUsage]
+            f'SELECT "{column}" FROM {sql_table_identifier(name, schema)}'
+        )
+        for batch in batches:
+            unique_ids.difference_update(cast("list[bytes]", batch[column].to_pylist()))
+            if not unique_ids:
+                return True
+        return False
+    rows = database.get_records_by_ids(path, unique_ids)
+    return (
+        rows is not None
+        and rows.num_rows >= len(unique_ids)
+        and all(database.pending_result(path, row) is None for row in unique_ids)
+    )
 
 
 class _Unchanged(enum.Enum):
@@ -1441,7 +1494,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             plan=plan,
             unchecked_sources=unchecked,
             writes=DatabaseWrites(
-                (pipeline_db, result_db, *self._node_database_views, self._database)
+                (pipeline_db, result_db, *self._node_database_views, self._database),
+                shared_queue=_shared_queue,
+                all_durable=_all_records_durable,
             ),
         )
 
@@ -1505,14 +1560,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, prepared: _PreparedRun
     ) -> "dict[int, ArrowDatabaseProtocol]":
         """Include unfinished whole flushes of attachments with function table writes."""
-        additional = self._retry_function_flushes | prepared.writes.databases()
-        self._retry_function_flushes.update(prepared.writes.function_databases())
+        # Job nodes supply the full database protocol at all the tracked write sites.
+        current = cast("dict[int, ArrowDatabaseProtocol]", prepared.writes.databases())
+        function = cast(
+            "dict[int, ArrowDatabaseProtocol]", prepared.writes.function_databases()
+        )
+        additional = self._retry_function_flushes | current
+        self._retry_function_flushes.update(function)
         return additional
 
     def _flush_attachment(self, queue: int, database: "ArrowDatabaseProtocol") -> None:
         """Flush the attachment, retiring any retry once the flush succeeds."""
         database.flush()
-        self._retry_function_flushes.pop(queue, None)
+        _ = self._retry_function_flushes.pop(queue, None)
 
     def _finish_run(
         self,
