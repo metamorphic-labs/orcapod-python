@@ -12,8 +12,9 @@ returned `{'a': 2}` and a function pod reading the column received a dict that h
 lost an entry. An explicit storage type can also cause distinct Python keys to store as one key.
 
 **Fix:** Both refusals (developer, November 28, 2026). Which Arrow type is a dict has one
-definition, `UniversalTypeConverter.dict_entry_fields`. Sources check dict-shaped
-columns at the table-to-stream boundary (`source_stream`). That covers eager tables,
+definition for bare Arrow types, `UniversalTypeConverter.dict_entry_fields`. Sources
+follow declared logical types through native containers and user-class fields and check
+dicts at the table-to-stream boundary (`source_stream`). That covers eager tables,
 polling and SpiralDB batches, and cached or derived rows. The check uses Arrow values
 when storage equality matches Python equality, and decoded keys otherwise. The Python
 dict reader also refuses repeats on raw streams. Both raise `RepeatedDictKeyError`

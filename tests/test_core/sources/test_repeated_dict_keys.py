@@ -1,7 +1,7 @@
 """A stored dict with a repeated key is refused, at the source and when read (ITL-907).
 
 Developer decision, November 28, 2026: both refusals. A ``dict[K, V]`` column is stored as
-a list of key/value structs, and to Orcapod every list of ``struct<key, value>`` IS a dict
+a list of key/value structs, and to Orcapod a bare list of ``struct<key, value>`` is a dict
 (the type converter's one definition, ``dict_entry_fields``). A table built outside Orcapod
 can hold a cell with a repeated key; ``as_dict()`` used to return a dict that had silently
 lost an entry while the table and its hash held both.
@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import math
 import warnings
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -49,7 +50,10 @@ from orcapod.errors import (
     RepeatedDictKeyError,
     UnrecordedTableSchemaWarning,
 )
+from orcapod.logical_types import make_arrow_extension_type, make_polars_extension_type
+from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.operators import SelectDataColumns
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.types import CacheMode, Cursor, PollingConfig
 from tests.test_databases import fake_spiral_sdk
 
@@ -246,6 +250,168 @@ def test_a_source_refuses_a_repeated_key_at_every_depth(kind: str) -> None:
     with pytest.raises(RepeatedDictKeyError) as info:
         _source(_table(cells, dict_type=arrow_type))
     _refused(info, "d", key)
+
+
+@dataclass(frozen=True)
+class Measurement:
+    key: str
+    value: int
+
+
+@dataclass
+class Measurements:
+    events: list[Measurement]
+
+
+_MEASUREMENTS = [Measurement("sensor", 4), Measurement("sensor", 5)]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "events"),
+    [
+        (list[Measurement], _MEASUREMENTS),
+        (set[Measurement], set(_MEASUREMENTS)),
+        (list[list[Measurement]], [_MEASUREMENTS]),
+        (Measurements, Measurements(_MEASUREMENTS)),
+    ],
+    ids=["list", "set", "nested", "field"],
+)
+def test_native_containers_keep_key_value_dataclasses(
+    annotation: Any, events: Any
+) -> None:
+    source = DictSource(
+        [{"a": "batch", "d": events}],
+        tag_columns=["a"],
+        tag_only_columns=True,
+        data_schema={"a": str, "d": annotation},
+    )
+    assert next(source.iter_data())[1].as_dict()["d"] == events
+
+
+@dataclass
+class OrderedSamples:
+    entries: list[dict[str, Any]]
+
+
+class LogicalOrderedSamples(BaseLogicalType):
+    """An opaque type that reads key/value pairs as an ordered sequence."""
+
+    logical_type_name = "test.itl907.ordered_samples"
+    python_type = OrderedSamples
+    _arrow_type = make_arrow_extension_type(logical_type_name, DICT, b"v1")
+    _polars_type = make_polars_extension_type(logical_type_name, DICT, "v1")
+
+    def get_arrow_extension_type(self) -> pa.ExtensionType:
+        """Return the Arrow type of the stored pairs."""
+        return self._arrow_type()  # pyright: ignore[reportCallIssue]  # Generated class takes no arguments.
+
+    def get_polars_extension_type(self):
+        """Return the Polars type of the stored pairs."""
+        return self._polars_type()  # pyright: ignore[reportCallIssue]  # Generated class takes no arguments.
+
+    def python_to_storage(self, value: OrderedSamples, converter: Any) -> Any:
+        """Store the entries in their original order."""
+        return value.entries
+
+    def storage_to_python(self, storage_value: Any, converter: Any) -> OrderedSamples:
+        """Reconstruct the ordered entries."""
+        return OrderedSamples(storage_value)
+
+
+@dataclass
+class SampleGroup:
+    events: list[OrderedSamples]
+
+
+@pytest.fixture(scope="module")
+def ordered_samples_type() -> None:
+    """Register an opaque logical type in the converter used to read data rows."""
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(LogicalOrderedSamples())
+
+
+@pytest.mark.usefixtures("ordered_samples_type")
+@pytest.mark.parametrize(
+    ("annotation", "wrap"),
+    [
+        (list[OrderedSamples], lambda samples: [samples]),
+        (list[list[OrderedSamples]], lambda samples: [[samples]]),
+        (SampleGroup, lambda samples: SampleGroup([samples])),
+    ],
+    ids=["list", "nested", "field"],
+)
+def test_native_containers_respect_opaque_element_types(
+    annotation: Any, wrap: Any
+) -> None:
+    events = wrap(OrderedSamples(_entries("sensor", "sensor")))
+    source = DictSource(
+        [{"a": "batch", "d": events}],
+        tag_columns=["a"],
+        tag_only_columns=True,
+        data_schema={"a": str, "d": annotation},
+    )
+    assert next(source.iter_data())[1].as_dict()["d"] == events
+
+
+@dataclass(frozen=True)
+class DictAtKey:
+    key: dict[str, int] = field(hash=False)
+    value: int
+
+
+@dataclass(frozen=True)
+class DictAtValue:
+    key: int
+    value: dict[str, int] = field(hash=False)
+
+
+@dataclass(frozen=True)
+class DictAtOtherField:
+    identifier: int
+    readings: dict[str, int] = field(hash=False)
+
+
+@pytest.mark.parametrize(
+    ("record_type", "dict_field", "scalar_field"),
+    [
+        (DictAtKey, "key", "value"),
+        (DictAtValue, "value", "key"),
+        (DictAtOtherField, "readings", "identifier"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("wrap_type", "wrap_storage"),
+    [
+        (lambda record_type: record_type, lambda record: record),
+        (lambda record_type: list[record_type], lambda record: [record]),
+        (lambda record_type: set[record_type], lambda record: [record]),
+        (lambda record_type: list[list[record_type]], lambda record: [[record]]),
+    ],
+    ids=["direct", "list", "set", "nested"],
+)
+def test_a_source_refuses_repeated_dict_keys_inside_user_class_fields(
+    record_type: type,
+    dict_field: str,
+    scalar_field: str,
+    wrap_type: Any,
+    wrap_storage: Any,
+) -> None:
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    annotation = wrap_type(record_type)
+    converter.register_python_class(annotation)
+    arrow_type = converter.python_type_to_arrow_type(annotation)
+    assert isinstance(arrow_type, pa.ExtensionType)
+    cell = wrap_storage({dict_field: _entries("sensor", "sensor"), scalar_field: 1})
+    column = pa.ExtensionArray.from_storage(
+        arrow_type, pa.array([cell], type=arrow_type.storage_type)
+    )
+    table = pa.table({"a": ["batch"], "b": [1], "d": column})
+    table.validate(full=True)
+    with pytest.raises(RepeatedDictKeyError) as info:
+        _source(table)
+    _refused(info, "d", "sensor")
 
 
 def test_a_repeat_must_be_inside_one_cell() -> None:

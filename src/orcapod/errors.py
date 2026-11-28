@@ -21,7 +21,7 @@ class RowIdentifierError(InputValidationError, ValueError):
 class RepeatedDictKeyError(InputValidationError, ValueError):
     """A stored dict holds one key more than once (ITL-907).
 
-    To Orcapod a list of key/value structs is a ``dict[K, V]``, and a dict holds each
+    To Orcapod a bare list of key/value structs is a ``dict[K, V]``, and a dict holds each
     key once. A table built outside Orcapod can hold a cell with a repeated key;
     reading it as a Python ``dict`` would silently drop an entry. A source refuses
     such a column when it is built, and the read of such a cell as a ``dict`` raises.
@@ -48,7 +48,7 @@ class RepeatedDictKeyError(InputValidationError, ValueError):
         where = "" if column is None else f"Column {column!r}: "
         super().__init__(
             f"{where}a stored dict holds the key {key!r} more than once. To Orcapod "
-            f"a list of key/value structs is a dict (dict[K, V]) and a dict holds "
+            f"a bare list of key/value structs is a dict (dict[K, V]) and a dict holds "
             f"each key once: read as a dict it would lose an entry. Remove the "
             f"repeated entries before the table is given to Orcapod, or, if the "
             f"column is meant as a list of pairs, rename the struct's fields "

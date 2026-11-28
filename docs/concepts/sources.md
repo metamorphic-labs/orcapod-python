@@ -218,16 +218,17 @@ categorical column) is not a dictionary column: it is a library value, stored an
 (see [Arrays and other library values](arrays.md)), and is accepted. Supporting
 dictionary-encoded columns themselves is future work (ITL-1277).
 
-### A list of key/value structs is a dict
+### A bare list of key/value structs is a dict
 
 A `dict[K, V]` column is stored as a list of structs with the two fields `key` and `value`,
-and Orcapod reads every Arrow column of that shape (a list, large list or fixed-size list of
-`struct<key, value>`, the fields in either order) as a `dict[K, V]`: nothing else marks a dict,
-so a list of key/value structs **is** a dict. A dict holds each key once. An Arrow table built
+and Orcapod reads a bare Arrow list of that shape (a list, large list or fixed-size list of
+`struct<key, value>`, the fields in either order) as a `dict[K, V]`. Native lists and
+sets of dataclasses follow their element's declared type, including classes with fields
+named `key` and `value`. A dict holds each key once. An Arrow table built
 outside Orcapod can hold a cell with one key twice; read as a Python `dict` it would lose an
 entry. A source refuses such a column before presenting its rows, with
 `RepeatedDictKeyError` (an `InputValidationError`) naming the column and key. It checks
-dicts nested in lists, dict values and structs as well. Polling and SpiralDB sources
+dicts nested in lists, sets, dict values, structs and user-class fields. Polling and SpiralDB sources
 check each batch. Cached and derived sources also check the stored rows they present.
 
 Two keys are repeated when a Python `dict` would keep one of them. For example, `0.0`

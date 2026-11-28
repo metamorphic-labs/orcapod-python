@@ -1,10 +1,10 @@
 """A source refuses a stored dict that repeats a key (ITL-907).
 
-A ``dict[K, V]`` column is stored as a list of key/value structs, and to Orcapod every
-such list is a dict: which Arrow type that is has one definition, the type converter's
-``dict_entry_fields``. A table built outside Orcapod can hold a cell with one key twice;
-read as a Python ``dict`` it would lose an entry. Source streams scan only columns
-whose types contain a dict, including dicts nested inside other values.
+A ``dict[K, V]`` column is stored as a bare list of key/value structs, as recognized by
+the type converter's ``dict_entry_fields``. A table built outside Orcapod can hold a
+cell with one key twice; read as a Python ``dict`` it would lose an entry. Source
+streams scan only columns whose types contain a dict, including dicts nested
+inside other values.
 
 The scan compares scalar keys with matching Arrow and Python equality in Polars.
 Other keys are decoded with the same converter used to read the dict, so distinct
@@ -31,9 +31,8 @@ if TYPE_CHECKING:
 def holds_dict_type(arrow_type: pa.DataType, converter: TypeConverterProtocol) -> bool:
     """Return whether a column's type is, or holds at any depth, a dict type.
 
-    Decided from the type alone. A logical type is looked into only when the converter
-    reads its storage as plain values (``reads_storage_as_values``: a user class, a
-    native container).
+    Decided from the type alone, following the declared children of native containers
+    and user classes.
 
     Args:
         arrow_type: The Arrow type of a column, or of a part of one.
@@ -42,22 +41,26 @@ def holds_dict_type(arrow_type: pa.DataType, converter: TypeConverterProtocol) -
     Returns:
         True when a value of the type can hold a dict.
     """
-    if isinstance(arrow_type, pa.BaseExtensionType):
-        if not converter.reads_storage_as_values(arrow_type):
-            return False
-        return holds_dict_type(arrow_type.storage_type, converter)
     if converter.dict_entry_fields(arrow_type) is not None:
         return True
+    return any(
+        holds_dict_type(field.type, converter)
+        for field in _storage_fields(arrow_type, converter)
+    )
+
+
+def _storage_fields(
+    arrow_type: pa.DataType, converter: TypeConverterProtocol
+) -> tuple[pa.Field[Any], ...]:
+    """Return the fields read individually, preserving nested logical types."""
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        return converter.logical_storage_fields(arrow_type)
     if arrow_keys.is_list_kind(arrow_type):
         lists = cast("pa.LargeListType[Any]", arrow_type)
-        return holds_dict_type(lists.value_type, converter)
+        return (lists.value_field,)
     if pa.types.is_struct(arrow_type):
-        struct = cast("pa.StructType", arrow_type)
-        return any(
-            holds_dict_type(struct.field(index).type, converter)
-            for index in range(struct.num_fields)
-        )
-    return False
+        return tuple(cast("pa.StructType", arrow_type))
+    return ()
 
 
 def refuse_repeated_dict_keys(
@@ -76,27 +79,34 @@ def refuse_repeated_dict_keys(
         RepeatedDictKeyError: If a dict, at any depth, repeats a key. It holds the key.
     """
     for chunk in column.chunks:
-        _scan(chunk, converter)
+        _scan(chunk, column.type, converter)
 
 
-def _scan(array: pa.Array[Any], converter: TypeConverterProtocol) -> None:
+def _scan(
+    array: pa.Array[Any], arrow_type: pa.DataType, converter: TypeConverterProtocol
+) -> None:
     """Check every dict in ``array``, at every depth, for a repeated key."""
-    if len(array) == 0 or not holds_dict_type(array.type, converter):
+    if len(array) == 0:
         return
-    if isinstance(array, pa.ExtensionArray):
-        _scan(array.storage, converter)
-        return
-    arrow_type = array.type
     if converter.dict_entry_fields(arrow_type) is not None:
         _check_dicts(cast("pa.LargeListArray[Any]", array), converter)
         return
-    if arrow_keys.is_list_kind(arrow_type):
+    fields = _storage_fields(arrow_type, converter)
+    if not any(holds_dict_type(field.type, converter) for field in fields):
+        return
+    if isinstance(array, pa.ExtensionArray):
+        array = array.storage
+    if arrow_keys.is_list_kind(array.type):
         # ``flatten`` leaves out what a null list or a slice does not hold.
-        _scan(cast("pa.LargeListArray[Any]", array).flatten(), converter)
+        _scan(
+            cast("pa.LargeListArray[Any]", array).flatten(), fields[0].type, converter
+        )
         return
     # A struct: each child with the struct's own nulls, so a null struct holds nothing.
-    for child in cast("pa.StructArray", array).flatten():
-        _scan(child, converter)
+    for child, field in zip(
+        cast("pa.StructArray", array).flatten(), fields, strict=True
+    ):
+        _scan(child, field.type, converter)
 
 
 def _check_dicts(
@@ -123,7 +133,7 @@ def _check_dicts(
                 raise RepeatedDictKeyError(to_python(keys[found].as_py()))
         else:
             _refuse_repeat_in_python(cells, keys, to_python)
-    _scan(flat[value_field.name], converter)
+    _scan(flat[value_field.name], value_field.type, converter)
 
 
 def _stored_equality_is_python_equality(key_type: pa.DataType) -> bool:

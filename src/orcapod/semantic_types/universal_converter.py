@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timezone
 
 # Handle generic types
-from typing import TYPE_CHECKING, Any, TypedDict, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypedDict, cast, get_args, get_origin
 
 import pyarrow as pa
 
@@ -2113,11 +2113,10 @@ class UniversalTypeConverter:
     ) -> tuple[pa.Field[Any], pa.Field[Any]] | None:
         """Return the key and value fields of a dict type, or ``None`` for any other type.
 
-        The one definition of which Arrow type Orcapod reads as a ``dict[K, V]``: a
-        list, large list or fixed-size list whose element is a struct with exactly the
-        two fields ``key`` and ``value``, in either order. No marker tells such a list
-        from a dict: a list of key/value structs IS a dict (ITL-907). An Arrow map is
-        not one (no ``dict`` is stored as a map).
+        A bare list, large list or fixed-size list whose element is a struct with
+        exactly the two fields ``key`` and ``value``, in either order, is the stored
+        form of a ``dict[K, V]`` (ITL-907). A logical type defines how its own
+        storage is read.
 
         Args:
             arrow_type: An Arrow type, not looked into: a type that only holds a dict
@@ -2141,19 +2140,21 @@ class UniversalTypeConverter:
         value_field = next(f for f in element_type if f.name == "value")
         return key_field, value_field
 
-    def reads_storage_as_values(self, arrow_type: pa.BaseExtensionType) -> bool:
-        """Return whether a logical type's stored value is read part by part.
+    def logical_storage_fields(
+        self, arrow_type: pa.BaseExtensionType
+    ) -> tuple[pa.Field[Any], ...]:
+        """Return the logical types of a native container's or user class's children.
 
-        True for a user class (its storage struct's fields) and a native container
-        (``list[T]`` / ``set[T]`` of a logical type: its elements), whose parts this
-        converter reads by their own Arrow types, so a dict type inside the storage
-        is read as a dict. Any other logical type decodes its storage its own way.
+        Arrow storage omits the nested extensions. Recover them from the same
+        registered types the reader uses, keeping the stored Arrow types for bare
+        children. A logical type that decodes its own storage exposes no children.
 
         Args:
             arrow_type: The Arrow extension type of a column.
 
         Returns:
-            True when a dict type inside the storage type is read as a dict.
+            Storage fields in Arrow order with their logical types restored, or the
+            empty tuple for an opaque or unregistered logical type.
         """
         from orcapod.logical_types.list_logical_type_factory import ListLogicalType
         from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
@@ -2161,7 +2162,24 @@ class UniversalTypeConverter:
         logical_type = self.get_logical_type_by_arrow_extension_name(
             arrow_type.extension_name
         )
-        return isinstance(logical_type, (UserClassLogicalType, ListLogicalType))
+        if isinstance(logical_type, ListLogicalType):
+            storage = cast("pa.LargeListType[Any]", arrow_type.storage_type)
+            field = storage.value_field
+            element = logical_type.element_logical_type
+            if element is not None:
+                field = field.with_type(element.get_arrow_extension_type())
+            return (field,)
+        if isinstance(logical_type, UserClassLogicalType):
+            annotations = dict(logical_type.field_annotations)
+            storage = cast("pa.StructType", arrow_type.storage_type)
+            fields = []
+            for field in storage:
+                declared = self.python_type_to_arrow_type(annotations[field.name])
+                if isinstance(declared, pa.BaseExtensionType):
+                    field = field.with_type(declared)
+                fields.append(field)
+            return tuple(fields)
+        return ()
 
     def _is_user_class_extension(self, extension_name: str) -> bool:
         """Whether *extension_name* is the logical type of a user class (ITL-1144).
