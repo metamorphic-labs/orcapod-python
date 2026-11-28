@@ -568,58 +568,69 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
-def _connector_owner_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
-    """Ask the connector to clean a config retained by one of its wrappers."""
+def _warn_unknown_resave_block(block: str) -> None:
+    """Name the retained block without logging its type or values."""
+    logger.warning("Saving unknown %s block unchanged. It may hold credentials.", block)
+
+
+def _owned_config_for_resave(
+    config: dict[str, Any], owner: type | None, block: str
+) -> dict[str, Any]:
+    """Apply the owning class's policy or warn when no owner is available."""
+    if owner is None:
+        _warn_unknown_resave_block(block)
+        return config
+    redact = getattr(owner, "config_for_resave", None)
+    return config if redact is None else redact(config)
+
+
+def connector_owner_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+    """Apply the connector's save policy to the block embedded by a wrapper."""
     from orcapod.databases.postgresql_connector import PostgreSQLConnector
 
     connector = config.get("connector")
-    if isinstance(connector, dict) and connector.get("connector_type") == "postgresql":
-        return {
-            **config,
-            "connector": PostgreSQLConnector.config_for_resave(
-                cast("dict[str, Any]", connector)
-            ),
-        }
+    if not isinstance(connector, dict):
+        return config
+    connector = cast("dict[str, Any]", connector)
+    kind = connector.get("connector_type")
+    if kind == "postgresql":
+        return {**config, "connector": PostgreSQLConnector.config_for_resave(connector)}
+    if kind not in _CONNECTOR_KINDS:
+        _warn_unknown_resave_block("connector")
     return config
 
 
-def database_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+def database_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
     """Apply the database's save policy to a retained legacy config."""
-    from orcapod.databases.connector_arrow_database import CONNECTOR_DATABASE_TYPE
-    from orcapod.databases.delta_lake_databases import DeltaTableDatabase
+    from orcapod.databases.connector_arrow_database import (
+        CONNECTOR_DATABASE_TYPE,
+        ConnectorArrowDatabase,
+    )
 
-    if config.get("type") == "delta_table":
-        return DeltaTableDatabase.config_for_resave(config)
-    if config.get("type") == CONNECTOR_DATABASE_TYPE:
-        return _connector_owner_config_for_resave(config)
-    return config
+    kind = config.get("type")
+    if kind == "scoped":
+        return config  # A registry reference and path, with no storage settings.
+    owner = DATABASE_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if owner is None and kind == CONNECTOR_DATABASE_TYPE:
+        # The connector is supplied by the caller rather than reconstructed.
+        owner = ConnectorArrowDatabase
+    return _owned_config_for_resave(config, owner, block)
 
 
-def _source_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
-    """Apply the wrapped storage's save policy to a retained legacy source config."""
-    from orcapod.core.sources.cached_source import CachedSource
+def source_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
+    """Apply the source's save policy to a retained legacy config."""
     from orcapod.core.sources.db_table_source import DBTableSource
-    from orcapod.core.sources.derived_source import DerivedSource
-    from orcapod.core.sources.postgresql_table_source import PostgreSQLTableSource
-    from orcapod.databases.postgresql_connector import PostgreSQLConnector
+    from orcapod.core.sources.polling_source import PollingSource
 
     kind = config.get("source_type")
-    if kind == PostgreSQLTableSource.SOURCE_KIND:
-        return PostgreSQLConnector.config_for_resave(config)
-    if kind == DBTableSource.SOURCE_KIND:
-        return _connector_owner_config_for_resave(config)
-    if kind in (CachedSource.SOURCE_KIND, DerivedSource.SOURCE_KIND):
-        config = dict(config)
-        for key in NESTED_SOURCE_CONFIG_KEYS:
-            nested = config.get(key)
-            if isinstance(nested, dict):
-                config[key] = _source_config_for_resave(cast("dict[str, Any]", nested))
-        cache_database = config.get("cache_database")
-        if kind == CachedSource.SOURCE_KIND and isinstance(cache_database, dict):
-            config["cache_database"] = database_config_for_resave(
-                cast("dict[str, Any]", cache_database)
-            )
-    return config
+    owner = SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if owner is None:
+        # These built-in source classes can save but cannot be rebuilt.
+        if kind == DBTableSource.SOURCE_KIND:
+            owner = DBTableSource
+        elif kind == PollingSource.SOURCE_KIND:
+            owner = PollingSource
+    return _owned_config_for_resave(config, owner, block)
 
 
 def resolve_operator_from_config(config: dict[str, Any]) -> Any:
@@ -901,7 +912,7 @@ def _source_proxy_from_config(
         tag_schema=tag_schema,
         data_schema=data_schema,
         expected_class_name=expected_class_name,
-        source_config=_source_config_for_resave(config),
+        source_config=config,
     )
 
 

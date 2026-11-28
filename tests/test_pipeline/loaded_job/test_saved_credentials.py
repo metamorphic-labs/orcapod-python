@@ -470,10 +470,12 @@ def test_legacy_delta_options_load_and_are_scrubbed_on_resave(
     assert getattr(loaded, slot) is None
     loaded.save(path)
     raw = path.read_text()
-    assert SECRET not in raw
-    assert json.loads(raw)["bindings"][slot]["storage_options"] == (
-        PUBLIC_OPTIONS | dict.fromkeys(PRIVATE_OPTIONS)
-    )
+    for secret in PRIVATE_OPTIONS.values():
+        assert secret not in raw
+    assert json.loads(raw)["bindings"][slot] == {
+        **data["bindings"][slot],
+        "storage_options": PUBLIC_OPTIONS | dict.fromkeys(PRIVATE_OPTIONS),
+    }
 
 
 def test_cached_source_fallback_scrubs_a_legacy_dsn(
@@ -496,6 +498,90 @@ def test_cached_source_fallback_scrubs_a_legacy_dsn(
     assert PASSWORD not in json.dumps(saved) + caplog.text
     assert SSL_PASSWORD not in json.dumps(saved) + caplog.text
     assert saved["inner_source"]["dsn"] == source.to_config()["dsn"]
+
+
+@pytest.mark.parametrize("wrapper", ["table", "generic", "derived", "cached", "delta"])
+def test_resaving_unresolved_legacy_source_omits_credentials(
+    tmp_path: Path, postgres: MagicMock, wrapper: str
+) -> None:
+    path = tmp_path / "legacy.json"
+    table = PostgreSQLTableSource(_dsn(), "records", tag_only_columns=True)
+    source: RootSource = table
+    if wrapper == "generic":
+        source = DBTableSource(
+            PostgreSQLConnector(_dsn()),
+            "records",
+            source_id="data",
+            tag_only_columns=True,
+        )
+    elif wrapper == "derived":
+        source = DerivedSource(table, tags_as_data={"t1": "copy"}, source_id="derived")
+    elif wrapper == "cached":
+        source = CachedSource(
+            table, cache_database=ConnectorArrowDatabase(PostgreSQLConnector(_dsn()))
+        )
+    elif wrapper == "delta":
+        source = CachedSource(
+            table,
+            cache_database=DeltaTableDatabase(
+                tmp_path / "cache", storage_options=PUBLIC_OPTIONS | PRIVATE_OPTIONS
+            ),
+        )
+    expected = _save(path, source)["sources"]
+    data = json.loads(path.read_text())
+    (legacy,) = data["bindings"]["sources"].values()
+    if wrapper == "generic":
+        legacy["connector"]["dsn"] = _dsn()
+    elif wrapper == "derived":
+        legacy["origin"]["dsn"] = _dsn()
+    elif wrapper in ("cached", "delta"):
+        legacy["inner_source"]["dsn"] = _dsn()
+        if wrapper == "cached":
+            legacy["cache_database"]["connector"]["dsn"] = _dsn()
+        else:
+            legacy["cache_database"]["storage_options"] = (
+                PUBLIC_OPTIONS | PRIVATE_OPTIONS
+            )
+    else:
+        legacy["dsn"] = _dsn()
+    _ = path.write_text(json.dumps(data))
+
+    if wrapper == "delta":
+        # The cache's former directory can no longer be opened.
+        (tmp_path / "cache").rmdir()
+        (tmp_path / "cache").touch()
+    postgres.side_effect = RuntimeError(PASSWORD)
+    loaded = PipelineJob.load(path)
+    assert set(loaded.unbound_sources) == set(expected)
+    target = tmp_path / "resaved.json"
+    loaded.save(target)
+    raw = target.read_text()
+    for secret in (*PRIVATE_OPTIONS.values(), PASSWORD, SSL_PASSWORD):
+        assert secret not in raw
+    assert json.loads(raw)["bindings"]["sources"] == expected
+
+
+@pytest.mark.parametrize("slot", ["database", "result_database"])
+def test_resaving_unknown_binding_warns_and_preserves_config(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, slot: str
+) -> None:
+    path = tmp_path / "job.json"
+    _ = _save(path, _arrow_source())
+    data = json.loads(path.read_text())
+    (name,) = data["bindings"]["sources"]
+    data["bindings"]["sources"][name]["source_type"] = "unavailable_plugin"
+    data["bindings"][slot] = {"type": "unavailable_plugin", "option": SECRET}
+    _ = path.write_text(json.dumps(data))
+    loaded = PipelineJob.load(path)
+    caplog.clear()
+    loaded.save(path)
+    bindings = json.loads(path.read_text())["bindings"]
+    assert bindings["sources"] == data["bindings"]["sources"]
+    assert bindings[slot] == data["bindings"][slot]
+    assert f"bindings.sources[{name!r}]" in caplog.text
+    assert f"bindings.{slot}" in caplog.text
+    assert caplog.text.count("may hold credentials") == 2
+    assert SECRET not in caplog.text
 
 
 @pytest.mark.parametrize("slots", [("a", "b"), ("b", "a")])

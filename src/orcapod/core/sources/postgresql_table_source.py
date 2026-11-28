@@ -279,6 +279,11 @@ class PostgreSQLTableSource(DBTableSource):
         return {**base, "dsn": connector["dsn"]}
 
     @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the connector's policy to the DSN stored directly on this source."""
+        return PostgreSQLConnector.config_for_resave(config)
+
+    @classmethod
     def from_config(
         cls, config: dict[str, Any], db_registry=None
     ) -> PostgreSQLTableSource:

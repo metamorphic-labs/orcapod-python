@@ -1051,10 +1051,9 @@ class PostgreSQLConnector:
 
     def to_config(self) -> dict[str, Any]:
         """Serialize libpq connection settings with secret parameters omitted."""
-        return {
-            "connector_type": "postgresql",
-            "dsn": self._dsn_for_save(self._dsn),
-        }
+        return self.config_for_resave(
+            {"connector_type": "postgresql", "dsn": self._dsn}
+        )
 
     @staticmethod
     def _dsn_for_save(dsn: str) -> str:

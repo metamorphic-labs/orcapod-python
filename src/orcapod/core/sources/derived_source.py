@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Collection, Mapping
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pyarrow as pa
 
@@ -383,6 +383,21 @@ class DerivedSource(RootSource):
             config["origin"] = origin_to_config(db_registry=db_registry)
         config.update(self._identity_config())
         return config
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the save policy of the retained origin."""
+        from orcapod.pipeline.serialization import source_config_for_resave
+
+        origin = config.get("origin")
+        if not isinstance(origin, dict):
+            return config
+        return {
+            **config,
+            "origin": source_config_for_resave(
+                cast("dict[str, Any]", origin), block="origin"
+            ),
+        }
 
     @classmethod
     def from_config(

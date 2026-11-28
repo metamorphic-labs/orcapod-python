@@ -1133,6 +1133,13 @@ class ConnectorArrowDatabase:
         }
 
     @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the save policy of the retained connector."""
+        from orcapod.pipeline.serialization import connector_owner_config_for_resave
+
+        return connector_owner_config_for_resave(config)
+
+    @classmethod
     def from_config(cls, config: dict[str, Any]) -> ConnectorArrowDatabase:
         """Refuse: a connector is not rebuilt from a saved configuration (ITL-1391).
 

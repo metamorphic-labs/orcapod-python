@@ -3787,8 +3787,8 @@ class DeltaTableDatabase:
             )
         return self.config_for_resave(config)
 
-    @staticmethod
-    def config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
         """Apply the storage-option policy to a config, even if it failed to rebuild."""
         if "storage_options" not in config:
             return config
