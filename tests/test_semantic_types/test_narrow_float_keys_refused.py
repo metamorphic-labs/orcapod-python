@@ -45,7 +45,7 @@ from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.list_logical_type_factory import ListLogicalType
-from orcapod.logical_types.protocols import TypeConverterProtocol
+from orcapod.logical_types.protocols import LogicalTypeProtocol, TypeConverterProtocol
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
@@ -78,7 +78,7 @@ def _make_logical_type(
     storage_type: pa.DataType,
     encode: Callable[[Any], Any],
     decode: Callable[[Any], Any],
-) -> BaseLogicalType:
+) -> LogicalTypeProtocol:
     """Build a custom logical type using the given storage conversions."""
     arrow_extension = cast(
         "Callable[[], pa.ExtensionType]", make_arrow_extension_type(name, storage_type)
@@ -117,7 +117,7 @@ class _Measurement:
     magnitude: float
 
 
-def _logical_measurement(name: str, storage_type: pa.DataType) -> BaseLogicalType:
+def _logical_measurement(name: str, storage_type: pa.DataType) -> LogicalTypeProtocol:
     """Represent a measurement by its magnitude in Arrow."""
     return _make_logical_type(
         name, _Measurement, storage_type, lambda value: value.magnitude, _Measurement
