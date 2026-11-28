@@ -56,8 +56,8 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(orcapod.__file__).resolve().parent
-# Compare against the merged main, which no longer requires xxhash (PR 629).
-BASE = "17fc28ebb8ddf789ed4e924f918f6d0be0b25fa3"
+# Compare against the merged main used to review the observer losses.
+BASE = "146fcbfabcec0905cf44475096f1e08c03165b61"
 PATHS = ("sync", "async", "run_async")
 SCENARIOS = (
     "success",
@@ -65,6 +65,8 @@ SCENARIOS = (
     "continue",
     "fail_fast",
     "loss",
+    "loss-frame-audit",
+    "loss-frame-audit-error",
     "row-and-loss",
     "custom",
     "composite",
@@ -220,7 +222,7 @@ class _ObserverStore:
             ["store.add_record", self.path, path, str(row.schema), values, flush]
         )
         if self.refuse:
-            raise OSError("observer store unavailable")
+            raise OSError("observer store unavailable\x1edetail")
 
 
 def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
@@ -229,7 +231,12 @@ def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
     custom = cast(
         "ExecutionObserverProtocol", cast("object", _Recorder(calls, "first"))
     )
-    loses_events = scenario in ("loss", "row-and-loss")
+    loses_events = scenario in (
+        "loss",
+        "loss-frame-audit",
+        "loss-frame-audit-error",
+        "row-and-loss",
+    )
     store = cast(
         "ArrowDatabaseProtocol",
         cast("object", _ObserverStore(calls, loses_events)),
@@ -270,6 +277,10 @@ def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
     outcome: list[object]
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        if scenario == "loss-frame-audit-error":
+            warnings.filterwarnings(
+                "error", message="Observer events were not recorded"
+            )
         try:
             if path == "run_async":
                 result = asyncio.run(run_async())
@@ -344,7 +355,7 @@ def _probe() -> None:
     records: dict[str, _RunRecord] = {}
     with patch("uuid.uuid4", return_value=fixed_uuid):
         for scenario in SCENARIOS:
-            audit_caller = scenario == "quiet-frame-audit"
+            audit_caller = "frame-audit" in scenario
             for arrangement in ARRANGEMENTS:
                 records[f"{path}/{scenario}/{arrangement.id}"] = _run_case(
                     path, scenario, arrangement
@@ -414,14 +425,28 @@ def test_run_behavior_matches_reviewed_main(tmp_path: Path, path: str) -> None:
         warnings_before = expected["warnings"]
         recorded = actual["warnings"]
         losses = actual["losses"]
-        if "/loss/" in case or "/row-and-loss/" in case:
+        scenario = case.split("/")[1]
+        if scenario in (
+            "loss",
+            "loss-frame-audit",
+            "loss-frame-audit-error",
+            "row-and-loss",
+        ):
             assert {kind: entry["count"] for kind, entry in losses.items()} == {
                 "status": 2,
                 "logging": 1,
             }
-            assert recorded[-1][1] == "ObserverEventsLostWarning"
-            assert recorded[:-1] == warnings_before
-            _ = recorded.pop()
+            if scenario == "loss-frame-audit-error":
+                assert actual["outcome"][0] == "raised"
+                error = actual["outcome"][1]
+                assert isinstance(error, list)
+                assert error[0] == "ObserverEventsLostWarning"
+                assert expected["outcome"] == ["returned", "RunSummary"]
+                actual["outcome"] = expected["outcome"]
+            else:
+                assert recorded and recorded[-1][1] == "ObserverEventsLostWarning"
+                assert recorded[:-1] == warnings_before
+                _ = recorded.pop()
         else:
             assert losses == {}
         actual["losses"] = {}

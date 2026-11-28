@@ -420,10 +420,11 @@ def _rows(n: int) -> str:
 
 
 def _first_line(text: str) -> str:
-    """The first line of ``text``, marked with ``...`` when more lines follow."""
-    lines = text.splitlines()
-    first = lines[0] if lines else ""
-    return f"{first} ..." if len(lines) > 1 else first
+    """The first LF- or CRLF-delimited line, marked if more text follows."""
+    first, newline, rest = text.partition("\n")
+    if newline:
+        first = first.removesuffix("\r")
+    return f"{first} ..." if rest else first
 
 
 def _error_line(error: BaseException | None) -> str:
@@ -466,7 +467,7 @@ def warn_row_failures(summary: RunSummary, caller: FrameType) -> None:
     warn_at_frame(summary.failures_message(), RowFailuresWarning, caller)
 
 
-def warn_lost_observer_events(summary: RunSummary, caller: FrameType) -> None:
+def warn_lost_observer_events(summary: RunSummary, caller: FrameType | None) -> None:
     """Issue the run's ``ObserverEventsLostWarning``, at the end of the run (ITL-1556).
 
     At the end and not at the first loss: the count and each kind's first error are
@@ -478,7 +479,8 @@ def warn_lost_observer_events(summary: RunSummary, caller: FrameType) -> None:
 
     Args:
         summary: The run's summary, with lost observer events.
-        caller: The frame that called ``run`` or awaited or resumed ``run_async``.
+        caller: The frame that called ``run`` or awaited or resumed ``run_async``,
+            or ``None`` when caller attribution is unavailable.
     """
     from orcapod.errors import ObserverEventsLostWarning
     from orcapod.utils.warning_utils import warn_at_frame
@@ -493,7 +495,12 @@ def warn_lost_observer_events(summary: RunSummary, caller: FrameType) -> None:
     )
     warning = ObserverEventsLostWarning(message)
     try:
-        warn_at_frame(warning, ObserverEventsLostWarning, caller)
+        if caller is None:
+            warnings.warn_explicit(
+                warning, ObserverEventsLostWarning, __file__, 1, module=__name__
+            )
+        else:
+            warn_at_frame(warning, ObserverEventsLostWarning, caller)
     except BaseException as error:
         # Python dispatches accepted warnings through _showwarnmsg. An error filter
         # raises the instance before that dispatch, even through forwarding wrappers.

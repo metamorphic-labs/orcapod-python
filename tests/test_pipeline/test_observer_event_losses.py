@@ -1116,16 +1116,18 @@ def test_observer_warning_filter_raises_through_forwarding_call(
     assert _rows(job) == EXPECTED_ROWS
 
 
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
 def test_observer_loss_displays_escape_control_bytes(
     arrangement: Arrangement,
     run_job: Callable[[PipelineJob, StatusObserver], RunSummary],
+    line_ending: str,
 ) -> None:
     """NUL, terminal escape sequences and other controls are shown as text."""
 
     class WriteError(OSError):
         @override
         def __str__(self) -> str:
-            return "bad bytes: \x00\x1b[2K\t\x7f\nsecond line"
+            return f"bad bytes: \x00\x1b[2K\t\x7f\x1edetail{line_ending}second line"
 
     job = _job(arrangement)
     with warnings.catch_warnings(record=True) as caught:
@@ -1136,8 +1138,8 @@ def test_observer_loss_displays_escape_control_bytes(
     notebook = summary._repr_html_()  # pyright: ignore[reportPrivateUsage]  # notebook display protocol
     assert notebook is not None
     for display in (repr(summary), notebook, str(warning.message)):
-        assert r"bad bytes: \x00\x1b[2K\x09\x7f ..." in display
-        assert all(control not in display for control in "\x00\x1b\t\x7f")
+        assert r"bad bytes: \x00\x1b[2K\x09\x7f\x1edetail ..." in display
+        assert all(control not in display for control in "\x00\x1b\t\x7f\x1e")
 
 
 def _run_with_non_ascii_caller(

@@ -147,10 +147,19 @@ def _with_counter(
     return CompositeObserver._for_run(observer, counter, losses)  # pyright: ignore[reportPrivateUsage, reportReturnType]  # forwards every hook; its **kwargs signatures do not match the protocol structurally
 
 
-def _warn_run_completion(summary: RunSummary, caller: FrameType) -> None:
+def _warn_run_completion(summary: RunSummary) -> None:
     """Issue both completion warnings, preserving interrupts and reporting errors."""
+    caller: FrameType | None
+    try:
+        caller = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # the frame that called, awaited or resumed the run
+    except Exception:
+        if not summary.ok:
+            raise
+        # A loss-only run still reports its losses if caller attribution is denied.
+        caller = None
+
     row_error: BaseException | None = None
-    if not summary.ok:
+    if not summary.ok and caller is not None:
         try:
             warn_row_failures(summary, caller)
         except BaseException as error:
@@ -1302,8 +1311,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             lost_observer_events=losses.by_kind(),
         )
         if not summary.ok or summary.lost_observer_events:
-            caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warnings are shown
-            _warn_run_completion(summary, caller)
+            _warn_run_completion(summary)
         return summary
 
     async def run_async(
@@ -1379,8 +1387,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             lost_observer_events=losses.by_kind(),
         )
         if not summary.ok or summary.lost_observer_events:
-            caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]  # the coroutine's awaiting or resuming frame
-            _warn_run_completion(summary, caller)
+            _warn_run_completion(summary)
         return summary
 
     def _prepare_run(
