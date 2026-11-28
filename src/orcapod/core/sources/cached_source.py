@@ -445,7 +445,9 @@ class CachedSource(RootSource):
         """Whether the wrapped source can use a preview of an inner cache's rows."""
         from orcapod.core.sources.derived_source import DerivedSource
         from orcapod.core.sources.source_proxy import SourceProxy
+        from orcapod.pipeline.source_consistency import require_live_source_bindings
 
+        require_live_source_bindings((self,))
         source: RootSource | SourceProtocol | None = self._source
         while True:
             if isinstance(source, SourceProxy):
@@ -747,6 +749,7 @@ class CachedSource(RootSource):
         Raises:
             CachedSourceIdMismatchError: If the cache holds rows of another source id.
             CachedSourceChangedRowError: If the cache holds a conflicting record id.
+            SourceSpecMismatchError: If the wrapped source reads through a cycle.
         """
         if not isinstance(self._source, RootSource):
             return False

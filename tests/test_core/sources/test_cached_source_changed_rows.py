@@ -10,7 +10,10 @@ column no read presents and no hash covers.
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 import time
+import textwrap
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +44,45 @@ Row = tuple[str, int, float, int]
 """One reading: subject, session, value, count."""
 
 ROWS: list[Row] = [("s1", 1, 1.0, 10), ("s1", 2, 2.0, 20), ("s2", 1, 3.0, 30)]
+
+
+def test_cached_source_freshness_refuses_a_circular_proxy() -> None:
+    # Bound the whole probe so an infinite freshness traversal fails the test.
+    script = textwrap.dedent("""\
+        import pyarrow as pa
+        import pytest
+
+        from orcapod.core.sources import SourceProxy
+        from orcapod.databases import InMemoryArrowDatabase
+        from orcapod.errors import SourceSpecMismatchError
+        from orcapod.sources import ArrowTableSource
+
+        source = ArrowTableSource(
+            pa.table({"id": [1], "value": [10]}),
+            source_id="input",
+            record_id_columns="id",
+            tag_columns="id",
+            tag_only_columns=True,
+        )
+        for via_cache in (False, True):
+            proxy = SourceProxy(
+                source.source_id,
+                source.content_hash().to_string(),
+                source.pipeline_hash().to_string(),
+                *source.output_schema(),
+            )
+            cache = proxy.cached(InMemoryArrowDatabase())
+            proxy.bind(cache if via_cache else proxy)
+            for operation in (cache.as_table, cache.check_for_new_data):
+                with pytest.raises(SourceSpecMismatchError, match=r"cycle.*ITL-1559"):
+                    operation()
+
+            proxy.bind(source)
+            assert cache.check_for_new_data()
+            assert cache.as_table().num_rows == 1
+        """)
+    _ = subprocess.run([sys.executable, "-c", script], check=True, timeout=20)
+
 
 # Two arrangements of one dataset: the order of the file's columns, of the declared
 # tags and of the key columns.

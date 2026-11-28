@@ -1545,14 +1545,14 @@ data. The rules:
   position (a reorder or a middle insert of a positional source is refused; an append is
   not). It is a decided rule, not a stopgap. A cache table that already holds two
   contents for one record id (two writers that both passed the check and both wrote, or
-  a table written by hand) is refused, with the same error, whenever it is read
+  a table written by hand) is refused on read, with the same error, when the stored
+  schema identifies the generated record-id column
   (developer, November 28, 2026: "(b) for now"; `_require_one_content_per_record_id`,
   called by every read of the cache's rows, by the delivery check, by the freshness
-  check and by `head()` when it holds no rows): a cached source never presents two rows
-  for one record id. The same row stored twice (one record id, one `_record_hash`) is
-  not a conflict. A source object that holds rows it already read shows them without
+  check and by `head()` when it holds no rows). A conflict requires different hashes
+  for one record id. A source object that holds rows it already read shows them without
   reading the cache again, on a full read and on `head()` alike. The two-writer race
-  itself stays open (both can still write; the next read refuses). Resolving the case by
+  itself stays open (both can still write). Resolving the case by
   time or another tie-breaker instead of refusing is ITL-1592; never add it here. Tests
   build the state with `tests/test_core/sources/cache_versions.write_outside_the_rule`.
   A store says what a read gives after an append through

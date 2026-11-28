@@ -463,6 +463,7 @@ class DerivedSource(RootSource):
         """Return the derived field's exact name, if the derivation generates one."""
         if self._tags_as_data is None:
             return None
+        self._require_origin_bindings()
         return self._columns_stream(self._tags_as_data).generated_record_id_column
 
     def _columns_stream(self, tags_as_data: Mapping[str, str]) -> ArrowTableStream:
