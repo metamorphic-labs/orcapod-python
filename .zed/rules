@@ -1231,15 +1231,15 @@ these preimages anywhere else.
   rewrite of a null in a column declared otherwise matters only for a `Data` built by hand
   from a table outside a stream. A rename moves a column's token with it; a token held for
   the destination name before is dropped. There is one column per data column: a data
-  column with no token has a null token, so a row built from values and the same row read
-  from a table have one instance id whenever the values' own types
-  (`source_info_arrow_type`) are the table's: always for string and null tokens, and for a
-  list token that shows every list level of its column. A hand-built row whose list token
-  shows fewer levels than a table declares for it (`[[]]` in a three-level column) is typed
-  from that value and is another instance. Ids are a function of the row alone, never of
-  the order sessions ran in. A pipeline table keeps one type per token column: a row whose
-  token column has another type than the rows recorded (a list token beside a string or
-  null token) is refused, naming the column and both types
+  column with no token has a null token. For the same entry and token values, a row built
+  from Python values and a row read from a table have one instance id when
+  `source_info_arrow_type` infers the table's declared Arrow token types. For example,
+  Python `["a", "b"]` infers a large list of strings. The same values in a fixed-size list
+  give another instance id. A value with fewer visible list levels than its declared
+  type (`[[]]` in a three-level column) also gives another instance id. Ids are a function
+  of the row alone, independent of session order. A pipeline table keeps one type per token
+  column. A row whose token column has another type than the rows recorded (a list token
+  beside a string or null token) is refused, naming the column and both types
   (`_require_one_type_per_token_column`), and the write fails as a database write error; it
   is the safety net for a hand-built row given straight to a node and for an
   implementation bug. A lookup must never fail on a row its stream holds as valid Arrow.
