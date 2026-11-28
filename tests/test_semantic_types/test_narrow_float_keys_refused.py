@@ -22,13 +22,14 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, final
 
 import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod import contexts, function_pod
 from orcapod.core.datagrams import Data, Datagram, Tag
@@ -59,6 +60,82 @@ def _converter() -> Any:
 def _dict_of(key: pa.DataType, value: pa.DataType = pa.int64()) -> pa.DataType:
     """The converter's stored form of ``dict[key, value]``."""
     return pa.large_list(pa.struct([("key", key), ("value", value)]))
+
+
+@pytest.mark.parametrize(
+    ("storage_type", "refused"),
+    [(pa.float16(), True), (pa.float32(), True), (pa.float64(), False)],
+    ids=["float16", "float32", "float64"],
+)
+@pytest.mark.parametrize("entry_point", ["convert", "register", "pod"])
+def test_registered_float_storage_set_declaration(
+    storage_type: pa.DataType, refused: bool, entry_point: str
+) -> None:
+    """Python declarations check the storage of a registered set element."""
+    from orcapod.logical_types.base_logical_type import BaseLogicalType
+    from orcapod.logical_types.protocols import TypeConverterProtocol
+    from orcapod.logical_types.registry import (
+        make_arrow_extension_type,
+        make_polars_extension_type,
+    )
+    from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+
+    @dataclasses.dataclass(frozen=True)
+    class Measurement:
+        magnitude: float
+
+    name = f"test.narrow_set.measurement.{storage_type}.{entry_point}"
+    arrow_extension = cast(
+        "Callable[[], pa.ExtensionType]", make_arrow_extension_type(name, storage_type)
+    )()
+    polars_extension = cast(
+        "Callable[[], pl.BaseExtension]", make_polars_extension_type(name, storage_type)
+    )()
+
+    @final
+    class LogicalMeasurement(BaseLogicalType):
+        logical_type_name = name
+        python_type = Measurement
+
+        @override
+        def get_arrow_extension_type(self) -> pa.ExtensionType:
+            return arrow_extension
+
+        def get_polars_extension_type(self) -> pl.BaseExtension:
+            return polars_extension
+
+        def python_to_storage(
+            self, value: Measurement, converter: TypeConverterProtocol | None
+        ) -> float:
+            return value.magnitude
+
+        def storage_to_python(
+            self, storage_value: float, converter: TypeConverterProtocol | None
+        ) -> Measurement:
+            return Measurement(storage_value)
+
+    converter = contexts.resolve_context(None).type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(LogicalMeasurement())
+
+    def declare(annotation: type) -> object:
+        if entry_point == "convert":
+            return converter.python_type_to_arrow_type(annotation)
+        if entry_point == "register":
+            return converter.register_python_class(annotation)
+
+        def produce(x: int) -> set[Measurement]:
+            raise AssertionError("never called")
+
+        produce.__annotations__["return"] = annotation
+        return function_pod(output_keys="v")(produce)
+
+    assert declare(list[Measurement]) is not None
+    if refused:
+        with pytest.raises(NarrowFloatKeyError, match="set element"):
+            declare(set[Measurement])
+    else:
+        assert declare(set[Measurement]) is not None
 
 
 def _set_storage_field(element: pa.DataType) -> pa.Field[Any]:

@@ -23,8 +23,9 @@ and a function pod's declared inputs and outputs, when the pod is defined). The 
 builder checks schemas at source ingestion. Explicit Arrow schemas are also checked before
 source value conversion, when a datagram adds a column with a declared type, and when a
 saved source declaration is restored. The converter checks explicit Arrow declarations
-before converting Python rows, and checks Python set types even without a logical type
-registry. The Polars-backed sources keep the incoming Arrow declarations for the schema check
+before converting Python rows. It checks Python set elements backed by registered logical
+types as well as plain elements, including when no logical type registry is configured.
+The Polars-backed sources keep the incoming Arrow declarations for the schema check
 when importing arrays or streams, including Arrow-backed pandas columns passed in
 column mappings at any depth, sequences and iterators. The check uses those declarations
 and inferred Arrow fields before building the stream. The input data follows its usual
