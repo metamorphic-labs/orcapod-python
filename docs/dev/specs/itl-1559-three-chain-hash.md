@@ -12,15 +12,13 @@ no usable content hash until the slot is bound.
 | Hash | Definition | Use |
 |---|---|---|
 | `pipeline_hash` | Schemas and steps, including each step's upstream structure | Stored paths and system-tag column names |
-| `content_hash` | `H(pipeline_hash, source_chain)` | Stored rows, the `__node_content_hash` column, and record ids |
+| `content_hash` | `H(pipeline_hash, source_chain)` | Stored row and side-effect log attribution, and record ids |
 | `node_hash` | `H(pipeline_hash, name_chain)` | Graph keys, `job.nodes`, edges, restrictions, and execution bookkeeping |
 
 The switch replaces the existing node content hash values. Slot names never reach the
 stored content hash. The node hash contains no source binding, survives a rebind, and
 exists for an unbound slot. Two differently named slots can therefore feed separate
 graph nodes that share stored rows.
-
-In earlier notation, P meant pipeline structure, C meant the source chain, and I meant the name chain.
 
 ## 2. How the chains are computed
 
@@ -74,7 +72,7 @@ for an uncaptured root source and an anonymous term for a raw Arrow stream. Its
 `slot_name_for()` helper also uses `source_name` for an implicit root slot.
 The slot's name, once assigned, is the slot's leaf.
 
-A node's display label enters none of its chains. A node has one label. Declaring the
+A step's display label enters none of its chains. A step node has one label. Declaring the
 same computation again with a label replaces the earlier label. A declaration that
 omits a label preserves the most recently given label. For example, declaring the same
 step as `r1`, then `r2`, then without a label leaves one node displayed as `r2`.
@@ -161,10 +159,11 @@ component, system-tag names that embed the affected hashes, and invocation keys.
 The prototype held no context-taking pod golden case.
 
 **D29 (a)** is a breaking change. An upgraded live job does not detect the prior
-completion and result stores and the pod delivers once more for previously processed
-inputs whose completion or result was recorded there. The stored table format is
-unchanged. PR 634 also scopes result cache paths by
-the context parameter via `context_result_path()`. Its saved-job descriptor records
+completion and result stores at their prior paths. A context-taking pod or an affected
+downstream tap can deliver once more for previously processed inputs whose completion
+or result was recorded there. The stored table format is unchanged. PR 634 also
+scopes result cache paths by the context parameter via `context_result_path()`.
+Its saved-job descriptor records
 `result_record_path` for context-taking pods without changing the format marker.
 Saved jobs can still read results at their recorded or legacy paths when those stores
 are retained. This is separate from completion lookup by a live upgraded job.
@@ -184,24 +183,40 @@ equal object, gave another. With the input list, all four use the same structura
 preimage with two occurrences of the input hash. The historical prototype pinned no
 case with collapsed inputs.
 
-**D32 (a).** Fix the tied-join faults in step 2b because that step rewrites ordering
-within an equal-pipeline-hash group:
-
-- A tied `Join` can pair a custom system tag with another input's ids by argument order.
-- With three tied inputs, row channels and the sync table can disagree.
-- Record-id nullability can differ between yielded rows and the table.
+**D32 (a).** Step 2b owns tied-join correctness because it rewrites ordering within
+an equal-pipeline-hash group. The original faults concerned custom system tags
+separated from their input's ids, differences between three-input row channels and
+sync tables, and inconsistent record-id nullability. PR 607 already pairs custom
+system tags with their input ids in the tested standalone row-channel joins and
+pins agreement for symmetric ties across sync tables, row channels and batch
+channels. It also pins the existing per-mode behavior for ties with different field
+declarations. Use that merged baseline in step 2b to retain the covered behavior
+and close remaining differences, including any record-id nullability discrepancy
+between yielded rows and tables.
 
 The developer approves the exact list of values that move before any golden value is
 regenerated for step 2b.
 
 ### 3.3 Row identifiers
 
-The node content hash enters the record-id preimage (`core/row_ids.py`), the
-`__node_content_hash` column, and the operator cache's row key. Entry ids are computed
-from user tags, system tags and the input data hash. Instance ids add the source-info
-tokens. Neither directly includes the node content hash. Changes to the inputs of
-entry or instance ids, such as a changed system tag or derived source token, can still
-affect them.
+The node content hash is stored in `__node_content_hash` and enters the operator
+cache's row key. A pipeline record id hashes the recording node's content hash, the
+instance id and the result id (`core/row_ids.py`). The record id is the pipeline
+table's key. An entry id hashes the row's user tags, system tags and input data hash.
+An instance id hashes the entry id and the input's typed source-info token columns,
+which PR 607 preserves through transport and storage. A changed system tag or
+derived source token can therefore change an entry or instance id.
+
+### 3.4 Side-effect log attribution and completion
+
+**SL2 (a).** The side-effect log identifies the writing node solely by its
+`content_hash`, in `__node_content_hash`. The log omits a node-hash column, keeping
+slot names out of row storage.
+
+**SL3 (a).** Side-effect completion remains keyed by the delivered row's entry id.
+With completion tracking, two sinks of one pod over one source deliver each row
+once. Renaming a slot leaves the completion key unchanged and repeats no delivery.
+PR 650 specifies the side-effect log layout.
 
 ## 4. Worked examples
 
@@ -220,7 +235,8 @@ identities, and `f`, `g` and `h` be pods.
 
 ## 5. Inventory
 
-Every line is `src/orcapod/` at `c1040ffa`.
+Line numbers refer to `src/orcapod/` at `c1040ffa`. Section 3.4 records the
+side-effect log decisions for PR 650.
 
 ### 5.1 Graph keys move to `node_hash`
 
@@ -420,6 +436,9 @@ developer's approval of the exact golden entries that move, each with an explana
 Recompute the list on the final base after PR 609. The prototype moved 104 of 2,504
 entries, rising to 106 after the derived-source additions in PR 609. These counts
 describe the prototype and do not substitute for the approval list.
+PR 607 changed three `source_stream_builder.*.content_hash` pins in
+`schema-01.json`, outside the prototype's move list. Use those updated values in
+the baseline for the final comparison.
 
 **BL13 (a).** Add golden pins for data-tag identities after step 5 and before the
 0.4.0 freeze.
@@ -490,6 +509,10 @@ one source (ITL-1554).
   equal-content nodes produce the same derived source id.
 - Load a job with a source it cannot reconstruct, save it again, and verify the
   source record is preserved (BL11, PR 645). Repeat this test for the step 4 writer.
+- With completion tracking, run two sinks of one side-effect pod over the same
+  source. Verify one delivery per entry id and attribution by the writer's
+  `content_hash`. Rebuild with a renamed slot against the same store and verify
+  zero repeat deliveries (SL2 and SL3, PR 650).
 
 ## 10. Alternatives considered
 
@@ -515,26 +538,18 @@ one source (ITL-1554).
 
 ## 11. Open questions
 
-- Do two side-effect nodes with one content hash deliver once or twice, with and
-  without `track_completion`? The completion log uses pipeline hash and entry id,
-  so tracked completion can already skip the second delivery. The original proposal
-  was one delivery in every mode. Add the acceptance test after this is decided.
-- What does a restricted chain's `as_source()` show without a membership table?
-  Options are all rows stored under the content hash, refusal with a pipeline
-  filter as the remedy, or reapplying the restriction where the columns survive.
-  The original recommendation was refusal, in line with the restrictions on
-  caching operators and `CachedSource`.
-- Should step 4 read saved jobs from earlier development builds or reject them
-  with a format-specific error? The format marker rule below is settled. Whether
-  the step 4 loader supports those unreleased files remains open.
-- The final treatment of cold polling sources, unavailable multi-input operators
-  and custom operators beyond the step 1 limits remains open. So do the exact
-  write-if-missing synchronization mechanism and plain-stream equality behavior
-  outside graph keys.
-- The integration order for PRs 608 and 613 relative to the remaining steps is
-  open. The original proposal was to take both after PR 577. Step 2b requires the
-  positioned input work from PR 587, and step 3 re-keys its edges. The choice of
-  how to integrate that work remains open.
+| Question | Decision or remaining work |
+|---|---|
+| Q1. Does a step's display label affect its node hash? | Decided in the first update (section 2.2). Labels stay out of the hashes. The most recent explicit label wins on one node. |
+| Q2. What name-chain leaf does a plain stream use outside a job? | Decided by DQ2 for this rollout. Use the source label. A follow-up will re-evaluate that rule, and plain-stream equality outside graph keys remains open. PR 633's source-name behavior is documented in section 2.2. |
+| Q3. How do two nodes with equal content hashes share storage? | Decided by DQ1. Pipeline and operator-cache writers write if missing. The synchronization mechanism remains open. |
+| Q3 follow-up. Do two side-effect sinks of one pod over one source deliver each row once, including after a slot rename? | Decided for tracked completion by SL3 (a), using entry ids. The original proposal also asked about deduplication with `track_completion` disabled. That case remains open. |
+| Which node identifier does a side-effect log row store? | Decided by SL2 (a). The log identifies the writer solely by `content_hash` in `__node_content_hash`. |
+| Q4. What does a restricted chain's `as_source()` show without a membership table? | Still open. Options are all rows under the content hash, refusal with a pipeline filter as the remedy, or reapplying the restriction where the columns survive. The original recommendation was refusal. |
+| Does step 4 read saved jobs from earlier development builds? | Still open. BL22 (a) settles the format marker, and BL11 (a) settles preserving a source record on re-save. The loader policy for earlier unreleased files remains open. |
+| What is the final behavior for cold polling sources, unavailable multi-input operators and custom operators? | Still open beyond the step 1 limits in section 2.4. |
+| How should PRs 587, 608 and 613 be integrated? | Still open. Step 2b uses PR 587's positioned inputs and step 3 re-keys its edges. The integration order for PRs 608 and 613 relative to the remaining steps is still open. |
+| How should capture handle a prebuilt stream over the job's own slot? | Still open (ITL-1470 and ITL-1387). Section 6 records the dependency on matching the slot correctly. |
 
 ## 12. Rebinding, saved jobs, and cost
 
