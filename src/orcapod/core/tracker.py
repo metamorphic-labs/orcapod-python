@@ -100,9 +100,14 @@ class BasicTrackerManager:
         """Preflight nested captures before dispatching the recording callbacks."""
         trackers = self.get_active_trackers()
         if len(trackers) > 1:
-            invocation = make_invocation()
-            for tracker in trackers:
-                if isinstance(tracker, _PreparesInvocation):
+            preparers = [
+                tracker
+                for tracker in trackers
+                if isinstance(tracker, _PreparesInvocation)
+            ]
+            if preparers:
+                invocation = make_invocation()
+                for tracker in preparers:
                     _ = tracker.prepare_invocation(invocation)
         for tracker in trackers:
             record(tracker)

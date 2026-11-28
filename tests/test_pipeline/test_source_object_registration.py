@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, cast
 
@@ -44,6 +45,7 @@ def product(x: int, y: int) -> int:
 def _source(
     tmp_path: Path, kind: str, name: str, *, reverse: bool = False, change: bool = False
 ) -> DictSource | CSVSource:
+    """Build the named source with optional changes to values and column order."""
     rows = [dict(row) for row in ROWS]
     if change:
         rows[-1]["y"] = 40
@@ -83,6 +85,7 @@ def _shifted_source(name: str, offset: int) -> DictSource:
 def _pair(
     tmp_path: Path, kind: str, reverse: bool
 ) -> tuple[DictSource | CSVSource, DictSource | CSVSource]:
+    """Return distinct sources with the same content hash and optional row changes."""
     first = _source(tmp_path, kind, "shared")
     second = _source(tmp_path, kind, "shared", reverse=True, change=kind != "equal")
     assert first is not second
@@ -91,6 +94,7 @@ def _pair(
 
 
 def _job(tmp_path: Path, slots: tuple[str, ...] = ("a", "b")) -> PipelineJob:
+    """Compile independent slots with different sources and function identities."""
     with PipelineJob(database=InMemoryArrowDatabase()) as job:
         for slot, compute in zip(slots, (total, difference, product)):
             compute.pod(_source(tmp_path, "dict", slot), label=f"result_{slot}")
@@ -98,6 +102,7 @@ def _job(tmp_path: Path, slots: tuple[str, ...] = ("a", "b")) -> PipelineJob:
 
 
 def _rebind(job: PipelineJob, sources: dict[str, StreamProtocol], setter: bool) -> None:
+    """Rebind by independent setter calls or one atomic batch."""
     if setter:
         for name, source in sources.items():
             job.nodes[name].bound_source = source
@@ -592,6 +597,34 @@ def test_operator_run_cycle_diagnostic_names_the_step_and_remedy() -> None:
         _ = projection.run()
 
 
+def test_warm_operator_read_validates_live_bindings_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Avoid a second validation walk when staleness already checks the operator."""
+    from orcapod.pipeline import source_consistency
+
+    with PipelineJob(database=InMemoryArrowDatabase()) as job:
+        _ = _source(tmp_path, "dict", "rows").map_data({"x": "value"}, label="mapped")
+    _ = job.run()
+    mapped = job.nodes["mapped"]
+    validate = source_consistency.require_live_source_bindings
+    calls = 0
+
+    def count_validation(streams: Iterable[StreamProtocol]) -> None:
+        """Count validations starting at the compiled operator."""
+        nonlocal calls
+        roots = tuple(streams)
+        if len(roots) == 1 and roots[0] is mapped:
+            calls += 1
+        validate(roots)
+
+    monkeypatch.setattr(
+        source_consistency, "require_live_source_bindings", count_validation
+    )
+    assert mapped.held_row_count() == len(ROWS)
+    assert calls == 1
+
+
 @pytest.mark.parametrize("target", ["proxy", "slot"])
 def test_last_modified_and_run_refuse_cycle_through_proxy_delegate(target: str) -> None:
     from orcapod.core.nodes.source_node import SourceJobNode
@@ -916,6 +949,7 @@ WRAPPER_PAIRS = [
 
 @pytest.fixture(params=WRAPPER_PAIRS)
 def wrapper_pair(tmp_path: Path, request: pytest.FixtureRequest):
+    """Return two same-hash wrappers, one reusable source, and its input column."""
     from orcapod.core.sources.cached_source import CachedSource
     from orcapod.core.sources.source_proxy import SourceProxy
     from orcapod.databases import DeltaTableDatabase
@@ -999,6 +1033,7 @@ def test_rebound_job_refuses_prebuilt_streams_after_recompile(
     consumer = double if kind == "function" else increment
 
     def build(prebuilt: bool = False):
+        """Build the selected stream over the same original source."""
         if kind == "join":
             return SemiJoin()(original, peer, label="joined")
         if kind == "function":
@@ -1635,6 +1670,7 @@ def same_columns(x: int, y: int) -> tuple[int, int]:
 def _stored_result_job(
     kind: str, offset: int = 0, *, copy: bool = False
 ) -> PipelineJob:
+    """Materialize an operator or function result with the input column names."""
     from orcapod.types import CacheMode
 
     from orcapod.sources import DerivedSource
@@ -1784,6 +1820,7 @@ def _feedback_job(name: str, *, copy: bool = False) -> PipelineJob:
 
 
 def _independent_branches_job() -> PipelineJob:
+    """Compile two distinct branches and materialize only the left result."""
     with PipelineJob("branches", database=InMemoryArrowDatabase()) as job:
         _ = same_columns.pod(_shifted_source("a", 0), label="left")
         _ = same_columns.pod(_shifted_source("b", 10), label="right")

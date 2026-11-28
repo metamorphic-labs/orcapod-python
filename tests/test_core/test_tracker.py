@@ -115,42 +115,62 @@ def test_capture_calls_existing_tracker_callbacks_in_registration_order() -> Non
     assert first.nodes.keys() == second.nodes.keys()
 
 
+@dataclass(slots=True, eq=False)
+class InvocationLog:
+    """Record tracker notifications in arrival order."""
+
+    events: list[tuple[str, str | None]] = field(default_factory=list)
+    active: bool = True
+
+    def set_active(self, active: bool = True) -> None:
+        """Set whether this tracker accepts notifications."""
+        self.active = active
+
+    def is_active(self) -> bool:
+        """Return whether this tracker accepts notifications."""
+        return self.active
+
+    def record_operator_pod_invocation(
+        self,
+        pod: cp.OperatorPodProtocol,
+        upstreams: tuple[cp.StreamProtocol, ...] = (),
+        label: str | None = None,
+    ) -> None:
+        """Log an operator notification."""
+        self.events.append(("operator", label))
+
+    def record_function_pod_invocation(
+        self,
+        pod: cp.FunctionPodProtocol,
+        input_stream: cp.StreamProtocol,
+        label: str | None = None,
+    ) -> None:
+        """Log a function notification."""
+        self.events.append(("function", label))
+
+    def record_side_effect_pod_invocation(
+        self,
+        pod: cp.SideEffectPodProtocol,
+        input_stream: cp.StreamProtocol,
+        label: str | None = None,
+    ) -> None:
+        """Log a side-effect notification."""
+        self.events.append(("side_effect", label))
+
+
+def test_source_pod_notification_reaches_both_passive_trackers() -> None:
+    """Forward an empty-upstream notification to both protocol-only trackers."""
+    manager = BasicTrackerManager()
+    first, second = InvocationLog(), InvocationLog()
+    manager.register_tracker(first)
+    manager.register_tracker(second)
+    manager.record_operator_pod_invocation(SelectTagColumns(["id"]), label="source")
+    assert first.events == second.events == [("operator", "source")]
+
+
 @pytest.mark.parametrize("kind", ["operator", "function", "side_effect"])
 def test_capture_accepts_trackers_without_weak_reference_support(kind: str) -> None:
-    @dataclass(slots=True)
-    class InvocationLog:
-        events: list[tuple[str, str | None]] = field(default_factory=list)
-        active: bool = True
-
-        def set_active(self, active: bool = True) -> None:
-            self.active = active
-
-        def is_active(self) -> bool:
-            return self.active
-
-        def record_operator_pod_invocation(
-            self,
-            pod: cp.OperatorPodProtocol,
-            upstreams: tuple[cp.StreamProtocol, ...] = (),
-            label: str | None = None,
-        ) -> None:
-            self.events.append(("operator", label))
-
-        def record_function_pod_invocation(
-            self,
-            pod: cp.FunctionPodProtocol,
-            input_stream: cp.StreamProtocol,
-            label: str | None = None,
-        ) -> None:
-            self.events.append(("function", label))
-
-        def record_side_effect_pod_invocation(
-            self,
-            pod: cp.SideEffectPodProtocol,
-            input_stream: cp.StreamProtocol,
-            label: str | None = None,
-        ) -> None:
-            self.events.append(("side_effect", label))
+    """Record each invocation even when the tracker cannot be weakly referenced."""
 
     @function_pod(output_keys="value")
     def transform(x: int) -> int:

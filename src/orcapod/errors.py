@@ -645,8 +645,8 @@ class InconsistentSourceError(ValueError):
     (ITL-1506). Two different schemas competing for one input slot also
     raise this error.
 
-    Build a source once and reuse that object, or give each source its
-    own ``source_id``.
+    Build a source once and reuse that object. Distinct ``source_id`` values
+    give sources distinct hashes only when the ID contributes to the hash.
     """
 
 

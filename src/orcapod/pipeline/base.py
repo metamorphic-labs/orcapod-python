@@ -6,6 +6,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
@@ -322,13 +323,40 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         )
 
     def _record_invocation(self, invocation: PodInvocation) -> None:
-        self.prepare_invocation(invocation)()
+        """Validate the invocation and record it immediately."""
+        key, input_keys = self._validate_invocation(invocation)
+        self._remember_invocation(key, invocation, input_keys)
+        self._hash_graph.add_node(key)
+        for upstream, upstream_hash in zip(
+            invocation.input_streams, input_keys, strict=True
+        ):
+            self._hash_graph.add_edge(upstream_hash, key)
+            self._source_streams.setdefault(upstream_hash, upstream)
 
     def _validate_capture_sources(self, streams: Iterable[StreamProtocol]) -> None:
         """Check the streams of a new capture before recording it."""
 
     def prepare_invocation(self, invocation: PodInvocation) -> Callable[[], None]:
         """Validate *invocation* and prepare to update the topology graph.
+
+        The callback validates again against the graph as it stands when called.
+
+        Args:
+            invocation: The pod invocation to record.
+
+        Returns:
+            A callback that validates and records the invocation.
+
+        Raises:
+            ValueError: If the invocation cannot be recorded in the current graph.
+        """
+        self._validate_invocation(invocation)
+        return partial(self._record_invocation, invocation)
+
+    def _validate_invocation(
+        self, invocation: PodInvocation
+    ) -> tuple[str, tuple[str, ...]]:
+        """Check whether a capture can be recorded and resolve its graph keys.
 
         Non-source nodes in ``_persistent_node_map`` are keyed by the
         corresponding ``PodInvocation.content_hash()`` string.  For
@@ -350,7 +378,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             invocation: The pod invocation to record.
 
         Returns:
-            A callback that records the validated invocation.
+            The invocation hash and the upstream stream hashes.
 
         Raises:
             ValueError: If the invocation reads a source under another restriction
@@ -375,14 +403,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
 
-        def record() -> None:
-            self._remember_invocation(key, invocation, input_keys)
-            self._hash_graph.add_node(key)
-            for upstream, upstream_hash in zip(inputs, input_keys, strict=True):
-                self._hash_graph.add_edge(upstream_hash, key)
-                self._source_streams.setdefault(upstream_hash, upstream)
-
-        return record
+        return key, input_keys
 
     def _remember_invocation(
         self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]

@@ -1386,9 +1386,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Live inputs can change in place after a binding has been checked.
         require_live_source_bindings(self._persistent_node_map.values())
 
-        # Until this run finishes, what the database holds for a node is not certain.
-        self._last_run_finished = False
-
         # The job's database, then a separate result database (ITL-1408): each one
         # that commits table by table.
         committing = [
@@ -1455,6 +1452,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             (f"node {node.label!r}", node)
             for node in self._persistent_node_map.values()
         )
+        # Once source preflight passes, stored row counts may change during the run.
+        self._last_run_finished = False
+
         hash_dag: OrcaDAG[str] = OrcaDAG()
         for u, v in self._graph_edges:
             hash_dag.add_edge(u, v)

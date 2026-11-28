@@ -2076,8 +2076,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         from orcapod.pipeline.source_consistency import require_live_source_bindings
 
-        require_live_source_bindings((self,))
-        if self._cached_output_stream is None or self.is_stale:
+        if self._cached_output_stream is None:
+            require_live_source_bindings((self,))
+            return None
+        if self.is_stale:
             return None
         return self._cached_output_stream
 
