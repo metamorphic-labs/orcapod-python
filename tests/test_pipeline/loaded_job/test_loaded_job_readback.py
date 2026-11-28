@@ -796,6 +796,95 @@ job.save(target)
         assert data["run"] == first_data["run"]
 
 
+@pytest.mark.parametrize(
+    "change", ["unbind", "bind-with-different-keys", "bind-with-same-hash"]
+)
+def test_resaving_a_loaded_job_respects_binding_changes(
+    tmp_path: pathlib.Path, change: str
+) -> None:
+    """Reload keeps the explicit binding change after the missing CSV returns."""
+    from orcapod.sources import CSVSource
+
+    left_path = tmp_path / "left.csv"
+    right_path = tmp_path / "right.csv"
+    replacement = tmp_path / "replacement.csv"
+    _ = left_path.write_text("x\n7\n")
+    _ = right_path.write_text("x\n8\n")
+    _ = replacement.write_text("x\n7\n")
+
+    @function_pod(output_keys="doubled")
+    def double(x: int | None) -> int:
+        """Double the input value."""
+        return 2 * (x or 0)
+
+    left = CSVSource(str(left_path), source_id="left")
+    right = CSVSource(str(right_path), source_id="right")
+
+    def record() -> None:
+        """Record a node for each source slot."""
+        _ = double.pod(left, label="double_left")
+        _ = double.pod(right, label="double_right")
+
+    first = _save_small_job(tmp_path, record)
+    moved_path = left_path.rename(tmp_path / "moved.csv")
+    resaved = tmp_path / "resaved.json"
+    _ = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from orcapod import PipelineJob
+from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.sources import CSVSource
+
+original, target, change, replacement, original_hash = sys.argv[1:]
+job = PipelineJob.load(original)
+assert job.unbound_sources == ["left"]
+if change == "unbind":
+    left = next(
+        node for node in job.dag.nodes()
+        if isinstance(node, SourceJobNode) and node.name == "left"
+    )
+    left.bound_source = None
+else:
+    keys = "x" if change == "bind-with-different-keys" else None
+    source = CSVSource(replacement, source_id="left", record_id_columns=keys)
+    if keys is None:
+        assert source.content_hash().to_string() == original_hash
+    job.bind(sources={"right": source})
+job.save(target)
+""",
+            first,
+            str(resaved),
+            change,
+            str(replacement),
+            left.content_hash().to_string(),
+        ],
+        check=True,
+    )
+    _ = moved_path.rename(left_path)
+    _ = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from orcapod import PipelineJob
+
+saved, expected_name = sys.argv[1:]
+job = PipelineJob.load(saved)
+assert job.unbound_sources == ["left"]
+assert job.sources["right"].source_name == expected_name
+""",
+            str(resaved),
+            "right" if change == "unbind" else "left",
+        ],
+        check=True,
+    )
+    assert list(json.loads(resaved.read_text())["bindings"]["sources"]) == ["right"]
+
+
 def test_loaded_function_node_with_nothing_stored_returns_zero_rows(
     saved: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:

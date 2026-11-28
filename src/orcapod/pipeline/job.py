@@ -705,11 +705,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             slot._apply_binding(source, form)  # pyright: ignore[reportPrivateUsage]  # install the validated row form
             slot._update_modified_time()  # pyright: ignore[reportPrivateUsage]  # the job owns the slot's binding
             self._rebound_source_keys.add(keys[id(slot)])
+            self._unresolved_sources.pop(slot.name, None)
             if source is None:
                 self._sources.pop(slot.name, None)
             else:
                 self._sources[slot.name] = source
-                self._unresolved_sources.pop(slot.name, None)
 
         # A binding preserves the declared schema. Clear predictions anyway so
         # that each node reads the schema from its current inputs (ITL-1111).
@@ -1762,7 +1762,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         import tempfile
         from pathlib import Path as _Path
 
-        from orcapod.pipeline.serialization import PIPELINE_JOB_FORMAT_VERSION
+        from orcapod.pipeline.serialization import (
+            PIPELINE_JOB_FORMAT_VERSION,
+            saved_source_identifiers,
+        )
 
         # Allow save when either compile() was called or _compiled_pipeline is
         # pre-set (e.g. result of run() which has no invocation_lut but does
@@ -1785,13 +1788,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         finally:
             os.unlink(tmp_path)
 
-        # Write live configs and carry forward any unresolved configs verbatim.
-        sources_block: dict[str, Any] = {}
-        for spec_name in sorted(self._sources.keys() | self._unresolved_sources.keys()):
-            source = self._sources.get(spec_name)
-            if source is None:
-                sources_block[spec_name] = self._unresolved_sources[spec_name]
-            elif hasattr(source, "to_config"):
+        sources_block: dict[str, dict[str, Any]] = {}
+        for spec_name, source in sorted(self._sources.items()):
+            if hasattr(source, "to_config"):
                 try:
                     # ``hasattr`` checked it: every source declares it.
                     sources_block[spec_name] = cast(
@@ -1805,6 +1804,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     raise
             else:
                 sources_block[spec_name] = {"source_type": "unknown"}
+
+        if self._unresolved_sources:
+            # An explicit binding takes precedence over a retained config with
+            # the same identity. Rebuilding both can create distinct objects with
+            # one hash, or incompatible schemas or keys for one source ID.
+            rebound_identities: set[tuple[str, str]] = set()
+            for key in self._rebound_source_keys:
+                slot = self._persistent_node_map.get(key)
+                if isinstance(slot, SourceJobNode) and slot.name in sources_block:
+                    rebound_identities.update(
+                        saved_source_identifiers(sources_block[slot.name])
+                    )
+            for name, config in self._unresolved_sources.items():
+                if rebound_identities.isdisjoint(saved_source_identifiers(config)):
+                    sources_block[name] = config
+            sources_block = dict(sorted(sources_block.items()))
 
         # Database config (best-effort). A loaded job's database that could not be
         # rebuilt is written back as it was saved (ITL-1391).
