@@ -321,7 +321,12 @@ def test_context_parameter_isolates_result_caches(
         RESULT_DB_SCHEMA_VERSION,
     )
     expected_paths: set[tuple[str, ...]] = {
-        (*pod.uri[:-1], f"ctx:{pod.ctx_arg_name}", pod.uri[-1], *result_suffix)
+        (
+            *pod.uri[:-3],
+            f"{pod.uri[-3]}:{pod.uri[-2]}:ctx:{pod.ctx_arg_name}",
+            pod.uri[-1],
+            *result_suffix,
+        )
         for pod in (contextual.pod, renamed.pod)
     }
     if cache_kind != "pod":
@@ -344,6 +349,75 @@ def test_plain_function_subclass_keeps_data_function_pipeline_identity() -> None
     custom = CustomPlainPod(plain.pod.data_function)
     assert custom.content_hash() != plain.pod.content_hash()
     assert custom.pipeline_hash() == plain.pod.pipeline_hash()
+
+
+def test_context_function_subclass_keeps_context_in_pipeline_identity() -> None:
+    """A content-only override cannot make distinct context parameters collide."""
+    from orcapod import FunctionPod, function_pod
+
+    @function_pod(output_keys="result", ctx_arg="ctx")
+    def action(value: int, ctx: int = 0, invocation: int = 0) -> int:
+        return value
+
+    class CustomContentPod(FunctionPod):
+        def identity_structure(self) -> tuple[object, str]:
+            """Use an application-defined content identity for both instances."""
+            return self.data_function, "custom-content"
+
+    first = CustomContentPod(action.pod.data_function, ctx_arg_name="ctx")
+    renamed = CustomContentPod(action.pod.data_function, ctx_arg_name="invocation")
+    assert first.pipeline_hash() == action.pod.pipeline_hash()
+    assert first.pipeline_hash() != renamed.pipeline_hash()
+
+
+@pytest.mark.parametrize("cache_kind", ["decorator", "job", "pod"])
+def test_context_results_fit_existing_database_depth(cache_kind: str) -> None:
+    """A context-taking function can still use the previous maximum prefix depth."""
+    from orcapod import PipelineJob, function_pod
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.sources import DictSource
+
+    database = InMemoryArrowDatabase()
+    prefix = (
+        ("one", "two", "three", "four")
+        if cache_kind == "decorator"
+        else (
+            "one",
+            "two",
+            "three",
+        )
+    )
+    cache = database.at(*prefix)
+    deliveries: list[int] = []
+
+    @function_pod(
+        output_keys="result",
+        ctx_arg="ctx",
+        result_database=cache if cache_kind == "decorator" else None,
+        pod_cache_database=cache if cache_kind == "pod" else None,
+    )
+    def action(value: int, ctx: InvocationContext) -> int:
+        deliveries.append(value)
+        return value + 1
+
+    source = DictSource(
+        [{"id": 1, "value": 10}],
+        tag_columns=["id"],
+        tag_only_columns=True,
+        source_id="input",
+    )
+    if cache_kind == "job":
+        for _ in range(2):
+            with PipelineJob(name=("one", "two"), database=database) as job:
+                action.pod(source, label="action")
+            assert job.run().ok
+            assert job.nodes["action"].as_table()["result"].to_pylist() == [11]
+    else:
+        for _ in range(2):
+            assert [
+                data.as_dict()["result"] for _, data in action.pod(source).iter_data()
+            ] == [11]
+    assert deliveries == [10]
 
 
 @pytest.mark.parametrize("async_path", [False, True], ids=["sync", "async"])
@@ -661,25 +735,30 @@ class TestCtxArgCachedPodWrapping:
 
 
 @pytest.mark.parametrize("async_path", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("legacy_case", ["function_log", "tap_log", "tap_and_results"])
+@pytest.mark.parametrize(
+    "legacy_case",
+    ["function_log", "unlisted_function_log", "tap_log", "tap_and_results"],
+)
 def test_reopening_pre_context_identity_completions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     async_path: bool,
     legacy_case: str,
 ) -> None:
-    """Only the unambiguous old completion paths block redelivery."""
+    """Older completion paths are skipped, even when their tables can be listed."""
     from orcapod import FunctionPod, PipelineJob, function_pod
     from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
-    from orcapod.errors import SideEffectLogDataContextError
+    from orcapod.errors import TableListingNotSupportedError
     from orcapod.side_effects import SideEffectPod
     from orcapod.sources import DictSource
 
     delivered: list[tuple[str, int]] = []
     root = tmp_path / "store"
-    only_downstream_log = legacy_case != "function_log"
+    only_downstream_log = legacy_case.startswith("tap")
 
     def build_job(root: Path) -> PipelineJob:
+        """Build the same graph against the seed store or its copied tables."""
+
         @function_pod(output_keys="result", ctx_arg="ctx")
         def contextual(value: int, ctx: InvocationContext) -> int:
             delivered.append(("function", value))
@@ -706,6 +785,7 @@ def test_reopening_pre_context_identity_completions(
         return job
 
     def run(job: PipelineJob) -> None:
+        """Run the job using the execution path selected for this case."""
         summary = asyncio.run(job.run_async()) if async_path else job.run()
         assert summary.ok
 
@@ -741,34 +821,36 @@ def test_reopening_pre_context_identity_completions(
         (expected_path,) = (
             path for path in table_paths if path[-1] == TRACKING_DB_SCHEMA_VERSION
         )
-        expected_label = "tap"
         expected_deliveries = [("function", 0), ("tap", 100)]
         if legacy_case == "tap_and_results":
             (expected_path,) = (
                 path for path in table_paths if path[-1] == RESULT_DB_SCHEMA_VERSION
             )
-            assert not any(part.startswith("ctx:") for part in expected_path)
-            expected_label = "contextual"
+            assert not any(":ctx:" in part for part in expected_path)
     else:
         expected_path = function_log
-        expected_label = "contextual"
         expected_deliveries = [("function", 0)]
     assert delivered == expected_deliveries
 
     before = store.get_all_records(expected_path)
     assert before is not None and before.num_rows == 1
-    if legacy_case == "tap_log":
+    with monkeypatch.context() as upgraded:
+        if legacy_case == "unlisted_function_log":
+
+            def cannot_list(*_args: object, **_kwargs: object) -> list[tuple[str, ...]]:
+                """Simulate a backend that supports table reads and writes only."""
+                raise TableListingNotSupportedError("listing unavailable")
+
+            upgraded.setattr(DeltaTableDatabase, "list_table_paths", cannot_list)
         job = build_job(root)
         run(job)
         run(job)
-        assert delivered == [*expected_deliveries, ("tap", 100)]
+    if legacy_case != "tap_log":
+        expected_deliveries.append(("function", 0))
+    if only_downstream_log:
+        expected_deliveries.append(("tap", 100))
         assert job.nodes["tap"].as_table()["result"].to_pylist() == [100]
-    else:
-        with pytest.raises(SideEffectLogDataContextError) as info:
-            run(build_job(root))
-        assert info.value.node_label == expected_label
-        assert expected_path in info.value.record_paths
-        assert delivered == expected_deliveries
+    assert delivered == expected_deliveries
     assert DeltaTableDatabase(root).get_all_records(expected_path) == before
 
 
@@ -782,16 +864,16 @@ def test_pre_context_cache_only_results(
     run_in_job: bool,
     cache_kind: str,
 ) -> None:
-    """Only the old result cache in the contextual namespace blocks redelivery."""
+    """A pre-context result cache is preserved and the first upgraded run delivers."""
     from orcapod import PipelineJob, function_pod
     from orcapod.databases import DeltaTableDatabase
-    from orcapod.errors import SideEffectLogDataContextError
     from orcapod.sources import DictSource
 
     deliveries: list[int] = []
     cache_root = tmp_path / "cache"
 
     def build_pod():
+        """Open the result cache at the decorator or pod layer for this case."""
         cache = DeltaTableDatabase(cache_root)
 
         @function_pod(
@@ -830,12 +912,13 @@ def test_pre_context_cache_only_results(
 
     store = DeltaTableDatabase(cache_root)
     (previous_path,) = store.list_table_paths()
-    assert not any(part.startswith("ctx:") for part in previous_path)
+    assert not any(":ctx:" in part for part in previous_path)
     assert (previous_path[0] == "side_effect_function") == (cache_kind == "pod")
     before = store.get_all_records(previous_path)
     assert before is not None and before.num_rows == 1
 
     def run() -> None:
+        """Check the output through the selected standalone or job entry point."""
         pod = build_pod()
         if run_in_job:
             with PipelineJob(
@@ -861,17 +944,11 @@ def test_pre_context_cache_only_results(
                     110
                 ]
 
-    if cache_kind == "decorator":
-        run()
-        run()
-        assert deliveries == [10, 10]
-    else:
-        with pytest.raises(SideEffectLogDataContextError) as info:
-            run()
-        assert info.value.record_paths == (previous_path,)
-        assert deliveries == [10]
+    run()
+    run()
+    assert deliveries == [10, 10]
     reopened = DeltaTableDatabase(cache_root)
-    assert len(reopened.list_table_paths()) == (2 if cache_kind == "decorator" else 1)
+    assert len(reopened.list_table_paths()) == 2
     assert reopened.get_all_records(previous_path) == before
 
 
@@ -989,6 +1066,7 @@ def test_saved_context_function_keeps_its_results_and_downstream_node(
     def legacy_result_path(
         uri: tuple[str, ...], _context_parameter: str | None
     ) -> tuple[str, ...]:
+        """Keep the pre-context path while using the current saved-job writer."""
         return uri
 
     with monkeypatch.context() as previous:
