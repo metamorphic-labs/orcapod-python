@@ -1100,7 +1100,6 @@ def test_a_case_using_an_undeclared_provisional_operator_is_refused(
         _ = cases.compute_group_kinds("semantic")
 
 
-@pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
 def test_a_case_using_a_sink_requires_a_provisional_declaration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1129,6 +1128,52 @@ def test_a_case_using_a_sink_requires_a_provisional_declaration(
     )
     values, provisional = cases.compute_group_kinds("pipeline")
     assert set(values) == provisional == {"sink.hash"}
+
+
+@pytest.mark.parametrize("load_job", [True, False], ids=["job", "blueprint"])
+def test_a_case_loading_a_sink_requires_a_provisional_declaration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, load_job: bool
+) -> None:
+    """A saved sink's hash is provisional even when the pod is built outside the case."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.invocation import InvocationContext
+    from orcapod.pipeline import Pipeline
+    from orcapod.side_effects import SideEffectPod, sink_pod
+    from orcapod.sources import DictSource
+
+    def deliver(ctx: InvocationContext, age: int) -> None:
+        """Accept a delivery."""
+        del ctx, age
+
+    source = DictSource([{"age": 2}], source_id="sink_input")
+    job = PipelineJob(name="sink_job", database=DeltaTableDatabase(tmp_path / "store"))
+    sink = sink_pod(deliver)
+    assert isinstance(sink, SideEffectPod)
+    with job:
+        _ = sink(source, label="sink")
+    _ = job.run()
+    graph = job if load_job else job.compiled_pipeline
+    path = tmp_path / "saved.json"
+    graph.save(path)
+    saved_hash = graph.nodes["sink"].pipeline_hash().to_string()
+    load = PipelineJob.load if load_job else Pipeline.load
+
+    def load_case() -> dict[str, str]:
+        return {"hash": load(path).nodes["sink"].pipeline_hash().to_string()}
+
+    monkeypatch.setitem(cases._CASES, "pipeline", [("sink", load_case, ())])
+    with pytest.raises(
+        ValueError, match=re.escape("uses the provisional ['SideEffectPod']")
+    ):
+        _ = cases.compute_group_kinds("pipeline")
+
+    monkeypatch.setitem(
+        cases._CASES, "pipeline", [("sink", load_case, ("SideEffectPod",))]
+    )
+    values, provisional = cases.compute_group_kinds("pipeline")
+    assert values == {"sink.hash": saved_hash}
+    assert provisional == {"sink.hash"}
 
 
 def _prebuilt_inputs() -> tuple[Any, Any]:

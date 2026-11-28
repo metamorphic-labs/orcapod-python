@@ -553,8 +553,9 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
 - `SideEffectPod` and its decorators (`@side_effect_pod`, `@sink_pod`, `@tap_pod`) are
   provisional as a whole in 0.4.0 (developer, November 28, 2026, ITL-555). The pod's
   identity, firing rule, `tdb` log layout and all hashes downstream are outside the freeze.
-  `side_effects.PROVISIONAL_PODS` maps the class to ITL-947. Building the pod uses the shared
-  `warn_provisional_use` helper. Golden cases that use it declare `provisional=("SideEffectPod",)`.
+  `side_effects.PROVISIONAL_PODS` maps the class to ITL-947. Building the pod or restoring
+  its node from a saved job or blueprint uses the shared `warn_provisional_use` helper.
+  Golden cases that do either declare `provisional=("SideEffectPod",)`.
   A function pod that takes the invocation context follows the ordinary function-pod freeze.
 - Provisional sources are outside the freeze too (developer, November 21, 2026, ITL-1314:
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as

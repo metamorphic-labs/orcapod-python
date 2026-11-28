@@ -587,6 +587,19 @@ def _write_invocation_row(
 # ---------------------------------------------------------------------------
 
 
+def _warn_provisional_side_effect_pod(pod_type: type[SideEffectPod]) -> None:
+    """Record use of the provisional pod and issue its shared construction warning."""
+    provisional = provisional_class_name(pod_type)
+    if provisional is not None:
+        warn_provisional_use(
+            provisional,
+            f"{provisional} is provisional. Its identity, when it delivers, and "
+            "the layout of its delivery log may change in a later version. Stored "
+            "tables at this pod and downstream may move, and a delivery may be "
+            "repeated once after an upgrade.",
+        )
+
+
 class SideEffectPod(TraceableBase):
     """A pipeline node whose primary purpose is a side effect.
 
@@ -631,15 +644,7 @@ class SideEffectPod(TraceableBase):
         data_context: Any = None,
         ctx_arg_name: str = "ctx",
     ) -> None:
-        provisional = provisional_class_name(type(self))
-        if provisional is not None:
-            warn_provisional_use(
-                provisional,
-                f"{provisional} is provisional. Its identity, when it delivers, and "
-                "the layout of its delivery log may change in a later version. Stored "
-                "tables at this pod and downstream may move, and a delivery may be "
-                "repeated once after an upgrade.",
-            )
+        _warn_provisional_side_effect_pod(type(self))
         super().__init__(label=label, data_context=data_context)
         self._fn = fn
         self._name: str = (

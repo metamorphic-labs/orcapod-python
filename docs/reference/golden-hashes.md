@@ -42,7 +42,9 @@ wanted on purpose starts a new data context version. It never edits a released v
     In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
     when it delivers, and the layout of its delivery log may change in a later version.
     Stored tables at the pod and downstream may move, and a delivery may be repeated once
-    after an upgrade.
+    after an upgrade. Constructing the pod or loading a saved job or blueprint that
+    contains it issues one shared `ProvisionalHashWarning` per process. Golden cases
+    that use either route declare `provisional=("SideEffectPod",)`.
 
 ## The pieces at a glance
 
