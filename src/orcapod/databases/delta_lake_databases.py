@@ -8,7 +8,7 @@ import sys
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -1728,6 +1728,52 @@ def _table_id(delta_table: deltalake.DeltaTable) -> str:
     return str(delta_table.metadata().id)
 
 
+@dataclass(frozen=True)
+class _CompositeIdKey:
+    """An in-memory comparison key distinct from a binary record ID."""
+
+    value: bytes
+
+    def __repr__(self) -> str:
+        """Show the storage value when reporting a duplicate."""
+        return self.value.decode("utf-8")
+
+
+def _composite_id_value(scalar: pa.Scalar[Any] | None) -> object:
+    """Represent a nested Arrow value independently of its physical layout."""
+    if scalar is None or not scalar.is_valid:
+        return None
+    if isinstance(scalar, (pa.ExtensionScalar, pa.DictionaryScalar)):
+        return _composite_id_value(scalar.value)
+    if isinstance(scalar, pa.StructScalar):
+        return {
+            name: _composite_id_value(scalar[name]) for name in sorted(scalar.keys())
+        }
+    if isinstance(
+        scalar,
+        (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar, pa.MapScalar),
+    ):
+        values = cast("pa.Array[Any] | None", scalar.values)
+        assert values is not None
+        return [_composite_id_value(item) for item in values]
+    if isinstance(
+        scalar,
+        (
+            pa.Date64Scalar,
+            pa.Time32Scalar,
+            pa.Time64Scalar,
+            pa.TimestampScalar,
+            pa.DurationScalar,
+        ),
+    ):
+        # Python's date and time objects can lose the low bits of the value.
+        return scalar.value
+    value: object = scalar.as_py()
+    if isinstance(value, float) and value == 0.0:
+        return 0.0
+    return value
+
+
 @dataclass
 class _CommittedSnapshot:
     """What one version of a stored Delta table holds, kept in memory (ITL-919).
@@ -1759,7 +1805,7 @@ class _CommittedSnapshot:
     version: int
     table_id: str = ""
     create_token: str = ""
-    ids: set[bytes] | None = None
+    ids: set[Hashable] | None = None
     rows: KeyIndex | None = None
     files: frozenset[str] = frozenset()
     dataset_schema: "pa.Schema | None" = None
@@ -1798,7 +1844,7 @@ class DeltaTableDatabase:
         _root: "DeltaTableDatabase | None" = None,
         _scoped_path: tuple[str, ...] = (),
         _shared_pending_batches: "dict[str, pa.Table] | None" = None,
-        _shared_pending_record_ids: "defaultdict[str, set[bytes]] | None" = None,
+        _shared_pending_record_ids: "defaultdict[str, set[Hashable]] | None" = None,
         _shared_delta_table_cache: "dict[str, deltalake.DeltaTable] | None" = None,
         _shared_snapshots: "dict[str, _CommittedSnapshot] | None" = None,
         _shared_pending_indexes: "dict[str, KeyIndex] | None" = None,
@@ -1849,7 +1895,7 @@ class DeltaTableDatabase:
         if _shared_pending_record_ids is not None:
             self._pending_record_ids = _shared_pending_record_ids
         else:
-            self._pending_record_ids: dict[str, set[bytes]] = defaultdict(set)
+            self._pending_record_ids: dict[str, set[Hashable]] = defaultdict(set)
         # The committed rows of each loaded table version (ITL-919), shared like the
         # loaded tables: a snapshot describes the cached table's version only.
         self._snapshots: dict[str, _CommittedSnapshot] = (
@@ -1865,7 +1911,9 @@ class DeltaTableDatabase:
             else PendingCommits(
                 self.RECORD_ID_COLUMN,
                 self._pending_batches,
-                self._pending_record_ids,
+                # Commit dependencies guard byte IDs. Other keys only travel
+                # through the queue's take/restore operations.
+                cast("dict[str, set[bytes]]", self._pending_record_ids),
                 on_empty=self._discard_pending_index,
             )
         )
@@ -2303,7 +2351,7 @@ class DeltaTableDatabase:
         return snapshot
 
     @classmethod
-    def _scan_ids(cls, delta_table: deltalake.DeltaTable) -> set[bytes]:
+    def _scan_ids(cls, delta_table: deltalake.DeltaTable) -> set[Hashable]:
         """Read the record ids stored in ``delta_table`` (nulls left out).
 
         Args:
@@ -2364,7 +2412,7 @@ class DeltaTableDatabase:
         snapshot.dataset_format = dataset.format
         snapshot.dataset_filesystem = dataset.filesystem
 
-    def _stored_ids(self, record_path: tuple[str, ...]) -> set[bytes]:
+    def _stored_ids(self, record_path: tuple[str, ...]) -> set[Hashable]:
         """Return the record ids stored at ``record_path`` (in the loaded version).
 
         Raises:
@@ -3004,7 +3052,8 @@ class DeltaTableDatabase:
     ) -> pa.Table:
         """Filter out records that already exist (for skip_duplicates=True)."""
         ids = self._id_storage(table)
-        input_ids = set(ids.to_pylist())
+        id_keys = self._id_keys(ids)
+        input_ids = set(id_keys)
         record_key = self._get_record_key(record_path)
 
         # Get IDs that already exist in pending batch or Delta table
@@ -3027,7 +3076,13 @@ class DeltaTableDatabase:
             return table  # No duplicates found
 
         # Filter out existing records
-        mask = pc.invert(pc.is_in(ids, pa.array(list(all_existing))))
+        if pa.types.is_nested(ids.type):
+            mask = pa.array(
+                [key not in all_existing for key in id_keys], type=pa.bool_()
+            )
+        else:
+            values = cast("list[Any]", list(all_existing))
+            mask = pc.invert(pc.is_in(ids, pa.array(values)))
         filtered = table.filter(mask)
 
         logger.debug(f"Skipped {len(all_existing)} duplicate records")
@@ -3037,7 +3092,7 @@ class DeltaTableDatabase:
         self, record_path: tuple[str, ...], table: pa.Table
     ) -> None:
         """Check for conflicts with both pending batch and Delta table."""
-        input_ids = set(self._id_storage(table).to_pylist())
+        input_ids = set(self._id_keys(self._id_storage(table)))
         record_key = self._get_record_key(record_path)
         pending_conflicts = input_ids.intersection(
             self._pending_record_ids.get(record_key, ())
@@ -3173,7 +3228,7 @@ class DeltaTableDatabase:
             if index is not None and index.table is pending_batch:
                 index.append(table, grown)
 
-        pending_ids = cast(list[bytes], self._id_storage(table).to_pylist())
+        pending_ids = self._id_keys(self._id_storage(table))
         self._pending_record_ids[record_key].update(pending_ids)
 
     def _should_auto_flush(self, record_path: tuple[str, ...]) -> bool:
@@ -3227,7 +3282,7 @@ class DeltaTableDatabase:
             # is kept.
             keep = [
                 record_id is None or record_id not in stored_ids
-                for record_id in pending[self.RECORD_ID_COLUMN].to_pylist()
+                for record_id in self._id_keys(self._id_storage(pending))
             ]
             if not all(keep):
                 pending = pending.filter(pa.array(keep, type=pa.bool_()))
@@ -3885,7 +3940,7 @@ class DeltaTableDatabase:
         table_uri: str,
         abs_path_components: tuple[str, ...],
         original_table: pa.Table,
-    ) -> tuple[deltalake.DeltaTable | None, _CommittedSnapshot, set[bytes]]:
+    ) -> tuple[deltalake.DeltaTable | None, _CommittedSnapshot, set[Hashable]]:
         """Commit ``original_table`` to the table as it is now, in one attempt.
 
         A table that does not exist is created, and the create fails if another
@@ -4095,12 +4150,28 @@ class DeltaTableDatabase:
             else:
                 return ids
 
+    @staticmethod
+    def _id_keys(ids: pa.ChunkedArray[Any]) -> Sequence[Hashable]:
+        """Build row-aligned comparison keys from the unwrapped ID column."""
+        if not pa.types.is_nested(ids.type):
+            return ids.to_pylist()
+        # List/struct set lookup has no Arrow kernel, and the hash of a ListScalar
+        # only distinguishes its length. Encode the value tree (ordered lists and
+        # structs in name order) as bytes for the in-memory duplicate indexes.
+        scalars = cast("Iterator[pa.Scalar[Any]]", iter(ids))
+        return [
+            _CompositeIdKey(repr(_composite_id_value(scalar)).encode("utf-8"))
+            if scalar.is_valid
+            else None
+            for scalar in scalars
+        ]
+
     @classmethod
-    def _non_null_ids(cls, table: pa.Table) -> set[bytes]:
+    def _non_null_ids(cls, table: pa.Table) -> set[Hashable]:
         """Return the record ids of ``table``'s rows, nulls left out."""
         return {
             record_id
-            for record_id in cls._id_storage(table).to_pylist()
+            for record_id in cls._id_keys(cls._id_storage(table))
             if record_id is not None
         }
 
@@ -4149,7 +4220,7 @@ class DeltaTableDatabase:
         self,
         base: _CommittedSnapshot,
         committed: deltalake.DeltaTable,
-        inserted_ids: set[bytes],
+        inserted_ids: set[Hashable],
     ) -> _CommittedSnapshot:
         """Return the snapshot of ``committed``, built from ``base`` plus this commit.
 

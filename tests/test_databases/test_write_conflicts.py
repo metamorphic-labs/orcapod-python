@@ -105,6 +105,97 @@ def test_delta_strict_add_compares_id_storage(
         pa.unregister_extension_type(extension.extension_name)
 
 
+class _CompositeKeyScalar(pa.ExtensionScalar):
+    @override
+    def as_py(self, **kwargs: object) -> tuple[int, ...] | None:
+        """Expose a hashable point over either list or struct storage."""
+        value = self.value
+        if value is None:
+            return None
+        point = cast("list[int] | dict[str, int]", value.as_py())
+        return tuple(point.values() if isinstance(point, dict) else point)
+
+
+class _CompositeKeyType(pa.ExtensionType):
+    def __init__(self, storage_type: pa.DataType) -> None:
+        super().__init__(storage_type, "orcapod.tests.write_conflicts.composite_key")
+
+    @override
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    @override
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> "_CompositeKeyType":
+        # Delta may expose different list offsets or item names on disk.
+        return cls(
+            pa.list_(pa.int64())
+            if pa.types.is_list(storage_type) or pa.types.is_large_list(storage_type)
+            else storage_type
+        )
+
+    @override
+    def __arrow_ext_scalar_class__(self) -> type[_CompositeKeyScalar]:
+        return _CompositeKeyScalar
+
+
+@pytest.mark.parametrize(
+    "encoding", ["string", "integer", "dictionary", "enum", "list", "struct"]
+)
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("handle", ["pending", "writer", "reopened"])
+def test_delta_duplicate_policy_for_id_storage(
+    tmp_path: Path, encoding: str, skip_duplicates: bool, handle: str
+) -> None:
+    """First writes and repeats work with primitive and composite ID storage."""
+    extension: pa.ExtensionType | None = None
+    if encoding == "string":
+        ids = pa.array(["first"])
+    elif encoding == "dictionary":
+        ids = pa.array([1]).dictionary_encode()
+    elif encoding == "integer":
+        ids = pa.array([1])
+    else:
+        if encoding == "enum":
+            extension = _RecordKeyType()
+            storage = pa.array([1])
+        elif encoding == "list":
+            extension = _CompositeKeyType(pa.list_(pa.int64()))
+            storage = pa.array([[1, 2]], type=pa.list_(pa.int64()))
+        else:
+            extension = _CompositeKeyType(
+                pa.struct([("x", pa.int64()), ("y", pa.int64())])
+            )
+            storage = pa.array([{"x": 1, "y": 2}], type=extension.storage_type)
+        ids = pa.ExtensionArray.from_storage(extension, storage)
+
+    first = pa.table({"id": ids, "v": ["first"]})
+    duplicate = pa.table({"id": ids, "v": ["duplicate"]})
+    if extension is not None:
+        pa.register_extension_type(cast(Any, extension))
+    try:
+        writer = DeltaTableDatabase(tmp_path)
+        writer.add_records(
+            PATH, first, flush=handle != "pending", skip_duplicates=skip_duplicates
+        )
+        db = DeltaTableDatabase(tmp_path) if handle == "reopened" else writer
+        if skip_duplicates:
+            db.add_records(PATH, duplicate, skip_duplicates=True)
+        else:
+            location = "pending" if handle == "pending" else "stored"
+            with pytest.raises(ValueError, match=f"already exist.*{location}"):
+                db.add_records(PATH, duplicate)
+        db.flush()
+        stored = db.get_all_records(PATH, record_id_column="id")
+        assert stored is not None
+        assert stored.to_pylist() == first.to_pylist()
+    finally:
+        if extension is not None:
+            pa.unregister_extension_type(extension.extension_name)
+
+
 @pytest.mark.parametrize("backend", ["delta", "memory", "sqlite", "connector"])
 def test_add_refuses_stored_id_without_buffering_other_rows(
     tmp_path: Path, backend: str
