@@ -1791,6 +1791,55 @@ def _independent_branches_job() -> PipelineJob:
     return job
 
 
+@pytest.mark.parametrize(
+    "job_first", [False, True], ids=["pipeline-first", "job-first"]
+)
+@pytest.mark.parametrize("cached", [False, True], ids=["direct", "cached"])
+def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
+    job_first: bool, cached: bool
+) -> None:
+    job = _independent_branches_job()
+    other = _feedback_job("other")
+    other.bind(sources={"other": job.nodes["left"].as_source()})
+    _ = other.run()
+    stored = other.nodes["result"].as_source()
+    source = stored.cached(InMemoryArrowDatabase()) if cached else stored
+    with Pipeline("outer", auto_compile=False) as outer:
+        _ = total.pod(_shifted_source("outer", 0), label="kept")
+    outer.compile()
+
+    def public_state(pipeline: Pipeline | PipelineJob) -> tuple[object, ...]:
+        """Snapshot public topology, compiled nodes and registered sources."""
+        invocations = pipeline.to_invocations()
+        return (
+            tuple(pipeline.graph.nodes),
+            tuple(pipeline.graph.edges),
+            {label: id(node) for label, node in pipeline.nodes.items()},
+            tuple(invocations.source_streams),
+            tuple(invocation.label for invocation in invocations.invocations),
+        )
+
+    before = [public_state(pipeline) for pipeline in (job, other, outer)]
+    bindings = [
+        {name: id(source) for name, source in j.sources.items()} for j in (job, other)
+    ]
+    first, second = (job, outer) if job_first else (outer, job)
+    with first, second:
+        with pytest.raises(
+            SourceSpecMismatchError, match=r"slot .*node 'left'.*ITL-1559"
+        ):
+            _ = total.pod(source, label="feedback")
+        assert [public_state(pipeline) for pipeline in (job, other, outer)] == before
+        assert [
+            {name: id(source) for name, source in j.sources.items()}
+            for j in (job, other)
+        ] == bindings
+
+    outer.compile()
+    assert set(outer.nodes) == {"outer", "kept"}
+    assert set(job.nodes) == {"a", "b", "left", "right"}
+
+
 @pytest.mark.parametrize("setter", [False, True], ids=["batch", "setter"])
 def test_slot_binding_refuses_acyclic_stored_results_from_its_own_job(
     setter: bool,

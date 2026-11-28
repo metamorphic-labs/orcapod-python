@@ -53,7 +53,6 @@ from orcapod.pipeline.source_consistency import (
     binding_dependency_error,
     independent_source_dependency,
     invocation_source_uses,
-    owned_node_dependency,
     require_consistent_sources,
     require_live_source_bindings,
 )
@@ -273,8 +272,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             visited.add(key)
             if (
                 isinstance(stream, DerivedSource)
-                and (dependency := owned_node_dependency(stream, self)) is not None
+                and stream.stored_result_origin is not None
+                and (dependency := independent_source_dependency(stream, self))
+                is not None
             ):
+                # The stored origin ends the live capture walk. Its metadata
+                # still follows bindings, which must be valid for the new slot.
                 raise binding_dependency_error(dependency, stream.source_name)
             if isinstance(stream, SourceJobNode):
                 if id(stream) not in own_nodes:
