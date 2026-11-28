@@ -47,6 +47,7 @@ from orcapod.semantic_types.nested_none import (
 from orcapod.semantic_types.narrow_float_keys import (
     NarrowFloatKeyError,
     require_no_narrow_float_keys,
+    require_schema_without_narrow_float_keys,
     require_supported_python_float_key,
 )
 from orcapod.semantic_types.nested_storage import (
@@ -57,6 +58,7 @@ from orcapod.semantic_types.nested_storage import (
 from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
 from orcapod.types import DataType, Schema, SchemaLike
 from orcapod.utils import arrow_utils
+from orcapod.utils.schema_utils import require_python_schema_without_narrow_float_keys
 
 if TYPE_CHECKING:
     from orcapod.logical_types.registry import LogicalTypeRegistry
@@ -630,6 +632,8 @@ class UniversalTypeConverter:
             ListLogicalType,
         )
 
+        # Check the declaration even when the set will be stored as a plain list.
+        require_no_narrow_float_keys(element_arrow_type, is_set_element=True)
         if self._logical_type_registry is None or isinstance(
             element_arrow_type, pa.BaseExtensionType
         ):
@@ -640,8 +644,6 @@ class UniversalTypeConverter:
             ),
             is_set=True,
         )
-        # A set of float32 or float16 is refused where it is declared (ITL-1591).
-        require_no_narrow_float_keys(lt.get_arrow_extension_type())
         existing = self._logical_type_registry.get_by_arrow_extension_name(
             lt.logical_type_name
         )
@@ -1382,17 +1384,24 @@ class UniversalTypeConverter:
                 * ``python_schema`` omitted — the Python schema is derived from
                   ``arrow_schema`` for value-conversion purposes; no type
                   registration is performed.
-                * ``python_schema`` supplied — both schemas are used as-is and a
-                  warning is logged if they are incompatible; no type
-                  registration is performed in either case.
+                * ``python_schema`` supplied — it controls value conversion, and
+                  the Arrow schema controls the table layout. The converter logs
+                  a warning about possible incompatibility.
 
         Returns:
             A PyArrow ``Table`` containing the converted data.
+
+        Raises:
+            NarrowFloatKeyError: If either declaration uses a narrow float as
+                a dict key or set element.
         """
-        if python_schema is not None and arrow_schema is not None:
-            logger.warning(
-                "Both Python and Arrow schemas are provided. If they are not compatible, this may lead to unexpected behavior."
-            )
+        if arrow_schema is not None:
+            require_schema_without_narrow_float_keys(arrow_schema)
+            if python_schema is not None:
+                require_python_schema_without_narrow_float_keys(python_schema, self)
+                logger.warning(
+                    "Both Python and Arrow schemas are provided. If they are not compatible, this may lead to unexpected behavior."
+                )
         if python_schema is None and arrow_schema is None:
             # Infer schema from data if not provided
             python_schema = infer_python_schema_from_pylist_data(python_dicts)

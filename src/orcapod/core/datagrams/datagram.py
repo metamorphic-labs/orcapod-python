@@ -1014,9 +1014,14 @@ class Datagram(ContentIdentifiableBase):
             sub_schema = arrow_utils.schema_select(
                 self._data_table.schema, list(updates.keys())
             )
-            update_table = self.converter.python_dicts_to_arrow_table(
-                [updates], arrow_schema=sub_schema
+            # This schema came from the held table. Only convert values for its
+            # existing fields, which can also represent operator-built types.
+            converter = self.converter
+            storage_rows = converter.python_dicts_to_struct_dicts(
+                [updates],
+                python_schema=converter.arrow_schema_to_python_schema(sub_schema),
             )
+            update_table = pa.Table.from_pylist(storage_rows, schema=sub_schema)
             new_d = self.copy(include_cache=False)
             new_d._data_table = arrow_utils.hstack_tables(
                 self._data_table.drop_columns(list(updates.keys())), update_table
@@ -1178,10 +1183,10 @@ class Datagram(ContentIdentifiableBase):
             # Arrow type. Existing columns keep their Arrow fields (converted
             # from the Python schema if the table was not loaded); only the new
             # columns are typed (declared) or inferred (undeclared).
+            new_columns = self._new_columns_table(updates, column_types or {})
             new_d = self.copy(include_cache=False)
             new_d._data_table = arrow_utils.hstack_tables(
-                self._ensure_data_table(),
-                self._new_columns_table(updates, column_types or {}),
+                self._ensure_data_table(), new_columns
             )
             new_d._data_dict = None
             new_d._data_python_schema = None

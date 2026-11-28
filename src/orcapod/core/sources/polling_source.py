@@ -49,7 +49,7 @@ from orcapod.errors import (
 )
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, Cursor, PollingConfig, Schema
-from orcapod.utils import arrow_utils
+from orcapod.utils import arrow_utils, polars_data_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
@@ -878,9 +878,7 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
-        if isinstance(data, (pa.Table, pa.RecordBatch)):
-            require_schema_without_narrow_float_keys(data.schema)
-        df = pl.DataFrame(data)
+        df = polars_data_utils.dataframe_from_source_input(data)
         if len(df.columns) == 0:
             logger.debug(
                 "PollingSource %r: fetch returned data with no columns — skipping stream build",

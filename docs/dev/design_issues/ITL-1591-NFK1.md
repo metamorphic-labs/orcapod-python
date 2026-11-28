@@ -22,10 +22,13 @@ dict and set type it builds (so a source's Python schema, a datagram's, a user-c
 and a function pod's declared inputs and outputs, when the pod is defined). The source
 builder checks schemas at source ingestion. Explicit Arrow schemas are also checked before
 source value conversion, when a datagram adds a column with a declared type, and when a
-saved source declaration is restored. DataFrameSource and PollingSource check incoming Arrow
-schemas before Polars can drop native set identity. Saved pipeline input slots record
+saved source declaration is restored. The converter checks explicit Arrow declarations
+before converting Python rows, and checks Python set types even without a logical type
+registry. DataFrameSource and PollingSource check incoming Arrow schemas and Arrow columns
+before Polars can drop native set identity. Saved pipeline input slots record
 whether their schemas came from a stream, so loading a blueprint can retain an operator
-result's types. Public slot declarations check both the Python types and any Arrow override.
+result's types. Public slot declarations check any Arrow override and each explicitly
+declared Python role, including when the other Python role comes from a bound stream.
 A dict declaration uses the converter's dict shape
 (`nested_storage.dict_entry_fields`) or an Arrow map. Plain narrow-float columns, list
 elements, struct fields and dict values remain accepted.

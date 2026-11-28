@@ -1009,3 +1009,127 @@ def test_datagram_checks_narrow_arrow_declaration_before_values(
             row.with_columns({"k": pa.field("k", narrow, nullable=False)}, k=None)
         else:
             row.with_columns({"m": int, "k": narrow}, m="invalid integer", k={})
+
+
+@pytest.mark.parametrize("width", NARROW)
+@pytest.mark.parametrize("input_kind", ["reader", "mapping", "capsule"])
+@pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])
+def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, polling):
+    from unittest.mock import Mock
+
+    from orcapod.core.sources import PollingSource
+    from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
+    from orcapod.types import Cursor
+
+    extension = _live_set(width)
+    values = pa.array([[0.5]], type=extension.storage_type)
+    table = pa.table(
+        {"id": [1], "k": pa.ExtensionArray.from_storage(extension, values)}
+    )
+
+    class ArrowStream:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return table.__arrow_c_stream__(requested_schema)
+
+    if input_kind == "mapping":
+        data = {"id": [1], "k": table["k"]}
+    elif input_kind == "reader":
+        data = table.to_reader()
+    else:
+        data = ArrowStream()
+
+    with pytest.raises(NarrowFloatKeyError, match="column 'k'.*set element type"):
+        if polling:
+            impl = Mock(spec=DynamicSourceProtocol)
+            impl.schema.return_value = None
+            impl.fetch.return_value = (Cursor(value=1), data)
+            source = PollingSource(impl, "id", source_id="poll", record_id_columns="id")
+            source.check_for_new_data()
+        else:
+            DataFrameSource(data, tag_columns="id", source_id="dataframe")
+
+
+@pytest.mark.parametrize("entry", ["converter", "source", "datagram"])
+def test_registry_free_converter_refuses_narrow_set(entry):
+    from orcapod.semantic_types import UniversalTypeConverter
+
+    converter = UniversalTypeConverter()
+    context = dataclasses.replace(
+        contexts.resolve_context(None), type_converter=converter
+    )
+    with pytest.raises(NarrowFloatKeyError, match="set element type"):
+        if entry == "converter":
+            converter.python_type_to_arrow_type(set[np.float32])
+        elif entry == "source":
+            DictSource(
+                [{"id": 1, "k": {1e-50, 2e-50}}],
+                data_schema={"id": int, "k": set[np.float32]},
+                tag_columns="id",
+                data_context=context,
+            )
+        else:
+            Data(
+                {"k": {1e-50, 2e-50}},
+                python_schema={"k": set[np.float32]},
+                data_context=context,
+            ).as_table()
+
+
+@pytest.mark.parametrize("narrow_declaration", ["arrow", "python"])
+def test_partially_inherited_job_slot_validates_explicit_override(narrow_declaration):
+    from orcapod.core.nodes import SourceJobNode
+    from orcapod.core.operators import Batch
+    from orcapod.core.streams.base import typed_arrow_schemas
+    from orcapod.types import Schema
+
+    pair = pa.struct([("key", pa.float32()), ("value", pa.int64())])
+    source = ArrowTableSource(
+        pa.table({"id": [1], "k": pa.array([{"key": 0.5, "value": 1}], type=pair)}),
+        tag_columns="id",
+        tag_only_columns=True,
+        source_id="pair",
+    )
+    batched = Batch().static_process(source)
+    tag_arrow, data_arrow = typed_arrow_schemas(batched)
+    # Both fully and partially inferred schemas retain the operator's layout.
+    assert SourceJobNode("all", bound_source=batched).arrow_schemas[1] == data_arrow
+    assert (
+        SourceJobNode(
+            "partial", tag_schema=Schema({"id": list[int]}), bound_source=batched
+        ).arrow_schemas[1]
+        == data_arrow
+    )
+
+    key_type = np.float32 if narrow_declaration == "python" else float
+    declared_arrow = (
+        data_arrow
+        if narrow_declaration == "arrow"
+        else pa.schema([pa.field("k", _dict_of(pa.float64()), nullable=False)])
+    )
+    with pytest.raises(NarrowFloatKeyError, match="[Cc]olumn 'k'"):
+        SourceJobNode(
+            "override",
+            data_schema=Schema({"k": dict[key_type, int]}),
+            bound_source=batched,
+            arrow_schemas=(tag_arrow, declared_arrow),
+        )
+
+
+@pytest.mark.parametrize("width", NARROW)
+def test_direct_converter_checks_explicit_arrow_schema(width):
+    with pytest.raises(NarrowFloatKeyError, match="column 'k'.*dict key type"):
+        _converter().python_dicts_to_arrow_table(
+            [{"k": {1e-50: 1, 2e-50: 2}}],
+            arrow_schema=pa.schema([("k", _dict_of(width))]),
+        )
+
+
+def test_arrow_held_datagram_update_preserves_existing_schema():
+    table = pa.table({"k": pa.array([[]], type=_dict_of(pa.float32()))})
+    assert Data(table).update(k={1e-50: 1, 2e-50: 2}).as_dict()["k"] == {0.0: 2}
+
+
+def test_datagram_checks_new_arrow_declaration_before_materializing_existing_data():
+    row = Data({"m": "invalid integer"}, python_schema={"m": int})
+    with pytest.raises(NarrowFloatKeyError, match="column 'k'"):
+        row.with_columns({"k": _dict_of(pa.float32())}, k={})

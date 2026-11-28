@@ -1677,6 +1677,17 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     if data_schema is None
                     else declared_arrow_schema(data_schema, converter),
                 )
+            elif not _inherited_types:
+                # Both Arrow schemas were supplied by the caller. Only the Python
+                # roles that were supplied are declarations.
+                for schema in arrow_schemas:
+                    require_schema_without_narrow_float_keys(schema)
+                converter = contexts.resolve_context(data_context).type_converter
+                for python_schema in (tag_schema, data_schema):
+                    if python_schema is not None:
+                        require_python_schema_without_narrow_float_keys(
+                            python_schema, converter
+                        )
             if tag_schema is None:
                 tag_schema = derived_tag
             if data_schema is None:

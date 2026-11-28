@@ -70,9 +70,7 @@ class DataFrameSource(RootSource):
 
         if schema is not None:
             require_schema_without_narrow_float_keys(schema)
-        if isinstance(data, (pa.Table, pa.RecordBatch)):
-            require_schema_without_narrow_float_keys(data.schema)
-        df = pl.DataFrame(data)
+        df = polars_data_utils.dataframe_from_source_input(data)
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]

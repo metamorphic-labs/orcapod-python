@@ -189,19 +189,25 @@ def narrow_float_keys(
     return sorted(found)
 
 
-def require_no_narrow_float_keys(arrow_type: pa.DataType) -> None:
+def require_no_narrow_float_keys(
+    arrow_type: pa.DataType, *, is_set_element: bool = False
+) -> None:
     """Refuse a declared type with a ``float32`` or ``float16`` dict key or set element.
 
     Args:
         arrow_type: A declared Arrow type, or the Arrow type a declared Python type
             maps to.
+        is_set_element: Whether the type is itself declared as a set element.
 
     Raises:
         NarrowFloatKeyError: If ``arrow_type`` is, or contains at any depth, a dict
             keyed by, or a set of, ``float32`` or ``float16``. The message names the
             type and each such part, and the remedy.
     """
-    if found := narrow_float_keys(arrow_type):
+    found = narrow_float_keys(arrow_type)
+    if is_set_element and _is_narrow_float(arrow_type):
+        found.insert(0, f"set element type {arrow_type}")
+    if found:
         raise NarrowFloatKeyError(
             f"{NARROW_FLOAT_KEYS_NOT_SUPPORTED}: Arrow type {arrow_type} has "
             f"{', '.join(found)}. {_REMEDY}"
