@@ -1320,7 +1320,9 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Held rows go stale, and are dropped, when an upstream changed after the run: the
         judgement ``FunctionJobNode`` uses for the rows it holds.
         """
-        if self._held_rows is not None and self.is_stale:
+        if self._held_rows is None:
+            self._require_live_bindings()
+        elif self.is_stale:
             self._held_rows = None
         return self._held_rows
 
@@ -1425,6 +1427,8 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             InconsistentSourceError: If distinct source objects share a content
                 hash, sources with one ID differ in schema or key columns, or
                 two slots have the same live source identity.
+            SourceSpecMismatchError: If a bound source now depends on a bindable slot
+                or the live inputs contain a cycle (ITL-1559).
         """
         import sys
 

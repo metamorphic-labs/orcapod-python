@@ -61,7 +61,7 @@ from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.utils.schema_utils import (
     arrow_schema_identity,
-    compute_source_schema_hash,
+    compute_schema_hash,
     declared_arrow_schema,
 )
 
@@ -775,7 +775,7 @@ class SourceNodeBase(TraceableBase, ABC):
         The saved value stands while no source is bound (ITL-1138); a bound source gives
         its own identity, as for any slot.
         """
-        if self._saved_content_hash is not None and self._bound_stream() is None:
+        if self._bound_stream() is None and self._saved_content_hash is not None:
             return self._saved_content_hash
         return super().content_hash(hasher)
 
@@ -921,14 +921,9 @@ class SourceNodeBase(TraceableBase, ABC):
             # The saved type text stands in until the class is registered (ITL-1138).
             return self.data_context.semantic_hasher.hash_object(
                 (self._tag_schema, self._data_schema)
-            ).to_hex(char_count=self.orcapod_config.hashing.schema_n_char)
+            ).to_hex()
         tag_schema, data_schema = self.arrow_schemas
-        return compute_source_schema_hash(
-            tag_schema,
-            data_schema,
-            self.data_context,
-            self.orcapod_config,
-        )
+        return compute_schema_hash(tag_schema, data_schema, self.data_context)
 
     @property
     def node_uri(self) -> tuple[str, ...]:
@@ -1124,6 +1119,17 @@ class SourceNodeBase(TraceableBase, ABC):
                 elif _is_narrower(declared[name], given[name]):
                     narrower.add(name)
                 else:
+                    if compare_arrow:
+                        issue = self._arrow_type_issue(
+                            role,
+                            name,
+                            slot_arrow[role],
+                            source_arrow[role],
+                            nested_only=True,
+                        )
+                        if issue is not None:
+                            issues.append(issue)
+                            continue
                     issues.append(
                         f"{role} column {name!r} is declared "
                         f"{_type_text(declared[name])} but the source has "
@@ -1186,6 +1192,8 @@ class SourceNodeBase(TraceableBase, ABC):
         name: str,
         slot_schema: "pa.Schema",
         source_schema: "pa.Schema",
+        *,
+        nested_only: bool = False,
     ) -> str | None:
         """Compare one column's Arrow type in the slot and in *source* (ITL-640).
 
@@ -1201,6 +1209,8 @@ class SourceNodeBase(TraceableBase, ABC):
             name: The column name.
             slot_schema: The slot's Arrow schema of that role.
             source_schema: The source's Arrow schema of that role.
+            nested_only: Diagnose a nested flag mismatch only. A caller that
+                already has a Python type error uses this mode.
 
         Returns:
             The issue text, or ``None`` when the types agree.
@@ -1212,15 +1222,28 @@ class SourceNodeBase(TraceableBase, ABC):
         if declared.nullable and not given.nullable:
             given = given.with_nullable(True)
         hasher = self.data_context.arrow_hasher
-        if hasher.hash_schema(pa.schema([declared])) == hasher.hash_schema(
-            pa.schema([given])
-        ):
+        if not nested_only and hasher.hash_schema(
+            pa.schema([declared])
+        ) == hasher.hash_schema(pa.schema([given])):
             return None
         issue = (
             f"{role} column {name!r} has the Arrow type {_arrow_field_text(declared)} "
             f"in the slot but {_arrow_field_text(source_schema.field(name))} in the "
             "source"
         )
+        if declared.nullable == given.nullable:
+            paths = arrow_utils.nested_nullability_differences(
+                declared.type, given.type
+            )
+            if paths:
+                fields = ", ".join(repr(f"{name}.{path}") for path in paths)
+                return (
+                    f"{issue}. The Arrow types differ in the nullability of nested "
+                    f"field {fields}. Declare the same nested flags on the slot and "
+                    "source or drop the explicit non-null declaration."
+                )
+        if nested_only:
+            return None
         if self._given_arrow_schemas is None:
             python_type = (self._tag_schema if role == "tag" else self._data_schema)[
                 name
@@ -1639,9 +1662,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         data_context: str | contexts.DataContext | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
     ) -> None:
-        from orcapod.pipeline.source_consistency import require_slot_free_binding
+        from orcapod.pipeline.source_consistency import (
+            binding_dependency_error,
+            independent_source_dependency,
+        )
 
-        require_slot_free_binding(name, bound_source)
+        if (dependency := independent_source_dependency(bound_source)) is not None:
+            raise binding_dependency_error(dependency, name)
         if tag_schema is None or data_schema is None:
             if bound_source is None:
                 raise ValueError(
@@ -1705,6 +1732,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             InconsistentSourceError: If the bound stream reads conflicting sources
                 or two slots of the job have the same live source identity.
+            SourceSpecMismatchError: If the bound stream now depends on a source slot
+                or its live inputs contain a cycle (ITL-1559).
             UnboundSourceError: When no concrete source is bound.
             ValueError: If ``load_only`` and the bound stream computes or delivers
                 when read (``node_run.refuse_unloadable_inputs``).
@@ -1714,7 +1743,9 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             refuse_unloadable_inputs,
             require_run_source_consistency,
         )
+        from orcapod.pipeline.source_consistency import require_live_source_bindings
 
+        require_live_source_bindings([self])
         require_run_source_consistency(self)
         _ = check_sources([self])
         if load_only:
@@ -1741,28 +1772,34 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             InconsistentSourceError: If the replacement introduces conflicting sources.
             SourceSpecMismatchError: If *value* does not fit the declared schema or
-                depends on a bindable source slot (ITL-1559).
+                depends on a bindable source slot or on this job's own node (ITL-1559).
         """
-        from orcapod.pipeline.source_consistency import require_slot_free_binding
+        from orcapod.pipeline.source_consistency import (
+            require_live_source_bindings,
+        )
 
         owner = self._job_binding_owner()
         if owner is None:
-            require_slot_free_binding(self.name, value)
+            require_live_source_bindings((self,), rebinding=((self, value),))
             self._bind(value)
             self._update_modified_time()
         else:
             owner._replace_source_binding(self, value)  # pyright: ignore[reportPrivateUsage]  # the setter uses the job's binding transaction
 
-    def _job_binding_owner(self) -> PipelineJob | None:
-        """Return the job whose active slots include this slot."""
-        return self._binding_owner() if self._binding_owner is not None else None
-
     def _set_binding_owner(self, owner: PipelineJob | None) -> None:
         """Route changes to a job while this is one of its active slots."""
         self._binding_owner = weakref.ref(owner) if owner is not None else None
 
+    def _job_binding_owner(self) -> PipelineJob | None:
+        """Return the job that owns this active slot, if any."""
+        return self._binding_owner() if self._binding_owner is not None else None
+
     def _bound_stream(self) -> StreamProtocol | None:
-        """The concrete stream bound to this slot, or ``None``."""
+        """Resolve the live binding before reading it, even if its rows are cached."""
+        from orcapod.pipeline.source_consistency import require_live_source_bindings
+
+        if self._bound_source is not None:
+            require_live_source_bindings((self,))
         return self._bound_source
 
     def _bind(self, value: StreamProtocol | None) -> None:
@@ -1806,9 +1843,10 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         source object and bind it, or clear the dependent nodes.
         """
         own = self._modified_time
-        if self._bound_source is None:
+        source = self._bound_stream()
+        if source is None:
             return own
-        bound = self._bound_source.last_modified
+        bound = source.last_modified
         if bound is None or own is None:
             return bound
         return max(own, bound)
@@ -1923,8 +1961,9 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             Bound source's identity structure when bound; schema-based
             identity (inherited from SourceNodeBase) when unbound.
         """
-        if self._bound_source is not None:
-            return self._bound_source.identity_structure()
+        source = self._bound_stream()
+        if source is not None:
+            return source.identity_structure()
         return super().identity_structure()
 
     def _row_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -1935,12 +1974,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         and an unbound slot answer with the slot's own keys: their description reports
         its types undeclared (``arrow_types_declared``).
         """
-        if self._bound_source is None or self._declared_form is not None:
+        source = self._bound_stream()
+        if source is None or self._declared_form is not None:
             return self.keys()
-        table = typed_zero_row_input(self._bound_source)
+        table = typed_zero_row_input(source)
         if table is None:
             return self.keys()
-        return keys_of_rows(table, self._bound_source.keys())
+        return keys_of_rows(table, source.keys())
 
     def arrow_schema(self) -> pa.Schema:
         """The Arrow schema of the columns this stream passes between job nodes.
@@ -1980,7 +2020,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             # without a bound source): its rows, as main iterated them (ITL-1347, the
             # one rule).
             return None
-        if self._bound_source is None:
+        source = self._bound_stream()
+        if source is None:
             raise UnboundSourceError(
                 f"SourceJobNode '{self._name}' has no concrete source bound. "
                 "Call job.bind(sources={'<name>': source}) before running."
@@ -1988,20 +2029,20 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         if self._declared_form is not None:
             return None
         if (
-            not table_is_rows(self._bound_source)
-            or self._bound_source.data_context_key != self.data_context_key
+            not table_is_rows(source)
+            or source.data_context_key != self.data_context_key
         ):
             # Not a library source kind whose table is its rows (a side-effect or
             # function pod stream, an operator's result, a raw stream, a poller), or
             # one whose rows report another data context than the node's: its rows,
             # as main iterated them (the edge table is built in the node's context).
             return None
-        table = self._bound_source.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+        table = source.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
         if not system_tags_as_rows_give(table):
             # System tags the rows would type otherwise (a narrow integer, a
             # nullable field): the rows decide, as on main.
             return None
-        return table, keys_of_rows(table, self._bound_source.keys())
+        return table, keys_of_rows(table, source.keys())
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """Delegate to concrete source, or raise if unbound.
@@ -2009,14 +2050,15 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
-        if self._bound_source is None:
+        source = self._bound_stream()
+        if source is None:
             raise UnboundSourceError(
                 f"SourceJobNode '{self._name}' has no concrete source bound. "
                 "Call job.bind(sources={'<name>': source}) before running."
             )
         if self._declared_form is None:
-            return self._bound_source.iter_data()
-        return self._declared_rows(self._bound_source.iter_data(), self._declared_form)
+            return source.iter_data()
+        return self._declared_rows(source.iter_data(), self._declared_form)
 
     def _typed_zero_row_table(self) -> "pa.Table | None":
         """The bound source's zero-row table in the declared form; ``None`` if unknown.
@@ -2026,9 +2068,10 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         table (ITL-1112, ITL-912). ``None`` when unbound or when the source cannot type
         its rows without rows. See ``typed_zero_row_table``.
         """
-        if self._bound_source is None:
+        source = self._bound_stream()
+        if source is None:
             return self._declared_zero_row_table()
-        table = typed_zero_row_table(self._bound_source)
+        table = typed_zero_row_table(source)
         if table is None or self._declared_form is None:
             return table
         return self._declared_form.apply(table)
@@ -2042,9 +2085,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
     def _schema_requires_io(self, config: ColumnConfig) -> bool:
         """Whether reading the schema with ``config`` would poll: as for the bound source."""
-        return self._bound_source is not None and schema_requires_io(
-            self._bound_source, config
-        )
+        source = self._bound_stream()
+        return source is not None and schema_requires_io(source, config)
 
     def head(
         self,
@@ -2057,7 +2099,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         A narrower bound source's rows are shown as rows of the declared schema.
         """
-        if self._bound_source is None:
+        source = self._bound_stream()
+        if source is None:
             check_head_size(n)
             return self._head_without_rows(
                 ColumnConfig.handle_config(columns, all_info=all_info),
@@ -2065,15 +2108,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 note="no source bound",
             )
         if self._declared_form is None:
-            return head_of(
-                self._bound_source.head(n, columns=columns, all_info=all_info), self
-            )
+            return head_of(source.head(n, columns=columns, all_info=all_info), self)
         # The source's own head, read with every column group the declared stream
         # needs; the declared stream then selects the asked-for groups and computes
         # the content hashes of the declared rows. Nothing is computed.
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         view = head_of(
-            self._bound_source.head(
+            source.head(
                 n,
                 columns=ColumnConfig(
                     meta=True,
@@ -2085,9 +2126,9 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             ),
             self,
         )
-        table = self._declared_stream(
-            self._bound_source, self._declared_form, view.table
-        ).as_table(columns=config)
+        table = self._declared_stream(source, self._declared_form, view.table).as_table(
+            columns=config
+        )
         renames = self._declared_form.renames
         tag_columns = {renames.get(c, c) for c in view.tag_columns}
         return dataclasses.replace(
@@ -2110,13 +2151,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
-        if self._bound_source is None:
+        source = self._bound_stream()
+        if source is None:
             raise UnboundSourceError(
                 f"SourceJobNode '{self._name}' has no concrete source bound. "
                 "Call job.bind(sources={'<name>': source}) before running."
             )
         form = self._declared_form
-        async for tag, data in self._bound_source.async_iter_data():
+        async for tag, data in source.async_iter_data():
             yield (tag, data) if form is None else self._declared_row(tag, data, form)
 
     def output_schema(
@@ -2143,10 +2185,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Returns:
             Tuple of ``(tag_schema, data_schema)``.
         """
-        if self._bound_source is None or self._declared_form is not None:
+        source = self._bound_stream()
+        if source is None or self._declared_form is not None:
             # Unbound, or bound to a narrower source given as the declared schema.
             return super().output_schema(columns=columns, all_info=all_info)
-        return self._bound_source.output_schema(columns=columns, all_info=all_info)
+        return source.output_schema(columns=columns, all_info=all_info)
 
     def as_table(
         self,
@@ -2166,14 +2209,15 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             UnboundSourceError: When no concrete source is attached.
         """
-        if self._bound_source is None:
+        source = self._bound_stream()
+        if source is None:
             raise UnboundSourceError(
                 f"SourceJobNode '{self._name}' has no concrete source bound. "
                 "Call job.bind(sources={'<name>': source}) before calling as_table()."
             )
         if self._declared_form is None:
-            return self._bound_source.as_table(columns=columns, all_info=all_info)
-        table = self._bound_source.as_table(
+            return source.as_table(columns=columns, all_info=all_info)
+        table = source.as_table(
             columns={
                 "meta": True,
                 "source": True,
@@ -2182,9 +2226,9 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 "sort_by_tags": False,
             }
         )
-        return self._declared_stream(
-            self._bound_source, self._declared_form, table
-        ).as_table(columns=columns, all_info=all_info)
+        return self._declared_stream(source, self._declared_form, table).as_table(
+            columns=columns, all_info=all_info
+        )
 
     @classmethod
     def from_stream(
@@ -2201,6 +2245,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Returns:
             A job slot with its own binding.
         """
+        from orcapod.pipeline.source_consistency import (
+            binding_dependency_error,
+            independent_source_dependency,
+        )
+
+        if not isinstance(stream, SourceNodeBase):
+            if (dependency := independent_source_dependency(stream)) is not None:
+                raise binding_dependency_error(dependency, name)
         slot_name = source_slot_name(stream) if name is None else name
         if isinstance(stream, SourceNodeBase):
             bound_source = None

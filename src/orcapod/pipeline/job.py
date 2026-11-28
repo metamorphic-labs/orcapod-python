@@ -8,13 +8,15 @@ import logging
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
-from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.nodes.source_node import SourceJobNode, SourceSlotDeclaration
+from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
@@ -47,10 +49,12 @@ from orcapod.pipeline.run_summary import (
     warn_row_failures,
 )
 from orcapod.pipeline.source_consistency import (
+    binding_dependency_error,
+    independent_source_dependency,
     invocation_source_uses,
     require_consistent_sources,
     require_distinct_slot_bindings,
-    require_slot_free_binding,
+    require_live_source_bindings,
 )
 from orcapod.protocols import core_protocols as cp
 from orcapod.databases.utils import as_table_committing
@@ -266,6 +270,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if key in visited:
                 continue
             visited.add(key)
+            if (
+                isinstance(stream, DerivedSource)
+                and stream.stored_result_origin is not None
+                and (dependency := independent_source_dependency(stream, self))
+                is not None
+            ):
+                # The stored origin ends the live capture walk. Its metadata
+                # still follows bindings, which must be valid for the new slot.
+                raise binding_dependency_error(dependency, stream.source_name)
             if isinstance(stream, SourceJobNode):
                 if id(stream) not in own_nodes:
                     raise InconsistentSourceError(
@@ -305,13 +318,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _source_node_from_recording(self, key: str) -> SourceJobNode:
         """Preserve an explicit binding when recompiling its slot."""
+        stream = self._source_streams[key]
+        name = self._captured_slot_names.get(key)
         if key in self._rebound_source_keys:
             slot = self._persistent_node_map.get(key)
             if isinstance(slot, SourceJobNode):
-                return self.source_node_class.from_stream(slot)
-        return self.source_node_class.from_stream(
-            self._source_streams[key], name=self._captured_slot_names.get(key)
-        )
+                stream = slot
+                name = slot.name
+        if isinstance(stream, SourceJobNode):
+            source = stream.bound_source
+        elif isinstance(stream, SourceSlotDeclaration):
+            source = stream.initial_source
+        else:
+            source = stream
+        if (dependency := independent_source_dependency(source, self)) is not None:
+            raise binding_dependency_error(dependency, name)
+        return self.source_node_class.from_stream(stream, name=name)
 
     def compile(self) -> None:
         """Compile recorded invocations into a frozen DAG of job nodes.
@@ -342,6 +364,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         previous_sources = self._sources
         self._sources = {}
         for key, node in self._persistent_node_map.items():
+            if isinstance(node, RunHoldingNode):
+                node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # compiled node provenance
             if isinstance(node, SourceJobNode):
                 if not self._loaded:
                     self._sources_as_captured.setdefault(key, node.bound_source)
@@ -559,7 +583,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 (ITL-1506). The job is left as it was.
             SourceSpecMismatchError: If any source's columns differ from its slot's
                 declared names, roles or types, or the source depends on a bindable
-                source slot (ITL-1559).
+                source slot or a node of this job (ITL-1559).
             ValueError: If a source key has no matching ``SourceJobNode`` slot, or an
                 operator node that caches (``LOG`` or ``REPLAY``) would read a
                 restricted source, one this bind binds or one already bound
@@ -654,9 +678,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, rebinding: Rebinding
     ) -> list[tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]]:
         """Validate the prospective job and prepare each changed slot's row form."""
-        for slot, source in rebinding:
-            require_slot_free_binding(slot.name, source)
         nodes = self._persistent_node_map.values()
+        # Walk the proposed bindings in input order so a refused batch names the
+        # same receiving slot as a single bind, then check the rest of the graph.
+        require_live_source_bindings(
+            chain((slot for slot, _ in rebinding), nodes),
+            rebinding=rebinding,
+        )
         require_consistent_sources(
             ((f"node {node.label!r}", node) for node in nodes), rebinding
         )
@@ -1190,6 +1218,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ``job.nodes``.
 
         Raises:
+            SourceSpecMismatchError: If a bound source now depends on a bindable slot
+                or the live inputs contain a cycle (ITL-1559).
             ValueError: If no database is set, or ``commit_every_rows`` is not a
                 positive integer smaller than the database's ``batch_size``.
             RuntimeError: If no pipeline has been compiled, or the job was built
@@ -1282,6 +1312,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         Raises:
             TypeError: If ``orchestrator`` is not an ``AsyncPipelineOrchestrator``;
                 run a ``SyncPipelineOrchestrator`` with ``job.run``.
+            SourceSpecMismatchError: As for ``run``.
             ValueError: As for ``run``.
             RuntimeError: As for ``run``.
             OrcapodDatabaseWriteError: As for ``run``.
@@ -1369,8 +1400,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 "computation, create a fresh PipelineJob from the original pipeline "
                 "definition."
             )
-        # Until this run finishes, what the database holds for a node is not certain.
-        self._last_run_finished = False
+        # Live inputs can change in place after a binding has been checked.
+        require_live_source_bindings(self._persistent_node_map.values())
 
         # The job's database, then a separate result database (ITL-1408): each one
         # that commits table by table.
@@ -1439,6 +1470,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for node in self._persistent_node_map.values()
         )
         self._require_distinct_slot_bindings()
+        # Once source preflight passes, stored row counts may change during the run.
+        self._last_run_finished = False
+
         hash_dag: OrcaDAG[str] = OrcaDAG()
         for u, v in self._graph_edges:
             hash_dag.add_edge(u, v)
@@ -2027,7 +2061,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             else:
                 if source is None:
                     continue
-                require_slot_free_binding(spec_name, source)
+                if (dependency := independent_source_dependency(source)) is not None:
+                    raise binding_dependency_error(dependency, spec_name)
                 try:
                     # A rebuilt source whose column types changed is treated as
                     # one that could not be rebuilt (ITL-1112).
@@ -2304,6 +2339,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
         job_dag: OrcaDAG = OrcaDAG()
         for node in job._persistent_node_map.values():
+            if isinstance(node, RunHoldingNode):
+                node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
             job_dag.add_node(node)
         for u_hash, v_hash in job._graph_edges:
             u_node = job._persistent_node_map.get(u_hash)

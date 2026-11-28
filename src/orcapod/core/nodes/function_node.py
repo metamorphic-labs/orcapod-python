@@ -331,8 +331,8 @@ def run_job_node(
 ) -> None:
     """Run a job node as its ``run()`` does (developer, November 13, 2026; ITL-1095).
 
-    Source registrations are checked as in ``job.run()`` before reading new data. Every
-    source feeding the node is first checked for new data (``check_sources``,
+    Source bindings and registrations are checked as in ``job.run()``. Every
+    source feeding the node is then checked for new data (``check_sources``,
     ITL-1102). Nothing runs when the node then holds a current run
     (``holds_current_run``). Otherwise a node that depends on job nodes runs with them
     (``run_with_dependencies``) and one built over streams outside a job runs alone
@@ -356,7 +356,9 @@ def run_job_node(
     )
     from orcapod.pipeline.restrictions import refuse_restriction_conflicts
     from orcapod.pipeline.run_summary import warn_row_failures
+    from orcapod.pipeline.source_consistency import require_live_source_bindings
 
+    require_live_source_bindings([node])
     require_run_source_consistency(node)
     # A source read under two restrictions, or a caching operator over a restricted
     # source, is refused before any source is checked and before anything is
@@ -1098,14 +1100,7 @@ class FunctionNode(FunctionNodeBase):
         node._data_context = contexts.resolve_saved_context(
             descriptor.get("data_context_key")
         )
-        from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
-
-        config_dict = descriptor.get("config")
-        node._orcapod_config = (
-            OrcapodConfig.from_dict(config_dict)
-            if config_dict is not None
-            else DEFAULT_CONFIG
-        )
+        node._orcapod_config = OrcapodConfig.from_node_descriptor(descriptor)
 
         # From ContentIdentifiableBase
         node._content_hash_cache = {}
@@ -1834,7 +1829,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             A ``FunctionJobNode`` in read-only stub mode
             (``load_status=UNAVAILABLE``).
         """
-        from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
         from orcapod.pipeline.serialization import LoadStatus
 
         if "table_scope" not in descriptor:
@@ -1859,12 +1853,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._data_context = contexts.resolve_saved_context(
             descriptor.get("data_context_key")
         )
-        config_dict = descriptor.get("config")
-        node._orcapod_config = (
-            OrcapodConfig.from_dict(config_dict)
-            if config_dict is not None
-            else DEFAULT_CONFIG
-        )
+        node._orcapod_config = OrcapodConfig.from_node_descriptor(descriptor)
 
         # From ContentIdentifiableBase
         node._content_hash_cache = {}
@@ -4221,6 +4210,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 config, ViewStatus.UNAVAILABLE, note="no database attached"
             )
         if self._run_entry_counts is None:
+            if status != LoadStatus.CACHE_ONLY:
+                self._require_live_bindings()
             return self._head_without_rows(
                 config, ViewStatus.NOT_COMPUTED, note=JOB_NODE_NOT_RUN_NOTE
             )
@@ -4349,6 +4340,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             InconsistentSourceError: If distinct source objects share a content
                 hash, sources with one ID differ in schema or key columns, or
                 two slots have the same live source identity.
+            SourceSpecMismatchError: If a bound source now depends on a bindable slot
+                or the live inputs contain a cycle (ITL-1559).
         """
         from orcapod.pipeline.serialization import LoadStatus
 

@@ -158,6 +158,88 @@ except InconsistentSourceError as error:
 # Source 'dict_v1:rates' has distinct source objects with one content hash in step 'first' and step 'second'. Build the source once and reuse the object. If the source ID contributes to the hash, give each source its own source_id.
 ```
 
+Each source content hash is registered to one Python object per pipeline or job.
+Build the source once and reuse that object wherever you read it. For sources
+whose hash includes their `source_id`, each source can instead have its own ID.
+Two distinct objects with the same content hash raise
+`InconsistentSourceError` even when their rows agree, including sources that read
+rows later. Capture, binding, loading and execution all check for conflicts.
+Rebinding replaces a slot's source. On load, slots with identical saved source
+configurations share one reconstructed object.
+
+A job accepts new steps only while every slot holds the exact source object
+it held when that slot was first compiled. A slot originally compiled unbound
+must be unbound. Rebinding or unbinding a slot blocks recording until all
+original bindings are restored. InconsistentSourceError names the changed
+slots. Restore the original bindings or build a new job. A job can compile
+and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
+
+As a stopgap pending ITL-1559, a job refuses bindable source slots
+(`SourceJobNode`) from another job or created standalone, including through a
+stream built from one. Pass the source itself, or use `node.as_source()` to read
+another job's stored results. A schema-only `SourceNode` declares a new unbound
+slot for each job that captures it.
+
+The ITL-1559 stopgap also refuses a prebuilt stream over the receiving job's
+own slot. Pass that slot directly into a step inside the job, or pass the
+source itself.
+
+Binding through a live input to any bindable slot, or binding to a node of the
+receiving job even through `as_source()`, raises `SourceSpecMismatchError`
+(ITL-1559). Another job's `node.as_source()` can provide stored results when its
+inputs are independent of the receiving job's nodes, including through other
+jobs' bindings. The error names the dependency or the slots involved in a
+cycle. A refused batch preserves all existing bindings.
+Direct reads and job and node runs, including load-only runs, recheck the
+binding because an operator or wrapper can change its inputs after binding.
+
+The capture and restriction checks follow wrappers that can read live inputs.
+This includes tag-copy `DerivedSource` over a live source. A `DerivedSource`
+over a job node reads stored results. Capture checks for an origin from the
+receiving job, and binding validation follows the origin's inputs because the
+derived source still uses the node's live schema and keys. Restriction checks
+stop at the wrapper, and source object registration uses the wrapper itself
+and its content hash.
+
+Capturing into a loaded job or recompiling it can lose its restored graph
+(ITL-1560). Recompilation preserves the loaded job's public `sources` mapping.
+
+The same rule applies to wrappers. Each of these pairs raises
+`InconsistentSourceError` when the objects share one content hash.
+
+| Sources used together | How to share the source |
+| --- | --- |
+| A source and a `CachedSource` over it | Build the cache once and use it in both places. |
+| Two caches over one source, or a cache and its inner cache | Choose one cache object and reuse it. |
+| Two calls to `node.as_source()` on one node | Call `as_source()` once and reuse the result. |
+| Two `DerivedSource(tags_as_data=...)` objects with the same hash | Build one derived source and reuse it. |
+| A source or its cache paired with a `SourceProxy` restored for it | Choose one source object and reuse it. |
+
+ITL-1553 tracks accepting distinct objects that represent the same source.
+ITL-1531 tracks sources that read their rows later.
+
+```python
+from orcapod import Pipeline, function_pod
+from orcapod.errors import InconsistentSourceError
+from orcapod.sources import DictSource
+
+
+@function_pod(output_keys="adjusted")
+def adjust(rate: float) -> float:
+    return rate + 1
+
+
+first = DictSource([{"rate": 3.5}], source_id="rates")
+second = DictSource([{"rate": 3.5}], source_id="rates")
+try:
+    with Pipeline("rates"):
+        adjust.pod(first, label="first")
+        adjust.pod(second, label="second")
+except InconsistentSourceError as error:
+    print(error)
+# Source 'dict_v1:rates' has distinct source objects with one content hash in step 'first' and step 'second'. Build the source once and reuse the object. If the source ID contributes to the hash, give each source its own source_id.
+```
+
 A kind's version moves when a row read before a change of its implementation could read
 differently after it (other values, other Arrow types, another record id). Saved jobs keep
 each source's name and version apart; a job loaded where a kind's version moved rebuilds the
@@ -211,6 +293,26 @@ run-end-encoded types are not supported: a source, and a stream built from an Ar
 your own, refuses a column whose type is or holds one, naming it (a stream's identity is its
 Arrow schema hash, which cannot hold them). Cast a list view to the large list of the same
 items, and expand a run-end-encoded column with `pyarrow.compute.run_end_decode`.
+
+Top-level `T` and `T | None` describe different column fields. Python declarations
+leave nested Arrow fields nullable in data context v1, so `list[int]` and
+`list[int | None]` use one Arrow type. A source can carry null items in either case
+for supported types. If you supply an Arrow schema, Orcapod keeps its nested flags.
+For example, `pa.large_list(pa.field("item", pa.int64(), nullable=False))` declares
+required items. That field has a different Arrow schema identity from the default
+nullable item. Use matching nested flags when joining sources or binding a slot.
+
+When `DictSource` or `ListSource` builds a source from Python values, it checks the
+first row for a Python `float` in a top-level column declared `numpy.float32` or
+`numpy.float32 | None` in the Python schema. If it finds one, Orcapod issues a
+`ValueConversionWarning` at the caller's line. Python shows it once per call site
+by default. Arrow can round values such as `0.1` to `0.10000000149011612` or
+`1e-50` to `0.0`.
+Pass `numpy.float32` values to control the conversion, or declare the column
+`float` to retain Python float precision. A null or missing first value leaves
+the column quiet. NumPy scalars, Arrow input (including reused Arrow-backed rows
+or tags), Arrow schema declarations, and nested float32 elements are quiet.
+Datagram construction, updates, and transforms are quiet.
 
 Dictionary-encoded columns are not currently supported in Orcapod, tags and data alike. A
 column whose Arrow type is a `dictionary`, or holds one inside it (a list of dictionary values,

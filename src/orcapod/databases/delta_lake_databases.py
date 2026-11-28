@@ -5,14 +5,14 @@ import os
 import random
 import re
 import sys
-import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from time import sleep
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
 
 import polars as pl
 import pyarrow as pa
@@ -86,6 +86,61 @@ logger = logging.getLogger(__name__)
 # Directory that marks its parent directory as a Delta table.
 _DELTA_LOG_DIRECTORY = "_delta_log"
 
+# A first writer can put its Parquet files in place before publishing version zero.
+_MISSING_LOG_RETRY_DELAYS = (0.02, 0.08, 0.2, 0.5)
+
+
+def _has_parquet_magic(file: BinaryIO) -> bool:
+    """Check the header and footer markers without reading the Parquet metadata."""
+    return (
+        file.read(4) == b"PAR1"
+        and file.seek(-4, os.SEEK_END) > 4
+        and file.read(4) == b"PAR1"
+    )
+
+
+def _is_hive_partition(name: str) -> bool:
+    """Recognize the column=value syntax used by Hive partition directories."""
+    return name.find("=") > 0
+
+
+def _local_delta_log_has_content(directory: Path) -> bool:
+    """Check for any entry in the log without interpreting its contents."""
+    try:
+        with os.scandir(directory / _DELTA_LOG_DIRECTORY) as entries:
+            return next(entries, None) is not None
+    except FileNotFoundError:
+        return False
+
+
+def _local_delta_data_has_parquet(table: Path) -> bool:
+    """Look for Parquet directly in the table and in unlogged Hive partitions."""
+    pending = [table]
+    while pending:
+        directory = pending.pop()
+        try:
+            if directory != table and _local_delta_log_has_content(directory):
+                continue
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        if _is_hive_partition(entry.name) and entry.is_dir(
+                            follow_symlinks=False
+                        ):
+                            pending.append(Path(entry.path))
+                        elif entry.name.endswith(".parquet") and entry.is_file(
+                            follow_symlinks=False
+                        ):
+                            with open(entry.path, "rb") as file:
+                                if _has_parquet_magic(file):
+                                    return True
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
 # How many times a flush tries to commit a table's pending rows when other writers
 # keep committing first; after the last attempt it raises the last conflict
 # (ITL-1377). A writer that lost waits until the others pause: measured with 4
@@ -115,7 +170,7 @@ def _sleep_before_retry(attempt: int) -> None:
     not keep colliding. The wait only spaces attempts: what is committed is decided
     against the table each attempt loads.
     """
-    time.sleep(random.uniform(0, min(0.5, 0.005 * 2**attempt)))
+    sleep(random.uniform(0, min(0.5, 0.005 * 2**attempt)))
 
 
 # deltalake storage option -> where s3fs takes the same setting.
@@ -1929,7 +1984,6 @@ class DeltaTableDatabase:
             return None
 
         try:
-            # Try to load existing table
             delta_table = deltalake.DeltaTable(
                 table_uri, storage_options=self._storage_options or None
             )
@@ -1944,6 +1998,58 @@ class DeltaTableDatabase:
             # The table exists but could not be loaded: never report it as absent.
             self._delta_table_cache.pop(record_key, None)
             raise self._read_failed(record_path) from e
+
+    def _load_delta_table_for_commit(
+        self, table_uri: str
+    ) -> deltalake.DeltaTable | None:
+        """Load the current log or check that the table can safely be created.
+
+        Args:
+            table_uri: The table's storage location.
+
+        Returns:
+            The loaded table, or ``None`` if the backend reports it missing and
+            the creation check finds no orphaned data.
+
+        Raises:
+            FileNotFoundError: If the folder holds data files and the log is missing.
+        """
+        from deltalake.exceptions import TableNotFoundError
+
+        options = self._storage_options or None
+        try:
+            return deltalake.DeltaTable(table_uri, storage_options=options)
+        except TableNotFoundError as missing_log:
+            if self._is_cloud or not self._has_orphaned_delta_data_files(table_uri):
+                return None
+            for delay in _MISSING_LOG_RETRY_DELAYS:
+                sleep(delay)
+                try:
+                    return deltalake.DeltaTable(table_uri, storage_options=options)
+                except TableNotFoundError:
+                    continue
+            raise FileNotFoundError(
+                f"Found Parquet data files without a readable {_DELTA_LOG_DIRECTORY}"
+            ) from missing_log
+
+    def _has_orphaned_delta_data_files(self, table_uri: str) -> bool:
+        """Check a local candidate for a log at its path or an ancestor."""
+        root = Path(os.path.abspath(self._local_root))
+        table = Path(os.path.abspath(table_uri))
+        if not table.is_relative_to(root) or not _local_delta_data_has_parquet(table):
+            return False
+
+        try:
+            resolved = table.resolve()
+            # A database root or an alias can sit inside another table's partition.
+            # Check both chains up to the filesystem root, nearest directories first.
+            directories = dict.fromkeys(
+                (resolved, *resolved.parents, table, *table.parents)
+            )
+            return not any(_local_delta_log_has_content(path) for path in directories)
+        except (OSError, RuntimeError):
+            # Path.resolve raises RuntimeError for symlink loops on Python 3.11/3.12.
+            return False
 
     def _read_failed(self, record_path: tuple[str, ...]) -> OrcapodDatabaseReadError:
         """Build the error for a table at ``record_path`` that exists but cannot be read.
@@ -3789,19 +3895,13 @@ class DeltaTableDatabase:
             InputValidationError: If the stored table refuses the rows.
             StoredTableSchemaError: If the table does not satisfy the queued schema guard.
         """
-        from deltalake.exceptions import CommitFailedError, TableNotFoundError
+        from deltalake.exceptions import CommitFailedError
 
         # A column whose type Delta would not give back is written in its integer
         # form with its type recorded (ITL-928).
         combined_table = to_delta_layout(original_table)
-        # Only TableNotFoundError means "absent": a table that exists but cannot be
-        # loaded is never created over (ITL-884).
         try:
-            delta_table = deltalake.DeltaTable(
-                table_uri, storage_options=self._storage_options or None
-            )
-        except TableNotFoundError:
-            delta_table = None
+            delta_table = self._load_delta_table_for_commit(table_uri)
         except Exception as load_error:
             raise OrcapodDatabaseReadError(
                 table_uri, abs_path_components

@@ -335,6 +335,7 @@ def _shared_operator_inputs(
             tag_columns=tags,
             tag_only_columns=not data_tags,
             source_id=source_id,
+            label=source_id,
         )
 
     left_tags = ("b", "a") if reverse_tags else ("a", "b")
@@ -430,9 +431,9 @@ async def test_direct_unknown_pair_refuses_before_emitting_a_warning() -> None:
 async def test_empty_right_after_operator_node_is_rewired() -> None:
     """A node rewired to an unkeyed pair passes through its left rows."""
     left, other, right = _shared_operator_inputs(False, False)
-    empty = right.polars_filter(u=0)
     job = PipelineJob(name="rewired_semijoin", database=InMemoryArrowDatabase())
     with job:
+        empty = right.polars_filter(u=0)
         _ = SemiJoin()(left, empty, label="step")
     node = job.nodes["step"]
     assert isinstance(node, OperatorJobNode)
@@ -525,8 +526,12 @@ async def test_empty_right_in_loaded_job(tmp_path: Path, shared_tags: bool) -> N
     _ = left_path.write_text(
         f"{','.join(left_tags)},x,y\n1,10,4,7\n2,20,5,8\n3,30,6,9\n"
     )
-    left = CSVSource(str(left_path), tag_columns=left_tags, tag_only_columns=True)
-    right = CSVSource(str(right_path), tag_columns=("a", "b"), tag_only_columns=True)
+    left = CSVSource(
+        str(left_path), tag_columns=left_tags, tag_only_columns=True, label="left"
+    )
+    right = CSVSource(
+        str(right_path), tag_columns=("a", "b"), tag_only_columns=True, label="right"
+    )
     db_path = tmp_path / "db"
     job = PipelineJob(name="loaded_semijoin", database=DeltaTableDatabase(db_path))
     with job:

@@ -20,6 +20,7 @@ from orcapod.errors import (
 )
 from orcapod.operators import MapData, SemiJoin
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
+from orcapod.pipeline.pod_invocation import OperatorInvocation
 from orcapod.pipeline.source_consistency import require_consistent_sources
 from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 from orcapod.sources import (
@@ -301,6 +302,60 @@ def test_tag_copy_uses_live_arrow_schema_after_proxy_binding(
     assert first.arrow_schemas[1].field("x").type == pa.int64()
 
 
+def test_refused_source_run_preserves_saved_expected_rows(tmp_path: Path) -> None:
+    """Keep the prior row counts when the source check refuses a new run."""
+
+    def source(kind: pa.DataType) -> ArrowTableSource:
+        """Build a tagged source whose columns all use the given Arrow type."""
+        return ArrowTableSource(
+            pa.table({name: pa.array([1, 2], type=kind) for name in ("t1", "t2", "x")}),
+            tag_columns=["t1", "t2"],
+            tag_only_columns=True,
+            infer_nullable=True,
+            source_id="origin",
+        )
+
+    narrow = source(pa.int32())
+    wide = source(pa.int64())
+    proxy = SourceProxy(
+        narrow.source_id,
+        narrow.content_hash().to_string(),
+        narrow.pipeline_hash().to_string(),
+        *narrow.output_schema(),
+    )
+    left = DerivedSource(proxy, tags_as_data={"t1": "copy"}, source_id="shared")
+    right = DerivedSource(narrow, tags_as_data={"t2": "copy"}, source_id="shared")
+    assert left.arrow_schemas[1].field("x").type == pa.int64()
+    proxy.bind(narrow)
+
+    with PipelineJob(database=InMemoryArrowDatabase()) as job:
+        _ = increment.pod(
+            DerivedSource(
+                wide, tags_as_data={"t1": "copy"}, source_id="slot_a", label="slot_a"
+            ),
+            label="left",
+        )
+        _ = increment_again.pod(
+            DerivedSource(
+                narrow, tags_as_data={"t2": "copy"}, source_id="slot_b", label="slot_b"
+            ),
+            label="right",
+        )
+    job.bind(sources={"slot_a": left, "slot_b": right})
+    _ = job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+    expected = json.loads(path.read_text())["run"]["expected_rows"]
+    assert expected["left"] == expected["right"] == 2
+
+    proxy.unbind()
+    with pytest.raises(InconsistentSourceError, match="different schemas"):
+        _ = job.run()
+    proxy.bind(narrow)
+    job.save(path)
+    assert json.loads(path.read_text())["run"].get("expected_rows") == expected
+
+
 @pytest.mark.parametrize("label", [None, "repeated"])
 def test_capture_distinguishes_repeated_step_labels(label: str | None) -> None:
     name = label or "increment"
@@ -567,6 +622,34 @@ def test_schema_conflicts_at_capture_and_bind() -> None:
         job.bind(sources={"left": first, "right": second})
     for part in (first.source_id, "left", "right", "source_id"):
         assert part in str(error.value)
+
+
+def test_deferred_capture_refuses_new_source_conflict() -> None:
+    """Recheck the graph when a previously prepared invocation records."""
+
+    pipeline = Pipeline("deferred capture")
+    first = _dict(1)
+    second = _dict(2)
+    initial = MapData({"x": "initial"})
+    other = MapData({"x": "other"})
+    record_first = pipeline.prepare_invocation(
+        OperatorInvocation(initial, (first,), "first")
+    )
+    record_conflicting = pipeline.prepare_invocation(
+        OperatorInvocation(other, (second,), "conflicting")
+    )
+    record_shared = pipeline.prepare_invocation(
+        OperatorInvocation(other, (first,), "reused")
+    )
+    record_first()
+    before = pipeline.graph.copy()
+    with pytest.raises(InconsistentSourceError, match="distinct source objects"):
+        record_conflicting()
+    assert set(pipeline.graph.nodes) == set(before.nodes)
+    assert set(pipeline.graph.edges) == set(before.edges)
+    record_shared()
+    pipeline.compile()
+    assert set(pipeline.nodes) == {"first", "reused", "shared"}
 
 
 @pytest.mark.parametrize("graph_type", [Pipeline, PipelineJob])

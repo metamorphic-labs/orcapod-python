@@ -4,9 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
-from orcapod.errors import InconsistentSourceError, SourceSpecMismatchError
+from orcapod.errors import (
+    InconsistentSourceError,
+    SourceSpecMismatchError,
+    live_input_cycle_error,
+)
 from orcapod.utils.schema_utils import arrow_schema_identity
 
 if TYPE_CHECKING:
@@ -14,6 +19,7 @@ if TYPE_CHECKING:
 
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.base import RootSource
+    from orcapod.pipeline.job import PipelineJob
     from orcapod.pipeline.pod_invocation import PodInvocation
     from orcapod.pipeline.restrictions import Rebinding
     from orcapod.protocols.core_protocols import StreamProtocol
@@ -41,26 +47,158 @@ def require_distinct_slot_bindings(
             )
 
 
-def require_slot_free_binding(name: str, source: StreamProtocol | None) -> None:
-    """Report a proposed binding that reads a bindable job slot."""
+def binding_dependency_error(
+    dependency: StreamProtocol, name: str | None = None
+) -> SourceSpecMismatchError:
+    """Name the dependency that makes a slot binding unsupported."""
     from orcapod.core.nodes.source_node import SourceJobNode
+
+    target = "a source slot" if name is None else f"source slot {name!r}"
+    if isinstance(dependency, SourceJobNode):
+        detail = f"source slot {dependency.name!r}"
+        remedy = "use a non-slot node's as_source() to read stored results"
+    else:
+        detail = f"node {dependency.label!r} of the same job"
+        remedy = "use another job's node.as_source() to read stored results"
+    return SourceSpecMismatchError(
+        f"Binding {target} to a source that depends on {detail} "
+        f"is not supported yet (ITL-1559). Pass the underlying source, or {remedy}."
+    )
+
+
+def owned_node_dependency(
+    stream: StreamProtocol, owner: PipelineJob
+) -> StreamProtocol | None:
+    """Return an own-job node read directly or through a stored-result source."""
+    from orcapod.core.nodes.staleness import RunHoldingNode
+    from orcapod.core.sources.derived_source import DerivedSource
+
+    dependency = (
+        stream.stored_result_origin if isinstance(stream, DerivedSource) else stream
+    )
+    if isinstance(dependency, RunHoldingNode) and dependency._belongs_to_job(owner):  # pyright: ignore[reportPrivateUsage]  # binding checks use node provenance
+        return dependency
+    return None
+
+
+@dataclass(frozen=True)
+class _Binding:
+    """The policy for a slot's source, with an optional slot still being inferred."""
+
+    owner: PipelineJob | None
+    slot: SourceJobNode | None = None
+
+
+def _binding_dependency(
+    streams: Iterable[StreamProtocol],
+    binding: _Binding | None = None,
+    rebinding: Rebinding = (),
+) -> StreamProtocol | None:
+    """Walk live and stored-result dependencies before a read resolves them.
+
+    The path tracks identity across all wrappers and jobs. At a stored-result
+    origin the live-slot restriction ends. The metadata dependency still leads
+    into the origin's inputs and bound slots, where the receiving binding's
+    own-job restriction applies. Check that ancestry after the cycle walk so
+    cycles still report all their slots.
+    """
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.sources.derived_source import DerivedSource
     from orcapod.pipeline.restrictions import streams_beneath
 
-    # TODO(ITL-1559): live slot references can create cycles or retain an old
-    # slot after recompilation. Stored-result sources end the live-input walk.
-    pending = [] if source is None else [source]
-    visited: set[int] = set()
+    pending = [(stream, binding, False) for stream in reversed(tuple(streams))]
+    active: dict[int, StreamProtocol] = {}
+    visited: set[tuple[int, bool, int]] = set()
+    stored_bindings: list[tuple[StreamProtocol, PipelineJob, SourceJobNode | None]] = []
     while pending:
-        stream = pending.pop()
-        if id(stream) in visited:
+        stream, current_binding, leaving = pending.pop()
+        identity = id(stream)
+        owner = current_binding.owner if current_binding is not None else None
+        key = (identity, current_binding is not None, id(owner))
+        if leaving:
+            del active[identity]
+            visited.add(key)
             continue
-        visited.add(id(stream))
-        if isinstance(stream, SourceJobNode):
-            raise SourceSpecMismatchError(
-                f"Binding source slot {name!r} to a source that depends on source "
-                f"slot {stream.name!r} is not supported yet (ITL-1559)."
+        if current_binding is not None:
+            dependency = None
+            if isinstance(stream, SourceJobNode):
+                dependency = stream
+            elif owner is not None:
+                dependency = owned_node_dependency(stream, owner)
+            if dependency is not None:
+                if current_binding.slot is None:
+                    return dependency
+                raise binding_dependency_error(dependency, current_binding.slot.name)
+        if identity in active:
+            cycle = list(active.values())[list(active).index(identity) :]
+            slots = [node for node in cycle if isinstance(node, SourceJobNode)]
+            if len(slots) == 1 and not any(
+                isinstance(node, DerivedSource)
+                and node.stored_result_origin is not None
+                for node in cycle
+            ):
+                raise binding_dependency_error(slots[0], slots[0].name)
+            raise live_input_cycle_error(
+                stream.label, slots=tuple(slot.name for slot in slots)
             )
-        pending.extend(streams_beneath(stream))
+        if key in visited:
+            continue
+        active[identity] = stream
+        pending.append((stream, current_binding, True))
+        if (
+            isinstance(stream, DerivedSource)
+            and (origin := stream.stored_result_origin) is not None
+        ):
+            if current_binding is not None and owner is not None:
+                stored_bindings.append((origin, owner, current_binding.slot))
+            pending.append((origin, None, False))
+        else:
+            if isinstance(stream, SourceJobNode):
+                slot_owner = stream._job_binding_owner()  # pyright: ignore[reportPrivateUsage]  # active slot's provenance
+                current_binding = _Binding(slot_owner, stream)
+            pending.extend(
+                (upstream, current_binding, False)
+                for upstream in reversed(streams_beneath(stream, rebinding))
+            )
+
+    checked_origins: set[tuple[int, int]] = set()
+    for origin, owner, slot in stored_bindings:
+        ancestry = [origin]
+        while ancestry:
+            stream = ancestry.pop()
+            origin_key = (id(stream), id(owner))
+            if origin_key in checked_origins:
+                continue
+            checked_origins.add(origin_key)
+            dependency = owned_node_dependency(stream, owner)
+            if dependency is not None:
+                if slot is None:
+                    return dependency
+                raise binding_dependency_error(dependency, slot.name)
+            if (
+                isinstance(stream, DerivedSource)
+                and (stored_origin := stream.stored_result_origin) is not None
+            ):
+                ancestry.append(stored_origin)
+            else:
+                ancestry.extend(reversed(streams_beneath(stream, rebinding)))
+    return None
+
+
+def independent_source_dependency(
+    source: StreamProtocol | None, owner: PipelineJob | None = None
+) -> StreamProtocol | None:
+    """Return a forbidden dependency before inferring or creating a source slot."""
+    if source is None:
+        return None
+    return _binding_dependency((source,), _Binding(owner))
+
+
+def require_live_source_bindings(
+    streams: Iterable[StreamProtocol], rebinding: Rebinding = ()
+) -> None:
+    """Check live bindings before resolving schemas or hashes, reading rows or running."""
+    _binding_dependency(streams, rebinding=rebinding)
 
 
 def invocation_source_uses(invocations: Iterable[PodInvocation]) -> Iterable[SourceUse]:

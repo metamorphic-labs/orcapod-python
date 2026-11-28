@@ -756,10 +756,16 @@ class StreamBase(TraceableBase):
     _recording_trackers: tuple[ReferenceType[TrackerProtocol], ...] = ()
 
     def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
-        """Remember which trackers accepted the invocation that made this stream."""
-        self._recording_trackers = tuple(
-            ref(tracker) for tracker in manager.get_active_trackers()
-        )
+        """Remember recording provenance where a tracker supports weak references."""
+        recordings: list[ReferenceType[TrackerProtocol]] = []
+        for tracker in manager.get_active_trackers():
+            try:
+                recordings.append(ref(tracker))
+            except TypeError:
+                # Trackers implementing only the public protocol can use slots
+                # without weak-reference support. Their callbacks still run.
+                continue
+        self._recording_trackers = tuple(recordings)
         return self
 
     def _was_recorded_by(self, tracker: TrackerProtocol) -> bool:

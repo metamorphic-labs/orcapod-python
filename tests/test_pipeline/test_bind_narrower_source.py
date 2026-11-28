@@ -23,6 +23,7 @@ import pytest
 
 import orcapod
 from orcapod import PipelineJob, function_pod
+from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
 from orcapod.core.operators import Join, MapData
@@ -596,13 +597,12 @@ def _xw_job() -> PipelineJob:
 def test_meta_columns_of_a_narrower_stream_are_kept() -> None:
     """The ``__`` columns a job node's rows carry reach the rows of a narrower bind."""
 
-    @function_pod(output_keys="x")
     def same(v: int) -> int:
         """Return ``v``."""
         return v
 
     stream = FunctionJobNode(
-        same.pod,  # pyright: ignore[reportArgumentType]  # the decorator's pod type is not declared as FunctionPodProtocol
+        FunctionPod.from_fn(same, output_keys="x"),
         DictSource(
             [{"id": 0, "v": 1}],
             tag_columns=["id"],
@@ -611,6 +611,7 @@ def test_meta_columns_of_a_narrower_stream_are_kept() -> None:
             source_id="o",
         ),
         pipeline_database=InMemoryArrowDatabase(),
+        label="same",
     )
     _ = stream.run()
     job = PipelineJob(name="j", database=InMemoryArrowDatabase())

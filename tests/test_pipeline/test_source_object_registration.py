@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, cast
 
@@ -397,6 +400,275 @@ def test_binding_refuses_projection_over_the_receiving_slot(
     assert job.sources == before
     assert slot.run().table.to_pylist() == ROWS
     assert job.nodes["b"].bound_source is before["b"]
+
+
+@pytest.mark.parametrize("load_only", [False, True])
+@pytest.mark.parametrize(
+    "entry", ["sync", "async_orchestrator", "run_async", "slot", "node"]
+)
+def test_run_refuses_slot_cycle_created_by_upstream_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, load_only: bool
+) -> None:
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.operators import SelectDataColumns
+
+    job = _job(tmp_path)
+    slot = cast(SourceJobNode, job.nodes["a"])
+    source = job.sources["a"]
+    projection = OperatorJobNode(SelectDataColumns(["x", "y"]), [source])
+    job.bind(sources={"a": projection})
+    _ = projection.run()
+    assert slot.run().table.to_pylist() == ROWS
+    projection.upstreams = (slot,)
+
+    def unexpected_check() -> bool:
+        pytest.fail("A source was checked before the invalid binding was refused")
+
+    monkeypatch.setattr(job.sources["b"], "check_for_new_data", unexpected_check)
+    with pytest.raises(SourceSpecMismatchError, match=r"slot 'a'.*slot 'a'.*ITL-1559"):
+        if entry == "run_async":
+            _ = asyncio.run(job.run_async(load_only=load_only))
+        elif entry == "slot":
+            _ = slot.run(load_only=load_only)
+        elif entry == "node":
+            _ = job.nodes["result_a"].run(load_only=load_only)
+        else:
+            orch = (
+                AsyncPipelineOrchestrator
+                if entry == "async_orchestrator"
+                else SyncPipelineOrchestrator
+            )
+            _ = job.run(orchestrator=orch(), load_only=load_only)
+
+    projection.upstreams = (source,)
+    assert slot.bound_source is projection
+    assert slot.run().table.to_pylist() == ROWS
+
+
+def test_standalone_slot_run_refuses_cycle_created_by_upstream_replacement() -> None:
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.operators import SelectDataColumns
+
+    source = _shifted_source("ordinary", 10)
+    projection = OperatorJobNode(SelectDataColumns(["x", "y"]), [source])
+    slot = SourceJobNode("standalone", bound_source=projection)
+    _ = projection.run()
+    projection.upstreams = (slot,)
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'standalone'.*slot 'standalone'.*ITL-1559"
+    ):
+        _ = slot.run()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["table", "iteration", "async_iteration", "hash", "head", "preview", "as_source"],
+)
+def test_standalone_reads_refuse_slot_cycle_created_by_upstream_replacement(
+    entry: str,
+) -> None:
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.operators import SelectDataColumns
+
+    source = DictSource(
+        [{"t": "a", "x": 80}, {"t": "b", "x": 81}],
+        source_id="ordinary",
+        tag_columns=["t"],
+        tag_only_columns=True,
+    )
+    projection = OperatorJobNode(
+        SelectDataColumns(["x"]), [source], pipeline_database=InMemoryArrowDatabase()
+    )
+    slot = SourceJobNode("a", bound_source=projection)
+    projection.upstreams = (slot,)
+
+    async def read_async() -> None:
+        _ = [row async for row in slot.async_iter_data()]
+
+    message = r"slot 'a'.*slot 'a'.*ITL-1559.*Pass the underlying source"
+    if entry == "preview":
+        preview = slot._repr_html_()
+        assert re.search(message, preview)
+        return
+    reads = {
+        "table": slot.as_table,
+        "iteration": lambda: list(slot.iter_data()),
+        "async_iteration": lambda: asyncio.run(read_async()),
+        "hash": slot.content_hash,
+        "head": slot.head,
+        "as_source": projection.as_source,
+    }
+    with pytest.raises(SourceSpecMismatchError, match=message):
+        _ = reads[entry]()
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("entry", ["run", "table", "iteration", "head", "preview"])
+def test_live_binding_refuses_foreign_slot_introduced_by_proxy_rebind(
+    tmp_path: Path, warm: bool, entry: str
+) -> None:
+    from orcapod.core.sources.source_proxy import SourceProxy
+    from orcapod.sources import CachedSource, DerivedSource
+
+    foreign = _job(tmp_path).nodes["b"]
+    ordinary = DerivedSource(
+        _shifted_source("ordinary", 10), source_id="copy", tags_as_data={"t1": "copy"}
+    )
+    candidate = DerivedSource(
+        CachedSource(
+            cast(SourceProtocol, foreign), cache_database=InMemoryArrowDatabase()
+        ),
+        source_id="copy",
+        tags_as_data={"t1": "copy"},
+    )
+    proxy = SourceProxy(
+        ordinary.source_id,
+        ordinary.content_hash().to_string(),
+        ordinary.pipeline_hash().to_string(),
+        *ordinary.output_schema(),
+    )
+    proxy.bind(ordinary)
+    outer = DerivedSource(
+        proxy, source_id="outer", label="outer", tags_as_data={"t2": "other"}
+    )
+    with PipelineJob(database=InMemoryArrowDatabase()) as job:
+        _ = total.pod(outer, label="result")
+    slot = job.nodes["outer"]
+    if warm:
+        assert slot.as_table()["x"].to_pylist() == [11, 13]
+        if entry == "run":
+            _ = job.run()
+
+    proxy.bind(candidate)
+    message = r"slot 'outer'.*slot 'b'.*ITL-1559.*Pass the underlying source"
+    if entry == "preview":
+        assert re.search(message, slot._repr_html_())
+    elif entry == "run":
+        for run in (slot.run, job.nodes["result"].run, job.run):
+            with pytest.raises(SourceSpecMismatchError, match=message):
+                _ = run()
+    else:
+        reads = {
+            "table": slot.as_table,
+            "iteration": lambda: list(slot.iter_data()),
+            "head": slot.head,
+        }
+        with pytest.raises(SourceSpecMismatchError, match=message):
+            _ = reads[entry]()
+
+
+def test_operator_run_cycle_diagnostic_names_the_step_and_remedy() -> None:
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.operators import SelectDataColumns
+
+    source = _shifted_source("ordinary", 10)
+    projection = OperatorJobNode(SelectDataColumns(["x"]), [source], label="project")
+    projection.upstreams = (projection,)
+
+    with pytest.raises(
+        SourceSpecMismatchError,
+        match=r"cycle.*'project'.*ITL-1559.*Remove the circular input",
+    ):
+        _ = projection.run()
+
+
+def test_warm_operator_read_validates_live_bindings_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Avoid a second validation walk when staleness already checks the operator."""
+    from orcapod.pipeline import source_consistency
+
+    with PipelineJob(database=InMemoryArrowDatabase()) as job:
+        _ = _source(tmp_path, "dict", "rows").map_data({"x": "value"}, label="mapped")
+    _ = job.run()
+    mapped = job.nodes["mapped"]
+    validate = source_consistency.require_live_source_bindings
+    calls = 0
+
+    def count_validation(streams: Iterable[StreamProtocol]) -> None:
+        """Count validations starting at the compiled operator."""
+        nonlocal calls
+        roots = tuple(streams)
+        if len(roots) == 1 and roots[0] is mapped:
+            calls += 1
+        validate(roots)
+
+    monkeypatch.setattr(
+        source_consistency, "require_live_source_bindings", count_validation
+    )
+    assert mapped.held_row_count() == len(ROWS)
+    assert calls == 1
+
+
+@pytest.mark.parametrize("target", ["proxy", "slot"])
+def test_last_modified_and_run_refuse_cycle_through_proxy_delegate(target: str) -> None:
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.sources.source_proxy import SourceProxy
+    from orcapod.sources import DerivedSource
+
+    source = _shifted_source("ordinary", 10)
+    proxy = SourceProxy(
+        source.source_id,
+        source.content_hash().to_string(),
+        source.pipeline_hash().to_string(),
+        *source.output_schema(),
+    )
+    proxy.bind(source)
+    derived = DerivedSource(proxy, source_id="copy", tags_as_data={"t1": "copy"})
+    slot = SourceJobNode("a", bound_source=derived)
+    proxy.bind(proxy)
+
+    with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559"):
+        _ = (proxy if target == "proxy" else slot).last_modified
+    with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559"):
+        _ = slot.run(load_only=True)
+    proxy.bind(source)
+    assert slot.last_modified is not None
+
+
+def test_staleness_refuses_cycle_of_job_operators() -> None:
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.operators import SelectDataColumns
+
+    source = _shifted_source("ordinary", 10)
+    projection = OperatorJobNode(SelectDataColumns(["x", "y"]), [source])
+    _ = projection.run()
+    projection.upstreams = (projection,)
+    with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559"):
+        _ = projection.is_stale
+    with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559"):
+        _ = projection.run()
+    projection.upstreams = (source,)
+    assert not projection.is_stale
+
+
+@pytest.mark.parametrize("name", [None, "a"])
+@pytest.mark.parametrize("wrapper", ["cache", "projection"])
+def test_from_stream_refuses_slot_dependency_before_inferring_name(
+    tmp_path: Path, name: str | None, wrapper: str
+) -> None:
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.operators import SelectDataColumns
+    from orcapod.sources import CachedSource
+
+    foreign = cast(SourceJobNode, _job(tmp_path).nodes["b"])
+    candidate = (
+        CachedSource(
+            cast(SourceProtocol, cast(object, foreign)),
+            cache_database=InMemoryArrowDatabase(),
+        )
+        if wrapper == "cache"
+        else SelectDataColumns(["x", "y"])(foreign)
+    )
+    target = r"slot 'a'" if name else r"a source slot"
+    with pytest.raises(
+        SourceSpecMismatchError,
+        match=rf"{target}.*slot 'b'.*ITL-1559.*Pass the underlying source.*as_source\(\)",
+    ):
+        _ = SourceJobNode.from_stream(candidate, name=name)
 
 
 @pytest.mark.parametrize("orchestrator", ORCHESTRATORS)
@@ -1372,3 +1644,479 @@ def test_prebuilt_stream_over_own_slot_is_refused_before_rebinding(
     assert sorted(job.direct.as_table()["out"].to_pylist()) == [13, 17]
     assert sorted(job.inside.as_table()["out"].to_pylist()) == [13, 17]
     assert sorted(job.own_slot.as_table()["out"].to_pylist()) == [9, 9]
+
+
+@function_pod(output_keys=("x", "y"))
+def same_columns(x: int, y: int) -> tuple[int, int]:
+    """Return both input columns so stored results fit the original slot."""
+    return x, y
+
+
+def _stored_result_job(
+    kind: str, offset: int = 0, *, copy: bool = False
+) -> PipelineJob:
+    """Materialize an operator or function result with the input column names."""
+    from orcapod.types import CacheMode
+
+    from orcapod.sources import DerivedSource
+
+    base = _shifted_source("a", offset)
+    source = (
+        DerivedSource(base, source_id="a", label="a", tags_as_data={"t1": "copy"})
+        if copy
+        else base
+    )
+    database = InMemoryArrowDatabase()
+    with PipelineJob("stored", database=database) as job:
+        if kind == "operator":
+            _ = source.select_data_columns(["x", "y"], label="result")
+        else:
+            _ = same_columns.pod(source, label="result")
+    if kind == "operator":
+        job.nodes["result"].attach_databases(
+            pipeline_database=database.at("stored"), cache_mode=CacheMode.LOG
+        )
+    _ = job.run()
+    return job
+
+
+@pytest.mark.parametrize("kind", ["operator", "function"])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("route", ["batch", "setter", "recompiled"])
+def test_slot_binding_refuses_its_own_stored_results(
+    kind: str, wrapped: bool, route: str
+) -> None:
+    job = _stored_result_job(kind)
+    stored = job.nodes["result"].as_source()
+    source = stored.cached(InMemoryArrowDatabase()) if wrapped else stored
+    if route == "recompiled":
+        job.compile()
+    original = job.sources["a"]
+
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'a'.*node 'result'.*ITL-1559"
+    ):
+        _rebind(job, {"a": source}, setter=route == "setter")
+
+    assert job.nodes["a"].bound_source is original
+    assert job.sources["a"] is original
+    assert job.nodes["a"].as_table()["x"].to_pylist() == [1, 3]
+
+
+def test_capture_refuses_its_own_stored_results() -> None:
+    job = _stored_result_job("operator")
+    stored = job.nodes["result"].as_source()
+    with job:
+        with pytest.raises(
+            SourceSpecMismatchError, match=r"slot .*node 'result'.*ITL-1559"
+        ):
+            _ = total.pod(stored, label="feedback")
+
+    assert "feedback" not in job.nodes
+
+
+@pytest.mark.parametrize(
+    "entry", ["sync", "async", "load_only", "slot", "node", "read"]
+)
+@pytest.mark.parametrize("kind", ["operator", "function"])
+def test_own_stored_results_introduced_by_proxy_rebind_are_refused(
+    entry: str, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcapod.core.sources.source_proxy import SourceProxy
+    from orcapod.sources import DerivedSource
+
+    job = _stored_result_job(kind, copy=True)
+    foreign = _stored_result_job(kind, offset=10, copy=True)
+    foreign_results = foreign.nodes["result"].as_source()
+    own_results = job.nodes["result"].as_source()
+    proxy = SourceProxy(
+        foreign_results.source_id,
+        foreign_results.content_hash().to_string(),
+        foreign_results.pipeline_hash().to_string(),
+        *foreign_results.output_schema(),
+    )
+    proxy.bind(foreign_results)
+    slot = job.nodes["a"]
+    result = job.nodes["result"]
+    wrapped = DerivedSource(proxy, source_id="bridged", tags_as_data={"t1": "copy"})
+    job.bind(sources={"a": wrapped})
+    _ = job.run()
+    assert sorted(result.as_table()["x"].to_pylist()) == [11, 13]
+
+    proxy.bind(own_results)
+
+    def unexpected_check() -> bool:
+        pytest.fail("A source was checked before the invalid binding was refused")
+
+    monkeypatch.setattr(wrapped, "check_for_new_data", unexpected_check)
+    reads = {
+        "sync": job.run,
+        "async": lambda: asyncio.run(job.run_async()),
+        "load_only": lambda: job.run(load_only=True),
+        "slot": slot.run,
+        "node": result.run,
+        "read": slot.as_table,
+    }
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'a'.*node 'result'.*ITL-1559"
+    ):
+        _ = reads[entry]()
+
+
+@pytest.mark.parametrize("read", ["iter_data", "async_iter_data", "held_row_count"])
+def test_cold_function_held_reads_refuse_a_slot_cycle(
+    tmp_path: Path, read: str
+) -> None:
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.operators import SelectDataColumns
+
+    job = _job(tmp_path)
+    slot = job.nodes["a"]
+    function = job.nodes["result_a"]
+    projection = OperatorJobNode(SelectDataColumns(["x", "y"]), [job.sources["a"]])
+    job.bind(sources={"a": projection})
+    projection.upstreams = (slot,)
+
+    async def read_async() -> None:
+        _ = [row async for row in function.async_iter_data()]
+
+    with pytest.raises(SourceSpecMismatchError, match=r"slot 'a'.*slot 'a'.*ITL-1559"):
+        if read == "iter_data":
+            _ = list(function.iter_data())
+        elif read == "async_iter_data":
+            asyncio.run(read_async())
+        else:
+            _ = function.held_row_count()
+
+
+def _feedback_job(name: str, *, copy: bool = False) -> PipelineJob:
+    """Build a cold function job whose results fit another job's slot."""
+    from orcapod.sources import DerivedSource
+
+    root = _shifted_source(name, 0)
+    source = (
+        DerivedSource(root, source_id=name, label=name, tags_as_data={"t1": "copy"})
+        if copy
+        else root
+    )
+    with PipelineJob(name, database=InMemoryArrowDatabase()) as job:
+        _ = same_columns.pod(source, label="result")
+    return job
+
+
+def _independent_branches_job() -> PipelineJob:
+    """Compile two distinct branches and materialize only the left result."""
+    with PipelineJob("branches", database=InMemoryArrowDatabase()) as job:
+        _ = same_columns.pod(_shifted_source("a", 0), label="left")
+        _ = same_columns.pod(_shifted_source("b", 10), label="right")
+    _ = job.nodes["left"].run()
+    return job
+
+
+@pytest.mark.parametrize(
+    "job_first", [False, True], ids=["pipeline-first", "job-first"]
+)
+@pytest.mark.parametrize("cached", [False, True], ids=["direct", "cached"])
+def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
+    job_first: bool, cached: bool
+) -> None:
+    job = _independent_branches_job()
+    other = _feedback_job("other")
+    other.bind(sources={"other": job.nodes["left"].as_source()})
+    _ = other.run()
+    stored = other.nodes["result"].as_source()
+    source = stored.cached(InMemoryArrowDatabase()) if cached else stored
+    with Pipeline("outer", auto_compile=False) as outer:
+        _ = total.pod(_shifted_source("outer", 0), label="kept")
+    outer.compile()
+
+    def public_state(pipeline: Pipeline | PipelineJob) -> tuple[object, ...]:
+        """Snapshot public topology, compiled nodes and registered sources."""
+        invocations = pipeline.to_invocations()
+        return (
+            tuple(pipeline.graph.nodes),
+            tuple(pipeline.graph.edges),
+            {label: id(node) for label, node in pipeline.nodes.items()},
+            tuple(invocations.source_streams),
+            tuple(invocation.label for invocation in invocations.invocations),
+        )
+
+    before = [public_state(pipeline) for pipeline in (job, other, outer)]
+    bindings = [
+        {name: id(source) for name, source in j.sources.items()} for j in (job, other)
+    ]
+    first, second = (job, outer) if job_first else (outer, job)
+    with first, second:
+        with pytest.raises(
+            SourceSpecMismatchError, match=r"slot .*node 'left'.*ITL-1559"
+        ):
+            _ = total.pod(source, label="feedback")
+        assert [public_state(pipeline) for pipeline in (job, other, outer)] == before
+        assert [
+            {name: id(source) for name, source in j.sources.items()}
+            for j in (job, other)
+        ] == bindings
+
+    outer.compile()
+    assert set(outer.nodes) == {"outer", "kept"}
+    assert set(job.nodes) == {"a", "b", "left", "right"}
+
+
+@pytest.mark.parametrize("setter", [False, True], ids=["batch", "setter"])
+def test_slot_binding_refuses_acyclic_stored_results_from_its_own_job(
+    setter: bool,
+) -> None:
+    job = _independent_branches_job()
+    other = _feedback_job("other")
+    other.bind(sources={"other": job.nodes["left"].as_source()})
+    _ = other.run()
+    original = job.sources["b"]
+
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'b'.*node 'left'.*ITL-1559"
+    ):
+        _rebind(job, {"b": other.nodes["result"].as_source()}, setter=setter)
+
+    assert job.sources["b"] is original
+    assert job.nodes["b"].bound_source is original
+
+
+@pytest.mark.parametrize("entry", ["run", "run_async", "load_only"])
+def test_run_refuses_acyclic_stored_results_after_other_job_rebinds(
+    entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _independent_branches_job()
+    other = _feedback_job("other")
+    _ = other.run()
+    stored = other.nodes["result"].as_source()
+    job.bind(sources={"b": stored})
+    other.bind(sources={"other": job.nodes["left"].as_source()})
+
+    def unexpected_check() -> bool:
+        pytest.fail("A source was checked before the invalid binding was refused")
+
+    monkeypatch.setattr(stored, "check_for_new_data", unexpected_check)
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'b'.*node 'left'.*ITL-1559"
+    ):
+        if entry == "run_async":
+            _ = asyncio.run(job.run_async())
+        else:
+            _ = job.run(load_only=entry == "load_only")
+
+
+@pytest.mark.parametrize("read", ["iter_data", "async_iter_data", "held_row_count"])
+def test_cold_side_effect_held_reads_refuse_rebound_stored_results(
+    tmp_path: Path, read: str
+) -> None:
+    from orcapod.core.sources.source_proxy import SourceProxy
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import CachedSource, DerivedSource
+
+    @side_effect_pod
+    def deliver(x: int, y: int) -> None:
+        pytest.fail("Reading a side-effect node must never deliver")
+
+    assert isinstance(deliver, SideEffectPod)
+    root = DerivedSource(
+        _shifted_source("a", 0), source_id="a", label="a", tags_as_data={"t1": "copy"}
+    )
+    with PipelineJob("with_effect", database=InMemoryArrowDatabase()) as job:
+        _ = same_columns.pod(root, label="result")
+        _ = deliver.process(root, label="deliver")
+    foreign = _feedback_job("a", copy=True)
+    own_rows = job.nodes["result"].as_source()
+    foreign_rows = foreign.nodes["result"].as_source()
+    disk = foreign_rows.cached(DeltaTableDatabase(tmp_path / "cache"))
+    restored = CachedSource.from_config(disk.to_config())
+    proxy = restored.cached_source
+    assert isinstance(proxy, SourceProxy)
+    proxy.bind(foreign_rows)
+    source = DerivedSource(proxy, source_id="outer", tags_as_data={"t1": "copy"})
+    job.bind(sources={"a": source})
+    node = job.nodes["deliver"]
+    assert node.held_row_count() == 0
+    proxy.bind(own_rows)
+
+    async def read_async() -> None:
+        _ = [row async for row in node.async_iter_data()]
+
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'a'.*node 'result'.*ITL-1559"
+    ):
+        if read == "iter_data":
+            _ = list(node.iter_data())
+        elif read == "async_iter_data":
+            asyncio.run(read_async())
+        else:
+            _ = node.held_row_count()
+
+
+@pytest.mark.parametrize("setter", [False, True], ids=["batch", "setter"])
+@pytest.mark.parametrize("chain", [False, True], ids=["mutual", "three_jobs"])
+def test_stored_result_bindings_refuse_cross_job_feedback(
+    setter: bool, chain: bool
+) -> None:
+    left, right = _feedback_job("left"), _feedback_job("right")
+    left_rows = left.nodes["result"].as_source()
+    right_rows = right.nodes["result"].as_source()
+    middle = _feedback_job("middle") if chain else None
+    if middle is None:
+        left.bind(sources={"left": right_rows})
+    else:
+        middle_rows = middle.nodes["result"].as_source()
+        middle.bind(sources={"middle": right_rows})
+        left.bind(sources={"left": middle_rows.cached(InMemoryArrowDatabase())})
+    assert left.nodes["left"].as_table().num_rows == 0
+    right_source = right.sources["right"]
+
+    with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559") as error:
+        _rebind(right, {"right": left_rows}, setter=setter)
+
+    assert "'left'" in str(error.value) and "'right'" in str(error.value)
+    if chain:
+        assert "'middle'" in str(error.value)
+    assert right.sources["right"] is right_source
+    assert right.nodes["right"].bound_source is right_source
+    assert left.nodes["left"].as_table().num_rows == 0
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "run",
+        "run_async",
+        "load_only",
+        "node_run",
+        "slot_table",
+        "node_table",
+        "derived_table",
+        "derived_head",
+        "node_head",
+        "staleness",
+        "current",
+        "preview",
+    ],
+)
+def test_reads_refuse_stored_result_feedback_introduced_by_proxy(entry: str) -> None:
+    from orcapod.core.sources.source_proxy import SourceProxy
+    from orcapod.sources import DerivedSource
+
+    left, right, independent = (
+        _feedback_job(name, copy=True) for name in ("left", "right", "left")
+    )
+    result = left.nodes["result"]
+    left_rows = result.as_source()
+    independent_rows = independent.nodes["result"].as_source()
+    right_rows = right.nodes["result"].as_source()
+    proxy = SourceProxy(
+        independent_rows.source_id,
+        independent_rows.content_hash().to_string(),
+        independent_rows.pipeline_hash().to_string(),
+        *independent_rows.output_schema(),
+    )
+    proxy.bind(independent_rows)
+    left.bind(
+        sources={
+            "left": DerivedSource(
+                right_rows, source_id="read_right", tags_as_data={"t1": "copy"}
+            )
+        }
+    )
+    right.bind(
+        sources={
+            "right": DerivedSource(
+                proxy, source_id="read_left", tags_as_data={"t1": "copy"}
+            )
+        }
+    )
+    proxy.bind(left_rows)
+
+    if entry == "preview":
+        message = result._repr_html_()
+    else:
+        reads = {
+            "run": left.run,
+            "run_async": lambda: asyncio.run(left.run_async()),
+            "load_only": lambda: left.run(load_only=True),
+            "node_run": result.run,
+            "slot_table": left.nodes["left"].as_table,
+            "node_table": result.as_table,
+            "derived_table": left_rows.as_table,
+            "derived_head": left_rows.head,
+            "node_head": result.head,
+            "staleness": lambda: result.is_stale,
+            "current": result.holds_current_run,
+        }
+        with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559") as error:
+            _ = reads[entry]()
+        message = str(error.value)
+    assert "'left'" in message and "'right'" in message
+    assert "cycle" in message and "ITL-1559" in message
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["delegate", "cache"])
+@pytest.mark.parametrize("late", [False, True], ids=["capture", "compile"])
+def test_pipeline_refuses_a_proxy_cycle(cached: bool, late: bool) -> None:
+    from orcapod.core.sources.source_proxy import SourceProxy
+
+    source = _shifted_source("input", 0)
+    proxy = SourceProxy(
+        source.source_id,
+        source.content_hash().to_string(),
+        source.pipeline_hash().to_string(),
+        *source.output_schema(),
+    )
+    circular = proxy.cached(InMemoryArrowDatabase()) if cached else proxy
+    graph = Pipeline("cycle")
+    if late:
+        with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559"), graph:
+            _ = total.pod(proxy, label="result")
+            proxy.bind(circular)
+    else:
+        proxy.bind(circular)
+        with graph:
+            with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559"):
+                _ = total.pod(proxy, label="result")
+        assert "result" not in graph.nodes
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="Reassigning operator inputs can leave stale held rows on direct reads (ITL-1586).",
+)
+def test_rewired_operator_slot_does_not_read_stale_rows_from_same_hash_roots() -> None:
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.operators import SemiJoin
+
+    first, other, conflict = (
+        DictSource(
+            [{"t": tag, "x": value}],
+            source_id=name,
+            tag_columns=["t"],
+            tag_only_columns=True,
+        )
+        for name, tag, value in [("same", "a", 1), ("other", "a", 2), ("same", "b", 3)]
+    )
+    assert first.content_hash() == conflict.content_hash()
+    operator = OperatorJobNode(
+        SemiJoin(),
+        [first, other],
+        label="op",
+        pipeline_database=InMemoryArrowDatabase(),
+    )
+    slot = SourceJobNode.from_stream(operator, name="slot")
+    _ = operator.run()
+    assert slot.as_table().to_pylist() == [{"t": "a", "x": 1}]
+
+    operator.upstreams = (first, conflict)
+    for run in (slot.run, operator.run):
+        with pytest.raises(InconsistentSourceError, match=r"input 1.*input 2"):
+            _ = run()
+    try:
+        rows = slot.as_table().to_pylist()
+    except InconsistentSourceError:
+        return
+    assert rows == []

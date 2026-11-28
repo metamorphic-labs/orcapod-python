@@ -259,6 +259,7 @@ class TestSourceJobNode:
     def test_slot_binding_refuses_cycles(
         self, tag_schema: Schema, data_schema: Schema, length: int
     ) -> None:
+        """Refuse a cycle and keep the previous binding and rows."""
         from orcapod.core.sources.dict_source import DictSource
         from orcapod.operators import SelectDataColumns
 
@@ -289,6 +290,7 @@ class TestSourceJobNode:
     def test_slot_binding_accepts_slot_free_source_and_unbinding(
         self, tag_schema: Schema, data_schema: Schema, cached: bool
     ) -> None:
+        """Bind and unbind an independent source, with or without a cache."""
         from orcapod.core.sources.dict_source import DictSource
         from orcapod.databases import InMemoryArrowDatabase
 
