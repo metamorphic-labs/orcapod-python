@@ -3450,7 +3450,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Calls ``_fetch_joined_records`` to obtain the raw joined table, then
         applies ``ColumnConfig``-driven column dropping to produce a
-        user-facing result. ``NODE_CONTENT_HASH_COL``, ``RECORD_ID_COL``,
+        user-facing result. When source info is requested, input tokens use
+        ``_input_source_`` and output tokens and fall-through data-tags use
+        ``_source_``. ``NODE_CONTENT_HASH_COL``, ``RECORD_ID_COL``,
         and ``INSTANCE_ID_COL``
         are always dropped — they are internal discriminator columns, not
         user-facing data. These columns are listed explicitly to ensure they are
@@ -3504,7 +3506,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
         if not column_config.source and not column_config.all_info:
             drop_columns.extend(
-                c for c in joined.column_names if c.startswith(constants.SOURCE_PREFIX)
+                c
+                for c in joined.column_names
+                if c.startswith(
+                    (constants.SOURCE_PREFIX, constants.INPUT_SOURCE_PREFIX)
+                )
             )
         if not column_config.system_tags and not column_config.all_info:
             drop_columns.extend(
@@ -3900,20 +3906,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 else (taginfo_schema, results_schema)
             ),
         )
-        # Only a fall-through data-tag keeps an input token in the output.
-        # Expose it under the usual stream prefix and discard other input tokens.
+        # A fall-through data-tag uses its input token as its output token.
+        # Other input tokens keep their distinct names for the joined record view.
         fall_through_tokens = {
             constants.INPUT_SOURCE_PREFIX + name: constants.SOURCE_PREFIX + name
             for name in data_tags
         }
-        presented_columns = [
-            name
-            for name in joined.column_names
-            if not name.startswith(constants.INPUT_SOURCE_PREFIX)
-            or name in fall_through_tokens
-        ]
-        joined = joined.select(presented_columns).rename_columns(
-            [fall_through_tokens.get(name, name) for name in presented_columns]
+        joined = joined.rename_columns(
+            [fall_through_tokens.get(name, name) for name in joined.column_names]
         )
         # In memory, each row names its data context in the datagram context column.
         joined = joined.append_column(
@@ -4066,7 +4066,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         drop_cols = [
             c
             for c in joined.column_names
-            if c.startswith(constants.META_PREFIX)
+            if c.startswith((constants.META_PREFIX, constants.INPUT_SOURCE_PREFIX))
             or c == constants.NODE_CONTENT_HASH_COL
         ]
         data_ids = [uuid.UUID(bytes=result_ids[row]) for row in chosen_row.values()]

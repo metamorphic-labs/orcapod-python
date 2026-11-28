@@ -510,8 +510,8 @@ each suffix is the stream's `pipeline_hash()` (sites 1b and 6).
 |------|-----|-------------|
 | 7 | `alice` entry id | `6172726f775f76313a000002b2c4dab9ec35d8b2ca236985ab270eeea925894edb55ba37ce6a12321929667c` |
 | 7 | `bob` entry id | `6172726f775f76313a0000029729ca8b7278a10b991bb9ca6d0cb5d0bf207da06fecc7130c3ae4d34a4d55ee` |
-| 8 | `alice` instance id | `6172726f775f76313a0000025d309ba35bcfa8c47f96f8131b565fe3090f26873513d7aab4022192bd68c45a` |
-| 8 | `bob` instance id | `6172726f775f76313a000002c2f60a9279aed09fcb0cfefd07639efbc231c0acc8dc269d9c47b4420910d774` |
+| 8 | `alice` instance id | `6172726f775f76313a000002c62e6f147b21488bbb708df133ff0258d6be8d534996f197bbaf6a34f14d1348` |
+| 8 | `bob` instance id | `6172726f775f76313a000002141ef1d422719784e62afb22beb02c57587c75f6dcb05e9e7e4cd7aaacc8166b` |
 
 A record id (site 8b) is not shown: it holds the result id. A result computed anew has a new
 id (a UUID), so its record id is new; a warm repeat that reuses the stored result reuses its

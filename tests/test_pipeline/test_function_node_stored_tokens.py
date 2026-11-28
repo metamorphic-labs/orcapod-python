@@ -143,9 +143,22 @@ def test_stored_results_keep_the_delivered_output_tokens(
         read = _node(fresh, "collide").as_table(columns={"source": True})
         assert _output_with_tokens(read).equals(delivered), f"{load_only=}"
 
-    records = first_node.get_all_records(columns={"source": True})
+    for records in (
+        first_node.get_all_records(all_info=True),
+        first_node.get_all_records(columns={"source": True}),
+    ):
+        assert records is not None
+        assert _output_with_tokens(records).equals(delivered)
+        ordered = records.sort_by("subject")
+        for name in ("z", "x", "y"):
+            input_token = ordered.column(f"_input_source_{name}")
+            assert input_token.equals(inputs.column(f"_source_{name}"))
+
+    records = first_node.get_all_records()
     assert records is not None
-    assert _output_with_tokens(records).equals(delivered)
+    assert not any(
+        name.startswith(("_source_", "_input_source_")) for name in records.column_names
+    )
 
     if ephemeral is None:
         saved = tmp_path / "job.json"
