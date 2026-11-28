@@ -1438,6 +1438,17 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         declared = self._typed_zero_row_table()
         if declared is not None:
+            from orcapod.core.operators.join import Join
+
+            # On tied Join paths, the table describes the input declarations
+            # while rows infer their own provenance fields from the values.
+            row_inferred = (
+                self._operator.row_inferred_system_tags(
+                    self._input_streams, declared.column_names
+                )
+                if isinstance(self._operator, Join)
+                else frozenset()
+            )
             expected_fields = {field.name: field for field in declared.schema}
             actual_fields = {field.name: field for field in output_table.schema}
             for name in sorted(expected_fields.keys() | actual_fields.keys()):
@@ -1446,7 +1457,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 if (
                     expected is not None
                     and actual is not None
-                    and expected.equals(actual, check_metadata=True)
+                    and (
+                        name in row_inferred
+                        or expected.equals(actual, check_metadata=True)
+                    )
                 ):
                     continue
                 raise InputValidationError(

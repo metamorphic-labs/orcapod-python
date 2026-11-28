@@ -8,7 +8,6 @@ from typing import Any, TYPE_CHECKING, cast
 
 import pyarrow as pa
 
-from orcapod.hashing.schema_cleaner import clean_schema_for_hashing
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, SourceInfoValue
 
@@ -1800,46 +1799,24 @@ def _parse_system_tag_column(
 
 def _system_tag_position_groups(
     names: Collection[str],
-    tied_positions: Sequence[Sequence[int]],
-) -> dict[tuple[str, int], dict[str, dict[str, str]]]:
-    """Group system-tag columns by path within each full pipeline hash tie."""
-    tie_by_position = {position: tie[0] for tie in tied_positions for position in tie}
-    groups: dict[tuple[str, int], dict[str, dict[str, str]]] = {}
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Group system-tag columns by provenance path, position, and field kind."""
+    groups: dict[str, dict[str, dict[str, str]]] = {}
     for name in names:
         if (parsed := _parse_system_tag_column(name)) is not None:
             field_type, provenance_path, position = parsed
-            if (tie := tie_by_position.get(int(position))) is not None:
-                groups.setdefault((provenance_path, tie), {}).setdefault(position, {})[
-                    field_type
-                ] = name
+            groups.setdefault(provenance_path, {}).setdefault(position, {})[
+                field_type
+            ] = name
     return groups
-
-
-def require_matching_system_tag_fields(
-    first: Collection[str], second: Collection[str]
-) -> None:
-    """Refuse a tie that could move a value into an undeclared field."""
-    if set(first) != set(second):
-        raise TypeError(
-            "Join inputs with the same pipeline hash must declare the same system-tag fields"
-        )
 
 
 def sorted_system_tag_nullability(
     nullable_by_name: Mapping[str, bool],
-    tied_positions: Sequence[Sequence[int]],
 ) -> dict[str, bool]:
-    """Return nullability for the source/record fields rebuilt by a tied sort."""
-    nullable: dict[str, bool] = {}
-    ties = {tie[0]: tie for tie in tied_positions}
-    for (_, tie), positions in _system_tag_position_groups(
-        nullable_by_name.keys(), tied_positions
-    ).items():
-        declarations = list(positions.values())
-        for position in ties[tie]:
-            require_matching_system_tag_fields(
-                declarations[0], positions.get(str(position), {})
-            )
+    """Give each movable system-tag field the nullability of all its inputs."""
+    nullable = dict(nullable_by_name)
+    for positions in _system_tag_position_groups(nullable).values():
         if len(positions) <= 1:
             continue
         for prefix in (
@@ -1847,37 +1824,30 @@ def sorted_system_tag_nullability(
             constants.SYSTEM_TAG_RECORD_ID_PREFIX,
         ):
             kind = prefix.removeprefix(constants.SYSTEM_TAG_PREFIX)
-            names = [fields[kind] for fields in declarations if kind in fields]
-            can_hold_null = any(nullable_by_name[name] for name in names)
+            names = [fields[kind] for fields in positions.values() if kind in fields]
+            can_hold_null = len(names) != len(positions) or any(
+                nullable_by_name[name] for name in names
+            )
             nullable.update(dict.fromkeys(names, can_hold_null))
     return nullable
 
 
-def sorted_system_tag_field(field: "pa.Field[Any]", nullable: bool) -> "pa.Field[Any]":
-    """Declare a tied field without metadata from any one operand."""
-    return field.with_nullable(nullable).remove_metadata()
+def sort_system_tag_values(table: "pa.Table") -> "pa.Table":
+    """Sort paired system tag values for columns that share the same provenance path.
 
+    System tag columns come in (source_id, record_id) pairs. Columns that differ
+    only by their canonical position (the final :N) represent streams with the same
+    pipeline_hash that were joined. For commutativity, paired (source_id, record_id)
+    tuples must be sorted together per row so that the result is independent of
+    input order.
 
-def sort_system_tag_values(
-    table: "pa.Table",
-    *,
-    tied_positions: Sequence[Sequence[int]],
-    keep_custom_with_ids: bool = False,
-) -> "pa.Table":
-    """Canonicalize system tags within each explicit full pipeline hash tie.
-
-    Sort the (source_id, record_id) pairs per row within each provenance path. A printed path can include a shortened hash,
-    so matching paths alone never make positions eligible to exchange IDs.
-    Tied operands must declare the same system-tag names. Standalone row
-    channels pass a one-row table and keep custom values on the same path
-    with their IDs, as in the original row sorter. A custom field keeps the
-    declaration at its output position when the declarations differ only
-    in metadata ignored by hashing.
+    Algorithm:
+    1. Parse each system tag column into (field_type, provenance_path, position)
+    2. Group by provenance_path — source_id and record_id at the same path+position
+       are paired
+    3. For each group with >1 position, sort per-row by (source_id, record_id) tuples
+    4. Assign sorted values back to both columns at each position
     """
-    assert not keep_custom_with_ids or table.num_rows == 1
-    if not tied_positions:
-        return table
-
     sys_tag_cols = [
         c for c in table.column_names if c.startswith(constants.SYSTEM_TAG_PREFIX)
     ]
@@ -1885,12 +1855,9 @@ def sort_system_tag_values(
     if not sys_tag_cols:
         return table
 
+    groups = _system_tag_position_groups(sys_tag_cols)
     nullable = sorted_system_tag_nullability(
-        {name: table.schema.field(name).nullable for name in sys_tag_cols},
-        tied_positions,
-    )
-    groups = _system_tag_position_groups(
-        sys_tag_cols if keep_custom_with_ids else nullable.keys(), tied_positions
+        {name: table.schema.field(name).nullable for name in sys_tag_cols}
     )
 
     source_id_field = constants.SYSTEM_TAG_SOURCE_ID_PREFIX[
@@ -1938,37 +1905,13 @@ def sort_system_tag_values(
 
         for row_idx in range(table.num_rows):
             row_tuples = [
-                (sid_values[pos_idx][row_idx], rid_values[pos_idx][row_idx], pos_idx)
+                (sid_values[pos_idx][row_idx], rid_values[pos_idx][row_idx])
                 for pos_idx in range(n_positions)
             ]
-            row_tuples.sort(
-                key=lambda pair: (pair[0] is None, pair[0], pair[1] is None, pair[1])
-            )
-            original = table
-            for destination, (sid_val, rid_val, origin) in enumerate(row_tuples):
-                sorted_sid[destination].append(sid_val)
-                sorted_rid[destination].append(rid_val)
-                if not keep_custom_with_ids or destination == origin:
-                    continue
-                from_fields = positions[sorted_positions[origin]]
-                to_fields = positions[sorted_positions[destination]]
-                for kind, name in to_fields.items():
-                    if kind in (source_id_field, record_id_field):
-                        continue
-                    column = from_fields[kind]
-                    source_field = original.schema.field(column).with_name(name)
-                    declared_field = original.schema.field(name)
-                    field = source_field
-                    if not source_field.equals(
-                        declared_field, check_metadata=True
-                    ) and clean_schema_for_hashing(pa.schema([source_field])).equals(
-                        clean_schema_for_hashing(pa.schema([declared_field])),
-                        check_metadata=True,
-                    ):
-                        field = declared_field
-                    table = table.set_column(
-                        table.schema.get_field_index(name), field, original[column]
-                    )
+            row_tuples.sort()
+            for pos_idx, (sid_val, rid_val) in enumerate(row_tuples):
+                sorted_sid[pos_idx].append(sid_val)
+                sorted_rid[pos_idx].append(rid_val)
 
         # Replace columns with sorted values
         for pos_idx, (sid_col, rid_col) in enumerate(paired_cols):
@@ -1978,8 +1921,8 @@ def sort_system_tag_values(
             ):
                 if name is not None:
                     index = table.schema.get_field_index(name)
-                    field = sorted_system_tag_field(
-                        table.schema.field(index), nullable[name]
+                    field = pa.field(
+                        name, table.schema.field(index).type, nullable=nullable[name]
                     )
                     table = table.set_column(
                         index, field, pa.array(values, type=field.type)
