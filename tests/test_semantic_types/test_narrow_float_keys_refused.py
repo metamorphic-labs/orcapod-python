@@ -644,6 +644,7 @@ class TestArrowDeclarations:
     ) -> None:
         # Register the native set decoder in the context used by source rows.
         converter = contexts.resolve_context(None).type_converter
+        assert isinstance(converter, UniversalTypeConverter)
         set_type = converter.register_python_class(set[float])
         source = DictSource(
             [{"id": 1, "k": {1e-50: 1, 2e-50: 2}, "s": {1e-50, 2e-50}, "h": 0.5}],
