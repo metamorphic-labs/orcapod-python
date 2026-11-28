@@ -107,7 +107,7 @@ class TestFoldSeparatesMembers:
         with pytest.raises(
             InputValidationError, match=rf"{SOURCE_ID_COL}.*null values"
         ):
-            _stream_with_source_ids([None, "x"])
+            _ = _stream_with_source_ids([None, "x"])
 
     def test_source_info_stays_the_list_of_member_tokens(self) -> None:
         """Only the scalar system-tag fold changed, not source info."""
