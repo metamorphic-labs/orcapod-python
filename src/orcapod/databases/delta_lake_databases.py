@@ -3434,28 +3434,18 @@ class DeltaTableDatabase:
         stored = None
         if (delta_table := self._get_delta_table(record_path)) is not None:
             try:
-                physical = _stored_arrow_schema(delta_table)
-                metadata = {
-                    field.name: metadata_bytes(field.metadata)
-                    for field in delta_table.schema().fields
-                }
+                fields = {field.name: field for field in delta_table.schema().fields}
                 required = dict.fromkeys([*projection, *(name for name, _ in pairs)])
                 for name in required:
-                    if name not in physical.names and name not in pending_schema.names:
+                    if name not in fields and name not in pending_schema.names:
                         raise KeyError(f"Column {name!r} does not exist in the table")
-                scan_columns = [name for name in required if name in physical.names]
-                scan_schema = pa.schema(
-                    physical.field(name)
-                    .with_type(
-                        arrow_utils.normalize_to_large_types(
-                            arrow_utils.normalize_view_types(physical.field(name).type),
-                            keep_null=True,
-                        )
+                scan_columns = [name for name in required if name in fields]
+                # Use the same conversion as a full Delta read, including registered
+                # extensions, but convert only the fields the scan needs.
+                scan_schema = pa.schema(  # pyright: ignore[reportArgumentType]  # Arrow C data interface
+                    deltalake.Schema([fields[name] for name in scan_columns]).to_arrow(
+                        as_large_types=True
                     )
-                    .with_metadata(
-                        cast("dict[bytes | str, bytes | str]", metadata[name])
-                    )
-                    for name in scan_columns
                 )
                 restored = from_delta_layout(
                     pa.Table.from_batches([], schema=scan_schema)
@@ -3482,17 +3472,26 @@ class DeltaTableDatabase:
             except Exception as exc:
                 raise self._read_failed(record_path) from exc
 
-        if pending is not None:
-            pending = (
-                self._project_matches(
-                    pending.filter(expression), projection, stored_schema
-                )
-                if delta_table is None or predicate_columns <= set(pending_schema.names)
-                else None
-            )
-            if pending is not None and delta_table is not None:
-                pending = self._large_layout(pending)
-        return self._combine_stored_and_pending(stored, pending, record_id_column)
+        pending_matches = None
+        if pending is not None and (
+            delta_table is None or predicate_columns <= set(pending_schema.names)
+        ):
+            pending = pending.filter(expression)
+            if pending.num_rows:
+                if projection and delta_table is not None:
+                    # Even when no stored rows matched, their fields still supply the
+                    # types, metadata and missing children of the pending projection.
+                    committed = stored_schema.empty_table().select(
+                        [name for name in projection if name in stored_schema.names]
+                    )
+                    pending = pending.select(
+                        [name for name in projection if name in pending_schema.names]
+                    )
+                    pending = self._concat_read_parts([committed, pending])
+                pending_matches = pending.select(projection)
+        return self._combine_stored_and_pending(
+            stored, pending_matches, record_id_column
+        )
 
     @staticmethod
     def _project_matches(

@@ -1124,6 +1124,8 @@ its nullable type (where nullability is inferred from the rows: a CSV file read 
 change of columns.
 
 A `CachedSourceChangedRowError` during a freshness check fails the run (ITL-1396).
+A cached source that has already read its rows skips the cache scan when the wrapped
+source's modified time is unchanged. The next read of the cache validates the stored rows.
 For other check failures, the run issues one `SourceCheckFailedWarning` per source,
 naming the source and the error. The source keeps its data and modified time, the
 run proceeds with the data the source already holds, and its `RunSummary` lists the source

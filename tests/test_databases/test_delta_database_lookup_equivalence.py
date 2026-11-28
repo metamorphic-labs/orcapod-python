@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
+from orcapod.contexts import get_default_context
 from orcapod.databases import DeltaTableDatabase
 
 PATH = ("results", "v1")
@@ -126,6 +127,56 @@ def test_projected_lookup_matches_full_schema_with_pending_rows(
         PATH, predicate, record_id_column="rid", columns=[selected]
     )
     _assert_same(actual, expected.select([selected, "rid"]))
+
+
+@pytest.mark.parametrize("kind", ["scalar", "list", "struct", "extension"])
+def test_projected_pending_only_match_has_the_flushed_schema(
+    tmp_path: Path, kind: str
+) -> None:
+    """Only the pending row matches, but the committed schema still applies."""
+    if kind == "scalar":
+        stored, pending = pa.array([10]), pa.nulls(1)
+    elif kind == "list":
+        stored = pa.array([[{"x": 10, "y": 20}]])
+        pending = pa.array([[{"x": 30}]])
+    elif kind == "struct":
+        stored = pa.array([{"x": 10, "y": 20}])
+        pending = pa.array([{"x": 30}])
+    else:
+        converter = get_default_context().type_converter
+        path_type = converter.python_type_to_arrow_type(Path)
+        assert isinstance(path_type, pa.ExtensionType)
+        stored = pa.ExtensionArray.from_storage(
+            path_type, pa.array(["/first"], type=path_type.storage_type)
+        )
+        pending = pa.ExtensionArray.from_storage(
+            path_type, pa.array(["/second"], type=path_type.storage_type)
+        )
+
+    db = DeltaTableDatabase(tmp_path)
+    for record_id, key, values in [(b"a", 100, stored), (b"b", 200, pending)]:
+        row = pa.table({"key": [key], "unselected": ["payload"]}).append_column(
+            pa.field(
+                "out",
+                values.type,
+                nullable=kind != "extension",
+                metadata={"unit": "sample"},
+            ),
+            values,
+        )
+        db.add_record(PATH, record_id, row)
+        if key == 100:
+            db.flush()
+
+    before = db.get_records_with_column_value(
+        PATH, {"key": 200}, record_id_column="rid", columns=["out"]
+    )
+    db.flush()
+    after = db.get_records_with_column_value(
+        PATH, {"key": 200}, record_id_column="rid", columns=["out"]
+    )
+    assert before is not None and after is not None and after.num_rows == 1
+    assert before.equals(after, check_metadata=True)
 
 
 LOOKUPS: list[dict[str, Any]] = [

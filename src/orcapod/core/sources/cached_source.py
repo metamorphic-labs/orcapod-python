@@ -767,7 +767,8 @@ class CachedSource(RootSource):
     def check_for_new_data(self) -> bool:
         """Check the wrapped source; move only if the next read shows new rows (ITL-1102).
 
-        The cache is checked for conflicts before the wrapped source is checked.
+        A cold check validates the cache before checking the wrapped source. Once
+        the source holds a read result, an unchanged timestamp needs no cache read.
         When the wrapped source's modified time moved since the
         cache last took in its rows (by this check, or by a check made through another
         source that wraps it), its rows are hashed and compared with the rows this
@@ -802,9 +803,9 @@ class CachedSource(RootSource):
         """
         if not isinstance(self._source, RootSource):
             return False
-        # Refuse a mismatched source id or conflicting records before checking
-        # the wrapped source, even if its modified time will stay the same.
-        self._require_rows_of_this_source(check_again=True)
+        # A cold source has no validated read result to reuse.
+        if self._presented_hashes is None:
+            _ = self._read_cache_table(conflicts_only=True, check_source_ids=True)
         # Checking a nested cache needs its would-be rows, but must leave the
         # delivery for the next consuming read.
         token = _PREPARED_CACHE_READS.set(
@@ -947,24 +948,20 @@ class CachedSource(RootSource):
             self._require_declared_types(records)
         return records
 
-    def _require_rows_of_this_source(self, *, check_again: bool = False) -> None:
+    def _require_rows_of_this_source(self) -> None:
         """Refuse a cache table holding rows of another source id (ITL-1425).
 
-        Called before the wrapped source is checked (``check_for_new_data``) or its rows
-        are read, so once a cache is found to hold another id no row of the wrapped
-        source is read or returned and nothing is written. Building the wrapped source
+        Called before the wrapped source's rows are read, so once a cache is found to
+        hold another id no row of the wrapped source is read or returned and nothing
+        is written. Building the wrapped source
         (``from_config``) may read it before the first check. The cache table is read once per
         source object, until it is found to hold this source's rows; a table not yet
-        written holds no other id. Freshness also checks for record-id conflicts,
-        even when the source id has already been checked.
+        written holds no other id.
 
         Raises:
             CachedSourceIdMismatchError: If a stored row names another source id.
         """
-        if self._source_ids_checked and not check_again:
-            return
-        if check_again:
-            _ = self._read_cache_table(conflicts_only=True, check_source_ids=True)
+        if self._source_ids_checked:
             return
         records = self._read_cache_table()
         if records is None:

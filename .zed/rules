@@ -1504,10 +1504,11 @@ data. The rules:
   a table written by hand) is refused on read, with the same error, when the stored
   schema identifies the generated record-id column
   (developer, November 28, 2026: "(b) for now"; `_require_one_content_per_record_id`,
-  called by every read of the cache's rows, by the delivery check, by the freshness
-  check and by `head()` when it holds no rows). A conflict requires different hashes
+  called by every read of the cache's rows, by the delivery check, by cold or changed
+  freshness checks and by `head()` when it holds no rows). A conflict requires different hashes
   for one record id. A source object that holds rows it already read shows them without
-  reading the cache again, on a full read and on `head()` alike. The two-writer race
+  reading the cache again, on a full read and on `head()` alike. An unchanged warm
+  freshness check uses the last read and the wrapped source's modified time. The two-writer race
   itself stays open (both can still write). Resolving the case by
   time or another tie-breaker instead of refusing is ITL-1592; never add it here. Tests
   build the state with `tests/test_core/sources/cache_versions.write_outside_the_rule`.

@@ -548,7 +548,7 @@ def test_freshness_refuses_a_conflicted_cache_over_an_unchanged_source() -> None
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
-def test_an_unchanged_job_rerun_refuses_a_newly_conflicted_cache(
+def test_an_unchanged_job_reuses_held_rows_until_it_reads_a_new_conflict(
     orchestrator: str,
 ) -> None:
     db = InMemoryArrowDatabase()
@@ -560,9 +560,10 @@ def test_an_unchanged_job_rerun_refuses_a_newly_conflicted_cache(
     assert len(CALLS) == len(ROWS)
     write_outside_the_rule(_source(_changed(ROWS, ("s1", 2))), db)
 
-    with pytest.raises(CachedSourceChangedRowError, match="1 record id"):
-        job.run(orchestrator=ORCHESTRATORS[orchestrator]())
+    job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert len(CALLS) == len(ROWS)
+    with pytest.raises(CachedSourceChangedRowError, match="1 record id"):
+        source.get_all_records()
 
 
 @pytest.mark.parametrize("read", ["head", "get_all_records"])
@@ -580,7 +581,9 @@ def test_a_warm_delta_reader_refuses_conflicts_committed_by_another_handle(
         READS[read](source)
 
 
-@pytest.mark.parametrize("operation", ["head", "notebook", "freshness"])
+@pytest.mark.parametrize(
+    "operation", ["head", "notebook", "cold-freshness", "warm-freshness"]
+)
 def test_delta_cache_validation_skips_payload_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -589,7 +592,7 @@ def test_delta_cache_validation_skips_payload_columns(
     db = DeltaTableDatabase(tmp_path)
     _ = CachedSource(_source(ROWS), cache_database=db).as_table()
     source = CachedSource(_source(ROWS), cache_database=DeltaTableDatabase(tmp_path))
-    if operation == "freshness":
+    if operation == "warm-freshness":
         _ = source.as_table()
     scans: list[list[str]] = []
     original = delta_lake_databases.delta_to_pyarrow_dataset
@@ -611,7 +614,11 @@ def test_delta_cache_validation_skips_payload_columns(
         return ScanProbe(original(*args, **kwargs))
 
     monkeypatch.setattr(delta_lake_databases, "delta_to_pyarrow_dataset", tracked)
-    if operation == "freshness":
+    if operation == "warm-freshness":
+        assert not source.check_for_new_data()
+        assert scans == []
+        return
+    if operation == "cold-freshness":
         assert not source.check_for_new_data()
     elif operation == "notebook":
         assert "could not read" not in source._repr_html_()
@@ -624,7 +631,7 @@ def test_delta_cache_validation_skips_payload_columns(
         DeltaTableDatabase.RECORD_ID_COLUMN,
         "__data_context",
     }
-    if operation == "freshness":
+    if operation == "cold-freshness":
         expected.add(record_id.replace("_tag_record_id::", "_tag_source_id::"))
     assert (
         sum(
