@@ -79,6 +79,18 @@ def _backend(database: WriteDatabase) -> WriteDatabase:
     return database
 
 
+def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
+    """Recognize stores whose durable rows we can distinguish from pending ones."""
+    return isinstance(
+        _backend(database),
+        (
+            orcapod.databases.DeltaTableDatabase,
+            orcapod.databases.InMemoryArrowDatabase,
+            orcapod.databases.ConnectorArrowDatabase,
+        ),
+    )
+
+
 class _QueueProbe(PendingCommit):
     """Capture the queue that registers a dependency through a forwarding view."""
 
@@ -139,12 +151,7 @@ def _all_records_durable(
             if not unique_ids:
                 return True
         return False
-    rows = database.get_records_by_ids(path, unique_ids)
-    return (
-        rows is not None
-        and rows.num_rows >= len(unique_ids)
-        and all(database.pending_result(path, row) is None for row in unique_ids)
-    )
+    return False
 
 
 class _Unchanged(enum.Enum):
@@ -1492,6 +1499,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         warn_restricted_aggregation(exec_dag)
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = plan_run(exec_dag, load_only=load_only)
+        writes = DatabaseWrites(
+            (pipeline_db, result_db, *self._node_database_views, self._database),
+            shared_queue=_shared_queue,
+            all_durable=_all_records_durable,
+            supports_enrollment=_supports_attachment_enrollment,
+        )
         # A database that commits a table by itself at batch_size: commit what it already
         # holds pending (writes made without a flush, or a failed run's batches) before
         # this run writes. Those rows would otherwise count towards a table's
@@ -1508,7 +1521,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
             for pending_db in pending_dbs:
                 try:
-                    pending_db.flush()
+                    self._flush_owned(pending_db, writes)
                 except OrcapodDatabaseError as exc:
                     exc.add_note(_PENDING_BEFORE_RUN_NOTE)
                     raise
@@ -1527,11 +1540,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             result_db=result_db,
             plan=plan,
             unchecked_sources=unchecked,
-            writes=DatabaseWrites(
-                (pipeline_db, result_db, *self._node_database_views, self._database),
-                shared_queue=_shared_queue,
-                all_durable=_all_records_durable,
-            ),
+            writes=writes,
         )
 
     @contextlib.contextmanager
@@ -1636,7 +1645,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Keep a failed whole flush eligible across source or database bindings."""
         try:
             database.flush()
-        except Exception:
+        except BaseException:
             self._retain_attachment_flush(queue, database, writes)
             raise
         _ = self._retry_attachment_flushes.pop(queue, None)
@@ -1720,10 +1729,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 for queue in tuple(additional):
                     database = additional.pop(queue)
                     self._flush_attachment(queue, database, prepared.writes)
-        except Exception as exc:
+        except BaseException as exc:
             for queue, attachment in additional.items():
                 self._retain_attachment_flush(queue, attachment, prepared.writes)
             clear_run_rows(plan.to_run)
+            if not isinstance(exc, Exception):
+                # Propagate an interruption with the unfinished flushes retained.
+                raise
             if isinstance(exc, OrcapodDatabaseReadError):
                 # A stored table could not be read: report the read failure itself.
                 exc.add_note(pending_note)
@@ -1733,11 +1745,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
             flush_error.add_note(pending_note)
             raise flush_error from exc
-        except BaseException:
-            # An interruption (KeyboardInterrupt, cancellation) leaves the commit's
-            # outcome unknown: no node holds the run's rows. Re-raised unchanged.
-            clear_run_rows(plan.to_run)
-            raise
 
         # Mutate self in place.
         self._has_run = True

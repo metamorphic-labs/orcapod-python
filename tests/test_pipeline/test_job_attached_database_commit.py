@@ -16,6 +16,7 @@ from orcapod.core.operators import GroupBy, SelectDataColumns
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
+    ExtensionAwareDatabase,
     InMemoryArrowDatabase,
     NoOpArrowDatabase,
 )
@@ -25,6 +26,7 @@ from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
@@ -363,7 +365,7 @@ async def test_duplicate_operator_logs_do_not_flush_an_attached_store(
     store = DeltaTableDatabase(tmp_path / "attached")
     attached = ProtocolDatabase(store) if wrapped else store
     job = _make_job(DeltaTableDatabase(tmp_path / "owned"), attached, source)
-    await _run(job, runner)
+    job.nodes["grouped"].run()
     assert len(list((tmp_path / "attached").rglob("_delta_log"))) == 1
     for label in ("other", "grouped"):
         job.nodes[label].clear_cache()
@@ -532,7 +534,7 @@ async def test_an_alias_of_a_wrapped_job_store_keeps_main_flush_order(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
-@pytest.mark.parametrize("wrapped", [False, True], ids=["native", "protocol"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["native", "extension_aware"])
 async def test_retry_commits_operator_logs_left_pending_by_a_failed_flush(
     tmp_path: Path,
     runner: str,
@@ -543,7 +545,9 @@ async def test_retry_commits_operator_logs_left_pending_by_a_failed_flush(
 ) -> None:
     """A retry commits the same record IDs even though the queue deduplicates them."""
     store = DeltaTableDatabase(tmp_path / "attached")
-    attached = ProtocolDatabase(store) if wrapped else store
+    attached = (
+        ExtensionAwareDatabase(store, UniversalTypeConverter()) if wrapped else store
+    )
     job = _make_job(DeltaTableDatabase(tmp_path / "owned"), attached, source)
 
     def fail() -> None:
@@ -769,7 +773,7 @@ async def test_a_side_effect_log_is_committed_to_its_attachment(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
-@pytest.mark.parametrize("wrapped", [False, True], ids=["native", "protocol"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["native", "extension_aware"])
 async def test_retry_commits_a_pending_side_effect_receipt_without_redelivery(
     tmp_path: Path,
     runner: str,
@@ -789,7 +793,9 @@ async def test_retry_commits_a_pending_side_effect_receipt_without_redelivery(
     with job:
         _ = SideEffectPod(deliver)(source, label="delivery")
     store = DeltaTableDatabase(tmp_path)
-    attachment = ProtocolDatabase(store) if wrapped else store
+    attachment = (
+        ExtensionAwareDatabase(store, UniversalTypeConverter()) if wrapped else store
+    )
     job.nodes["delivery"].attach_databases(attachment)
 
     def fail() -> None:
@@ -810,3 +816,123 @@ async def test_retry_commits_a_pending_side_effect_receipt_without_redelivery(
     await _run(job, runner)
     assert sorted(delivered) == [(1, 3), (2, 4)]
     assert not (tmp_path / "pending" / "_delta_log").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("backend", ["delta", "connector"])
+async def test_wrapped_duplicate_replay_leaves_other_rows_pending(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """A forwarding attachment keeps main's whole-flush behavior on replay."""
+    if backend == "delta":
+        root = tmp_path / "attached"
+        first, second = DeltaTableDatabase(root), DeltaTableDatabase(root)
+    else:
+        connector = CommitConnector()
+        first, second = (
+            ConnectorArrowDatabase(connector),
+            ConnectorArrowDatabase(connector),
+        )
+    attachment = ProtocolDatabase(first)
+    job = _make_job(InMemoryArrowDatabase(), attachment, source)
+    other = _make_job(InMemoryArrowDatabase(), second, source)
+    flushes: list[bool] = []
+    original = attachment.flush
+
+    def flush() -> None:
+        flushes.append(True)
+        if len(flushes) == 1:
+            raise OSError("temporary attachment flush failure")
+        original()
+
+    monkeypatch.setattr(attachment, "flush", flush)
+    try:
+        await _run(job, runner)
+    except OrcapodDatabaseWriteError:
+        pass  # The reviewed head enrolled the forwarding wrapper.
+    other.nodes["grouped"].run()
+    (log_path,) = second.list_table_paths()
+    attachment.refresh_table(log_path)
+    attachment.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+    job.nodes["grouped"].clear_cache()
+
+    await _run(job, runner)
+    assert second.list_table_paths() == [log_path]
+    assert not flushes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_successful_owned_preflush_retires_attachment_retry(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later owned commit error does not undo the successful pre-run flush."""
+    attached = DeltaTableDatabase(tmp_path)
+    job = _make_job(InMemoryArrowDatabase(), attached, source)
+
+    def fail() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", fail)
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+
+    job.bind(database=attached)
+    job.nodes["grouped"].clear_cache()
+    original = DeltaTableDatabase.flush
+    phases: list[tuple[str, ...]] = []
+
+    def fail_final(database: DeltaTableDatabase) -> None:
+        phases.append(database.base_path)
+        if len(phases) == 2:
+            raise OSError("owned final flush failed after pre-run flush")
+        original(database)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DeltaTableDatabase, "flush", fail_final)
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+    assert phases == [("job",), ("job",)]
+    assert list(tmp_path.rglob("_delta_log"))
+
+    job.bind(database=InMemoryArrowDatabase())
+    job.nodes["grouped"].clear_cache()
+    attached.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+    await _run(job, runner)
+    assert not (tmp_path / "pending" / "_delta_log").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_retry_commits_operator_log_after_interrupted_attachment_flush(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interruption propagates and the pending log remains eligible for retry."""
+    attached = DeltaTableDatabase(tmp_path)
+    job = _make_job(InMemoryArrowDatabase(), attached, source)
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            await _run(job, runner)
+    assert job.nodes["grouped"].as_table().num_rows == 0
+    assert not list(tmp_path.rglob("_delta_log"))
+
+    await _run(job, runner)
+    (log,) = tmp_path.rglob("_delta_log")
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2

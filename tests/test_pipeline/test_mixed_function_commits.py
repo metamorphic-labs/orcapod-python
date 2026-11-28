@@ -624,6 +624,8 @@ def test_complete_protocol_database_preserves_main_rows_and_flushes(
     ]
     expected: list[tuple[str, ...]] = [("pipeline", "mixed")] * 4
     expected.append(("pipeline", "mixed", "_result"))
-    if placement != "shared":
+    # Only this placement gives the node an independently attached native result
+    # store. Opaque result wrappers keep the same whole flushes as main.
+    if placement == "pipeline":
         expected.append(("result",))
     assert calls == expected

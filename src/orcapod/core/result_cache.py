@@ -485,7 +485,6 @@ class ResultCache:
                 self._result_database,
                 path,
                 (result_id,),
-                skip_duplicates=skip_duplicates,
                 function=True,
             ):
                 self._result_database.add_record(

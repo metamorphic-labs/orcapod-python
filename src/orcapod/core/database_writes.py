@@ -81,6 +81,7 @@ class DatabaseWrites:
         all_durable: Callable[
             [WriteDatabase, tuple[str, ...], Collection[bytes]], bool
         ],
+        supports_enrollment: Callable[[WriteDatabase], bool],
     ) -> None:
         self._owned: tuple[WriteDatabase, ...] = owned
         self._shared_queue: Callable[[WriteDatabase], object | None] = shared_queue
@@ -88,6 +89,7 @@ class DatabaseWrites:
         self._all_durable: Callable[
             [WriteDatabase, tuple[str, ...], Collection[bytes]], bool
         ] = all_durable
+        self._supports_enrollment = supports_enrollment
         self._covered: set[int] = {self.queue_id(database) for database in owned}
         self._writes: dict[tuple[int, tuple[str, ...]], _Write] = {}
         self._duplicate_logs: dict[
@@ -204,10 +206,14 @@ class DatabaseWrites:
         path: tuple[str, ...],
         record_ids: Sequence[bytes],
         *,
-        skip_duplicates: bool,
         function: bool,
     ) -> Iterator[None]:
         """Enroll a write if it has a record the database did not already hold."""
+        # Opaque stores can expose a pending token even for a durable row and
+        # their writes return no status. Keep their existing commit behavior.
+        if not self._supports_enrollment(database):
+            yield
+            return
         key = (self.queue_id(database), database.base_path + path)
         if self.covers(key[0]):
             yield
@@ -216,24 +222,24 @@ class DatabaseWrites:
         if previous is not None and function:
             yield
             return
-        if skip_duplicates:
-            # Connector reads can return both a durable record and its buffered
-            # duplicate. Count distinct IDs so those copies cannot mask a new row.
-            id_column = "__record_id"
-            rows = database.get_records_by_ids(path, set(record_ids), id_column)
-            existing: set[bytes] = (
-                set()
-                if rows is None
-                else set(cast("list[bytes]", rows[id_column].to_pylist()))
-            )
-            record_ids = [row for row in record_ids if row not in existing]
-            if not record_ids:
-                yield
-                if not function:
-                    self._duplicate_logs.setdefault(key, (database, set()))[1].update(
-                        existing
-                    )
-                return
+        # The native add methods accept every previously absent ID on success,
+        # even if the row reaches the auto-commit threshold during the call.
+        # A connector can return both durable and buffered copies of an ID.
+        id_column = "__record_id"
+        rows = database.get_records_by_ids(path, set(record_ids), id_column)
+        existing: set[bytes] = (
+            set()
+            if rows is None
+            else set(cast("list[bytes]", rows[id_column].to_pylist()))
+        )
+        record_ids = [row for row in record_ids if row not in existing]
+        if not record_ids:
+            yield
+            if not function:
+                self._duplicate_logs.setdefault(key, (database, set()))[1].update(
+                    existing
+                )
+            return
 
         log_ids: set[bytes] = set() if function else set(record_ids)
         if previous is not None:
@@ -289,7 +295,6 @@ def track_database_write(
     path: tuple[str, ...],
     record_ids: Sequence[bytes],
     *,
-    skip_duplicates: bool = True,
     function: bool = False,
 ) -> Iterator[None]:
     """Track a write when the node is running as part of a job."""
@@ -297,9 +302,7 @@ def track_database_write(
     if run is None or not record_ids or not database.stores_records:
         yield
         return
-    with run.track(
-        database, path, record_ids, skip_duplicates=skip_duplicates, function=function
-    ):
+    with run.track(database, path, record_ids, function=function):
         yield
 
 
