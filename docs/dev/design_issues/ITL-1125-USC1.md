@@ -17,4 +17,5 @@ nullability. Data meta fields and input order do not enter the comparison. The s
 read existing schema predictions and keep any new predictions local to the check.
 A refusal preserves the wiring. Unavailable declarations and read-only
 blueprints retain the previous setter behavior, including function nodes' one-input
-requirement. Arrow widths that produce identical declarations are outside this check.
+requirement. An exception during a schema read makes the declaration unavailable
+to the setter. Arrow widths that produce identical declarations are outside this check.

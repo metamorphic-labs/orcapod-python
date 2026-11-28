@@ -647,6 +647,94 @@ def test_rewiring_probe_does_not_memoize_upstream_schema(
     assert tail.upstreams[0] is right
 
 
+def _tag_by_rewire_sources(reverse: bool) -> tuple[DictSource, DictSource]:
+    """Build two tagged sources with disjoint data columns."""
+    left_items = [("id", 1), ("group", "a"), ("x", 4), ("y", 5)]
+    right_items = [("id", 1), ("group", "a"), ("q", 8), ("z", 9)]
+    tags = ["group", "id"] if reverse else ["id", "group"]
+    left = DictSource(
+        [dict(reversed(left_items) if reverse else left_items)],
+        tag_columns=tags,
+        tag_only_columns=True,
+        source_id="left",
+    )
+    right = DictSource(
+        [dict(reversed(right_items) if reverse else right_items)],
+        tag_columns=tags,
+        tag_only_columns=True,
+        source_id="right",
+    )
+    return left, right
+
+
+@pytest.mark.parametrize("kind", ["filter", "function"])
+def test_rewiring_repairs_tail_below_a_stale_tag_by(kind: str) -> None:
+    """A stale TagBy prediction cannot block a repair that runs successfully."""
+    left, right = _tag_by_rewire_sources(False)
+    with PipelineJob(name="repair") as job:
+        semi = SemiJoin()(left, right, label="semi")
+        tagged = semi.tag_by("x", label="tagged")
+        if kind == "filter":
+            _ = tagged.filter(id=1, label="tail")
+        else:
+            _ = _total.pod(tagged, strict_columns=True, label="tail")
+        _ = left.tag_by("x", label="replacement")
+
+    semi = job.nodes["semi"]
+    tail = job.nodes["tail"]
+    replacement = job.nodes["replacement"]
+    assert isinstance(semi, OperatorJobNode)
+    assert isinstance(tail, (OperatorJobNode, FunctionJobNode))
+    semi.upstreams = tuple(reversed(semi.upstreams))
+    assert set(semi.output_schema()[1]) == {"q", "z"}
+
+    tail.upstreams = (replacement,)
+
+    assert tail.upstreams == (replacement,)
+    if kind == "filter":
+        assert set(tail.output_schema()[1]) == {"x", "y"}
+        assert tail.run().table.to_pylist() == [{"id": 1, "group": "a", "x": 4, "y": 5}]
+    else:
+        assert set(tail.output_schema()[1]) == {"total"}
+        assert tail.run().table.to_pylist() == [
+            {"id": 1, "group": "a", "x": 4, "total": 9}
+        ]
+
+
+@pytest.mark.parametrize("kind", ["unary", "binary", "variadic"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rewiring_operator_matches_main_when_schema_read_fails(
+    kind: str, reverse: bool
+) -> None:
+    """Main accepts assignment with an unreadable old or replacement declaration."""
+    left, right = _tag_by_rewire_sources(reverse)
+    with PipelineJob(name="unavailable_operator_schema") as job:
+        semi = SemiJoin()(left, right, label="semi")
+        tagged = semi.tag_by("x", label="tagged")
+        if kind == "unary":
+            _ = tagged.filter(id=1, label="tail")
+        elif kind == "binary":
+            _ = SemiJoin()(tagged, right, label="tail")
+        else:
+            _ = Join()(tagged, right, label="tail")
+        _ = left.tag_by("x", label="replacement")
+
+    semi = job.nodes["semi"]
+    tail = job.nodes["tail"]
+    replacement = job.nodes["replacement"]
+    assert isinstance(semi, OperatorJobNode)
+    assert isinstance(tail, OperatorJobNode)
+    original = tail.upstreams
+    repaired = (replacement, *original[1:])
+    semi.upstreams = tuple(reversed(semi.upstreams))
+
+    tail.upstreams = repaired
+    assert tail.upstreams == repaired
+
+    tail.upstreams = original
+    assert tail.upstreams == original
+
+
 @pytest.mark.parametrize("swapped", [False, True])
 def test_rewiring_with_an_unavailable_schema_skips_the_whole_comparison(
     swapped: bool,
