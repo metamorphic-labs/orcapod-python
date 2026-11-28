@@ -819,10 +819,12 @@ class SourceStreamBuilder:
             source_id,
             row_identifiers,
         )
+        _, record_id_column = arrow_utils.system_tag_column_names(schema_hash)
         # Nullable flags are already correct — the caller set them.
         return ArrowTableStream(
             table=table,
             tag_columns=tag_columns,
             system_tag_columns=system_tag_columns,
             data_tags=data_tags,
+            generated_record_id_column=record_id_column,
         )

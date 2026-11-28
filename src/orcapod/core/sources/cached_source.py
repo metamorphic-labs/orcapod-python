@@ -5,7 +5,7 @@ import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from typing import Any, ClassVar, TYPE_CHECKING, cast
 
 import pyarrow as pa
@@ -52,7 +52,7 @@ from orcapod.protocols.core_protocols import DataProtocol, SourceProtocol, TagPr
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 from orcapod.types import ColumnConfig, Schema
-from orcapod.utils import arrow_utils, schema_utils
+from orcapod.utils import schema_utils
 
 if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import DatabaseRegistryProtocol
@@ -109,40 +109,6 @@ def _recorded_at_field() -> "pa.Field[pa.DataType]":
     )
 
 
-def _record_id_column(names: Sequence[str]) -> str | None:
-    """Return the source's generated record-id field, if it carries one.
-
-    The source builder appends the generated pair after the input columns,
-    including any custom system tags. Use the declaration's order.
-    A plain derived source carries no generated pair.
-    """
-    system_tags = [
-        name for name in names if name.startswith(constants.SYSTEM_TAG_PREFIX)
-    ]
-    if len(system_tags) < 2:
-        return None
-    source_id, record_id = system_tags[-2:]
-    prefix = f"{constants.SYSTEM_TAG_RECORD_ID_PREFIX}{constants.BLOCK_SEPARATOR}"
-    if not record_id.startswith(prefix):
-        return None
-    expected_pair = arrow_utils.system_tag_column_names(record_id.removeprefix(prefix))
-    return record_id if (source_id, record_id) == expected_pair else None
-
-
-def _paired_record_id_columns(names: Sequence[str]) -> list[str]:
-    """Find every record-id column with a corresponding source-id column."""
-    available = set(names)
-    prefix = f"{constants.SYSTEM_TAG_RECORD_ID_PREFIX}{constants.BLOCK_SEPARATOR}"
-    return [
-        name
-        for name in names
-        if name.startswith(prefix)
-        and available.issuperset(
-            arrow_utils.system_tag_column_names(name.removeprefix(prefix))
-        )
-    ]
-
-
 class CachedSource(RootSource):
     """DB-backed wrapper around a source that caches every data.
 
@@ -163,8 +129,8 @@ class CachedSource(RootSource):
           or from the row's position.
         - A cache table that already holds two contents for one record id (written
           by two writers at the same moment, or by hand) is refused with the same
-          error whenever it is read, so two rows are never presented for one
-          record id.
+          error on read when the stored schema identifies the generated record-id
+          column.
 
     Semantic guarantee:
         The cache is a correct cumulative record.  The union of cache + live
@@ -578,11 +544,16 @@ class CachedSource(RootSource):
         if records is None:
             return
         records = keep_rows_of_data_context(records, self.data_context_key)
-        id_column = self._record_id_column_among(live_with_hash.schema, stored=False)
-        if id_column is None:
+        source = self._source
+        id_column = (
+            source._generated_record_id_column
+            if isinstance(source, RootSource)
+            else None
+        )
+        if id_column is None or id_column not in live_with_hash.column_names:
             return
-        stored_id_column = self._record_id_column_among(records.schema, stored=True)
-        if stored_id_column is None:
+        stored_id_column = self._stored_record_id_column()
+        if stored_id_column is None or stored_id_column not in records.column_names:
             return
         cached: dict[str, set[bytes | None]] = {}
         for record_id, record_hash in zip(
@@ -629,94 +600,50 @@ class CachedSource(RootSource):
             "or cache database)."
         )
 
-    def _record_id_column_among(self, schema: pa.Schema, *, stored: bool) -> str | None:
-        """Resolve the generated record id from the live declaration or writer schema."""
-        declared = typed_zero_row_table(self._source)
-        if declared is not None:
-            record_id = _record_id_column(declared.column_names)
-            if record_id is None or (not stored and record_id in schema.names):
-                return record_id
-        elif not stored and not schema_requires_io(
-            self._source, ColumnConfig(system_tags=True)
-        ):
-            declared_names = self._source.keys(columns={"system_tags": True})[0]
-            record_id = _record_id_column(declared_names)
-            if record_id is not None and record_id in schema.names:
-                return record_id
-
-        from orcapod.core.sources.derived_source import DerivedSource
-        from orcapod.core.sources.source_proxy import SourceProxy
-
-        if isinstance(self._source, SourceProxy) and not self._source.is_bound:
-            config = self._source.to_config()
-            if (
-                config.get("source_type") == DerivedSource.SOURCE_KIND
-                and config.get("tags_as_data") is None
-            ):
-                return None
-
-        # A name used for custom provenance by this reader may have been
-        # generated by the writer. Keep every pair from the stored schema.
-        candidates = _paired_record_id_columns(schema.names)
-        if len(candidates) < 2:
-            return candidates[0] if candidates else None
-
-        # Even the reader's own generated name can be a custom tag of the
-        # writer. Check each candidate against the writer's schema hash.
-        # Only declared tags present in the writer's schema matter here.
-        tag_keys, data_keys = self._source.keys()
-        tag_schema = pa.schema(
-            schema.field(name) for name in tag_keys if name in schema.names
+    @property
+    @override
+    def _generated_record_id_column(self) -> str | None:
+        """Return the field carried by this cache, or the one its source will write."""
+        schema = self._cache_database.get_table_schema(self.cache_path)
+        if schema is not None:
+            return self._stored_record_id_column(schema)
+        source = self._source
+        return (
+            source._generated_record_id_column
+            if isinstance(source, RootSource)
+            else None
         )
-        tag_only = set(tag_keys).difference(data_keys)
-        data_fields = [
-            field
-            for field in schema
-            if field.name not in tag_only
-            and not field.name.startswith(constants.DATAGRAM_PREFIX)
+
+    def _stored_record_id_column(self, schema: pa.Schema | None = None) -> str | None:
+        """Read the generated column's name from the writer's storage field order."""
+        if schema is None:
+            schema = self._cache_database.get_table_schema(self.cache_path)
+        if schema is None:
+            return None
+
+        # The source builder appends the generated source/record pair after
+        # the input, including any custom system tags. Use the order in the
+        # storage schema, never the order of a projected table or the reader's
+        # tag roles. The shared prefix identifies the system-tag group only.
+        recorded_at_index = schema.get_field_index(SOURCE_RECORDED_AT_COL)
+        if recorded_at_index < 0:
+            return None
+        system_tags = [
+            (index, field)
+            for index, field in enumerate(schema)
+            if index < recorded_at_index
+            and field.name.startswith(constants.SYSTEM_TAG_PREFIX)
         ]
-        tag_prefix = constants.SYSTEM_TAG_PREFIX
-        id_prefix = (
-            f"{constants.SYSTEM_TAG_RECORD_ID_PREFIX}{constants.BLOCK_SEPARATOR}"
-        )
-        matching: list[str] = []
-        for column in candidates:
-            suffix = column.removeprefix(id_prefix)
-            pair = arrow_utils.system_tag_column_names(suffix)
-            # The builder hashes the custom fields under their original
-            # input names, before the stream adds the system-tag prefix.
-            custom_fields = [
-                field.with_name(field.name.removeprefix(tag_prefix))
-                for field in schema
-                if field.name.startswith(tag_prefix) and field.name not in pair
-            ]
-            expected = schema_utils.compute_schema_hash(
-                tag_schema,
-                pa.schema([*data_fields, *custom_fields]),
-                self.data_context,
-                len(suffix),
-            )
-            if suffix == expected:
-                matching.append(column)
-        if len(matching) == 1:
-            return matching[0]
-
-        if stored:
-            # A reader can change the tag roles of existing fields, so its keys
-            # might not reconstruct the writer's hash. The storage schema keeps
-            # the writer's field order even when a row read projects or reorders
-            # it. The builder appends the generated pair after the custom tags.
-            storage_schema = self._cache_database.get_table_schema(self.cache_path)
-            if storage_schema is not None:
-                record_id = _record_id_column(storage_schema.names)
-                if record_id is not None and record_id in candidates:
-                    return record_id
-
-        raise InputValidationError(
-            f"CachedSource at {'/'.join(self.cache_path)!r} cannot identify the "
-            "generated record-id column from the saved source and cache schemas. "
-            "Bind the original source to validate the cache."
-        )
+        if len(system_tags) < 2:
+            return None
+        (source_index, source_field), (record_index, record_field) = system_tags[-2:]
+        if record_index == source_index + 1 and all(
+            not field.nullable
+            and (pa.types.is_string(field.type) or pa.types.is_large_string(field.type))
+            for field in (source_field, record_field)
+        ):
+            return record_field.name
+        return None
 
     def _require_one_content_per_record_id(
         self, records: pa.Table, id_column: str | None
@@ -848,7 +775,7 @@ class CachedSource(RootSource):
             if schema is None:
                 return None
             self._require_recorded_at(schema)
-            id_column = self._record_id_column_among(schema, stored=True)
+            id_column = self._stored_record_id_column(schema)
             if id_column is None or id_column not in schema.names:
                 return None
             records = self._cache_database.get_records_with_column_value(
@@ -864,7 +791,7 @@ class CachedSource(RootSource):
             if records is None:
                 return None
             self._require_recorded_at(records.schema)
-            id_column = self._record_id_column_among(records.schema, stored=True)
+            id_column = self._stored_record_id_column()
 
         if records is None:
             return None

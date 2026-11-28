@@ -79,3 +79,43 @@ def test_clean_delta_cache_reads_match_the_base(
         assert reopened.get_all_records() == expected
 
     assert seed.get_all_records() == expected
+
+
+def test_a_short_custom_suffix_cannot_impersonate_the_stored_record_id(
+    tmp_path: Path,
+) -> None:
+    """Keep a clean cache readable when a data-tag becomes data only."""
+    custom = {
+        "record_id::a": "same-custom-id",
+        "source_id::a": "arrow_table_v1:readings",
+    }
+    # This schema makes the reader's old one-character hash guess match "a".
+    table = pa.table(
+        {"id": [1, 2], "site": ["lab", "lab"], "value": [10, 20], "count6": [100, 200]}
+    )
+    for name, value in custom.items():
+        table = table.append_column(
+            pa.field(name, pa.string(), nullable=False), pa.array([value, value])
+        )
+
+    def source(*, data_tag: bool) -> ArrowTableSource:
+        return ArrowTableSource(
+            table,
+            source_id="readings",
+            tag_columns=["id", "site", "value"] if data_tag else ["id", "site"],
+            tag_only_columns=["id", "site"],
+            record_id_columns="id",
+            system_tag_columns=tuple(custom),
+        )
+
+    path = ("fixed",)
+    writer = source(data_tag=True).cached(DeltaTableDatabase(tmp_path), cache_path=path)
+    assert writer.as_table().num_rows == 2
+    expected = writer.get_all_records()
+    assert expected is not None
+
+    reader = source(data_tag=False).cached(
+        DeltaTableDatabase(tmp_path), cache_path=path
+    )
+    assert reader.head().status is ViewStatus.NOT_COMPUTED
+    assert reader.get_all_records() == expected

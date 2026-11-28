@@ -57,6 +57,8 @@ class ArrowTableStream(StreamBase):
         producer: PodProtocol | None = None,
         upstreams: tuple[StreamProtocol, ...] = (),
         data_tags: Collection[str] = (),
+        *,
+        generated_record_id_column: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Wrap ``table`` as a stream.
@@ -71,6 +73,8 @@ class ArrowTableStream(StreamBase):
             data_tags: The tag columns that are data-tags: each is also a data
                 column of the same name, stored once (specification "Referential
                 Tags", section 4). Must be a subset of ``tag_columns``.
+            generated_record_id_column: Exact name of the record-ID field, when
+                the source builder generated one for this stream.
             **kwargs: Passed to ``StreamBase``.
 
         Raises:
@@ -150,6 +154,7 @@ class ArrowTableStream(StreamBase):
                 f"{constants.SYSTEM_TAG_PREFIX}{c}" for c in system_tag_columns
             )
 
+        self.generated_record_id_column = generated_record_id_column
         self._all_tag_columns = self._tag_columns + self._system_tag_columns
         if delta := set(tag_columns) - set(self._tag_columns):
             raise ValueError(

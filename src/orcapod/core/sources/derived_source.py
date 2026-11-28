@@ -445,6 +445,14 @@ class DerivedSource(RootSource):
             columns=columns, all_info=all_info
         )
 
+    @property
+    @override
+    def _generated_record_id_column(self) -> str | None:
+        """Return the derived field's exact name, if the derivation generates one."""
+        if self._tags_as_data is None:
+            return None
+        return self._columns_stream(self._tags_as_data).generated_record_id_column
+
     def _columns_stream(self, tags_as_data: Mapping[str, str]) -> ArrowTableStream:
         """A stream with this ``tags_as_data`` source's columns, read without its rows.
 

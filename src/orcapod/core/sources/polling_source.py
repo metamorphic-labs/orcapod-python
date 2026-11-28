@@ -45,7 +45,6 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
-from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
@@ -543,6 +542,12 @@ class PollingSource(RootSource, Generic[T]):
         _ = self._sync_poll_and_commit()
         return self._get_combined_stream().keys(columns=columns, all_info=all_info)
 
+    @property
+    @override
+    def _generated_record_id_column(self) -> str | None:
+        """Return the field generated when the first batch was built."""
+        return self._batches[0].generated_record_id_column if self._batches else None
+
     def _typed_zero_row_table(self) -> pa.Table | None:
         """The zero-row table of the rows polled so far; ``None`` before a poll.
 
@@ -831,11 +836,8 @@ class PollingSource(RootSource, Generic[T]):
                 committed earlier. Nothing is committed and the cursor does not move.
         """
         table = new_stream.as_table(columns={"system_tags": True})
-        (column,) = [
-            name
-            for name in table.column_names
-            if name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX)
-        ]
+        column = new_stream.generated_record_id_column
+        assert column is not None
         record_ids = cast("list[str]", table.column(column).to_pylist())
         repeated = sorted(self._committed_record_ids.intersection(record_ids))
         if repeated:
