@@ -555,6 +555,31 @@ def test_delta_add_sees_id_committed_since_its_last_read(
         a.add_record(PATH, b"x", pa.table({"v": [2]}))
 
 
+def test_delta_strict_add_compares_struct_id_in_stored_layout(tmp_path: Path) -> None:
+    """Omitting a nullable ID field is equivalent to providing its stored null."""
+    stored_type = pa.struct([("key", pa.int64()), ("extra", pa.int64())])
+    incoming_type = pa.struct([("key", pa.int64())])
+    writer = DeltaTableDatabase(tmp_path)
+    writer.add_records(
+        PATH,
+        pa.table({"id": pa.array([{"key": 1}], type=stored_type), "v": [1]}),
+        flush=True,
+    )
+    reopened = DeltaTableDatabase(tmp_path)
+    with pytest.raises(ValueError, match="already exist.*stored"):
+        reopened.add_records(
+            PATH, pa.table({"id": pa.array([{"key": 1}], type=incoming_type), "v": [3]})
+        )
+    reopened.add_records(
+        PATH,
+        pa.table({"id": pa.array([{"key": 2}], type=incoming_type), "v": [4]}),
+        flush=True,
+    )
+    stored = reopened.get_all_records(PATH, record_id_column="id")
+    assert stored is not None
+    assert stored.sort_by("v")["v"].to_pylist() == [1, 4]
+
+
 def test_strict_sqlite_insert_reports_a_constraint_error() -> None:
     """Strict writes skip a lost ID race and still report other SQL errors."""
     with SQLiteConnector(":memory:") as sqlite:

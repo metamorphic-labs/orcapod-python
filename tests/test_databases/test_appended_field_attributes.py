@@ -447,6 +447,49 @@ def test_delta_appends_extension_storage_before_and_after_ipc(
 
 @pytest.mark.parametrize("skip_duplicates", [False, True])
 @pytest.mark.parametrize("nested", [False, True], ids=["outer", "child"])
+def test_delta_refuses_known_struct_metadata_after_ipc(
+    tmp_path: Path, skip_duplicates: bool, nested: bool
+) -> None:
+    """An unregistered extension can still carry explicit storage metadata."""
+
+    def rows(rid: bytes, unit: str) -> pa.Table:
+        storage = pa.array([{"a": 1}], type=_struct_child(unit).type)
+        if nested:
+            child = pa.ExtensionArray.from_storage(
+                _NestedExtension(storage.type), storage
+            )
+            storage = pa.StructArray.from_arrays([child], names=["child"])
+        return pa.table(
+            {
+                "id": [rid],
+                "x": pa.ExtensionArray.from_storage(
+                    _StructExtension(storage.type), storage
+                ),
+            }
+        )
+
+    first = _ipc_round_trip(rows(b"a", "m"))
+    if not nested:
+        # An Arrow producer may omit the optional serialized extension metadata.
+        field = first.schema.field("x").with_metadata(
+            {b"ARROW:extension:name": b"itl1415.struct"}
+        )
+        first = _ipc_round_trip(first.set_column(1, field, first["x"]))
+    DeltaTableDatabase(tmp_path).add_records(PATH, first, flush=True)
+    reopened = DeltaTableDatabase(tmp_path)
+    path = r"x\.child\.a" if nested else r"x\.a"
+    with pytest.raises(InputValidationError, match=rf"{path} has other field metadata"):
+        reopened.add_records(PATH, rows(b"b", "s"), skip_duplicates=skip_duplicates)
+    reopened.add_records(
+        PATH, rows(b"c", "m"), skip_duplicates=skip_duplicates, flush=True
+    )
+    stored = reopened.get_all_records(PATH, record_id_column="id")
+    assert stored is not None
+    assert stored.sort_by("id")["id"].to_pylist() == [b"a", b"c"]
+
+
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("nested", [False, True], ids=["outer", "child"])
 def test_delta_appends_when_ipc_extension_storage_metadata_is_unknown(
     tmp_path: Path, skip_duplicates: bool, nested: bool
 ) -> None:

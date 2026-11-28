@@ -934,23 +934,18 @@ def _column_change(
     """
     held_metadata = metadata_bytes(held.metadata)
     logical = _is_logical(field) or _is_logical(held)
-    if logical and (
+    partial_extension_metadata = logical and (
         not isinstance(field.type, pa.BaseExtensionType)
         or (
             not isinstance(held.type, pa.BaseExtensionType)
             and (not from_delta_log or _EXTENSION_KEYS[1] not in held_metadata)
         )
-    ):
-        # An annotated storage array does not supply the extension's storage
-        # schema. The physical log can supply struct metadata for a concrete
-        # incoming extension when it has the stored extension annotation.
-        if _metadata(held_metadata) != _metadata(field.metadata):
-            return f"{field.name} has other field metadata than the stored column"
-        return None
+    )
     changed = appended_field_change(
         held.with_metadata(cast(Any, _metadata(held_metadata))),
         field.with_metadata(cast(Any, _metadata(field.metadata))),
         delta_log_storage=from_delta_log and ARROW_TYPE_KEY not in held_metadata,
+        partial_extension_metadata=partial_extension_metadata,
     )
     if changed is not None or logical:
         return changed
@@ -3160,7 +3155,17 @@ class DeltaTableDatabase:
         if not stored_ids:
             return
         field = table.schema.field(self.RECORD_ID_COLUMN)
-        if not field.type.equals(written_field(field).type):
+        if pa.types.is_struct(field.type):
+            # The commit fills in omitted nullable fields before comparing IDs.
+            delta_table = self._get_delta_table(record_path)
+            assert delta_table is not None  # stored_ids came from its snapshot
+            written = to_delta_layout(table.select([self.RECORD_ID_COLUMN]))
+            input_ids = self._non_null_ids(
+                _conformed_to_stored(
+                    delta_table, written, self._get_table_uri(record_path)
+                )
+            )
+        elif not field.type.equals(written_field(field).type):
             # The ID cache holds the values in the physical Delta layout, e.g.
             # integer ticks for a nanosecond timestamp.
             input_ids = self._non_null_ids(

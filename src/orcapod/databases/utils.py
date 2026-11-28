@@ -136,6 +136,7 @@ def appended_field_change(
     incoming: "pa.Field[Any]",
     *,
     delta_log_storage: bool = False,
+    partial_extension_metadata: bool = False,
 ) -> str | None:
     """Say why rows of ``incoming`` would not read back as written, appended to a
     column a database holds as ``held`` (ITL-1334).
@@ -156,6 +157,9 @@ def appended_field_change(
             extension storage the log cannot describe metadata on list items or
             map keys and values. Struct field metadata is still known, apart
             from the logical identifiers checked separately against the log.
+        partial_extension_metadata: A top-level Arrow annotation describes an
+            extension without a concrete type. Compare explicit metadata values
+            on corresponding storage fields. Missing attributes are unknown.
 
     Returns:
         The reason, naming the path (``x``, ``x.a``, ``x[]``, ``x.key``), or ``None``.
@@ -167,6 +171,8 @@ def appended_field_change(
         arrow_utils.normalize_to_large_types(incoming.type, keep_null=True),
         incoming.name,
         delta_log_storage=delta_log_storage,
+        metadata_only=partial_extension_metadata,
+        partial_metadata=partial_extension_metadata,
     )
 
 
@@ -177,31 +183,37 @@ def _child_change(
     *,
     metadata_only: bool,
     delta_log_storage: bool,
+    partial_metadata: bool,
     check_metadata: bool = True,
 ) -> str | None:
     if not metadata_only and held.name != incoming.name:
         return f"{path} is named {incoming.name!r}, the stored column's {held.name!r}"
     held_metadata = metadata_bytes(held.metadata)
     incoming_metadata = metadata_bytes(incoming.metadata)
-    storage_unknown = False
+    partial_child_storage = partial_metadata
     if metadata_only:
         for field, metadata in ((held, held_metadata), (incoming, incoming_metadata)):
             if _EXTENSION_NAME in metadata:
-                # The identifier check owns these annotations. A decoded field
-                # with only the annotation cannot establish the storage schema.
+                # The identifier check owns these annotations. A decoded
+                # extension may still expose explicit storage field metadata.
                 del metadata[_EXTENSION_NAME]
                 metadata.pop(_EXTENSION_METADATA, None)
-                storage_unknown |= not isinstance(field.type, pa.BaseExtensionType)
+                partial_child_storage |= not isinstance(
+                    field.type, pa.BaseExtensionType
+                )
+    if partial_metadata:
+        common = held_metadata.keys() & incoming_metadata.keys()
+        held_metadata = {key: held_metadata[key] for key in common}
+        incoming_metadata = {key: incoming_metadata[key] for key in common}
     if check_metadata and held_metadata != incoming_metadata:
         return f"{path} has other field metadata than the stored column"
-    if storage_unknown:
-        return None
     return _nested_change(
         held.type,
         incoming.type,
         path,
         metadata_only=metadata_only,
         delta_log_storage=delta_log_storage,
+        partial_metadata=partial_child_storage,
     )
 
 
@@ -212,6 +224,7 @@ def _nested_change(
     *,
     delta_log_storage: bool,
     metadata_only: bool = False,
+    partial_metadata: bool = False,
 ) -> str | None:
     # Field metadata matters inside extension storage. Its layout is checked
     # separately, and may use physical field names (e.g. Delta's list "element").
@@ -232,13 +245,16 @@ def _nested_change(
                     f"{path}.{field.name}",
                     metadata_only=metadata_only,
                     delta_log_storage=delta_log_storage,
+                    partial_metadata=partial_metadata,
                 )
                 if found is not None:
                     return found
         return None
     # Delta has no field annotation for these positions. Continue into their
     # types because a struct child further down still has its own metadata.
-    collection_metadata_known = not (metadata_only and delta_log_storage)
+    collection_metadata_known = not (
+        metadata_only and (delta_log_storage or partial_metadata)
+    )
     if t.is_map(held) and t.is_map(incoming):
         if not metadata_only and held.keys_sorted != incoming.keys_sorted:
             return (
@@ -251,6 +267,7 @@ def _nested_change(
             f"{path}.key",
             metadata_only=metadata_only,
             delta_log_storage=delta_log_storage,
+            partial_metadata=partial_metadata,
             check_metadata=collection_metadata_known,
         ) or _child_change(
             held.item_field,
@@ -258,6 +275,7 @@ def _nested_change(
             f"{path}.item",
             metadata_only=metadata_only,
             delta_log_storage=delta_log_storage,
+            partial_metadata=partial_metadata,
             check_metadata=collection_metadata_known,
         )
     lists = (t.is_list, t.is_large_list, t.is_fixed_size_list)
@@ -269,6 +287,7 @@ def _nested_change(
             f"{path}[]",
             metadata_only=metadata_only,
             delta_log_storage=delta_log_storage,
+            partial_metadata=partial_metadata,
             check_metadata=collection_metadata_known,
         )
     return None
