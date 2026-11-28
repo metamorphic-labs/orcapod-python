@@ -1483,11 +1483,17 @@ class UniversalTypeConverter:
                     for name, annotation in python_schema.items()
                 }
             except _UseCheckedSetStorage:
+                written_names = set(arrow_schema.names)
+                projected_schema = {
+                    name: annotation
+                    for name, annotation in python_schema.items()
+                    if name in written_names
+                }
                 return self._storage_table(
                     python_dicts,
-                    python_schema,
+                    projected_schema,
                     arrow_schema,
-                    self._explicit_checked_columns(python_schema, arrow_schema),
+                    self._explicit_checked_columns(projected_schema, arrow_schema),
                 )
             return pa.Table.from_pylist(
                 self._convert_struct_rows(python_dicts, converters), schema=arrow_schema

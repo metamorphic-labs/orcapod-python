@@ -289,6 +289,60 @@ class ProjectedRecord:
     kept: int
 
 
+@dataclass(frozen=True, eq=False)
+class ProjectionPoint:
+    """Distinct instances can have identical Arrow storage."""
+
+    coordinate: float
+
+
+@pytest.mark.parametrize("writer_kind", ["universal", "precomputed"])
+@pytest.mark.parametrize(
+    "columns", [("keep",), ("keep", "retained"), ("retained", "keep")]
+)
+@pytest.mark.parametrize(
+    "omitted_values", [(2.0, 2.0), (float("nan"),)], ids=["duplicate", "nan"]
+)
+def test_explicit_arrow_schema_skips_projected_away_logical_sets(
+    writer_kind: str, columns: tuple[str, ...], omitted_values: tuple[float, ...]
+) -> None:
+    """Both writers match main when an invalid set never enters Arrow storage."""
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    python_schema = {
+        "keep": int,
+        "discard": set[ProjectionPoint],
+        "retained": set[ProjectionPoint],
+    }
+    converter.ensure_types_registered_for_schemas(Schema(python_schema))
+    logical_type = converter.get_logical_type_for_python_type(set[ProjectionPoint])
+    assert logical_type is not None
+    fields = {
+        "keep": pa.int64(),
+        "retained": logical_type.get_arrow_extension_type(),
+    }
+    target = pa.schema(
+        [(name, fields[name]) for name in columns], metadata={b"case": b"projection"}
+    )
+    rows = [
+        {
+            "keep": 2,
+            "discard": {ProjectionPoint(value) for value in omitted_values},
+            "retained": {ProjectionPoint(2.0), ProjectionPoint(1.0)},
+        }
+    ]
+    expected = pa.Table.from_pylist(
+        [{"keep": 2, "retained": [{"coordinate": 1.0}, {"coordinate": 2.0}]}],
+        schema=target,
+    )
+    if writer_kind == "universal":
+        actual = converter.python_dicts_to_arrow_table(rows, python_schema, target)
+    else:
+        writer = SemanticSchemaConverter(converter, python_schema)
+        actual = writer.python_dicts_to_arrow_table(rows, target)
+    assert actual.equals(expected, check_metadata=True)
+
+
 def test_logical_set_orders_and_checks_only_projected_fields() -> None:
     """Equal projected sets have the same storage and reject equal kept keys."""
     converter = create_registry().get_context().type_converter

@@ -23,6 +23,8 @@ Function iteration checks the coerced storage keys for NaNs and duplicates
 without sorting the row, including when a list or class wraps the set.
 An explicit Arrow schema override compares its retained fields in the user
 class's declared order after coercing them to their target Arrow types.
+Columns omitted by an Arrow schema override are skipped during checked-set
+writes.
 Explicit native writes reuse converters by Python type, even when Arrow
 schema metadata changes between writes.
 Sets of other logical types keep their native sort. For user-defined scalar

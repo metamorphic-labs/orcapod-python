@@ -190,22 +190,21 @@ class SemanticSchemaConverter:
             if checked_columns
             else {}
         )
-        if not encoded_columns:
-            return pa.Table.from_pylist(
-                self.python_dicts_to_struct_dicts(data), schema=schema
+        converters = self._python_to_arrow_converters
+        if encoded_columns or schema is not self.arrow_schema:
+            remaining_names = set(schema.names)
+            remaining_names.difference_update(
+                schema.field(index).name for index in encoded_columns
             )
-
-        encoded_names = {schema.field(index).name for index in encoded_columns}
-        converters = {
-            name: converter
-            for name, converter in self._python_to_arrow_converters.items()
-            if name not in encoded_names
-        }
-        return table_from_storage(
-            self._convert_rows(data, converters),
-            schema,
-            encoded_columns=encoded_columns,
-        )
+            converters = {
+                name: converter
+                for name, converter in converters.items()
+                if name in remaining_names
+            }
+        struct_dicts = self._convert_rows(data, converters)
+        if not encoded_columns:
+            return pa.Table.from_pylist(struct_dicts, schema=schema)
+        return table_from_storage(struct_dicts, schema, encoded_columns=encoded_columns)
 
     def arrow_table_to_python_dicts(self, table: pa.Table) -> list[dict[str, Any]]:
         """
