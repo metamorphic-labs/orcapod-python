@@ -23,6 +23,8 @@ import pyarrow.compute as pc
 
 from orcapod.core.operators import arrow_keys
 from orcapod.errors import RepeatedDictKeyError
+from orcapod.protocols.semantic_types_protocols import DictStorageConverterProtocol
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 
 if TYPE_CHECKING:
     from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
@@ -41,7 +43,7 @@ def holds_dict_type(arrow_type: pa.DataType, converter: TypeConverterProtocol) -
     Returns:
         True when a value of the type can hold a dict.
     """
-    if converter.dict_entry_fields(arrow_type) is not None:
+    if _dict_entry_fields(arrow_type, converter) is not None:
         return True
     return any(
         holds_dict_type(field.type, converter)
@@ -49,12 +51,25 @@ def holds_dict_type(arrow_type: pa.DataType, converter: TypeConverterProtocol) -
     )
 
 
+def _dict_entry_fields(
+    arrow_type: pa.DataType, converter: TypeConverterProtocol
+) -> tuple[pa.Field[Any], pa.Field[Any]] | None:
+    """Identify a bare Arrow dict using the converter's storage rules, if supplied."""
+    if not arrow_keys.is_list_kind(arrow_type):
+        return None
+    if isinstance(converter, DictStorageConverterProtocol):
+        return converter.dict_entry_fields(arrow_type)
+    return UniversalTypeConverter.dict_entry_fields(arrow_type)
+
+
 def _storage_fields(
     arrow_type: pa.DataType, converter: TypeConverterProtocol
 ) -> tuple[pa.Field[Any], ...]:
     """Return the fields read individually, preserving nested logical types."""
     if isinstance(arrow_type, pa.BaseExtensionType):
-        return converter.logical_storage_fields(arrow_type)
+        if isinstance(converter, DictStorageConverterProtocol):
+            return converter.logical_storage_fields(arrow_type)
+        return ()
     if arrow_keys.is_list_kind(arrow_type):
         lists = cast("pa.LargeListType[Any]", arrow_type)
         return (lists.value_field,)
@@ -88,7 +103,7 @@ def _scan(
     """Check every dict in ``array``, at every depth, for a repeated key."""
     if len(array) == 0:
         return
-    if converter.dict_entry_fields(arrow_type) is not None:
+    if _dict_entry_fields(arrow_type, converter) is not None:
         _check_dicts(cast("pa.LargeListArray[Any]", array), converter)
         return
     fields = _storage_fields(arrow_type, converter)
@@ -113,7 +128,7 @@ def _check_dicts(
     dicts: pa.LargeListArray[Any], converter: TypeConverterProtocol
 ) -> None:
     """Check one array of dicts: each cell's keys, then the dicts its entries hold."""
-    fields = converter.dict_entry_fields(dicts.type)
+    fields = _dict_entry_fields(dicts.type, converter)
     assert fields is not None
     key_field, value_field = fields
     entries = cast("pa.StructArray", dicts.flatten())
@@ -133,6 +148,7 @@ def _check_dicts(
                 raise RepeatedDictKeyError(to_python(keys[found].as_py()))
         else:
             _refuse_repeat_in_python(cells, keys, to_python)
+    _scan(keys, key_field.type, converter)
     _scan(flat[value_field.name], value_field.type, converter)
 
 

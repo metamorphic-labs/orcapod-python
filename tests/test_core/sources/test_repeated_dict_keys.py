@@ -18,11 +18,15 @@ Two keys are repeated exactly when the Python ``dict`` would keep one of them: `
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import pickle
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
@@ -32,6 +36,7 @@ from deltalake import write_deltalake
 from orcapod import function_pod
 from orcapod.channels import Channel
 from orcapod.contexts import get_default_context
+from orcapod.contexts.registry import JSONDataContextRegistry
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import (
     ArrowTableSource,
@@ -113,6 +118,57 @@ def _refused(info: pytest.ExceptionInfo[RepeatedDictKeyError], column: str, key:
     assert error.key == key
     assert f"Column {column!r}" in str(error)
     assert f"the key {key!r} more than once" in str(error)
+
+
+@pytest.mark.parametrize("column", [None, "d"])
+def test_repeated_dict_key_error_preserves_its_diagnostic_when_pickled(
+    column: str | None,
+) -> None:
+    error = RepeatedDictKeyError((1, "a"), column)
+    restored = pickle.loads(pickle.dumps(error))
+    assert isinstance(restored, RepeatedDictKeyError)
+    assert (restored.key, restored.column, str(restored)) == (
+        error.key,
+        error.column,
+        str(error),
+    )
+
+
+class ConverterWithoutDictTraversal:
+    """A converter adapter exposing the conversion methods available on main."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self._converter = UniversalTypeConverter(**kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        if name in ("dict_entry_fields", "logical_storage_fields"):
+            raise AttributeError(name)
+        return getattr(self._converter, name)
+
+
+@pytest.mark.parametrize("from_spec", [False, True], ids=["direct", "from-spec"])
+def test_a_custom_converter_without_dict_traversal_can_build_a_source(
+    from_spec: bool, tmp_path: Path
+) -> None:
+    if from_spec:
+        spec = json.loads(
+            files("orcapod.contexts").joinpath("data", "v1.json").read_text()
+        )
+        spec["type_converter"]["_class"] = f"{__name__}.ConverterWithoutDictTraversal"
+        _ = (tmp_path / "v1.json").write_text(json.dumps(spec))
+        context = JSONDataContextRegistry(contexts_dir=tmp_path).get_context()
+    else:
+        context = replace(
+            get_default_context(), type_converter=ConverterWithoutDictTraversal()
+        )
+
+    plain = ArrowTableSource(pa.table({"i": [1, 2]}), data_context=context)
+    assert plain.as_table().to_pydict() == {"i": [1, 2]}
+    valid = ArrowTableSource(_one_row(["p", "q"]), data_context=context)
+    assert valid.as_table()["d"].to_pylist() == [_entries("p", "q")]
+    with pytest.raises(RepeatedDictKeyError) as info:
+        ArrowTableSource(_one_row(["dup", "dup"]), data_context=context)
+    _refused(info, "d", "dup")
 
 
 # ── at the door: a source ───────────────────────────────────────────────────
@@ -507,6 +563,25 @@ def test_a_tuple_key_is_compared_field_by_field() -> None:
     assert len([data.as_dict()["d"] for _, data in source.iter_data()][1]) == 3
 
 
+def test_a_source_refuses_a_repeated_key_in_a_dict_inside_a_tuple_key() -> None:
+    key_type = pa.struct([("f0", pa.int64()), ("f1", DICT)])
+    nested_keys = [{"f0": 1, "f1": _entries("dup", "dup")}]
+    table = _table(_keyed(key_type, [[], nested_keys, []]))
+    with pytest.raises(RepeatedDictKeyError) as info:
+        _source(table)
+    _refused(info, "d", "dup")
+
+    distinct_keys = [{"f0": 1, "f1": _entries("p", "q")}]
+    table = _table(_keyed(key_type, [[], distinct_keys, []]))
+    assert _source(table).as_table()["d"].to_pylist() == [
+        [],
+        _entries(*distinct_keys),
+        [],
+    ]
+    with pytest.raises(TypeError, match="unhashable"):
+        _ = [data.as_dict() for _, data in _source(table).iter_data()]
+
+
 def test_a_key_type_polars_has_no_rule_for_is_compared_in_python() -> None:
     """About the scan itself: no source holds such a key today (the Arrow hasher
     refuses an interval), so the scan is called directly."""
@@ -782,10 +857,11 @@ def test_a_cached_source_refuses_a_stored_row_with_a_repeated_key() -> None:
 
 def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> None:
     stream = ArrowTableStream(_one_row(["dup", "dup"]), tag_columns=["a", "b"])
+    database = InMemoryArrowDatabase()
     node = OperatorJobNode(
         operator=SelectDataColumns(["d"]),
         input_streams=[stream],
-        pipeline_database=InMemoryArrowDatabase(),
+        pipeline_database=database,
         cache_mode=CacheMode.LOG,
     )
     node.run()
@@ -797,6 +873,20 @@ def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> No
     _refused(info, "d", "dup")
     with pytest.raises(RepeatedDictKeyError):
         list(derived.iter_data())
+
+    # Correct the logged record. The same source should retry the read.
+    (path,) = database.list_table_paths()
+    stored = database.get_all_records(path, record_id_column=node.HASH_COLUMN_NAME)
+    assert stored is not None
+    corrected = stored.set_column(
+        stored.schema.get_field_index("d"),
+        stored.schema.field("d"),
+        _one_row(["ok"])["d"],
+    )
+    database.add_records(
+        path, corrected, record_id_column=node.HASH_COLUMN_NAME, flush=True
+    )
+    assert derived.as_table()["d"].to_pylist() == [_entries("ok")]
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["direct", "fresh-cache"])

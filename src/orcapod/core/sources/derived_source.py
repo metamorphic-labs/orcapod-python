@@ -692,14 +692,15 @@ class DerivedSource(RootSource):
                 self._cached_stream = stream
             return stream
 
-        if self._cached_table is None:
-            self._origin_seen = self._origin.last_modified
-            records = self._origin_records()
-            if records is None:
-                self._cached_table = self._empty_origin_table()
-            else:
-                self._cached_table = records
-        return self._stream_over(self._cached_table)
+        if self._cached_table is not None:
+            return self._stream_over(self._cached_table)
+        seen = self._origin.last_modified
+        records = self._origin_records()
+        table = self._empty_origin_table() if records is None else records
+        stream = self._stream_over(table)
+        self._origin_seen = seen
+        self._cached_table = table
+        return stream
 
     def _held_rows(self) -> "pa.Table | None":
         """The rows this source holds from its origin, or ``None`` before a read."""

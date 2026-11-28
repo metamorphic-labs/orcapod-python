@@ -55,6 +55,10 @@ class RepeatedDictKeyError(InputValidationError, ValueError):
             f"(anything but exactly 'key' and 'value')."
         )
 
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the key and column when sent across processes."""
+        return (type(self), (self.key, self.column), self.__dict__)
+
     def in_column(self, column: str) -> "RepeatedDictKeyError":
         """Return the same refusal naming the column the dict is in.
 

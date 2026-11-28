@@ -2108,8 +2108,9 @@ class UniversalTypeConverter:
             # Default passthrough
             return lambda value: value
 
+    @staticmethod
     def dict_entry_fields(
-        self, arrow_type: pa.DataType
+        arrow_type: pa.DataType,
     ) -> tuple[pa.Field[Any], pa.Field[Any]] | None:
         """Return the key and value fields of a dict type, or ``None`` for any other type.
 
