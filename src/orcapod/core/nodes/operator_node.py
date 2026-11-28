@@ -302,7 +302,7 @@ class OperatorNodeBase(StreamBase):
         if self._operator is not None:
             require_builtin_operator_identity(self._operator)
             return None
-        from orcapod.core.operators import Index, Pick
+        from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
 
         saved_config: object = self._descriptor.get("operator_config")
         config = (
@@ -316,11 +316,10 @@ class OperatorNodeBase(StreamBase):
             and any(
                 config.get("class_name") == operator.__name__
                 and config.get("module_path") == operator.__module__
-                for operator in (Index, Pick)
+                for operator in BUILTIN_OPERATOR_TYPES
             )
         ):
-            # These built-ins add no chain terms. Their saved structure and
-            # single input's chains suffice.
+            # Built-ins add no chain terms, and a single input needs no grouping.
             return None
         raise ValueError(
             "Cannot compute operator identity chains because the saved form "

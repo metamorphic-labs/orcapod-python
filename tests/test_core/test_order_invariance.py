@@ -67,7 +67,7 @@ from orcapod import (
     streams,
 )
 from orcapod.channels import Channel
-from orcapod.core.nodes import SourceJobNode
+from orcapod.core.nodes import OperatorJobNode, SourceJobNode
 from orcapod.core.nodes.function_node import (
     PIPELINE_RECORDED_AT_COL,
     PIPELINE_RUN_ID_COL,
@@ -380,12 +380,13 @@ def _rejoin_branches(_items: Any) -> Any:
     """Rejoin two branches of one source (ITL-1336): ``d1`` and ``d3`` in one, ``d2`` in
     the other, its data-tags in both."""
 
-    def apply(source: Any) -> Any:
+    def apply(source: Any, *, label: str | None = None) -> Any:
         tags, data = source.keys()
         data_tags = [name for name in data if name in tags]
         return Rejoin()(
             source.select_data_columns([*data_tags, "d1", "d3"]),
             source.select_data_columns([*data_tags, "d2"]),
+            label=label,
         )
 
     return apply
@@ -515,6 +516,70 @@ def _operator_names() -> set[str]:
 def test_every_exported_operator_has_a_case() -> None:
     """A new operator fails here until it has a case in ``OPERATOR_CASES``."""
     assert _operator_names() == set(OPERATOR_CASES)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(case, id=case.label)
+        for cases in OPERATOR_CASES.values()
+        for case in cases
+    ]
+    + [
+        pytest.param(
+            OperatorCase(
+                "polars_filter_true", _plain(lambda: PolarsFilter(predicates=[True]))
+            ),
+            id="polars_filter_true",
+        ),
+    ],
+)
+def test_every_operator_keeps_its_identity_chains_after_job_load(
+    case: OperatorCase, tmp_path: Path
+) -> None:
+    """Run, save, and load each operator over sources the job can restore."""
+    from deltalake import write_deltalake
+
+    inputs: list[StreamProtocol] = []
+    for spec in case.inputs:
+        rows = table(spec, 0, TAGS_FIRST)
+        if case.rows is not None:
+            rows = rows.take(case.rows)
+        if spec is NESTED:
+            # Pick and Index need nested columns, which CSV cannot represent.
+            path = tmp_path / spec.source_id
+            write_deltalake(str(path), rows)
+            source_type = DeltaTableSource
+        else:
+            path = tmp_path / f"{spec.source_id}.csv"
+            pa_csv.write_csv(rows, path)
+            source_type = CSVSource
+        inputs.append(
+            source_type(
+                str(path),
+                tag_columns=list(spec.tags),
+                tag_only_columns=True,
+                source_id=spec.source_id,
+            )
+        )
+
+    job = PipelineJob(name="operator_identity", database=InMemoryArrowDatabase())
+    with job:
+        _ = case.build()(*inputs, label="step")
+    _ = job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+    loaded = PipelineJob.load(path, database=job.database)
+    original, restored = job.nodes["step"], loaded.nodes["step"]
+
+    assert isinstance(original, OperatorJobNode)
+    assert isinstance(restored, OperatorJobNode)
+    assert restored.pipeline_hash() == original.pipeline_hash()
+    assert restored.content_hash() == original.content_hash()
+    assert restored.source_chain() == original.source_chain()
+    assert restored.name_chain() == original.name_chain()
+    assert restored.node_hash() == original.node_hash()
+    assert restored._chain_content_hash() == original._chain_content_hash()
 
 
 def _operator_params(issue_of: Callable[[OperatorCase], str | None]) -> list[Any]:
