@@ -6,15 +6,20 @@ import asyncio
 import json
 import os
 from itertools import product
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, final
 
 import pytest
+from typing_extensions import override
 
 from orcapod import PipelineJob
 from orcapod.channels import Channel
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import RowFailuresWarning
+from orcapod.pipeline import AsyncPipelineOrchestrator
+from orcapod.pipeline.observer import NoOpObserver
+from orcapod.side_effects import InvocationContext
 from orcapod.sources import DictSource
 from orcapod.system_constants import constants
 from orcapod.types import (
@@ -28,9 +33,218 @@ if TYPE_CHECKING:
 
     import pyarrow as pa
 
+    from orcapod.pipeline.run_summary import RunSummary
     from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 
 ROW_COUNT = 24
+
+
+@final
+class _RowStarts(NoOpObserver):
+    """Release a function only after every row has entered the node."""
+
+    def __init__(self, expected: int) -> None:
+        self.expected = expected
+        self.started: list[int] = []
+        self.crashed: list[int] = []
+        self.ready = asyncio.Event()
+
+    @override
+    def on_data_start(
+        self, node_label: str, tag: TagProtocol, data: DataProtocol
+    ) -> None:
+        if node_label == "add":
+            self.started.append(cast(int, tag.as_dict()["row"]))
+            if len(self.started) == self.expected:
+                self.ready.set()
+
+    @override
+    def on_data_crash(
+        self, node_label: str, tag: TagProtocol, data: DataProtocol, error: Exception
+    ) -> None:
+        if node_label == "add":
+            self.crashed.append(cast(int, tag.as_dict()["row"]))
+
+
+def _repeated_job(
+    pod: FunctionPod, database: InMemoryArrowDatabase, *, reverse: bool, shift: int = 0
+) -> PipelineJob:
+    """Build four rows with distinct tags and two distinct pairs of input values."""
+    rows = [
+        {"group": f"g{i % 2}", "row": i + shift, "x": x, "y": 10 * x}
+        for i, x in enumerate((1, 1, 1, 2))
+    ]
+    tag_columns = ["group", "row"]
+    if reverse:
+        rows = [dict(reversed(list(row.items()))) for row in rows]
+        tag_columns.reverse()
+    job = PipelineJob(name="repeated", database=database)
+    with job:
+        source = DictSource(
+            data=rows, tag_columns=tag_columns, tag_only_columns=True, source_id="rows"
+        )
+        _ = pod(source, label="add")
+    return job
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("with_ctx", [False, True], ids=["plain", "context"])
+@pytest.mark.parametrize("limit", [1, None], ids=["serial", "unbounded"])
+def test_equal_inputs_call_once_and_keep_every_row(
+    limit: int | None, with_ctx: bool, reverse: bool
+) -> None:
+    """Count actual invocations and reuse across different tags and across runs."""
+    observer = _RowStarts(expected=4)
+    calls: list[int] = []
+    gate = False
+
+    async def add(x: int, y: int) -> int:
+        calls.append(x)
+        if gate:
+            _ = await observer.ready.wait()
+        return x + y
+
+    async def with_context(x: int, y: int, ctx: InvocationContext) -> int:
+        assert ctx.pipeline_run_id is not None
+        return await add(x, y)
+
+    pod = FunctionPod.from_fn(
+        with_context if with_ctx else add,
+        output_keys="total",
+        ctx_arg_name="ctx" if with_ctx else None,
+        pod_config=PodConfig(max_concurrency=limit),
+    )
+
+    def check(job: PipelineJob, shift: int) -> None:
+        node = cast(FunctionJobNode, job.nodes["add"])
+        assert node.as_table().sort_by("row").to_pylist() == [
+            {"group": f"g{i % 2}", "row": i + shift, "total": 11 * x}
+            for i, x in enumerate((1, 1, 1, 2))
+        ]
+
+    async def run(job: PipelineJob) -> RunSummary:
+        async with asyncio.timeout(10):
+            return await job.run_async(observer=observer)
+
+    sync_job = _repeated_job(pod, InMemoryArrowDatabase(), reverse=reverse)
+    sync_summary = sync_job.run()
+    assert (sync_summary.nodes["add"].computed, sync_summary.nodes["add"].reused) == (
+        2,
+        2,
+    )
+    assert calls == [1, 2]
+    check(sync_job, 0)
+
+    calls.clear()
+    gate = limit is None
+    database = InMemoryArrowDatabase()
+    async_job = _repeated_job(pod, database, reverse=reverse)
+    summary = asyncio.run(run(async_job))
+    assert calls == [1, 2]
+    assert (summary.nodes["add"].computed, summary.nodes["add"].reused) == (2, 2)
+    check(async_job, 0)
+
+    calls.clear()
+    # New tags have no pipeline records, so this run has to use the result table.
+    replay = _repeated_job(pod, database, reverse=reverse, shift=10)
+    summary = asyncio.run(run(replay))
+    assert calls == []
+    assert (summary.nodes["add"].computed, summary.nodes["add"].reused) == (0, 4)
+    check(replay, 10)
+    replay = _repeated_job(pod, database, reverse=reverse, shift=20)
+    assert replay.run().nodes["add"].reused == 4
+    assert calls == []
+    check(replay, 20)
+
+
+@pytest.mark.parametrize("limit", [1, None], ids=["serial", "unbounded"])
+def test_first_call_failure_is_reported_once_for_each_waiting_row(
+    limit: int | None,
+) -> None:
+    """All waiters fail under the row policy, and a later run retries the input."""
+    observer = _RowStarts(expected=4)
+    calls: list[int] = []
+    fail = True
+
+    async def add(x: int, y: int, ctx: InvocationContext) -> int:
+        assert ctx.pipeline_run_id is not None
+        calls.append(x)
+        if fail and x == 1:
+            if limit is None:
+                _ = await observer.ready.wait()
+            raise ValueError("cannot add these values")
+        return x + y
+
+    pod = FunctionPod.from_fn(
+        add,
+        output_keys="total",
+        ctx_arg_name="ctx",
+        pod_config=PodConfig(max_concurrency=limit),
+    )
+    job = _repeated_job(pod, InMemoryArrowDatabase(), reverse=False)
+    node = cast(FunctionJobNode, job.nodes["add"])
+
+    async def run() -> None:
+        async with asyncio.timeout(10):
+            with pytest.warns(RowFailuresWarning, match="3 of 4 rows failed"):
+                summary = await job.run_async(observer=observer)
+            assert summary.nodes["add"].failed == 3
+            assert sorted(observer.crashed) == [0, 1, 2]
+            assert calls == ([1, 2] if limit is None else [1, 1, 1, 2])
+            assert node.as_table().to_pylist() == [
+                {"group": "g1", "row": 3, "total": 22}
+            ]
+
+    asyncio.run(run())
+    fail = False
+    calls.clear()
+    summary = asyncio.run(job.run_async())
+    assert calls == [1]
+    assert summary.nodes["add"].failed == 0
+    assert node.as_table().num_rows == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_fast", [False, True], ids=["cancel", "fail-fast"])
+async def test_stopping_an_async_run_with_waiters_allows_retry(fail_fast: bool) -> None:
+    """Task group cancellation releases waiting rows and the next run starts fresh."""
+    observer = _RowStarts(expected=4)
+    blocker = asyncio.Event()
+    calls: list[int] = []
+    retry = False
+
+    async def add(x: int, y: int) -> int:
+        calls.append(x)
+        if not retry:
+            _ = await observer.ready.wait()
+            if x == 2 and fail_fast:
+                raise ValueError("stop this run")
+            _ = await blocker.wait()
+        return x + y
+
+    pod = FunctionPod.from_fn(
+        add, output_keys="total", pod_config=PodConfig(max_concurrency=None)
+    )
+    job = _repeated_job(pod, InMemoryArrowDatabase(), reverse=False)
+    async with asyncio.timeout(10):
+        if fail_fast:
+            with pytest.raises(ValueError, match="stop this run"):
+                _ = await job.run_async(
+                    orchestrator=AsyncPipelineOrchestrator(error_policy="fail_fast"),
+                    observer=observer,
+                )
+        else:
+            task = asyncio.create_task(job.run_async(observer=observer))
+            _ = await observer.ready.wait()
+            _ = task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                _ = await task
+        assert calls == [1, 2]
+        retry = True
+        calls.clear()
+        summary = await job.run_async()
+        assert calls == [1, 2]
+        assert summary.nodes["add"].rows == 4
 
 
 def _source(reverse: bool, *, tag_only: bool | list[str] = True) -> DictSource:

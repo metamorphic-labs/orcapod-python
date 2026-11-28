@@ -15,3 +15,7 @@ The parent `FunctionNode.async_execute` already had the correct concurrent patte
 **Fix:** Rewrote Phase 2 to use the same `Semaphore + TaskGroup` pattern as the parent class.
 Phase 1 (replay cached results from DB) remains unchanged. Concurrency is controlled via
 `NodeConfig.max_concurrency` and `PipelineConfig`, resolved through `resolve_concurrency()`.
+
+**Follow-up (ITL-1101):** Phase 2 shares a pending call by input data hash within one
+cached function node execution. Equal rows keep their own tags and pipeline records.
+Distinct inputs still compute concurrently. The existing result store serves later rows.

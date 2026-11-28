@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 from datetime import datetime, timezone
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, TypeAlias
+from typing_extensions import override
 
 from orcapod.core.data_function import CachedDataFunction
 from orcapod.core.datagrams import Datagram
 from orcapod.core.function_pod import (
+    AsyncRowInvoker,
     FunctionPodStream,
     WrappedFunctionPod,
     function_zero_row_table,
 )
 from orcapod.core.streams.view import StreamView
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Schema
+from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.contexts.stored import (
     StaleTables,
     data_context_field,
@@ -38,6 +42,8 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 module_logger = logging.getLogger(__name__)
+
+_InFlight: TypeAlias = dict[tuple[str, ContentHash], asyncio.Future[None]]
 
 
 class CachedFunctionPod(WrappedFunctionPod):
@@ -395,6 +401,54 @@ class CachedFunctionPod(WrappedFunctionPod):
         )
         return out_tag, output_data
 
+    @override
+    def _async_row_invoker(self) -> AsyncRowInvoker:
+        """Share in-flight calls within one execution of this cached pod."""
+        in_flight: _InFlight = {}
+        return partial(
+            self._async_invoke_with_hooks,
+            process=partial(self._async_process_once, in_flight),
+        )
+
+    async def _async_process_once(
+        self,
+        in_flight: _InFlight,
+        tag: TagProtocol,
+        data: DataProtocol,
+        *,
+        logger: DataExecutionLoggerProtocol | None = None,
+        run_id: str | None = None,
+    ) -> tuple[TagProtocol, DataProtocol | None]:
+        """Wait for an equal input's lookup, computation and store if in flight."""
+        key = (data.data_context_key, data.content_hash())
+        pending = in_flight.get(key)
+        if pending is not None:
+            # Cancelling a waiter must leave the shared call available to others.
+            await asyncio.shield(pending)
+            # Read back through the normal cache-hit path. Stores that discard
+            # results still compute each row, as in a sync run.
+            return await self.async_process_data(
+                tag, data, logger=logger, run_id=run_id
+            )
+
+        pending = asyncio.get_running_loop().create_future()
+        in_flight[key] = pending
+        try:
+            out_tag, result = await self.async_process_data(
+                tag, data, logger=logger, run_id=run_id
+            )
+            pending.set_result(None)
+            return out_tag, result
+        except Exception as exc:
+            pending.set_exception(exc)
+            # The row re-raises either way, including when there were no waiters.
+            _ = pending.exception()
+            raise
+        finally:
+            if not pending.done():
+                _ = pending.cancel()
+            del in_flight[key]
+
     async def _async_invoke_with_hooks(
         self,
         tag: TagProtocol,
@@ -402,11 +456,9 @@ class CachedFunctionPod(WrappedFunctionPod):
         *,
         logger: DataExecutionLoggerProtocol | None = None,
         run_id: str | None = None,
+        process: AsyncRowInvoker | None = None,
     ) -> tuple[TagProtocol, DataProtocol | None]:
         """Async counterpart of ``_invoke_with_hooks`` for ``CachedFunctionPod``.
-
-        When ``_post_run_hooks`` is empty, delegates directly to
-        ``async_process_data`` with zero overhead.
 
         Args:
             tag: The tag associated with the data.
@@ -414,21 +466,21 @@ class CachedFunctionPod(WrappedFunctionPod):
             logger: Optional data execution logger.
             run_id: Pipeline run identifier forwarded to
                 ``PostRunPayload.invocation_context``.
+            process: The row processor supplied by the streaming execution.
 
         Returns:
             A ``(tag, output_data)`` tuple.
         """
+        process = self.async_process_data if process is None else process
         if not self._post_run_hooks:
-            return await self.async_process_data(
-                tag, data, logger=logger, run_id=run_id
-            )
+            return await process(tag, data, logger=logger, run_id=run_id)
 
         started_at = datetime.now(timezone.utc)
         out_tag = tag
         output_data: DataProtocol | None = None
 
         try:
-            out_tag, output_data = await self.async_process_data(
+            out_tag, output_data = await process(
                 tag, data, logger=logger, run_id=run_id
             )
             if output_data is not None:
