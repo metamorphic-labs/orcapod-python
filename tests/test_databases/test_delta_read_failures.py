@@ -170,10 +170,8 @@ def damaged_store(
     base: Path,
     damaged_path: tuple[str, ...],
     request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> DeltaTableDatabase:
     """Return a fresh handle after dropping the log from a populated table."""
-    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     directory = base.joinpath(*damaged_path)
     data = pa.table(
         {
@@ -222,15 +220,14 @@ MISSING_LOG_READS: dict[
 @pytest.mark.parametrize(
     "read", MISSING_LOG_READS.values(), ids=list(MISSING_LOG_READS)
 )
-def test_missing_log_is_a_read_error(
+def test_missing_log_reads_as_absent(
     damaged_path: tuple[str, ...],
     damaged_store: DeltaTableDatabase,
     read: Callable[[DeltaTableDatabase, tuple[str, ...]], object],
 ) -> None:
-    """Reads and table metadata queries name the table with orphaned data."""
-    with pytest.raises(OrcapodDatabaseReadError, match="_delta_log") as info:
-        _ = read(damaged_store, damaged_path)
-    assert info.value.record_path == damaged_path
+    """Reads and metadata queries retain the backend's missing-table result."""
+    result = read(damaged_store, damaged_path)
+    assert result is (False if read is MISSING_LOG_READS["table_exists"] else None)
 
 
 def test_table_exists_uses_the_loaded_snapshot(
@@ -252,8 +249,10 @@ def test_flush_refuses_a_missing_log(
     base: Path,
     damaged_path: tuple[str, ...],
     damaged_store: DeltaTableDatabase,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Flushing to a folder with orphaned data writes no files or log."""
+    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     directory = base.joinpath(*damaged_path)
     before = snapshot(directory)
     damaged_store.add_records(
@@ -281,11 +280,20 @@ def test_partition_paths_do_not_count_as_separate_tables(base: Path, name: str) 
 
 @pytest.mark.parametrize("operation", ["exists", "read", "schema", "create"])
 @pytest.mark.parametrize("overwrite", [False, True], ids=["active", "retained"])
+@pytest.mark.parametrize(
+    "database_at_partition", [False, True], ids=["scoped", "rooted"]
+)
 def test_partition_path_accepts_independent_child(
-    base: Path, monkeypatch: pytest.MonkeyPatch, operation: str, overwrite: bool
+    base: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    overwrite: bool,
+    database_at_partition: bool,
 ) -> None:
     """A parent's active and retired files leave its partition usable as a child."""
-    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
+    monkeypatch.setattr(
+        delta_lake_databases, "sleep", lambda _delay: None, raising=False
+    )
     parent = ("group", "table")
     partition = (*parent, "tag1=a", "tag2=b")
     data = pa.table(
@@ -307,7 +315,11 @@ def test_partition_path_accepts_independent_child(
             mode="overwrite",
         )
         assert len(list(base.joinpath(*partition).glob("*.parquet"))) == 2
-    db = DeltaTableDatabase(base).at(*partition[:-1])
+    db = (
+        DeltaTableDatabase(base.joinpath(*partition[:-1]))
+        if database_at_partition
+        else DeltaTableDatabase(base).at(*partition[:-1])
+    )
     child = partition[-1:]
     if operation == "exists":
         assert not db.table_exists(child)
@@ -317,7 +329,7 @@ def test_partition_path_accepts_independent_child(
         assert db.get_table_schema(child) is None
     else:
         db.add_record(child, b"b", pa.table({"x": [2]}), flush=True)
-        child_rows = DeltaTableDatabase(base).get_all_records(partition)
+        child_rows = db.get_all_records(child)
         assert child_rows is not None and child_rows.column("x").to_pylist() == [2]
         parent_rows = DeltaTableDatabase(base).get_all_records(parent)
         assert parent_rows is not None
@@ -365,14 +377,41 @@ def test_partition_alias_accepts_independent_child(
         assert parent_rows is not None and parent_rows.column("x").to_pylist() == [1]
 
 
-def test_empty_local_delta_lookup_lists_only_the_table_directory(base: Path) -> None:
-    """A cold miss in an empty local directory does not need ancestor listings."""
-    path = ("n1", "n2", "table")
-    directory = base.joinpath(*path)
-    directory.mkdir(parents=True)
-    with patch.object(os, "scandir", wraps=os.scandir) as scandir:
-        assert not DeltaTableDatabase(base).table_exists(path)
-    assert scandir.call_count <= 1
+@pytest.mark.parametrize("layout", ["empty", "partition", "logged_children"])
+@pytest.mark.parametrize("operation", ["exists", "read", "schema"])
+def test_cold_local_delta_miss_adds_no_filesystem_calls(
+    base: Path, layout: str, operation: str
+) -> None:
+    """Match main's zero Python listings and file opens on a cold miss."""
+    path = PATH
+    if layout == "empty":
+        table_dir(base).mkdir(parents=True)
+    elif layout == "partition":
+        deltalake.write_deltalake(
+            table_dir(base), pa.table({"tag": ["a"], "x": [1]}), partition_by=["tag"]
+        )
+        path = (*PATH, "tag=a")
+    else:
+        for index in range(20):
+            deltalake.write_deltalake(
+                table_dir(base) / f"tag={index}", pa.table({"x": [index]})
+            )
+
+    db = DeltaTableDatabase(base)
+    with (
+        patch.object(os, "scandir", wraps=os.scandir) as scandir,
+        patch.object(
+            delta_lake_databases, "open", wraps=open, create=True
+        ) as file_open,
+    ):
+        if operation == "exists":
+            assert not db.table_exists(path)
+        elif operation == "read":
+            assert db.get_all_records(path) is None
+        else:
+            assert db.get_table_schema(path) is None
+    scandir.assert_not_called()
+    file_open.assert_not_called()
 
 
 def test_cold_cloud_delta_lookup_adds_no_selector_listings(base: Path) -> None:
@@ -598,8 +637,7 @@ def test_plain_text_with_both_parquet_magic_markers_is_a_candidate(
     contents = b"PAR1 This is a plain-text note ending in PAR1"
     _ = note.write_bytes(contents)
 
-    with pytest.raises(OrcapodDatabaseReadError, match="_delta_log"):
-        DeltaTableDatabase(base).table_exists(PATH)
+    assert not DeltaTableDatabase(base).table_exists(PATH)
     with pytest.raises(OrcapodDatabaseReadError, match="_delta_log"):
         DeltaTableDatabase(base).add_record(
             PATH, b"a", pa.table({"x": [1]}), flush=True
@@ -693,19 +731,23 @@ def test_scoped_partition_listing_only_walks_its_subtree(
     assert db.list_table_paths() == []
 
 
-def test_empty_initial_log_is_refused_on_read(
+def test_empty_initial_log_is_refused_on_flush(
     base: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An empty log with existing data cannot be mistaken for an absent table."""
+    """A flush cannot replace an empty log when its data are present."""
     monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     deltalake.write_deltalake(table_dir(base), pa.table({"x": [1]}))
     log = table_dir(base) / "_delta_log"
     shutil.rmtree(log)
     log.mkdir()
+    before = snapshot(table_dir(base))
 
     with pytest.raises(OrcapodDatabaseReadError, match="_delta_log") as info:
-        DeltaTableDatabase(base).get_all_records(PATH)
+        DeltaTableDatabase(base).add_record(
+            PATH, b"a", pa.table({"x": [2]}), flush=True
+        )
     assert info.value.record_path == PATH
+    assert snapshot(table_dir(base)) == before
 
 
 @function_pod(output_keys=["sum", "difference"])

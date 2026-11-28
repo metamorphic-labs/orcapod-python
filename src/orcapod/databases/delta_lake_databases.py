@@ -1984,28 +1984,32 @@ class DeltaTableDatabase:
             return None
 
         try:
-            delta_table = self._load_delta_table(table_uri)
+            delta_table = deltalake.DeltaTable(
+                table_uri, storage_options=self._storage_options or None
+            )
+            self._delta_table_cache[record_key] = delta_table
+            logger.debug(f"Loaded existing Delta table for {record_key}")
+            return delta_table
+        except deltalake.exceptions.TableNotFoundError:
+            # Table doesn't exist: remembered until the next flush (ITL-1173).
+            self._absent_tables.add(record_key)
+            return None
         except Exception as e:
             # The table exists but could not be loaded: never report it as absent.
             self._delta_table_cache.pop(record_key, None)
             raise self._read_failed(record_path) from e
 
-        if delta_table is None:
-            # Table doesn't exist: remembered until the next flush (ITL-1173).
-            self._absent_tables.add(record_key)
-        else:
-            self._delta_table_cache[record_key] = delta_table
-            logger.debug(f"Loaded existing Delta table for {record_key}")
-        return delta_table
-
-    def _load_delta_table(self, table_uri: str) -> deltalake.DeltaTable | None:
-        """Open the current Delta log, checking a local miss for existing data.
+    def _load_delta_table_for_commit(
+        self, table_uri: str
+    ) -> deltalake.DeltaTable | None:
+        """Load the current log or check that the table can safely be created.
 
         Args:
             table_uri: The table's storage location.
 
         Returns:
-            The loaded table, or ``None`` for a miss without detected orphaned data.
+            The loaded table, or ``None`` if the backend reports it missing and
+            the creation check finds no orphaned data.
 
         Raises:
             FileNotFoundError: If the folder holds data files and the log is missing.
@@ -2035,18 +2039,13 @@ class DeltaTableDatabase:
         if not table.is_relative_to(root) or not _local_delta_data_has_parquet(table):
             return False
 
-        directories = {table, *(p for p in table.parents if p.is_relative_to(root))}
         try:
             resolved = table.resolve()
-            resolved_root = root.resolve()
-            directories.add(resolved)
-            if resolved.is_relative_to(resolved_root):
-                directories.update(
-                    p for p in resolved.parents if p.is_relative_to(resolved_root)
-                )
-            else:
-                # An alias can point into a partition of a table outside this store.
-                directories.update(resolved.parents)
+            # A database root or an alias can sit inside another table's partition.
+            # Check both chains up to the filesystem root, nearest directories first.
+            directories = dict.fromkeys(
+                (resolved, *resolved.parents, table, *table.parents)
+            )
             return not any(_local_delta_log_has_content(path) for path in directories)
         except (OSError, RuntimeError):
             # Path.resolve raises RuntimeError for symlink loops on Python 3.11/3.12.
@@ -2206,14 +2205,19 @@ class DeltaTableDatabase:
 
     def get_table_schema(self, record_path: tuple[str, ...]) -> pa.Schema | None:
         """Read the latest Delta schema from the log or the table's first batch."""
+        from deltalake.exceptions import TableNotFoundError
+
         try:
-            table = self._load_delta_table(self._get_table_uri(record_path))
-            if table is not None:
-                return pa.schema(_held_columns(table).values())
+            table = deltalake.DeltaTable(
+                self._get_table_uri(record_path),
+                storage_options=self._storage_options or None,
+            )
+            return pa.schema(_held_columns(table).values())
+        except TableNotFoundError:
+            pending = self._pending_batches.get(self._get_record_key(record_path))
+            return None if pending is None else pending.schema
         except Exception as exc:
             raise self._read_failed(record_path) from exc
-        pending = self._pending_batches.get(self._get_record_key(record_path))
-        return None if pending is None else pending.schema
 
     def _ensure_record_id_column(
         self, arrow_data: pa.Table, record_id: str | bytes
@@ -3897,7 +3901,7 @@ class DeltaTableDatabase:
         # form with its type recorded (ITL-928).
         combined_table = to_delta_layout(original_table)
         try:
-            delta_table = self._load_delta_table(table_uri)
+            delta_table = self._load_delta_table_for_commit(table_uri)
         except Exception as load_error:
             raise OrcapodDatabaseReadError(
                 table_uri, abs_path_components
