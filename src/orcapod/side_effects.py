@@ -716,7 +716,7 @@ class SideEffectPod(TraceableBase):
             side_effect_pod=self,
             input_stream=input_stream,
             label=label,
-        )
+        )._mark_recorded(self.tracker_manager)
 
     def __call__(
         self, *streams: StreamProtocol, label: str | None = None
@@ -1320,7 +1320,9 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Held rows go stale, and are dropped, when an upstream changed after the run: the
         judgement ``FunctionJobNode`` uses for the rows it holds.
         """
-        if self._held_rows is not None and self.is_stale:
+        if self._held_rows is None:
+            self._require_live_bindings()
+        elif self.is_stale:
             self._held_rows = None
         return self._held_rows
 
@@ -1422,6 +1424,10 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Raises:
             SideEffectLogDataContextError: As for ``execute``.
             OrcapodDatabaseWriteError: If committing the invocation log fails.
+            InconsistentSourceError: If distinct source objects share a content
+                hash, or sources with one ID differ in schema or key columns.
+            SourceSpecMismatchError: If a bound source now depends on a bindable slot
+                or the live inputs contain a cycle (ITL-1559).
         """
         import sys
 
