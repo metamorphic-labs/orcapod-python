@@ -642,6 +642,9 @@ class TestArrowDeclarations:
     def test_a_float64_key_and_element_from_an_arrow_schema_keep_every_entry(
         self,
     ) -> None:
+        # Register the native set decoder in the context used by source rows.
+        converter = contexts.resolve_context(None).type_converter
+        set_type = converter.register_python_class(set[float])
         source = DictSource(
             [{"id": 1, "k": {1e-50: 1, 2e-50: 2}, "s": {1e-50, 2e-50}, "h": 0.5}],
             tag_columns=["id"],
@@ -650,7 +653,7 @@ class TestArrowDeclarations:
                 [
                     pa.field("id", pa.int64()),
                     pa.field("k", _dict_of(pa.float64())),
-                    pa.field("s", _live_set(pa.float64())),
+                    pa.field("s", set_type),
                     pa.field("h", pa.float32()),
                 ]
             ),
