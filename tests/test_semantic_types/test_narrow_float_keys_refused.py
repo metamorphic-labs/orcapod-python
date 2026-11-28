@@ -33,6 +33,7 @@ from typing_extensions import override
 
 from orcapod import contexts, function_pod
 from orcapod.core.datagrams import Data, Datagram, Tag
+from orcapod.core.operators import Index
 from orcapod.core.sources import (
     ArrowTableSource,
     DataFrameSource,
@@ -40,7 +41,15 @@ from orcapod.core.sources import (
     DictSource,
     ListSource,
 )
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
+from orcapod.logical_types.base_logical_type import BaseLogicalType
+from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+from orcapod.logical_types.protocols import TypeConverterProtocol
+from orcapod.logical_types.registry import (
+    make_arrow_extension_type,
+    make_polars_extension_type,
+)
 from orcapod.semantic_types.narrow_float_keys import (
     NARROW_FLOAT_KEYS_NOT_SUPPORTED,
     NarrowFloatKeyError,
@@ -49,6 +58,7 @@ from orcapod.semantic_types.narrow_float_keys import (
     require_schema_without_narrow_float_keys,
 )
 from orcapod.semantic_types.nested_storage import dict_entry_fields
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 
 NOT_SUPPORTED = NARROW_FLOAT_KEYS_NOT_SUPPORTED
 
@@ -62,29 +72,14 @@ def _dict_of(key: pa.DataType, value: pa.DataType = pa.int64()) -> pa.DataType:
     return pa.large_list(pa.struct([("key", key), ("value", value)]))
 
 
-@pytest.mark.parametrize(
-    ("storage_type", "refused"),
-    [(pa.float16(), True), (pa.float32(), True), (pa.float64(), False)],
-    ids=["float16", "float32", "float64"],
-)
-@pytest.mark.parametrize("entry_point", ["convert", "register", "pod"])
-def test_registered_float_storage_set_declaration(
-    storage_type: pa.DataType, refused: bool, entry_point: str
-) -> None:
-    """Python declarations check the storage of a registered set element."""
-    from orcapod.logical_types.base_logical_type import BaseLogicalType
-    from orcapod.logical_types.protocols import TypeConverterProtocol
-    from orcapod.logical_types.registry import (
-        make_arrow_extension_type,
-        make_polars_extension_type,
-    )
-    from orcapod.semantic_types.universal_converter import UniversalTypeConverter
-
-    @dataclasses.dataclass(frozen=True)
-    class Measurement:
-        magnitude: float
-
-    name = f"test.narrow_set.measurement.{storage_type}.{entry_point}"
+def _make_logical_type(
+    name: str,
+    element_class: type,
+    storage_type: pa.DataType,
+    encode: Callable[[Any], Any],
+    decode: Callable[[Any], Any],
+) -> BaseLogicalType:
+    """Build a custom logical type using the given storage conversions."""
     arrow_extension = cast(
         "Callable[[], pa.ExtensionType]", make_arrow_extension_type(name, storage_type)
     )()
@@ -93,9 +88,9 @@ def test_registered_float_storage_set_declaration(
     )()
 
     @final
-    class LogicalMeasurement(BaseLogicalType):
+    class LogicalElement(BaseLogicalType):
         logical_type_name = name
-        python_type = Measurement
+        python_type = element_class
 
         @override
         def get_arrow_extension_type(self) -> pa.ExtensionType:
@@ -105,18 +100,39 @@ def test_registered_float_storage_set_declaration(
             return polars_extension
 
         def python_to_storage(
-            self, value: Measurement, converter: TypeConverterProtocol | None
-        ) -> float:
-            return value.magnitude
+            self, value: Any, converter: TypeConverterProtocol | None
+        ) -> Any:
+            return encode(value)
 
         def storage_to_python(
-            self, storage_value: float, converter: TypeConverterProtocol | None
-        ) -> Measurement:
-            return Measurement(storage_value)
+            self, storage_value: Any, converter: TypeConverterProtocol | None
+        ) -> Any:
+            return decode(storage_value)
 
-    converter = contexts.resolve_context(None).type_converter
+    return LogicalElement()
+
+
+@dataclasses.dataclass(frozen=True)
+class _Measurement:
+    magnitude: float
+
+
+def _logical_measurement(name: str, storage_type: pa.DataType) -> BaseLogicalType:
+    """Represent a measurement by its magnitude in Arrow."""
+    return _make_logical_type(
+        name, _Measurement, storage_type, lambda value: value.magnitude, _Measurement
+    )
+
+
+@pytest.mark.parametrize("entry_point", ["convert", "register", "pod"])
+def test_registered_float64_storage_set_declaration(entry_point: str) -> None:
+    """Python declarations accept registered elements with float64 storage."""
+    context = contexts.create_registry().get_context("v1")
+    converter = context.type_converter
     assert isinstance(converter, UniversalTypeConverter)
-    converter.register_logical_type(LogicalMeasurement())
+    converter.register_logical_type(
+        _logical_measurement(f"test.wide_set.measurement.{entry_point}", pa.float64())
+    )
 
     def declare(annotation: type) -> object:
         if entry_point == "convert":
@@ -124,18 +140,93 @@ def test_registered_float_storage_set_declaration(
         if entry_point == "register":
             return converter.register_python_class(annotation)
 
-        def produce(x: int) -> set[Measurement]:
+        def produce(x: int) -> set[_Measurement]:
             raise AssertionError("never called")
 
         produce.__annotations__["return"] = annotation
-        return function_pod(output_keys="v")(produce)
+        return function_pod(output_keys="v", data_context=context)(produce)
 
-    assert declare(list[Measurement]) is not None
-    if refused:
-        with pytest.raises(NarrowFloatKeyError, match="set element"):
-            declare(set[Measurement])
-    else:
-        assert declare(set[Measurement]) is not None
+    assert declare(list[_Measurement]) is not None
+    assert declare(set[_Measurement]) is not None
+
+
+def test_set_of_logical_sequences_preserves_repeated_coordinates() -> None:
+    """A logical sequence represented by key/value structs can appear in a set."""
+
+    @dataclasses.dataclass(frozen=True)
+    class Frames:
+        events: tuple[tuple[float, int], ...]
+
+    converter = contexts.create_registry().get_context("v1").type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(
+        _make_logical_type(
+            "test.narrow_set.frames",
+            Frames,
+            _dict_of(pa.float32()),
+            lambda frames: [
+                {"key": key, "value": value} for key, value in frames.events
+            ],
+            lambda rows: Frames(tuple((row["key"], row["value"]) for row in rows)),
+        )
+    )
+    rows = [{"v": {Frames(((0.5, 1), (0.5, 2)))}}]
+    table = converter.python_dicts_to_arrow_table(rows, {"v": set[Frames]})
+    assert converter.arrow_table_to_python_dicts(table) == rows
+
+
+@pytest.mark.parametrize("storage_type", [pa.float16(), pa.float32()], ids=str)
+def test_index_preserves_empty_logical_set_column(storage_type: pa.DataType) -> None:
+    """An out-of-bounds Index retains the native set type in its empty result."""
+    context = contexts.create_registry().get_context("v1")
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    logical = _logical_measurement(
+        f"test.narrow_set.indexed.{storage_type}", storage_type
+    )
+    converter.register_logical_type(logical)
+    inner = ListLogicalType(logical, is_set=True)
+    outer = ListLogicalType(inner)
+    converter.register_logical_type(outer)
+    set_type = inner.get_arrow_extension_type()
+    list_type = outer.get_arrow_extension_type()
+    assert (
+        converter.get_logical_type_by_arrow_extension_name(set_type.extension_name)
+        is None
+    )
+    values = pa.ExtensionArray.from_storage(
+        list_type, pa.array([[[0.5, 0.75]]], type=list_type.storage_type)
+    )
+    table = pa.Table.from_arrays(
+        [pa.array([1]), values],
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False),
+                pa.field("x", list_type, nullable=False),
+            ]
+        ),
+    )
+    stream = ArrowTableStream(table, tag_columns=["id"], data_context=context)
+
+    result = Index("x", 1).static_process(stream).as_table()
+    assert result.num_rows == 0
+    result_type = result.schema.field("x").type
+    assert isinstance(result_type, pa.ExtensionType)
+    assert result_type.extension_name == set_type.extension_name
+    assert result_type.storage_type == set_type.storage_type
+    assert result_type.__arrow_ext_serialize__() == set_type.__arrow_ext_serialize__()
+
+
+def test_schema_free_conversion_accepts_inferred_logical_set() -> None:
+    """Schema inference can round-trip a set of float32-backed logical elements."""
+    converter = contexts.create_registry().get_context("v1").type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(
+        _logical_measurement("test.narrow_set.inferred", pa.float32())
+    )
+    rows = [{"v": {_Measurement(0.5)}}]
+    table = converter.python_dicts_to_arrow_table(rows)
+    assert converter.arrow_table_to_python_dicts(table) == rows
 
 
 def _set_storage_field(element: pa.DataType) -> pa.Field[Any]:

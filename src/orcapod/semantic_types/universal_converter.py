@@ -595,10 +595,6 @@ class UniversalTypeConverter:
         """
         from orcapod.logical_types.list_logical_type_factory import ListLogicalType
 
-        if is_set:
-            require_no_narrow_float_keys(
-                element_logical_type.get_arrow_extension_type(), is_set_element=True
-            )
         prefix = "set" if is_set else "list"
         list_ext_name = f"{prefix}[{element_logical_type.logical_type_name}]"
 
