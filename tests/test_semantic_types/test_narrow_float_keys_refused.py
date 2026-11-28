@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pytest
@@ -768,6 +769,78 @@ def test_saved_job_rejects_prohibited_source_declaration(tmp_path: Path) -> None
         PipelineJob.load(path)
 
 
+def test_legacy_delta_job_keeps_its_source_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from deltalake import write_deltalake
+
+    from orcapod.core.sources import stream_builder
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.pipeline import PipelineJob
+
+    delta_path = tmp_path / "input"
+    values = pa.table(
+        {"id": [1], "k": pa.array([[{"key": 0.5, "value": 1}]], _dict_of(pa.float32()))}
+    )
+    write_deltalake(delta_path, values)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            stream_builder, "require_schema_without_narrow_float_keys", lambda _: None
+        )
+        source = DeltaTableSource(delta_path, tag_columns="id", tag_only_columns=True)
+    job = PipelineJob(database=DeltaTableDatabase(tmp_path / "output"))
+    with job:
+        source.batch(label="batch")
+    path = tmp_path / "job.json"
+    job.save(path)
+    saved = json.loads(path.read_text())
+    for node in saved["pipeline"]["nodes"].values():
+        if node["node_type"] == "source":
+            node["source_config"].pop("inherited_types", None)
+    path.write_text(json.dumps(saved))
+
+    restored = PipelineJob.load(path)
+    assert not restored.unbound_sources
+    reopened = restored.sources[source.source_name]
+    assert isinstance(reopened, DeltaTableSource)
+    write_deltalake(delta_path, values, mode="append")
+    assert reopened.check_for_new_data()
+    assert reopened.as_table().num_rows == 2
+    with pytest.raises(NarrowFloatKeyError, match="column 'k'"):
+        DeltaTableSource(delta_path, tag_columns="id", tag_only_columns=True)
+
+
+def test_saved_delta_job_reports_new_narrow_schema(tmp_path: Path) -> None:
+    from deltalake import write_deltalake
+
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.pipeline import PipelineJob
+
+    delta_path = tmp_path / "input"
+
+    def table(key_type: pa.DataType) -> pa.Table:
+        return pa.table(
+            {
+                "id": [1],
+                "k": pa.array([[{"key": 0.5, "value": 1}]], _dict_of(key_type)),
+            }
+        )
+
+    write_deltalake(delta_path, table(pa.float64()))
+    source = DeltaTableSource(delta_path, tag_columns="id", tag_only_columns=True)
+    job = PipelineJob(database=DeltaTableDatabase(tmp_path / "output"))
+    with job:
+        source.batch(label="batch")
+    path = tmp_path / "job.json"
+    job.save(path)
+
+    write_deltalake(
+        delta_path, table(pa.float32()), mode="overwrite", schema_mode="overwrite"
+    )
+    with pytest.raises(NarrowFloatKeyError, match="column 'k'"):
+        PipelineJob.load(path)
+
+
 @pytest.mark.parametrize("declared_in_arrow", [False, True])
 def test_pipeline_input_slot_refuses_declared_narrow_type(
     declared_in_arrow: bool,
@@ -1012,7 +1085,9 @@ def test_datagram_checks_narrow_arrow_declaration_before_values(
 
 
 @pytest.mark.parametrize("width", NARROW)
-@pytest.mark.parametrize("input_kind", ["reader", "mapping", "capsule"])
+@pytest.mark.parametrize(
+    "input_kind", ["reader", "mapping", "capsule", "pandas", "pandas_nested"]
+)
 @pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])
 def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, polling):
     from unittest.mock import Mock
@@ -1035,6 +1110,17 @@ def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, poll
         data = {"id": [1], "k": table["k"]}
     elif input_kind == "reader":
         data = table.to_reader()
+    elif input_kind == "pandas":
+        data = pd.DataFrame(
+            {"id": [1], "k": pd.Series(table["k"], dtype=pd.ArrowDtype(extension))}
+        )
+    elif input_kind == "pandas_nested":
+        nested = pa.StructArray.from_arrays(
+            [values], fields=[_set_storage_field(width)]
+        )
+        data = pd.DataFrame(
+            {"id": [1], "k": pd.Series(nested, dtype=pd.ArrowDtype(nested.type))}
+        )
     else:
         data = ArrowStream()
 

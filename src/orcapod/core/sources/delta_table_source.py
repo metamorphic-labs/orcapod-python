@@ -19,6 +19,9 @@ from orcapod.core.sources.stream_builder import (
     SourceStreamResult,
 )
 from orcapod.databases.storage_utils import delta_to_pyarrow_dataset
+from orcapod.semantic_types.narrow_float_keys import (
+    require_schema_without_narrow_float_keys,
+)
 from orcapod.types import PathLike
 from orcapod.utils.lazy_module import LazyModule
 from orcapod.utils.schema_utils import _normalize_column_list
@@ -64,6 +67,7 @@ class DeltaTableSource(RootSource):
         source_id: str | None = None,
         *,
         tag_only_columns: TagOnlyColumns = (),
+        _saved_pipeline_hash: str | None = None,
         **kwargs: Any,
     ) -> None:
         resolved = Path(delta_table_path).resolve()
@@ -97,12 +101,19 @@ class DeltaTableSource(RootSource):
         self._tag_only_columns: tuple[str, ...] = tuple(
             c for c in self._tag_columns if c not in data_tags
         )
-        result = self._build(table)
+        result = self._build(table, inherited_types=_saved_pipeline_hash is not None)
         self._stream = result.stream
         self._tag_columns = result.tag_columns
         self._system_tag_columns = result.system_tag_columns
         if self._source_name is None:
             self._source_name = result.source_name
+        # An unchanged saved schema predates this declaration check. A different
+        # schema at the saved location must pass the same check as a new source.
+        if (
+            _saved_pipeline_hash is not None
+            and self.pipeline_hash().to_string() != _saved_pipeline_hash
+        ):
+            require_schema_without_narrow_float_keys(table.schema)
 
     def _read_table(self) -> "pa.Table":
         """Read the table at the Delta version ``self._delta_table`` is loaded at."""
@@ -112,7 +123,7 @@ class DeltaTableSource(RootSource):
             self._delta_table, as_large_types=True
         ).to_table()
 
-    def _build(self, table: "pa.Table") -> SourceStreamResult:
+    def _build(self, table: "pa.Table", *, inherited_types: bool) -> SourceStreamResult:
         """Enrich ``table`` as this source's stream (source info, system tags)."""
         builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
         return builder.build(
@@ -123,6 +134,7 @@ class DeltaTableSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns or (),
             system_tag_columns=self._system_tag_columns,
+            inherited_types=inherited_types,
         )
 
     @override
@@ -158,7 +170,7 @@ class DeltaTableSource(RootSource):
         if same_rows(self._table, table, ordered=not self._record_id_columns):
             self._version = version
             return False
-        stream = self._build(table).stream
+        stream = self._build(table, inherited_types=True).stream
         self._version = version
         self._stream = stream
         self._table = table
@@ -194,5 +206,6 @@ class DeltaTableSource(RootSource):
                 system_tag_columns=config.get("system_tag_columns", ()),
                 record_id_columns=config.get("record_id_columns"),
                 source_id=name,
+                _saved_pipeline_hash=config.get("pipeline_hash"),
             ),
         )

@@ -16,6 +16,7 @@ from orcapod.core.sources.stream_builder import SourceStreamBuilder
 from orcapod.core.sources.stream_builder import (
     normalize_record_id_columns,
     require_custom_system_tags,
+    dataframe_from_source_input,
     require_supported_nullable_types,
 )
 from orcapod.utils import arrow_utils, polars_data_utils
@@ -70,7 +71,7 @@ class DataFrameSource(RootSource):
 
         if schema is not None:
             require_schema_without_narrow_float_keys(schema)
-        df = polars_data_utils.dataframe_from_source_input(data)
+        df = dataframe_from_source_input(data)
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]

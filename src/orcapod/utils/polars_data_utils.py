@@ -1,57 +1,11 @@
 # Collection of functions to work with Arrow table data that underlies streams and/or datagrams
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
-from typing import TYPE_CHECKING, cast
+from collections.abc import Collection
 
-import pandas as pd
 import polars as pl
-import pyarrow as pa
 
-from orcapod.semantic_types.narrow_float_keys import (
-    require_schema_without_narrow_float_keys,
-)
 from orcapod.system_constants import constants
-
-if TYPE_CHECKING:
-    from polars._typing import (
-        ArrowArrayExportable,
-        ArrowStreamExportable,
-        FrameInitTypes,
-    )
-
-
-def dataframe_from_source_input(data: FrameInitTypes) -> pl.DataFrame:
-    """Check Arrow declarations before Polars can drop their extension identity."""
-    if isinstance(data, Mapping):
-        fields = [
-            pa.field(name, cast("pa.DataType", column.type))
-            for name, column in cast("Mapping[str, object]", data).items()
-            if isinstance(column, (pa.Array, pa.ChunkedArray))
-        ]
-        if fields:
-            require_schema_without_narrow_float_keys(pa.schema(fields))
-    elif isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
-        require_schema_without_narrow_float_keys(data.schema)
-    elif not isinstance(data, (pd.DataFrame, pl.DataFrame, pl.Series, Sequence)):
-        # Polars handles these frame and sequence types before falling back to
-        # Arrow capsules. In particular, pandas' export erases empty object dtypes.
-        if hasattr(data, "__arrow_c_array__"):
-            # PyArrow accepts a capsule provider without an explicit type.
-            array: pa.Array[pa.Scalar[pa.DataType]] = pa.array(  # pyright: ignore[reportCallIssue]
-                cast("ArrowArrayExportable", data)  # pyright: ignore[reportArgumentType]
-            )
-            if isinstance(array.type, pa.StructType):
-                require_schema_without_narrow_float_keys(pa.schema(list(array.type)))
-            return pl.DataFrame(array)
-        elif hasattr(data, "__arrow_c_stream__"):
-            # Import the stream once and let Polars consume that same reader.
-            reader = pa.RecordBatchReader.from_stream(
-                cast("ArrowStreamExportable", data)
-            )
-            require_schema_without_narrow_float_keys(reader.schema)
-            return pl.DataFrame(reader)
-    return pl.DataFrame(data)
 
 
 def drop_columns_with_prefix(

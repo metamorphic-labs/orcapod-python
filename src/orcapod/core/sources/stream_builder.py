@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+import pandas as pd
+import polars as pl
 import pyarrow as pa
 
 from orcapod.core.sources.source_ids import (
@@ -34,9 +36,54 @@ from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.schema_utils import compute_source_schema_hash
 
 if TYPE_CHECKING:
+    from polars._typing import (
+        ArrowArrayExportable,
+        ArrowStreamExportable,
+        FrameInitTypes,
+    )
+
     from orcapod.config import OrcapodConfig
     from orcapod.contexts import DataContext
     from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
+
+
+def dataframe_from_source_input(data: FrameInitTypes) -> pl.DataFrame:
+    """Validate the original Arrow fields before converting source input to Polars.
+
+    Keep pandas frames on the pandas conversion path so that empty object
+    columns retain their dtype. Only their Arrow-backed dtypes declare Arrow fields.
+    """
+    schema = None
+    if isinstance(data, pd.DataFrame):
+        schema = pa.schema(
+            pa.field(str(name), dtype.pyarrow_dtype)
+            for name, dtype in zip(data.columns, data.dtypes)
+            if isinstance(dtype, pd.ArrowDtype)
+        )
+    elif isinstance(data, Mapping):
+        schema = pa.schema(
+            pa.field(name, cast("pa.DataType", column.type))
+            for name, column in cast("Mapping[str, object]", data).items()
+            if isinstance(column, (pa.Array, pa.ChunkedArray))
+        )
+    elif isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
+        schema = data.schema
+    elif not isinstance(data, (pl.DataFrame, pl.Series, Sequence)):
+        if hasattr(data, "__arrow_c_array__"):
+            # PyArrow accepts a capsule provider without an explicit type.
+            array: pa.Array[pa.Scalar[pa.DataType]] = pa.array(  # pyright: ignore[reportCallIssue]
+                cast("ArrowArrayExportable", data)  # pyright: ignore[reportArgumentType]
+            )
+            if isinstance(array.type, pa.StructType):
+                schema = pa.schema(list(array.type))
+            data = array
+        elif hasattr(data, "__arrow_c_stream__"):
+            # Import the stream once and let Polars consume that same reader.
+            data = pa.RecordBatchReader.from_stream(cast("ArrowStreamExportable", data))
+            schema = data.schema
+    if schema is not None:
+        require_schema_without_narrow_float_keys(schema)
+    return pl.DataFrame(data)
 
 
 def _contains_null_type(arrow_type: pa.DataType) -> bool:
