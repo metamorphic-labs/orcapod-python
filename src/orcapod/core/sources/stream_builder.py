@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from orcapod.config import OrcapodConfig
     from orcapod.contexts import DataContext
     from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
+    from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
 
 def _contains_null_type(arrow_type: pa.DataType) -> bool:
@@ -585,18 +586,6 @@ class SourceStreamBuilder:
                 f"Available columns: {list(table.column_names)}"
             )
 
-        # A dict holds a key once (ITL-907): a column whose type holds a dict type
-        # (the converter's definition) is refused when a cell repeats a key, before
-        # anything is hashed. Only such columns are scanned, in name order, so the
-        # column named does not follow the table's layout.
-        converter = self._data_context.type_converter
-        for name in sorted(table.column_names):
-            if dict_keys.holds_dict_type(table.schema.field(name).type, converter):
-                try:
-                    dict_keys.refuse_repeated_dict_keys(table.column(name), converter)
-                except RepeatedDictKeyError as exc:
-                    raise exc.in_column(name) from exc
-
         # 3. The row identifiers (validates the key columns: a missing, null or
         # repeated key is refused here, before anything is hashed).
         identifiers = row_identifiers(table, key_columns)
@@ -731,9 +720,43 @@ class SourceStreamBuilder:
             row_identifiers,
         )
         # Nullable flags are already correct — the caller set them.
-        return ArrowTableStream(
-            table=table,
+        return source_stream(
+            table,
+            self._data_context.type_converter,
             tag_columns=tag_columns,
             system_tag_columns=system_tag_columns,
             data_tags=data_tags,
         )
+
+
+def source_stream(
+    table: pa.Table,
+    converter: TypeConverterProtocol,
+    *,
+    tag_columns: Collection[str],
+    system_tag_columns: Collection[str] = (),
+    data_tags: Collection[str] = (),
+    data_context: DataContext | None = None,
+) -> ArrowTableStream:
+    """Validate and wrap a source's rows, including batches and stored records.
+
+    Only columns whose type contains a dict need a value scan. Raw streams and
+    operator results use ArrowTableStream directly and check dicts on Python reads.
+    """
+    if table.num_rows:
+        # Name the first offending column consistently across table layouts.
+        for index, field in sorted(
+            enumerate(table.schema), key=lambda item: item[1].name
+        ):
+            if dict_keys.holds_dict_type(field.type, converter):
+                try:
+                    dict_keys.refuse_repeated_dict_keys(table.column(index), converter)
+                except RepeatedDictKeyError as exc:
+                    raise exc.in_column(field.name) from exc
+    return ArrowTableStream(
+        table,
+        tag_columns=tag_columns,
+        system_tag_columns=system_tag_columns,
+        data_tags=data_tags,
+        data_context=data_context,
+    )

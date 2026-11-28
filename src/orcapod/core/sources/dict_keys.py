@@ -3,21 +3,17 @@
 A ``dict[K, V]`` column is stored as a list of key/value structs, and to Orcapod every
 such list is a dict: which Arrow type that is has one definition, the type converter's
 ``dict_entry_fields``. A table built outside Orcapod can hold a cell with one key twice;
-read as a Python ``dict`` it would lose an entry. The source builder calls this module for
-each column whose type holds a dict type, at any depth (a dict in a list, as a dict value,
-in a struct or in a user class's storage); a table with no such column is not scanned.
+read as a Python ``dict`` it would lose an entry. Source streams scan only columns
+whose types contain a dict, including dicts nested inside other values.
 
-Two keys are repeated exactly when the Python ``dict`` the cell is read as would keep one
-of them: ``0.0`` and ``-0.0`` are one key, two nulls are one key, and a NaN (anywhere in a
-key) equals nothing, so two NaN keys are two keys. Which rows hold a repeat is decided on
-the Arrow data, by Polars over the prepared keys (``arrow_keys.polars_ready``, as the
-joins and ``GroupBy`` compare keys); a key type with no preparation rule is compared in
-Python, cell by cell. The conversion to a ``dict`` raises on a repeated key too
-(``UniversalTypeConverter``), for the routes that pass no source.
+The scan compares scalar keys with matching Arrow and Python equality in Polars.
+Other keys are decoded with the same converter used to read the dict, so distinct
+stored values that read as one key are caught as well.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -120,12 +116,59 @@ def _check_dicts(
     flat = dict(zip((f.name for f in entries.type), entries.flatten(), strict=True))
     keys = flat[key_field.name]
     if len(keys) > 1:
-        found = _first_repeat(cells, keys)
-        if found is not None:
-            to_python = converter.get_arrow_to_python_converter(key_field.type)
-            stored = keys[found].as_py()
-            raise RepeatedDictKeyError(None if stored is None else to_python(stored))
+        to_python = converter.get_arrow_to_python_converter(key_field.type)
+        if _stored_equality_is_python_equality(key_field.type):
+            found = _first_repeat(cells, keys)
+            if found is not None:
+                raise RepeatedDictKeyError(to_python(keys[found].as_py()))
+        else:
+            _refuse_repeat_in_python(cells, keys, to_python)
     _scan(flat[value_field.name], converter)
+
+
+def _stored_equality_is_python_equality(key_type: pa.DataType) -> bool:
+    """Return whether two stored keys are equal exactly when their Python values are.
+
+    True only for the scalar types whose value reads back exactly, with ``0.0`` equal
+    to ``-0.0`` and a NaN equal to nothing (``_first_repeat`` applies both). False for
+    everything Python compares another way than its storage: a logical type (the
+    class's own equality), a struct or a list (a tuple, an unhashable value, an empty
+    value for a null), a ``date64`` (one ``date`` per day), a ``time64[ns]`` and every
+    other nanosecond type (read to the microsecond), a timestamp in a zone other than
+    UTC (two instants of one wall-clock time compare equal), a decimal of negative
+    scale or of a width Polars may not read. Those are compared in Python.
+
+    Args:
+        key_type: The Arrow type of a dict's keys.
+
+    Returns:
+        True when the repeats can be found on the stored values.
+    """
+    types = pa.types
+    if isinstance(key_type, pa.BaseExtensionType):
+        return False
+    if (
+        types.is_integer(key_type)
+        or types.is_boolean(key_type)
+        or types.is_floating(key_type)
+        or types.is_string(key_type)
+        or types.is_large_string(key_type)
+        or types.is_string_view(key_type)
+        or types.is_binary(key_type)
+        or types.is_large_binary(key_type)
+        or types.is_binary_view(key_type)
+        or types.is_fixed_size_binary(key_type)
+        or types.is_date32(key_type)
+        or types.is_time32(key_type)
+    ):
+        return True
+    if types.is_decimal128(key_type) or types.is_decimal256(key_type):
+        return 0 <= cast(int, key_type.scale) <= cast(int, key_type.precision)
+    if types.is_time64(key_type) or types.is_duration(key_type):
+        return key_type.unit != "ns"
+    if types.is_timestamp(key_type):
+        return key_type.unit != "ns" and key_type.tz in (None, "UTC")
+    return False
 
 
 def _parent_indices(lists: pa.Array[Any]) -> pa.Array[Any]:
@@ -148,6 +191,9 @@ def _parent_indices(lists: pa.Array[Any]) -> pa.Array[Any]:
 def _first_repeat(cells: pa.Array[Any], keys: pa.Array[Any]) -> int | None:
     """Return the position of a key its cell holds more than once, or ``None``.
 
+    For a key type whose stored equality is Python's
+    (``_stored_equality_is_python_equality``).
+
     Args:
         cells: For each key, the cell (row of the dict array) it is in.
         keys: The keys of every cell, in cell order.
@@ -156,18 +202,18 @@ def _first_repeat(cells: pa.Array[Any], keys: pa.Array[Any]) -> int | None:
         The position in ``keys`` of the first key that repeats an earlier key of its
         cell, or ``None`` when no cell repeats a key.
     """
-    if arrow_keys.part_without_rule(keys.type, structs=True) is not None:
-        return _first_repeat_in_python(cells, keys)
-    # A NaN equals nothing in Python, so a key holding one is never a repeat; Polars
-    # would match two NaN. Such keys are left out before Polars compares.
+    # A NaN equals nothing in Python, so a NaN key is never a repeat; Polars would
+    # match two NaN. Such keys are left out before Polars compares.
     positions = np.arange(len(keys), dtype=np.int64)
-    nan = _holds_nan(keys)
-    if nan is not None and pc.any(nan).as_py():
-        kept = pc.invert(nan)
-        positions = positions[kept.to_numpy(zero_copy_only=False)]
-        cells, keys = cells.filter(kept), keys.filter(kept)
-        if len(keys) < 2:
-            return None
+    if pa.types.is_floating(keys.type):
+        floats = keys.cast(pa.float32()) if pa.types.is_float16(keys.type) else keys
+        nan = cast("pa.BooleanArray", pc.is_nan(floats).fill_null(False))
+        if pc.any(nan).as_py():
+            kept = pc.invert(nan)
+            positions = positions[kept.to_numpy(zero_copy_only=False)]
+            cells, keys = cells.filter(kept), keys.filter(kept)
+            if len(keys) < 2:
+                return None
     frame = cast(
         "pl.DataFrame",
         pl.from_arrow(
@@ -184,52 +230,40 @@ def _first_repeat(cells: pa.Array[Any], keys: pa.Array[Any]) -> int | None:
     return int(positions[hits[0]]) if len(hits) else None
 
 
-def _first_repeat_in_python(cells: pa.Array[Any], keys: pa.Array[Any]) -> int | None:
-    """``_first_repeat`` for a key type with no preparation rule: Python's own equality.
+def _refuse_repeat_in_python(
+    cells: pa.Array[Any], keys: pa.Array[Any], to_python: Callable[[Any], Any]
+) -> None:
+    """Refuse a cell that repeats a key, comparing the keys as the read does.
 
-    A key Python cannot hash is in no ``dict`` at all (the read raises on it): it is
-    not compared here.
+    Each key is converted as the read converts it and looked up in its cell's keys
+    with Python's own equality, so a repeat is exactly a key the ``dict`` would lose.
+    A cell whose read fails on a key for another reason (a key Python cannot hash, a
+    null the conversion cannot read) is no repeat: the read raises that error itself,
+    at that key, so the rest of the cell is not compared.
+
+    Args:
+        cells: For each key, the cell (row of the dict array) it is in.
+        keys: The stored keys of every cell, in cell order.
+        to_python: The converter's conversion of one stored key.
+
+    Raises:
+        RepeatedDictKeyError: If a cell repeats a key. It holds the key.
     """
-    seen: dict[Any, set[Any]] = {}
-    for position, (cell, key) in enumerate(
-        zip(cells.to_pylist(), keys.to_pylist(), strict=True)
-    ):
-        held = seen.setdefault(cell, set())
-        try:
-            if key in held:
-                return position
-            held.add(key)
-        except TypeError:
+    held: dict[Any, Any] = {}
+    current: Any = None
+    failed = False
+    for position, cell in enumerate(cells.to_pylist()):
+        if cell != current:
+            current, held, failed = cell, {}, False
+        if failed:
             continue
-    return None
-
-
-def _holds_nan(array: pa.Array[Any]) -> pa.BooleanArray | None:
-    """Return which values hold a NaN at any depth, or ``None`` when the type has no float."""
-    array = arrow_keys.values_of(array)
-    arrow_type = array.type
-    if pa.types.is_floating(arrow_type):
-        if pa.types.is_float16(arrow_type):
-            array = array.cast(pa.float32())
-        return cast("pa.BooleanArray", pc.is_nan(array).fill_null(False))
-    if arrow_keys.is_list_kind(arrow_type):
-        inner = _holds_nan(cast("pa.LargeListArray[Any]", array).flatten())
-        if inner is None:
-            return None
-        rows = _parent_indices(array).filter(inner)
-        return cast(
-            "pa.BooleanArray",
-            pc.is_in(pa.array(np.arange(len(array), dtype=np.int64)), value_set=rows),
-        )
-    if pa.types.is_struct(arrow_type):
-        found: pa.BooleanArray | None = None
-        for child in cast("pa.StructArray", array).flatten():
-            inner = _holds_nan(child)
-            if inner is not None:
-                found = (
-                    inner
-                    if found is None
-                    else cast("pa.BooleanArray", pc.or_(found, inner))
-                )
-        return found
-    return None
+        try:
+            key = to_python(keys[position].as_py())
+            repeated = key in held
+            if not repeated:
+                held[key] = None
+        except Exception:  # noqa: BLE001  # whatever the read raises on this key
+            failed = True
+            continue
+        if repeated:
+            raise RepeatedDictKeyError(key)

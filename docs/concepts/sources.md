@@ -225,15 +225,17 @@ and Orcapod reads every Arrow column of that shape (a list, large list or fixed-
 `struct<key, value>`, the fields in either order) as a `dict[K, V]`: nothing else marks a dict,
 so a list of key/value structs **is** a dict. A dict holds each key once. An Arrow table built
 outside Orcapod can hold a cell with one key twice; read as a Python `dict` it would lose an
-entry. So a source refuses such a column when it is built, with `RepeatedDictKeyError` (an
-`InputValidationError`) naming the column and the key, at any depth (a dict in a list, as a
-dict value, in a struct); a polling source checks each batch. Two keys are the same key
-exactly when a Python `dict` would keep one of them: `0.0` and `-0.0` are one key, two nulls
-are one key, and two NaN keys are two keys. A stream built from an Arrow table of your own
-(`ArrowTableStream`) is not scanned when it is built: its table keeps what you gave, and
-reading such a cell as a `dict` (`as_dict()`, a function taking the column) raises the same
-error. Remove the repeated entries first, or, if the column is meant as a list of pairs, give
-the struct's fields other names.
+entry. A source refuses such a column before presenting its rows, with
+`RepeatedDictKeyError` (an `InputValidationError`) naming the column and key. It checks
+dicts nested in lists, dict values and structs as well. Polling and SpiralDB sources
+check each batch. Cached and derived sources also check the stored rows they present.
+
+Two keys are repeated when a Python `dict` would keep one of them. For example, `0.0`
+and `-0.0` are one key, two `date64` values of the same day read as one `date`, and
+two NaN keys stay distinct. A raw `ArrowTableStream` retains the original rows in
+`as_table()`. Reading a repeated key as a `dict` with `as_dict()` or a function pod raises
+the same error. Remove the repeated entries first, or, if the column is meant as a list of
+pairs, give the struct's fields other names.
 
 ```python
 import pyarrow as pa

@@ -9,15 +9,12 @@ A `dict[K, V]` column is stored as a list of key/value structs. A table built ou
 Orcapod can hold a cell with one key twice (`[{key: 'a', value: 1}, {key: 'a', value: 2}]`).
 `ArrowTableSource` accepted it; the table and its hash held both entries, while `as_dict()`
 returned `{'a': 2}` and a function pod reading the column received a dict that had silently
-lost an entry. Dicts Orcapod builds from Python values cannot be in this state.
+lost an entry. An explicit storage type can also cause distinct Python keys to store as one key.
 
 **Fix:** Both refusals (developer, November 28, 2026). Which Arrow type is a dict has one
-definition, `UniversalTypeConverter.dict_entry_fields` (a list of `struct<key, value>` is a
-dict; nothing else marks one). The source builder refuses a column whose type holds a dict
-type when a cell repeats a key (`core/sources/dict_keys.py`, on the Arrow data, only for
-such columns), and the conversion to a Python `dict` raises on a repeated key, which covers
-the routes that pass no source (a raw `ArrowTableStream`, rows read back from a store).
-Both raise `RepeatedDictKeyError`; the caller adds the column. Two keys are repeated exactly
-when the Python `dict` would keep one of them (`0.0` with `-0.0`, two nulls; not two NaN).
-`ArrowTableStream.__init__` does no value scan: every operator result becomes a stream
-there. Nothing stored or hashed changed.
+definition, `UniversalTypeConverter.dict_entry_fields`. Sources check dict-shaped
+columns at the table-to-stream boundary (`source_stream`). That covers eager tables,
+polling and SpiralDB batches, and cached or derived rows. The check uses Arrow values
+when storage equality matches Python equality, and decoded keys otherwise. The Python
+dict reader also refuses repeats on raw streams. Both raise `RepeatedDictKeyError`
+with the key and column. Stored layouts and hashes are unchanged.

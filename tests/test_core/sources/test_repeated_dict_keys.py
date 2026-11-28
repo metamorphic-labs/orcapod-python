@@ -7,7 +7,7 @@ can hold a cell with a repeated key; ``as_dict()`` used to return a dict that ha
 lost an entry while the table and its hash held both.
 
 * A source refuses such a column when it is built (the source builder every source goes
-  through), naming the column and the key.
+  through before presenting rows), naming the column and the key.
 * The conversion of a stored key/value list to a Python ``dict`` raises on a repeated key,
   which covers every route that passes no source (a raw ``ArrowTableStream``).
 
@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import warnings
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pyarrow as pa
@@ -28,15 +31,27 @@ from deltalake import write_deltalake
 from orcapod import function_pod
 from orcapod.channels import Channel
 from orcapod.contexts import get_default_context
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import (
     ArrowTableSource,
+    CachedSource,
     DeltaTableSource,
+    DictSource,
     PollingSource,
+    SpiralDBTableSource,
 )
 from orcapod.core.sources import dict_keys
 from orcapod.core.streams import ArrowTableStream
-from orcapod.errors import InputValidationError, RepeatedDictKeyError
-from orcapod.types import Cursor, PollingConfig
+from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import (
+    InputValidationError,
+    ProvisionalHashWarning,
+    RepeatedDictKeyError,
+    UnrecordedTableSchemaWarning,
+)
+from orcapod.operators import SelectDataColumns
+from orcapod.types import CacheMode, Cursor, PollingConfig
+from tests.test_databases import fake_spiral_sdk
 
 KV = pa.struct([("key", pa.large_string()), ("value", pa.int64())])
 DICT = pa.large_list(KV)
@@ -556,3 +571,218 @@ def test_a_function_pod_reading_the_dict_raises_on_the_async_path(where: str) ->
     (error,) = group.value.exceptions
     assert isinstance(error, RepeatedDictKeyError)
     assert (error.column, error.key) == ("d", "a")
+
+
+# ── every source kind passes the door (independent review of PR 626) ────────
+
+
+def _one_row(keys: list[Any]) -> pa.Table:
+    """One row whose dict column ``d`` holds ``keys``; tags ``a`` and ``b``."""
+    return pa.table(
+        {
+            "a": pa.array(["x"], pa.large_string()),
+            "b": pa.array([1], pa.int64()),
+            "d": pa.array([_entries(*keys)], DICT),
+            "v": pa.array([2], pa.int64()),
+        }
+    )
+
+
+def test_a_cached_source_refuses_a_stored_row_with_a_repeated_key() -> None:
+    """A cache table can hold a row written before the check existed."""
+    database = InMemoryArrowDatabase()
+    source = ArrowTableSource(
+        _one_row(["good"]), tag_columns=["a", "b"], tag_only_columns=True
+    )
+    cache = CachedSource(source, database)
+    assert cache.as_table().num_rows == 1
+    key = cache.HASH_COLUMN_NAME
+    stored = database.get_all_records(cache.cache_path, record_id_column=key)
+    assert stored is not None
+    legacy = stored.set_column(
+        stored.schema.get_field_index("d"),
+        stored.schema.field("d"),
+        _one_row(["dup", "other", "dup"])["d"],
+    ).set_column(
+        stored.schema.get_field_index(key),
+        stored.schema.field(key),
+        pa.array([b"legacy-row"], stored.schema.field(key).type),
+    )
+    database.add_records(cache.cache_path, legacy, record_id_column=key, flush=True)
+    with pytest.raises(RepeatedDictKeyError) as info:
+        CachedSource(source, database).as_table()
+    _refused(info, "d", "dup")
+
+
+def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> None:
+    stream = ArrowTableStream(_one_row(["dup", "dup"]), tag_columns=["a", "b"])
+    node = OperatorJobNode(
+        operator=SelectDataColumns(["d"]),
+        input_streams=[stream],
+        pipeline_database=InMemoryArrowDatabase(),
+        cache_mode=CacheMode.LOG,
+    )
+    node.run()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ProvisionalHashWarning)
+        derived = node.as_source()
+    with pytest.raises(RepeatedDictKeyError) as info:
+        derived.as_table()
+    _refused(info, "d", "dup")
+    with pytest.raises(RepeatedDictKeyError):
+        list(derived.iter_data())
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["direct", "fresh-cache"])
+def test_a_spiraldb_source_refuses_a_batch_with_a_repeated_key(
+    tmp_path: Any, cached: bool
+) -> None:
+    with fake_spiral_sdk.install(tmp_path):
+        project = fake_spiral_sdk.ExternalProject("itl907")
+        project.create_table(
+            "default.items", key_schema=pa.schema([("b", pa.int64())])
+        ).write(_one_row(["dup", "dup"]))
+        with pytest.warns(UnrecordedTableSchemaWarning):
+            spiral = SpiralDBTableSource(
+                "itl907", "items", tag_columns=["a", "b"], tag_only_columns=True
+            )
+        source = CachedSource(spiral, InMemoryArrowDatabase()) if cached else spiral
+        with pytest.raises(RepeatedDictKeyError) as info:
+            source.as_table()
+        _refused(info, "d", "dup")
+        with pytest.raises(RepeatedDictKeyError):
+            list(source.iter_data())
+
+
+# ── the door agrees with the read, key type by key type ─────────────────────
+
+
+NEW_YORK = pa.timestamp("s", "America/New_York")
+AGREEMENT: dict[str, tuple[pa.DataType, list[Any], bool]] = {
+    # key type, the keys of one cell, whether the Python dict loses an entry.
+    "date64_one_day": (pa.date64(), [0, 1], True),
+    "date64_two_days": (pa.date64(), [0, 86_400_000], False),
+    "date32": (pa.date32(), [0, 1], False),
+    "time64_ns_one_microsecond": (pa.time64("ns"), [1, 2], True),
+    "time64_ns_two_microseconds": (pa.time64("ns"), [1000, 2000], False),
+    "time64_us": (pa.time64("us"), [1, 2], False),
+    "time32_ms_repeat": (pa.time32("ms"), [5, 5], True),
+    "timestamp_ms": (pa.timestamp("ms"), [1, 2], False),
+    "timestamp_us_utc_repeat": (pa.timestamp("us", "UTC"), [7, 7], True),
+    "timestamp_ns": (pa.timestamp("ns"), [1, 2], False),
+    "duration_ns": (pa.duration("ns"), [1, 2], False),
+    "duration_us_repeat": (pa.duration("us"), [3, 3], True),
+    "empty_tuple_two_nulls": (pa.list_(pa.int64(), 0), [None, None], True),
+    "empty_tuple_null_and_empty": (pa.list_(pa.int64(), 0), [None, []], True),
+    "tuple_of_one": (pa.list_(pa.int64(), 1), [[1], [2]], False),
+    "tuple_of_zeros": (pa.list_(pa.float64(), 1), [[0.0], [-0.0]], True),
+    "decimal128": (pa.decimal128(9, 3), [Decimal("1.5"), Decimal("2.5")], False),
+    "decimal128_repeat": (pa.decimal128(9, 3), [Decimal("1.5"), Decimal("1.5")], True),
+    "decimal256": (pa.decimal256(60, 3), [Decimal("1.5"), Decimal("2.5")], False),
+    "decimal256_repeat": (pa.decimal256(60, 3), [Decimal("1.5")] * 2, True),
+    "decimal128_negative_scale_repeat": (
+        pa.decimal128(9, -3),
+        [Decimal("1000"), Decimal("1000")],
+        True,
+    ),
+    "decimal32": (pa.decimal32(9, 3), [Decimal("1.5"), Decimal("1.5")], True),
+    "binary_repeat": (pa.large_binary(), [b"a", b"a"], True),
+    "strings_of_two_forms": (pa.large_string(), ["é", "é"], False),
+    "zoned_one_wall_clock_time": (NEW_YORK, [1793511000, 1793514600], False),
+    "zoned_repeat": (NEW_YORK, [1793511000, 1793511000], True),
+}
+
+
+@pytest.mark.parametrize("case", sorted(AGREEMENT))
+def test_the_door_refuses_exactly_what_the_read_would_lose(case: str) -> None:
+    key_type, keys, loses = AGREEMENT[case]
+    table = _table(_keyed(key_type, [keys[:1], keys, []]))
+    data = list(_stream(table).iter_data())[1][1]
+    if loses:
+        with pytest.raises(RepeatedDictKeyError) as read:
+            data.as_dict()
+        with pytest.raises(RepeatedDictKeyError) as source:
+            _source(table)
+        _refused(source, "d", read.value.key)
+    else:
+        read_dict = data.as_dict()["d"]
+        assert isinstance(read_dict, dict)
+        assert len(read_dict) == 2
+        assert [d.as_dict()["d"] for _, d in _source(table).iter_data()][1] == read_dict
+
+
+@pytest.mark.parametrize(
+    ("key_type", "keys", "expected_keys"),
+    [
+        (pa.int64(), [-1, 2], [-1, 2]),
+        (pa.large_string(), ["é", "é"], ["é", "é"]),
+        (pa.large_binary(), [b"a", b"b"], [b"a", b"b"]),
+        (pa.date32(), [0, 1], [date(1970, 1, 1), date(1970, 1, 2)]),
+        (pa.date64(), [0, 86_400_000], [date(1970, 1, 1), date(1970, 1, 2)]),
+        (
+            pa.timestamp("us"),
+            [1, 2],
+            [datetime(1970, 1, 1) + timedelta(microseconds=n) for n in (1, 2)],
+        ),
+        *[
+            (
+                decimal_type(6, scale),
+                [Decimal("10"), Decimal("20")],
+                [Decimal("10"), Decimal("20")],
+            )
+            for decimal_type in (
+                pa.decimal32,
+                pa.decimal64,
+                pa.decimal128,
+                pa.decimal256,
+            )
+            for scale in (-1, 0, 1)
+        ],
+    ],
+)
+def test_distinct_keys_keep_their_values_from_main(
+    key_type: pa.DataType, keys: list[Any], expected_keys: list[Any]
+) -> None:
+    table = _table(_keyed(key_type, [[], keys, []]))
+    source = _source(table)
+    assert source.as_table()["d"].equals(table["d"])
+    assert list(source.iter_data())[1][1].as_dict()["d"] == dict(
+        zip(expected_keys, (0, 1), strict=True)
+    )
+
+
+def test_a_cell_the_read_fails_on_for_another_reason_is_no_repeat() -> None:
+    """Two null tuple keys: the read raises ``TypeError`` on the first, so no entry is
+    lost and the door does not call it a repeat."""
+    table = _table(_keyed(TUPLE, [[], [None, None], []]))
+    source = _source(table)
+    rows = list(source.iter_data())
+    with pytest.raises(TypeError):
+        rows[1][1].as_dict()
+    # A list is in no dict at all.
+    lists = _table(_keyed(pa.large_list(pa.int64()), [[], [[1], [1]], []]))
+    with pytest.raises(TypeError):
+        list(_source(lists).iter_data())[1][1].as_dict()
+
+
+# ── Python values can store a repeated key too ──────────────────────────────
+
+
+def test_python_keys_that_store_as_one_key_are_refused() -> None:
+    """Distinct Python float keys can narrow to the same float32 in storage."""
+    rows = [{"a": "x", "b": 1, "d": {1.0: 10, 1.0 + 2**-26: 20}}]
+    schema = pa.schema(
+        [
+            ("a", pa.large_string()),
+            ("b", pa.int64()),
+            (
+                "d",
+                pa.large_list(
+                    pa.struct([("key", pa.float32()), ("value", pa.int64())])
+                ),
+            ),
+        ]
+    )
+    with pytest.raises(RepeatedDictKeyError) as info:
+        DictSource(rows, tag_columns=["a", "b"], data_schema=schema)
+    _refused(info, "d", 1.0)

@@ -20,10 +20,10 @@ from orcapod.core.sources.reload import same_rows
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
+    source_stream,
     SourceStreamBuilder,
     normalize_record_id_columns,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.view import (
     ViewStatus,
     StreamView,
@@ -41,6 +41,7 @@ from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.provisional import provisional_class_name
 
 if TYPE_CHECKING:
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
 
@@ -810,8 +811,9 @@ class DerivedSource(RootSource):
         if self._tags_as_data is not None:
             return self._derive_from(table, self._tags_as_data)
         require_supported_nullable_types(table.schema)
-        return ArrowTableStream(
+        return source_stream(
             table,
+            self.data_context.type_converter,
             tag_columns=self._origin.keys()[0],
             data_tags=self._data_tags(),
         )
