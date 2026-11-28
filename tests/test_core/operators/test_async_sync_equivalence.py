@@ -64,7 +64,7 @@ from orcapod.core.operators import (
 )
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
 from orcapod.core.operators.streaming_joins import TRANSPORT_COLUMNS, StreamingJoin
-from orcapod.core.row_ids import entry_id
+from orcapod.core.row_ids import ENTRY_ID_COL, entry_id
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.streams import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
@@ -1035,6 +1035,7 @@ def test_tied_join_table_keeps_declared_identifier_fields(
     reverse_columns: bool,
     metadata: str,
 ) -> None:
+    """Keep table identifier flags and infer tied identifiers when reading rows."""
     source_id = "_tag_source_id::seed"
     record_id = "_tag_record_id::seed"
     schema = pa.schema(
@@ -1122,6 +1123,7 @@ def _tied_join_inputs(
     *,
     distinct_revisions: bool = False,
 ) -> list[ArrowTableStream]:
+    """Build equal-pipeline inputs with distinct identifiers and optional revision values."""
     names = ["k", "_tag_source_id", "_tag_record_id", "_tag_rev"]
     schema = pa.schema(
         [pa.field("k", pa.int64(), nullable=False)]
@@ -1149,6 +1151,11 @@ def _tied_join_inputs(
 def _tied_join_outputs(
     mode: str, join: Join, inputs: Sequence[StreamProtocol]
 ) -> tuple[pa.Table, list[Row]]:
+    """Return the system-tag view and rows for a tied Join.
+
+    Sync uses the Join table, rows uses the async row tags, and batches uses
+    the emitted Arrow fields in Join's column order.
+    """
     columns = {"system_tags": True}
     if mode == "rows":
         rows = async_rows(join, *inputs)
@@ -1220,6 +1227,7 @@ def _symmetric_tie_snapshot(arity: int, mode: str) -> tuple[str, ...]:
 def test_symmetric_tied_join_matches_main(
     arity: int, mode: str, table_digest: str, expected_entry_id: str
 ) -> None:
+    """Pin the table and entry IDs for every symmetric input permutation."""
     assert _symmetric_tie_snapshot(arity, mode) == (
         table_digest,
         expected_entry_id,
@@ -1228,6 +1236,7 @@ def test_symmetric_tied_join_matches_main(
 
 @pytest.mark.parametrize("arity", [2, 3, 4])
 def test_standalone_tied_join_keeps_custom_tags_with_ids(arity: int) -> None:
+    """Keep each revision value paired with the identifiers from its input."""
     inputs = _tied_join_inputs(arity, distinct_revisions=True)
     suffix = inputs[0].pipeline_hash().to_hex()
     expected = {}
@@ -1248,6 +1257,12 @@ def test_standalone_tied_join_keeps_custom_tags_with_ids(arity: int) -> None:
 
 
 def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
+    """Vary the declaration or values of the tied Join's custom revision tag.
+
+    Nullable changes the first field's nullability, owner and extension add
+    their respective metadata keys, and distinct varies the values. Source
+    uses a nominated ArrowTableSource tag with a required string field and data-tag k.
+    """
     if variant == "source":
         ids = ("az", "z", "zz", "zzz")[:arity]
         schema = pa.schema(
@@ -1256,7 +1271,7 @@ def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
                 pa.field("rev", pa.large_string(), False),
             ]
         )
-        return [
+        sources: list[StreamProtocol] = [
             ArrowTableSource(
                 pa.Table.from_pylist([{"k": 1, "rev": f"rev-{source_id}"}], schema),
                 tag_columns=["k"],
@@ -1265,6 +1280,9 @@ def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
             )
             for source_id in ids
         ]
+        for source in sources:
+            assert source.keys() == (("k",), ("k",))
+        return sources
     inputs: list[StreamProtocol] = []
     for position in range(arity):
         metadata_key = {
@@ -1305,6 +1323,7 @@ def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
 
 
 def _ipc_bytes(table: pa.Table) -> bytes:
+    """Serialize a table with rebuilt buffers for a stable snapshot."""
     output = pa.BufferOutputStream()
     with pa.ipc.new_stream(output, table.schema) as writer:
         writer.write_table(pa.Table.from_pylist(table.to_pylist(), schema=table.schema))
@@ -1356,6 +1375,7 @@ def _tied_declaration_snapshot(arity: int, variant: str, mode: str) -> str:
 def test_tied_join_declarations_and_entry_ids_match_main(
     arity: int, mode: str, expected: str
 ) -> None:
+    """Pin main's per-mode table and row declarations and entry IDs."""
     fingerprints = [
         _tied_declaration_snapshot(arity, variant, mode)
         for variant in ("nullable", "extension", "owner", "distinct", "source")
@@ -1364,8 +1384,9 @@ def test_tied_join_declarations_and_entry_ids_match_main(
 
 
 @pytest.mark.parametrize("variant", ["nullable", "extension", "owner"])
-@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("mode", ["run", "sync", "async"])
 def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
+    """Pin the stored system-tag fields and entry IDs of all direct LOG routes."""
     operands = _tied_declaration_inputs(2, variant)
     store = InMemoryArrowDatabase()
     node = OperatorJobNode(
@@ -1373,6 +1394,7 @@ def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
     )
 
     async def run() -> list[Row]:
+        """Execute the node over row channels and collect its output."""
         channels: list[Channel[Row]] = [Channel(buffer_size=8) for _ in operands]
         output: Channel[Row] = Channel(buffer_size=8)
         for stream, channel in zip(operands, channels, strict=True):
@@ -1384,15 +1406,17 @@ def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
         )
         return await output.reader.collect()
 
-    rows = (
-        list(node.execute(*operands).iter_data())
-        if mode == "sync"
-        else asyncio.run(run())
-    )
+    if mode == "run":
+        node.run()
+        rows = list(node.iter_data())
+    elif mode == "sync":
+        rows = list(node.execute(*operands).iter_data())
+    else:
+        rows = asyncio.run(run())
     columns = {"system_tags": True}
     hasher = get_default_arrow_hasher()
-    ids = sorted(entry_id(hasher, tag, data).to_string() for tag, data in rows)
-    assert ids == [
+    ids = [entry_id(hasher, tag, data) for tag, data in rows]
+    assert sorted(digest.to_string() for digest in ids) == [
         "arrow_v1:00000237bf6d56a4fbd90a304813372028248268b9561e94a279986a92d83506c6b1d6",
         "arrow_v1:0000023c89fc6badf559f658c77af9ee84b5a1d3644995eb9a6c24d0b9e0193e958ce1",
     ]
@@ -1400,6 +1424,9 @@ def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
     (path,) = store.list_table_paths()
     stored = store.get_all_records(path, record_id_column="_record_hash")
     assert stored is not None
+    assert sorted(cast(list[bytes], stored[ENTRY_ID_COL].to_pylist())) == sorted(
+        digest.to_prefixed_digest() for digest in ids
+    )
     for tag, _ in rows:
         for field in tag.as_table(columns=columns).schema:
             if field.name.startswith("_tag_"):
@@ -1413,6 +1440,7 @@ def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
 def test_tied_join_with_asymmetric_empty_input_matches_main(
     arity: int, mode: str
 ) -> None:
+    """Keep main's zero-row layout when a tied input omits a record ID."""
     inputs = _tied_join_inputs(arity)
     columns = {"system_tags": True}
     empty_table = (
@@ -1434,6 +1462,7 @@ def test_tied_join_with_asymmetric_empty_input_matches_main(
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_join_suffixes_distinguish_hashes_with_the_same_prefix(reverse: bool) -> None:
+    """Disambiguate inputs by full pipeline hash in every Join mode."""
     source_id, record_id, custom = "_tag_source_id", "_tag_record_id", "_tag_rev"
     left, right = [
         ArrowTableStream(
@@ -1490,6 +1519,7 @@ def test_join_suffixes_distinguish_hashes_with_the_same_prefix(reverse: bool) ->
 def test_raw_stream_rows_keep_system_tag_width_flags_and_metadata(
     reverse_columns: bool,
 ) -> None:
+    """Keep both system tags and their Arrow fields through a cache-free copy."""
     schema = pa.schema(
         [
             pa.field("k", pa.int64(), False),
@@ -1515,6 +1545,7 @@ def test_raw_stream_rows_keep_system_tag_width_flags_and_metadata(
         assert isinstance(tag, Tag)
         for row in (tag, tag.copy(include_cache=False)):
             got = row.as_table(columns=columns)
+            assert set(got.column_names) == {"k", "g", "_tag_rank", "_tag_label"}
             assert got.schema.equals(
                 table.select(got.column_names).schema, check_metadata=True
             )
@@ -2948,6 +2979,11 @@ _TOKEN_LAYOUTS: dict[str, dict[str, tuple[list[Any], pa.DataType]]] = {
     },
 }
 _TOKEN_TAG_ORDERS = {"g_then_k": ("g", "k"), "k_then_g": ("k", "g")}
+_MERGE_RIGHT_FIRST_TOKENS: dict[str, list[Any]] = {
+    "one_level": ["right"],
+    "two_levels": [["right"]],
+    "fixed_size_and_strings": ["right", "right"],
+}
 
 
 def _token_stream(
@@ -2955,11 +2991,14 @@ def _token_stream(
     tags: Sequence[str],
     data: Sequence[str] = ("a", "b"),
     source_id: str = "t",
+    *,
+    first_token: list[Any] | None = None,
 ) -> ArrowTableStream:
     """Three rows, two tags and two data columns, with the layout's token columns.
 
     The stream is a source's table (so it has the source's system tags) whose
     ``_source_*`` columns are replaced; ``data`` renames the two data columns.
+    ``first_token`` overrides the first row's token in the first data column.
     """
     from tests.token_shapes import with_token_column
 
@@ -2979,6 +3018,8 @@ def _token_stream(
     )
     table = source.as_table(columns={"source": True, "system_tags": True})
     for name, (values, kind) in zip(data, _TOKEN_LAYOUTS[layout].values()):
+        if name == first and first_token is not None:
+            values = [first_token, *values[1:]]
         table = with_token_column(table, name, values, kind)
     return ArrowTableStream(table, tag_columns=list(tags))
 
@@ -2994,7 +3035,7 @@ def _listed(kind: pa.DataType, levels: int) -> pa.DataType:
 _TOKEN_OPERATORS: dict[
     str, tuple[Callable[[], StaticOutputOperatorPod], tuple[tuple[str, str], ...], int]
 ] = {
-    "select": (lambda: SelectDataColumns(["b", "a"]), (("a", "b"),), 0),
+    "select": (lambda: SelectDataColumns(["a"]), (("a", "b"),), 0),
     "map_data": (lambda: MapData({"a": "a", "b": "b"}), (("a", "b"),), 0),
     "join": (Join, (("a", "b"), ("c", "d")), 0),
     "semi_join": (SemiJoin, (("a", "b"), ("c", "d")), 0),
@@ -3025,8 +3066,17 @@ def test_token_columns_keep_the_pipelines_type_on_both_paths(
     order = _TOKEN_TAG_ORDERS[tags]
 
     def sources() -> tuple[StreamProtocol, ...]:
+        """Give the right MergeJoin operand a different token at (m, 1)."""
         return tuple(
-            _token_stream(layout, order, data, source_id=f"t{index}")
+            _token_stream(
+                layout,
+                order,
+                data,
+                source_id=f"t{index}",
+                first_token=_MERGE_RIGHT_FIRST_TOKENS[layout]
+                if operator == "merge_join" and index == 1
+                else None,
+            )
             for index, data in enumerate(inputs)
         )
 
@@ -3039,10 +3089,24 @@ def test_token_columns_keep_the_pipelines_type_on_both_paths(
         name: kind
         for data in inputs[: 1 if operator == "semi_join" else None]
         for name, (_, kind) in zip(data, _TOKEN_LAYOUTS[layout].values())
+        if operator != "select" or name == "a"
     }
+    input_tokens = dict(
+        zip((("m", 1), ("m", 2), ("n", 1)), _TOKEN_LAYOUTS[layout]["a"][0], strict=True)
+    )
     for rows in (expected, actual):
-        for _, data in rows:
+        for tag, data in rows:
             in_transit = data.as_table(columns={"source": True})
+            if operator in ("select", "merge_join"):
+                tags_by_name = tag.as_dict()
+                key = (cast(str, tags_by_name["g"]), cast(int, tags_by_name["k"]))
+                if operator == "select":
+                    assert in_transit.column_names == ["a", "_source_a"]
+                    assert in_transit["_source_a"].to_pylist() == [input_tokens[key]]
+                elif key == ("m", 1):
+                    assert in_transit["_source_a"].to_pylist() == [
+                        [input_tokens[key], _MERGE_RIGHT_FIRST_TOKENS[layout]]
+                    ]
             for_the_id = data.source_info_table()
             for name, kind in declared.items():
                 column = f"_source_{name}"
