@@ -13,7 +13,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from orcapod.contexts import create_registry
+from orcapod.contexts import create_registry, get_default_context
 from orcapod.errors import CanonicalOrderError
 from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
@@ -288,7 +288,8 @@ def test_alternating_explicit_native_writes_bypass_set_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A precomputed native-only writer uses Arrow's original table route."""
-    converter = create_registry().get_context().type_converter
+    # Reuse the default context's globally registered built-in Arrow types.
+    converter = get_default_context().type_converter
     assert isinstance(converter, UniversalTypeConverter)
     python_schema = {
         "count": int,
