@@ -21,10 +21,12 @@ constructing a sort table. Direct structural-dictionary reads pass Python
 storage values to each logical decoder.
 Function iteration checks the coerced storage keys for NaNs and duplicates
 without sorting the row, including when a list or class wraps the set.
+Function table assembly carries the typed source-info columns directly from
+the rows so it can encode and order the payload once per column.
 An explicit Arrow schema override compares its retained fields in the user
 class's declared order after coercing them to their target Arrow types.
 Columns omitted by an Arrow schema override are skipped during checked-set
-writes.
+writes, including when the override has no fields.
 Explicit native writes reuse converters by Python type, even when Arrow
 schema metadata changes between writes.
 Sets of other logical types keep their native sort. For user-defined scalar

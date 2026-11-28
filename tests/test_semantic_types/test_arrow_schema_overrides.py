@@ -298,7 +298,7 @@ class ProjectionPoint:
 
 @pytest.mark.parametrize("writer_kind", ["universal", "precomputed"])
 @pytest.mark.parametrize(
-    "columns", [("keep",), ("keep", "retained"), ("retained", "keep")]
+    "columns", [(), ("keep",), ("keep", "retained"), ("retained", "keep")]
 )
 @pytest.mark.parametrize(
     "omitted_values", [(2.0, 2.0), (float("nan"),)], ids=["duplicate", "nan"]

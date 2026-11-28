@@ -39,6 +39,7 @@ from orcapod.core.streams.view import (
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
 from orcapod.errors import (
     InconsistentSourceError,
+    InputValidationError,
     OrcapodDatabaseError,
     TypeIdentityError,
 )
@@ -1142,6 +1143,55 @@ def _no_content_hashes() -> pa.Array[Any]:
     return pa.array([], type=pa.large_string())
 
 
+def _token_rows(rows: "Sequence[pa.Table]") -> pa.Table:
+    """Put the one-row source-info tables of a stream's rows under one another.
+
+    Every column keeps the Arrow type its rows carry. A row that has no column for
+    a token another row has (a row built from values without that token) gets a
+    null there.
+
+    Args:
+        rows: One table of ``_source_*`` columns per row, in row order.
+
+    Returns:
+        The table of every row's source-info columns, in first-seen column order,
+        every field nullable.
+
+    Raises:
+        InputValidationError: If any two rows declare different types for a token,
+            including the metadata or nullability of any nested item field.
+    """
+    types: dict[str, pa.DataType] = {}
+    for row in rows:
+        for field in row.schema:
+            expected = types.setdefault(field.name, field.type)
+            if not expected.equals(field.type, check_metadata=True):
+                raise InputValidationError(
+                    f"Function output rows disagree on token {field.name!r}: "
+                    f"{arrow_utils.describe_arrow_type(expected)} vs "
+                    f"{arrow_utils.describe_arrow_type(field.type)}."
+                )
+    schema = pa.schema(
+        [arrow_utils.source_info_field(name, kind) for name, kind in types.items()]
+    )
+    tables = []
+    for row in rows:
+        if row.schema.equals(schema, check_metadata=True):
+            tables.append(row)
+            continue
+        columns = dict(zip(row.column_names, row.columns, strict=True))
+        tables.append(
+            pa.Table.from_arrays(
+                [
+                    columns[name] if name in columns else pa.nulls(row.num_rows, kind)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes any type; the stubs say an extension type
+                    for name, kind in types.items()
+                ],
+                schema=schema,
+            )
+        )
+    return pa.concat_tables(tables)
+
+
 class FunctionPodStream(StreamBase):
     """Recomputable stream wrapping a data function."""
 
@@ -1555,22 +1605,49 @@ class FunctionPodStream(StreamBase):
                 {**tag_schema, **data_schema}, self.data_context.type_converter
             )
         tag_tables: list[pa.Table] = []
+        token_tables: list[pa.Table] = []
         all_data = []
         data_schema = None
         # A data-tag that falls through the pod is one column: it is laid
         # out from the tags, with its exact Arrow type, never converted from its
         # Python value (ITL-1023).
         shared: set[str] = set()
+        source_prefix = constants.SOURCE_PREFIX
         for tag, data in pairs:
             if data_schema is None:
                 shared = set(tag.keys()) & set(data.keys())
                 data_schema = data.arrow_schema(all_info=True)
-                data_schema = pa.schema(f for f in data_schema if f.name not in shared)
+                data_schema = pa.schema(
+                    f
+                    for f in data_schema
+                    if f.name not in shared and not f.name.startswith(source_prefix)
+                )
             # Tags are passed through untouched: each row's own Arrow table keeps
             # the input's tag types, a logical type included (ITL-928).
             tag_tables.append(tag.as_table(columns={"system_tags": True}))
+            # Keep the declared token fields (ITL-1491) without building a
+            # payload table for each row. Encode the payload column-wide below.
+            if isinstance(data, Data):
+                token_tables.append(data._source_info_for_transport())  # pyright: ignore[reportPrivateUsage]  # transport keeps the row's declaration
+            else:
+                row_table = data.as_table(columns={"source": True})
+                token_tables.append(
+                    row_table.select(
+                        [
+                            n
+                            for n in row_table.column_names
+                            if n.startswith(source_prefix)
+                        ]
+                    )
+                )
             row = data.as_dict(all_info=True)
-            all_data.append({k: v for k, v in row.items() if k not in shared})
+            all_data.append(
+                {
+                    k: v
+                    for k, v in row.items()
+                    if k not in shared and not k.startswith(source_prefix)
+                }
+            )
 
         # TODO: re-verify the implemetation of this conversion
         converter = self.data_context.type_converter
@@ -1578,8 +1655,8 @@ class FunctionPodStream(StreamBase):
         # The data columns have declared types: convert each value as its column's
         # type, never as the type the value happens to have. A subclass instance
         # returned for a base-class column is then refused instead of being stored
-        # as the base without its own fields (ITL-972). Only the remaining columns
-        # (meta, source info) are typed from their values.
+        # as the base without its own fields (ITL-972). Only the meta columns are
+        # typed from their values.
         python_schema = dict(infer_python_schema_from_pylist_data(all_data))
         python_schema.update(self.output_schema()[1])
         all_tags_as_tables = arrow_utils.concat_tables_by_name(tag_tables)
@@ -1597,7 +1674,9 @@ class FunctionPodStream(StreamBase):
                 all_data, python_schema=python_schema
             )
             all_data_as_tables = pa.Table.from_pylist(struct_data, schema=data_schema)
-        return arrow_utils.hstack_tables(all_tags_as_tables, all_data_as_tables)
+        return arrow_utils.hstack_tables(
+            all_tags_as_tables, all_data_as_tables, _token_rows(token_tables)
+        )
 
     def as_table(
         self,

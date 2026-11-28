@@ -1394,12 +1394,17 @@ def test_wrapped_function_set_sorts_only_during_table_assembly(
     stream = make_pod(list[WrappedOutputSet], [value]).pod(
         make_source(tuple(range(32)))
     )
-    assert len(list(stream.iter_data())) == 32
+    rows = list(stream.iter_data())
+    assert len(rows) == 32
     assert sizes == []
-    table = stream.as_table()
+    table = stream.as_table(columns={"source": True})
     assert sizes == [128, 64]
     first = table["y"].to_pylist()[0][0]["entries"]
     assert [entry["d"][0]["key"] for entry in first] == [2, 8]
+    assert table["_source_y"].type == pa.large_string()
+    assert table["_source_y"].to_pylist() == [
+        data.source_info()["y"] for _, data in rows
+    ]
 
 
 def test_wrapped_function_set_refuses_duplicate_storage_eagerly() -> None:
