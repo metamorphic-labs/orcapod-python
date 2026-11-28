@@ -652,3 +652,49 @@ def test_strict_sqlite_insert_reports_a_constraint_error() -> None:
         )
         stored = db.get_all_records(PATH)
         assert stored is not None and stored.to_pylist() == [{"v": 1}]
+
+
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("id_committed_before_add", [False, True])
+@pytest.mark.parametrize(
+    ("key", "payload"),
+    [(b"new", "taken"), (b"existing", "fresh"), (b"existing", "taken")],
+    ids=["payload-only", "id-only", "both"],
+)
+def test_sqlite_store_with_a_unique_payload_index(
+    tmp_path: Path,
+    skip_duplicates: bool,
+    id_committed_before_add: bool,
+    key: bytes,
+    payload: str,
+) -> None:
+    """Apply the ID policy while preserving SQLite's other unique conflicts."""
+    location = str(tmp_path / "store.sqlite")
+    with SQLiteConnector(location) as first, SQLiteConnector(location) as second:
+        writer, other = ConnectorArrowDatabase(first), ConnectorArrowDatabase(second)
+        other.add_record(PATH, b"owner", pa.table({"payload": ["taken"]}), flush=True)
+        name = next(n for n in second.get_table_names() if n.startswith("o1_"))
+        conn = second._require_open()
+        _ = conn.execute(f'CREATE UNIQUE INDEX payload_unique ON "{name}" (payload)')
+        conn.commit()
+
+        original = pa.table({"payload": ["original"]})
+        if id_committed_before_add:
+            other.add_record(PATH, b"existing", original, flush=True)
+        incoming = pa.table({"payload": [payload]})
+        if id_committed_before_add and key == b"existing" and not skip_duplicates:
+            with pytest.raises(ValueError, match="already exist.*stored"):
+                writer.add_record(PATH, key, incoming)
+        else:
+            writer.add_record(PATH, key, incoming, skip_duplicates=skip_duplicates)
+        if not id_committed_before_add:
+            other.add_record(PATH, b"existing", original, flush=True)
+        writer.flush()
+
+        stored = other.get_all_records(PATH, record_id_column="id")
+        assert stored is not None
+        expected = {b"existing": "original", b"owner": "taken"}
+        if key == b"new" and not skip_duplicates:
+            expected = {b"existing": "original", b"new": "taken"}
+        assert stored.num_rows == len(expected)
+        assert {row["id"]: row["payload"] for row in stored.to_pylist()} == expected

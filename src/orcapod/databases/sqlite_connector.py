@@ -651,7 +651,7 @@ class SQLiteConnector:
         skip_duplicates: bool,
         schema: str,
     ) -> None:
-        """Insert, preserving SQLite's existing write-if-missing behavior."""
+        """Insert with SQLite's usual conflict policy, keeping any committed ID."""
         if skip_duplicates:
             self.upsert_records(table_name, records, id_column, True, schema=schema)
         else:
@@ -660,6 +660,7 @@ class SQLiteConnector:
                 table_name,
                 records,
                 schema,
+                policy=" OR REPLACE",
                 conflict_clause=f" ON CONFLICT ({column}) DO NOTHING",
             )
 
@@ -669,7 +670,7 @@ class SQLiteConnector:
         records: pa.Table,
         schema: str | None,
         *,
-        policy: str = "",
+        policy: str,
         conflict_clause: str = "",
     ) -> None:
         """Write a batch under the selected SQLite conflict policy."""
