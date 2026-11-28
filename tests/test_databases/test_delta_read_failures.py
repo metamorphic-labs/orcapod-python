@@ -26,8 +26,10 @@ import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, patch
 
 import deltalake
+import deltalake.fs
 import pyarrow as pa
 import pytest
 from deltalake.exceptions import DeltaProtocolError
@@ -322,6 +324,86 @@ def test_partition_path_accepts_independent_child(
         assert parent_rows.column("x").to_pylist() == [3 if overwrite else 1]
 
 
+@pytest.mark.parametrize("parent_outside_root", [False, True])
+@pytest.mark.parametrize("operation", ["exists", "create"])
+def test_partition_alias_accepts_independent_child(
+    base: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_outside_root: bool,
+    operation: str,
+) -> None:
+    """A partition reached through an alias is still owned by its parent."""
+    monkeypatch.setattr(
+        delta_lake_databases, "sleep", Mock(return_value=None), raising=False
+    )
+    base.mkdir()
+    parent = (base.parent if parent_outside_root else base) / "parent"
+    data = pa.table(
+        {
+            DeltaTableDatabase.RECORD_ID_COLUMN: [b"a"],
+            "tag1": ["a"],
+            "tag2": ["b"],
+            "x": [1],
+        }
+    )
+    deltalake.write_deltalake(parent, data, partition_by=["tag1", "tag2"])
+    try:
+        (base / "alias").symlink_to(
+            parent / "tag1=a" / "tag2=b", target_is_directory=True
+        )
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks unavailable: {exc}")
+
+    db = DeltaTableDatabase(base)
+    if operation == "exists":
+        assert not db.table_exists(("alias",))
+    else:
+        db.add_record(("alias",), b"b", pa.table({"x": [2]}), flush=True)
+        child_rows = DeltaTableDatabase(base).get_all_records(("alias",))
+        assert child_rows is not None and child_rows.column("x").to_pylist() == [2]
+        parent_rows = DeltaTableDatabase(parent.parent).get_all_records((parent.name,))
+        assert parent_rows is not None and parent_rows.column("x").to_pylist() == [1]
+
+
+def test_empty_local_delta_lookup_lists_only_the_table_directory(base: Path) -> None:
+    """A cold miss in an empty local directory does not need ancestor listings."""
+    path = ("n1", "n2", "table")
+    directory = base.joinpath(*path)
+    directory.mkdir(parents=True)
+    with patch.object(os, "scandir", wraps=os.scandir) as scandir:
+        assert not DeltaTableDatabase(base).table_exists(path)
+    assert scandir.call_count <= 1
+
+
+def test_cold_cloud_delta_lookup_adds_no_selector_listings(base: Path) -> None:
+    """A cold cloud miss needs only the backend's native Delta open."""
+    root = "s3://example-bucket/store"
+    path = ("n1", "n2", "table")
+    uri = "/".join((root, *path))
+    directory = base.joinpath(*path)
+    directory.mkdir(parents=True)
+    native_table = deltalake.DeltaTable
+    handler_type = deltalake.fs.DeltaStorageHandler
+    handler = handler_type(str(base))
+
+    def load(
+        table_uri: str, storage_options: dict[str, str] | None = None
+    ) -> deltalake.DeltaTable:
+        """Give the native Delta open an empty directory without contacting S3."""
+        assert table_uri == uri
+        return native_table(directory, storage_options=storage_options)
+
+    with (
+        patch.object(deltalake, "DeltaTable", side_effect=load),
+        patch.object(
+            handler_type, "get_file_info_selector", wraps=handler.get_file_info_selector
+        ) as selector,
+        patch.object(deltalake.fs, "DeltaStorageHandler", return_value=handler),
+    ):
+        assert not DeltaTableDatabase(root).table_exists(path)
+    selector.assert_not_called()
+
+
 @pytest.mark.parametrize("contents", [b"plain text", b"PAR1 plain text", b"PAR1PAR1"])
 def test_non_parquet_file_does_not_make_a_missing_table_unreadable(
     base: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes
@@ -505,8 +587,11 @@ def test_read_below_regular_file_reports_missing_table(base: Path) -> None:
     assert DeltaTableDatabase(base).get_all_records(("file", "child")) is None
 
 
-def test_plain_text_with_both_parquet_magic_markers_is_a_candidate(base: Path) -> None:
+def test_plain_text_with_both_parquet_magic_markers_is_a_candidate(
+    base: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A file passing the two-marker check can be a false positive."""
+    monkeypatch.setattr(delta_lake_databases, "sleep", Mock(return_value=None))
     directory = table_dir(base)
     directory.mkdir(parents=True)
     note = directory / "note.parquet"

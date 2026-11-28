@@ -22,8 +22,6 @@ import s3fs
 from upath import UPath
 
 from orcapod.databases import DeltaTableDatabase
-from orcapod.databases import delta_lake_databases
-from orcapod.errors import OrcapodDatabaseReadError
 
 pytestmark = pytest.mark.s3
 
@@ -72,15 +70,13 @@ def test_s3_flush_and_read(s3_base_uri, s3_storage_options):
     [None, ["tag1", "tag2"], ["tag2", "tag1"]],
     ids=["flat", "partitioned", "reordered-partitions"],
 )
-def test_s3_table_with_missing_log_is_refused(
+def test_s3_table_with_missing_log_follows_main(
     s3_base_uri: str,
     s3_storage_options: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
     path: tuple[str, ...],
     partitions: list[str] | None,
 ) -> None:
-    """Cloud reads, metadata and flushes refuse a missing log and preserve the objects."""
-    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
+    """A missing cloud log allows a replacement write alongside the old object."""
     uri = "/".join((s3_base_uri,) + path)
     data = pa.table(
         {
@@ -110,26 +106,22 @@ def test_s3_table_with_missing_log_is_refused(
     assert len(before) == 1 and next(iter(before)).endswith(".parquet")
 
     fresh = DeltaTableDatabase(s3_base_uri, storage_options=s3_storage_options)
-    for operation in (
-        lambda: fresh.get_all_records(path),
-        lambda: fresh.get_table_schema(path),
-        lambda: fresh.table_exists(path),
-        lambda: fresh.add_record(path, b"b", pa.table({"v": [2]}), flush=True),
-    ):
-        with pytest.raises(OrcapodDatabaseReadError, match="_delta_log") as info:
-            _ = operation()
-        assert info.value.table == uri
-        assert info.value.record_path == path
-    assert {name: fs.cat_file(name) for name in fs.find(uri)} == before
+    assert fresh.get_all_records(path) is None
+    assert fresh.get_table_schema(path) is None
+    assert not fresh.table_exists(path)
+    fresh.add_record(path, b"b", pa.table({"x": [3]}), flush=True)
+    records = DeltaTableDatabase(
+        s3_base_uri, storage_options=s3_storage_options
+    ).get_all_records(path)
+    assert records is not None and records.column("x").to_pylist() == [3]
+    assert {name: fs.cat_file(name) for name in before} == before
 
 
 def test_s3_non_hive_data_path_follows_main(
     s3_base_uri: str,
     s3_storage_options: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Parquet below a non-partition prefix does not stop a replacement write."""
-    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     path = ("table",)
     uri = f"{s3_base_uri}/table"
     writer_with_cached_miss = DeltaTableDatabase(
@@ -174,11 +166,9 @@ def test_s3_non_hive_data_path_follows_main(
 def test_s3_partition_path_accepts_independent_child(
     s3_base_uri: str,
     s3_storage_options: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
     overwrite: bool,
 ) -> None:
     """A healthy parent owns its active objects and those pending vacuum."""
-    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     path = ("parent",)
     partition = (*path, "tag1=a", "tag2=b")
     data = pa.table(
@@ -226,10 +216,8 @@ def test_s3_partition_path_accepts_independent_child(
 def test_s3_non_parquet_file_does_not_make_a_missing_table_unreadable(
     s3_base_uri: str,
     s3_storage_options: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unrelated object ending in .parquet can coexist with a new table."""
-    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     fs = s3fs.S3FileSystem(
         key=s3_storage_options["AWS_ACCESS_KEY_ID"],
         secret=s3_storage_options["AWS_SECRET_ACCESS_KEY"],
