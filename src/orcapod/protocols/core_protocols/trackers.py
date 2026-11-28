@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from contextlib import AbstractContextManager
 from typing import Protocol, runtime_checkable
 
@@ -10,7 +12,7 @@ from orcapod.protocols.core_protocols.streams import StreamProtocol
 @runtime_checkable
 class TrackerProtocol(Protocol):
     """
-    Records kernel invocations and stream creation for computational graph tracking.
+    Internal contract for recording invocations and stream creation.
 
     Trackers are responsible for maintaining the computational graph by recording
     relationships between kernels, streams, and invocations. They enable:
