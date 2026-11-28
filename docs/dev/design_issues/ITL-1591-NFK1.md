@@ -25,7 +25,8 @@ source value conversion, when a datagram adds a column with a declared type, and
 saved source declaration is restored. The converter checks explicit Arrow declarations
 before converting Python rows, and checks Python set types even without a logical type
 registry. The shared source input adapter checks imported Arrow schemas before Polars
-can drop native set identity, including Arrow-backed pandas columns in mappings.
+can drop native set identity, including Arrow-backed pandas columns passed in
+mappings, sequences and iterators.
 The saved-source resolver keeps input types when the rebuilt source matches its saved
 pipeline hash. A narrow key in a changed input schema raises a declaration error during
 job load. Saved pipeline input slots record

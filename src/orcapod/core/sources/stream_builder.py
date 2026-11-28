@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Sized
 from dataclasses import dataclass
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
 
 import pandas as pd
@@ -56,13 +57,45 @@ def dataframe_from_source_input(data: FrameInitTypes) -> pl.DataFrame:
     Polars so its dtype inference (including empty pandas columns) is preserved.
     """
     schema = None
+    column_items: Iterable[tuple[object, object]] = ()
     if isinstance(data, (Mapping, pd.DataFrame)):
-        columns = cast("Mapping[object, object]", data)
+        column_items = cast("Mapping[object, object]", data).items()
+    elif isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
+        schema = data.schema
+    elif isinstance(data, Sequence):
+        if len(data) and isinstance(data[0], (pd.Series, pd.Index)):
+            column_items = ((column.name, column) for column in data)
+    elif not isinstance(data, (pl.DataFrame, pl.Series)):
+        if hasattr(data, "__arrow_c_array__"):
+            # PyArrow accepts a capsule provider without an explicit type.
+            array: pa.Array[pa.Scalar[pa.DataType]] = pa.array(  # pyright: ignore[reportCallIssue]
+                cast("ArrowArrayExportable", data)  # pyright: ignore[reportArgumentType]
+            )
+            if isinstance(array.type, pa.StructType):
+                schema = pa.schema(list(array.type))
+            data = array
+        elif hasattr(data, "__arrow_c_stream__"):
+            # Import the stream once and let Polars consume that same reader.
+            data = pa.RecordBatchReader.from_stream(cast("ArrowStreamExportable", data))
+            schema = data.schema
+        elif isinstance(data, Iterable) and not isinstance(data, Sized):
+            # Polars also treats an iterator starting with a pandas column as a
+            # column container. Keep ordinary row iterators lazy.
+            iterator = iter(data)
+            head = tuple(islice(iterator, 1))
+            restored = chain(head, iterator)
+            if head and isinstance(head[0], (pd.Series, pd.Index)):
+                columns = list(restored)
+                column_items = ((column.name, column) for column in columns)
+                data = iter(columns)
+            else:
+                data = restored
+    if schema is None:
         fields: list[pa.Field[pa.DataType]] = []
-        for name, column in columns.items():
+        for name, column in column_items:
             exported = (
                 cast("object", column.array)
-                if isinstance(column, pd.Series)
+                if isinstance(column, (pd.Series, pd.Index))
                 else column
             )
             if isinstance(exported, (pa.Array, pa.ChunkedArray)):
@@ -77,23 +110,7 @@ def dataframe_from_source_input(data: FrameInitTypes) -> pl.DataFrame:
                 arrow_type = export().type
             fields.append(pa.field(str(name), arrow_type))
         schema = pa.schema(fields)
-    elif isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
-        schema = data.schema
-    elif not isinstance(data, (pl.DataFrame, pl.Series, Sequence)):
-        if hasattr(data, "__arrow_c_array__"):
-            # PyArrow accepts a capsule provider without an explicit type.
-            array: pa.Array[pa.Scalar[pa.DataType]] = pa.array(  # pyright: ignore[reportCallIssue]
-                cast("ArrowArrayExportable", data)  # pyright: ignore[reportArgumentType]
-            )
-            if isinstance(array.type, pa.StructType):
-                schema = pa.schema(list(array.type))
-            data = array
-        elif hasattr(data, "__arrow_c_stream__"):
-            # Import the stream once and let Polars consume that same reader.
-            data = pa.RecordBatchReader.from_stream(cast("ArrowStreamExportable", data))
-            schema = data.schema
-    if schema is not None:
-        require_schema_without_narrow_float_keys(schema, source_input=True)
+    require_schema_without_narrow_float_keys(schema, source_input=True)
     return pl.DataFrame(data)
 
 

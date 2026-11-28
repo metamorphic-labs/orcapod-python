@@ -1142,7 +1142,16 @@ def test_datagram_checks_narrow_arrow_declaration_before_values(
 @pytest.mark.parametrize("width", NARROW)
 @pytest.mark.parametrize(
     "input_kind",
-    ["reader", "mapping", "capsule", "pandas", "pandas_nested", "pandas_in_mapping"],
+    [
+        "reader",
+        "mapping",
+        "capsule",
+        "pandas",
+        "pandas_nested",
+        "pandas_in_mapping",
+        "pandas_sequence",
+        "pandas_iterator",
+    ],
 )
 @pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])
 def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, polling):
@@ -1166,12 +1175,18 @@ def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, poll
         data = {"id": [1], "k": table["k"]}
     elif input_kind == "reader":
         data = table.to_reader()
-    elif input_kind in {"pandas", "pandas_in_mapping"}:
-        columns = {
-            "id": [1],
-            "k": pd.Series(table["k"], dtype=pd.ArrowDtype(extension)),
-        }
-        data = pd.DataFrame(columns) if input_kind == "pandas" else columns
+    elif input_kind.startswith("pandas") and input_kind != "pandas_nested":
+        series = pd.Series(table["k"], name="k", dtype=pd.ArrowDtype(extension))
+        if input_kind in {"pandas_sequence", "pandas_iterator"}:
+            series_columns = [pd.Series([1], name="id"), series]
+            data = (
+                iter(series_columns)
+                if input_kind == "pandas_iterator"
+                else series_columns
+            )
+        else:
+            columns = {"id": [1], "k": series}
+            data = pd.DataFrame(columns) if input_kind == "pandas" else columns
     elif input_kind == "pandas_nested":
         nested = pa.StructArray.from_arrays(
             [values], fields=[_set_storage_field(width)]
