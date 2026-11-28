@@ -1576,6 +1576,9 @@ class SourceNode(SourceNodeBase):
             name=slot_name,
             tag_schema=tag_schema,
             data_schema=data_schema,
+            config=stream.orcapod_config
+            if isinstance(stream, SourceNodeBase)
+            else None,
             data_context=stream.data_context
             if isinstance(stream, SourceNodeBase)
             else None,
