@@ -785,7 +785,9 @@ def test_legacy_delta_job_keeps_its_source_bound(
     write_deltalake(delta_path, values)
     with monkeypatch.context() as legacy:
         legacy.setattr(
-            stream_builder, "require_schema_without_narrow_float_keys", lambda _: None
+            stream_builder,
+            "require_schema_without_narrow_float_keys",
+            lambda *args, **kwargs: None,
         )
         source = DeltaTableSource(delta_path, tag_columns="id", tag_only_columns=True)
     job = PipelineJob(database=DeltaTableDatabase(tmp_path / "output"))
@@ -839,6 +841,59 @@ def test_saved_delta_job_reports_new_narrow_schema(tmp_path: Path) -> None:
     )
     with pytest.raises(NarrowFloatKeyError, match="column 'k'"):
         PipelineJob.load(path)
+
+
+def test_legacy_spiral_job_keeps_its_source_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcapod.core.sources import SpiralDBTableSource, stream_builder
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.pipeline import PipelineJob
+    from tests.test_databases import fake_spiral_sdk
+
+    with fake_spiral_sdk.install(tmp_path / "spiral"):
+        project = fake_spiral_sdk.ExternalProject("p")
+        table = project.create_table(
+            "default.pairs", key_schema=pa.schema([("id", pa.string())])
+        )
+        table.write(
+            pa.table(
+                {
+                    "id": ["a"],
+                    "k": pa.array([[{"key": 0.5, "value": 1}]], _dict_of(pa.float32())),
+                }
+            )
+        )
+        with monkeypatch.context() as legacy:
+            legacy.setattr(
+                stream_builder,
+                "require_schema_without_narrow_float_keys",
+                lambda *args, **kwargs: None,
+            )
+            source = SpiralDBTableSource(
+                "p", "pairs", tag_columns="id", tag_only_columns=True
+            )
+        with source:
+            job = PipelineJob(database=DeltaTableDatabase(tmp_path / "output"))
+            with job:
+                source.batch(label="batch")
+            path = tmp_path / "job.json"
+            job.save(path)
+            saved = json.loads(path.read_text())
+            for node in saved["pipeline"]["nodes"].values():
+                if node["node_type"] == "source":
+                    node["source_config"].pop("inherited_types", None)
+            path.write_text(json.dumps(saved))
+
+            restored = PipelineJob.load(path)
+            assert not restored.unbound_sources
+            reopened = restored.sources[source.source_name]
+            assert isinstance(reopened, SpiralDBTableSource)
+            with reopened:
+                assert reopened.pipeline_hash() == source.pipeline_hash()
+                assert reopened.as_table()["k"].to_pylist() == [
+                    [{"key": 0.5, "value": 1}]
+                ]
 
 
 @pytest.mark.parametrize("declared_in_arrow", [False, True])
@@ -1086,7 +1141,8 @@ def test_datagram_checks_narrow_arrow_declaration_before_values(
 
 @pytest.mark.parametrize("width", NARROW)
 @pytest.mark.parametrize(
-    "input_kind", ["reader", "mapping", "capsule", "pandas", "pandas_nested"]
+    "input_kind",
+    ["reader", "mapping", "capsule", "pandas", "pandas_nested", "pandas_in_mapping"],
 )
 @pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])
 def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, polling):
@@ -1110,10 +1166,12 @@ def test_arrow_sources_check_readers_and_column_mappings(width, input_kind, poll
         data = {"id": [1], "k": table["k"]}
     elif input_kind == "reader":
         data = table.to_reader()
-    elif input_kind == "pandas":
-        data = pd.DataFrame(
-            {"id": [1], "k": pd.Series(table["k"], dtype=pd.ArrowDtype(extension))}
-        )
+    elif input_kind in {"pandas", "pandas_in_mapping"}:
+        columns = {
+            "id": [1],
+            "k": pd.Series(table["k"], dtype=pd.ArrowDtype(extension)),
+        }
+        data = pd.DataFrame(columns) if input_kind == "pandas" else columns
     elif input_kind == "pandas_nested":
         nested = pa.StructArray.from_arrays(
             [values], fields=[_set_storage_field(width)]

@@ -11,7 +11,6 @@ from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
-from orcapod.types import Schema
 from orcapod.logical_types.canonical_form import (
     declaration_form_field,
     declaration_form_schema,
@@ -23,11 +22,12 @@ from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     require_readable,
 )
-
 from orcapod.semantic_types.narrow_float_keys import (
     NarrowFloatKeyError,
     require_schema_without_narrow_float_keys,
+    saved_source_schema_errors,
 )
+from orcapod.types import Schema
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -692,9 +692,19 @@ def resolve_source_from_config(
         )
     cls = SOURCE_REGISTRY[source_type]
     try:
-        # All sources accept db_registry — always forward it.
-        # Sources that don't embed database references simply ignore it.
-        return cls.from_config(config, db_registry=db_registry)
+        # Let the input schema reach the identity check even if it contains a
+        # legacy narrow key. Explicit declarations in the config still fail early.
+        schema_errors: list[NarrowFloatKeyError] = []
+        token = saved_source_schema_errors.set(schema_errors)
+        try:
+            source = cls.from_config(config, db_registry=db_registry)
+        finally:
+            saved_source_schema_errors.reset(token)
+        if schema_errors:
+            saved_hash = config.get("pipeline_hash")
+            if saved_hash is None or source.pipeline_hash().to_string() != saved_hash:
+                raise schema_errors[0]
+        return source
     except (NarrowFloatKeyError, Warning):
         # An invalid declaration and a warning turned into an error propagate
         # instead of becoming a proxy for a source that could not be rebuilt.

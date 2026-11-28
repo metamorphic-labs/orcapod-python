@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from contextvars import ContextVar
 from types import UnionType
 from typing import TYPE_CHECKING, Literal, Union, cast, get_args, get_origin
 
@@ -57,6 +58,13 @@ _EXTENSION_METADATA_KEY = b"ARROW:extension:metadata"
 
 class NarrowFloatKeyError(InputValidationError, ValueError):
     """A declared type has a ``float32`` or ``float16`` dict key or set element."""
+
+
+# The saved-source resolver owns this scope, including a separate scope for each
+# nested source. Explicit schema declarations never opt into deferral.
+saved_source_schema_errors: ContextVar[list[NarrowFloatKeyError] | None] = ContextVar(
+    "saved_source_schema_errors", default=None
+)
 
 
 def require_supported_python_float_key(annotation: object, *, is_set: bool) -> None:
@@ -214,7 +222,9 @@ def require_no_narrow_float_keys(
         )
 
 
-def require_schema_without_narrow_float_keys(arrow_schema: pa.Schema) -> None:
+def require_schema_without_narrow_float_keys(
+    arrow_schema: pa.Schema, *, source_input: bool = False
+) -> None:
     """Refuse an Arrow schema with a ``float32`` or ``float16`` dict key or set element.
 
     Applied to a source's Arrow declaration and to explicitly declared mutations.
@@ -223,6 +233,8 @@ def require_schema_without_narrow_float_keys(arrow_schema: pa.Schema) -> None:
 
     Args:
         arrow_schema: The Arrow schema of the table.
+        source_input: The schema came from the source's input data. During saved
+            source reconstruction its diagnostic can wait for the identity check.
 
     Raises:
         NarrowFloatKeyError: If a column's type is, or contains at any depth, a dict
@@ -236,6 +248,10 @@ def require_schema_without_narrow_float_keys(arrow_schema: pa.Schema) -> None:
         if (found := narrow_float_keys(field.type, field.metadata))
     ]
     if lines:
-        raise NarrowFloatKeyError(
+        error = NarrowFloatKeyError(
             f"{NARROW_FLOAT_KEYS_NOT_SUPPORTED}:\n" + "\n".join(lines) + f"\n{_REMEDY}"
         )
+        if source_input and (errors := saved_source_schema_errors.get()) is not None:
+            errors.append(error)
+        else:
+            raise error

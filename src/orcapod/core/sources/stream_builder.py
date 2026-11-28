@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -27,11 +27,11 @@ from orcapod.core.sources.source_ids import (
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError, RowIdentifierError
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
-from orcapod.system_constants import constants
-from orcapod.types import ContentHash
 from orcapod.semantic_types.narrow_float_keys import (
     require_schema_without_narrow_float_keys,
 )
+from orcapod.system_constants import constants
+from orcapod.types import ContentHash
 from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.schema_utils import compute_source_schema_hash
 
@@ -48,24 +48,35 @@ if TYPE_CHECKING:
 
 
 def dataframe_from_source_input(data: FrameInitTypes) -> pl.DataFrame:
-    """Validate the original Arrow fields before converting source input to Polars.
+    """Convert source input to Polars, checking its Arrow schema at import.
 
-    Keep pandas frames on the pandas conversion path so that empty object
-    columns retain their dtype. Only their Arrow-backed dtypes declare Arrow fields.
+    Polars can discard Arrow extension identities and field metadata on import.
+    Import Arrow providers with PyArrow first. For column containers, read the
+    exported Arrow columns together, leaving the conversion of other columns to
+    Polars so its dtype inference (including empty pandas columns) is preserved.
     """
     schema = None
-    if isinstance(data, pd.DataFrame):
-        schema = pa.schema(
-            pa.field(str(name), dtype.pyarrow_dtype)
-            for name, dtype in zip(data.columns, data.dtypes)
-            if isinstance(dtype, pd.ArrowDtype)
-        )
-    elif isinstance(data, Mapping):
-        schema = pa.schema(
-            pa.field(name, cast("pa.DataType", column.type))
-            for name, column in cast("Mapping[str, object]", data).items()
-            if isinstance(column, (pa.Array, pa.ChunkedArray))
-        )
+    if isinstance(data, (Mapping, pd.DataFrame)):
+        columns = cast("Mapping[object, object]", data)
+        fields: list[pa.Field[pa.DataType]] = []
+        for name, column in columns.items():
+            exported = (
+                cast("object", column.array)
+                if isinstance(column, pd.Series)
+                else column
+            )
+            if isinstance(exported, (pa.Array, pa.ChunkedArray)):
+                arrow_type = cast("pa.DataType", exported.type)
+            else:
+                export = cast(
+                    "Callable[[], pa.Array[pa.Scalar[pa.DataType]] | pa.ChunkedArray[pa.Scalar[pa.DataType]]] | None",
+                    getattr(exported, "__arrow_array__", None),
+                )
+                if export is None:
+                    continue
+                arrow_type = export().type
+            fields.append(pa.field(str(name), arrow_type))
+        schema = pa.schema(fields)
     elif isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
         schema = data.schema
     elif not isinstance(data, (pl.DataFrame, pl.Series, Sequence)):
@@ -82,7 +93,7 @@ def dataframe_from_source_input(data: FrameInitTypes) -> pl.DataFrame:
             data = pa.RecordBatchReader.from_stream(cast("ArrowStreamExportable", data))
             schema = data.schema
     if schema is not None:
-        require_schema_without_narrow_float_keys(schema)
+        require_schema_without_narrow_float_keys(schema, source_input=True)
     return pl.DataFrame(data)
 
 
@@ -615,7 +626,7 @@ class SourceStreamBuilder:
         # Nor is a dict keyed by, or a set of, float32 or float16 (ITL-1591): refused
         # here first, as the stream refuses it, before any key column or hash.
         if not inherited_types:
-            require_schema_without_narrow_float_keys(table.schema)
+            require_schema_without_narrow_float_keys(table.schema, source_input=True)
 
         # 1. Drop system columns from raw input.
         table = arrow_utils.drop_system_columns(table)
