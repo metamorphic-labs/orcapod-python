@@ -208,7 +208,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._auto_compile = auto_compile
         # name → bound concrete source (user-facing API: job.sources).
         self._sources: dict[str, cp.StreamProtocol] = {}
-        # Saved configs for slots whose sources could not be rebuilt on load.
+        # Saved configs for untouched slots whose sources could not be rebuilt on load.
         self._unresolved_sources: dict[str, dict[str, Any]] = {}
         self._rebound_source_keys: set[str] = set()
         self._sources_as_captured: dict[str, cp.StreamProtocol | None] = {}
@@ -1806,18 +1806,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 sources_block[spec_name] = {"source_type": "unknown"}
 
         if self._unresolved_sources:
-            # An explicit binding takes precedence over a retained config with
-            # the same identity. Rebuilding both can create distinct objects with
-            # one hash, or incompatible schemas or keys for one source ID.
-            rebound_identities: set[tuple[str, str]] = set()
-            for key in self._rebound_source_keys:
-                slot = self._persistent_node_map.get(key)
-                if isinstance(slot, SourceJobNode) and slot.name in sources_block:
-                    rebound_identities.update(
-                        saved_source_identifiers(sources_block[slot.name])
-                    )
+            # The serialized live bindings take precedence over retained configs
+            # with the same identity, even after compile() replaces the node map.
+            live_identities = {
+                identity
+                for config in sources_block.values()
+                for identity in saved_source_identifiers(config)
+            }
             for name, config in self._unresolved_sources.items():
-                if rebound_identities.isdisjoint(saved_source_identifiers(config)):
+                if live_identities.isdisjoint(saved_source_identifiers(config)):
                     sources_block[name] = config
             sources_block = dict(sorted(sources_block.items()))
 

@@ -797,10 +797,22 @@ job.save(target)
 
 
 @pytest.mark.parametrize(
-    "change", ["unbind", "bind-with-different-keys", "bind-with-same-hash"]
+    ("change", "after_bind"),
+    [
+        pytest.param("unbind", (), id="unbind"),
+        pytest.param("bind-with-different-keys", (), id="bind-with-different-keys"),
+        pytest.param("bind-with-same-hash", (), id="bind-with-same-hash"),
+        pytest.param("bind-with-different-keys", ("compile",), id="compile"),
+        pytest.param(
+            "bind-with-different-keys", ("compile", "load-only"), id="compile-load-only"
+        ),
+        pytest.param(
+            "bind-with-different-keys", ("compile", "compile"), id="compile-twice"
+        ),
+    ],
 )
 def test_resaving_a_loaded_job_respects_binding_changes(
-    tmp_path: pathlib.Path, change: str
+    tmp_path: pathlib.Path, change: str, after_bind: tuple[str, ...]
 ) -> None:
     """Reload keeps the explicit binding change after the missing CSV returns."""
     from orcapod.sources import CSVSource
@@ -838,7 +850,7 @@ from orcapod import PipelineJob
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.sources import CSVSource
 
-original, target, change, replacement, original_hash = sys.argv[1:]
+original, target, change, replacement, original_hash, *after_bind = sys.argv[1:]
 job = PipelineJob.load(original)
 assert job.unbound_sources == ["left"]
 if change == "unbind":
@@ -853,6 +865,11 @@ else:
     if keys is None:
         assert source.content_hash().to_string() == original_hash
     job.bind(sources={"right": source})
+for action in after_bind:
+    if action == "compile":
+        job.compile()
+    elif action == "load-only":
+        job.run(load_only=True)
 job.save(target)
 """,
             first,
@@ -860,6 +877,7 @@ job.save(target)
             change,
             str(replacement),
             left.content_hash().to_string(),
+            *after_bind,
         ],
         check=True,
     )
@@ -872,13 +890,15 @@ job.save(target)
 import sys
 from orcapod import PipelineJob
 
-saved, expected_name = sys.argv[1:]
+saved, expected_name, *after_bind = sys.argv[1:]
 job = PipelineJob.load(saved)
-assert job.unbound_sources == ["left"]
+if not after_bind:
+    assert job.unbound_sources == ["left"]
 assert job.sources["right"].source_name == expected_name
 """,
             str(resaved),
             "right" if change == "unbind" else "left",
+            *after_bind,
         ],
         check=True,
     )
