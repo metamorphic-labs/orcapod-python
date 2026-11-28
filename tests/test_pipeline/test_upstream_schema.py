@@ -13,7 +13,7 @@ from orcapod.core.nodes import (
     OperatorJobNode,
     OperatorNode,
 )
-from orcapod.core.operators import Join, MapData
+from orcapod.core.operators import Index, Join, MapData
 from orcapod.core.sources import DictSource, PollingSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
@@ -198,6 +198,31 @@ def test_rewiring_loaded_function_blueprint(tmp_path: Path, wrong_arity: bool) -
         assert node.upstreams[0] is source
 
 
+def test_rewiring_loaded_operator_blueprint(tmp_path: Path) -> None:
+    """A loaded Index can take the predecessor serialized with its blueprint."""
+    source = DictSource(
+        [{"id": 1, "group": "a", "x": [2], "y": 5}],
+        tag_columns=["id", "group"],
+        tag_only_columns=True,
+    )
+    pipeline = Pipeline(name="rewire")
+    with pipeline:
+        _ = Index("x", 0)(source, label="index")
+    path = tmp_path / "pipeline.json"
+    pipeline.save(path)
+    loaded = Pipeline.load(path)
+    node = loaded.nodes["index"]
+    assert isinstance(node, OperatorNode)
+    (predecessor,) = loaded.dag.predecessors(node)
+    assert node.upstreams == ()
+    schema = node.output_schema()
+
+    node.upstreams = (predecessor,)
+
+    assert node.upstreams[0] is predecessor
+    assert node.output_schema() == schema
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("kind", ["operator", "function"])
 @pytest.mark.parametrize("blueprint", [False, True])
@@ -315,6 +340,53 @@ def test_rewiring_join_accepts_permuted_operands(
         assert node.as_source().as_table().to_pylist() == [
             {"id": 1, "group": "a", "x": 4, "y": 5, "q": 8, "z": 9}
         ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rewiring_join_accepts_permutation_with_replacement(reverse: bool) -> None:
+    """A permuted LOG Join writes the replacement's rows at the expected path."""
+    tags = [("id", 1), ("group", "a")]
+    if reverse:
+        tags.reverse()
+
+    def source(name: str, columns: tuple[str, str], value: int) -> DictSource:
+        row = [*tags, *((column, value) for column in columns)]
+        return DictSource(
+            [dict(reversed(row) if reverse else row)],
+            tag_columns=[key for key, _ in tags],
+            tag_only_columns=True,
+            source_id=name,
+        )
+
+    left = source("left", ("x", "y"), 2)
+    replacement = source("replacement", ("x", "y"), 20)
+    right = source("right", ("q", "z"), 3)
+    db = InMemoryArrowDatabase()
+    node = OperatorJobNode(
+        Join(),
+        (left, right),
+        label="join",
+        pipeline_database=db,
+        cache_mode=CacheMode.LOG,
+    )
+    fresh = OperatorJobNode(Join(), (right, replacement), label="fresh")
+    path = node.node_identity_path
+    schema = node.output_schema(columns=_SYSTEM_TAGS)
+    assert schema == fresh.output_schema(columns=_SYSTEM_TAGS)
+    assert node.pipeline_hash() == fresh.pipeline_hash()
+
+    node.upstreams = (right, replacement)
+
+    assert node.upstreams[0] is right
+    assert node.upstreams[1] is replacement
+    assert node.output_schema(columns=_SYSTEM_TAGS) == schema
+    assert node.pipeline_hash() == fresh.pipeline_hash()
+    assert node.node_identity_path == fresh.node_identity_path == path
+    node.run()
+    assert db.get_table_schema(path + (OPERATOR_DB_SCHEMA_VERSION,)) is not None
+    assert node.as_source().as_table().to_pylist() == [
+        {"id": 1, "group": "a", "x": 20, "y": 20, "q": 3, "z": 3}
+    ]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

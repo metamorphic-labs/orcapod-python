@@ -14,6 +14,7 @@ schemas before changing the wiring or clearing the schema memo. The comparison c
 input count, tag and data roles, equivalent Python types, and canonical Arrow field
 types and nullable flags, including for system tags. It compares columns by name
 within each role and ignores data meta columns. Only pairs of schemas available
-without reading rows are compared, including when a loaded function blueprint has
-no live input. Replacements with matching schemas and permutations of the same
-Join or Rejoin operands remain supported.
+without reading rows are compared. A loaded function blueprint with no live input
+still accepts one upstream, and a read-only operator blueprint can take its serialized
+predecessor. Join and Rejoin accept a permutation with same-schema replacements when
+it preserves the predicted output schema.

@@ -367,21 +367,24 @@ class OperatorNodeBase(StreamBase):
         """Replace the node's inputs, preserving schemas known without reading rows.
 
         Raises:
-            ValueError: If the input count or two known schemas differ, or if the node
-                caches (``LOG`` or ``REPLAY``) and a source feeding ``value`` is
-                restricted (ITL-1218).
+            ValueError: If a live operator's input count or known schemas change, or if
+                the node caches (``LOG`` or ``REPLAY``) and a source feeding ``value``
+                is restricted (ITL-1218).
         """
+        from orcapod.core.operators.base import BinaryOperator
         from orcapod.core.operators.join import Join
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
-        # Join (including Rejoin) treats its operands as an unordered group.
-        # Check object identities without hashing streams, which can read rows.
-        same_join_operands = isinstance(self._operator, Join) and sorted(
-            map(id, self._input_streams)
-        ) == sorted(map(id, value))
-        if not same_join_operands:
-            require_same_upstream_schemas(self, value)
+        operator = self._operator
+        # A read-only blueprint has no live inputs or operator to predict with.
+        if operator is not None or not isinstance(self, OperatorNode):
+            commutative = isinstance(operator, Join) or (
+                isinstance(operator, BinaryOperator) and operator.is_commutative()
+            )
+            require_same_upstream_schemas(
+                self, value, commutative_operator=operator if commutative else None
+            )
         self._input_streams = value
         self._forget_output_schema()
 
