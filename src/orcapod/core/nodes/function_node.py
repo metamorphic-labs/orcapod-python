@@ -1155,12 +1155,7 @@ class FunctionNode(FunctionNodeBase):
         # FunctionNode loaded read-only is always UNAVAILABLE (no DB)
         node._load_status = LoadStatus.UNAVAILABLE
 
-        # Restore node_type from the stored URI prefix
-        node._node_type = (
-            "side_effect_function"
-            if descriptor.get("node_uri", [""])[0] == "side_effect_function"
-            else "function"
-        )
+        node._node_type = descriptor["node_type"]
 
         return node
 
@@ -1901,19 +1896,26 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_schema = descriptor.get("output_schema", {})
         node._stored_node_uri = tuple(descriptor.get("node_uri") or ())
-        node._stored_result_record_path = tuple(descriptor.get("node_uri") or ())
+        node._node_type = descriptor["node_type"]
+        # The file records the data function URI. Context-taking pods prefix
+        # their pipeline paths, and new files also record their result path.
+        pod_uri = node._stored_node_uri
+        if node._node_type == "side_effect_function":
+            pod_uri = ("side_effect_function",) + pod_uri
+        node._stored_result_record_path = tuple(
+            descriptor.get("result_record_path", pod_uri)
+        )
         node._descriptor = descriptor
         node._table_scope = raw_table_scope
         node._node_identity_path_cache = None
 
-        # Compute _stored_pipeline_path from node_uri + pipeline_hash so that
+        # Compute _stored_pipeline_path from the pod URI + pipeline_hash so that
         # node_identity_path (used by get_all_records and _load_cached_entries)
         # resolves to the correct DB path.  This mirrors the live computation:
         #   path = function_pod.uri + (f"schema:{pipeline_hash}",)
-        # Since node_uri == function_pod.uri (same fields), we reconstruct it here.
         # The descriptor stores hashes as labelled values; a path holds bare digests.
         pipeline_hash_str = descriptor.get("pipeline_hash", "")
-        node._stored_pipeline_path = node._stored_node_uri + (
+        node._stored_pipeline_path = pod_uri + (
             f"schema:{_bare_digest(pipeline_hash_str)}",
         )
         if raw_table_scope != "pipeline_hash":
@@ -1957,13 +1959,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 pipeline_database=pipeline_db,
                 result_database=result_db,
             )
-
-        # Restore node_type from the stored URI prefix
-        node._node_type = (
-            "side_effect_function"
-            if descriptor.get("node_uri", [""])[0] == "side_effect_function"
-            else "function"
-        )
 
         return node
 
