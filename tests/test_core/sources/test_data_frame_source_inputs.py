@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -502,40 +502,20 @@ async def test_several_declared_pandas_object_columns(
     ]
 
 
-@pytest.mark.parametrize("with_schema", [False, True])
-@pytest.mark.parametrize("values", [["a", "b"], [1, 2]])
-def test_pandas_categorical_with_object_categories_is_refused(
-    with_schema: bool, values: list[Any]
-) -> None:
-    frame = pd.DataFrame(
-        {"kind": pd.Categorical(values, categories=pd.Index(values, dtype=object))}
-    )
-    schema = pa.schema([("kind", pa.large_string())]) if with_schema else None
-    with pytest.raises(InputValidationError, match=r"'kind'.*object-dtype categories"):
-        DataFrameSource(frame, schema=schema)
-
-
-@pytest.mark.parametrize("with_schema", [False, True])
-def test_polars_object_column_is_refused(with_schema: bool) -> None:
-    frame = pl.DataFrame({"origin": pl.Series(["left", "right"], dtype=pl.Object)})
-    schema = (
-        pa.schema([pa.field("origin", pa.large_string(), nullable=False)])
-        if with_schema
-        else None
-    )
-    with pytest.raises(
-        InputValidationError, match=r"'origin'.*dtype Object.*DictSource"
-    ):
-        DataFrameSource(frame, schema=schema, system_tag_columns=["origin"])
+def test_polars_object_column_requires_a_schema_field() -> None:
+    frame = pl.DataFrame({"x": pl.Series([1, 2], dtype=pl.Object)})
+    for schema in (None, pa.schema([("other", pa.int64())])):
+        with pytest.raises(
+            InputValidationError, match=r"'x'.*dtype Object.*schema=.*DictSource"
+        ):
+            DataFrameSource(frame, schema=schema)
 
 
 def test_pandas_all_none_object_column_requires_a_nullable_type() -> None:
     frame = pd.DataFrame({"missing": pd.Series([None, None], dtype=object)})
     with pytest.raises(InputValidationError, match=r"'missing'.*dtype object"):
         DataFrameSource(frame)
-    with pytest.raises(
-        InputValidationError, match=r"'missing'.*None.*row 0.*non-nullable"
-    ):
+    with pytest.raises(ValueError, match=r"'missing'.*null values.*non-nullable"):
         DataFrameSource(
             frame, schema=pa.schema([pa.field("missing", pa.int64(), nullable=False)])
         )
@@ -611,46 +591,158 @@ def test_declared_pandas_missing_values_require_nullable_fields(
 ) -> None:
     """A missing value must fail even when it can convert to a null."""
     frame = pd.DataFrame({"x": pd.Series(values, dtype=object)})
-    with pytest.raises(InputValidationError, match=r"'x'.*row 1"):
+    with pytest.raises(ValueError, match=r"'x['/].*(?:non-nullable|Non-nullable)"):
         DataFrameSource(frame, schema=pa.schema([field]))
 
 
 @pytest.mark.parametrize("zone", [None, "UTC"])
-def test_declared_pandas_object_timestamps_keep_nanoseconds(zone: Any) -> None:
+def test_pandas_typed_timestamps_keep_nanoseconds(zone: Any) -> None:
     first = pd.Timestamp("2026-01-02T03:04:05.123456000", tz=zone)
     second = pd.Timestamp("2026-01-02T03:04:05.123456789", tz=zone)
-    frame = pd.DataFrame({"when": pd.Series([first, second], dtype=object)})
+    frame = pd.DataFrame({"when": pd.Series([first, second])})
     schema = pa.schema([("when", pa.timestamp("ns", tz=zone))])
-    column = DataFrameSource(frame, schema=schema).as_table().column("when")
+    column = DataFrameSource(frame, schema=schema).as_table()["when"]
     assert column.type == schema.field("when").type
     assert column.cast(pa.int64()).to_pylist() == [first.value, second.value]
 
-    with pytest.raises(
-        InputValidationError, match=r"'when'.*123456789.*row 1.*timestamp"
-    ):
+    with pytest.raises(pa.ArrowInvalid, match="would lose data"):
         DataFrameSource(
             frame, schema=pa.schema([("when", pa.timestamp("us", tz=zone))])
         )
 
 
+@pytest.mark.parametrize("unit", ["ns", "us"])
+def test_pandas_declared_object_timestamp_uses_native_precision(
+    unit: Literal["ns", "us"],
+) -> None:
+    stamp = pd.Timestamp("2026-01-02T03:04:05.123456789Z")
+    frame = pd.DataFrame({"when": pd.Series([stamp], dtype=object)})
+    schema = pa.schema([("when", pa.timestamp(unit, tz="UTC"))])
+    column = DataFrameSource(frame, schema=schema).as_table()["when"]
+    assert column.type == schema.field("when").type
+    microseconds = stamp.value // 1000
+    assert column.cast(pa.int64()).to_pylist() == [
+        microseconds * 1000 if unit == "ns" else microseconds
+    ]
+
+
+def test_pandas_declared_object_duration_uses_native_precision() -> None:
+    duration = pd.Timedelta(123456789, unit="ns")
+    frame = pd.DataFrame({"x": pd.Series([duration], dtype=object)})
+    schema = pa.schema([("x", pa.duration("ns"))])
+    column = DataFrameSource(frame, schema=schema).as_table()["x"]
+    assert column.cast(pa.int64()).to_pylist() == [123456000]
+
+
 @pytest.mark.parametrize(
-    ("values", "arrow_type", "first_invalid"),
+    ("kind", "values", "error"),
     [
-        ([1, 2.5, "also invalid"], pa.int64(), "2.5"),
-        ([1, 2**53 + 1], pa.float64(), "9007199254740993"),
-        ([["a"], ["b", 2]], pa.list_(pa.string()), r"\['b', 2\]"),
+        (pa.int64(), [1.5], pa.ArrowInvalid),
+        (pa.int64(), ["word"], pa.ArrowInvalid),
+        (pa.string(), [b"\xff"], pa.ArrowInvalid),
+        (pa.float64(), [2**53 + 1], pa.ArrowInvalid),
+        (pa.decimal128(12, 2), [1], pa.ArrowInvalid),
+        (pa.time64("ns"), [None], pa.ArrowNotImplementedError),
+        (pa.duration("ns"), [None], pa.ArrowNotImplementedError),
+        (pa.float16(), [True], pa.ArrowNotImplementedError),
+    ],
+)
+def test_declared_pandas_object_columns_keep_native_cast_errors(
+    kind: pa.DataType, values: list[Any], error: type[Exception]
+) -> None:
+    frame = pd.DataFrame({"x": pd.Series(values, dtype=object)})
+    with pytest.raises(error):
+        DataFrameSource(frame, schema=pa.schema([("x", kind)]))
+
+
+@pytest.mark.parametrize(
+    ("kind", "values", "expected"),
+    [
+        (pa.float16(), [np.float32(1.5), np.float32(2.25)], [1.5, 2.25]),
+        (pa.list_(pa.float16()), [[np.float32(1.5)]], [[1.5]]),
         (
-            [[1], [None]],
-            pa.list_(pa.field("item", pa.int64(), nullable=False)),
-            r"\[None\]",
+            pa.struct([("item", pa.float16())]),
+            [{"item": np.float32(1.5)}],
+            [{"item": 1.5}],
+        ),
+        (pa.int64(), [True, False], [1, 0]),
+        (pa.int64(), ["13"], [13]),
+        (pa.string(), [b"ab"], ["ab"]),
+        (pa.binary(), ["ab"], [b"ab"]),
+        (
+            pa.timestamp("ns", "UTC"),
+            [pd.Timestamp("2026-01-02T03:04:05")],
+            [pd.Timestamp("2026-01-02T03:04:05Z")],
+        ),
+        (pa.struct([("item", pa.int64())]), [{"item": 1, "extra": 2}], [{"item": 1}]),
+        (
+            pa.struct([("item", pa.bool_())]),
+            [{"item": np.float32("nan")}],
+            [{"item": True}],
         ),
     ],
 )
-def test_declared_pandas_object_column_reports_first_inexact_value(
-    values: list[Any], arrow_type: pa.DataType, first_invalid: str
+def test_declared_pandas_object_columns_use_native_frame_conversion(
+    kind: pa.DataType, values: list[Any], expected: list[Any]
 ) -> None:
-    frame = pd.DataFrame({"payload": pd.Series(values, dtype=object)})
+    """Keep the schema casts that the native frame path already supported."""
+    frame = pd.DataFrame({"x": pd.Series(values, dtype=object)})
+    column = DataFrameSource(frame, schema=pa.schema([("x", kind)])).as_table()["x"]
+    assert column.to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "values"),
+    [
+        (pa.float16(), [np.float32("nan")]),
+        (pa.list_(pa.float16()), [[np.float32("nan")]]),
+        (pa.list_(pa.float16(), 1), [[np.float32("nan")]]),
+        (pa.struct([("item", pa.float16())]), [{"item": np.float32("nan")}]),
+    ],
+)
+def test_declared_float16_keeps_numpy_float32_nan(
+    kind: pa.DataType, values: list[Any]
+) -> None:
+    """The native conversion carries these NumPy NaNs through the schema cast."""
+    frame = pd.DataFrame({"x": pd.Series(values, dtype=object)})
+    column = DataFrameSource(frame, schema=pa.schema([("x", kind)])).as_table()["x"]
+    value = column[0].as_py()
+    if isinstance(value, list):
+        value = value[0]
+    elif isinstance(value, dict):
+        value = value["item"]
+    assert np.isnan(value)
+
+
+@pytest.mark.parametrize("with_schema", [False, True])
+def test_pandas_categorical_keeps_native_conversion(with_schema: bool) -> None:
+    frame = pd.DataFrame(
+        {"x": pd.Categorical([1, 2], categories=pd.Index([1, 2], dtype=object))}
+    )
+    schema = pa.schema([("x", pa.int64())]) if with_schema else None
+    column = DataFrameSource(frame, schema=schema).as_table()["x"]
+    assert column.type == pa.int64()
+    assert column.to_pylist() == [1, 2]
+
+
+def test_declared_polars_object_column_keeps_native_conversion() -> None:
+    frame = pl.DataFrame({"x": pl.Series([1, 2], dtype=pl.Object)})
+    source = DataFrameSource(frame, schema=pa.schema([("x", pa.string())]))
+    assert source.as_table()["x"].to_pylist() == ["1", "2"]
+
+
+def test_declared_pandas_string_categorical_cast_decodes_dictionary() -> None:
+    frame = pd.DataFrame({"x": pd.Categorical(["a", "b"])})
+    with pytest.raises(InputValidationError, match="dictionary-encoded columns"):
+        DataFrameSource(frame)
+    source = DataFrameSource(frame, schema=pa.schema([("x", pa.string())]))
+    assert source.as_table()["x"].to_pylist() == ["a", "b"]
+
+
+def test_declared_polars_object_custom_system_tag_is_refused() -> None:
+    frame = pl.DataFrame({"origin": pl.Series(["left", "right"], dtype=pl.Object)})
+    schema = pa.schema([pa.field("origin", pa.large_string(), nullable=False)])
     with pytest.raises(
-        InputValidationError, match=rf"'payload'.*{first_invalid}.*row 1"
+        InputValidationError, match=r"Custom system-tag column 'origin'"
     ):
-        DataFrameSource(frame, schema=pa.schema([("payload", arrow_type)]))
+        DataFrameSource(frame, schema=schema, system_tag_columns=["origin"])
