@@ -1,7 +1,7 @@
 """Schema validation for node upstream setters."""
 
 from orcapod.core.schema_read import SchemaWorkRequired, declared_schema_only
-from orcapod.core.streams.base import StreamBase
+from orcapod.core.streams.base import StreamBase, temporary_output_schema_memos
 from orcapod.errors import InputValidationError
 from orcapod.logical_types.user_class_identity import equivalent_hints
 from orcapod.protocols.core_protocols import StreamProtocol
@@ -17,7 +17,7 @@ def _available_schema(stream: StreamProtocol | None) -> _SchemaPair | None:
     if stream is None:
         return None
     try:
-        with declared_schema_only():
+        with declared_schema_only(), temporary_output_schema_memos():
             tag, data = stream.output_schema(columns=_SCHEMA_COLUMNS)
     except (SchemaWorkRequired, InputValidationError, TypeError, ValueError):
         return None

@@ -13,7 +13,7 @@ from orcapod.core.nodes import (
     OperatorJobNode,
     OperatorNode,
 )
-from orcapod.core.operators import Index, Join, MapData, MergeJoin
+from orcapod.core.operators import Index, Join, MapData, MergeJoin, SemiJoin
 from orcapod.core.sources import DictSource, PollingSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
@@ -594,6 +594,57 @@ def test_rewiring_below_cold_merge_join_does_not_read_arrow_rows(
     node.upstreams = (replacement,)
 
     assert node.upstreams[0] is replacement
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("refused", [False, True])
+def test_rewiring_probe_does_not_memoize_upstream_schema(
+    reverse: bool, refused: bool
+) -> None:
+    """An assignment cannot warm a schema prediction on an upstream Filter."""
+    left_data = [("id", 1), ("group", "a"), ("x", 4), ("y", 5)]
+    right_data = [("id", 1), ("group", "a"), ("q", 8), ("z", 9)]
+    tags = ["group", "id"] if reverse else ["id", "group"]
+    left = DictSource(
+        [dict(reversed(left_data) if reverse else left_data)],
+        tag_columns=tags,
+        tag_only_columns=True,
+        source_id="left",
+    )
+    right = DictSource(
+        [dict(reversed(right_data) if reverse else right_data)],
+        tag_columns=tags,
+        tag_only_columns=True,
+        source_id="right",
+    )
+    with PipelineJob(name="cold_schemas") as job:
+        semi = SemiJoin()(left, right, label="semi")
+        middle = semi.filter(id=1, label="middle")
+        _ = middle.filter(id=1, label="tail")
+
+    semi = job.nodes["semi"]
+    middle = job.nodes["middle"]
+    tail = job.nodes["tail"]
+    assert isinstance(semi, OperatorJobNode)
+    assert isinstance(middle, OperatorJobNode)
+    assert isinstance(tail, OperatorJobNode)
+    original = tail.upstreams
+    if refused:
+        with pytest.raises(ValueError, match="different schema"):
+            tail.upstreams = (right,)
+        assert tail.upstreams is original
+    else:
+        tail.upstreams = original
+
+    semi.upstreams = tuple(reversed(semi.upstreams))
+
+    assert set(semi.output_schema(columns=_SYSTEM_TAGS)[1]) == {"q", "z"}
+    assert set(middle.output_schema(columns=_SYSTEM_TAGS)[1]) == {"q", "z"}
+    with pytest.raises(ValueError, match="different schema"):
+        tail.upstreams = (left,)
+    assert tail.upstreams is original
+    tail.upstreams = (right,)
+    assert tail.upstreams[0] is right
 
 
 @pytest.mark.parametrize("swapped", [False, True])

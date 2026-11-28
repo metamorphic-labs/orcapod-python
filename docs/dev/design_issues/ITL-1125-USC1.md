@@ -13,7 +13,8 @@ A stale pipeline hash still names the table for the old schema.
 rows, running a zero-row derivation, polling, or computing a pipeline hash, the live
 setters compare the old and new input counts and multisets of declared schema pairs.
 They compare tag fields, including system tags, and data fields by name, type and
-nullability. Data meta fields and input order do not enter the comparison. A refusal
-preserves the wiring and the node's schema memo. Unavailable declarations and read-only
+nullability. Data meta fields and input order do not enter the comparison. The setters
+read existing schema predictions and keep any new predictions local to the check.
+A refusal preserves the wiring. Unavailable declarations and read-only
 blueprints retain the previous setter behavior, including function nodes' one-input
 requirement. Arrow widths that produce identical declarations are outside this check.

@@ -153,6 +153,21 @@ _ZERO_ROW_MEMO: ContextVar[dict[int, tuple[object, pa.Table | None]] | None] = (
 )
 """The zero-row tables derived during one outermost ``typed_zero_row_table`` call."""
 
+_OutputSchemaMemo = dict[ColumnConfig, tuple[Schema, Schema]]
+_TEMPORARY_SCHEMA_MEMOS: ContextVar[
+    dict[int, tuple[object, _OutputSchemaMemo]] | None
+] = ContextVar("_TEMPORARY_SCHEMA_MEMOS", default=None)
+
+
+@contextmanager
+def temporary_output_schema_memos() -> Iterator[None]:
+    """Keep newly predicted output schemas local to this inspection."""
+    token = _TEMPORARY_SCHEMA_MEMOS.set({})
+    try:
+        yield
+    finally:
+        _TEMPORARY_SCHEMA_MEMOS.reset(token)
+
 
 @contextmanager
 def shared_zero_row_memo() -> Iterator[None]:
@@ -1419,7 +1434,7 @@ class StreamBase(TraceableBase):
     # Predicted output schemas by normalized column config; see
     # ``_memoized_output_schema``. Set on first use, so a subclass that asks for its
     # schema before ``StreamBase.__init__`` runs still works.
-    _output_schema_memo: dict[ColumnConfig, tuple[Schema, Schema]] | None = None
+    _output_schema_memo: _OutputSchemaMemo | None = None
 
     def _memoized_output_schema(
         self,
@@ -1455,9 +1470,17 @@ class StreamBase(TraceableBase):
             hash(config)
         except TypeError:
             return predict()
-        if self._output_schema_memo is None:
-            self._output_schema_memo = {}
-        memo = self._output_schema_memo
+        temporary = _TEMPORARY_SCHEMA_MEMOS.get()
+        if temporary is None:
+            if self._output_schema_memo is None:
+                self._output_schema_memo = {}
+            memo = self._output_schema_memo
+        else:
+            persistent = self._output_schema_memo
+            if persistent is not None and config in persistent:
+                return persistent[config]
+            # Keep the stream alive for this read and key it without hashing it.
+            memo = temporary.setdefault(id(self), (self, {}))[1]
         if config not in memo:
             memo[config] = predict()
         return memo[config]
