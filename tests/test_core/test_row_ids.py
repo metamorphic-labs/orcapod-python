@@ -11,6 +11,7 @@ data columns in two orders, each with its own source-info token.
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from typing import Any, cast
 
 import pyarrow as pa
@@ -22,6 +23,7 @@ from orcapod.core.data_function import output_source_info
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.datagrams.tag_data import EmptyData
 from orcapod.system_constants import constants
+from orcapod.types import SourceInfoValue
 from orcapod.utils import arrow_utils
 
 HASHER = get_default_context().arrow_hasher
@@ -247,6 +249,34 @@ class TestInstanceId:
         assert row_ids.instance_id(
             HASHER, _tag(), _data(tokens=other)
         ) != row_ids.instance_id(HASHER, _tag(), _data())
+
+    def test_instance_id_guidance_accounts_for_arrow_list_kind(self) -> None:
+        """Keep the documented equivalence in step with the instance ID preimage."""
+        values = pa.table({"x": [[1, 2]]})
+        token: list[SourceInfoValue] = ["a", "b"]
+        inferred = Data(values, source_info={"x": token})
+        fixed = Data(
+            values.append_column(
+                "_source_x", pa.array([token], type=pa.list_(pa.large_string(), 2))
+            )
+        )
+        assert inferred.source_info() == fixed.source_info()
+        tag = _tag()
+        assert row_ids.entry_id(HASHER, tag, inferred) == row_ids.entry_id(
+            HASHER, tag, fixed
+        )
+        assert row_ids.instance_id(HASHER, tag, inferred) != row_ids.instance_id(
+            HASHER, tag, fixed
+        )
+
+        root = Path(__file__).resolve().parents[2]
+        for guide in ("CLAUDE.md", ".zed/rules"):
+            text = (root / guide).read_text()
+            guidance = text.split("- The instance id reads a row's tokens", 1)[1].split(
+                "\n- A trace resolves", 1
+            )[0]
+            assert "fixed-size list" in guidance, guide
+            assert "large list" in guidance, guide
 
     def test_it_differs_from_the_entry_id(self) -> None:
         tag, data = _tag(), _data()

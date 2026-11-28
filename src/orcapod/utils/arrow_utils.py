@@ -1054,7 +1054,10 @@ def _source_info_arrow_type_and_depth_known(
 
 
 def source_info_field(name: str, kind: "pa.DataType") -> "pa.Field[Any]":
-    """Declare a source-info field, whose token can always be absent.
+    """Declare a nullable Arrow field for a source-info token.
+
+    Stream construction separately validates token values. Only string leaves
+    may be null. Every list layer of a list-valued token must be present.
 
     Args:
         name: The prefixed column name.
@@ -1808,135 +1811,12 @@ def _system_tag_position_groups(
     return groups
 
 
-def _tied_custom_system_tags(
-    names: Collection[str],
-    tied_positions: Sequence[Sequence[int]],
-) -> list[dict[int, list[str]]]:
-    """Group whole system-tag declarations for ties that include a custom tag."""
-    by_position: dict[int, list[str]] = {
-        position: [] for group in tied_positions for position in group
-    }
-    custom: set[int] = set()
-    ids = {constants.SYSTEM_TAG_SOURCE_ID_PREFIX, constants.SYSTEM_TAG_RECORD_ID_PREFIX}
-    for name in names:
-        if not name.startswith(constants.SYSTEM_TAG_PREFIX):
-            continue
-        parsed = _parse_system_tag_column(name)
-        if parsed is None:
-            continue
-        kind, _, suffix = parsed
-        position = int(suffix)
-        if position in by_position:
-            by_position[position].append(name)
-            if f"{constants.SYSTEM_TAG_PREFIX}{kind}" not in ids:
-                custom.add(position)
-    return [
-        {position: by_position[position] for position in group}
-        for group in tied_positions
-        if custom.intersection(group)
-    ]
-
-
-def _sort_equally_declared_system_tags(tables: list["pa.Table"]) -> list["pa.Table"]:
-    """Put matched rows in a common order, keeping each operand's arrays together."""
-    if len(tables) < 2 or not tables[0].num_rows or not tables[0].num_columns:
-        return tables
-    row_count = tables[0].num_rows
-    stacked = pa.concat_tables(tables)
-    rows_by_position: list[list[int]] = [[] for _ in tables]
-    for row in range(row_count):
-        indices = range(row, stacked.num_rows, row_count)
-        # Arrow serialization orders arbitrary Arrow values, including nulls and
-        # temporal values below Python's precision. Take copies a single row out
-        # of its surrounding buffers before serialization.
-        ranked = sorted(
-            indices,
-            key=lambda i: (
-                stacked.take(pa.array([i], type=pa.int64()))
-                .to_batches()[0]
-                .serialize()
-                .to_pybytes()
-            ),
-        )
-        for position, index in enumerate(ranked):
-            rows_by_position[position].append(index)
-    return [stacked.take(pa.array(rows, type=pa.int64())) for rows in rows_by_position]
-
-
-def has_tied_custom_system_tags(
-    names: Collection[str], tied_positions: Sequence[Sequence[int]]
-) -> bool:
-    """Whether tied Join operands include a custom system tag."""
-    return bool(_tied_custom_system_tags(names, tied_positions))
-
-
-def sort_tied_custom_system_tags(
-    table: "pa.Table", tied_positions: Sequence[Sequence[int]]
-) -> "pa.Table":
-    """Assign tied operands with custom tags to canonical positions.
-
-    Order whole system-tag declarations first. Only between operands with the
-    same declaration, order each matched row's values as a bundle. In either
-    case every field and value stays with its operand's other system tags.
-    """
-    groups = _tied_custom_system_tags(table.column_names, tied_positions)
-    if not groups:
-        return table
-    replacements: dict[str, tuple[pa.Field[Any], pa.ChunkedArray[Any]]] = {}
-    for positions in groups:
-        by_layout: dict[bytes, list[tuple[list[str], pa.Table]]] = defaultdict(list)
-        for names in positions.values():
-            names = sorted(names)
-            bundle = table.select(names).rename_columns(
-                [name.rsplit(constants.BLOCK_SEPARATOR, 1)[0] for name in names]
-            )
-            # Serialize the declaration, including all nested flags and metadata,
-            # with system tags laid out by name.
-            signature = bundle.schema.remove_metadata().serialize().to_pybytes()
-            by_layout[signature].append((names, bundle))
-        target_positions = iter(sorted(positions))
-        for signature in sorted(by_layout):
-            inputs = by_layout[signature]
-            ordered = _sort_equally_declared_system_tags(
-                [bundle for _, bundle in inputs]
-            )
-            for (names, _), bundle in zip(inputs, ordered, strict=True):
-                target = next(target_positions)
-                for name, field, array in zip(
-                    names, bundle.schema, bundle.columns, strict=True
-                ):
-                    prefix = name.rsplit(constants.FIELD_SEPARATOR, 1)[0]
-                    replacements[name] = (field.with_name(f"{prefix}:{target}"), array)
-    columns = [
-        replacements.get(field.name, (field, column))
-        for field, column in zip(table.schema, table.columns, strict=True)
-    ]
-    return pa.Table.from_arrays(
-        [column for _, column in columns],
-        schema=pa.schema(
-            [field for field, _ in columns],
-            metadata=cast(
-                "dict[bytes | str, bytes | str] | None", table.schema.metadata
-            ),
-        ),
-    )
-
-
 def sorted_system_tag_nullability(
     nullable_by_name: Mapping[str, bool],
-    tied_positions: Sequence[Sequence[int]] = (),
 ) -> dict[str, bool]:
-    """Return nullability for the source/record fields rebuilt by a tied sort."""
-    custom_tags = {
-        name
-        for group in _tied_custom_system_tags(nullable_by_name.keys(), tied_positions)
-        for bundle in group.values()
-        for name in bundle
-    }
-    nullable: dict[str, bool] = {}
-    for positions in _system_tag_position_groups(
-        nullable_by_name.keys() - custom_tags
-    ).values():
+    """Give each movable system-tag field the nullability of all its inputs."""
+    nullable = dict(nullable_by_name)
+    for positions in _system_tag_position_groups(nullable).values():
         if len(positions) <= 1:
             continue
         for prefix in (
@@ -1952,14 +1832,7 @@ def sorted_system_tag_nullability(
     return nullable
 
 
-def sorted_system_tag_field(field: "pa.Field[Any]", nullable: bool) -> "pa.Field[Any]":
-    """Declare a tied field without metadata from any one operand."""
-    return field.with_nullable(nullable).remove_metadata()
-
-
-def sort_system_tag_values(
-    table: "pa.Table", *, tied_positions: Sequence[Sequence[int]] = ()
-) -> "pa.Table":
+def sort_system_tag_values(table: "pa.Table") -> "pa.Table":
     """Sort paired system tag values for columns that share the same provenance path.
 
     System tag columns come in (source_id, record_id) pairs. Columns that differ
@@ -1982,12 +1855,10 @@ def sort_system_tag_values(
     if not sys_tag_cols:
         return table
 
+    groups = _system_tag_position_groups(sys_tag_cols)
     nullable = sorted_system_tag_nullability(
-        {name: table.schema.field(name).nullable for name in sys_tag_cols},
-        tied_positions,
+        {name: table.schema.field(name).nullable for name in sys_tag_cols}
     )
-    groups = _system_tag_position_groups(nullable.keys())
-    table = sort_tied_custom_system_tags(table, tied_positions)
 
     source_id_field = constants.SYSTEM_TAG_SOURCE_ID_PREFIX[
         len(constants.SYSTEM_TAG_PREFIX) :
@@ -2037,9 +1908,7 @@ def sort_system_tag_values(
                 (sid_values[pos_idx][row_idx], rid_values[pos_idx][row_idx])
                 for pos_idx in range(n_positions)
             ]
-            row_tuples.sort(
-                key=lambda pair: (pair[0] is None, pair[0], pair[1] is None, pair[1])
-            )
+            row_tuples.sort()
             for pos_idx, (sid_val, rid_val) in enumerate(row_tuples):
                 sorted_sid[pos_idx].append(sid_val)
                 sorted_rid[pos_idx].append(rid_val)
@@ -2052,8 +1921,8 @@ def sort_system_tag_values(
             ):
                 if name is not None:
                     index = table.schema.get_field_index(name)
-                    field = sorted_system_tag_field(
-                        table.schema.field(index), nullable[name]
+                    field = pa.field(
+                        name, table.schema.field(index).type, nullable=nullable[name]
                     )
                     table = table.set_column(
                         index, field, pa.array(values, type=field.type)

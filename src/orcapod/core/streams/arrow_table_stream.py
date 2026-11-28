@@ -519,6 +519,10 @@ class ArrowTableStream(StreamBase):
         """
         self._cached_elements = None
 
+    def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:
+        """Build this stream's tags in table order."""
+        return Tag.rows_of(table, self.data_context)
+
     def iter_data(self) -> Iterator[tuple[TagProtocol, Data]]:
         """Iterates over the rows of the stream as ``(Tag, Data)`` pairs.
 
@@ -551,11 +555,7 @@ class ArrowTableStream(StreamBase):
             # The table is prepared once for all of its rows (ITL-1348): building
             # ``Tag(row)`` and ``Data(row)`` from one-row slices normalized every row
             # three times and split its columns again.
-            tags = (
-                Tag.rows_of(rows.select(tag_columns), self.data_context)
-                if tag_columns
-                else None
-            )
+            tags = self._iter_tags(rows.select(tag_columns)) if tag_columns else None
             for data in Data.rows_of(rows.select(data_columns), self.data_context):
                 # A fresh empty tag per row, so rows never share one object.
                 tag = next(tags) if tags is not None else Tag({})
