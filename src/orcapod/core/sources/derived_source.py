@@ -19,10 +19,11 @@ from orcapod.core.sources.provisional import warn_provisional_source
 from orcapod.core.sources.reload import same_rows
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
-    require_supported_nullable_types,
-    source_stream,
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_supported_nullable_types,
+    source_stream,
+    validate_source_table,
 )
 from orcapod.core.streams.view import (
     ViewStatus,
@@ -863,9 +864,8 @@ class DerivedSource(RootSource):
         """Return this source's stream over the origin rows ``table``."""
         if self._tags_as_data is not None:
             return self._derive_from(table, self._tags_as_data)
-        require_supported_nullable_types(table.schema)
         return source_stream(
-            table,
+            validate_source_table(table),
             self.data_context.type_converter,
             tag_columns=self._origin.keys()[0],
             data_tags=self._data_tags(),
