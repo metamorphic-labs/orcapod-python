@@ -29,7 +29,7 @@ from orcapod.hashing.semantic_hashing.builtin_handlers import (
     default_value_refused,
     hash_default_value,
 )
-from orcapod.core.result_cache import ResultCache
+from orcapod.core.result_cache import OUTPUT_KEYS_COLUMN, ResultCache
 from orcapod.errors import (
     NoOutputsDeclaredError,
     OutputContainerTypeError,
@@ -724,14 +724,7 @@ PYTHON_FUNCTION = DataFunctionTypeDeclaration(
             "the git commit of the function's file or working directory, with "
             + "-dirty, -untracked and -<source> suffixes; unknown outside git",
         ),
-        StoredColumn(
-            "output_keys",
-            list[str],
-            "large_list<item: large_string>",
-            False,
-            "the output names in declared order, recorded for a later opt-in check. "
-            + "Nothing compares this column today",
-        ),
+        OUTPUT_KEYS_COLUMN,
     ),
     execution=(
         StoredColumn(

@@ -106,7 +106,7 @@ Each result row holds these columns about the function (`__pf_var_` prefix):
 | `function_signature_hash` | `bytes` | `large_binary` | yes | the hash of the function's declared interface |
 | `function_content_hash` | `bytes \| None` | `large_binary` | yes | the hash of the function as written (a lambda: its enclosing lines); absent when its source cannot be read (a plain REPL, `python -c`, `exec`) or, for a function other than a lambda, does not start at a `def` statement |
 | `git_hash` | `str` | `large_string` | yes | the git commit of the function's file or working directory, with `-dirty`, `-untracked` and `-<source>` suffixes; `unknown` outside git |
-| `output_keys` | `list[str]` | `large_list<item: large_string>` | no | the output names in declared order, recorded for a later opt-in check. Nothing compares this column today |
+| `output_keys` | `list[str] \| None` | `large_list<item: large_string>` | yes | the output names in declared order on every new row. Null means the row predates this column. Nothing compares this column today |
 
 and these about how it was computed (`__pf_exec_` prefix):
 
@@ -126,6 +126,9 @@ The two hashes, each stored as `<label>:` followed by its digest:
 
 Results are reused by the function's identity (its uri) and the input data hash alone;
 these columns record what produced each row and are not compared on a cache hit.
+Metadata reads supply a null `__pf_var_output_keys` for older prerelease results, including
+when the table was written entirely before that column existed. Use a new result table with
+the current schema when adding results to a prerelease store that lacks the column.
 
 ## The common columns, `rdb_v1`
 

@@ -51,7 +51,8 @@ from orcapod.core.data_tags import (
 from orcapod.channels import Channel, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
 from orcapod.core.cached_function_pod import CachedFunctionPod
-from orcapod.core.data_function import declaration_for
+from orcapod.core.data_function import PYTHON_FUNCTION, declaration_for
+from orcapod.core.result_cache import with_recorded_output_keys
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -3639,6 +3640,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 path, record_id_column=constants.DATA_RECORD_ID
             )
             if stored is not None:
+                if path[-3:-2] == (PYTHON_FUNCTION.type_id,):
+                    stored = with_recorded_output_keys(stored)
                 found.append(keep_rows_of_data_context(stored, context_key))
         result_table = (
             None
@@ -3728,13 +3731,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # ------------------------------------------------------------------
         # Persistent join
         # ------------------------------------------------------------------
+        record_path = self._cached_function_pod.record_path
+        has_output_keys = record_path[-3:-2] == (PYTHON_FUNCTION.type_id,)
         results_schema = None
         results: pa.Table | None = None
         eph_results: pa.Table | None = None
         persistent_df = pl.DataFrame()
         if persistent_taginfo_df.height > 0:
             results = self._cached_function_pod.result_database.get_all_records(
-                self._cached_function_pod.record_path,
+                record_path,
                 record_id_column=constants.DATA_RECORD_ID,
             )
             if results is not None:
@@ -3744,6 +3749,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 results = keep_rows_of_data_context(results, context_key).drop(
                     [constants.DATA_CONTEXT_COL]
                 )
+                if has_output_keys:
+                    results = with_recorded_output_keys(results)
                 results_schema = results.schema
                 persistent_df = persistent_taginfo_df.join(
                     _row_frame(results, (constants.DATA_RECORD_ID,), _RESULT_ROW),
@@ -3772,6 +3779,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 eph_results = keep_rows_of_data_context(eph_results, context_key).drop(
                     [constants.DATA_CONTEXT_COL]
                 )
+                if has_output_keys:
+                    eph_results = with_recorded_output_keys(eph_results)
                 if results_schema is None:
                     results_schema = eph_results.schema
                 eph_frame = _row_frame(

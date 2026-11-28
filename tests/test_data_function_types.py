@@ -49,6 +49,7 @@ from orcapod.system_constants import (
     RESULT_DB_SCHEMA_VERSION,
     constants,
 )
+from orcapod.types import NodeConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "data_function_types.py"
@@ -253,7 +254,7 @@ def test_a_job_writes_its_result_and_pipeline_tables_at_the_declared_paths(
     assert stored is not None
     field = stored.schema.field(OUTPUT_KEYS)
     assert field.type == pa.large_list(pa.large_string())
-    assert not field.nullable
+    assert field.nullable
     assert stored[OUTPUT_KEYS].to_pylist() == [keys, keys]
 
     records = job.nodes["fn"].get_all_records()
@@ -277,7 +278,7 @@ def test_a_job_writes_its_result_and_pipeline_tables_at_the_declared_paths(
 def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
     orchestrator: type, tmp_path: Path
 ) -> None:
-    """A prerelease result table is read as stored, with no output order metadata."""
+    """A prerelease result table supplies null output order metadata on read."""
     pod = FunctionPod.from_fn(two, output_keys=["product", "label"])
 
     def build_job(database: InMemoryArrowDatabase) -> PipelineJob:
@@ -304,8 +305,18 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
     loaded = PipelineJob.load(path, database=old_database)
     records = loaded.nodes["fn"].get_all_records(columns={"meta": True})
     assert records is not None
-    assert OUTPUT_KEYS not in records.column_names
+    assert records.schema.field(OUTPUT_KEYS) == pa.field(
+        OUTPUT_KEYS, pa.large_list(pa.large_string())
+    )
+    assert records[OUTPUT_KEYS].to_pylist() == [None, None]
     assert sorted((r["product"], r["label"]) for r in records.to_pylist()) == [
+        (12, "3-4"),
+        (30, "5-6"),
+    ]
+    derived = loaded.nodes["fn"].as_source().as_table(all_info=True)
+    assert sorted(
+        zip(derived["product"].to_pylist(), derived["label"].to_pylist())
+    ) == [
         (12, "3-4"),
         (30, "5-6"),
     ]
@@ -313,6 +324,124 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
     replay = build_job(old_database)
     counts = replay.run(orchestrator=orchestrator()).nodes["fn"]
     assert (counts.computed, counts.reused) == (0, 2)
+
+
+@pytest.mark.parametrize(
+    "orchestrator",
+    [SyncPipelineOrchestrator, AsyncPipelineOrchestrator],
+    ids=["sync", "async"],
+)
+def test_a_job_joins_legacy_ephemeral_results_with_current_results(
+    orchestrator: type, tmp_path: Path
+) -> None:
+    """Join two runs of a job after writing the first with the legacy schema."""
+    keys = ["product", "label"]
+    pod = function_pod(output_keys=keys)(two).pod
+    database = DeltaTableDatabase(tmp_path / "job")
+    original = DeltaTableDatabase(tmp_path / "original")
+    legacy = DeltaTableDatabase(tmp_path / "legacy")
+
+    def run_job(
+        key: str, x: int, ephemeral: DeltaTableDatabase, *, write_ephemeral: bool
+    ) -> PipelineJob:
+        job = PipelineJob(name="mix", database=database)
+        with job:
+            pod(
+                DictSource(
+                    [{"k": key, "j": x, "x": x, "y": 4}],
+                    tag_columns=["k", "j"],
+                    tag_only_columns=True,
+                    source_id="pairs",
+                    record_id_columns=["k", "j"],
+                ),
+                label="fn",
+            )
+        job.set_ephemeral_database(ephemeral)
+        if write_ephemeral:
+            job.apply_node_config(NodeConfig(is_result_ephemeral=True))
+        assert job.run(orchestrator=orchestrator()).ok
+        return job
+
+    run_job("old", 3, original, write_ephemeral=True)
+    [path] = original.list_table_paths()
+    prior = original.get_all_records(path, record_id_column=RECORD_ID)
+    assert prior is not None
+    legacy.add_records(
+        path, prior.drop_columns([OUTPUT_KEYS]), record_id_column=RECORD_ID
+    )
+    legacy.flush()
+
+    job = run_job("new", 5, legacy, write_ephemeral=False)
+    node = job.nodes["fn"]
+    expected = [("new", 20, "5-4"), ("old", 12, "3-4")]
+    for table in (node.get_all_records(), node.as_source().as_table(all_info=True)):
+        assert table is not None
+        assert sorted(
+            (r["k"], r["product"], r["label"]) for r in table.to_pylist()
+        ) == (expected)
+    records = node.get_all_records(columns={"meta": True})
+    assert records is not None
+    assert records.schema.field(OUTPUT_KEYS) == pa.field(
+        OUTPUT_KEYS, pa.large_list(pa.large_string())
+    )
+    assert dict(zip(records["k"].to_pylist(), records[OUTPUT_KEYS].to_pylist())) == {
+        "new": keys,
+        "old": None,
+    }
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("mixed", [False, True], ids=["legacy", "mixed"])
+def test_cached_data_function_reads_legacy_and_current_rows(
+    mode: str, mixed: bool, tmp_path: Path
+) -> None:
+    """Read an old table or a table with both kinds of rows through the cache."""
+    keys = ["product", "label"]
+    function = PythonDataFunction(two, output_keys=keys)
+    original = InMemoryArrowDatabase()
+    producer = CachedDataFunction(
+        function,  # pyright: ignore[reportArgumentType]  # PythonDataFunction matches the protocol at runtime.
+        result_database=original,
+    )
+    inputs = [Data({"x": x, "y": 4}) for x in (3, 5)]
+    for data in inputs:
+        producer.call(data)
+    table = original.get_all_records(producer.record_path, record_id_column=RECORD_ID)
+    assert table is not None
+    table = table.sort_by("product")
+    legacy = table.slice(0, 1).drop_columns([OUTPUT_KEYS])
+    stored = (
+        pa.concat_tables([table.slice(1), legacy], promote_options="default")
+        if mixed
+        else legacy
+    )
+    database = DeltaTableDatabase(tmp_path / "results")
+    database.add_records(producer.record_path, stored, record_id_column=RECORD_ID)
+    database.flush()
+    cached = CachedDataFunction(
+        function,  # pyright: ignore[reportArgumentType]  # PythonDataFunction matches the protocol at runtime.
+        result_database=database,
+    )
+    expected = [(12, "3-4", None), (20, "5-4", keys)] if mixed else [(12, "3-4", None)]
+    records = cached.get_all_cached_outputs()
+    assert records is not None
+    assert records.schema.field(OUTPUT_KEYS) == pa.field(
+        OUTPUT_KEYS, pa.large_list(pa.large_string())
+    )
+    assert (
+        sorted((r["product"], r["label"], r[OUTPUT_KEYS]) for r in records.to_pylist())
+        == expected
+    )
+    for data, row in zip(inputs, expected):
+        result = (
+            asyncio.run(cached.async_call(data))
+            if mode == "async"
+            else cached.call(data)
+        )
+        assert result is not None
+        values = result.as_table(columns={"meta": True}).to_pylist()[0]
+        assert (values["product"], values["label"], values[OUTPUT_KEYS]) == row
+        assert values[cached.RESULT_COMPUTED_FLAG] is False
 
 
 # ---------------------------------------------------------------------------

@@ -167,7 +167,7 @@ Some important columns:
 | Column | Meaning |
 |---|---|
 | `__pf_var_function_name` | The function that produced the result |
-| `__pf_var_output_keys` | The output names in the order the function declared them |
+| `__pf_var_output_keys` | The output names in the order the function declared them, or null for a result written before this column existed |
 | `__pod_ts` | When the result was computed |
 | `__pf_exec_python_version` | The Python version it ran under |
 | `__pf_var_git_hash` | The git commit of the code, when run inside a git repository |
