@@ -571,6 +571,8 @@ class CachedSource(RootSource):
         Raises:
             CachedSourceChangedRowError: Naming the source id, the first changed
                 record ids and how many rows changed. Nothing was written.
+            InputValidationError: If a delivered custom tag reuses the cache's
+                generated record-id column.
         """
         records = self._read_cache_table()
         if records is None:
@@ -601,6 +603,19 @@ class CachedSource(RootSource):
             }
         )
         if not changed:
+            if (
+                live_with_hash.num_rows
+                and id_column != stored_id_column
+                and stored_id_column in live_with_hash.column_names
+            ):
+                # Storage matches fields by name. The append would put a custom
+                # value into the column used to validate stored record IDs.
+                raise InputValidationError(
+                    f"CachedSource over {self.source_id!r}: the cache at "
+                    f"{'/'.join(self.cache_path)!r} stores generated record IDs in "
+                    f"{stored_id_column!r}, which this delivery uses for custom provenance. "
+                    "Nothing was written. Use a new cache path or database for this source."
+                )
             return
         named = ", ".join(changed[:_CHANGED_ROWS_NAMED])
         more = len(changed) - _CHANGED_ROWS_NAMED

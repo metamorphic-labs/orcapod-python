@@ -19,7 +19,7 @@ import pytest
 from orcapod import PipelineJob, function_pod
 from orcapod.config import HashingConfig, OrcapodConfig
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
-from orcapod.errors import CachedSourceChangedRowError
+from orcapod.errors import CachedSourceChangedRowError, InputValidationError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.sources import ArrowTableSource, CachedSource
 from tests.test_core.sources.cache_versions import write_outside_the_rule
@@ -247,6 +247,40 @@ def test_a_delta_delivery_cannot_alias_the_stored_record_id_as_custom(
     for read in ("head", "get_all_records"):
         with pytest.raises(CachedSourceChangedRowError, match="1 record id"):
             READS[read](reader)
+
+
+@pytest.mark.parametrize("allow_schema_evolution", [False, True])
+@pytest.mark.parametrize(
+    "reuse_existing_id", [True, False], ids=["same-id", "other-ids"]
+)
+def test_a_delta_append_cannot_store_custom_provenance_as_generated_record_ids(
+    tmp_path: Path, allow_schema_evolution: bool, reuse_existing_id: bool
+) -> None:
+    cache = DeltaTableDatabase(tmp_path, allow_schema_evolution=allow_schema_evolution)
+    path = ("fixed",)
+    seed = _source(ROWS[:1]).cached(cache, cache_path=path)
+    expected = seed.as_table()
+    before = _stored(seed, cache)
+
+    legacy_rows = ROWS[:1] if reuse_existing_id else [ROWS[2], ("s3", 1, 0.0, 0)]
+    value = ROWS[1]
+    for legacy in legacy_rows:
+        original_tags = _source([legacy]).as_table(columns={"system_tags": True})
+        custom = {
+            name.removeprefix("_tag_"): original_tags[name][0].as_py()
+            for name in original_tags.column_names
+            if name.startswith("_tag_")
+        }
+        delivery = _source([value], custom=custom).cached(cache, cache_path=path)
+
+        with pytest.raises(InputValidationError, match="custom provenance"):
+            delivery.as_table()
+
+        assert _stored(seed, cache) == before
+        value = _changed([value], (value[0], value[1]))[0]
+
+    fresh = _source(ROWS[:1]).cached(cache, cache_path=path)
+    assert fresh.get_all_records().select(expected.column_names) == expected
 
 
 @pytest.mark.parametrize("arrangement", list(ARRANGEMENTS))
