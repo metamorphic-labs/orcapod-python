@@ -1146,7 +1146,12 @@ def _polars_source_table(data: Any, *, polling: bool) -> pa.Table:
 
 
 @pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])
-def test_portable_native_list_of_pairs_keeps_its_rows(polling: bool) -> None:
+@pytest.mark.parametrize(
+    "nested_mapping", [False, True], ids=["table", "nested-mapping"]
+)
+def test_portable_native_list_of_pairs_keeps_its_rows(
+    polling: bool, nested_mapping: bool
+) -> None:
     written = subprocess.check_output(
         [
             sys.executable,
@@ -1177,9 +1182,56 @@ with pa.ipc.new_file(sys.stdout.buffer, table.schema) as writer:
     metadata = table.schema.field("k").metadata
     assert metadata is not None
     assert bytes(metadata[b"ARROW:extension:name"]).startswith(b"list[")
-    result = _polars_source_table(table, polling=polling)
-    assert result["k"].type == table["k"].type
-    assert result["k"].to_pylist() == [[{"key": 0.5, "value": 1}]]
+    pairs = [{"key": 0.5, "value": 1}]
+    if nested_mapping:
+        struct = pa.StructArray.from_arrays(
+            [table["k"].combine_chunks()], fields=[table.schema.field("k")]
+        )
+        data = {"id": [1], "outer": {"nested": struct, "other": [2]}}
+        result = _polars_source_table(data, polling=polling)
+        assert result["outer"].to_pylist() == [{"nested": {"k": pairs}, "other": 2}]
+    else:
+        result = _polars_source_table(table, polling=polling)
+        assert result["k"].type == table["k"].type
+        assert result["k"].to_pylist() == [pairs]
+
+
+@pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])
+@pytest.mark.parametrize("width", NARROW, ids=str)
+@pytest.mark.parametrize(
+    "shape", ["array", "pandas", "set-in-struct", "set-in-list", "map-in-struct"]
+)
+def test_nested_mapping_checks_arrow_declarations(
+    polling: bool, width: pa.DataType, shape: str
+) -> None:
+    set_field = _set_storage_field(width)
+    set_storage = pa.array([[0.5]], type=set_field.type)
+    diagnostic = "set element type"
+    if shape == "set-in-struct":
+        column = pa.StructArray.from_arrays([set_storage], fields=[set_field])
+    elif shape == "set-in-list":
+        column = pa.LargeListArray.from_arrays(
+            pa.array([0, 1], type=pa.int64()),
+            set_storage,
+            type=pa.large_list(set_field),
+        )
+    elif shape == "map-in-struct":
+        mapping = pa.array([[(0.5, 1)]], type=pa.map_(width, pa.int64()))
+        column = pa.StructArray.from_arrays([mapping], names=["mapping"])
+        diagnostic = "dict key type"
+    else:
+        extension = _live_set(width)
+        array = pa.ExtensionArray.from_storage(extension, set_storage)
+        column = (
+            pd.Series(array, dtype=pd.ArrowDtype(extension))
+            if shape == "pandas"
+            else array
+        )
+    data = {"id": [1], "outer": {"column": column}}
+    with pytest.raises(
+        NarrowFloatKeyError, match=f"column 'outer'.*{diagnostic} {width}"
+    ):
+        _polars_source_table(data, polling=polling)
 
 
 @pytest.mark.parametrize("polling", [False, True], ids=["dataframe", "polling"])

@@ -26,8 +26,9 @@ saved source declaration is restored. The converter checks explicit Arrow declar
 before converting Python rows, and checks Python set types even without a logical type
 registry. The Polars-backed sources keep the incoming Arrow declarations for the schema check
 when importing arrays or streams, including Arrow-backed pandas columns passed in
-mappings, sequences and iterators. The check uses those declarations and inferred
-Arrow fields before building the stream. The input data follows its usual conversion path.
+column mappings at any depth, sequences and iterators. The check uses those declarations
+and inferred Arrow fields before building the stream. The input data follows its usual
+conversion path.
 The saved-source resolver keeps input types when the rebuilt source matches its saved
 pipeline hash. A narrow key in a changed input schema raises a declaration error during
 job load. Saved pipeline input slots record

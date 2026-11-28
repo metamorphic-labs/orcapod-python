@@ -64,6 +64,7 @@ from orcapod.utils.schema_utils import (
 if TYPE_CHECKING:
     from polars._typing import FrameInitTypes
 
+    from orcapod.core.sources.polars_input import PolarsInputSchema
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
     from orcapod.types import Schema
@@ -892,7 +893,7 @@ class PollingSource(RootSource, Generic[T]):
         return self._build_stream_from_df(df, input_schema)
 
     def _build_stream_from_df(
-        self, df: pl.DataFrame, input_schema: pa.Schema | None
+        self, df: pl.DataFrame, input_schema: PolarsInputSchema
     ) -> ArrowTableStream | None:
         """Build an ``ArrowTableStream`` from a Polars DataFrame.
 
