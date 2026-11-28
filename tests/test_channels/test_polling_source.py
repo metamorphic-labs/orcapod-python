@@ -1858,6 +1858,54 @@ def test_polling_chain_reads_do_not_call_user_code(
         assert stream._chain_content_hash()
 
 
+def test_join_name_and_node_hashes_use_warm_polling_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cold Join refuses legacy symmetry, but job binding warms the digest."""
+    from orcapod import PipelineJob, SourceNode
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.operators import Join
+    from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.sources import DictSource
+
+    impl = FakeDynamicSource(
+        batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
+    )
+    source = PollingSource(
+        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+    )
+    left = DictSource(
+        [{"id": 1, "v": 10}], tag_columns="id", tag_only_columns=True, source_id="left"
+    )
+    right = DictSource(
+        [{"id": 1, "w": 20}], tag_columns="id", tag_only_columns=True, source_id="right"
+    )
+    direct = Join()(source, right)
+    assert isinstance(direct, StreamProtocol)
+    job = PipelineJob(name="polling_join", database=InMemoryArrowDatabase())
+    with job:
+        _ = Join()(
+            SourceNode.from_stream(left), SourceNode.from_stream(right), label="joined"
+        )
+
+    def unexpected_callback(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a new identity read called the polling implementation")
+
+    with monkeypatch.context() as guard:
+        for method in ("identity", "schema", "poll", "fetch"):
+            guard.setattr(impl, method, unexpected_callback)
+        for accessor in (direct.name_chain, direct.node_hash):
+            with pytest.raises(ValueError, match="undefined.*polling.*identity"):
+                _ = accessor()
+
+    job.bind(sources={"left": source})
+    for method in ("identity", "schema", "poll", "fetch"):
+        monkeypatch.setattr(impl, method, unexpected_callback)
+    assert direct.name_chain() and direct.node_hash()
+    joined = job.nodes["joined"]
+    assert joined.name_chain() and joined.node_hash()
+
+
 @pytest.mark.parametrize(
     ("nested", "warm_inner"), [(False, False), (True, False), (True, True)]
 )

@@ -51,15 +51,33 @@ class IdentityChainProtocol(Protocol):
         ...
 
     def name_chain(self) -> ContentHash:
-        """Return the chain of source-slot names."""
+        """Return the chain of source-slot names.
+
+        Raises:
+            ValueError: If legacy symmetry needs an unavailable input digest,
+                such as for a Join over a cold polling source in step 1.
+        """
         ...
 
     def _chain_content_hash(self) -> ContentHash:
-        """Combine structure and sources, raising for unbound slots."""
+        """Combine structure and sources.
+
+        Raises:
+            UnboundSourceError: If any contributing source slot is unbound.
+            ValueError: If a commutative group dropped content-equal inputs
+                (ITL-1590), such as a Join given the same stream twice.
+        """
         ...
 
     def node_hash(self) -> ContentHash:
-        """Combine structure and slot names, independently of binding."""
+        """Combine structure and slot names.
+
+        Raises:
+            ValueError: If a commutative group dropped content-equal inputs
+                (ITL-1590), which can also occur in an unbound pipeline, or
+                legacy symmetry needs an unavailable input digest, such as for
+                a Join over a cold polling source in step 1.
+        """
         ...
 
     def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:

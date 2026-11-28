@@ -419,6 +419,11 @@ class IdentityChainsMixin(ABC):
         return None, None
 
     def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
+        """Look up or publish chains for a walk holding the identity lock.
+
+        A full memo can satisfy a name-only walk. A name-only memo cannot
+        satisfy a walk that includes sources.
+        """
         if self._identity_cache is None:
             self._identity_cache = {}
         hasher_id = walk.hasher.hasher_id
@@ -430,6 +435,7 @@ class IdentityChainsMixin(ABC):
         return self._identity_cache[key]
 
     def _compute_identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
+        """Compute this element's chains from its leaf or upstream terms."""
         leaf = self._identity_leaf(walk)
         if leaf is not None:
             name, source = leaf
@@ -517,7 +523,12 @@ class IdentityChainsMixin(ABC):
             )
 
     def name_chain(self) -> ContentHash:
-        """Return the chain of source-slot names."""
+        """Return the chain of source-slot names.
+
+        Raises:
+            ValueError: If legacy symmetry needs an unavailable input digest,
+                such as for a Join over a cold polling source in step 1.
+        """
         with self._identity_lock, _identity_read():
             return (
                 IdentityWalk(self._identity_hasher, include_sources=False)
@@ -549,7 +560,9 @@ class IdentityChainsMixin(ABC):
         """Combine structure and slot names.
 
         Raises:
-            ValueError: If a commutative group dropped content-equal inputs.
+            ValueError: If a commutative group dropped content-equal inputs
+                (ITL-1590) or legacy symmetry needs an unavailable input digest,
+                such as for a Join over a cold polling source in step 1.
         """
         with self._identity_lock, _identity_read():
             walk = IdentityWalk(self._identity_hasher, include_sources=False)

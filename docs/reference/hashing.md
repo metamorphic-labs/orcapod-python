@@ -331,7 +331,11 @@ need the pipeline hash report that it is undefined until the schema is known.
 Polling source chain reads use the memoized legacy content hash when available,
 including when only the wrapped polling source has memoized it.
 If computing that hash would call the polling implementation, the identity read
-raises an undefined-identity error.
+raises an undefined-identity error. This includes `name_chain()` and
+`node_hash()` on a `Join` over a cold polling stream, even with a declared
+schema. The legacy symmetry check uses the inputs' content digests to form a
+set. The step 1 accessors report an undefined identity when that check needs
+the polling implementation.
 
 A plain derived source, including one wrapped in a cache, has no source chain while
 a contributing slot of its origin is unbound. Chain accessors report an undefined
