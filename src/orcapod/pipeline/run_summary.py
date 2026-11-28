@@ -76,7 +76,7 @@ class RunSummary:
     also keeps it as ``job.last_run``.
 
     Counts attribute work to the nodes that actually did it. Rows within one node
-    share a computation for equal inputs. In an async run, scheduling can affect
+    can reuse stored results for equal inputs. In an async run, scheduling can affect
     which nodes compute or reuse a result from a shared result table.
 
     Attributes:

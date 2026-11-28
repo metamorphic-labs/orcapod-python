@@ -13,7 +13,6 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from orcapod.core.data_function_types import StoredColumn
 from orcapod.errors import (
@@ -316,7 +315,6 @@ class ResultCache:
         additional_constraints: dict[str, Any] | None = None,
         *,
         data_context_key: str,
-        result_id: bytes | None = None,
     ) -> DataProtocol | None:
         """Look up a cached output data for *input_data*.
 
@@ -338,7 +336,6 @@ class ResultCache:
                 for ``function_name``).
             data_context_key: Key of the caller's data context. Only rows written
                 under it are matched, and the returned data carries it.
-            result_id: If given, read only this previously selected result.
 
         Returns:
             The cached output data with ``RESULT_COMPUTED_FLAG: False``
@@ -364,17 +361,11 @@ class ResultCache:
             constraints.update(additional_constraints)
         constraints[constants.DATA_CONTEXT_COL] = data_context_key
 
-        if result_id is None:
-            result_table = self._result_database.get_records_with_column_value(
-                self._versioned_record_path, constraints, record_id_column=RECORD_ID_COL
-            )
-        else:
-            result_table = self._result_database.get_record_by_id(
-                self._versioned_record_path, result_id, record_id_column=RECORD_ID_COL
-            )
-            if result_table is not None:
-                for column, value in constraints.items():
-                    result_table = result_table.filter(pc.field(column) == value)
+        result_table = self._result_database.get_records_with_column_value(
+            self._versioned_record_path,
+            constraints,
+            record_id_column=RECORD_ID_COL,
+        )
 
         if result_table is None or result_table.num_rows == 0:
             return None
