@@ -383,6 +383,17 @@ def _field_has_metadata(field: pa.Field) -> bool:
     return False
 
 
+def _parse_dsn(dsn: str) -> list[psycopg.pq.ConninfoOption]:
+    """Parse a libpq DSN without echoing invalid input in an error."""
+    from psycopg import OperationalError, ProgrammingError, pq
+
+    try:
+        return pq.Conninfo.parse(dsn.encode())
+    except (OperationalError, UnicodeError):
+        pass
+    raise ProgrammingError("Invalid PostgreSQL connection string.")
+
+
 def _psycopg_server(dsn: str) -> tuple[str, str]:
     """Return the ``host`` and ``hostaddr`` psycopg reads for ``dsn``, now.
 
@@ -390,9 +401,11 @@ def _psycopg_server(dsn: str) -> tuple[str, str]:
     libpq's, and psycopg does not read it), ``""`` when neither gives one. psycopg
     decides from these whether it resolves the host itself.
     """
-    from psycopg.conninfo import conninfo_to_dict
-
-    given = conninfo_to_dict(dsn)
+    given = {
+        option.keyword.decode(): option.val.decode()
+        for option in _parse_dsn(dsn)
+        if option.val is not None
+    }
 
     def supplied(key: str, envvar: str) -> str:
         return str((given[key] if key in given else os.environ.get(envvar)) or "")
@@ -1037,11 +1050,38 @@ class PostgreSQLConnector:
     # ── Serialization ─────────────────────────────────────────────────────────
 
     def to_config(self) -> dict[str, Any]:
-        """Serialize connection configuration to a JSON-compatible dict."""
+        """Serialize libpq connection settings with secret parameters omitted."""
         return {
             "connector_type": "postgresql",
-            "dsn": self._dsn,
+            "dsn": self._dsn_for_save(self._dsn),
         }
+
+    @staticmethod
+    def _dsn_for_save(dsn: str) -> str:
+        """Keep libpq parameters that it does not mark as passwords."""
+        from psycopg.conninfo import make_conninfo
+
+        return make_conninfo(
+            **{
+                option.keyword.decode(): option.val.decode()
+                for option in _parse_dsn(dsn)
+                if option.val is not None and option.dispchar != b"*"
+            }
+        )
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Make a legacy config safe to retain when its connection could not open."""
+        if "dsn" not in config:
+            return config
+        dsn = config["dsn"]
+        if isinstance(dsn, str):
+            try:
+                return {**config, "dsn": cls._dsn_for_save(dsn)}
+            except (ImportError, UnicodeError, psycopg.ProgrammingError):
+                pass
+        # Without a parseable DSN, a later load needs a new binding.
+        return {key: value for key, value in config.items() if key != "dsn"}
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> PostgreSQLConnector:

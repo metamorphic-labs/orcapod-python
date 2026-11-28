@@ -35,6 +35,7 @@ def test_in_core_sources_all():
 # ---------------------------------------------------------------------------
 
 DSN = "postgresql://user:pass@localhost:5432/testdb"
+SAVED_DSN = "user=user dbname=testdb host=localhost port=5432"
 _PATCH = "orcapod.core.sources.postgresql_table_source.PostgreSQLConnector"
 
 
@@ -78,6 +79,7 @@ def _make_mock_connector(
     mock.given_server.return_value = ("localhost", "")
     mock.get_column_info.return_value = []
     mock.iter_batches.return_value = iter(batches)
+    mock.to_config.return_value = {"connector_type": "postgresql", "dsn": SAVED_DSN}
     return mock
 
 
@@ -437,8 +439,8 @@ class TestToConfig:
     def test_has_source_type_postgresql_table(self):
         assert self._make_src().to_config()["source_type"] == "postgresql_table"
 
-    def test_has_dsn(self):
-        assert self._make_src().to_config()["dsn"] == DSN
+    def test_uses_the_connector_saved_dsn(self):
+        assert self._make_src().to_config()["dsn"] == SAVED_DSN
 
     def test_has_table_name(self):
         assert self._make_src().to_config()["table_name"] == "measurements"
@@ -500,7 +502,8 @@ class TestFromConfig:
         assert src2.content_hash() == src.content_hash()
         assert src2.pipeline_hash() == src.pipeline_hash()
 
-    def test_from_config_with_explicit_tag_columns(self):
+    @pytest.mark.parametrize("saved_dsn", [SAVED_DSN, DSN])
+    def test_from_config_with_explicit_tag_columns(self, saved_dsn: str):
         from orcapod.core.sources import PostgreSQLTableSource
 
         with patch(_PATCH) as mock_cls:
@@ -509,9 +512,11 @@ class TestFromConfig:
                 DSN, "measurements", tag_columns=["trial"], tag_only_columns=True
             )
         config = src.to_config()
+        config["dsn"] = saved_dsn
         with patch(_PATCH) as mock_cls:
             mock_cls.return_value = _make_mock_connector()
             src2 = PostgreSQLTableSource.from_config(config)
+            mock_cls.assert_called_once_with(saved_dsn)
         tag_schema, _ = src2.output_schema()
         assert "trial" in tag_schema
 

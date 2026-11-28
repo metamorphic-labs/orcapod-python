@@ -1943,6 +1943,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             PIPELINE_JOB_FORMAT_VERSION,
             check_saved_source_config,
             check_source_config_binding,
+            database_config_for_resave,
             require_current_format,
             require_tag_only_columns,
             resolve_source_from_config,
@@ -2031,7 +2032,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
             failure: Exception | None = None
             try:
-                # Slots written with the same complete config share one rebuild.
+                # Slots with equal saved configs share a rebuild. Storage credentials
+                # are outside source identity: two live objects that differ only in
+                # credentials already need distinct source IDs to be saved together.
                 config_key = _json.dumps(src_config, sort_keys=True)
                 if config_key not in sources_by_config:
                     sources_by_config[config_key] = resolve_source_from_config(
@@ -2115,7 +2118,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
                     effective_database = resolve_database_from_config(store_config)
                 except Exception as exc:
-                    unresolved_database = store_config
+                    unresolved_database = database_config_for_resave(store_config)
                     # The exception's type, never its text (ITL-1391).
                     logger.warning(
                         "Could not reconstruct the database from its saved config: "
@@ -2157,7 +2160,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         result_config
                     )
                 except Exception as exc:
-                    unresolved_result_database = result_config
+                    unresolved_result_database = database_config_for_resave(
+                        result_config
+                    )
                     logger.warning(
                         "Could not reconstruct the job's separate result database "
                         "(bindings.result_database) from its saved config (%s): %s. The "

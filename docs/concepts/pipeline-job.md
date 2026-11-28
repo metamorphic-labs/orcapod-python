@@ -526,16 +526,25 @@ the **Nodes** table below the picture for each node's columns and status.
 
 ## Saving and loading
 
-`job.save(path)` writes the job to a JSON file: the graph, the database's location (and the
-result database's, when one was given) and how each source was configured. `PipelineJob.load(path)` reads it back, for example in a later
-Python session. An `InMemoryArrowDatabase` has no location to record, so here the database
-is passed again; `PipelineJob.load(path, database=...)` is also how you point a loaded job
-at a database that has moved, and `PipelineJob.load(path, result_database=...)` at a result
-database. A connector database (SQLite, PostgreSQL, SpiralDB) is never rebuilt from the
-file: pass it, built over your connector, or the load raises an error that names what to
-pass. Saving a loaded job writes the database actually bound, the one you passed, in place of
-the recorded one. The recorded one is kept only while nothing is bound in its slot, which
-happens when a database of another kind could not be rebuilt and none was passed. The file records each node's own Arrow types, so saving types
+`job.save(path)` writes the graph, database locations and source settings to a JSON file.
+The file holds no credentials for Orcapod's built-in storage and sources. Delta database
+configs keep option names and routing settings such as the region and endpoint URL.
+Omitted option values are written as JSON `null`. PostgreSQL configs keep connection
+settings such as the host and password-file path and omit passwords. A user-written
+`PollingSource` implementer is responsible for keeping credentials out of its
+`to_config()` return value.
+
+`PipelineJob.load(path)` reads the job back, for example in a later Python session.
+Storage backends that rebuild from the file can obtain credentials from the environment
+or their usual credential providers, such as a PostgreSQL password file. Supply a
+database explicitly with `PipelineJob.load(path, database=...)` or
+`PipelineJob.load(path, result_database=...)` when it needs explicit credentials or has
+moved. For a connector database (SQLite, PostgreSQL, SpiralDB), always pass the database
+built over your connector. If a source cannot be rebuilt, bind it after loading with
+`job.bind(sources={...})`. Saving a loaded job writes the bound database's settings when
+available and otherwise keeps the recorded settings.
+
+The file records each node's own Arrow types, so saving types
 every node from its inputs' types, as previewing an empty job does, and costs what that
 preview costs: a pipeline whose joins keep many system-tag columns saves as slowly as it
 previews.

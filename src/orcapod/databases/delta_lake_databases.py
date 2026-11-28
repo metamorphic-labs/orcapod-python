@@ -1771,6 +1771,27 @@ class _CommittedSnapshot:
     dataset_filesystem: "pa_fs.FileSystem | None" = None
 
 
+# Only these deltalake S3 settings keep their values in a saved config. Orcapod
+# has no provider-specific option mapping for Azure or GCS.
+_SAVED_STORAGE_OPTION_VALUES = frozenset(
+    {
+        "aws_region",
+        "region",
+        "aws_default_region",
+        "default_region",
+        "aws_endpoint_url",
+        "aws_endpoint",
+        "endpoint_url",
+        "endpoint",
+        "aws_endpoint_url_s3",
+        "aws_allow_http",
+        "allow_http",
+        "aws_virtual_hosted_style_request",
+        "virtual_hosted_style_request",
+    }
+)
+
+
 class DeltaTableDatabase:
     """
     A Delta table database with clear insert vs update semantics.
@@ -3499,7 +3520,7 @@ class DeltaTableDatabase:
         )
 
     def to_config(self, db_registry: Any = None) -> dict[str, Any]:
-        """Serialize database configuration to a JSON-compatible dict."""
+        """Serialize database configuration with credential values omitted."""
         config: dict[str, Any] = {
             "type": "delta_table",
             "root_uri": self._root_uri,  # renamed from "base_path"
@@ -3510,7 +3531,23 @@ class DeltaTableDatabase:
         }
         if self._storage_options:
             config["storage_options"] = self._storage_options
-        return config
+        return self.config_for_resave(config)
+
+    @staticmethod
+    def config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the storage-option policy to a config, even if it failed to rebuild."""
+        if "storage_options" not in config:
+            return config
+        options = config["storage_options"]
+        if not isinstance(options, dict):
+            return {**config, "storage_options": None}
+        return {
+            **config,
+            "storage_options": {
+                name: value if name.lower() in _SAVED_STORAGE_OPTION_VALUES else None
+                for name, value in cast("dict[str, Any]", options).items()
+            },
+        }
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "DeltaTableDatabase":
@@ -3531,9 +3568,12 @@ class DeltaTableDatabase:
             # Legacy format (pre-ENG-341): "base_path" was the root URI string
             root_uri = config["base_path"]
             _path_prefix = ()
+        options: dict[str, str | None] = config.get("storage_options") or {}
         return cls(
             base_path=root_uri,
-            storage_options=config.get("storage_options"),
+            storage_options={
+                name: value for name, value in options.items() if value is not None
+            },
             create_base_path=True,
             batch_size=config.get("batch_size", 1000),
             max_hierarchy_depth=config.get("max_hierarchy_depth", 10),

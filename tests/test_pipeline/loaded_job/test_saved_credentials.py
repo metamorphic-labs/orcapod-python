@@ -1,0 +1,288 @@
+"""Storage bindings save connection settings without their credentials."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
+
+import pyarrow as pa
+import pytest
+from psycopg.conninfo import conninfo_to_dict
+from upath import UPath
+
+from orcapod import PipelineJob
+from orcapod.core.sources.base import RootSource
+from orcapod.core.sources.db_table_source import DBTableSource
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    DeltaTableDatabase,
+    PostgreSQLConnector,
+)
+from orcapod.databases.storage_utils import parse_base_path
+from orcapod.errors import InconsistentSourceError
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.sources import (
+    ArrowTableSource,
+    CachedSource,
+    DerivedSource,
+    PostgreSQLTableSource,
+)
+
+SECRET = "SYNTHETIC-SECRET-123"
+PASSWORD = "synthetic-postgres-password"
+SSL_PASSWORD = "synthetic-ssl-password"
+PUBLIC_OPTIONS = {
+    "AWS_REGION": "us-east-1",
+    "aws_DEFAULT_region": "us-east-2",
+    "AWS_ENDPOINT_URL": "https://storage.example.test",
+    "allow_http": "false",
+    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "true",
+}
+PRIVATE_OPTIONS = {
+    "AWS_ACCESS_KEY_ID": "synthetic-access-key",
+    "AWS_SECRET_ACCESS_KEY": SECRET,
+    "AWS_SESSION_TOKEN": "synthetic-session-token",
+    "AZURE_STORAGE_SAS_KEY": "synthetic-sas",
+    "GOOGLE_SERVICE_ACCOUNT_KEY": "synthetic-service-account",
+    "unknown": "synthetic-unknown",
+}
+
+
+def _dsn(password: str = PASSWORD) -> str:
+    return (
+        f"postgresql://user:{password}@localhost:5432/mydb?"
+        f"sslpassword={SSL_PASSWORD}&passfile=%2Ftmp%2Ftest.pgpass"
+    )
+
+
+@pytest.fixture
+def postgres() -> Iterator[MagicMock]:
+    """Exercise actual connector and source serialization without a server."""
+    batches = pa.table(
+        {"t1": [1, 2], "t2": ["x", "y"], "x": [3, 4], "y": [5, 6]}
+    ).to_batches()
+    with (
+        patch("psycopg.connect") as connect,
+        patch.object(PostgreSQLConnector, "get_table_names", return_value=["records"]),
+        patch.object(PostgreSQLConnector, "get_pk_columns", return_value=["t1", "t2"]),
+        patch.object(PostgreSQLConnector, "get_column_info", return_value=[]),
+        patch.object(
+            PostgreSQLConnector, "iter_batches", side_effect=lambda _: iter(batches)
+        ),
+        patch.object(
+            PostgreSQLConnector,
+            "current_location",
+            return_value=("localhost", 5432, "mydb", "public"),
+        ),
+    ):
+        yield connect
+
+
+def _arrow_source(source_id: str = "data") -> ArrowTableSource:
+    return ArrowTableSource(
+        pa.table({"t1": [1, 2], "t2": ["x", "y"], "x": [3, 4], "y": [5, 6]}),
+        source_id=source_id,
+        tag_columns=["t1", "t2"],
+        tag_only_columns=True,
+    )
+
+
+def _save(
+    path: Path, source: RootSource, database: ArrowDatabaseProtocol | None = None
+) -> dict[str, Any]:
+    with PipelineJob(database=database) as job:
+        _ = source.select_data_columns(["x", "y"], label="selected")
+    job.save(path)
+    raw = path.read_text()
+    for secret in (*PRIVATE_OPTIONS.values(), PASSWORD, SSL_PASSWORD):
+        assert secret not in raw
+    return cast("dict[str, Any]", json.loads(raw)["bindings"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("via_upath", [False, True])
+def test_delta_job_and_cached_source(
+    tmp_path: Path, reverse: bool, via_upath: bool
+) -> None:
+    if via_upath:
+        upath_options = {
+            "key": PRIVATE_OPTIONS["AWS_ACCESS_KEY_ID"],
+            "secret": SECRET,
+            "token": PRIVATE_OPTIONS["AWS_SESSION_TOKEN"],
+            "client_kwargs": {"endpoint_url": PUBLIC_OPTIONS["AWS_ENDPOINT_URL"]},
+        }
+        if reverse:
+            upath_options = dict(reversed(upath_options.items()))
+        database = DeltaTableDatabase(
+            UPath("s3://test-bucket/data", **cast("dict[str, Any]", upath_options))
+        )
+        public = {"AWS_ENDPOINT_URL": PUBLIC_OPTIONS["AWS_ENDPOINT_URL"]}
+        private = {key: None for key in list(PRIVATE_OPTIONS)[:3]}
+    else:
+        options = PUBLIC_OPTIONS | PRIVATE_OPTIONS
+        if reverse:
+            options = dict(reversed(options.items()))
+        database = DeltaTableDatabase(tmp_path / "delta", storage_options=options)
+        public = PUBLIC_OPTIONS
+        private = dict.fromkeys(PRIVATE_OPTIONS)
+
+    path = tmp_path / "job.json"
+    bindings = _save(path, _arrow_source(), database)
+    assert bindings["database"]["storage_options"] == public | private
+
+    loaded_database = PipelineJob.load(path).database
+    assert isinstance(loaded_database, DeltaTableDatabase)
+    assert loaded_database.to_config()["storage_options"] == public
+    assert PipelineJob.load(path, database=database).database is database
+
+    bindings = _save(path, CachedSource(_arrow_source(), cache_database=database))
+    (cached,) = bindings["sources"].values()
+    assert cached["cache_database"]["storage_options"] == public | private
+
+
+@pytest.mark.usefixtures("postgres")
+def test_postgres_job_database_and_source_wrappers(tmp_path: Path) -> None:
+    path = tmp_path / "job.json"
+    database = ConnectorArrowDatabase(PostgreSQLConnector(_dsn()))
+    bindings = _save(path, _arrow_source(), database)
+    connector = bindings["database"]["connector"]
+    assert conninfo_to_dict(connector["dsn"]) == {
+        "user": "user",
+        "host": "localhost",
+        "port": "5432",
+        "dbname": "mydb",
+        "passfile": "/tmp/test.pgpass",
+    }
+    assert PipelineJob.load(path, database=database).database is database
+
+    generic = DBTableSource(
+        PostgreSQLConnector(_dsn()), "records", source_id="data", tag_only_columns=True
+    )
+    (saved_generic,) = _save(path, generic)["sources"].values()
+    assert saved_generic["connector"] == connector
+
+    source = PostgreSQLTableSource(_dsn(), "records", tag_only_columns=True)
+    (saved_source,) = _save(path, source)["sources"].values()
+    assert saved_source["dsn"] == connector["dsn"]
+
+    cached = CachedSource(source, cache_database=database)
+    (saved_cached,) = _save(path, cached)["sources"].values()
+    assert saved_cached["cache_database"]["connector"] == connector
+    assert saved_cached["inner_source"] == saved_source
+
+    for mapping in ({"t1": "copy1", "t2": "copy2"}, {"t2": "copy2", "t1": "copy1"}):
+        derived = DerivedSource(source, tags_as_data=mapping, source_id="derived")
+        (saved_derived,) = _save(path, derived)["sources"].values()
+        assert saved_derived["origin"] == saved_source
+
+
+@pytest.mark.parametrize("slot", ["database", "result_database"])
+def test_legacy_delta_options_load_and_are_scrubbed_on_resave(
+    tmp_path: Path, slot: str
+) -> None:
+    path = tmp_path / "job.json"
+    _ = _save(path, _arrow_source())
+    data = json.loads(path.read_text())
+    config = DeltaTableDatabase(tmp_path / "delta").to_config()
+    data["bindings"][slot] = {
+        **config,
+        "storage_options": PUBLIC_OPTIONS | PRIVATE_OPTIONS,
+    }
+    _ = path.write_text(json.dumps(data))
+    with patch(
+        "orcapod.databases.delta_lake_databases.parse_base_path",
+        wraps=parse_base_path,
+    ) as parse:
+        loaded = PipelineJob.load(path)
+        parse.assert_any_call(config["root_uri"], PUBLIC_OPTIONS | PRIVATE_OPTIONS)
+    loaded.save(path)
+    assert SECRET not in path.read_text()
+
+    # An unresolved binding is retained for the next load, with its option
+    # values subject to the same save policy as a live database.
+    blocked = tmp_path / "blocked"
+    blocked.touch()
+    data["bindings"][slot]["root_uri"] = str(blocked / "delta")
+    _ = path.write_text(json.dumps(data))
+    loaded = PipelineJob.load(path)
+    assert getattr(loaded, slot) is None
+    loaded.save(path)
+    raw = path.read_text()
+    assert SECRET not in raw
+    assert json.loads(raw)["bindings"][slot]["storage_options"] == (
+        PUBLIC_OPTIONS | dict.fromkeys(PRIVATE_OPTIONS)
+    )
+
+
+def test_cached_source_fallback_scrubs_a_legacy_dsn(
+    tmp_path: Path, postgres: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "job.json"
+    source = PostgreSQLTableSource(_dsn(), "records", tag_only_columns=True)
+    cached = CachedSource(source, cache_database=DeltaTableDatabase(tmp_path / "cache"))
+    _ = _save(path, cached)
+    data = json.loads(path.read_text())
+    (config,) = data["bindings"]["sources"].values()
+    config["inner_source"]["dsn"] = _dsn()
+    _ = path.write_text(json.dumps(data))
+
+    postgres.reset_mock()
+    postgres.side_effect = RuntimeError(PASSWORD)
+    loaded = CachedSource.from_config(config)
+    postgres.assert_called_once_with(_dsn(), autocommit=False)
+    saved = loaded.to_config()
+    assert PASSWORD not in json.dumps(saved) + caplog.text
+    assert SSL_PASSWORD not in json.dumps(saved) + caplog.text
+    assert saved["inner_source"]["dsn"] == source.to_config()["dsn"]
+
+
+@pytest.mark.parametrize("slots", [("a", "b"), ("b", "a")])
+@pytest.mark.usefixtures("postgres")
+def test_password_removal_preserves_source_object_consistency(
+    tmp_path: Path, slots: tuple[str, str]
+) -> None:
+    path = tmp_path / "job.json"
+    with PipelineJob() as job:
+        for slot in slots:
+            _ = _arrow_source(slot).select_data_columns(
+                ["x", "y"], label=f"select_{slot}"
+            )
+    a, b = slots
+    first = PostgreSQLTableSource(_dsn(), "records", tag_only_columns=True)
+    second = PostgreSQLTableSource(
+        _dsn("other-password"), "records", tag_only_columns=True
+    )
+    assert first.to_config() == second.to_config()
+    assert first.content_hash() == second.content_hash()
+    with pytest.raises(InconsistentSourceError, match="distinct source objects"):
+        job.bind(sources={a: first, b: second})
+
+    job.bind(sources={a: first, b: first})
+    job.save(path)
+    loaded = PipelineJob.load(path)
+    assert loaded.sources[a] is loaded.sources[b]
+
+    # Older files that explicitly recorded different credentials still take
+    # separate rebuild paths and are subject to the normal consistency check.
+    legacy = json.loads(path.read_text())
+    legacy["bindings"]["sources"][a]["dsn"] = _dsn()
+    legacy["bindings"]["sources"][b]["dsn"] = _dsn("other-password")
+    _ = path.write_text(json.dumps(legacy))
+    with pytest.raises(InconsistentSourceError, match="distinct source objects"):
+        _ = PipelineJob.load(path)
+
+    second = PostgreSQLTableSource(
+        _dsn("other-password"),
+        "records",
+        source_id="another-reading",
+        tag_only_columns=True,
+    )
+    job.bind(sources={a: first, b: second})
+    job.save(path)
+    loaded = PipelineJob.load(path)
+    assert loaded.sources[a] is not loaded.sources[b]
+    assert loaded.sources[a].content_hash() == first.content_hash()
+    assert loaded.sources[b].content_hash() == second.content_hash()

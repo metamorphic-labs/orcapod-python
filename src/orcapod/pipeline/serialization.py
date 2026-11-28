@@ -568,6 +568,60 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
+def _connector_owner_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+    """Ask the connector to clean a config retained by one of its wrappers."""
+    from orcapod.databases.postgresql_connector import PostgreSQLConnector
+
+    connector = config.get("connector")
+    if isinstance(connector, dict) and connector.get("connector_type") == "postgresql":
+        return {
+            **config,
+            "connector": PostgreSQLConnector.config_for_resave(
+                cast("dict[str, Any]", connector)
+            ),
+        }
+    return config
+
+
+def database_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+    """Apply the database's save policy to a retained legacy config."""
+    from orcapod.databases.connector_arrow_database import CONNECTOR_DATABASE_TYPE
+    from orcapod.databases.delta_lake_databases import DeltaTableDatabase
+
+    if config.get("type") == "delta_table":
+        return DeltaTableDatabase.config_for_resave(config)
+    if config.get("type") == CONNECTOR_DATABASE_TYPE:
+        return _connector_owner_config_for_resave(config)
+    return config
+
+
+def _source_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+    """Apply the wrapped storage's save policy to a retained legacy source config."""
+    from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.core.sources.db_table_source import DBTableSource
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.core.sources.postgresql_table_source import PostgreSQLTableSource
+    from orcapod.databases.postgresql_connector import PostgreSQLConnector
+
+    kind = config.get("source_type")
+    if kind == PostgreSQLTableSource.SOURCE_KIND:
+        return PostgreSQLConnector.config_for_resave(config)
+    if kind == DBTableSource.SOURCE_KIND:
+        return _connector_owner_config_for_resave(config)
+    if kind in (CachedSource.SOURCE_KIND, DerivedSource.SOURCE_KIND):
+        config = dict(config)
+        for key in NESTED_SOURCE_CONFIG_KEYS:
+            nested = config.get(key)
+            if isinstance(nested, dict):
+                config[key] = _source_config_for_resave(cast("dict[str, Any]", nested))
+        cache_database = config.get("cache_database")
+        if kind == CachedSource.SOURCE_KIND and isinstance(cache_database, dict):
+            config["cache_database"] = database_config_for_resave(
+                cast("dict[str, Any]", cache_database)
+            )
+    return config
+
+
 def resolve_operator_from_config(config: dict[str, Any]) -> Any:
     """Reconstruct an operator instance from a config dict.
 
@@ -830,7 +884,7 @@ def _source_proxy_from_config(
         tag_schema=tag_schema,
         data_schema=data_schema,
         expected_class_name=expected_class_name,
-        source_config=config,
+        source_config=_source_config_for_resave(config),
     )
 
 

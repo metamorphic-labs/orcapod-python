@@ -191,7 +191,7 @@ class PostgreSQLTableSource(DBTableSource):
         *,
         tag_only_columns: TagOnlyColumns = (),
     ) -> None:
-        self._dsn = dsn  # store before try — needed by to_config even if super() raises
+        self._dsn = dsn
         connector = PostgreSQLConnector(
             dsn
         )  # outside try — if this raises, finally never runs
@@ -273,13 +273,10 @@ class PostgreSQLTableSource(DBTableSource):
             connector.close()
 
     def to_config(self, db_registry=None) -> dict[str, Any]:
-        """Serialize source configuration to a JSON-compatible dict."""
-        # super().to_config() calls self._connector.to_config(), which reads only
-        # self._connector._dsn (a stored string) — safe even though the connector
-        # was closed after construction.
+        """Serialize the source using the connector's saved connection settings."""
         base = super().to_config()
-        base.pop("connector", None)
-        return {**base, "source_type": self.SOURCE_KIND, "dsn": self._dsn}
+        connector = base.pop("connector")
+        return {**base, "dsn": connector["dsn"]}
 
     @classmethod
     def from_config(
