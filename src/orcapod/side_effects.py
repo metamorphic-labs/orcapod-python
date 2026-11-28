@@ -38,7 +38,7 @@ from orcapod.core.streams.view import (
     StreamView,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
-from orcapod.databases._write_tracking import track_database_write
+from orcapod.core.database_writes import track_database_write
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -460,9 +460,7 @@ def _execute_side_effect_row(
         try:
             prior = pipeline_database.get_record_by_id(table_path, entry_id)
             if prior is not None:
-                with track_database_write(
-                    pipeline_database, table_path, (entry_id,), retry=True
-                ):
+                with track_database_write(pipeline_database, table_path, (entry_id,)):
                     # A buffered receipt suppresses delivery but still needs a commit.
                     return (tag, data)
         except OrcapodDatabaseError as exc:

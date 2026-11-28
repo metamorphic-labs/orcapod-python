@@ -14,6 +14,7 @@ from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     InMemoryArrowDatabase,
+    NoOpArrowDatabase,
 )
 from orcapod.errors import OrcapodDatabaseWriteError
 from orcapod.invocation import InvocationContext
@@ -368,6 +369,94 @@ async def test_duplicate_operator_logs_do_not_flush_an_attached_store(
     await _run(job, runner)
     assert job.nodes["grouped"].as_table().num_rows == 2
     assert not (tmp_path / "attached" / "pending" / "_delta_log").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_durable_delta_duplicates_after_failed_flush_leave_other_rows_pending(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second handle's durable rows take precedence over the first handle's queue."""
+    root = tmp_path / "attached"
+    attached = DeltaTableDatabase(root)
+    second = DeltaTableDatabase(root)
+    job = _make_job(DeltaTableDatabase(tmp_path / "owned"), attached, source)
+    other = _make_job(DeltaTableDatabase(tmp_path / "other"), second, source)
+
+    def fail() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", fail)
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+
+    other.nodes["grouped"].run()
+    (log,) = root.rglob("_delta_log")
+    attached.refresh_table(log.parent.relative_to(root).parts)
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+    attached.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+
+    await _run(job, runner)
+    assert job.nodes["grouped"].as_table().num_rows == 2
+    assert not (root / "pending" / "_delta_log").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_noop_pipeline_still_flushes_durable_function_result_attachment(
+    tmp_path: Path, runner: str, source: ArrowTableSource
+) -> None:
+    """A durable result write enrolls its store even when pipeline records are discarded."""
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    with job:
+        total.pod(source, label="sum")
+    attached = DeltaTableDatabase(tmp_path)
+    job.nodes["sum"].attach_databases(
+        pipeline_database=NoOpArrowDatabase(), result_database=attached
+    )
+    attached.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+
+    await _run(job, runner)
+    (results,) = tmp_path.rglob("rdb_v1/_delta_log")
+    assert deltalake.DeltaTable(str(results.parent)).to_pyarrow_table().num_rows == 2
+    assert (tmp_path / "pending" / "_delta_log").is_dir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_retry_flushes_function_attachment_after_its_tables_are_durable(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed whole flush is retried even when function writes hit the cache."""
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    with job:
+        total.pod(source, label="sum")
+    attached = DeltaTableDatabase(tmp_path)
+    job.nodes["sum"].attach_databases(
+        pipeline_database=attached, result_database=attached
+    )
+    attached.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+
+    def fail() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", fail)
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+    assert len(list(tmp_path.rglob("_delta_log"))) == 2
+    assert not (tmp_path / "pending" / "_delta_log").exists()
+
+    await _run(job, runner)
+    assert job.nodes["sum"].as_table().num_rows == 2
+    assert (tmp_path / "pending" / "_delta_log").is_dir()
 
 
 @pytest.mark.asyncio

@@ -33,11 +33,6 @@ from orcapod.databases._sql_store import (
     require_store_table_owner,
     stored_path,
 )
-from orcapod.databases._write_tracking import (
-    finish_whole_flush,
-    note_queued_write,
-    note_whole_flush,
-)
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
     store_table_name,
@@ -636,25 +631,6 @@ class ConnectorArrowDatabase:
         records = self._deduplicate_within_table(records)
         input_ids = set(cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist()))
 
-        def has_new_rows() -> bool:
-            # The upsert still handles deduplication. For job attachments, decide
-            # if an insert-or-ignore is reason to flush the whole database.
-            committed = self._find_committed_table(
-                table_name, full_path, schema=self._schema_from_record_key(record_key)
-            )
-            if committed is None:
-                return True
-            schema, name = committed
-            missing = set(input_ids)
-            for batch in self._connector.iter_batches(
-                f'SELECT "{self.RECORD_ID_COLUMN}" FROM {sql_table_identifier(name, schema)}'
-            ):
-                missing.difference_update(batch[self.RECORD_ID_COLUMN].to_pylist())
-                if not missing:
-                    return False
-            return True
-
-        needs_commit = has_new_rows if skip_duplicates else None
         if skip_duplicates:
             # Only filter records that conflict with the in-flight pending batch.
             # Committed duplicates are handled at flush time via
@@ -670,7 +646,6 @@ class ConnectorArrowDatabase:
                 )
                 records = records.filter(mask)
             if records.num_rows == 0:
-                note_queued_write(self._pending_commits, needs_commit=needs_commit)
                 return
             # Mark this pending slot so flush() uses skip_existing=True.
             self._pending_skip_existing[record_key] = True
@@ -699,7 +674,6 @@ class ConnectorArrowDatabase:
         self._pending_record_ids[record_key].update(
             cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
         )
-        note_queued_write(self._pending_commits, needs_commit=needs_commit)
 
         if flush:
             self.flush()
@@ -871,7 +845,6 @@ class ConnectorArrowDatabase:
         """Return a commit dependency for a buffered result, or verify it is stored."""
         key = self._get_record_key(record_path)
         if record_id in self._pending_record_ids.get(key, ()):
-            note_queued_write(self._pending_commits)
             return self._pending_commits.attempt(key)
         if self.get_record_by_id(record_path, record_id) is None:
             raise ValueError("The referenced result is neither stored nor pending.")
@@ -902,10 +875,8 @@ class ConnectorArrowDatabase:
 
     def flush(self) -> None:
         """Commit all pending batches to the connector via upsert."""
-        note_whole_flush(self._pending_commits)
         for record_key in list(self._pending_batches):
             self._flush_by_key(record_key)
-        finish_whole_flush(self._pending_commits)
 
     def refresh_table(self, record_path: tuple[str, ...]) -> None:
         """Nothing to refresh: every read queries the connector's backend (ITL-1408)."""

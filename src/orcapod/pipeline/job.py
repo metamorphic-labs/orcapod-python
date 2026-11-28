@@ -7,10 +7,11 @@ import enum
 import logging
 import sys
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
+from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -19,11 +20,6 @@ from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.databases._write_tracking import (
-    collect_database_writes,
-    collect_owned_flush_queues,
-    database_queue,
-)
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -52,12 +48,15 @@ from orcapod.pipeline.run_summary import (
 from orcapod.protocols import core_protocols as cp
 from orcapod.databases.utils import as_table_committing
 from orcapod.types import NodeConfig
-from orcapod.utils.database_errors import database_write_path, flush_best_effort
+from orcapod.utils.database_errors import (
+    commit_best_effort,
+    database_write_path,
+    flush_best_effort,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from orcapod.databases._write_tracking import DatabaseWrites
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import Pipeline
@@ -95,8 +94,7 @@ class _PreparedRun:
         pipeline_uri: ``<job name>@<snapshot hash>``, passed to the observer.
         pipeline_db: The job's view of the database.
         result_db: The job's function-result view of the database.
-        owned_queues: The pending queues already covered by the job's commit.
-        pending_node_writes: The node writes left for the job to commit.
+        writes: The additional databases written by the job's nodes.
         plan: What the run runs and holds (``plan_run``, ITL-1095).
         unchecked_sources: The sources the start-of-run check could not check
             (``check_sources``, ITL-1102).
@@ -109,20 +107,7 @@ class _PreparedRun:
     result_db: "ArrowDatabaseProtocol"
     plan: "RunPlan"
     unchecked_sources: tuple[str, ...]
-    owned_queues: tuple[object, ...]
-    pending_node_writes: "DatabaseWrites" = field(default_factory=dict)
-
-    def additional_databases(
-        self, covered_queues: set[int]
-    ) -> "Iterator[ArrowDatabaseProtocol]":
-        """Yield one view per additional database queue the job wrote to."""
-        covered = set(covered_queues)
-        for queue, database in self.pending_node_writes.values():
-            if id(queue) in covered or id(database) in covered:
-                continue
-            covered.update((id(queue), id(database)))
-            # Every node's write path supplies an ArrowDatabaseProtocol.
-            yield cast("ArrowDatabaseProtocol", database)
+    writes: DatabaseWrites
 
 
 def _with_counter(
@@ -200,6 +185,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._database = database
         self._result_database: "ArrowDatabaseProtocol | None" = result_database
         self._node_database_views: "tuple[ArrowDatabaseProtocol, ...]" = ()
+        self._retry_function_flushes: "dict[int, ArrowDatabaseProtocol]" = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
         # that saved configuration. Its function nodes get no database rather than the
@@ -1454,9 +1440,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             result_db=result_db,
             plan=plan,
             unchecked_sources=unchecked,
-            owned_queues=tuple(
-                database_queue(database)
-                for database in (pipeline_db, result_db, *self._node_database_views)
+            writes=DatabaseWrites(
+                (pipeline_db, result_db, *self._node_database_views, self._database)
             ),
         )
 
@@ -1481,10 +1466,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             commit_every_rows: As for ``run``.
             load_only: As for ``run``.
         """
-        covered_queues = {id(queue) for queue in prepared.owned_queues}
         try:
             with (
-                collect_database_writes(prepared.pending_node_writes, covered_queues),
+                collect_database_writes(prepared.writes),
                 contextlib.ExitStack() as batched,
             ):
                 # Function nodes commit every commit_every_rows rows (ITL-919).
@@ -1499,23 +1483,36 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             # been withdrawn, and pending results still gate their dependent records.
             # A cancelled or interrupted run clears its nodes without flushing here.
             if isinstance(run_error, Exception) and not load_only:
-                with collect_owned_flush_queues(covered_queues):
-                    flush_best_effort(
-                        run_error,
-                        prepared.pipeline_db,
-                        prepared.result_db,
-                        # Records a separate result database's flush released (ITL-1408).
-                        *(
-                            (prepared.pipeline_db,)
-                            if self._result_database is not None
-                            else ()
-                        ),
-                    )
                 flush_best_effort(
-                    run_error, *prepared.additional_databases(covered_queues)
+                    run_error,
+                    prepared.pipeline_db,
+                    prepared.result_db,
+                    # Records a separate result database's flush released (ITL-1408).
+                    *(
+                        (prepared.pipeline_db,)
+                        if self._result_database is not None
+                        else ()
+                    ),
                 )
+                for queue, database in self._additional_flushes(prepared).items():
+                    commit_best_effort(
+                        run_error, lambda: self._flush_attachment(queue, database)
+                    )
             clear_run_rows(plan.to_run)
             raise
+
+    def _additional_flushes(
+        self, prepared: _PreparedRun
+    ) -> "dict[int, ArrowDatabaseProtocol]":
+        """Include unfinished whole flushes of attachments with function table writes."""
+        additional = self._retry_function_flushes | prepared.writes.databases()
+        self._retry_function_flushes.update(prepared.writes.function_databases())
+        return additional
+
+    def _flush_attachment(self, queue: int, database: "ArrowDatabaseProtocol") -> None:
+        """Flush the attachment, retiring any retry once the flush succeeds."""
+        database.flush()
+        self._retry_function_flushes.pop(queue, None)
 
     def _finish_run(
         self,
@@ -1564,19 +1561,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Pending results gate the pipeline records that name them (ITL-1412),
                 # across databases too, so no order of these flushes publishes a record
                 # before its result.
-                covered_queues = {id(queue) for queue in prepared.owned_queues}
-                with collect_owned_flush_queues(covered_queues):
+                additional = self._additional_flushes(prepared)
+                database.flush()
+                database = result_db
+                database.flush()
+                if self._result_database is not None:
+                    # A separate result database (ITL-1408): records the result flush
+                    # just released are still queued in the pipeline database.
+                    database = pipeline_db
                     database.flush()
-                    database = result_db
-                    database.flush()
-                    if self._result_database is not None:
-                        # A separate result database (ITL-1408): records the result flush
-                        # just released are still queued in the pipeline database.
-                        database = pipeline_db
-                        database.flush()
                 # Node writes can target their own database objects (ITL-1383).
-                for database in prepared.additional_databases(covered_queues):
-                    database.flush()
+                for queue, database in additional.items():
+                    self._flush_attachment(queue, database)
         except OrcapodDatabaseReadError as exc:
             # A stored table could not be read: report the read failure itself.
             exc.add_note(pending_note)

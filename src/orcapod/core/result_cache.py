@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 
 from orcapod.core.data_function_types import StoredColumn
-from orcapod.databases._write_tracking import track_database_write
+from orcapod.core.database_writes import track_database_write
 from orcapod.errors import (
     InputValidationError,
     OrcapodDatabaseReadError,
@@ -481,7 +481,13 @@ class ResultCache:
         path = self._versioned_record_path
         result_id = output_data.datagram_uuid.bytes
         try:
-            with track_database_write(self._result_database, path, (result_id,)):
+            with track_database_write(
+                self._result_database,
+                path,
+                (result_id,),
+                skip_duplicates=skip_duplicates,
+                function=True,
+            ):
                 self._result_database.add_record(
                     path,
                     result_id,

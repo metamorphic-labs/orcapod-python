@@ -66,7 +66,7 @@ from orcapod.core.streams.view import (
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
 from orcapod.core.nodes.staleness import RunHoldingNode
-from orcapod.databases._write_tracking import track_database_write
+from orcapod.core.database_writes import track_database_write
 from orcapod.errors import (
     InputValidationError,
     PipelineJobRequiredError,
