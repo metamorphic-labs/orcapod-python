@@ -1,5 +1,7 @@
 """Schema validation for node upstream setters."""
 
+from typing import cast
+
 import pyarrow as pa
 
 from orcapod.core.streams.base import (
@@ -30,9 +32,11 @@ def _user_schemas(stream: StreamProtocol) -> tuple[Schema, Schema]:
     return tag, data.drop(*meta) if meta else data
 
 
-def _schema_for_diagnostic(stream: StreamProtocol) -> tuple[Schema, Schema] | str:
+def _schema_for_diagnostic(
+    stream: StreamProtocol | None,
+) -> tuple[Schema, Schema] | str:
     """Describe an input schema without reading, computing or polling a row."""
-    if schema_requires_io(stream, _SCHEMA_COLUMNS):
+    if stream is None or schema_requires_io(stream, _SCHEMA_COLUMNS):
         return "<unavailable without reading rows>"
     return stream.output_schema(columns=_SCHEMA_COLUMNS)
 
@@ -51,7 +55,8 @@ def require_same_upstream_schemas(
         ValueError: If the upstream count changes or two known schemas disagree in
             tag, data, or system-tag fields.
     """
-    upstreams = node.upstreams
+    # A read-only function blueprint loaded without its pod has a missing input.
+    upstreams = cast("tuple[StreamProtocol | None, ...]", node.upstreams)
     if len(upstreams) != len(replacements):
         current = tuple(_schema_for_diagnostic(stream) for stream in upstreams)
         proposed = tuple(_schema_for_diagnostic(stream) for stream in replacements)
@@ -61,7 +66,7 @@ def require_same_upstream_schemas(
         )
 
     for index, (upstream, replacement) in enumerate(zip(upstreams, replacements)):
-        if upstream is replacement:
+        if upstream is None or upstream is replacement:
             continue
         if schema_requires_io(upstream, _SCHEMA_COLUMNS) or schema_requires_io(
             replacement, _SCHEMA_COLUMNS
@@ -70,7 +75,7 @@ def require_same_upstream_schemas(
         current = _user_schemas(upstream)
         proposed = _user_schemas(replacement)
         if any(
-            old.keys() != new.keys()
+            set(old) != set(new)
             or any(not equivalent_hints(old[name], new[name]) for name in old)
             for old, new in zip(current, proposed)
         ):
@@ -85,6 +90,7 @@ def require_same_upstream_schemas(
             replacement, data_fields=tuple(proposed[1])
         )
         hasher = node.data_context.arrow_hasher
+        # Canonical Arrow schema digests compare fields by name, independent of order.
         if any(
             hasher.hash_schema(old) != hasher.hash_schema(new)
             for old, new in zip(current_arrow, proposed_arrow)

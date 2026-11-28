@@ -1,9 +1,11 @@
 """The upstream setters preserve the schemas of a wired node (ITL-1125)."""
 
+from pathlib import Path
+
 import pyarrow as pa
 import pytest
 
-from orcapod import PipelineJob, function_pod
+from orcapod import Pipeline, PipelineJob, function_pod
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes import (
     FunctionJobNode,
@@ -164,6 +166,38 @@ def test_function_rewiring_arity_error_includes_node_and_schemas(
     assert (feed.polls, feed.fetches) == (0, 0)
 
 
+@pytest.mark.parametrize("wrong_arity", [False, True])
+def test_rewiring_loaded_function_blueprint(tmp_path: Path, wrong_arity: bool) -> None:
+    """A loaded function with a missing live input still accepts one upstream."""
+    source = DictSource(
+        [{"id": 1, "group": "a", "x": 2, "y": 5}],
+        tag_columns=["id", "group"],
+        tag_only_columns=True,
+    )
+    pipeline = Pipeline(name="rewire")
+    with pipeline:
+        _ = _total.pod(source, label="total")
+    path = tmp_path / "pipeline.json"
+    pipeline.save(path)
+    loaded = Pipeline.load(path)
+    node = loaded.nodes["total"]
+    assert isinstance(node, FunctionNode)
+    original = node.upstreams
+    (predecessor,) = loaded.dag.predecessors(node)
+    assert predecessor.output_schema(columns=_SYSTEM_TAGS) == source.output_schema(
+        columns=_SYSTEM_TAGS
+    )
+
+    if wrong_arity:
+        with pytest.raises(ValueError, match="different upstream count") as error:
+            node.upstreams = ()
+        assert "unavailable" in str(error.value)
+        assert node.upstreams == original
+    else:
+        node.upstreams = (source,)
+        assert node.upstreams[0] is source
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("kind", ["operator", "function"])
 @pytest.mark.parametrize("blueprint", [False, True])
@@ -223,6 +257,64 @@ def test_rewiring_refuses_system_tag_arrow_width(reverse: bool) -> None:
     )
     node.run()
     assert node.as_table().column("xx").to_pylist() == [4]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "orchestrator", [None, SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
+)
+def test_rewiring_join_accepts_permuted_operands(
+    orchestrator: type[SyncPipelineOrchestrator]
+    | type[AsyncPipelineOrchestrator]
+    | None,
+    reverse: bool,
+) -> None:
+    """Swapping the same operands preserves the prediction, identity and stored rows."""
+    tags = [("id", 1), ("group", "a")]
+    rows = [[*tags, ("x", 4), ("y", 5)], [*tags, ("q", 8), ("z", 9)]]
+    if reverse:
+        rows = [list(reversed(row)) for row in reversed(rows)]
+        tags.reverse()
+    sources = [
+        DictSource(
+            [dict(row)],
+            tag_columns=[name for name, _ in tags],
+            tag_only_columns=True,
+        )
+        for row in rows
+    ]
+    db = InMemoryArrowDatabase()
+    pipeline = (
+        Pipeline(name="rewire")
+        if orchestrator is None
+        else PipelineJob(name="rewire", database=db)
+    )
+    with pipeline:
+        _ = Join()(*sources, label="join")
+    node = pipeline.nodes["join"]
+    assert isinstance(node, (OperatorNode, OperatorJobNode))
+    if isinstance(node, OperatorJobNode):
+        node.attach_databases(db, CacheMode.LOG)
+    replacements = tuple(reversed(node.upstreams))
+    schema = node.output_schema(columns=_SYSTEM_TAGS)
+    pipeline_hash = node.pipeline_hash()
+    path = node.node_identity_path if isinstance(node, OperatorJobNode) else None
+
+    node.upstreams = replacements
+
+    assert all(
+        old is new for old, new in zip(node.upstreams, replacements, strict=True)
+    )
+    assert node.output_schema(columns=_SYSTEM_TAGS) == schema
+    assert node.pipeline_hash() == pipeline_hash
+    if orchestrator is not None:
+        assert isinstance(pipeline, PipelineJob)
+        assert isinstance(node, OperatorJobNode)
+        assert node.node_identity_path == path
+        assert pipeline.run(orchestrator=orchestrator()).ok
+        assert node.as_source().as_table().to_pylist() == [
+            {"id": 1, "group": "a", "x": 4, "y": 5, "q": 8, "z": 9}
+        ]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

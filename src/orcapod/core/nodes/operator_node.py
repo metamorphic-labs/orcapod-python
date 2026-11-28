@@ -371,10 +371,17 @@ class OperatorNodeBase(StreamBase):
                 caches (``LOG`` or ``REPLAY``) and a source feeding ``value`` is
                 restricted (ITL-1218).
         """
+        from orcapod.core.operators.join import Join
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
-        require_same_upstream_schemas(self, value)
+        # Join (including Rejoin) treats its operands as an unordered group.
+        # Check object identities without hashing streams, which can read rows.
+        same_join_operands = isinstance(self._operator, Join) and sorted(
+            map(id, self._input_streams)
+        ) == sorted(map(id, value))
+        if not same_join_operands:
+            require_same_upstream_schemas(self, value)
         self._input_streams = value
         self._forget_output_schema()
 
