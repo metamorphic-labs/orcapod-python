@@ -224,10 +224,7 @@ class TestSideEffectNodeChecksEveryRun:
     def test_a_table_written_before_v03_that_appears_between_runs_is_refused(self):
         """A sink's second run raises on an old log added after its first run.
 
-        The old log is at a layout of the withdrawn 0.3.0 (``tdb_v1``). A log a version
-        before 0.4 wrote at ``tdb_v2`` under another hash looks current and does not stop
-        the sink: the approved removal of the pre-0.4 store detection (nobody has such
-        a store; ITL-1259).
+        The old log uses the earlier layout marker (``tdb_v2``) under another hash.
         """
         store = InMemoryArrowDatabase()
         job = _sink_job(store)
@@ -235,8 +232,8 @@ class TestSideEffectNodeChecksEveryRun:
         assert sorted(delivered) == [1, 2]
         delivered.clear()
 
-        # A log of the same pod at the layout Orcapod v0.2 wrote, under another hash.
-        old_path = _add_table_written_before_v03(store, "tdb_v2", "tdb_v1")
+        # A log of the same pod at an earlier layout, under another hash.
+        old_path = _add_table_written_before_v03(store, "tdb_v1", "tdb_v2")
 
         # The same job object runs the sink again (a node holding a current run is not
         # run, ITL-1095, so it is cleared first): the check is not remembered from the

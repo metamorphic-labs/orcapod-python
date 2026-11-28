@@ -57,6 +57,10 @@ RECORD_ID_COL = "__pipeline_record_id"
 EPHEMERAL_RESULT_GONE = "EPHEMERAL_RESULT_GONE"
 
 
+# Shared by the entry-id preimage and the tables that store its data hash.
+INPUT_DATA_HASH_FIELD = pa.field(constants.INPUT_DATA_HASH_COL, pa.large_binary())
+
+
 def entry_id_preimage(tag: "TagProtocol", data: "DataProtocol") -> "pa.Table":
     """Build the preimage of a row's entry id.
 
@@ -71,7 +75,7 @@ def entry_id_preimage(tag: "TagProtocol", data: "DataProtocol") -> "pa.Table":
         data's content hash.
     """
     return tag.as_table(columns={"system_tags": True}).append_column(
-        constants.INPUT_DATA_HASH_COL,
+        INPUT_DATA_HASH_FIELD,
         pa.array([data.content_hash().to_prefixed_digest()], type=pa.large_binary()),
     )
 

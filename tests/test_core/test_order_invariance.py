@@ -1063,7 +1063,7 @@ class PrerequisiteFailed(Exception):
     """
 
 
-_VOLATILE = {"__pod_ts", "__data_id", "executed_at", "pipeline_run_id"}
+_VOLATILE = {"__pod_ts", "__data_id", "__recorded_at", "__pipeline_run_id"}
 JOB_OPERATORS: dict[str, Callable[[Any, Any, Any], Any]] = {
     "join": lambda s, p, q: Join()(s, p, q, label="join"),
     "group_by": lambda s, p, q: GroupBy(["t1", "t2"])(s, label="group_by"),

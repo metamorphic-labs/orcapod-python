@@ -131,7 +131,7 @@ logger = logging.getLogger(__name__)
 PIPELINE_RUN_ID_COL = "__pipeline_run_id"
 PIPELINE_RECORDED_AT_COL = "__recorded_at"
 
-_PIPELINE_RECORDING_FIELDS = (
+PIPELINE_RECORDING_FIELDS = (
     pa.field(PIPELINE_RUN_ID_COL, pa.large_string()),
     pa.field(PIPELINE_RECORDED_AT_COL, pa.timestamp("us", tz="UTC"), nullable=False),
 )
@@ -159,14 +159,14 @@ def _pipeline_meta_schema() -> pa.Schema:
         [
             pa.field(constants.DATA_RECORD_ID, pa.large_binary()),
             pa.field(constants.NODE_CONTENT_HASH_COL, pa.large_binary()),
-            pa.field(constants.INPUT_DATA_HASH_COL, pa.large_binary()),
+            row_ids.INPUT_DATA_HASH_FIELD,
             pa.field(constants.OUTPUT_DATA_HASH_COL, pa.large_binary()),
             pa.field(constants.DATA_CONTEXT_COL, pa.large_string()),
             pa.field(f"{constants.META_PREFIX}computed", pa.bool_()),
             pa.field(constants.IS_EPHEMERAL_COL, pa.bool_()),
             pa.field(INSTANCE_ID_COL, pa.large_binary()),
             pa.field(RECORD_ID_COL, pa.large_binary()),
-            *_PIPELINE_RECORDING_FIELDS,
+            *PIPELINE_RECORDING_FIELDS,
         ]
     )
 
@@ -3401,7 +3401,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     ) -> None:
         """Report missing or incompatible recording columns and name their table."""
         issues: list[str] = []
-        for expected in _PIPELINE_RECORDING_FIELDS:
+        for expected in PIPELINE_RECORDING_FIELDS:
             index = schema.get_field_index(expected.name)
             if index < 0:
                 issues.append(f"missing {expected.name}")
