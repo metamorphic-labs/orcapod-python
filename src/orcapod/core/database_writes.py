@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+LogTable = tuple[str | None, tuple[str, ...]]
+
 
 class WriteDatabase(Protocol):
     """The database operations needed at the node write sites."""
@@ -79,21 +81,23 @@ class DatabaseWrites:
         *,
         shared_queue: Callable[[WriteDatabase], object | None],
         all_durable: Callable[
-            [WriteDatabase, tuple[str, ...], Collection[bytes]], bool
+            [WriteDatabase, tuple[str, ...], Collection[bytes], str | None], bool
         ],
+        store_schema: Callable[[WriteDatabase, tuple[str, ...]], str | None],
         supports_enrollment: Callable[[WriteDatabase], bool],
     ) -> None:
         self._owned: tuple[WriteDatabase, ...] = owned
         self._shared_queue: Callable[[WriteDatabase], object | None] = shared_queue
         self._queues: dict[int, tuple[WriteDatabase, object | None]] = {}
         self._all_durable: Callable[
-            [WriteDatabase, tuple[str, ...], Collection[bytes]], bool
+            [WriteDatabase, tuple[str, ...], Collection[bytes], str | None], bool
         ] = all_durable
+        self._store_schema = store_schema
         self._supports_enrollment = supports_enrollment
         self._covered: set[int] = {self.queue_id(database) for database in owned}
-        self._writes: dict[tuple[int, tuple[str, ...]], _Write] = {}
+        self._writes: dict[tuple[int, LogTable], _Write] = {}
         self._duplicate_logs: dict[
-            tuple[int, tuple[str, ...]], tuple[WriteDatabase, set[bytes]]
+            tuple[int, LogTable], tuple[WriteDatabase, set[bytes]]
         ] = {}
 
     def _queue(self, database: WriteDatabase) -> object | None:
@@ -159,15 +163,16 @@ class DatabaseWrites:
             if write.function
         }
 
-    def logs_to_replay(self, queue: int) -> dict[tuple[str, ...], set[bytes]] | None:
+    def logs_to_replay(self, queue: int) -> dict[LogTable, set[bytes]] | None:
         """Identify pending logs, or return None when the run wrote no logs here."""
-        logs: dict[tuple[str, ...], set[bytes]] = {}
-        for (identity, full_path), write in self._writes.items():
+        logs: dict[LogTable, set[bytes]] = {}
+        for (identity, table), write in self._writes.items():
             if identity != queue or not write.log_ids:
                 continue
             try:
+                schema, full_path = table
                 path = full_path[len(write.database.base_path) :]
-                if self._all_durable(write.database, path, write.log_ids):
+                if self._all_durable(write.database, path, write.log_ids, schema):
                     # The whole flush was owed even with this log already durable.
                     return {}
             except Exception:
@@ -177,25 +182,29 @@ class DatabaseWrites:
                     exc_info=True,
                 )
                 return {}
-            logs[full_path] = write.log_ids
+            logs[table] = write.log_ids
         return logs or None
 
     def replayed_durable_logs(
         self,
         queue: int,
-        logs: dict[tuple[str, ...], set[bytes]],
+        logs: dict[LogTable, set[bytes]],
     ) -> bool:
         """A duplicate-only replay can find the failed logs now durable elsewhere."""
         try:
-            for full_path, ids in logs.items():
-                replay = self._duplicate_logs.get((queue, full_path))
+            for table, ids in logs.items():
+                replay = self._duplicate_logs.get((queue, table))
                 if replay is None:
                     return False
                 database, duplicates = replay
+                schema, full_path = table
                 path = full_path[len(database.base_path) :]
-                if not ids <= duplicates or not self._all_durable(database, path, ids):
+                if not ids <= duplicates or not self._all_durable(
+                    database, path, ids, schema
+                ):
                     return False
-        except (ValueError, OrcapodDatabaseError):
+        except Exception:
+            logger.debug("Could not verify replayed log durability", exc_info=True)
             return False
         return bool(logs)
 
@@ -214,10 +223,11 @@ class DatabaseWrites:
         if not self._supports_enrollment(database):
             yield
             return
-        key = (self.queue_id(database), database.base_path + path)
-        if self.covers(key[0]):
+        queue = self.queue_id(database)
+        if self.covers(queue):
             yield
             return
+        key = (queue, (self._store_schema(database, path), database.base_path + path))
         previous = self._writes.get(key)
         if previous is not None and function:
             yield
@@ -267,7 +277,10 @@ class DatabaseWrites:
         self, database: WriteDatabase, path: tuple[str, ...]
     ) -> None:
         """Leave dry-run results queued when the table commit kept them there."""
-        key = (self.queue_id(database), database.base_path + path)
+        queue = self.queue_id(database)
+        if self.covers(queue) or not self._supports_enrollment(database):
+            return
+        key = (queue, (self._store_schema(database, path), database.base_path + path))
         write = self._writes.get(key)
         if (
             write is not None

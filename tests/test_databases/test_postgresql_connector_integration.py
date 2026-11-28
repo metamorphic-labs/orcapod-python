@@ -25,7 +25,7 @@ import datetime
 import os
 import uuid
 from collections.abc import Iterator
-from typing import cast
+from typing import Any, cast
 from unittest.mock import DEFAULT, patch
 
 import psycopg
@@ -33,9 +33,18 @@ import pyarrow as pa
 import pytest
 from psycopg import sql
 
-from orcapod.databases import ConnectorArrowDatabase, PostgreSQLConnector
+from orcapod import PipelineJob
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    InMemoryArrowDatabase,
+    PostgreSQLConnector,
+)
 from orcapod.databases._sql_store import STORE_PATH_CATALOG
-from orcapod.errors import OrcapodDatabaseError
+from orcapod.errors import OrcapodDatabaseError, OrcapodDatabaseWriteError
+from orcapod.invocation import InvocationContext
+from orcapod.pipeline.observer import NoOpObserver
+from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
+from orcapod.sources import DictSource
 from orcapod.types import ColumnInfo
 from tests.test_databases.test_sqlite_connector_integration import (
     _check_catalog_operation,
@@ -523,6 +532,157 @@ class TestConnectorArrowDatabaseWithPostgreSQL:
 # ---------------------------------------------------------------------------
 # What the connector states it stores reads back as written (ITL-1162)
 # ---------------------------------------------------------------------------
+
+
+def _attachment_job(attached: ConnectorArrowDatabase) -> PipelineJob:
+    """Log each delivery, including repeats, using the connector attachment."""
+
+    def deliver(ctx: InvocationContext, value: int) -> None:
+        pass
+
+    source = DictSource(
+        data=[{"tag": 1, "value": 2}],
+        tag_columns=["tag"],
+        tag_only_columns=True,
+        source_id="input",
+    )
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    with job:
+        _ = SideEffectPod(deliver, config=SideEffectPodConfig(track_completion=False))(
+            source, label="sink"
+        )
+    job.nodes["sink"].attach_databases(pipeline_database=attached)
+    return job
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("scenario", ["filtered", "read_error", "durable"])
+def test_postgresql_attachment_durability_probe(
+    connector: PostgreSQLConnector,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Check only requested durable IDs, and tolerate a transient probe failure."""
+    attached = ConnectorArrowDatabase(connector)
+    job = _attachment_job(attached)
+    queries: list[str] = []
+    returned_ids: list[bytes] = []
+    read = connector.iter_batches
+
+    def observe_read(
+        query: str, params: Any = None, batch_size: int = 1000
+    ) -> Iterator[pa.RecordBatch]:
+        if not query.startswith('SELECT "__record_id"'):
+            yield from read(query, params, batch_size)
+            return
+        queries.append(query)
+        if scenario == "read_error" and retries:
+            raise psycopg.OperationalError("temporary connector read failure")
+        for batch in read(query, params, batch_size):
+            returned_ids.extend(cast("list[bytes]", batch[0].to_pylist()))
+            yield batch
+
+    def fail_flush() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    class FailRun(NoOpObserver):
+        def on_run_end(self, run_id: str) -> None:
+            raise RuntimeError("observer failed")
+
+    retries = False
+    monkeypatch.setattr(connector, "iter_batches", observe_read)
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", fail_flush)
+        with pytest.raises(OrcapodDatabaseWriteError) as first_error:
+            _ = job.run()
+        assert isinstance(first_error.value.__cause__, OSError), repr(
+            first_error.value.__cause__
+        )
+    (path,) = attached.list_table_paths()
+    records = attached.get_all_records(path, record_id_column="record_id")
+    assert records is not None
+    rows = records.drop(["record_id"])
+    receipt_id = cast(bytes, records["record_id"][0].as_py())
+    other = ConnectorArrowDatabase(connector)
+    other.add_record(path, b"historical", rows.slice(0, 1), flush=True)
+    if scenario == "durable":
+        other.add_record(path, receipt_id, rows, flush=True)
+        attached.add_record(("pending",), b"unrelated", pa.table({"value": [1]}))
+    retries = True
+    with pytest.raises(RuntimeError, match="observer failed"):
+        _ = job.run(observer=FailRun())
+    assert queries and all(" WHERE " in query for query in queries)
+    assert returned_ids == ([receipt_id] if scenario == "durable" else [])
+    assert not other.table_exists(("pending",))
+    committed = other.get_all_records(path)
+    assert committed is not None and committed.num_rows == 2
+
+
+@pytest.mark.postgres
+def test_attachment_retry_survives_replay_in_a_different_schema(
+    connector: PostgreSQLConnector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Durable IDs in the new schema do not publish the same IDs in the old one."""
+    _, _, _, original = connector.current_location()
+    alternate = f"test_{uuid.uuid4().hex[:12]}"
+    base_dsn = _base_dsn()
+    attached = ConnectorArrowDatabase(connector)
+    job = _attachment_job(attached)
+    sink = job.nodes["sink"]
+
+    def fail_flush() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", fail_flush)
+        with pytest.raises(OrcapodDatabaseWriteError) as first_error:
+            _ = job.run()
+        assert isinstance(first_error.value.__cause__, OSError), repr(
+            first_error.value.__cause__
+        )
+    (path,) = attached.list_table_paths()
+
+    with psycopg.connect(base_dsn, autocommit=True) as admin:
+        _ = admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(alternate)))
+        try:
+            with PostgreSQLConnector(
+                f"{base_dsn} options=-csearch_path={alternate}"
+            ) as other:
+                sink.attach_databases(
+                    pipeline_database=ConnectorArrowDatabase(other),
+                )
+                sink.run()
+            connection = connector._require_open()
+            _ = connection.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(alternate))
+            )
+            connection.commit()
+            sink.attach_databases(pipeline_database=attached)
+            sink.clear_cache()
+            with pytest.raises(OrcapodDatabaseWriteError, match="switch back"):
+                _ = job.run()
+            _ = connection.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(original))
+            )
+            connection.commit()
+            # The original batch commits first. The connector may also be
+            # holding a duplicate upsert under the alternate schema.
+            with pytest.raises(OrcapodDatabaseWriteError, match="switch back"):
+                _ = job.run()
+            with PostgreSQLConnector(
+                f"{base_dsn} options=-csearch_path={original}"
+            ) as reopened:
+                committed = ConnectorArrowDatabase(reopened).get_all_records(path)
+                assert committed is not None and committed.num_rows == 1
+        finally:
+            connection = connector._require_open()
+            _ = connection.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(original))
+            )
+            connection.commit()
+            _ = admin.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(alternate))
+            )
 
 
 @pytest.mark.postgres

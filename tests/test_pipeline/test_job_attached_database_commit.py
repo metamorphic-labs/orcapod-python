@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import deltalake
@@ -10,6 +11,7 @@ import pytest
 from typing_extensions import override
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.operators import GroupBy, SelectDataColumns
@@ -290,6 +292,82 @@ async def test_interrupted_best_effort_flush_clears_run_and_retries_both_attachm
     for name in ("first", "second"):
         (log,) = (tmp_path / name).rglob("_delta_log")
         assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_owned_best_effort_interrupt_retains_attachment(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The interrupt propagates, and a later committing run can flush the attachment."""
+    attached = DeltaTableDatabase(tmp_path)
+    job = _make_job(InMemoryArrowDatabase(), attached, source)
+
+    class FailRun(NoOpObserver):
+        def on_run_end(self, run_id: str) -> None:
+            raise RuntimeError("observer failed")
+
+    def interrupt(_database: InMemoryArrowDatabase) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(InMemoryArrowDatabase, "flush", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            await _run(job, runner, observer=FailRun())
+    assert not list(tmp_path.rglob("_delta_log"))
+    assert job.nodes["grouped"].as_table().num_rows == 2
+
+    job.nodes["grouped"].attach_databases(
+        pipeline_database=InMemoryArrowDatabase(), cache_mode=CacheMode.LOG
+    )
+    job.nodes["grouped"].clear_cache()
+    await _run(job, runner)
+    (log,) = tmp_path.rglob("_delta_log")
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_retains_pending_attachment(
+    tmp_path: Path, source: ArrowTableSource
+) -> None:
+    """Cancelling a task with a completed log leaves it buffered until the retry."""
+    attached = DeltaTableDatabase(tmp_path)
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    log_written = asyncio.Event()
+    unblock = asyncio.Event()
+
+    async def wait_for_cancel(x: int) -> int:
+        await unblock.wait()
+        return x
+
+    class ObserveLog(NoOpObserver):
+        def on_node_end(self, node_label: str, node_hash: str) -> None:
+            if node_label == "selected":
+                log_written.set()
+
+    with job:
+        selected = SelectDataColumns(["x"])(source, label="selected")
+        FunctionPod.from_fn(wait_for_cancel, output_keys="waited")(
+            selected, label="slow"
+        )
+    job.nodes["selected"].attach_databases(
+        pipeline_database=attached, cache_mode=CacheMode.LOG
+    )
+    task = asyncio.create_task(job.run_async(observer=ObserveLog()))
+    async with asyncio.timeout(10):
+        await log_written.wait()
+    _ = task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        _ = await task
+    assert not list(tmp_path.rglob("_delta_log"))
+
+    unblock.set()
+    _ = await job.run_async()
+    (log,) = tmp_path.rglob("_delta_log")
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
 
 
 @pytest.mark.asyncio

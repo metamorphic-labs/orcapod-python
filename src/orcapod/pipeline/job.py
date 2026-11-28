@@ -72,7 +72,7 @@ from orcapod.utils.database_errors import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from orcapod.core.database_writes import WriteDatabase
+    from orcapod.core.database_writes import LogTable, WriteDatabase
     from orcapod.core.nodes.source_node import _DeclaredForm  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
     from orcapod.databases._pending_commits import PendingCommits
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
@@ -136,8 +136,20 @@ def _shared_queue(database: WriteDatabase) -> object | None:
         return None
 
 
+def _record_store_schema(database: WriteDatabase, path: tuple[str, ...]) -> str | None:
+    """Capture the schema used by a connector's pending record key."""
+    backend = _backend(database)
+    if isinstance(backend, orcapod.databases.ConnectorArrowDatabase):
+        key = backend._get_record_key(path)  # pyright: ignore[reportPrivateUsage]
+        return backend._schema_from_record_key(key)  # pyright: ignore[reportPrivateUsage]
+    return None
+
+
 def _all_records_durable(
-    database: WriteDatabase, path: tuple[str, ...], ids: Collection[bytes]
+    database: WriteDatabase,
+    path: tuple[str, ...],
+    ids: Collection[bytes],
+    schema: str | None,
 ) -> bool:
     """Check committed IDs separately from buffered retries and duplicate upserts."""
     backend = _backend(database)
@@ -148,8 +160,6 @@ def _all_records_durable(
         key = backend._get_record_key(path)  # pyright: ignore[reportPrivateUsage]
         return unique_ids.issubset(backend._committed_id_index(key))  # pyright: ignore[reportPrivateUsage]
     if isinstance(backend, orcapod.databases.ConnectorArrowDatabase):
-        key = backend._get_record_key(path)  # pyright: ignore[reportPrivateUsage]
-        schema = backend._schema_from_record_key(key)  # pyright: ignore[reportPrivateUsage]
         full_path = backend.base_path + path
         name = backend._path_to_table_name(full_path)  # pyright: ignore[reportPrivateUsage]
         table = backend._find_committed_table(  # pyright: ignore[reportPrivateUsage]
@@ -159,9 +169,15 @@ def _all_records_durable(
             return False
         schema, name = table
         column = backend.RECORD_ID_COLUMN
-        batches = backend._connector.iter_batches(  # pyright: ignore[reportPrivateUsage]
-            f'SELECT "{column}" FROM {sql_table_identifier(name, schema)}'
-        )
+        connector = backend._connector  # pyright: ignore[reportPrivateUsage]
+        query = f'SELECT "{column}" FROM {sql_table_identifier(name, schema)}'
+        if isinstance(connector, orcapod.databases.PostgreSQLConnector):
+            batches = connector.iter_batches(
+                f'{query} WHERE "{column}" = ANY(%s)', (list(unique_ids),)
+            )
+        else:
+            # The generic connector protocol does not require SQL predicates.
+            batches = connector.iter_batches(query)
         for batch in batches:
             unique_ids.difference_update(cast("list[bytes]", batch[column].to_pylist()))
             if not unique_ids:
@@ -218,7 +234,7 @@ class _AttachmentRetry:
     """A failed whole flush, with any pending logs that could make it redundant."""
 
     database: ArrowDatabaseProtocol
-    logs: dict[tuple[str, ...], set[bytes]]
+    logs: dict[LogTable, set[bytes]]
 
 
 def _with_counter(
@@ -1655,6 +1671,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             (pipeline_db, result_db, *self._node_database_views, self._database),
             shared_queue=_shared_queue,
             all_durable=_all_records_durable,
+            store_schema=_record_store_schema,
             supports_enrollment=_supports_attachment_enrollment,
         )
         # A database that commits a table by itself at batch_size: commit what it already
@@ -1744,10 +1761,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         else ()
                     ),
                 )
-                for database in owned:
-                    commit_best_effort(
-                        run_error, lambda: self._flush_owned(database, prepared.writes)
-                    )
+                try:
+                    for database in owned:
+                        commit_best_effort(
+                            run_error,
+                            lambda: self._flush_owned(database, prepared.writes),
+                        )
+                except BaseException:
+                    self._retain_run_attachments(prepared.writes)
+                    raise
+            elif not load_only:
+                self._retain_run_attachments(prepared.writes)
             # Once the owned sequence returns, clear the failed run even if an
             # attachment interrupts cleanup. Keep the attachments it prevented
             # us from attempting, in addition to the one that interrupted us.
@@ -1768,6 +1792,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 for queue, attachment in additional.items():
                     self._retain_attachment_flush(queue, attachment, prepared.writes)
             raise
+
+    def _retain_run_attachments(self, writes: DatabaseWrites) -> None:
+        """Retain new attachment writes when cleanup cannot attempt their flush."""
+        for queue, database in writes.databases().items():
+            self._retain_attachment_flush(
+                queue, cast("ArrowDatabaseProtocol", database), writes
+            )
 
     def _additional_flushes(
         self, prepared: _PreparedRun
