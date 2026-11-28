@@ -250,6 +250,37 @@ def test_explicit_arrow_schema_matches_main(
         assert table.equals(expected, check_metadata=True)
 
 
+def test_universal_native_override_reuses_type_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit native writes reuse type resolution even in a registry with sets."""
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.ensure_types_registered_for_schemas({"data": set[Reading]})
+    native = pa.schema([("data", pa.int64())])
+    marked = native.with_metadata({b"version": b"second"})
+    rows = [{"data": 42}]
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Never:
+        pytest.fail("native write entered explicit checked-set planning")
+
+    monkeypatch.setattr(converter, "_explicit_checked_columns", unexpected)
+    assert converter.python_dicts_to_arrow_table(rows, arrow_schema=native).equals(
+        pa.Table.from_pylist(rows, schema=native)
+    )
+    annotations = {"data": int}
+    converter.python_dicts_to_arrow_table(rows, annotations, native)
+    monkeypatch.setattr(converter, "_checked_storage_for_annotation", unexpected)
+    for target in (marked, native, marked):
+        expected = pa.Table.from_pylist(rows, schema=target)
+        assert converter.python_dicts_to_arrow_table(rows, annotations, target).equals(
+            expected, check_metadata=True
+        )
+        assert converter.python_dicts_to_arrow_table(rows, arrow_schema=target).equals(
+            expected, check_metadata=True
+        )
+
+
 @dataclass(frozen=True)
 class ProjectedRecord:
     """The leading field is deliberately omitted from the target storage."""

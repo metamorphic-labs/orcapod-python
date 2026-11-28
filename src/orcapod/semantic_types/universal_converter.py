@@ -84,6 +84,10 @@ _register_in_progress: contextvars.ContextVar[set[type] | None] = (
 )
 
 
+class _UseCheckedSetStorage(Exception):
+    """Switch table builders when resolving an annotation with a checked set."""
+
+
 class _CheckedSetColumn(NamedTuple):
     """A field that needs specialized set storage."""
 
@@ -326,6 +330,7 @@ class UniversalTypeConverter:
         # Cache for conversion functions
         self._python_to_arrow_converters: dict[DataType, Callable] = {}
         self._arrow_to_python_converters: dict[pa.DataType, Callable] = {}
+        self._explicit_value_converters: dict[DataType, Callable[[Any], Any]] = {}
 
         self._set_storage_plans: dict[tuple[DataType, pa.DataType], _StoragePlan] = {}
         self._checked_set_storage: dict[DataType, pa.DataType] = {}
@@ -1356,7 +1361,14 @@ class UniversalTypeConverter:
             field_name: self.get_python_to_arrow_converter(python_type)
             for field_name, python_type in python_schema.items()
         }
+        return self._convert_struct_rows(python_dicts, converters)
 
+    @staticmethod
+    def _convert_struct_rows(
+        python_dicts: list[dict[str, Any]],
+        converters: dict[str, Callable[[Any], Any]],
+    ) -> list[dict[str, Any]]:
+        """Convert rows with the resolved value converters."""
         converted_data = []
         for record in python_dicts:
             converted_record = {}
@@ -1462,15 +1474,28 @@ class UniversalTypeConverter:
             )
             python_schema = self.arrow_schema_to_python_schema(arrow_schema)
 
-        if arrow_schema is None:
-            schema, checked_columns = self._inferred_table_schema(
-                tuple(python_schema.items())
+        if arrow_schema is not None:
+            # Reuse the normal converter lookup pass. Only a checked-set
+            # annotation needs a plan tied to the target Arrow fields.
+            try:
+                converters = {
+                    name: self._get_explicit_value_converter(annotation)
+                    for name, annotation in python_schema.items()
+                }
+            except _UseCheckedSetStorage:
+                return self._storage_table(
+                    python_dicts,
+                    python_schema,
+                    arrow_schema,
+                    self._explicit_checked_columns(python_schema, arrow_schema),
+                )
+            return pa.Table.from_pylist(
+                self._convert_struct_rows(python_dicts, converters), schema=arrow_schema
             )
-        else:
-            schema = arrow_schema
-            checked_columns = self._explicit_checked_columns(
-                python_schema, arrow_schema
-            )
+
+        schema, checked_columns = self._inferred_table_schema(
+            tuple(python_schema.items())
+        )
         if checked_columns:
             return self._storage_table(
                 python_dicts, python_schema, schema, checked_columns
@@ -1479,6 +1504,22 @@ class UniversalTypeConverter:
             python_dicts, python_schema=python_schema
         )
         return pa.Table.from_pylist(struct_dicts, schema=schema)
+
+    def _get_explicit_value_converter(
+        self, annotation: DataType
+    ) -> Callable[[Any], Any]:
+        """Cache ordinary table converters by type, independently of Arrow schemas."""
+        try:
+            return self._explicit_value_converters[annotation]
+        except KeyError:
+            pass
+        if self._checked_storage_for_annotation(annotation) is not None:
+            raise _UseCheckedSetStorage
+        converter = self.get_python_to_arrow_converter(annotation)
+        if annotation in self._checked_set_storage:
+            raise _UseCheckedSetStorage
+        self._explicit_value_converters[annotation] = converter
+        return converter
 
     def _storage_table(
         self,
@@ -1633,22 +1674,7 @@ class UniversalTypeConverter:
             annotation = python_schema.get(field.name)
             if annotation is None:
                 continue
-            if annotation not in self._python_to_arrow_types:
-                # Explicit writes do not register classes. An already registered
-                # annotation can still be cold in the Python-to-Arrow cache.
-                base = (
-                    next(arg for arg in get_args(annotation) if arg is not type(None))
-                    if _is_optional_type(annotation)
-                    else annotation
-                )
-                logical_type = self._logical_type_registry.get_by_python_type(
-                    typing.cast(type, base)
-                )
-                if logical_type is not None and self._contains_checked_set(
-                    annotation, logical_type.get_arrow_extension_type().storage_type
-                ):
-                    self.python_type_to_arrow_type(annotation)
-            declared = self._checked_set_storage.get(annotation)
+            declared = self._checked_storage_for_annotation(annotation)
             if declared is None:
                 continue
             field_type = field.type
@@ -1669,6 +1695,30 @@ class UniversalTypeConverter:
                 )
             )
         return tuple(columns)
+
+    def _checked_storage_for_annotation(
+        self, annotation: DataType
+    ) -> pa.DataType | None:
+        """Resolve checked storage for a registered type, including on a cold write."""
+        if (
+            self._logical_type_registry is not None
+            and annotation not in self._python_to_arrow_types
+        ):
+            # Explicit writes do not register classes. A registered annotation
+            # can still be cold in the Python-to-Arrow cache.
+            base = (
+                next(arg for arg in get_args(annotation) if arg is not type(None))
+                if _is_optional_type(annotation)
+                else annotation
+            )
+            logical_type = self._logical_type_registry.get_by_python_type(
+                typing.cast(type, base)
+            )
+            if logical_type is not None and self._contains_checked_set(
+                annotation, logical_type.get_arrow_extension_type().storage_type
+            ):
+                self.python_type_to_arrow_type(annotation)
+        return self._checked_set_storage.get(annotation)
 
     def _encode_set_columns(
         self,
@@ -2471,6 +2521,7 @@ class UniversalTypeConverter:
         self._typeddict_to_struct_signature.clear()
         self._created_type_names.clear()
         self._python_to_arrow_converters.clear()
+        self._explicit_value_converters.clear()
         self._set_storage_plans.clear()
         self._checked_set_storage.clear()
         self._inferred_table_schema.cache_clear()
