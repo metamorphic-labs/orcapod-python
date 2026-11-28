@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import pyarrow as pa
+
+from orcapod.core.sources._float_narrowing import (
+    float32_column_names,
+    warn_first_python_float,
+)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
@@ -93,8 +99,26 @@ class ListSource(RootSource):
         )
 
         # Build rows: each row is tag_fields merged with {name: element}.
-        rows = []
-        for idx, element in enumerate(self._elements):
+        float32_columns = (
+            ()
+            if isinstance(data, (pa.Array, pa.ChunkedArray))
+            else float32_column_names(data_schema)
+        )
+        rows: list[dict[str, Any]] = []
+        elements = enumerate(self._elements)
+        first_tag = None
+        if float32_columns and self._elements:
+            idx, element = next(elements)
+            first_tag = tag_function(element, idx)
+            row = dict(
+                cast(TagProtocol, first_tag).as_dict()
+                if hasattr(first_tag, "as_dict")
+                else first_tag
+            )
+            row[name] = element
+            rows.append(row)
+
+        for idx, element in elements:
             tag_fields = tag_function(element, idx)
             if hasattr(tag_fields, "as_dict"):
                 tag_fields = tag_fields.as_dict()
@@ -108,6 +132,10 @@ class ListSource(RootSource):
             else [k for k in (rows[0].keys() if rows else []) if k != name]
         )
 
+        if float32_columns and rows:
+            warn_first_python_float(
+                rows[0], float32_columns, first_tag, python_column=name
+            )
         arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
             rows, python_schema=data_schema
         )
@@ -121,7 +149,7 @@ class ListSource(RootSource):
             )
 
         self._key_columns = normalize_record_id_columns(record_id_columns) or ()
-        builder = SourceStreamBuilder(self.data_context, self.orcapod_config)
+        builder = SourceStreamBuilder(self.data_context)
         result = builder.build(
             arrow_table,
             tag_columns=tag_columns,
