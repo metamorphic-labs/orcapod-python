@@ -6,9 +6,12 @@ import contextlib
 import enum
 import logging
 import sys
-from collections.abc import Iterator, Sequence
+import uuid
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
+
+from typing_extensions import override
 
 import orcapod
 from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
@@ -20,6 +23,7 @@ from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
+from orcapod.databases._pending_commits import PendingCommit
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -51,13 +55,13 @@ from orcapod.types import NodeConfig
 from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
-    flush_best_effort,
 )
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from orcapod.core.database_writes import WriteDatabase
+    from orcapod.databases._pending_commits import PendingCommits
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import Pipeline
@@ -75,14 +79,37 @@ def _backend(database: WriteDatabase) -> WriteDatabase:
     return database
 
 
+class _QueueProbe(PendingCommit):
+    """Capture the queue that registers a dependency through a forwarding view."""
+
+    queue: PendingCommits | None = None
+
+    @override
+    def add_dependent(self, queue: PendingCommits, key: str, record_id: bytes) -> None:
+        """Identify the queue without retaining any dependent records."""
+        self.queue = queue
+
+
 def _shared_queue(database: WriteDatabase) -> object | None:
-    """Use the shared queue as the identity of a built-in store and its views."""
+    """Identify scoped views by their actual pending queue."""
     backend = _backend(database)
-    return getattr(backend, "_pending_commits", None)
+    queue = getattr(backend, "_pending_commits", None)
+    if queue is not None or not database.stores_records:
+        return queue
+
+    # A protocol wrapper can forward guards without exposing its backend. Use a
+    # fresh table and id with no insert, so exiting the guard removes it.
+    probe = _QueueProbe()
+    nonce = uuid.uuid4()
+    try:
+        with database.guard_record((f"queue_probe_{nonce.hex}",), nonce.bytes, probe):
+            return probe.queue
+    except (ValueError, OrcapodDatabaseError, NotImplementedError):
+        return None
 
 
 def _all_records_durable(
-    database: WriteDatabase, path: tuple[str, ...], ids: Sequence[bytes]
+    database: WriteDatabase, path: tuple[str, ...], ids: Collection[bytes]
 ) -> bool:
     """Check committed IDs separately from buffered retries and duplicate upserts."""
     backend = _backend(database)
@@ -238,7 +265,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._database = database
         self._result_database: "ArrowDatabaseProtocol | None" = result_database
         self._node_database_views: "tuple[ArrowDatabaseProtocol, ...]" = ()
-        self._retry_function_flushes: "dict[int, ArrowDatabaseProtocol]" = {}
+        self._retry_attachment_flushes: "dict[int, ArrowDatabaseProtocol]" = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
         # that saved configuration. Its function nodes get no database rather than the
@@ -1273,7 +1300,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             OrcapodDatabaseError: If writes still pending from before the run cannot be committed.
         """
         import hashlib
-        import uuid
 
         if (
             isinstance(commit_every_rows, bool)
@@ -1538,8 +1564,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             # been withdrawn, and pending results still gate their dependent records.
             # A cancelled or interrupted run clears its nodes without flushing here.
             if isinstance(run_error, Exception) and not load_only:
-                flush_best_effort(
-                    run_error,
+                owned = (
                     prepared.pipeline_db,
                     prepared.result_db,
                     # Records a separate result database's flush released (ITL-1408).
@@ -1549,9 +1574,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         else ()
                     ),
                 )
+                for database in owned:
+                    commit_best_effort(
+                        run_error, lambda: self._flush_owned(database, prepared.writes)
+                    )
                 for queue, database in self._additional_flushes(prepared).items():
                     commit_best_effort(
-                        run_error, lambda: self._flush_attachment(queue, database)
+                        run_error,
+                        lambda: self._flush_attachment(
+                            queue, database, prepared.writes
+                        ),
                     )
             clear_run_rows(plan.to_run)
             raise
@@ -1559,20 +1591,43 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _additional_flushes(
         self, prepared: _PreparedRun
     ) -> "dict[int, ArrowDatabaseProtocol]":
-        """Include unfinished whole flushes of attachments with function table writes."""
+        """Include unfinished attachment flushes outside the current owned sequence."""
         # Job nodes supply the full database protocol at all the tracked write sites.
         current = cast("dict[int, ArrowDatabaseProtocol]", prepared.writes.databases())
         function = cast(
             "dict[int, ArrowDatabaseProtocol]", prepared.writes.function_databases()
         )
-        additional = self._retry_function_flushes | current
-        self._retry_function_flushes.update(function)
-        return additional
+        additional = self._retry_attachment_flushes | current
+        self._retry_attachment_flushes.update(function)
+        return {
+            queue: database
+            for queue, database in additional.items()
+            if not prepared.writes.covers(queue)
+        }
 
-    def _flush_attachment(self, queue: int, database: "ArrowDatabaseProtocol") -> None:
-        """Flush the attachment, retiring any retry once the flush succeeds."""
+    def _flush_owned(
+        self, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Use the existing owned flush and retire any retry it now covers."""
         database.flush()
-        _ = self._retry_function_flushes.pop(queue, None)
+        _ = self._retry_attachment_flushes.pop(writes.queue_id(database), None)
+
+    def _flush_attachment(
+        self, queue: int, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Keep a failed whole flush eligible even if its logs are already durable."""
+        try:
+            database.flush()
+        except Exception:
+            # Logs still pending are enrolled by replay, unless another handle
+            # makes them durable first. Remember logs already durable here,
+            # because replay alone cannot recover the failed whole flush.
+            if queue not in self._retry_attachment_flushes and writes.has_durable_logs(
+                queue
+            ):
+                self._retry_attachment_flushes[queue] = database
+            raise
+        _ = self._retry_attachment_flushes.pop(queue, None)
 
     def _finish_run(
         self,
@@ -1622,17 +1677,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # across databases too, so no order of these flushes publishes a record
                 # before its result.
                 additional = self._additional_flushes(prepared)
-                database.flush()
+                self._flush_owned(database, prepared.writes)
                 database = result_db
-                database.flush()
+                self._flush_owned(database, prepared.writes)
                 if self._result_database is not None:
                     # A separate result database (ITL-1408): records the result flush
                     # just released are still queued in the pipeline database.
                     database = pipeline_db
-                    database.flush()
+                    self._flush_owned(database, prepared.writes)
                 # Node writes can target their own database objects (ITL-1383).
                 for queue, database in additional.items():
-                    self._flush_attachment(queue, database)
+                    self._flush_attachment(queue, database, prepared.writes)
         except OrcapodDatabaseReadError as exc:
             # A stored table could not be read: report the read failure itself.
             exc.add_note(pending_note)

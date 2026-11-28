@@ -7,8 +7,11 @@ from pathlib import Path
 import deltalake
 import pyarrow as pa
 import pytest
+from typing_extensions import override
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.operators import GroupBy, SelectDataColumns
 from orcapod.databases import (
     ConnectorArrowDatabase,
@@ -486,18 +489,25 @@ async def test_durable_connector_duplicates_leave_the_attachment_unflushed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("scopes", ["descendant", "sibling", "sibling_auto_commit"])
 @pytest.mark.parametrize("fail_run", [False, True])
 async def test_an_alias_of_a_wrapped_job_store_keeps_main_flush_order(
     tmp_path: Path,
     runner: str,
     source: ArrowTableSource,
     monkeypatch: pytest.MonkeyPatch,
+    scopes: str,
     *,
     fail_run: bool,
 ) -> None:
     """The existing whole flushes cover an alias behind a protocol wrapper."""
-    store = ProtocolDatabase(DeltaTableDatabase(tmp_path))
-    job = _make_job(store, store.at("alias"), source)
+    database = DeltaTableDatabase(
+        tmp_path, batch_size=2 if scopes == "sibling_auto_commit" else 1000
+    )
+    owner = () if scopes == "descendant" else ("owned",)
+    store = ProtocolDatabase(database.at(*owner))
+    alias = store.at("alias") if scopes == "descendant" else database.at("alias")
+    job = _make_job(store, alias, source)
     original_flush = DeltaTableDatabase.flush
     paths: list[tuple[str, ...]] = []
 
@@ -515,7 +525,7 @@ async def test_an_alias_of_a_wrapped_job_store_keeps_main_flush_order(
             await _run(job, runner, observer=FailRun())
     else:
         await _run(job, runner)
-    assert paths == [("job",), ("job", "_result")]
+    assert paths == [(*owner, "job"), (*owner, "job", "_result")]
     (log,) = (tmp_path / "alias").rglob("_delta_log")
     assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
 
@@ -566,6 +576,114 @@ async def test_an_attached_database_flush_includes_other_writes_after_auto_commi
     await _run(job, runner)
     assert (tmp_path / "attached" / "pending" / "_delta_log").is_dir()
     assert len(list((tmp_path / "attached").rglob("_delta_log"))) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("fail_run", [False, True])
+async def test_retry_flushes_operator_attachment_after_auto_commit(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_run: bool,
+) -> None:
+    """Retry the whole flush even when the log table committed during the write."""
+    root = tmp_path / "attached"
+    attached = DeltaTableDatabase(root, batch_size=2)
+    job = _make_job(DeltaTableDatabase(tmp_path / "owned"), attached, source)
+    attached.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+    original_flush = attached.flush
+    calls = 0
+
+    def flush() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("temporary attachment flush failure")
+        original_flush()
+
+    class FailRun(NoOpObserver):
+        @override
+        def on_run_end(self, run_id: str) -> None:
+            raise RuntimeError("observer failed")
+
+    monkeypatch.setattr(attached, "flush", flush)
+    if fail_run:
+        with pytest.raises(RuntimeError, match="observer failed"):
+            await _run(job, runner, observer=FailRun())
+    else:
+        with pytest.raises(OrcapodDatabaseWriteError) as error:
+            await _run(job, runner)
+        assert isinstance(error.value.__cause__, OSError)
+    assert calls == 1
+    (log,) = root.rglob("_delta_log")
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+    assert not (root / "pending" / "_delta_log").exists()
+
+    await _run(job, runner)
+    assert calls == 2
+    assert (root / "pending" / "_delta_log").is_dir()
+    node = job.nodes["grouped"]
+    assert isinstance(node, OperatorJobNode)
+    node.clear_cache()
+    await _run(job, runner)
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("binding", ["same_view", "sibling", "wrapped_sibling"])
+async def test_retry_does_not_flush_an_attachment_again_after_binding_it_to_the_job(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+    binding: str,
+) -> None:
+    """The regular job commit now covers the failed attachment's underlying store."""
+    root = DeltaTableDatabase(tmp_path)
+    attached = root.at("attached")
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    with job:
+        _ = total.pod(source, label="sum")
+    node = job.nodes["sum"]
+    assert isinstance(node, FunctionJobNode)
+    node.attach_databases(
+        pipeline_database=InMemoryArrowDatabase(), result_database=attached
+    )
+    attached.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+    original_flush = DeltaTableDatabase.flush
+    paths: list[tuple[str, ...]] = []
+    fail_next = True
+
+    def flush(database: DeltaTableDatabase) -> None:
+        nonlocal fail_next
+        paths.append(database.base_path)
+        if fail_next:
+            fail_next = False
+            raise OSError("temporary attachment flush failure")
+        original_flush(database)
+
+    monkeypatch.setattr(DeltaTableDatabase, "flush", flush)
+    with pytest.raises(OrcapodDatabaseWriteError) as error:
+        await _run(job, runner)
+    assert isinstance(error.value.__cause__, OSError)
+    assert paths == [("attached",)]
+
+    result = attached if binding == "same_view" else root.at("result")
+    job.bind(
+        result_database=ProtocolDatabase(result)
+        if binding == "wrapped_sibling"
+        else result
+    )
+    node.clear_cache()
+    paths.clear()
+    await _run(job, runner)
+    expected_count = 1 if binding == "wrapped_sibling" else 2
+    assert paths == [result.base_path] * expected_count
+    assert (tmp_path / "attached" / "pending" / "_delta_log").is_dir()
 
 
 @pytest.mark.asyncio
