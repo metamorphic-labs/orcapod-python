@@ -1,11 +1,22 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from orcapod.protocols import core_protocols as cp
+
+if TYPE_CHECKING:
+    from orcapod.pipeline.pod_invocation import PodInvocation
+
+
+@runtime_checkable
+class _PreparesInvocation(Protocol):
+    """Optional validation before dispatching a capture to multiple trackers."""
+
+    def prepare_invocation(self, invocation: PodInvocation) -> Callable[[], None]: ...
 
 
 class BasicTrackerManager:
@@ -35,13 +46,19 @@ class BasicTrackerManager:
 
     def record_operator_pod_invocation(
         self,
-        pod: cp.PodProtocol,
+        pod: cp.OperatorPodProtocol,
         upstreams: tuple[cp.StreamProtocol, ...] = (),
         label: str | None = None,
     ) -> None:
         """Record the invocation of a pod in the tracker."""
-        for tracker in self.get_active_trackers():
-            tracker.record_operator_pod_invocation(pod, upstreams, label=label)
+        from orcapod.pipeline.pod_invocation import OperatorInvocation
+
+        self._record(
+            partial(OperatorInvocation, pod, upstreams, label),
+            lambda tracker: tracker.record_operator_pod_invocation(
+                pod, upstreams, label=label
+            ),
+        )
 
     def record_function_pod_invocation(
         self,
@@ -50,8 +67,14 @@ class BasicTrackerManager:
         label: str | None = None,
     ) -> None:
         """Record the invocation of a data function to the tracker."""
-        for tracker in self.get_active_trackers():
-            tracker.record_function_pod_invocation(pod, input_stream, label=label)
+        from orcapod.pipeline.pod_invocation import FunctionInvocation
+
+        self._record(
+            partial(FunctionInvocation, pod, (input_stream,), label),
+            lambda tracker: tracker.record_function_pod_invocation(
+                pod, input_stream, label=label
+            ),
+        )
 
     def record_side_effect_pod_invocation(
         self,
@@ -60,8 +83,34 @@ class BasicTrackerManager:
         label: str | None = None,
     ) -> None:
         """Record a side-effect pod invocation in all active trackers."""
-        for tracker in self.get_active_trackers():
-            tracker.record_side_effect_pod_invocation(pod, input_stream, label=label)
+        from orcapod.pipeline.pod_invocation import SideEffectInvocation
+
+        self._record(
+            partial(SideEffectInvocation, pod, (input_stream,), label),
+            lambda tracker: tracker.record_side_effect_pod_invocation(
+                pod, input_stream, label=label
+            ),
+        )
+
+    def _record(
+        self,
+        make_invocation: Callable[[], PodInvocation],
+        record: Callable[[cp.TrackerProtocol], None],
+    ) -> None:
+        """Preflight nested captures before dispatching the recording callbacks."""
+        trackers = self.get_active_trackers()
+        if len(trackers) > 1:
+            preparers = [
+                tracker
+                for tracker in trackers
+                if isinstance(tracker, _PreparesInvocation)
+            ]
+            if preparers:
+                invocation = make_invocation()
+                for tracker in preparers:
+                    _ = tracker.prepare_invocation(invocation)
+        for tracker in trackers:
+            record(tracker)
 
     @contextmanager
     def no_tracking(self) -> Generator[None, Any, None]:
