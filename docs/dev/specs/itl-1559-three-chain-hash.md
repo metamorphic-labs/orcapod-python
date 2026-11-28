@@ -143,6 +143,10 @@ the graph.
   the underlying stream for the chains. A plain stream and the job node compiled from
   the same computation are intended to agree on structure and source chain, subject
   to the capture and saved-form limits above (ITL-1470).
+- The step 1 walk tracks bindings through wrappers, including stored-result
+  `DerivedSource` objects whose origin belongs to another job. A rebind in the
+  origin job refreshes dependent source chains. A live input to another job that
+  depends directly on a job slot is still refused.
 
 ## 3. Pipeline hash changes and row ids
 
@@ -320,9 +324,10 @@ Other slot and capture behavior from PRs 577, 608 and 613:
 - Foreign or standalone mutable slot objects, captured slot renames, and a slot
   label that collides with a step label remain subject to the existing refusals.
   A rename changes the name chain and would require an explicit graph operation.
-- A captured leaf must be a source, and a slot binding must have its own source
-  identity without depending on another slot. Composite bindings are separate work
-  (ITL-1127).
+- A captured leaf must be a source. Direct dependencies on mutable job slots
+  remain subject to the existing binding checks. General support for composite
+  bindings is separate work (ITL-1127). PR 633 already follows accepted bindings
+  through sources backed by another job's stored results.
 - Capture and recompilation of a loaded job remain separate work (ITL-1560).
   Step 4 prepares the graph with stable keys and ordered inputs.
 
@@ -526,6 +531,10 @@ one source (ITL-1554).
   and custom operators beyond the step 1 limits remains open. So do the exact
   write-if-missing synchronization mechanism and plain-stream equality behavior
   outside graph keys.
+- The integration order for PRs 608 and 613 relative to the remaining steps is
+  open. The original proposal was to take both after PR 577. Step 2b requires the
+  positioned input work from PR 587, and step 3 re-keys its edges. The choice of
+  how to integrate that work remains open.
 
 ## 12. Rebinding, saved jobs, and cost
 
