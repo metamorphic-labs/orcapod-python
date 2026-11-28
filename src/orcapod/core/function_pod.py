@@ -186,6 +186,9 @@ class _FunctionPodBase(TraceableBase):
         return self.data_function
 
     def pipeline_identity_structure(self) -> Any:
+        """Include the parameter that receives the invocation context, when set."""
+        if self._ctx_arg_name is not None:
+            return (self.data_function, self._ctx_arg_name)
         return self.data_function
 
     def _build_invocation_context(
@@ -1918,6 +1921,8 @@ def function_pod(
         function_name: Name of the function pod; defaults to ``func.__name__``.
         version: Version string for the data function.
         label: Optional label for tracking.
+        ctx_arg: Name of the invocation context parameter. The pod uses this
+            name for injection and the decorator cache uses it to scope results.
         result_database: Optional database for data-level caching
             (wraps the data function in ``CachedDataFunction``).
         pod_cache_database: Optional database for pod-level caching
@@ -1934,6 +1939,7 @@ def function_pod(
     """
 
     def decorator(func: Callable) -> CallableWithPodProtocol:
+        """Build the pod and give its decorator cache the same context parameter."""
         if func.__name__ == "<lambda>":
             raise ValueError("Lambda functions cannot be used with function_pod")
 
@@ -1952,6 +1958,7 @@ def function_pod(
             data_function = CachedDataFunction(
                 data_function,
                 result_database=result_database,
+                context_parameter=ctx_arg,
             )
 
         # Create a simple typed function pod

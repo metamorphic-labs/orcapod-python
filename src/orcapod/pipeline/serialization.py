@@ -761,6 +761,23 @@ def source_config_has_inherited_types(config: object) -> bool:
     return kind == "derived"
 
 
+def saved_source_identifiers(config: dict[str, Any]) -> set[tuple[str, str]]:
+    """Read the source ID and content hash available without rebuilding a source."""
+    inner = config.get("inner_source")
+    while config.get("source_type") == "cached" and isinstance(inner, dict):
+        config = cast("dict[str, Any]", inner)
+        inner = config.get("inner_source")
+
+    identifiers: set[tuple[str, str]] = set()
+    source_id = saved_source_id(config)
+    if source_id != "unknown":
+        identifiers.add(("source_id", source_id))
+    content_hash = config.get("content_hash")
+    if isinstance(content_hash, str):
+        identifiers.add(("content_hash", content_hash))
+    return identifiers
+
+
 def _source_proxy_from_config(
     config: dict[str, Any],
     node_descriptor: dict[str, Any] | None = None,
