@@ -215,6 +215,20 @@ def _check_result_table(table: pa.Table, record_id_column: str | None) -> None:
     require_names_not_system(names - bookkeeping - source_info)
 
 
+def context_result_path(
+    uri: tuple[str, ...], context_parameter: str | None
+) -> tuple[str, ...]:
+    """Scope context-taking results without adding to the store's required depth."""
+    if context_parameter is None:
+        return uri
+    *name_path, output_schema_hash, major_version, function_type = uri
+    return (
+        *name_path,
+        f"{output_schema_hash}:{major_version}:ctx:{context_parameter}",
+        function_type,
+    )
+
+
 class ResultCache:
     """Shared result caching backed by an ``ArrowDatabaseProtocol``.
 
@@ -334,6 +348,11 @@ class ResultCache:
         not report or refuse them a second time.
         """
         self._stale_tables_checked = True
+
+    def check_before_side_effect(self, data_context_key: str) -> None:
+        """Apply the stale-table check even when a call bypasses cache lookup."""
+        if self._delivers_side_effects:
+            self._account_for_stale_tables(data_context_key)
 
     def _account_for_stale_tables(self, data_context_key: str) -> None:
         """Report or refuse, once per cache object, stored results of other generations.
