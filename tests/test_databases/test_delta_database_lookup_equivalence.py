@@ -73,6 +73,61 @@ def _assert_same(actual: pa.Table | None, expected: pa.Table | None) -> None:
     assert _sorted(actual) == _sorted(expected)
 
 
+@pytest.mark.parametrize(
+    ("predicate", "selected"),
+    [
+        ({"pending_only": "added"}, "stored_only"),
+        ({"stored_only": "held"}, "pending_only"),
+        ({"group": "match"}, "pending_only"),
+        ({"group": "pending"}, "stored_only"),
+        ({"key": 200}, "group"),
+    ],
+    ids=[
+        "pending-predicate",
+        "stored-predicate",
+        "pending-column",
+        "omitted-column",
+        "unsigned-predicate",
+    ],
+)
+def test_projected_lookup_matches_full_schema_with_pending_rows(
+    tmp_path: Path, predicate: dict[str, Any], selected: str
+) -> None:
+    """Projection retains typed nulls across schema evolution and restores predicate types."""
+    db = DeltaTableDatabase(tmp_path)
+    db.add_records(
+        PATH,
+        pa.table(
+            {
+                "rid": [b"a"],
+                "key": pa.array([200], pa.uint8()),
+                "group": ["match"],
+                "stored_only": ["held"],
+            }
+        ),
+        record_id_column="rid",
+    )
+    db.flush()
+    db.add_records(
+        PATH,
+        pa.table(
+            {
+                "rid": [b"b", b"c"],
+                "key": pa.array([100, 101], pa.uint8()),
+                "group": ["pending", "match"],
+                "pending_only": ["added", "also added"],
+            }
+        ),
+        record_id_column="rid",
+    )
+    expected = _expected(db, predicate)
+    assert expected is not None
+    actual = db.get_records_with_column_value(
+        PATH, predicate, record_id_column="rid", columns=[selected]
+    )
+    _assert_same(actual, expected.select([selected, "rid"]))
+
+
 LOOKUPS: list[dict[str, Any]] = [
     {"key": b"key-3"},  # indexed binary
     {"group": "g1"},  # indexed string

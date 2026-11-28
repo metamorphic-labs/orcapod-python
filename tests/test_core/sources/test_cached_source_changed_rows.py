@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
-import time
 import textwrap
 import warnings
 from datetime import datetime, timezone
@@ -23,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.sources import cached_source
 from orcapod.core.sources.cached_source import SOURCE_RECORDED_AT_COL
 from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
@@ -30,6 +30,7 @@ from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
 from orcapod.databases.sqlite_connector import SQLiteConnector
 from orcapod.errors import (
     CachedSourceChangedRowError,
+    CachedSourceIdMismatchError,
     InputValidationError,
     SourceCheckFailedWarning,
     UnstorableColumnError,
@@ -124,6 +125,7 @@ def _write(path: Path, rows: list[Row], arrangement: str = "as_declared") -> Non
 
 
 def _csv(path: Path, arrangement: str = "as_declared", *, keyed: bool = True) -> Any:
+    """Declare the CSV input without materializing a cache."""
     kwargs: dict[str, Any] = {}
     if keyed:
         kwargs["record_id_columns"] = ARRANGEMENTS[arrangement]["keys"]
@@ -139,10 +141,12 @@ def _csv(path: Path, arrangement: str = "as_declared", *, keyed: bool = True) ->
 def _cached(
     path: Path, cache: Any, arrangement: str = "as_declared", *, keyed: bool = True
 ) -> CachedSource:
+    """Wrap the source without reading or writing the cache."""
     return CachedSource(_csv(path, arrangement, keyed=keyed), cache_database=cache)
 
 
 def _job(source: Any, database: Any) -> PipelineJob:
+    """Build the job without running it."""
     job = PipelineJob(name="readings_job", database=database)
     with job:
         summarize.pod(source, label="summary")
@@ -150,10 +154,12 @@ def _job(source: Any, database: Any) -> PipelineJob:
 
 
 def _run(job: PipelineJob, orchestrator: str) -> Any:
+    """Run the job and materialize the caches it reads."""
     return job.run(orchestrator=ORCHESTRATORS[orchestrator]())
 
 
 def _presented(source: Any) -> list[Row]:
+    """Read the source, materializing its cache if needed, and sort its rows."""
     return sorted(
         (r["subject"], r["session"], r["value"], r["count"])
         for r in source.as_table().to_pylist()
@@ -293,6 +299,59 @@ def test_a_changed_tag_only_or_data_only_cell_is_a_changed_row(tmp_path: Path) -
         _ = _cached(path, cache).as_table()
 
 
+@pytest.mark.parametrize("explicit_path", [False, True], ids=["automatic", "explicit"])
+def test_changed_delivery_recommends_a_new_source_id_only_for_automatic_paths(
+    explicit_path: bool,
+) -> None:
+    """Changing the source ID selects fresh storage only for automatic paths."""
+    database = InMemoryArrowDatabase()
+    path = ("explicit",) if explicit_path else None
+
+    def cache(
+        name: str, value: int, cache_path: tuple[str, ...] | None
+    ) -> CachedSource:
+        return ArrowTableSource(
+            pa.table({"id": [1], "value": [value]}),
+            record_id_columns="id",
+            source_id=name,
+        ).cached(database, cache_path=cache_path)
+
+    _ = cache("readings", 10, path).as_table()
+    with pytest.raises(
+        CachedSourceChangedRowError, match="Use a new cache path"
+    ) as exc:
+        _ = cache("readings", 20, path).as_table()
+    assert ("new source id" in str(exc.value)) == (not explicit_path)
+
+    if explicit_path:
+        with pytest.raises(CachedSourceIdMismatchError):
+            _ = cache("changed", 20, path).as_table()
+    assert cache("changed", 20, ("fresh",) if explicit_path else path).as_table()[
+        "value"
+    ].to_pylist() == [20]
+
+
+class _CacheClock:
+    """A controllable UTC clock for cached-source writes."""
+
+    early = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    later = datetime(2026, 1, 2, 12, tzinfo=timezone.utc)
+    instant = early
+
+    @classmethod
+    def now(cls, tz: timezone) -> datetime:
+        """Return the current test instant in the requested timezone."""
+        return cls.instant.astimezone(tz)
+
+
+@pytest.fixture
+def cache_clock(monkeypatch: pytest.MonkeyPatch) -> type[_CacheClock]:
+    """Replace only the cached-source write clock for this test."""
+    monkeypatch.setattr(_CacheClock, "instant", _CacheClock.early)
+    monkeypatch.setattr(cached_source, "datetime", _CacheClock)
+    return _CacheClock
+
+
 # ---------------------------------------------------------------------------
 # What stays accepted
 # ---------------------------------------------------------------------------
@@ -301,7 +360,7 @@ def test_a_changed_tag_only_or_data_only_cell_is_a_changed_row(tmp_path: Path) -
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
 @pytest.mark.parametrize("arrangement", list(ARRANGEMENTS))
 def test_the_same_rows_delivered_again_write_nothing(
-    tmp_path: Path, orchestrator: str, arrangement: str
+    tmp_path: Path, orchestrator: str, arrangement: str, cache_clock: type[_CacheClock]
 ) -> None:
     path = tmp_path / "readings.csv"
     cache, database = InMemoryArrowDatabase(), InMemoryArrowDatabase()
@@ -311,7 +370,7 @@ def test_the_same_rows_delivered_again_write_nothing(
     before = _cache_rows(first, cache)  # every cell, the write times included
     CALLS.clear()
 
-    time.sleep(0.002)  # a later write would record a later time
+    cache_clock.instant = cache_clock.later
     _write(path, list(reversed(ROWS)), arrangement)  # keyed: order is not content
     second = _cached(path, cache, arrangement)
     _ = _run(_job(second, database), orchestrator)
@@ -560,6 +619,35 @@ class _ReorderedDeliverySource(ArrowTableSource):
     def as_table(self, **kwargs: Any) -> pa.Table:
         table = super().as_table(**kwargs)
         return table.select(sorted(table.column_names))
+
+
+@pytest.mark.parametrize("custom_tags", [False, True], ids=["generated", "custom"])
+def test_a_clean_cache_accepts_a_sorted_first_delivery(custom_tags: bool) -> None:
+    """An adapter reordering a delivery still identifies the generated record ID."""
+    table = pa.table({"id": [1, 2], "value": [10, 20]})
+    system_tags: list[str] = []
+    if custom_tags:
+        system_tags = ["record_id::custom", "source_id::custom"]
+        for name, value in zip(
+            system_tags, ["constant", "arrow_table_v1:sorted_readings"], strict=True
+        ):
+            table = table.append_column(
+                pa.field(name, pa.large_string(), nullable=False),
+                pa.array([value, value], pa.large_string()),
+            )
+    source = _ReorderedDeliverySource(
+        table,
+        record_id_columns="id",
+        source_id="sorted_readings",
+        system_tag_columns=system_tags,
+    )
+    database = InMemoryArrowDatabase()
+    cached = source.cached(database)
+    assert cached.as_table().equals(source.as_table())
+    reopened = source.cached(database)
+    rows = reopened.get_all_records()
+    assert rows is not None
+    assert rows.select(["id", "value"]).equals(source.as_table())
 
 
 @pytest.mark.parametrize("reordered", ["stored", "delivered", "both"])
@@ -1004,15 +1092,13 @@ def test_a_prerelease_source_cache_without_recorded_at_requires_rebuild(
 
 @pytest.mark.parametrize("arrangement", list(ARRANGEMENTS))
 def test_every_cached_row_records_when_it_was_written(
-    tmp_path: Path, arrangement: str
+    tmp_path: Path, arrangement: str, cache_clock: type[_CacheClock]
 ) -> None:
     path = tmp_path / "readings.csv"
     cache = InMemoryArrowDatabase()
     _write(path, ROWS, arrangement)
-    started = datetime.now(timezone.utc)
     first = _cached(path, cache, arrangement)
     _ = first.as_table()
-    written = datetime.now(timezone.utc)
 
     assert SOURCE_RECORDED_AT_COL == "__recorded_at"
     assert first.cache_path[-1] == SOURCE_DB_SCHEMA_VERSION == "sdb_v2"
@@ -1021,11 +1107,10 @@ def test_every_cached_row_records_when_it_was_written(
     assert field.type == pa.timestamp("us", tz="UTC")
     assert not field.nullable
     times = cast("list[datetime]", stored.column(SOURCE_RECORDED_AT_COL).to_pylist())
-    assert len(times) == 3 and len(set(times)) == 1  # one time per write
-    assert started <= times[0] <= written
+    assert times == [cache_clock.instant] * len(ROWS)
 
     # A later write: the rows already cached keep their time, the new row has its own.
-    time.sleep(0.002)
+    cache_clock.instant = cache_clock.later
     new: Row = ("s2", 2, 4.0, 40)
     _write(path, [*ROWS, new], arrangement)
     second = _cached(path, cache, arrangement)
@@ -1035,7 +1120,7 @@ def test_every_cached_row_records_when_it_was_written(
         for r in _stored_cache(second, cache).to_pylist()
     }
     assert {by_key[(s, n)] for s, n, _, _ in ROWS} == {times[0]}
-    assert by_key[("s2", 2)] > written
+    assert by_key[("s2", 2)] == cache_clock.later
 
 
 def test_the_recorded_at_column_is_in_nothing_a_read_presents(tmp_path: Path) -> None:
@@ -1064,7 +1149,9 @@ def test_the_recorded_at_column_is_in_nothing_a_read_presents(tmp_path: Path) ->
     )
 
 
-def test_the_time_of_writing_is_in_no_hash(tmp_path: Path) -> None:
+def test_the_time_of_writing_is_in_no_hash(
+    tmp_path: Path, cache_clock: type[_CacheClock]
+) -> None:
     """Two caches written at two times hold and present the same hashes."""
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
@@ -1082,7 +1169,7 @@ def test_the_time_of_writing_is_in_no_hash(tmp_path: Path) -> None:
         return source, presented, stored
 
     early, early_rows, early_stored = cached_now()
-    time.sleep(0.002)
+    cache_clock.instant = cache_clock.later
     late, late_rows, late_stored = cached_now()
     assert (
         early_stored.column(SOURCE_RECORDED_AT_COL).to_pylist()
@@ -1115,7 +1202,7 @@ def test_the_time_of_writing_is_in_no_hash(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
 def test_downstream_ids_do_not_follow_the_time_of_writing(
-    tmp_path: Path, orchestrator: str
+    tmp_path: Path, orchestrator: str, cache_clock: type[_CacheClock]
 ) -> None:
     """A job over a cache written earlier stores what a job over a fresh cache does."""
     path = tmp_path / "readings.csv"
@@ -1145,5 +1232,5 @@ def test_downstream_ids_do_not_follow_the_time_of_writing(
 
     early = node_rows()
     assert len(early[2]) == 3
-    time.sleep(0.002)
+    cache_clock.instant = cache_clock.later
     assert node_rows() == early

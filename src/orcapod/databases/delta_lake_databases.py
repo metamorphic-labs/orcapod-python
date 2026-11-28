@@ -3427,6 +3427,10 @@ class DeltaTableDatabase:
         projection = list(columns)
         if record_id_column is not None:
             projection.append(self.RECORD_ID_COLUMN)
+        pending = self._pending_not_stored(record_path)
+        pending_schema = pending.schema if pending is not None else pa.schema([])
+        predicate_columns = {name for name, _ in pairs}
+        stored_schema = pa.schema([])
         stored = None
         if (delta_table := self._get_delta_table(record_path)) is not None:
             try:
@@ -3436,6 +3440,10 @@ class DeltaTableDatabase:
                     for field in delta_table.schema().fields
                 }
                 required = dict.fromkeys([*projection, *(name for name, _ in pairs)])
+                for name in required:
+                    if name not in physical.names and name not in pending_schema.names:
+                        raise KeyError(f"Column {name!r} does not exist in the table")
+                scan_columns = [name for name in required if name in physical.names]
                 scan_schema = pa.schema(
                     physical.field(name)
                     .with_type(
@@ -3447,30 +3455,61 @@ class DeltaTableDatabase:
                     .with_metadata(
                         cast("dict[bytes | str, bytes | str]", metadata[name])
                     )
-                    for name in required
+                    for name in scan_columns
                 )
-                dataset = delta_to_pyarrow_dataset(delta_table, schema=scan_schema)
-                # Evaluate the predicates batchwise on the narrow scan. Arrow
-                # cannot compare string_view in Parquet statistics (ENG-601).
-                result_schema = pa.schema(
-                    scan_schema.field(name) for name in projection
+                restored = from_delta_layout(
+                    pa.Table.from_batches([], schema=scan_schema)
                 )
-                batches = (
-                    batch.filter(expression).select(projection)
-                    for batch in dataset.to_batches(columns=list(required))
-                )
-                stored = from_delta_layout(
-                    pa.Table.from_batches(batches, schema=result_schema)
-                )
+                stored_schema = restored.schema
+                if predicate_columns <= set(scan_columns):
+                    dataset = delta_to_pyarrow_dataset(delta_table, schema=scan_schema)
+                    # Evaluate the predicate on restored types, batchwise to avoid
+                    # comparing string_view in Parquet statistics (ENG-601).
+                    batches = (
+                        matched
+                        for batch in dataset.to_batches(columns=scan_columns)
+                        for matched in from_delta_layout(pa.Table.from_batches([batch]))
+                        .filter(expression)
+                        .to_batches()
+                    )
+                    stored = self._project_matches(
+                        pa.Table.from_batches(batches, schema=stored_schema),
+                        projection,
+                        pending_schema,
+                    )
             except TypeIdentityError:
                 raise
             except Exception as exc:
                 raise self._read_failed(record_path) from exc
 
-        pending = self._pending_not_stored(record_path)
         if pending is not None:
-            pending = pending.filter(expression).select(projection)
+            pending = (
+                self._project_matches(
+                    pending.filter(expression), projection, stored_schema
+                )
+                if delta_table is None or predicate_columns <= set(pending_schema.names)
+                else None
+            )
+            if pending is not None and delta_table is not None:
+                pending = self._large_layout(pending)
         return self._combine_stored_and_pending(stored, pending, record_id_column)
+
+    @staticmethod
+    def _project_matches(
+        table: pa.Table, columns: list[str], other_schema: pa.Schema
+    ) -> pa.Table:
+        """Project the requested fields, filling omissions from the other side's schema."""
+        names = set(table.column_names)
+        for name in columns:
+            if name not in names:
+                field = other_schema.field(name)
+                field = field.with_type(
+                    arrow_utils.normalize_to_large_types(field.type, keep_null=True)
+                ).with_nullable(True)
+                table = table.append_column(
+                    field, pa.nulls(table.num_rows, type=field.type)
+                )
+        return table.select(columns)
 
     def get_record_by_id(
         self,

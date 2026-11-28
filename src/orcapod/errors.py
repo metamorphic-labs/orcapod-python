@@ -800,10 +800,11 @@ class SourceCheckFailedWarning(UserWarning):
     """A source could not be checked for new data at the start of a run (ITL-1102).
 
     Every run (``job.run()``, ``run_async()``, a job node's ``run()``) first asks each
-    source feeding it whether its data changed (``check_for_new_data``). A check that
-    raises does not fail the run: this warning is issued once per source and run, naming
-    the source and the error, the source keeps the data and modified time it had, and
-    the run proceeds with that data. The run's ``RunSummary`` lists the source in
+    source feeding it whether its data changed (``check_for_new_data``).
+    A ``CachedSourceChangedRowError`` aborts the run. Other exceptions issue this
+    warning once per source and run, naming the source and the error. The source
+    keeps its data and modified time, and the run proceeds with that data.
+    The run's ``RunSummary`` lists the source in
     ``unchecked_sources``. A later failure to read the source raises as it always has.
     """
 
@@ -853,21 +854,20 @@ class CachedSourceChangedRowError(InputValidationError):
     id names one row. When the wrapped source delivers a row whose record id (its key
     columns, or its position when it has none) is already in the cache with other
     content (any tag, data, system-tag or source-info value), the read is refused
-    before anything is written: the cache is left as it was and no row is presented.
+    before that cache writes any of the delivery or presents rows.
     The same row delivered again is the normal case and writes nothing; a row under a
     new record id is added. A source without key columns names a row by its position,
     so a reorder or a row inserted before the last one is refused too; rows appended at
     the end are added.
 
-    Changed data is another dataset: give the source a new ``source_id``, or keep a
-    new cache for it (another ``cache_path`` or cache database).
+    Use a new ``cache_path`` or cache database for changed data. With an automatic
+    cache path, giving the source a new ``source_id`` also selects a new cache.
 
-    The same error is raised when the cache table itself already holds two different
-    contents for one record id (two writers that both passed the check before either
-    wrote, or a table written by hand): such a cache is refused whenever it is read,
-    by a run, a read of its rows or ``head()``, so a cached source never presents two
-    rows for one record id. The message then says what the cache holds; rebuild the
-    cache from the source in a new cache.
+    Reading the cache table raises this error when the stored schema identifies
+    the generated record-ID column and one ID has different stored hashes.
+    Identical duplicates are accepted. A source can continue presenting rows it
+    already holds in memory until it reads the table again. If the table holds a
+    conflict, rebuild it from the source in a new cache.
     """
 
 

@@ -132,7 +132,7 @@ class ConnectorArrowDatabase:
         This store keeps a table's columns as they are: ``incoming`` holds every
         stored column, taken by name.
         """
-        return pa.concat_tables([stored, incoming.select(stored.column_names)])
+        return pa.concat_tables(_alike([stored, incoming.select(stored.column_names)]))
 
     def __init__(
         self,

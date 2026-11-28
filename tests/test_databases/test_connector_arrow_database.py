@@ -46,6 +46,17 @@ from orcapod.databases import ConnectorArrowDatabase
 # ---------------------------------------------------------------------------
 
 
+def test_append_preview_accepts_connector_readback_nullability() -> None:
+    """A connector can read a stored column back as non-nullable."""
+    database = ConnectorArrowDatabase(MockDBConnector())
+    incoming = pa.table({"value": [2]})
+    stored = pa.table(
+        {"value": [1]}, schema=pa.schema([pa.field("value", pa.int64(), False)])
+    )
+    expected = pa.table({"value": [1, 2]})
+    assert database.preview_appended_rows(stored, incoming).equals(expected)
+
+
 def _field_has_metadata(field: pa.Field) -> bool:
     """Return True if ``field`` or any nested child carries Arrow metadata."""
     if isinstance(field.type, pa.ExtensionType) or field.metadata:

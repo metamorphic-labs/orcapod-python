@@ -24,6 +24,7 @@ from orcapod.errors import (
     CachedSourceChangedRowError,
     CachedSourceIdMismatchError,
     InputValidationError,
+    UnboundSourceError,
     UnstorableColumnError,
 )
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
@@ -57,7 +58,7 @@ from orcapod.protocols.core_protocols import (
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 from orcapod.types import ColumnConfig, Schema
-from orcapod.utils import schema_utils
+from orcapod.utils import arrow_utils, schema_utils
 
 if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import DatabaseRegistryProtocol
@@ -488,6 +489,27 @@ class CachedSource(RootSource):
                 if name.startswith(constants.META_PREFIX)
             ]
         )
+        if isinstance(self._source, RootSource):
+            record_id = self._source._generated_record_id_column
+            if record_id is not None:
+                source_id, _ = arrow_utils.system_tag_column_names(
+                    record_id.split(constants.BLOCK_SEPARATOR, 1)[1]
+                )
+                pair = [source_id, record_id]
+                system_tags = [
+                    name
+                    for name in live_table.column_names
+                    if name.startswith(constants.SYSTEM_TAG_PREFIX)
+                ]
+                if system_tags[-2:] != pair and all(
+                    name in system_tags for name in pair
+                ):
+                    # Preserve the writer's generated pair in storage order
+                    # even if the wrapped source reorders its output.
+                    live_table = live_table.select(
+                        [name for name in live_table.column_names if name not in pair]
+                        + pair
+                    )
 
         # Compute per-row record hashes for dedup: hash the full row including
         # all system tag columns.  The record_id system tag encodes row origin
@@ -610,14 +632,17 @@ class CachedSource(RootSource):
             return
         named = ", ".join(changed[:_CHANGED_ROWS_NAMED])
         more = len(changed) - _CHANGED_ROWS_NAMED
+        remedy = "Use a new cache path or cache database for the changed data."
+        if self._explicit_cache_path is None:
+            remedy += (
+                " With an automatic cache path, a new source id selects a new cache."
+            )
         raise CachedSourceChangedRowError(
             f"CachedSource over {self.source_id!r}: the source delivered "
             f"{len(changed)} row{'s' if len(changed) != 1 else ''} whose record id "
             f"the cache at {'/'.join(self.cache_path)!r} holds with other content: "
             f"{named}{f' and {more} more' if more > 0 else ''}. Nothing was written "
-            "and the cache is unchanged. A record id names one row: give the changed "
-            "data a new source id, or keep a new cache for it (another cache_path "
-            "or cache database)."
+            f"in the refusing cache. A record id names one row. {remedy}"
         )
 
     @property
@@ -656,13 +681,37 @@ class CachedSource(RootSource):
         ]
         if len(system_tags) < 2:
             return None
-        (source_index, source_field), (record_index, record_field) = system_tags[-2:]
-        if record_index == source_index + 1 and all(
-            not field.nullable
-            and (pa.types.is_string(field.type) or pa.types.is_large_string(field.type))
-            for field in (source_field, record_field)
+        (first_index, first), (second_index, second) = system_tags[-2:]
+        if second_index != first_index + 1 or any(
+            field.nullable
+            or not (
+                pa.types.is_string(field.type) or pa.types.is_large_string(field.type)
+            )
+            for field in (first, second)
         ):
-            return record_field.name
+            return None
+        prefix = constants.SYSTEM_TAG_RECORD_ID_PREFIX + constants.BLOCK_SEPARATOR
+        if second.name.startswith(prefix) and (first.name, second.name) == (
+            arrow_utils.system_tag_column_names(second.name.removeprefix(prefix))
+        ):
+            return second.name
+        # A reordered write can be recognized only with the declaration's
+        # exact generated name. A similarly named custom pair is insufficient.
+        if isinstance(self._source, RootSource) and first.name.startswith(prefix):
+            expected_source, expected_record = arrow_utils.system_tag_column_names(
+                first.name.removeprefix(prefix)
+            )
+            if (second.name, first.name) == (expected_source, expected_record):
+                from orcapod.pipeline.source_consistency import (
+                    require_live_source_bindings,
+                )
+
+                try:
+                    require_live_source_bindings((self,))
+                    if expected_record == self._source._generated_record_id_column:
+                        return expected_record
+                except UnboundSourceError:
+                    return None
         return None
 
     def _require_one_content_per_record_id(
@@ -783,12 +832,14 @@ class CachedSource(RootSource):
         self._update_modified_time()
         return True
 
-    def _read_cache_table(self, *, conflicts_only: bool = False) -> pa.Table | None:
+    def _read_cache_table(
+        self, *, conflicts_only: bool = False, check_source_ids: bool = False
+    ) -> pa.Table | None:
         """Read the latest cache snapshot and check the current context for conflicts.
 
         The full read returns physical rows so callers can also account for other
-        data contexts. A head uses metadata to find the record id and projects it
-        with the stored hash, filtering by data context inside the read.
+        data contexts. A head or a freshness check projects only the fields it
+        validates, filtering by data context inside the read.
         """
         self._cache_database.refresh_table(self.cache_path)
         if conflicts_only:
@@ -797,13 +848,20 @@ class CachedSource(RootSource):
                 return None
             self._require_recorded_at(schema)
             id_column = self._stored_record_id_column(schema)
-            if id_column is None or id_column not in schema.names:
+            columns = [id_column] if id_column is not None else []
+            if check_source_ids:
+                columns.extend(
+                    name
+                    for name in schema.names
+                    if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
+                )
+            if not columns:
                 return None
             records = self._cache_database.get_records_with_column_value(
                 self.cache_path,
                 {constants.DATA_CONTEXT_COL: self.data_context_key},
                 record_id_column=self.HASH_COLUMN_NAME,
-                columns=[id_column],
+                columns=columns,
             )
         else:
             records = self._cache_database.get_all_records(
@@ -823,6 +881,8 @@ class CachedSource(RootSource):
             else keep_rows_of_data_context(records, self.data_context_key)
         )
         self._require_one_content_per_record_id(current_records, id_column)
+        if check_source_ids:
+            self._require_source_ids(current_records)
         return records
 
     def _require_recorded_at(self, schema: pa.Schema) -> None:
@@ -902,6 +962,9 @@ class CachedSource(RootSource):
             CachedSourceIdMismatchError: If a stored row names another source id.
         """
         if self._source_ids_checked and not check_again:
+            return
+        if check_again:
+            _ = self._read_cache_table(conflicts_only=True, check_source_ids=True)
             return
         records = self._read_cache_table()
         if records is None:

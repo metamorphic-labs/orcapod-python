@@ -891,8 +891,8 @@ one row, so the cache never takes a second, different row under a record id it h
   written.
 - **A row under a new record id** is added.
 - **A changed row under a record id the cache holds** is refused, with
-  `CachedSourceChangedRowError`, before anything is written: the cache is left as it was,
-  the cached source presents no rows, and a job stores nothing new. The error names the
+  `CachedSourceChangedRowError`. The refusing cache writes none of the delivery and
+  presents no rows. The job fails without storing results from the run. The error names the
   source id, the first five record ids concerned and how many rows changed. "Changed" means
   any stored value of the row differs: a tag, a data column, a system tag or a source-info
   token.
@@ -902,8 +902,8 @@ bound source proxy or a `DerivedSource(tags_as_data=...)` with explicit record k
 A positional derivation uses its origin cache's read order, so its origin may write rows
 before an enclosing cache refuses them.
 
-Changed data is another dataset. Give the source a new `source_id`, or keep a new cache for
-it (another `cache_path` or cache database).
+Use a new `cache_path` or cache database for changed data. With an automatic cache path,
+giving the source a new `source_id` also selects a new cache.
 
 A cache table can still come to hold two different rows for one record id: two processes
 that both checked their delivery before either wrote, or a table written by hand. Such a
@@ -931,7 +931,7 @@ The rule is the same for every wrapped source, whatever its record ids are made 
 Each cached row also records when the cache wrote it, in the stored column
 `__recorded_at` (a UTC timestamp). It is bookkeeping of the cache table only: no read of the
 cached source presents it, and it is part of no record id, source-info token or hash. A row
-delivered again is not written again and keeps its first time. Nothing selects rows by it
+delivered again keeps its first write time. Nothing selects rows by it
 today.
 
 ### `DerivedSource`

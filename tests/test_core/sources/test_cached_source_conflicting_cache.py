@@ -521,6 +521,7 @@ def test_an_unbound_proxy_refuses_conflicts_with_a_custom_provenance_pair(
             source_id="proxy",
             record_id_columns="id",
             tag_columns="id",
+            tag_only_columns=True,
             system_tag_columns=["record_id::custom", "source_id::custom"],
         )
 
@@ -579,15 +580,17 @@ def test_a_warm_delta_reader_refuses_conflicts_committed_by_another_handle(
         READS[read](source)
 
 
-@pytest.mark.parametrize("preview", [False, True], ids=["head", "notebook"])
-def test_an_unheld_delta_head_scans_only_record_ids_and_hashes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preview: bool
+@pytest.mark.parametrize("operation", ["head", "notebook", "freshness"])
+def test_delta_cache_validation_skips_payload_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     from orcapod.databases import delta_lake_databases
 
     db = DeltaTableDatabase(tmp_path)
     _ = CachedSource(_source(ROWS), cache_database=db).as_table()
     source = CachedSource(_source(ROWS), cache_database=DeltaTableDatabase(tmp_path))
+    if operation == "freshness":
+        _ = source.as_table()
     scans: list[list[str]] = []
     original = delta_lake_databases.delta_to_pyarrow_dataset
 
@@ -608,14 +611,25 @@ def test_an_unheld_delta_head_scans_only_record_ids_and_hashes(
         return ScanProbe(original(*args, **kwargs))
 
     monkeypatch.setattr(delta_lake_databases, "delta_to_pyarrow_dataset", tracked)
-    if preview:
+    if operation == "freshness":
+        assert not source.check_for_new_data()
+    elif operation == "notebook":
         assert "could not read" not in source._repr_html_()
     else:
         assert source.head(0).table.num_rows == 0
     (columns,) = scans
     (record_id,) = [name for name in columns if name.startswith("_tag_record_id::")]
-    assert set(columns) == {
+    expected = {
         record_id,
         DeltaTableDatabase.RECORD_ID_COLUMN,
         "__data_context",
     }
+    if operation == "freshness":
+        expected.add(record_id.replace("_tag_record_id::", "_tag_source_id::"))
+    assert (
+        sum(
+            bool(set(scan) & {"subject", "session", "value", "count"}) for scan in scans
+        )
+        == 0
+    )
+    assert set(columns) == expected
