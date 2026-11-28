@@ -1078,7 +1078,10 @@ class PostgreSQLConnector:
         if isinstance(dsn, str):
             try:
                 return {**config, "dsn": cls._dsn_for_save(dsn)}
-            except (ImportError, UnicodeError, psycopg.ProgrammingError):
+            except (ImportError, UnicodeError):
+                # Handle a missing psycopg before looking up its exception type.
+                pass
+            except psycopg.ProgrammingError:
                 pass
         # Without a parseable DSN, a later load needs a new binding.
         return {key: value for key, value in config.items() if key != "dsn"}
