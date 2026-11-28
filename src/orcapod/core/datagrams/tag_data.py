@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import cast, TYPE_CHECKING, Any, Self
 
 import pyarrow as pa
@@ -197,6 +197,8 @@ class Tag(Datagram):
         cls,
         table: "pa.Table",
         data_context: "str | contexts.DataContext | None" = None,
+        *,
+        infer_system_tags: Collection[str] = (),
     ) -> Iterator[Self]:
         """Yield the tag of each row of ``table``, in row order.
 
@@ -211,6 +213,7 @@ class Tag(Datagram):
             table: The rows: user-tag and system-tag columns.
             data_context: The data context of every tag; ``None`` reads each row's own
                 from the table's data-context column, or takes the default.
+            infer_system_tags: Tied Join fields built from Python values.
 
         Yields:
             One tag per row.
@@ -224,6 +227,20 @@ class Tag(Datagram):
         for tag, system_tag_row, _ in rows:
             if system_tag_row is None:
                 tag._set_system_tags({})
+            elif infer_system_tags:
+                names = system_tag_row.column_names
+                infer = [name for name in names if name in infer_system_tags]
+                values = tag.converter.arrow_table_to_python_dicts(
+                    system_tag_row.select(infer)
+                )[0]
+                tag._set_system_tags(values)
+                if len(infer) != len(names):
+                    kept = system_tag_row.drop_columns(infer)
+                    tag._set_system_tag_table(
+                        arrow_utils.hstack_tables(
+                            kept, tag._ensure_system_tags_table()
+                        ).select(names)
+                    )
             else:
                 tag._set_system_tag_table(system_tag_row)
             yield tag
