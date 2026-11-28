@@ -2510,7 +2510,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         with (
             database.guard_table_schema(path, check),
             result_guard,
-            track_database_write(database, path),
+            track_database_write(database, path, (row_key,)),
         ):
             database.add_record(path, row_key, record, skip_duplicates=True)
 

@@ -469,7 +469,7 @@ def test_connector_result_failure_withdraws_its_pipeline_records(
 class DatabaseWithoutCommitGuards:
     """Stand-in for the database interface without the required commit methods."""
 
-    def __init__(self, inner: InMemoryArrowDatabase) -> None:
+    def __init__(self, inner: ArrowDatabaseProtocol) -> None:
         self._inner = inner
 
     def add_record(self, *args: Any, **kwargs: Any) -> None:

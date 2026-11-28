@@ -15,10 +15,13 @@ from orcapod.errors import OrcapodDatabaseWriteError
 from orcapod.invocation import InvocationContext
 from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.pipeline.observer import NoOpObserver
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
+
+from .test_mixed_function_commits import ProtocolDatabase
 
 JOB_RUNNERS = ("sync", "async", "run_async")
 RUNNERS = (*JOB_RUNNERS, "node")
@@ -71,7 +74,7 @@ async def _run(
 
 
 def _make_job(
-    store: DeltaTableDatabase, attached: DeltaTableDatabase, source: ArrowTableSource
+    store: DeltaTableDatabase, attached: ArrowDatabaseProtocol, source: ArrowTableSource
 ) -> PipelineJob:
     """Route an operator's log to an independently constructed database."""
     job = PipelineJob(name="job", database=store)
@@ -294,18 +297,23 @@ async def test_owned_pipeline_flush_precedes_a_failing_split_result_flush(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("scoped", [False, True], ids=["same_view", "scoped_views"])
 async def test_logging_nodes_sharing_one_database_flush_it_once(
     tmp_path: Path,
     runner: str,
     source: ArrowTableSource,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    scoped: bool,
 ) -> None:
     """Both logs are durable after one shared flush following the owned flush."""
     store = DeltaTableDatabase(tmp_path / "owned")
     attached = DeltaTableDatabase(tmp_path / "attached")
-    job = _make_job(store, attached, source)
+    first = attached.at("first") if scoped else attached
+    second = attached.at("second") if scoped else attached
+    job = _make_job(store, second, source)
     job.nodes["other"].attach_databases(
-        pipeline_database=attached, cache_mode=CacheMode.LOG
+        pipeline_database=first, cache_mode=CacheMode.LOG
     )
     flush = attached.flush
     calls = 0
@@ -320,7 +328,8 @@ async def test_logging_nodes_sharing_one_database_flush_it_once(
         def on_run_end(self, run_id: str) -> None:
             store.at("job").add_record(("ready",), b"ready", pa.table({"value": [3]}))
 
-    monkeypatch.setattr(attached, "flush", count_flush)
+    monkeypatch.setattr(first, "flush", count_flush)
+    monkeypatch.setattr(second, "flush", count_flush)
     await _run(job, runner, observer=QueueReadyWrite())
     assert calls == 1
     logs = list((tmp_path / "attached").rglob("_delta_log"))
@@ -333,13 +342,16 @@ async def test_logging_nodes_sharing_one_database_flush_it_once(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("wrapped", [False, True], ids=["native", "protocol"])
 async def test_duplicate_operator_logs_do_not_flush_an_attached_store(
-    tmp_path: Path, runner: str, source: ArrowTableSource
+    tmp_path: Path, runner: str, source: ArrowTableSource, *, wrapped: bool
 ) -> None:
     """An all-duplicate insert leaves unrelated pending writes alone on a rerun."""
-    attached = DeltaTableDatabase(tmp_path / "attached")
+    store = DeltaTableDatabase(tmp_path / "attached")
+    attached = ProtocolDatabase(store) if wrapped else store
     job = _make_job(DeltaTableDatabase(tmp_path / "owned"), attached, source)
     await _run(job, runner)
+    assert len(list((tmp_path / "attached").rglob("_delta_log"))) == 1
     for label in ("other", "grouped"):
         job.nodes[label].clear_cache()
 
@@ -347,6 +359,54 @@ async def test_duplicate_operator_logs_do_not_flush_an_attached_store(
     await _run(job, runner)
     assert job.nodes["grouped"].as_table().num_rows == 2
     assert not (tmp_path / "attached" / "pending" / "_delta_log").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("wrapped", [False, True], ids=["native", "protocol"])
+async def test_retry_commits_operator_logs_left_pending_by_a_failed_flush(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    wrapped: bool,
+) -> None:
+    """A retry commits the same record IDs even though the queue deduplicates them."""
+    store = DeltaTableDatabase(tmp_path / "attached")
+    attached = ProtocolDatabase(store) if wrapped else store
+    job = _make_job(DeltaTableDatabase(tmp_path / "owned"), attached, source)
+
+    def fail() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", fail)
+        with pytest.raises(OrcapodDatabaseWriteError) as error:
+            await _run(job, runner)
+    assert error.value.flush
+    assert isinstance(error.value.__cause__, OSError)
+    assert job.nodes["grouped"].as_table().num_rows == 0
+    assert not list((tmp_path / "attached").rglob("_delta_log"))
+
+    await _run(job, runner)
+    (log,) = (tmp_path / "attached").rglob("_delta_log")
+    assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_an_attached_database_flush_includes_other_writes_after_auto_commit(
+    tmp_path: Path, runner: str, source: ArrowTableSource
+) -> None:
+    """An automatic table commit still leaves the object eligible for a whole flush."""
+    attached = DeltaTableDatabase(tmp_path / "attached", batch_size=2)
+    job = _make_job(DeltaTableDatabase(tmp_path / "owned"), attached, source)
+    attached.add_record(("pending",), b"pending", pa.table({"value": [3]}))
+
+    await _run(job, runner)
+    assert (tmp_path / "attached" / "pending" / "_delta_log").is_dir()
+    assert len(list((tmp_path / "attached").rglob("_delta_log"))) == 2
 
 
 @pytest.mark.asyncio

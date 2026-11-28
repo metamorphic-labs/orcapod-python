@@ -211,7 +211,10 @@ class InMemoryArrowDatabase:
         mask = pc.invert(
             pc.is_in(table[self.RECORD_ID_COLUMN], pa.array(list(all_existing)))
         )
-        return table.filter(mask)
+        filtered = table.filter(mask)
+        if filtered.num_rows == 0 and not input_ids.isdisjoint(pending_ids):
+            note_queued_write(self._pending_commits)
+        return filtered
 
     # ------------------------------------------------------------------
     # Write methods

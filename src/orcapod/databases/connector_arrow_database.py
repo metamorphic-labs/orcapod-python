@@ -647,6 +647,7 @@ class ConnectorArrowDatabase:
                 )
                 records = records.filter(mask)
             if records.num_rows == 0:
+                note_queued_write(self._pending_commits)
                 return
             # Mark this pending slot so flush() uses skip_existing=True.
             self._pending_skip_existing[record_key] = True

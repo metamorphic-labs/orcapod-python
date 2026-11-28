@@ -338,6 +338,10 @@ it with `job.bind(sources=...)`. See
 [Running again: what a run runs](function-pods.md#running-again-what-a-run-runs) and
 [What a source does at a run](sources.md#what-a-source-does-at-a-run).
 
+After the job's own databases are committed, a database a job node writes to through
+a separate attachment is flushed once, together with anything else pending in that
+database object. Scoped views sharing its pending writes share that flush.
+
 ## `Pipeline`: a blueprint without data
 
 A `Pipeline` records steps the same way, but has no database and never runs. It is a

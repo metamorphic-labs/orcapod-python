@@ -109,16 +109,14 @@ class _PreparedRun:
     pending_node_writes: "DatabaseWrites" = field(default_factory=dict)
 
     def additional_databases(self) -> "Iterator[ArrowDatabaseProtocol]":
-        """Yield additional database objects with writes left for the job to commit."""
-        databases = {
-            identity: database
-            for (identity, _), database in self.pending_node_writes.items()
-        }
-        for database in databases.values():
-            queue = database_queue(database)
-            if all(queue is not owned for owned in self.owned_queues):
-                # Every node's write path supplies an ArrowDatabaseProtocol.
-                yield cast("ArrowDatabaseProtocol", database)
+        """Yield one view per additional database queue the job wrote to."""
+        covered = {id(queue) for queue in self.owned_queues}
+        for queue, database in self.pending_node_writes.values():
+            if id(queue) in covered or id(database) in covered:
+                continue
+            covered.update((id(queue), id(database)))
+            # Every node's write path supplies an ArrowDatabaseProtocol.
+            yield cast("ArrowDatabaseProtocol", database)
 
 
 def _with_counter(

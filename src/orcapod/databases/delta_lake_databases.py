@@ -2922,6 +2922,9 @@ class DeltaTableDatabase:
             pc.is_in(table[self.RECORD_ID_COLUMN], pa.array(list(all_existing)))
         )
         filtered = table.filter(mask)
+        if filtered.num_rows == 0 and existing_in_pending:
+            # A rerun can reach the same rows after its end-of-run flush failed.
+            note_queued_write(self._pending_commits)
 
         logger.debug(f"Skipped {len(all_existing)} duplicate records")
         return filtered

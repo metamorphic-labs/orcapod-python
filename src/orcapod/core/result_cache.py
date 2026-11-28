@@ -479,11 +479,12 @@ class ResultCache:
         data_table = with_data_context(data_table, data_context_key)
 
         path = self._versioned_record_path
+        result_id = output_data.datagram_uuid.bytes
         try:
-            with track_database_write(self._result_database, path):
+            with track_database_write(self._result_database, path, (result_id,)):
                 self._result_database.add_record(
                     path,
-                    output_data.datagram_uuid.bytes,
+                    result_id,
                     data_table,
                     skip_duplicates=skip_duplicates,
                 )
