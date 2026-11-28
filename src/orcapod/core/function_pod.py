@@ -1173,20 +1173,22 @@ def _token_rows(rows: "Sequence[pa.Table]") -> pa.Table:
     schema = pa.schema(
         [arrow_utils.source_info_field(name, kind) for name, kind in types.items()]
     )
-    return pa.concat_tables(
-        [
+    tables = []
+    for row in rows:
+        if row.schema.equals(schema, check_metadata=True):
+            tables.append(row)
+            continue
+        columns = dict(zip(row.column_names, row.columns, strict=True))
+        tables.append(
             pa.Table.from_arrays(
                 [
-                    row.column(name)
-                    if name in row.column_names
-                    else pa.nulls(row.num_rows, kind)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes any type; the stubs say an extension type
+                    columns[name] if name in columns else pa.nulls(row.num_rows, kind)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes any type; the stubs say an extension type
                     for name, kind in types.items()
                 ],
                 schema=schema,
             )
-            for row in rows
-        ]
-    )
+        )
+    return pa.concat_tables(tables)
 
 
 class FunctionPodStream(StreamBase):
