@@ -19,7 +19,7 @@ from orcapod.core.identity_chains import (
     SOURCE_CHAIN_HASH_LABEL,
 )
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import UnboundSourceError
+from orcapod.errors import SourceSpecMismatchError, UnboundSourceError
 from orcapod.hashing.semantic_hashing.semantic_hasher import SemanticAwarePythonHasher
 from orcapod.operators import Index, Join, MergeJoin, Rejoin
 from orcapod.protocols.core_protocols import StreamProtocol
@@ -658,23 +658,38 @@ def test_permutations_in_nested_operator_trees(seed: int) -> None:
     _ = build_tree(leaves)
 
 
-def test_anonymous_source_proxy_uses_saved_identity_and_slot_name() -> None:
-    """A proxy's anonymous saved ID is usable as its implicit slot name."""
+@pytest.mark.parametrize("proxy_state", ["anonymous", "unbound", "bound"])
+def test_source_proxy_uses_saved_identity_and_slot_name(
+    proxy_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proxy reads all identities from its saved metadata even with a live delegate."""
     source = _source("reading", False)
+    content_hash, pipeline_hash = source.content_hash(), source.pipeline_hash()
+    anonymous = proxy_state == "anonymous"
     proxy = SourceProxy(
-        "unknown",
-        source.content_hash().to_string(),
-        source.pipeline_hash().to_string(),
+        "unknown" if anonymous else source.source_id,
+        content_hash.to_string(),
+        pipeline_hash.to_string(),
         *source.output_schema(),
     )
+    if proxy_state == "bound":
+        proxy.bind(source)
+
+    def unexpected_delegate_access(*args: object, **kwargs: object) -> None:
+        pytest.fail("A proxy identity consulted its live delegate")
+
+    for method in ("content_hash", "pipeline_hash", "head", "iter_data"):
+        monkeypatch.setattr(source, method, unexpected_delegate_access)
+
     name = SemanticAwarePythonHasher(hasher_id=SLOT_NAME_HASH_LABEL).hash_object(
-        ("slot", "unknown")
+        ("slot", "unknown" if anonymous else source.source_name)
     )
-    assert proxy.source_chain() == source.content_hash()
+    assert proxy.content_hash() == proxy.source_chain() == content_hash
+    assert proxy.pipeline_hash() == pipeline_hash
     assert proxy.name_chain() == name
     assert proxy.node_hash() == SemanticAwarePythonHasher(
         hasher_id=NODE_HASH_LABEL
-    ).hash_object((source.pipeline_hash(), name))
+    ).hash_object((pipeline_hash, name))
 
 
 @pytest.mark.parametrize("downstream", [False, True])
@@ -865,8 +880,8 @@ def test_unbound_slot_binding_has_no_source_chain(inner_job: bool) -> None:
     outer = PipelineJob(name="outer", database=InMemoryArrowDatabase())
     with outer:
         add.pod(source, label="result")
-    inner = PipelineJob(name="inner", database=InMemoryArrowDatabase())
     if inner_job:
+        inner = PipelineJob(name="inner", database=InMemoryArrowDatabase())
         with inner:
             add.pod(source, label="unused")
         from orcapod.core.nodes.source_node import SourceJobNode
@@ -874,29 +889,28 @@ def test_unbound_slot_binding_has_no_source_chain(inner_job: bool) -> None:
         slot = inner.nodes["reading"]
         assert isinstance(slot, SourceJobNode)
         slot.bound_source = None
-    else:
-        slot = SourceNode.from_stream(source, name="inner_slot")
-    outer.bind(sources={"reading": slot})
+        with pytest.raises(SourceSpecMismatchError, match="depends on source slot"):
+            outer.bind(sources={"reading": slot})
+        assert outer.nodes["result"].source_chain() == source.content_hash()
+        return
+    outer.bind(sources={"reading": SourceNode.from_stream(source, name="inner_slot")})
     result = outer.nodes["result"]
     assert result.source_chain() is None
     with pytest.raises(UnboundSourceError, match="unbound.*reading"):
         result._chain_content_hash()
-    if inner_job:
-        inner.bind(sources={"reading": source})
-        assert result.source_chain() == source.content_hash()
 
 
 @pytest.mark.parametrize("threaded", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -> None:
-    """A warmed chain follows a rebind through nested bindings and wrappers."""
+    """A warmed chain follows a rebind through other jobs' stored-result sources."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.operators import SelectDataColumns
-    from orcapod.sources import CachedSource, DerivedSource
+    from orcapod.sources import CachedSource
 
     source = _source("reading", False)
     replacement = _source("rebound", False)
@@ -911,11 +925,8 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
         projection = job.nodes["projection"]
         assert isinstance(slot, SourceJobNode)
         assert isinstance(projection, OperatorJobNode)
-        upstream = (
-            CachedSource(DerivedSource(projection, source_id="wrapped"), database)
-            if wrapped
-            else slot
-        )
+        stored = projection.as_source(source_id="inner_result")
+        upstream = CachedSource(stored, database) if wrapped else stored
         stream = select(upstream)
         assert isinstance(stream, StreamProtocol)
         return job, stream
@@ -924,15 +935,22 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
 
     middle = PipelineJob(name="middle", database=database)
     with middle:
-        _ = select(SourceNode.from_stream(bound, name="middle_input"), label="unused")
+        _ = select(
+            SourceNode.from_stream(bound, name="middle_input"), label="projection"
+        )
     middle.bind(sources={"middle_input": bound})
     middle_slot = middle.nodes["middle_input"]
     assert isinstance(middle_slot, SourceJobNode)
     outer = PipelineJob(name="outer", database=database)
     with outer:
         _ = select(SourceNode.from_stream(bound, name="outer_input"), label="result")
-    outer_bound = select(middle_slot)
-    assert isinstance(outer_bound, StreamProtocol)
+    live = select(middle_slot)
+    assert isinstance(live, StreamProtocol)
+    with pytest.raises(SourceSpecMismatchError, match="depends on source slot"):
+        outer.bind(sources={"outer_input": live})
+    middle_projection = middle.nodes["projection"]
+    assert isinstance(middle_projection, OperatorJobNode)
+    outer_bound = middle_projection.as_source(source_id="middle_result")
     outer.bind(sources={"outer_input": outer_bound})
     result = outer.nodes["result"]
     assert isinstance(result, OperatorJobNode)
@@ -968,9 +986,9 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
     fresh_job, fresh = bindable()
     fresh_job.bind(sources={"reading": replacement})
     middle.bind(sources={"middle_input": fresh})
-    fresh_outer = select(middle_slot)
-    assert isinstance(fresh_outer, StreamProtocol)
-    outer.bind(sources={"outer_input": fresh_outer})
+    outer.bind(
+        sources={"outer_input": middle_projection.as_source(source_id="middle_result")}
+    )
     assert read() == after
 
 

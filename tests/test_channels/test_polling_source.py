@@ -1925,6 +1925,11 @@ def test_derived_polling_chains_reuse_bound_source_digest(
     tagged = DerivedSource(bound, source_id="tagged", tags_as_data={"id": "key_copy"})
     accessors = (slot.source_chain, slot._chain_content_hash, derived.source_chain)
 
+    # Cache construction and binding can warm the source's content digest.
+    # Clear both memos to exercise the cold read and then the slot-only memo.
+    polling._invalidate_content_hash_cache()  # pyright: ignore[reportPrivateUsage]
+    bound._invalidate_content_hash_cache()  # pyright: ignore[reportPrivateUsage]
+
     def unexpected_callback(*_args: object, **_kwargs: object) -> None:
         pytest.fail("a new identity read called the polling implementation")
 

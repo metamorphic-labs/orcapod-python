@@ -17,7 +17,8 @@ from collections.abc import (
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
+from weakref import ReferenceType, ref
 
 import pandas as pd
 import polars as pl
@@ -51,6 +52,7 @@ from orcapod.types import ColumnConfig, Condition, ContentHash, Schema
 from orcapod.utils import arrow_utils
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols import TrackerManagerProtocol, TrackerProtocol
     from orcapod.protocols.hashing_protocols import (
         IdentityWalkProtocol,
         SemanticHasherProtocol,
@@ -761,6 +763,25 @@ def _rename_map(
 
 
 class StreamBase(TraceableBase, IdentityChainsMixin):
+    _recording_trackers: tuple[ReferenceType[TrackerProtocol], ...] = ()
+
+    def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
+        """Remember recording provenance where a tracker supports weak references."""
+        recordings: list[ReferenceType[TrackerProtocol]] = []
+        for tracker in manager.get_active_trackers():
+            try:
+                recordings.append(ref(tracker))
+            except TypeError:
+                # Trackers implementing only the public protocol can use slots
+                # without weak-reference support. Their callbacks still run.
+                continue
+        self._recording_trackers = tuple(recordings)
+        return self
+
+    def _was_recorded_by(self, tracker: TrackerProtocol) -> bool:
+        """Check recording provenance without comparing stream hashes."""
+        return any(recording() is tracker for recording in self._recording_trackers)
+
     @property
     def _identity_hasher(self) -> SemanticHasherProtocol:
         """Use the stream's structural hasher for the walk."""
