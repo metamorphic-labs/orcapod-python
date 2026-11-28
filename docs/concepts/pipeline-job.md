@@ -391,8 +391,10 @@ each job or node run, including a load-only run. This also protects the schema
 and hash lookups needed to construct an `as_source()` result. Pass the
 underlying source, or use another job's `node.as_source()` to read stored results.
 The stored-result source still uses its origin's schema and keys, so Orcapod
-checks the origin's inputs across jobs. If those inputs lead back to the receiving
-slot, the binding is refused and the error names the slots in the cycle.
+checks the origin's inputs across jobs. If those inputs reach another node in
+the receiving job, the error names that node and the receiving slot. If those
+inputs form a cycle, the error names the slots in the cycle. A side-effect node
+also checks its bindings when read before its first run.
 
 ```python
 from orcapod.errors import SourceSpecMismatchError

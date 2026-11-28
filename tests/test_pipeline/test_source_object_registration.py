@@ -1783,6 +1783,104 @@ def _feedback_job(name: str, *, copy: bool = False) -> PipelineJob:
     return job
 
 
+def _independent_branches_job() -> PipelineJob:
+    with PipelineJob("branches", database=InMemoryArrowDatabase()) as job:
+        _ = same_columns.pod(_shifted_source("a", 0), label="left")
+        _ = same_columns.pod(_shifted_source("b", 10), label="right")
+    _ = job.nodes["left"].run()
+    return job
+
+
+@pytest.mark.parametrize("setter", [False, True], ids=["batch", "setter"])
+def test_slot_binding_refuses_acyclic_stored_results_from_its_own_job(
+    setter: bool,
+) -> None:
+    job = _independent_branches_job()
+    other = _feedback_job("other")
+    other.bind(sources={"other": job.nodes["left"].as_source()})
+    _ = other.run()
+    original = job.sources["b"]
+
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'b'.*node 'left'.*ITL-1559"
+    ):
+        _rebind(job, {"b": other.nodes["result"].as_source()}, setter=setter)
+
+    assert job.sources["b"] is original
+    assert job.nodes["b"].bound_source is original
+
+
+@pytest.mark.parametrize("entry", ["run", "run_async", "load_only"])
+def test_run_refuses_acyclic_stored_results_after_other_job_rebinds(
+    entry: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _independent_branches_job()
+    other = _feedback_job("other")
+    _ = other.run()
+    stored = other.nodes["result"].as_source()
+    job.bind(sources={"b": stored})
+    other.bind(sources={"other": job.nodes["left"].as_source()})
+
+    def unexpected_check() -> bool:
+        pytest.fail("A source was checked before the invalid binding was refused")
+
+    monkeypatch.setattr(stored, "check_for_new_data", unexpected_check)
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'b'.*node 'left'.*ITL-1559"
+    ):
+        if entry == "run_async":
+            _ = asyncio.run(job.run_async())
+        else:
+            _ = job.run(load_only=entry == "load_only")
+
+
+@pytest.mark.parametrize("read", ["iter_data", "async_iter_data", "held_row_count"])
+def test_cold_side_effect_held_reads_refuse_rebound_stored_results(
+    tmp_path: Path, read: str
+) -> None:
+    from orcapod.core.sources.source_proxy import SourceProxy
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import CachedSource, DerivedSource
+
+    @side_effect_pod
+    def deliver(x: int, y: int) -> None:
+        pytest.fail("Reading a side-effect node must never deliver")
+
+    assert isinstance(deliver, SideEffectPod)
+    root = DerivedSource(
+        _shifted_source("a", 0), source_id="a", tags_as_data={"t1": "copy"}
+    )
+    with PipelineJob("with_effect", database=InMemoryArrowDatabase()) as job:
+        _ = same_columns.pod(root, label="result")
+        _ = deliver.process(root, label="deliver")
+    foreign = _feedback_job("a", copy=True)
+    own_rows = job.nodes["result"].as_source()
+    foreign_rows = foreign.nodes["result"].as_source()
+    disk = foreign_rows.cached(DeltaTableDatabase(tmp_path / "cache"))
+    restored = CachedSource.from_config(disk.to_config())
+    proxy = restored.cached_source
+    assert isinstance(proxy, SourceProxy)
+    proxy.bind(foreign_rows)
+    source = DerivedSource(proxy, source_id="outer", tags_as_data={"t1": "copy"})
+    job.bind(sources={"a": source})
+    node = job.nodes["deliver"]
+    assert node.held_row_count() == 0
+    proxy.bind(own_rows)
+
+    async def read_async() -> None:
+        _ = [row async for row in node.async_iter_data()]
+
+    with pytest.raises(
+        SourceSpecMismatchError, match=r"slot 'a'.*node 'result'.*ITL-1559"
+    ):
+        if read == "iter_data":
+            _ = list(node.iter_data())
+        elif read == "async_iter_data":
+            asyncio.run(read_async())
+        else:
+            _ = node.held_row_count()
+
+
 @pytest.mark.parametrize("setter", [False, True], ids=["batch", "setter"])
 @pytest.mark.parametrize("chain", [False, True], ids=["mutual", "three_jobs"])
 def test_stored_result_bindings_refuse_cross_job_feedback(

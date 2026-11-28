@@ -78,9 +78,10 @@ def _binding_dependency(
     """Walk live and stored-result dependencies before a read resolves them.
 
     The path tracks identity across all wrappers and jobs. At a stored-result
-    origin the live-binding restriction ends, but the metadata dependency still
-    leads into the origin's inputs and any slots those inputs read. Completed
-    walks can be shared between paths with the same binding policy.
+    origin the live-slot restriction ends. The metadata dependency still leads
+    into the origin's inputs and bound slots, where the receiving binding's
+    own-job restriction applies. Check that ancestry after the cycle walk so
+    cycles still report all their slots.
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.derived_source import DerivedSource
@@ -89,6 +90,7 @@ def _binding_dependency(
     pending = [(stream, binding, False) for stream in reversed(tuple(streams))]
     active: dict[int, StreamProtocol] = {}
     visited: set[tuple[int, bool, int]] = set()
+    stored_bindings: list[tuple[StreamProtocol, PipelineJob, SourceJobNode | None]] = []
     while pending:
         stream, current_binding, leaving = pending.pop()
         identity = id(stream)
@@ -128,6 +130,8 @@ def _binding_dependency(
             isinstance(stream, DerivedSource)
             and (origin := stream.stored_result_origin) is not None
         ):
+            if current_binding is not None and owner is not None:
+                stored_bindings.append((origin, owner, current_binding.slot))
             pending.append((origin, None, False))
         else:
             if isinstance(stream, SourceJobNode):
@@ -137,6 +141,28 @@ def _binding_dependency(
                 (upstream, current_binding, False)
                 for upstream in reversed(streams_beneath(stream, rebinding))
             )
+
+    checked_origins: set[tuple[int, int]] = set()
+    for origin, owner, slot in stored_bindings:
+        ancestry = [origin]
+        while ancestry:
+            stream = ancestry.pop()
+            origin_key = (id(stream), id(owner))
+            if origin_key in checked_origins:
+                continue
+            checked_origins.add(origin_key)
+            dependency = owned_node_dependency(stream, owner)
+            if dependency is not None:
+                if slot is None:
+                    return dependency
+                raise binding_dependency_error(dependency, slot.name)
+            if (
+                isinstance(stream, DerivedSource)
+                and (stored_origin := stream.stored_result_origin) is not None
+            ):
+                ancestry.append(stored_origin)
+            else:
+                ancestry.extend(reversed(streams_beneath(stream, rebinding)))
     return None
 
 

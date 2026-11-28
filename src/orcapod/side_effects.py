@@ -1320,7 +1320,9 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         Held rows go stale, and are dropped, when an upstream changed after the run: the
         judgement ``FunctionJobNode`` uses for the rows it holds.
         """
-        if self._held_rows is not None and self.is_stale:
+        if self._held_rows is None:
+            self._require_live_bindings()
+        elif self.is_stale:
             self._held_rows = None
         return self._held_rows
 

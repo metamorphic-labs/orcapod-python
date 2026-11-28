@@ -106,10 +106,10 @@ source itself.
 
 Binding through a live input to any bindable slot, or binding to a node of the
 receiving job even through `as_source()`, raises `SourceSpecMismatchError`
-(ITL-1559). Another job's `node.as_source()` can provide stored results, provided
-its inputs do not lead back to the receiving slot through other bindings. The
-error names the slots involved in such a cycle. Pass an independent underlying
-source to break the cycle. A refused batch preserves all existing bindings.
+(ITL-1559). Another job's `node.as_source()` can provide stored results when its
+inputs are independent of the receiving job's nodes, including through other
+jobs' bindings. The error names the dependency or the slots involved in a
+cycle. A refused batch preserves all existing bindings.
 Direct reads and job and node runs, including load-only runs, recheck the
 binding because an operator or wrapper can change its inputs after binding.
 
