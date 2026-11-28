@@ -1437,20 +1437,21 @@ def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
 def test_tied_join_with_asymmetric_empty_input_matches_main(
     arity: int, mode: str
 ) -> None:
-    """Keep main's zero-row layout when a tied input omits a record ID."""
+    """Keep the zero-row layout when a tied input omits its identifier pair."""
     inputs = _tied_join_inputs(arity)
     columns = {"system_tags": True}
     empty_table = (
-        inputs[-1].as_table(columns=columns).drop(["_tag_record_id"]).slice(0, 0)
+        inputs[-1]
+        .as_table(columns=columns)
+        .drop(["_tag_source_id", "_tag_record_id"])
+        .slice(0, 0)
     )
     inputs[-1] = ArrowTableStream(empty_table, tag_columns=["k"], data_tags=["k"])
     for order in itertools.permutations(inputs):
         join = Join()
         tags, _ = join.output_schema(*order, columns=columns)
-        assert (
-            len([name for name in tags if name.startswith("_tag_record_id")])
-            == arity - 1
-        )
+        for prefix in ("_tag_source_id", "_tag_record_id"):
+            assert sum(name.startswith(prefix) for name in tags) == arity - 1
         table, rows = _tied_join_outputs(mode, join, order)
         assert not rows and not table.num_rows
         if mode != "rows":
