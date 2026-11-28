@@ -322,7 +322,7 @@ def test_partition_path_accepts_independent_child(
         assert parent_rows.column("x").to_pylist() == [3 if overwrite else 1]
 
 
-@pytest.mark.parametrize("contents", [b"plain text", b"PAR1 plain text"])
+@pytest.mark.parametrize("contents", [b"plain text", b"PAR1 plain text", b"PAR1PAR1"])
 def test_non_parquet_file_does_not_make_a_missing_table_unreadable(
     base: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes
 ) -> None:
@@ -343,11 +343,8 @@ def test_non_parquet_file_does_not_make_a_missing_table_unreadable(
     assert note.read_bytes() == contents
 
 
-def test_missing_child_log_is_refused_inside_occupied_partition(
-    base: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A parent's files and a damaged child's files can share a partition."""
-    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
+def test_missing_child_log_under_parent_log_follows_main(base: Path) -> None:
+    """A child under an ancestor with a log can publish a replacement log."""
     parent = ("parent",)
     child = (*parent, "tag1=a", "tag2=b")
     record_id = DeltaTableDatabase.RECORD_ID_COLUMN
@@ -360,13 +357,11 @@ def test_missing_child_log_is_refused_inside_occupied_partition(
     shutil.rmtree(directory / "_delta_log")
     before = snapshot(directory)
 
-    with pytest.raises(OrcapodDatabaseReadError, match="_delta_log"):
-        DeltaTableDatabase(base).get_all_records(child)
-    with pytest.raises(OrcapodDatabaseReadError, match="_delta_log"):
-        DeltaTableDatabase(base).add_record(
-            child, b"c", pa.table({"x": [3]}), flush=True
-        )
-    assert snapshot(directory) == before
+    assert DeltaTableDatabase(base).get_all_records(child) is None
+    DeltaTableDatabase(base).add_record(child, b"c", pa.table({"x": [3]}), flush=True)
+    records = DeltaTableDatabase(base).get_all_records(child)
+    assert records is not None and records.column("x").to_pylist() == [3]
+    assert all((directory / path).read_bytes() == data for path, data in before.items())
 
 
 def move_delta_data_file(directory: Path) -> Path:
@@ -385,31 +380,146 @@ def move_delta_data_file(directory: Path) -> Path:
     return moved
 
 
-@pytest.mark.parametrize("write", [False, True], ids=["read", "flush"])
-def test_missing_log_with_non_hive_data_path(
-    base: Path, monkeypatch: pytest.MonkeyPatch, write: bool
-) -> None:
-    """A valid AddFile path can contain arbitrary directory components."""
-    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
+def test_missing_log_with_non_hive_data_path_follows_main(base: Path) -> None:
+    """Parquet below a non-partition folder does not stop a replacement write."""
     directory = table_dir(base)
     data = pa.table({DeltaTableDatabase.RECORD_ID_COLUMN: [b"a"], "x": [1]})
     deltalake.write_deltalake(directory, data)
-    _ = move_delta_data_file(directory)
+    moved = move_delta_data_file(directory)
 
     db = DeltaTableDatabase(base_path=base)
     original_rows = db.get_all_records(PATH)
     assert original_rows is not None and original_rows.column("x").to_pylist() == [1]
     shutil.rmtree(directory / "_delta_log")
-    before = snapshot(directory)
+    before = moved.read_bytes()
     fresh = DeltaTableDatabase(base_path=base)
+    assert fresh.get_all_records(PATH) is None
+    fresh.add_record(PATH, b"b", pa.table({"x": [2]}), flush=True)
+    records = DeltaTableDatabase(base).get_all_records(PATH)
+    assert records is not None and records.column("x").to_pylist() == [2]
+    assert moved.read_bytes() == before
 
-    with pytest.raises(OrcapodDatabaseReadError, match="_delta_log") as info:
-        if write:
-            fresh.add_record(PATH, b"b", pa.table({"x": [2]}), flush=True)
-        else:
-            fresh.get_all_records(PATH)
-    assert info.value.record_path == PATH
+
+def test_partition_path_accepts_independent_child_after_delta_cleanup(
+    base: Path,
+) -> None:
+    """Log and tombstone expiry leave the parent's partition available."""
+    parent = ("parent",)
+    partition = (*parent, "tag1=a", "tag2=b")
+    directory = base.joinpath(*parent)
+    data = pa.table(
+        {
+            DeltaTableDatabase.RECORD_ID_COLUMN: [b"a"],
+            "tag1": ["a"],
+            "tag2": ["b"],
+            "x": [1],
+            "y": [2],
+        }
+    )
+    partitions = ["tag1", "tag2"]
+    deltalake.write_deltalake(
+        directory,
+        data,
+        partition_by=partitions,
+        configuration={
+            "delta.logRetentionDuration": "interval 0 seconds",
+            "delta.deletedFileRetentionDuration": "interval 0 seconds",
+        },
+    )
+    retired = next(base.joinpath(*partition).glob("*.parquet"))
+    deltalake.write_deltalake(
+        directory, data, mode="overwrite", partition_by=partitions
+    )
+    deltalake.write_deltalake(directory, data, mode="append", partition_by=partitions)
+    table = deltalake.DeltaTable(directory)
+    table.create_checkpoint()
+    table.cleanup_metadata()
+    assert not (directory / "_delta_log" / "00000000000000000000.json").exists()
+    assert retired.is_file()
+    parent_rows = DeltaTableDatabase(base).get_all_records(parent)
+    assert parent_rows is not None and parent_rows.num_rows == 2
+
+    assert not DeltaTableDatabase(base).table_exists(partition)
+    DeltaTableDatabase(base).add_record(
+        partition, b"b", pa.table({"x": [3], "y": [4]}), flush=True
+    )
+    child = DeltaTableDatabase(base).get_all_records(partition)
+    assert child is not None and child.to_pylist() == [{"x": 3, "y": 4}]
+
+
+@pytest.mark.parametrize("name", ["private", "tag=private"])
+def test_new_table_can_coexist_with_unreadable_directory(base: Path, name: str) -> None:
+    """An unreadable subdirectory leaves the surrounding location usable."""
+    denied = table_dir(base) / name
+    denied.mkdir(parents=True)
+    _ = (denied / "note.txt").write_text("unrelated")
+    denied.chmod(0)
+    try:
+        if os.access(denied, os.R_OK):
+            pytest.skip("This process can read directories with mode 000")
+        assert not DeltaTableDatabase(base).table_exists(PATH)
+        DeltaTableDatabase(base).add_record(
+            PATH, b"a", pa.table({"x": [1]}), flush=True
+        )
+    finally:
+        denied.chmod(0o700)
+    assert (denied / "note.txt").read_text() == "unrelated"
+    assert DeltaTableDatabase(base).table_exists(PATH)
+
+
+@pytest.mark.parametrize("name", ["child", "tag=child"])
+def test_parent_can_be_created_above_checkpointed_child(base: Path, name: str) -> None:
+    """A child remains independent even after Delta cleans old commit markers."""
+    child = (*PATH, name)
+    directory = base.joinpath(*child)
+    data = pa.table({"x": [1], "y": [2]})
+    deltalake.write_deltalake(
+        directory,
+        data,
+        configuration={"delta.logRetentionDuration": "interval 0 seconds"},
+    )
+    deltalake.write_deltalake(directory, data, mode="append")
+    table = deltalake.DeltaTable(directory)
+    table.create_checkpoint()
+    table.cleanup_metadata()
+    log = directory / "_delta_log"
+    (log / "_last_checkpoint").unlink()
+    assert sorted(path.name for path in log.iterdir()) == [
+        "00000000000000000001.checkpoint.parquet",
+        "00000000000000000001.json",
+    ]
+    child_rows = DeltaTableDatabase(base).get_all_records(child)
+    assert child_rows is not None and child_rows.num_rows == 2
+    before = snapshot(directory)
+
+    assert not DeltaTableDatabase(base).table_exists(PATH)
+    DeltaTableDatabase(base).add_record(PATH, b"a", pa.table({"x": [3]}), flush=True)
+    assert DeltaTableDatabase(base).table_exists(PATH)
     assert snapshot(directory) == before
+
+
+def test_read_below_regular_file_reports_missing_table(base: Path) -> None:
+    """A backend miss stays a miss when an intermediate component is a file."""
+    base.mkdir()
+    _ = (base / "file").write_text("unrelated")
+    assert DeltaTableDatabase(base).get_all_records(("file", "child")) is None
+
+
+def test_plain_text_with_both_parquet_magic_markers_is_a_candidate(base: Path) -> None:
+    """A file passing the two-marker check can be a false positive."""
+    directory = table_dir(base)
+    directory.mkdir(parents=True)
+    note = directory / "note.parquet"
+    contents = b"PAR1 This is a plain-text note ending in PAR1"
+    _ = note.write_bytes(contents)
+
+    with pytest.raises(OrcapodDatabaseReadError, match="_delta_log"):
+        DeltaTableDatabase(base).table_exists(PATH)
+    with pytest.raises(OrcapodDatabaseReadError, match="_delta_log"):
+        DeltaTableDatabase(base).add_record(
+            PATH, b"a", pa.table({"x": [1]}), flush=True
+        )
+    assert snapshot(directory) == {"note.parquet": contents}
 
 
 @pytest.mark.parametrize("listing", ["list_table_paths", "list_sources"])

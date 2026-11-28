@@ -7,13 +7,12 @@ import re
 import sys
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from time import sleep
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
-from urllib.parse import unquote
 
 import polars as pl
 import pyarrow as pa
@@ -86,7 +85,6 @@ logger = logging.getLogger(__name__)
 
 # Directory that marks its parent directory as a Delta table.
 _DELTA_LOG_DIRECTORY = "_delta_log"
-_DELTA_LOG_MARKERS = ("00000000000000000000.json", "_last_checkpoint")
 
 # A first writer can put its Parquet files in place before publishing version zero.
 _MISSING_LOG_RETRY_DELAYS = (0.02, 0.08, 0.2, 0.5)
@@ -96,9 +94,23 @@ def _has_parquet_magic(file: BinaryIO | pa.NativeFile) -> bool:
     """Check the header and footer markers without reading the Parquet metadata."""
     return (
         file.read(4) == b"PAR1"
-        and file.seek(-4, os.SEEK_END) >= 8
+        and file.seek(-4, os.SEEK_END) > 4
         and file.read(4) == b"PAR1"
     )
+
+
+def _is_hive_partition(name: str) -> bool:
+    """Recognize the column=value syntax used by Hive partition directories."""
+    return name.find("=") > 0
+
+
+def _local_delta_log_has_content(directory: Path) -> bool:
+    """Check for any entry in the log without interpreting its contents."""
+    try:
+        with os.scandir(directory / _DELTA_LOG_DIRECTORY) as entries:
+            return next(entries, None) is not None
+    except FileNotFoundError:
+        return False
 
 
 # How many times a flush tries to commit a table's pending rows when other writers
@@ -1989,132 +2001,98 @@ class DeltaTableDatabase:
             ) from missing_log
 
     def _has_orphaned_delta_data_files(self, table_uri: str) -> bool:
-        """Check whether the missing table path holds data unclaimed by ancestors."""
-        ancestor_files = self._ancestor_delta_data_paths(table_uri)
-        owned: set[str] = set()
-        for path in self._delta_data_paths(table_uri):
-            while path not in owned:
-                ancestor_file = next(ancestor_files, None)
-                if ancestor_file is None:
-                    return True
-                owned.add(ancestor_file)
+        """Look for Parquet in a location with no exact or ancestor log."""
+        if self._is_cloud:
+            return self._has_orphaned_cloud_delta_data(table_uri)
+
+        root = Path(os.path.abspath(self._local_root))
+        table = Path(os.path.abspath(table_uri))
+        if not table.is_relative_to(root):
+            return False
+        ancestors = [table, *(p for p in table.parents if p.is_relative_to(root))]
+        try:
+            if any(_local_delta_log_has_content(directory) for directory in ancestors):
+                return False
+        except OSError:
+            return False
+
+        pending = [table]
+        while pending:
+            directory = pending.pop()
+            try:
+                if directory != table and _local_delta_log_has_content(directory):
+                    continue
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        try:
+                            if _is_hive_partition(entry.name) and entry.is_dir(
+                                follow_symlinks=False
+                            ):
+                                pending.append(Path(entry.path))
+                            elif entry.name.endswith(".parquet") and entry.is_file(
+                                follow_symlinks=False
+                            ):
+                                with open(entry.path, "rb") as file:
+                                    if _has_parquet_magic(file):
+                                        return True
+                        except OSError:
+                            continue
+            except OSError:
+                continue
         return False
 
-    def _ancestor_delta_data_paths(self, table_uri: str) -> Iterator[str]:
-        """Yield active files, then retained files recorded by ancestor tables."""
-        from deltalake.exceptions import DeltaError
-
-        if self._is_cloud:
-            scheme, separator, location = table_uri.partition("://")
-            uri_prefix = scheme + separator
-            table_path = PurePosixPath(location)
-        else:
-            uri_prefix = ""
-            table_path = Path(table_uri).absolute()
-
-        ancestors: list[tuple[deltalake.DeltaTable, str]] = []
-        for ancestor in table_path.parents:
-            if not ancestor.parts:
-                continue  # A cloud URI must include its bucket or container.
-            if (
-                isinstance(ancestor, Path)
-                and not (ancestor / _DELTA_LOG_DIRECTORY).is_dir()
-            ):
-                continue
-            ancestor_uri = uri_prefix + str(ancestor)
-            prefix = table_path.relative_to(ancestor).as_posix() + "/"
-            try:
-                table = deltalake.DeltaTable(
-                    ancestor_uri, storage_options=self._storage_options or None
-                )
-                actions = table.get_add_actions()
-            except DeltaError:
-                continue  # Only a readable ancestor log can establish ownership.
-            ancestors.append((table, prefix))
-            for path in actions.column("path").to_pylist():
-                # Delta encodes AddFile paths, including '%' in Hive partition names.
-                relative_path = unquote(path)
-                if relative_path.startswith(prefix):
-                    yield relative_path[len(prefix) :]
-
-        for table, prefix in ancestors:
-            try:
-                # A LITE dry run exposes removed files recorded in the log without
-                # claiming untracked files such as those of a damaged child.
-                removed = table.vacuum(
-                    retention_hours=0,
-                    dry_run=True,
-                    enforce_retention_duration=False,
-                    full=False,
-                )
-            except DeltaError:
-                continue
-            for path in removed:
-                if path.startswith(prefix):
-                    yield path[len(prefix) :]
-
-    def _delta_data_paths(self, table_uri: str) -> Iterator[str]:
-        """Yield relative Parquet paths outside logs and published child tables."""
-        if not self._is_cloud:
-            pending = [table_uri]
-            while pending:
-                directory = pending.pop()
-                if directory != table_uri and any(
-                    os.path.isfile(os.path.join(directory, _DELTA_LOG_DIRECTORY, name))
-                    for name in _DELTA_LOG_MARKERS
-                ):
-                    continue
-                try:
-                    with os.scandir(directory) as entries:
-                        for entry in entries:
-                            if entry.name == _DELTA_LOG_DIRECTORY:
-                                continue
-                            if entry.is_dir(follow_symlinks=False):
-                                pending.append(entry.path)
-                            elif entry.name.endswith(".parquet") and entry.is_file():
-                                try:
-                                    with open(entry.path, "rb") as file:
-                                        is_parquet = _has_parquet_magic(file)
-                                except FileNotFoundError:
-                                    continue
-                                if is_parquet:
-                                    yield (
-                                        Path(entry.path)
-                                        .relative_to(table_uri)
-                                        .as_posix()
-                                    )
-                except FileNotFoundError:
-                    continue
-            return
-
+    def _has_orphaned_cloud_delta_data(self, table_uri: str) -> bool:
+        """Inspect only the table and its Hive subdirectories in object storage."""
         from deltalake.fs import DeltaStorageHandler
         from pyarrow.fs import FileSelector, FileType
 
-        handler = DeltaStorageHandler(table_uri, self._storage_options or None)
-        entries = handler.get_file_info_selector(
-            FileSelector("", recursive=True, allow_not_found=True)
-        )
-        paths = [(entry.path.split("/"), entry.type) for entry in entries]
-        # A committed child log marks a separate table even when the store lists files only.
-        child_tables = {
-            tuple(parts[:-2])
-            for parts, kind in paths
-            if kind == FileType.File
-            and len(parts) > 2
-            and parts[-2] == _DELTA_LOG_DIRECTORY
-            and parts[-1] in _DELTA_LOG_MARKERS
-        }
-        for parts, kind in paths:
-            if kind != FileType.File or not parts[-1].endswith(".parquet"):
+        root = self._root_uri.rstrip("/")
+        if not table_uri.startswith(root + "/"):
+            return False
+        table = PurePosixPath(table_uri[len(root) + 1 :])
+
+        def has_log(directory: PurePosixPath) -> bool:
+            """Report whether this directory has any transaction log content."""
+            log = str(directory / _DELTA_LOG_DIRECTORY)
+            return bool(
+                handler.get_file_info_selector(FileSelector(log, allow_not_found=True))
+            )
+
+        try:
+            handler = DeltaStorageHandler(root, self._storage_options or None)
+            if any(has_log(directory) for directory in (table, *table.parents)):
+                return False
+        except Exception:  # noqa: BLE001  # The storage backend also raises bare Exception.
+            return False
+
+        pending = [table]
+        while pending:
+            directory = pending.pop()
+            try:
+                if directory != table and has_log(directory):
+                    continue
+                entries = handler.get_file_info_selector(
+                    FileSelector(
+                        str(directory) if directory.parts else "", allow_not_found=True
+                    )
+                )
+            except Exception:  # noqa: BLE001  # A failed optional listing leaves a miss.
                 continue
-            if _DELTA_LOG_DIRECTORY not in parts[:-1] and not any(
-                tuple(parts[:depth]) in child_tables for depth in range(1, len(parts))
-            ):
-                path = "/".join(parts)
-                with handler.open_input_file(path) as file:
-                    is_parquet = _has_parquet_magic(file)
-                if is_parquet:
-                    yield path
+            for entry in entries:
+                if entry.type == FileType.Directory and _is_hive_partition(
+                    entry.base_name
+                ):
+                    pending.append(PurePosixPath(entry.path))
+                elif entry.type == FileType.File and entry.base_name.endswith(
+                    ".parquet"
+                ):
+                    try:
+                        with handler.open_input_file(entry.path) as file:
+                            if _has_parquet_magic(file):
+                                return True
+                    except Exception:  # noqa: BLE001  # A failed optional read is skipped.
+                        continue
+        return False
 
     def _read_failed(self, record_path: tuple[str, ...]) -> OrcapodDatabaseReadError:
         """Build the error for a table at ``record_path`` that exists but cannot be read.

@@ -123,12 +123,12 @@ def test_s3_table_with_missing_log_is_refused(
     assert {name: fs.cat_file(name) for name in fs.find(uri)} == before
 
 
-def test_s3_non_hive_orphan_is_refused_on_first_read_and_flush(
+def test_s3_non_hive_data_path_follows_main(
     s3_base_uri: str,
     s3_storage_options: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The Delta storage backend finds data at arbitrary depth after a miss."""
+    """Parquet below a non-partition prefix does not stop a replacement write."""
     monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     path = ("table",)
     uri = f"{s3_base_uri}/table"
@@ -161,16 +161,13 @@ def test_s3_non_hive_orphan_is_refused_on_first_read_and_flush(
     before = {name: fs.cat_file(name) for name in fs.find(uri)}
     assert len(before) == 1
 
-    for operation in (
-        lambda: fresh.get_all_records(path),
-        lambda: writer_with_cached_miss.add_record(
-            path, b"b", pa.table({"x": [2]}), flush=True
-        ),
-    ):
-        with pytest.raises(OrcapodDatabaseReadError, match="_delta_log") as info:
-            operation()
-        assert info.value.record_path == path
-    assert {name: fs.cat_file(name) for name in fs.find(uri)} == before
+    assert fresh.get_all_records(path) is None
+    writer_with_cached_miss.add_record(path, b"b", pa.table({"x": [2]}), flush=True)
+    records = DeltaTableDatabase(
+        s3_base_uri, storage_options=s3_storage_options
+    ).get_all_records(path)
+    assert records is not None and records.column("x").to_pylist() == [2]
+    assert {name: fs.cat_file(name) for name in before} == before
 
 
 @pytest.mark.parametrize("overwrite", [False, True], ids=["active", "retained"])
