@@ -17,7 +17,6 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
-from orcapod.config import HashingConfig, OrcapodConfig
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import CachedSourceChangedRowError, InputValidationError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
@@ -65,7 +64,6 @@ def _source(
     *,
     keyed: bool = True,
     extra: bool = False,
-    config: OrcapodConfig | None = None,
     custom: dict[str, str] | None = None,
 ) -> Any:
     cells = {
@@ -88,7 +86,6 @@ def _source(
         tag_columns=ARRANGEMENTS[arrangement]["tags"],
         tag_only_columns=True,
         source_id="readings",
-        config=config,
         system_tag_columns=tuple(custom or ()),
         **kwargs,
     )
@@ -169,24 +166,16 @@ def test_every_read_of_a_cache_with_two_contents_for_a_record_id_is_refused(
 
 @pytest.mark.parametrize("arrangement", list(ARRANGEMENTS))
 @pytest.mark.parametrize("read", ["head", "get_all_records"])
-@pytest.mark.parametrize("change", ["hash_length", "declared_schema"])
 def test_a_conflicting_cache_uses_its_stored_record_id_column(
-    arrangement: str, read: str, change: str
+    arrangement: str, read: str
 ) -> None:
     cache = InMemoryArrowDatabase()
-    path = ("fixed",) if change == "declared_schema" else None
+    path = ("fixed",)
     seed = _source(ROWS, arrangement).cached(cache, cache_path=path)
     _ = seed.as_table()
     write_outside_the_rule(_source(_changed(ROWS, ("s1", 2)), arrangement), cache, path)
 
-    config = (
-        OrcapodConfig(hashing=HashingConfig(schema_n_char=16))
-        if change == "hash_length"
-        else None
-    )
-    source = _source(
-        ROWS, arrangement, extra=change == "declared_schema", config=config
-    ).cached(cache, cache_path=path)
+    source = _source(ROWS, arrangement, extra=True).cached(cache, cache_path=path)
     assert source.cache_path == seed.cache_path
     before = _stored(source, cache)
 

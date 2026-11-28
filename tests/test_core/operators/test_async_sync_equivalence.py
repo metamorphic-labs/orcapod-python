@@ -28,7 +28,6 @@ import pyarrow as pa
 import pytest
 
 from orcapod.channels import Channel
-from orcapod.config import HashingConfig, OrcapodConfig
 from orcapod.contexts import (
     get_default_arrow_hasher,
     get_default_context,
@@ -1434,7 +1433,7 @@ def test_tied_join_with_asymmetric_empty_input_matches_main(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_shortened_join_suffix_collision_matches_main(reverse: bool) -> None:
+def test_join_suffixes_distinguish_hashes_with_the_same_prefix(reverse: bool) -> None:
     source_id, record_id, custom = "_tag_source_id", "_tag_record_id", "_tag_rev"
     left, right = [
         ArrowTableStream(
@@ -1458,7 +1457,7 @@ def test_shortened_join_suffix_collision_matches_main(reverse: bool) -> None:
     assert left_hash[0] == right_hash[0]
     assert right_hash < left_hash
     operands = (right, left) if reverse else (left, right)
-    join = Join(config=OrcapodConfig(hashing=HashingConfig(system_tag_n_char=1)))
+    join = Join()
     columns = {"system_tags": True}
     [(tag, _)] = async_rows(join, *operands)
     kernel = StreamingJoin(join, operands)
@@ -1468,18 +1467,23 @@ def test_shortened_join_suffix_collision_matches_main(reverse: bool) -> None:
         for batch in operand.as_table(columns=TRANSPORT_COLUMNS).to_batches()
         for result in kernel.push(index, batch)
     ]
-    suffix = left_hash[0]
-    names = [f"{field}::{suffix}:0" for field in (source_id, record_id, custom)]
-    assert tag.as_table(columns=columns).select(names).to_pylist() == [
-        dict(zip(names, ("left", "left-record", "left-revision"), strict=True))
-    ]
+    expected = {
+        f"{field}::{digest}:{position}": value
+        for position, (digest, owner) in enumerate(
+            ((right_hash, "right"), (left_hash, "left"))
+        )
+        for field, value in (
+            (source_id, owner),
+            (record_id, f"{owner}-record"),
+            (custom, f"{owner}-revision"),
+        )
+    }
     for result in (
+        tag.as_table(columns=columns),
         join(*operands).as_table(columns=columns),
         pa.Table.from_batches(batches),
     ):
-        assert result.select(names).to_pylist() == [
-            dict(zip(names, ("left", "left-record", "right-revision"), strict=True))
-        ]
+        assert result.select(list(expected)).to_pylist() == [expected]
 
 
 @pytest.mark.parametrize("reverse_columns", [False, True])
@@ -1655,9 +1659,8 @@ def test_reducing_operator_names_system_tags_after_its_input(
     input. The input here is an operator's output, whose pipeline hash is not the
     schema-only hash of its rows.
     """
-    op = make_op()
     stream = after_operator(source_a())
-    suffix = stream.pipeline_hash().to_hex(op.orcapod_config.hashing.system_tag_n_char)
+    suffix = stream.pipeline_hash().to_hex()
     for rows in (sync_rows(make_op(), stream), async_rows(make_op(), stream)):
         for tag, _ in rows:
             names = list(tag.system_tags())
