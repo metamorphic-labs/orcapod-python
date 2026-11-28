@@ -24,7 +24,6 @@ from orcapod.logical_types.identifier import (
 )
 from orcapod.semantic_types.narrow_float_keys import (
     NarrowFloatKeyError,
-    require_schema_without_narrow_float_keys,
     saved_source_schema_errors,
 )
 from orcapod.types import Schema
@@ -693,7 +692,7 @@ def resolve_source_from_config(
     cls = SOURCE_REGISTRY[source_type]
     try:
         # Let the input schema reach the identity check even if it contains a
-        # legacy narrow key. Explicit declarations in the config still fail early.
+        # legacy narrow key. This checks live input, independently of saved schemas.
         schema_errors: list[NarrowFloatKeyError] = []
         token = saved_source_schema_errors.set(schema_errors)
         try:
@@ -706,7 +705,7 @@ def resolve_source_from_config(
                 raise schema_errors[0]
         return source
     except (NarrowFloatKeyError, Warning):
-        # An invalid declaration and a warning turned into an error propagate
+        # A changed input schema and a warning turned into an error propagate
         # instead of becoming a proxy for a source that could not be rebuilt.
         raise
     except Exception:
@@ -748,17 +747,6 @@ def saved_source_id(config: dict[str, Any]) -> str:
         _ = parse_source_id(full_id)
         return full_id
     return "unknown"
-
-
-def source_config_has_inherited_types(config: object) -> bool:
-    """Whether a saved source config describes types inherited from an upstream."""
-    if not isinstance(config, dict):
-        return False
-    fields = cast("dict[str, object]", config)
-    kind = fields.get("source_type")
-    if kind == "cached":
-        return source_config_has_inherited_types(fields.get("inner_source"))
-    return kind == "derived"
 
 
 def saved_source_identifiers(config: dict[str, Any]) -> set[tuple[str, str]]:
@@ -853,19 +841,16 @@ def _source_proxy_from_config(
         expected_class_name = SOURCE_REGISTRY[source_type].__name__
 
     # A config without the nullability record (written before ITL-1043) is lossy.
-    inherited_types = source_config_has_inherited_types(config)
     tag_schema = Schema(
         deserialize_schema(
             tag_schema_dict,
             nullable=None if saved_nullable is None else saved_nullable["tag"],
-            inherited_types=inherited_types,
         )
     )
     data_schema = Schema(
         deserialize_schema(
             data_schema_dict,
             nullable=None if saved_nullable is None else saved_nullable["data"],
-            inherited_types=inherited_types,
         )
     )
 
@@ -1144,8 +1129,6 @@ def deserialize_schema(
     schema_dict: dict[str, str],
     type_converter: Any | None = None,
     nullable: Collection[str] | None = None,
-    *,
-    inherited_types: bool = False,
 ) -> dict[str, Any]:
     """Reconstruct a Python-type schema from Arrow type string values.
 
@@ -1159,7 +1142,6 @@ def deserialize_schema(
             produced by `serialize_schema`.
         type_converter: Optional type converter for Arrow→Python conversion.
             When ``None``, the default data context's converter is used.
-        inherited_types: The saved types describe already-built upstream results.
         nullable: The columns saved as nullable (one group of
             ``serialize_nullability``); each becomes ``T | None``. ``None`` when the
             file records no nullability: every column is then restored as ``T``.
@@ -1171,8 +1153,6 @@ def deserialize_schema(
     Raises:
         ValueError: If ``nullable`` names a column that is not in ``schema_dict``.
     """
-    import pyarrow as pa
-
     if type_converter is None:
         from orcapod.contexts import resolve_context
 
@@ -1184,10 +1164,6 @@ def deserialize_schema(
     for name, type_str in schema_dict.items():
         try:
             arrow_type = parse_arrow_type_string(type_str, type_converter)
-            if not inherited_types:
-                require_schema_without_narrow_float_keys(
-                    pa.schema([(name, arrow_type)])
-                )
             result[name] = _python_type_of_saved_column(
                 name,
                 arrow_type,
@@ -1196,7 +1172,7 @@ def deserialize_schema(
             )
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
-        except (NarrowFloatKeyError, SavedSchemaVersionError, Warning):
+        except (SavedSchemaVersionError, Warning):
             # A warning turned into an error (a provisional library value type under an
             # error filter) propagates (ITL-1331).
             raise
@@ -1589,13 +1565,15 @@ def deserialize_arrow_schema(
                 "restored."
             ) from exc
         fields.append(pa.field(name, arrow_type, nullable=name in nullable))
-    schema = pa.schema(fields)
-    require_schema_without_narrow_float_keys(schema)
-    return schema
+    return pa.schema(fields)
 
 
 def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) -> Any:
-    """Parse an Arrow type string into a ``pa.DataType``.
+    """Restore a saved Arrow type string as a ``pa.DataType``.
+
+    Saved types describe schemas that already existed. Declaration checks belong
+    at the points where callers introduce a type, so reading the text preserves
+    legacy types, including narrow float dict keys and set elements.
 
     Handles both primitive types (``"int64"``, ``"large_string"``) and
     nested types (``"list<item: int64>"``, ``"struct<a: int64, b: string>"``,

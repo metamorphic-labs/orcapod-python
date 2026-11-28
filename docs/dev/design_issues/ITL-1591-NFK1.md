@@ -21,10 +21,9 @@ types that reads no value. One rule, `semantic_types/narrow_float_keys.py`
 dict and set type it builds (so a source's Python schema, a datagram's, a user-class field
 and a function pod's declared inputs and outputs, when the pod is defined). The source
 builder checks schemas at source ingestion. Explicit Arrow schemas are also checked before
-source value conversion, when a datagram adds a column with a declared type, and when a
-saved source declaration is restored. The converter checks explicit Arrow declarations
-before converting Python rows and checks plain Python set element types, including when
-no logical type registry is configured.
+source value conversion and when a datagram adds a column with a declared type. The
+converter checks explicit Arrow declarations before converting Python rows and checks
+plain Python set element types, including when no logical type registry is configured.
 The Polars-backed sources keep the incoming Arrow declarations for the schema check
 when importing arrays or streams, including Arrow-backed pandas columns passed in
 column mappings at any depth, sequences and iterators. The check uses those declarations
@@ -32,10 +31,10 @@ and inferred Arrow fields before building the stream. The input data follows its
 conversion path.
 The saved-source resolver keeps input types when the rebuilt source matches its saved
 pipeline hash. A narrow key in a changed input schema raises a declaration error during
-job load. Saved pipeline input slots record
-whether their schemas came from a stream, so loading a blueprint can retain an operator
-result's types. Public slot declarations check any Arrow override and each explicitly
-declared Python role, including when the other Python role comes from a bound stream.
+job load. Schema readers preserve the types recorded in saved jobs, proxies and
+blueprints, including legacy narrow float keys and elements. Public slot declarations
+check any Arrow override and each explicitly declared Python role, including when the
+other Python role comes from a bound stream.
 A dict declaration uses the converter's dict shape
 (`nested_storage.dict_entry_fields`) or an Arrow map. Plain narrow-float columns, list
 elements, struct fields and dict values remain accepted.

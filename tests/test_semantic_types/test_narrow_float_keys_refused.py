@@ -897,50 +897,73 @@ def test_polling_source_refuses_declared_schema_without_fetch(
     impl.fetch.assert_not_called()
 
 
-@pytest.mark.parametrize("reader", ["config", "node"])
-@pytest.mark.parametrize("type_text", ["dict", "set"])
-def test_saved_arrow_schema_refuses_narrow_keys(reader: str, type_text: str) -> None:
+@pytest.mark.parametrize("width", NARROW)
+@pytest.mark.parametrize("kind", ["dict", "set"])
+def test_saved_arrow_schema_preserves_narrow_keys(
+    width: pa.DataType, kind: str
+) -> None:
+    from orcapod import SourceNode
     from orcapod.pipeline.serialization import (
         arrow_type_texts,
         deserialize_arrow_schema,
         deserialize_schema,
     )
 
-    arrow_type = (
-        _dict_of(pa.float32()) if type_text == "dict" else _live_set(pa.float16())
-    )
-    columns = arrow_type_texts(pa.schema([("k", arrow_type)]), _converter())
+    arrow_type = _dict_of(width) if kind == "dict" else _live_set(width)
+    schema = pa.schema([pa.field("k", arrow_type, nullable=False)])
+    columns = arrow_type_texts(schema)
+    restored = deserialize_arrow_schema({"columns": columns, "nullable": []})
+    assert arrow_type_texts(restored) == columns
+    assert not restored.field("k").nullable
+    expected = dict[float, int] if kind == "dict" else set[float]
+    assert deserialize_schema(columns, nullable=[]) == {"k": expected}
+
     with pytest.raises(NarrowFloatKeyError, match="column 'k'"):
-        if reader == "config":
-            deserialize_arrow_schema({"columns": columns, "nullable": []})
-        else:
-            deserialize_schema(columns, _converter(), [])
+        SourceNode("declared", pa.schema([("id", pa.int64())]), schema)
 
 
-def test_saved_job_rejects_prohibited_source_declaration(tmp_path: Path) -> None:
-    from orcapod import SourceNode
-    from orcapod.core.operators import Batch
+def test_saved_cached_source_keeps_its_legacy_identity(tmp_path: Path) -> None:
+    """A saved inner-source identity can outlive the in-memory source."""
+    from orcapod.pipeline.serialization import (
+        arrow_type_texts,
+        resolve_source_from_config,
+    )
     from orcapod.databases import DeltaTableDatabase
     from orcapod.pipeline import PipelineJob
+    from orcapod.sources import CachedSource
 
-    slot = SourceNode(
-        "pairs",
-        pa.schema([("id", pa.int64())]),
-        pa.schema([("k", _dict_of(pa.float64()))]),
+    @function_pod(output_keys="doubled")
+    def double(v: int | None) -> int:
+        return 2 * (v or 0)
+
+    source = ArrowTableSource(
+        pa.table({"id": [1], "v": [3], "k": [0.5]}),
+        tag_columns="id",
+        tag_only_columns=True,
+        source_id="input",
     )
-    job = PipelineJob(database=DeltaTableDatabase(tmp_path / "store"))
+    job = PipelineJob(database=DeltaTableDatabase(tmp_path / "output"))
     with job:
-        Batch()(slot, label="batch")
+        double.pod(
+            CachedSource(source, cache_database=DeltaTableDatabase(tmp_path / "cache")),
+            label="double",
+        )
     path = tmp_path / "job.json"
     job.save(path)
     saved = json.loads(path.read_text())
-    for node in saved["pipeline"]["nodes"].values():
-        if node["node_type"] == "source":
-            node["source_config"]["data_schema"]["k"] = str(_dict_of(pa.float32()))
-            node["output_schema"]["data"]["k"] = str(_dict_of(pa.float32()))
+    sources = saved["bindings"]["sources"]
+    inner = sources["input"]["inner_source"]
+    legacy = pa.schema([("k", _live_set(pa.float32()))])
+    inner["data_schema"].update(arrow_type_texts(legacy))
     path.write_text(json.dumps(saved))
-    with pytest.raises(NarrowFloatKeyError, match="column 'k'"):
-        PipelineJob.load(path)
+
+    proxy = resolve_source_from_config(inner, fallback_to_proxy=True)
+    assert proxy.output_schema()[1]["k"] == set[float] | None
+    resaved = tmp_path / "resaved.json"
+    restored = PipelineJob.load(path)
+    assert restored.unbound_sources == ["input"]
+    restored.save(resaved)
+    assert json.loads(resaved.read_text())["bindings"]["sources"] == sources
 
 
 def test_legacy_delta_job_keeps_its_source_bound(
@@ -969,11 +992,6 @@ def test_legacy_delta_job_keeps_its_source_bound(
         source.batch(label="batch")
     path = tmp_path / "job.json"
     job.save(path)
-    saved = json.loads(path.read_text())
-    for node in saved["pipeline"]["nodes"].values():
-        if node["node_type"] == "source":
-            node["source_config"].pop("inherited_types", None)
-    path.write_text(json.dumps(saved))
 
     restored = PipelineJob.load(path)
     assert not restored.unbound_sources
@@ -1053,11 +1071,6 @@ def test_legacy_spiral_job_keeps_its_source_bound(
                 source.batch(label="batch")
             path = tmp_path / "job.json"
             job.save(path)
-            saved = json.loads(path.read_text())
-            for node in saved["pipeline"]["nodes"].values():
-                if node["node_type"] == "source":
-                    node["source_config"].pop("inherited_types", None)
-            path.write_text(json.dumps(saved))
 
             restored = PipelineJob.load(path)
             assert not restored.unbound_sources
@@ -1207,7 +1220,7 @@ def test_duplicate_key_struct_is_not_dict_shape() -> None:
     "derived", [False, True], ids=["static-batch", "derived-source"]
 )
 @pytest.mark.parametrize(
-    "legacy", [False, True], ids=["current-blueprint", "legacy-blueprint"]
+    "legacy", [False, True], ids=["current-blueprint", "old-provenance-marker"]
 )
 def test_standalone_blueprint_loads_inherited_batch_input(
     tmp_path: Path, derived: bool, legacy: bool
@@ -1248,9 +1261,8 @@ def test_standalone_blueprint_loads_inherited_batch_input(
         for node in saved["nodes"].values()
         if node["node_type"] == "source"
     )
-    assert slot_config["inherited_types"] is True
     if legacy:
-        del slot_config["inherited_types"]
+        slot_config["inherited_types"] = False
         path.write_text(json.dumps(saved))
 
     restored = Pipeline.load(path)
