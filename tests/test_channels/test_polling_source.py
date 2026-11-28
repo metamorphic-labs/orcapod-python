@@ -1858,11 +1858,13 @@ def test_polling_chain_reads_do_not_call_user_code(
         assert stream._chain_content_hash()
 
 
-@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    ("nested", "warm_inner"), [(False, False), (True, False), (True, True)]
+)
 def test_cached_polling_chains_reuse_warm_delegate_hash(
-    monkeypatch: pytest.MonkeyPatch, nested: bool
+    monkeypatch: pytest.MonkeyPatch, nested: bool, warm_inner: bool
 ) -> None:
-    """A new cache around a warm polling source can reuse its source digest."""
+    """A new cache can reuse the digest from any warm delegate."""
     from orcapod.databases import InMemoryArrowDatabase
     from orcapod.sources import CachedSource
 
@@ -1872,9 +1874,10 @@ def test_cached_polling_chains_reuse_warm_delegate_hash(
     source = PollingSource(
         impl, tag_columns="id", source_id="declared", record_id_columns="id"
     )
-    expected = source.content_hash()
     database = InMemoryArrowDatabase()
     cached = CachedSource(source, database)
+    warm_delegate = cached if warm_inner else source
+    expected = warm_delegate.content_hash()
     if nested:
         cached = CachedSource(cached, database)
 
@@ -1884,7 +1887,66 @@ def test_cached_polling_chains_reuse_warm_delegate_hash(
     for method in ("identity", "schema", "poll", "fetch"):
         monkeypatch.setattr(impl, method, unexpected_callback)
     assert cached.source_chain() == expected
-    assert cached._chain_content_hash() == source._chain_content_hash()
+    assert cached._chain_content_hash() == warm_delegate._chain_content_hash()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_derived_polling_chains_reuse_bound_source_digest(
+    monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    """A job slot and a derived source can read a warm polling binding after rebinding."""
+    from orcapod import PipelineJob
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.sources import CachedSource, DerivedSource, DictSource
+
+    database = InMemoryArrowDatabase()
+    initial = DictSource(
+        [{"id": 1, "v": 10}], tag_columns="id", tag_only_columns=True, source_id="input"
+    )
+    job = PipelineJob(name="polling_origin", database=database)
+    with job:
+        _ = initial.select_data_columns(["v"], label="projection")
+    slot = job.nodes["input"]
+    origin = job.nodes["projection"]
+    assert isinstance(slot, SourceJobNode)
+    assert isinstance(origin, OperatorJobNode)
+    derived = origin.as_source(source_id="derived")
+    before = derived.source_chain()
+
+    impl = FakeDynamicSource(
+        batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
+    )
+    polling = PollingSource(
+        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+    )
+    bound = CachedSource(polling, database) if cached else polling
+    slot.bound_source = bound
+    tagged = DerivedSource(bound, source_id="tagged", tags_as_data={"id": "key_copy"})
+    accessors = (slot.source_chain, slot._chain_content_hash, derived.source_chain)
+
+    def unexpected_callback(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a new identity read called the polling implementation")
+
+    with monkeypatch.context() as guard:
+        for method in ("identity", "schema", "poll", "fetch"):
+            guard.setattr(impl, method, unexpected_callback)
+        for accessor in accessors:
+            with pytest.raises(ValueError, match="undefined.*polling.*identity"):
+                _ = accessor()
+        assert tagged.source_chain() == tagged.content_hash()
+        assert tagged._chain_content_hash()
+
+    expected_slot = slot.content_hash()
+    expected_derived = derived.content_hash()
+    assert expected_derived != before
+    for method in ("identity", "schema", "poll", "fetch"):
+        monkeypatch.setattr(impl, method, unexpected_callback)
+    assert slot.source_chain() == expected_slot
+    assert slot._chain_content_hash()
+    assert derived.content_hash() == expected_derived
+    assert derived.source_chain() == expected_derived
+    assert derived._chain_content_hash()
 
 
 def test_polling_leaf_chains_are_available_before_schema(

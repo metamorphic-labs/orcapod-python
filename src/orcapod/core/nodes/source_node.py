@@ -25,9 +25,13 @@ from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
 from orcapod.core.base import TraceableBase
 from orcapod.core.datagrams import Data, Tag
-from orcapod.core.identity_chains import IdentityChainsMixin, track_binding_dependency
+from orcapod.core.identity_chains import (
+    IdentityChainsMixin,
+    reading_identity_chains,
+    track_binding_dependency,
+)
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
-from orcapod.core.sources.base import table_is_rows
+from orcapod.core.sources.base import RootSource, table_is_rows
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -763,8 +767,6 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         bound = self._bound_stream()
         if bound is None:
             return self.name, None
-        from orcapod.core.sources.base import RootSource
-
         if isinstance(bound, RootSource):
             return self.name, walk.binding_hash(bound)
         sources = walk.visit(bound).sources
@@ -1889,6 +1891,49 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     # ------------------------------------------------------------------
     # Identity — delegate to bound source when set
     # ------------------------------------------------------------------
+
+    def _identity_leaf(
+        self, walk: IdentityWalkProtocol
+    ) -> tuple[str, ContentHash | None]:
+        """Read the slot's polling digest when it matches the binding's hasher."""
+        bound = self._bound_source
+        if (
+            type(self) is SourceJobNode
+            and walk.include_sources
+            and isinstance(bound, RootSource)
+        ):
+            cached = self._memoized_polling_content_hash(
+                bound, bound.data_context.semantic_hasher
+            )
+            if cached is not None:
+                return self.name, cached
+        return super()._identity_leaf(walk)
+
+    def _memoized_polling_content_hash(
+        self, bound: RootSource, hasher: SemanticHasherProtocol
+    ) -> ContentHash | None:
+        """Look in the slot's memo and its transparent polling delegates."""
+        from orcapod.core.sources.cached_source import memoized_polling_content_hash
+
+        return memoized_polling_content_hash(
+            bound, hasher, self._content_hash_cache.get(hasher.hasher_id)
+        )
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Reuse the polling preimage digest when resolving a live chain."""
+        bound = self._bound_source
+        if (
+            type(self) is SourceJobNode
+            and reading_identity_chains()
+            and isinstance(bound, RootSource)
+        ):
+            if hasher is None:
+                hasher = self.data_context.semantic_hasher
+            cached = self._memoized_polling_content_hash(bound, hasher)
+            if cached is not None:
+                track_binding_dependency(self)
+                return cached
+        return super().content_hash(hasher)
 
     def identity_structure(self) -> Any:
         """Delegate to ``bound_source.identity_structure()`` when bound.

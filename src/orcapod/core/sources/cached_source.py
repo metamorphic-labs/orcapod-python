@@ -50,6 +50,7 @@ from orcapod.types import ColumnConfig, Schema
 from orcapod.utils import schema_utils
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.database_protocols import DatabaseRegistryProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import ContentHash
@@ -273,18 +274,11 @@ class CachedSource(RootSource):
     def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
         """Reuse a polling delegate's preimage digest during a chain read."""
         if type(self) is CachedSource and reading_identity_chains():
-            from orcapod.core.sources.polling_source import PollingSource
-
             if hasher is None:
                 hasher = self.data_context.semantic_hasher
-            source = self._source
-            while type(source) is CachedSource:
-                source = source._source
-            if type(source) is PollingSource:
-                cached = source._content_hash_cache.get(hasher.hasher_id)
-                if cached is not None:
-                    source._note_provisional_identity_use()
-                    return cached
+            cached = memoized_polling_content_hash(self, hasher)
+            if cached is not None:
+                return cached
         return super().content_hash(hasher)
 
     @property
@@ -828,3 +822,24 @@ class CachedSource(RootSource):
     ) -> "pa.Table | None":
         """Retrieve the cached records that the current Arrow hasher wrote."""
         return self._read_cached_records()
+
+
+def memoized_polling_content_hash(
+    stream: StreamProtocol,
+    hasher: SemanticHasherProtocol,
+    wrapper_digest: ContentHash | None = None,
+) -> ContentHash | None:
+    """Read a digest from transparent wrappers around a built-in polling source."""
+    from orcapod.core.sources.polling_source import PollingSource
+
+    digest = wrapper_digest
+    while type(stream) is CachedSource:
+        if digest is None:
+            digest = stream._content_hash_cache.get(hasher.hasher_id)
+        stream = stream._source
+    if type(stream) is not PollingSource:
+        return None
+    stream._note_provisional_identity_use()
+    if digest is None:
+        digest = stream._content_hash_cache.get(hasher.hasher_id)
+    return digest
