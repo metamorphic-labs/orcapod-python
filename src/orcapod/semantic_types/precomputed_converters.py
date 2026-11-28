@@ -46,6 +46,9 @@ class SemanticSchemaConverter:
             )
 
         # Pre-compute converters for each field
+        self._checked_columns = self.universal_converter._checked_set_columns(
+            self.python_schema, self.arrow_schema
+        )
         self._python_to_arrow_converters: dict[str, Callable[[Any], Any]] = {}
         self._arrow_to_python_converters: dict[str, Callable[[Any], Any]] = {}
 
@@ -167,9 +170,19 @@ class SemanticSchemaConverter:
                 when the caller needs to enforce specific field types or nullable
                 flags that differ from what was inferred at construction time.
         """
-        schema = arrow_schema or self.arrow_schema
-        encoded_columns = self.universal_converter._encode_set_columns(
-            data, self.python_schema, schema, allow_explicit_null=True
+        schema, checked_columns = (
+            (self.arrow_schema, self._checked_columns)
+            if not arrow_schema or arrow_schema is self.arrow_schema
+            else self.universal_converter._prepare_table_schema(
+                self.python_schema, arrow_schema
+            )
+        )
+        encoded_columns = (
+            self.universal_converter._encode_set_columns(
+                data, checked_columns, allow_explicit_null=True
+            )
+            if checked_columns
+            else {}
         )
         if not encoded_columns:
             return pa.Table.from_pylist(

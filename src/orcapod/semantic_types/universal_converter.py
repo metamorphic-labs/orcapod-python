@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timezone
 
 # Handle generic types
-from typing import TYPE_CHECKING, Any, TypedDict, get_args, get_origin
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, get_args, get_origin
 
 import pyarrow as pa
 
@@ -81,6 +81,16 @@ _FROZENSET_UNSUPPORTED = (
 _register_in_progress: contextvars.ContextVar[set[type] | None] = (
     contextvars.ContextVar("_register_in_progress", default=None)
 )
+
+
+class _CheckedSetColumn(NamedTuple):
+    """A field that needs specialized set storage."""
+
+    field_index: int
+    field: pa.Field[Any]
+    storage_type: pa.DataType
+    plan: _StoragePlan
+    nullable: bool
 
 
 def _get_python_to_arrow_map() -> dict:
@@ -277,6 +287,15 @@ class UniversalTypeConverter:
         self._arrow_to_python_converters: dict[pa.DataType, Callable] = {}
 
         self._set_storage_plans: dict[tuple[DataType, pa.DataType], _StoragePlan] = {}
+        self._last_table_schema: (
+            tuple[
+                tuple[tuple[str, DataType], ...],
+                pa.Schema | None,
+                pa.Schema,
+                tuple[_CheckedSetColumn, ...],
+            ]
+            | None
+        ) = None
 
         # Cache for type mappings
         self._python_to_arrow_types: dict[DataType, pa.DataType] = {}
@@ -1388,7 +1407,6 @@ class UniversalTypeConverter:
             # a no-op for primitives and already-registered types.
             assert python_schema is not None, "Python schema should not be None here"
             self.ensure_types_registered_for_schemas(python_schema)
-            arrow_schema = self.python_schema_to_arrow_schema(python_schema)
 
         if python_schema is None:
             assert arrow_schema is not None, (
@@ -1402,10 +1420,15 @@ class UniversalTypeConverter:
         self,
         rows: list[dict[str, Any]],
         python_schema: SchemaLike,
-        arrow_schema: pa.Schema,
+        arrow_schema: pa.Schema | None,
     ) -> pa.Table:
         """Batch logical set columns and convert the remaining cells as usual."""
-        encoded_columns = self._encode_set_columns(rows, python_schema, arrow_schema)
+        arrow_schema, checked_columns = self._prepare_table_schema(
+            python_schema, arrow_schema
+        )
+        encoded_columns = (
+            self._encode_set_columns(rows, checked_columns) if checked_columns else {}
+        )
         if not encoded_columns:
             struct_dicts = self.python_dicts_to_struct_dicts(
                 rows, python_schema=python_schema
@@ -1423,15 +1446,34 @@ class UniversalTypeConverter:
             struct_dicts, arrow_schema, encoded_columns=encoded_columns
         )
 
+    def _prepare_table_schema(
+        self, python_schema: SchemaLike, arrow_schema: pa.Schema | None
+    ) -> tuple[pa.Schema, tuple[_CheckedSetColumn, ...]]:
+        """Reuse the most recent table's schema and resolved set columns."""
+        # Freeze the input so an edited dict cannot reuse a stale schema. Compare
+        # an explicit Arrow schema by identity to retain its extension metadata.
+        fields = tuple(python_schema.items())
+        cached = self._last_table_schema
+        if cached is not None and arrow_schema is cached[1] and fields == cached[0]:
+            return cached[2], cached[3]
+        schema = (
+            self.python_schema_to_arrow_schema(python_schema)
+            if arrow_schema is None
+            else arrow_schema
+        )
+        checked_columns = self._checked_set_columns(python_schema, schema)
+        self._last_table_schema = (fields, arrow_schema, schema, checked_columns)
+        return schema, checked_columns
+
     def _set_storage_plan(
         self, annotation: DataType, storage_type: pa.DataType
     ) -> _StoragePlan:
         """Resolve and cache the converters for a logical-set column."""
-        from orcapod.semantic_types.logical_set_storage import storage_plan
-
         key = (annotation, storage_type)
         plan = self._set_storage_plans.get(key)
         if plan is None:
+            from orcapod.semantic_types.logical_set_storage import storage_plan
+
             plan = storage_plan(
                 annotation, storage_type, self, self.get_python_to_arrow_converter
             )
@@ -1529,19 +1571,16 @@ class UniversalTypeConverter:
 
         return validate
 
-    def _encode_set_columns(
+    def _checked_set_columns(
         self,
-        rows: list[dict[str, Any]],
         python_schema: SchemaLike,
         arrow_schema: pa.Schema,
-        *,
-        allow_explicit_null: bool = False,
-    ) -> dict[int, pa.Array[Any]]:
-        """Encode each eligible column once, by Arrow field index."""
-        if not rows or self._logical_type_registry is None:
-            return {}
+    ) -> tuple[_CheckedSetColumn, ...]:
+        """Resolve the eligible columns and their converters once per schema."""
+        if self._logical_type_registry is None:
+            return ()
 
-        encoded_columns: dict[int, pa.Array[Any]] = {}
+        columns: list[_CheckedSetColumn] = []
         for index, field in enumerate(arrow_schema):
             field_type = field.type
             storage_type = (
@@ -1557,25 +1596,49 @@ class UniversalTypeConverter:
             if not field_type.equals(self.python_type_to_arrow_type(annotation)):
                 continue
             args = get_args(annotation)
-            nullable = allow_explicit_null or (
+            nullable = (
                 get_origin(annotation) in (typing.Union, types.UnionType)
                 and len(args) == 2
                 and type(None) in args
             )
-            values = [row.get(field.name) for row in rows]
+            columns.append(
+                _CheckedSetColumn(
+                    index,
+                    field,
+                    storage_type,
+                    self._set_storage_plan(annotation, storage_type),
+                    nullable,
+                )
+            )
+        return tuple(columns)
+
+    def _encode_set_columns(
+        self,
+        rows: list[dict[str, Any]],
+        columns: tuple[_CheckedSetColumn, ...],
+        *,
+        allow_explicit_null: bool = False,
+    ) -> dict[int, pa.Array[Any]]:
+        """Encode each eligible column once, by Arrow field index."""
+        if not rows:
+            return {}
+        encoded_columns: dict[int, pa.Array[Any]] = {}
+        for index, field, storage_type, plan, nullable in columns:
+            name = field.name
+            values = [row.get(name) for row in rows]
             # The ordinary converter diagnoses a present null of a required type.
-            if not nullable and any(
-                value is None and field.name in row
+            if not (allow_explicit_null or nullable) and any(
+                value is None and name in row
                 for value, row in zip(values, rows, strict=True)
             ):
                 continue
             try:
-                plan = self._set_storage_plan(annotation, storage_type)
                 storage = plan.encode_column(values, storage_type)
             except CanonicalOrderError as exc:
-                raise type(exc)(f"Column {field.name!r}: {exc}") from exc
+                raise type(exc)(f"Column {name!r}: {exc}") from exc
             except UnsupportedValueError as exc:
-                raise UnsupportedValueError(f"Column {field.name!r}: {exc}") from exc
+                raise UnsupportedValueError(f"Column {name!r}: {exc}") from exc
+            field_type = field.type
             encoded_columns[index] = (
                 pa.ExtensionArray.from_storage(field_type, storage)
                 if isinstance(field_type, pa.ExtensionType)
@@ -2345,6 +2408,7 @@ class UniversalTypeConverter:
         self._created_type_names.clear()
         self._python_to_arrow_converters.clear()
         self._set_storage_plans.clear()
+        self._last_table_schema = None
         self._arrow_to_python_converters.clear()
         self._python_to_arrow_types.clear()
         self._arrow_to_python_types.clear()

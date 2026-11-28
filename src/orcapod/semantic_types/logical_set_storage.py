@@ -247,7 +247,10 @@ def _list_with_values(
 ) -> pa.LargeListArray[Any]:
     """Rebuild list storage with the same offsets, type and validity."""
     return pa.LargeListArray.from_arrays(
-        storage.offsets, values, type=storage.type, mask=pc.is_null(storage)
+        storage.offsets,
+        values,
+        type=storage.type,
+        mask=pc.is_null(storage) if storage.null_count else None,
     )
 
 
@@ -273,12 +276,27 @@ def _validate_scalar_column(storage: pa.LargeListArray[Any]) -> pa.LargeListArra
 
 
 def _order_unordered_lists(
-    storage: pa.LargeListArray[Any], *, dict_keys: bool = False
+    storage: pa.LargeListArray[Any],
+    *,
+    dict_keys: bool = False,
+    small_struct_keys: bool = False,
 ) -> pa.LargeListArray[Any]:
     """Sort and check dict keys or set items in one pass across their parents."""
     elements = storage.values
     if not len(elements):
         return storage
+    # Keep the Python comparison and offset walk bounded. Larger columns use
+    # one parent-aware Arrow sort, regardless of the number of individual sets.
+    if (
+        small_struct_keys
+        and len(elements) <= 32
+        and len(storage) <= 32
+        and not elements.null_count
+    ):
+        struct = cast(pa.StructArray, elements)
+        fields = struct.flatten()
+        if not any(field.null_count for field in fields):
+            return _order_small_struct_sets(storage, fields)
     keys = cast(pa.StructArray, elements).field("key") if dict_keys else elements
     columns = _sort_columns(keys)
     if pc.max(pc.list_value_length(storage)).as_py() <= 1:
@@ -286,6 +304,31 @@ def _order_unordered_lists(
     return _list_with_values(
         storage, _sort_set_array(elements, [pc.list_parent_indices(storage), *columns])
     )
+
+
+def _order_small_struct_sets(
+    storage: pa.LargeListArray[Any], fields: list[pa.Array[Any]]
+) -> pa.LargeListArray[Any]:
+    """Compare small non-null flat sets using keys from coerced Arrow columns."""
+    keys = list(zip(*(field.to_pylist() for field in fields), strict=True))
+    key_at = keys.__getitem__
+    indices: list[int] = []
+    changed = False
+    # This is a fresh list array and its offsets have no nulls.
+    offsets = cast(list[int], storage.offsets.to_pylist())
+    for start, stop in pairwise(offsets):
+        if stop - start <= 1:
+            indices.extend(range(start, stop))
+            continue
+        ordered = sorted(range(start, stop), key=key_at)
+        for left, right in pairwise(ordered):
+            if keys[left] == keys[right]:
+                raise LogicalSetCanonicalOrderError("duplicate key or set element")
+            changed |= left > right
+        indices.extend(ordered)
+    if not changed:
+        return storage
+    return _list_with_values(storage, storage.values.take(indices))
 
 
 def _sort_set_array(
@@ -477,6 +520,7 @@ def _list_plan(
     canonical_set: bool = False,
     canonical_dict: bool = False,
     scalar_set: bool = False,
+    small_struct_keys: bool = False,
 ) -> _StoragePlan:
     """Resolve an ordered list or an unordered container and its descendants."""
 
@@ -485,7 +529,9 @@ def _list_plan(
         if normalize_child is not None:
             storage = _list_with_values(storage, normalize_child(storage.values))
         if canonical_set or canonical_dict:
-            return _order_unordered_lists(storage, dict_keys=canonical_dict)
+            return _order_unordered_lists(
+                storage, dict_keys=canonical_dict, small_struct_keys=small_struct_keys
+            )
         if scalar_set:
             return _validate_scalar_column(storage)
         return storage
@@ -638,6 +684,7 @@ def storage_plan(
                 child.keys or _stored_keys,
                 canonical_set=struct_set or (canonical and origin is set),
                 scalar_set=scalar_set and not canonical,
+                small_struct_keys=struct_set and _has_flat_exact_keys(kind.value_type),
             )
 
     if canonical and origin is tuple and isinstance(kind, pa.StructType):
@@ -661,6 +708,24 @@ def storage_plan(
         )
 
     return _StoragePlan(fallback(annotation))
+
+
+def _has_flat_exact_keys(kind: pa.DataType) -> bool:
+    """Select flat scalar keys with lossless Python and Arrow comparison."""
+    return (
+        isinstance(kind, pa.StructType)
+        and kind.num_fields > 0
+        and all(
+            pa.types.is_integer(field.type)
+            or pa.types.is_boolean(field.type)
+            or pa.types.is_string(field.type)
+            or pa.types.is_large_string(field.type)
+            or pa.types.is_binary(field.type)
+            or pa.types.is_large_binary(field.type)
+            or pa.types.is_fixed_size_binary(field.type)
+            for field in kind
+        )
+    )
 
 
 def validate_struct_set(

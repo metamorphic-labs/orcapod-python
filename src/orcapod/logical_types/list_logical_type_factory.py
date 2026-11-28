@@ -456,6 +456,14 @@ class ListLogicalType(BaseLogicalType):
 class _ValidatedSetLogicalType(ListLogicalType):
     """A logical set whose storage must be checked after Arrow conversion."""
 
+    def storage_to_python(
+        self, storage_value: Any, converter: TypeConverterProtocol | None
+    ) -> list[Any] | set[Any]:
+        """Give the element decoders Python values on direct dictionary reads."""
+        if isinstance(storage_value, pa.Array):
+            storage_value = storage_value.to_pylist()
+        return super().storage_to_python(storage_value, converter)
+
     def python_to_storage(
         self, value: Any, converter: TypeConverterProtocol | None
     ) -> Any:

@@ -994,14 +994,14 @@ def test_list_of_struct_sets_shares_one_sort(monkeypatch: pytest.MonkeyPatch) ->
     converter.ensure_types_registered_for_schemas(Schema(schema))
     data = [
         {
-            "s": [{ExactPoint(i + 10, "z"), ExactPoint(i + 2, "a")} for i in range(8)]
+            "s": [{ExactPoint(i + 10, "z"), ExactPoint(i + 2, "a")} for i in range(32)]
             + [set()]
         }
     ]
     result = converter.python_dicts_to_arrow_table(data, python_schema=schema)
-    assert sizes == [16]
+    assert sizes == [64]
     assert result["s"].to_pylist() == [
-        [[{"a": i + 2, "b": "a"}, {"a": i + 10, "b": "z"}] for i in range(8)] + [[]]
+        [[{"a": i + 2, "b": "a"}, {"a": i + 10, "b": "z"}] for i in range(32)] + [[]]
     ]
 
 
@@ -1106,6 +1106,105 @@ def test_wrapped_struct_sets_share_one_sort(monkeypatch: pytest.MonkeyPatch) -> 
         ]
         + [{"entries": []}]
     ]
+
+
+@dataclasses.dataclass(frozen=True)
+class PathEntry:
+    """A structural set item whose nested Path needs logical decoding."""
+
+    number: int
+    path: Path
+
+
+@pytest.mark.usefixtures("registered_types")
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_logical_sets_round_trip_through_struct_dicts(precomputed: bool) -> None:
+    """Pass Python storage values to logical decoders in both direct writers."""
+    from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
+
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    schema = {"entries": set[PathEntry], "words": set[Word]}
+    converter.ensure_types_registered_for_schemas(Schema(schema))
+    row = {"entries": {PathEntry(2, Path("/a"))}, "words": {Word("a")}}
+    if precomputed:
+        writer = SemanticSchemaConverter(converter, schema)
+        restored = writer.struct_dict_to_python_dict(
+            writer.python_dict_to_struct_dict(row)
+        )
+    else:
+        encoded = converter.python_dicts_to_struct_dicts([row], schema)
+        (restored,) = converter.struct_dict_to_python_dict(
+            encoded, converter.python_schema_to_arrow_schema(schema)
+        )
+    assert restored == row
+    (word,) = restored["words"]
+    assert type(word.text) is str
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class IdentityPoint:
+    """Distinct Python objects can have equal stored keys."""
+
+    value: int
+
+
+def test_small_wrapped_struct_sets_skip_column_sort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Order small sets by their stored keys without a column-wide sort."""
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Never:
+        pytest.fail("small struct sets entered the column-wide sort")
+
+    monkeypatch.setattr(pc, "sort_indices", unexpected)
+    converter = get_default_context().type_converter
+    schema = {"s": list[PointSetWrapper]}
+    values = [
+        PointSetWrapper({ExactPoint(10, "z"), ExactPoint(2, "a")}),
+        PointSetWrapper(set()),
+        PointSetWrapper({ExactPoint(2, "z"), ExactPoint(2, "a")}),
+    ]
+    result = converter.python_dicts_to_arrow_table(
+        [{"s": values}], python_schema=schema
+    )
+    assert result["s"].to_pylist() == [
+        [
+            {"entries": [{"a": 2, "b": "a"}, {"a": 10, "b": "z"}]},
+            {"entries": []},
+            {"entries": [{"a": 2, "b": "a"}, {"a": 2, "b": "z"}]},
+        ]
+    ]
+
+    duplicates = {"s": {IdentityPoint(2), IdentityPoint(2)}}
+    with pytest.raises(CanonicalOrderError, match=r"Column 's': duplicate"):
+        converter.python_dicts_to_arrow_table(
+            [duplicates], python_schema={"s": set[IdentityPoint]}
+        )
+
+
+def test_warm_native_table_writers_skip_checked_set_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reuse native dispatch for the same schema without another field scan."""
+    from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
+
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    schema = {"path": set[Path], "mapping": dict[int, int]}
+    rows = [{"path": set(), "mapping": {}}]
+    expected = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
+    writer = SemanticSchemaConverter(converter, schema)
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Never:
+        pytest.fail("native write entered checked-set column encoding")
+
+    monkeypatch.setattr(converter, "_encode_set_columns", unexpected)
+    monkeypatch.setattr(converter, "_checked_set_columns", unexpected, raising=False)
+    assert converter.python_dicts_to_arrow_table(rows, python_schema=schema).equals(
+        expected
+    )
+    assert writer.python_dicts_to_arrow_table(rows).equals(expected)
 
 
 def test_plain_columns_use_native_converters() -> None:

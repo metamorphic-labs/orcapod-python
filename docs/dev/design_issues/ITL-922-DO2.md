@@ -16,6 +16,9 @@ list field. Sort nested dict keys and set items in their own declared storage
 types before comparing the enclosing elements. Check adjacent sorted values
 for duplicates within each set. Multi-row table conversion encodes and sorts
 each set column in one pass, including sets nested in lists and user classes.
+Small sets with flat exact keys compare the coerced Arrow values without
+constructing a sort table. Direct structural-dictionary reads pass Python
+storage values to each logical decoder.
 Function iteration checks the coerced storage keys for NaNs and duplicates
 without sorting the row.
 Sets of other logical types keep their native sort. For user-defined scalar
