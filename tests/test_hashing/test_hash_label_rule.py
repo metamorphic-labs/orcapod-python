@@ -187,6 +187,12 @@ class TestLabelFormat:
                 file_hasher=FileHasher(), algorithm="md5"
             )
 
+    def test_directory_algorithm_cannot_be_reassigned_to_md5(self) -> None:
+        hasher = directory_hashers.BasicDirectoryHasher(file_hasher=FileHasher())
+        with pytest.raises(AttributeError):
+            object.__setattr__(hasher, "algorithm", "md5")
+        assert hasher.algorithm == "sha256"
+
 
 # ---------------------------------------------------------------------------
 # Rule 1 (ITL-1154): a hash fed into another hash carries its label
@@ -574,10 +580,10 @@ class TestNamesHoldBareDigests:
         assert BARE_SHA256.fullmatch(schema_component.removeprefix("schema:"))
 
     def test_operator_table_path_holds_bare_digests(self) -> None:
-        """An operator-cache table path holds bare digests, then the layout (``odb_v2``)."""
+        """An operator-cache table path holds bare digests, then the layout (``odb_v3``)."""
         node, store = _run_cached_join()
         (path,) = store.list_sources()
-        assert path == node.node_identity_path + ("odb_v2",)
+        assert path == node.node_identity_path + ("odb_v3",)
         assert path[0] == "Join"
         assert BARE_SHA256.fullmatch(path[1]), path
         assert path[2].startswith("schema:")
@@ -594,7 +600,7 @@ class TestNamesHoldBareDigests:
     def test_cached_source_path_holds_the_bare_content_digest(self) -> None:
         """The cached-source path is ``node:<bare content digest>``, then the layout."""
         cached = CachedSource(_source(), cache_database=InMemoryArrowDatabase())
-        assert cached.cache_path[-1] == "sdb_v1"
+        assert cached.cache_path[-1] == "sdb_v2"
         component = cached.cache_path[-2]
         assert component.startswith("node:")
         assert BARE_SHA256.fullmatch(component.removeprefix("node:")), component
@@ -804,9 +810,6 @@ class TestProducerlessStreamIdentity:
 SOURCE_ROOT = Path(orcapod.__file__).parent
 LABEL_DEFINITIONS = {
     "sha256": "hashing/hash_utils.py",
-    "hash_path": "hashing/hash_utils.py",
-    "xxh64": "hashing/hash_utils.py",
-    "crc32": "hashing/hash_utils.py",
     "semantic_v1": "hashing/semantic_hashing/semantic_hasher.py",
     "arrow_v1": "hashing/arrow_hashers.py",
     "arrow_ordered_v1": "hashing/arrow_hashers.py",
