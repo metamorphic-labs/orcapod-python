@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from time import sleep
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
 from urllib.parse import unquote
 
 import polars as pl
@@ -90,6 +90,16 @@ _DELTA_LOG_MARKERS = ("00000000000000000000.json", "_last_checkpoint")
 
 # A first writer can put its Parquet files in place before publishing version zero.
 _MISSING_LOG_RETRY_DELAYS = (0.02, 0.08, 0.2, 0.5)
+
+
+def _has_parquet_magic(file: BinaryIO | pa.NativeFile) -> bool:
+    """Check the header and footer markers without reading the Parquet metadata."""
+    return (
+        file.read(4) == b"PAR1"
+        and file.seek(-4, os.SEEK_END) >= 8
+        and file.read(4) == b"PAR1"
+    )
+
 
 # How many times a flush tries to commit a table's pending rows when other writers
 # keep committing first; after the last attempt it raises the last conflict
@@ -1980,16 +1990,18 @@ class DeltaTableDatabase:
 
     def _has_orphaned_delta_data_files(self, table_uri: str) -> bool:
         """Check whether the missing table path holds data unclaimed by ancestors."""
-        ancestor_files: set[str] | None = None
+        ancestor_files = self._ancestor_delta_data_paths(table_uri)
+        owned: set[str] = set()
         for path in self._delta_data_paths(table_uri):
-            if ancestor_files is None:
-                ancestor_files = self._ancestor_delta_data_paths(table_uri)
-            if path not in ancestor_files:
-                return True
+            while path not in owned:
+                ancestor_file = next(ancestor_files, None)
+                if ancestor_file is None:
+                    return True
+                owned.add(ancestor_file)
         return False
 
-    def _ancestor_delta_data_paths(self, table_uri: str) -> set[str]:
-        """Get files under the candidate path registered in readable ancestor logs."""
+    def _ancestor_delta_data_paths(self, table_uri: str) -> Iterator[str]:
+        """Yield active files, then retained files recorded by ancestor tables."""
         from deltalake.exceptions import DeltaError
 
         if self._is_cloud:
@@ -2000,7 +2012,7 @@ class DeltaTableDatabase:
             uri_prefix = ""
             table_path = Path(table_uri).absolute()
 
-        owned: set[str] = set()
+        ancestors: list[tuple[deltalake.DeltaTable, str]] = []
         for ancestor in table_path.parents:
             if not ancestor.parts:
                 continue  # A cloud URI must include its bucket or container.
@@ -2018,12 +2030,28 @@ class DeltaTableDatabase:
                 actions = table.get_add_actions()
             except DeltaError:
                 continue  # Only a readable ancestor log can establish ownership.
+            ancestors.append((table, prefix))
             for path in actions.column("path").to_pylist():
                 # Delta encodes AddFile paths, including '%' in Hive partition names.
                 relative_path = unquote(path)
                 if relative_path.startswith(prefix):
-                    owned.add(relative_path[len(prefix) :])
-        return owned
+                    yield relative_path[len(prefix) :]
+
+        for table, prefix in ancestors:
+            try:
+                # A LITE dry run exposes removed files recorded in the log without
+                # claiming untracked files such as those of a damaged child.
+                removed = table.vacuum(
+                    retention_hours=0,
+                    dry_run=True,
+                    enforce_retention_duration=False,
+                    full=False,
+                )
+            except DeltaError:
+                continue
+            for path in removed:
+                if path.startswith(prefix):
+                    yield path[len(prefix) :]
 
     def _delta_data_paths(self, table_uri: str) -> Iterator[str]:
         """Yield relative Parquet paths outside logs and published child tables."""
@@ -2044,7 +2072,17 @@ class DeltaTableDatabase:
                             if entry.is_dir(follow_symlinks=False):
                                 pending.append(entry.path)
                             elif entry.name.endswith(".parquet") and entry.is_file():
-                                yield Path(entry.path).relative_to(table_uri).as_posix()
+                                try:
+                                    with open(entry.path, "rb") as file:
+                                        is_parquet = _has_parquet_magic(file)
+                                except FileNotFoundError:
+                                    continue
+                                if is_parquet:
+                                    yield (
+                                        Path(entry.path)
+                                        .relative_to(table_uri)
+                                        .as_posix()
+                                    )
                 except FileNotFoundError:
                     continue
             return
@@ -2072,7 +2110,11 @@ class DeltaTableDatabase:
             if _DELTA_LOG_DIRECTORY not in parts[:-1] and not any(
                 tuple(parts[:depth]) in child_tables for depth in range(1, len(parts))
             ):
-                yield "/".join(parts)
+                path = "/".join(parts)
+                with handler.open_input_file(path) as file:
+                    is_parquet = _has_parquet_magic(file)
+                if is_parquet:
+                    yield path
 
     def _read_failed(self, record_path: tuple[str, ...]) -> OrcapodDatabaseReadError:
         """Build the error for a table at ``record_path`` that exists but cannot be read.

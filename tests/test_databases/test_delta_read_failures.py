@@ -278,10 +278,11 @@ def test_partition_paths_do_not_count_as_separate_tables(base: Path, name: str) 
 
 
 @pytest.mark.parametrize("operation", ["exists", "read", "schema", "create"])
+@pytest.mark.parametrize("overwrite", [False, True], ids=["active", "retained"])
 def test_partition_path_accepts_independent_child(
-    base: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+    base: Path, monkeypatch: pytest.MonkeyPatch, operation: str, overwrite: bool
 ) -> None:
-    """A parent's active data files do not make its partition a damaged child."""
+    """A parent's active and retired files leave its partition usable as a child."""
     monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     parent = ("group", "table")
     partition = (*parent, "tag1=a", "tag2=b")
@@ -296,6 +297,14 @@ def test_partition_path_accepts_independent_child(
     deltalake.write_deltalake(
         base.joinpath(*parent), data, partition_by=["tag1", "tag2"]
     )
+    if overwrite:
+        deltalake.write_deltalake(
+            base.joinpath(*parent),
+            data.set_column(3, "x", pa.array([3])),
+            partition_by=["tag1", "tag2"],
+            mode="overwrite",
+        )
+        assert len(list(base.joinpath(*partition).glob("*.parquet"))) == 2
     db = DeltaTableDatabase(base).at(*partition[:-1])
     child = partition[-1:]
     if operation == "exists":
@@ -309,7 +318,29 @@ def test_partition_path_accepts_independent_child(
         child_rows = DeltaTableDatabase(base).get_all_records(partition)
         assert child_rows is not None and child_rows.column("x").to_pylist() == [2]
         parent_rows = DeltaTableDatabase(base).get_all_records(parent)
-        assert parent_rows is not None and parent_rows.column("x").to_pylist() == [1]
+        assert parent_rows is not None
+        assert parent_rows.column("x").to_pylist() == [3 if overwrite else 1]
+
+
+@pytest.mark.parametrize("contents", [b"plain text", b"PAR1 plain text"])
+def test_non_parquet_file_does_not_make_a_missing_table_unreadable(
+    base: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes
+) -> None:
+    """A Parquet suffix or header alone does not identify a Parquet file."""
+    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
+    directory = table_dir(base)
+    directory.mkdir(parents=True)
+    note = directory / "note.parquet"
+    _ = note.write_bytes(contents)
+
+    assert not DeltaTableDatabase(base).table_exists(PATH)
+    assert DeltaTableDatabase(base).get_all_records(PATH) is None
+    assert DeltaTableDatabase(base).get_table_schema(PATH) is None
+    DeltaTableDatabase(base).add_record(PATH, b"a", pa.table({"x": [1]}), flush=True)
+
+    records = DeltaTableDatabase(base).get_all_records(PATH)
+    assert records is not None and records.column("x").to_pylist() == [1]
+    assert note.read_bytes() == contents
 
 
 def test_missing_child_log_is_refused_inside_occupied_partition(

@@ -173,12 +173,14 @@ def test_s3_non_hive_orphan_is_refused_on_first_read_and_flush(
     assert {name: fs.cat_file(name) for name in fs.find(uri)} == before
 
 
+@pytest.mark.parametrize("overwrite", [False, True], ids=["active", "retained"])
 def test_s3_partition_path_accepts_independent_child(
     s3_base_uri: str,
     s3_storage_options: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
+    overwrite: bool,
 ) -> None:
-    """Objects registered in a parent's log are not orphaned at its partition."""
+    """A healthy parent owns its active objects and those pending vacuum."""
     monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
     path = ("parent",)
     partition = (*path, "tag1=a", "tag2=b")
@@ -196,6 +198,21 @@ def test_s3_partition_path_accepts_independent_child(
         partition_by=["tag1", "tag2"],
         storage_options=s3_storage_options,
     )
+    if overwrite:
+        deltalake.write_deltalake(
+            f"{s3_base_uri}/parent",
+            data.set_column(3, "x", pa.array([3])),
+            partition_by=["tag1", "tag2"],
+            mode="overwrite",
+            storage_options=s3_storage_options,
+        )
+        fs = s3fs.S3FileSystem(
+            key=s3_storage_options["AWS_ACCESS_KEY_ID"],
+            secret=s3_storage_options["AWS_SECRET_ACCESS_KEY"],
+            client_kwargs={"endpoint_url": s3_storage_options["AWS_ENDPOINT_URL"]},
+            use_listings_cache=False,
+        )
+        assert len(fs.glob("/".join((s3_base_uri, *partition, "*.parquet")))) == 2
     db = DeltaTableDatabase(s3_base_uri, storage_options=s3_storage_options)
     assert not db.table_exists(partition)
     assert db.get_all_records(partition) is None
@@ -205,7 +222,38 @@ def test_s3_partition_path_accepts_independent_child(
     child_rows = fresh.get_all_records(partition)
     assert child_rows is not None and child_rows.column("x").to_pylist() == [2]
     parent_rows = fresh.get_all_records(path)
-    assert parent_rows is not None and parent_rows.column("x").to_pylist() == [1]
+    assert parent_rows is not None
+    assert parent_rows.column("x").to_pylist() == [3 if overwrite else 1]
+
+
+def test_s3_non_parquet_file_does_not_make_a_missing_table_unreadable(
+    s3_base_uri: str,
+    s3_storage_options: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unrelated object ending in .parquet can coexist with a new table."""
+    monkeypatch.setattr(delta_lake_databases, "sleep", lambda _delay: None)
+    fs = s3fs.S3FileSystem(
+        key=s3_storage_options["AWS_ACCESS_KEY_ID"],
+        secret=s3_storage_options["AWS_SECRET_ACCESS_KEY"],
+        client_kwargs={"endpoint_url": s3_storage_options["AWS_ENDPOINT_URL"]},
+        use_listings_cache=False,
+    )
+    path = ("table",)
+    note = f"{s3_base_uri}/table/note.parquet"
+    fs.pipe_file(note, b"PAR1 plain text")
+
+    for query in ("table_exists", "get_all_records", "get_table_schema"):
+        fresh = DeltaTableDatabase(s3_base_uri, storage_options=s3_storage_options)
+        assert getattr(fresh, query)(path) is (
+            False if query == "table_exists" else None
+        )
+    db = DeltaTableDatabase(s3_base_uri, storage_options=s3_storage_options)
+    db.add_record(path, b"a", pa.table({"x": [1]}), flush=True)
+
+    records = db.get_all_records(path)
+    assert records is not None and records.column("x").to_pylist() == [1]
+    assert fs.cat_file(note) == b"PAR1 plain text"
 
 
 def test_s3_skip_duplicates(s3_base_uri, s3_storage_options):
