@@ -142,18 +142,15 @@ nullable item. Use matching nested flags when joining sources or binding a slot.
 
 When a Python source or datagram receives a Python `float` for a top-level
 column declared `numpy.float32` or `numpy.float32 | None`, Orcapod issues a
-`ValueConversionWarning`. For a column supplied as Python values in a source,
-the first non-null value determines whether it warns. Python shows the warning
-once per call site by default. Arrow
+`ValueConversionWarning`. For a source, the warning is best-effort and checks
+only the first element of each declared column. If that element is null, the
+column does not warn. Python shows the warning once per call site by default. Arrow
 can round values such as `0.1` to `0.10000000149011612` or `1e-50` to `0.0`.
 Pass `numpy.float32` values to control the conversion, or declare the column
-`float` to retain Python float precision. A `ListSource` that reuses an
-Arrow-backed float32 tag passes its values on as Python floats, so it can warn
-even when the stored values are already representable as float32. Float32
-positions inside a list, dict value, or struct do not warn. Updates to
-dict-backed datagrams and columns added with an explicit `numpy.float32`
-declaration can warn. Conversions driven by an Arrow schema, including updates
-to materialized datagrams, can narrow silently.
+`float` to retain Python float precision. Reusing an Arrow-backed float32 tag
+in a `ListSource` is quiet. A datagram keeps its explicit Python float32
+declarations for updates after materialization. Nested float32 positions and
+columns declared only through an Arrow schema can narrow silently.
 
 Dictionary-encoded columns are not currently supported in Orcapod, tags and data alike. A
 column whose Arrow type is a `dictionary`, or holds one inside it (a list of dictionary values,

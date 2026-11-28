@@ -37,7 +37,11 @@ from orcapod.errors import CanonicalOrderError
 from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.semantic_types.canonical_order import canonical_python_value
-from orcapod.semantic_types.float_narrowing import warn_float32_row
+from orcapod.semantic_types.float_narrowing import (
+    first_value_needs_warning,
+    float32_column_names,
+    warn_float32_narrowing,
+)
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, DataType, DataValue, Schema, SchemaLike
 from orcapod.utils import arrow_utils
@@ -132,6 +136,8 @@ class Datagram(ContentIdentifiableBase):
     # Construction
     # ------------------------------------------------------------------
 
+    _declared_float32_columns: frozenset[str] = frozenset()
+
     def __init__(
         self,
         data: Mapping[str, DataValue] | pa.Table | pa.RecordBatch,
@@ -154,7 +160,13 @@ class Datagram(ContentIdentifiableBase):
             )
             if _warn_on_float_narrowing and python_schema is not None:
                 assert self._data_dict is not None
-                warn_float32_row(self._data_dict, python_schema)
+                self._declared_float32_columns = float32_column_names(
+                    python_schema
+                ).intersection(self._data_dict)
+                if first_value_needs_warning(
+                    self._data_dict, self._declared_float32_columns
+                ):
+                    warn_float32_narrowing()
 
     def _init_from_dict(
         self,
@@ -397,6 +409,16 @@ class Datagram(ContentIdentifiableBase):
     # ------------------------------------------------------------------
     # Internal helpers (lazy loading)
     # ------------------------------------------------------------------
+
+    def _stored_float32_columns(self) -> frozenset[str]:
+        """Return float32 fields in the loaded table without materializing it."""
+        if self._data_table is None:
+            return frozenset()
+        return frozenset(
+            field.name
+            for field in self._data_table.schema
+            if field.type == pa.float32()
+        )
 
     def _ensure_data_dict(self) -> dict[str, DataValue]:
         """
@@ -855,7 +877,6 @@ class Datagram(ContentIdentifiableBase):
                 else None
             )
             new_d._data_arrow_schema = None
-            return new_d
         else:
             assert self._data_dict is not None
             missing = set(column_names) - set(self._data_dict.keys())
@@ -867,7 +888,11 @@ class Datagram(ContentIdentifiableBase):
             new_d._data_dict = {k: self._data_dict[k] for k in column_names}
             new_d._data_python_schema = Schema({k: schema[k] for k in column_names})
             new_d._data_arrow_schema = None
-            return new_d
+        if self._declared_float32_columns:
+            new_d._declared_float32_columns = (
+                self._declared_float32_columns.intersection(column_names)
+            )
+        return new_d
 
     def drop(self, *column_names: str, ignore_missing: bool = False) -> Self:
         """Return a copy without the given data columns.
@@ -914,7 +939,6 @@ class Datagram(ContentIdentifiableBase):
                 new_d._data_dict = None
                 new_d._data_python_schema = None
             new_d._data_arrow_schema = None
-            return new_d
         else:
             assert self._data_dict is not None
             missing = set(column_names) - set(self._data_dict.keys())
@@ -934,7 +958,11 @@ class Datagram(ContentIdentifiableBase):
                 {k: v for k, v in schema.items() if k in new_data}
             )
             new_d._data_arrow_schema = None
-            return new_d
+        if self._declared_float32_columns:
+            new_d._declared_float32_columns = self._declared_float32_columns.difference(
+                column_names
+            )
+        return new_d
 
     def rename(self, column_mapping: Mapping[str, str]) -> Self:
         """Return a copy with data columns renamed.
@@ -961,7 +989,6 @@ class Datagram(ContentIdentifiableBase):
             new_d._data_dict = None
             new_d._data_python_schema = None
             new_d._data_arrow_schema = None
-            return new_d
         else:
             assert self._data_dict is not None
             schema = self._ensure_python_schema()
@@ -973,7 +1000,11 @@ class Datagram(ContentIdentifiableBase):
                 {column_mapping.get(k, k): v for k, v in schema.items()}
             )
             new_d._data_arrow_schema = None
-            return new_d
+        if self._declared_float32_columns:
+            new_d._declared_float32_columns = frozenset(
+                column_mapping.get(k, k) for k in self._declared_float32_columns
+            )
+        return new_d
 
     def update(self, **updates: DataValue) -> Self:
         """Return a copy with values of existing data columns replaced.
@@ -1006,6 +1037,11 @@ class Datagram(ContentIdentifiableBase):
                 f"Following columns were not found: {sorted(missing)}"
             )
 
+        if self._declared_float32_columns and first_value_needs_warning(
+            updates, self._declared_float32_columns
+        ):
+            warn_float32_narrowing()
+
         if self._data_table is not None:
             # Arrow-native update whenever the Arrow table is known (even if the
             # dict cache is also loaded): each updated column keeps its exact
@@ -1027,7 +1063,6 @@ class Datagram(ContentIdentifiableBase):
         else:
             assert self._data_dict is not None
             schema = self._ensure_python_schema()
-            warn_float32_row(updates, schema)
             # Updated dict values are held in canonical key order, as at
             # construction (ITL-905); the caller's dicts are copied, not mutated.
             canonical_updates = self._canonical_dict_values(updates, schema)
@@ -1155,7 +1190,11 @@ class Datagram(ContentIdentifiableBase):
                 f"Use update() to modify existing columns."
             )
 
-        warn_float32_row(updates, column_types)
+        added_float32_columns = float32_column_names(column_types).intersection(updates)
+        if added_float32_columns and first_value_needs_warning(
+            updates, added_float32_columns
+        ):
+            warn_float32_narrowing()
         has_arrow_types = column_types is not None and any(
             isinstance(t, (pa.DataType, pa.Field)) for t in column_types.values()
         )
@@ -1173,7 +1212,6 @@ class Datagram(ContentIdentifiableBase):
             new_d._data_dict = None
             new_d._data_python_schema = None
             new_d._data_arrow_schema = None
-            return new_d
         else:
             assert self._data_dict is not None
             new_data = {**self._data_dict, **updates}
@@ -1198,7 +1236,9 @@ class Datagram(ContentIdentifiableBase):
             new_d._data_python_schema = new_schema
             new_d._data_table = None
             new_d._data_arrow_schema = None
-            return new_d
+        if added_float32_columns:
+            new_d._declared_float32_columns |= added_float32_columns
+        return new_d
 
     # ------------------------------------------------------------------
     # 8. Utility Operations
@@ -1244,6 +1284,8 @@ class Datagram(ContentIdentifiableBase):
             else None
         )
         new_d._data_arrow_schema = self._data_arrow_schema
+        if self._declared_float32_columns:
+            new_d._declared_float32_columns = self._declared_float32_columns
 
         # Meta — always dict
         new_d._meta = dict(self._meta)

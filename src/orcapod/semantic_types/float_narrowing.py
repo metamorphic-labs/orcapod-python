@@ -2,12 +2,11 @@
 
 import inspect
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from types import UnionType
 from typing import Union, get_args, get_origin
 
 import numpy as np
-import pyarrow as pa
 
 from orcapod.errors import ValueConversionWarning
 
@@ -21,50 +20,18 @@ def _is_float32(annotation: object) -> bool:
     return False
 
 
-def float32_column_names(schema: Mapping[str, object] | None) -> set[str]:
+def float32_column_names(schema: Mapping[str, object] | None) -> frozenset[str]:
     """Return the names of top-level float32 declarations, nullable or required."""
     if schema is None:
-        return set()
-    return {name for name, annotation in schema.items() if _is_float32(annotation)}
+        return frozenset()
+    return frozenset(
+        name for name, annotation in schema.items() if _is_float32(annotation)
+    )
 
 
-def first_value_needs_warning(
-    row: Mapping[str, object], pending_columns: set[str]
-) -> bool:
-    """Check first non-null values as a source assembles its rows.
-
-    Remove resolved columns so subsequent rows cannot change their warning decision.
-    Once any column needs a warning, there is no need to consider any more columns.
-    """
-    for name in tuple(pending_columns):
-        value = row.get(name)
-        if value is None:
-            continue
-        pending_columns.remove(name)
-        if issubclass(type(value), float):
-            pending_columns.clear()
-            return True
-    return False
-
-
-def array_needs_warning(values: object) -> bool | None:
-    """Use the dtype for a typed float column, or defer to its Python values."""
-    if isinstance(values, np.ndarray) and values.ndim == 1 and values.dtype.kind == "f":
-        return values.size > 0 and issubclass(values.dtype.type, float)
-    if isinstance(values, (pa.Array, pa.ChunkedArray)) and values.type == pa.float32():
-        return False
-    return None
-
-
-def warn_float32_row(
-    row: Mapping[str, object], schema: Mapping[str, object] | None
-) -> None:
-    """Warn when a supplied Python scalar meets a top-level float32 declaration."""
-    if schema is not None and any(
-        issubclass(type(value), float) and _is_float32(schema.get(name))
-        for name, value in row.items()
-    ):
-        warn_float32_narrowing()
+def first_value_needs_warning(row: Mapping[str, object], columns: Set[str]) -> bool:
+    """Check the supplied values of declared float32 columns in one row."""
+    return any(issubclass(type(row.get(name)), float) for name in columns)
 
 
 def warn_float32_narrowing() -> None:

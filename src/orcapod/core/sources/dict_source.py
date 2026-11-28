@@ -76,19 +76,13 @@ class DictSource(RootSource):
                 arrow_schema=data_schema,
             )
         else:
-            pending_columns = float32_column_names(data_schema)
-            should_warn = False
-            entries = iter(data)
-            rows = []
-            if pending_columns:
-                for entry in entries:
-                    row = dict(entry)
-                    rows.append(row)
-                    should_warn = first_value_needs_warning(row, pending_columns)
-                    if not pending_columns:
-                        break
-            rows.extend(map(dict, entries))
-            if should_warn:
+            rows = [dict(row) for row in data]
+            float32_columns = float32_column_names(data_schema)
+            if (
+                float32_columns
+                and rows
+                and first_value_needs_warning(rows[0], float32_columns)
+            ):
                 warn_float32_narrowing()
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
                 rows,

@@ -69,7 +69,10 @@ def test_list_source_warns_for_float64_tag(materialize: bool) -> None:
     assert source.as_table()["tag"].to_pylist() == [float(np.float32(0.1))]
 
 
-def test_rewrapped_float32_tag_warns_with_or_without_copying_rows() -> None:
+@pytest.mark.parametrize("read_dict_first", [False, True])
+def test_rewrapped_float32_tag_stays_quiet_with_or_without_copying_rows(
+    read_dict_first: bool,
+) -> None:
     default_context = get_default_context()
     copying_context = replace(
         default_context,
@@ -79,7 +82,10 @@ def test_rewrapped_float32_tag_warns_with_or_without_copying_rows() -> None:
     for context in (default_context, copying_context):
         table = pa.table({"tag": pa.array([0.1], type=pa.float32()), "key": [1]})
         tag = Tag(table, data_context=context)
-        with pytest.warns(ValueConversionWarning) as caught:
+        if read_dict_first:
+            assert tag.as_dict()["tag"] == float(np.float32(0.1))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ValueConversionWarning)
             source = ListSource(
                 "x",
                 [3],
@@ -88,7 +94,6 @@ def test_rewrapped_float32_tag_warns_with_or_without_copying_rows() -> None:
                 data_context=context,
                 record_id_columns=["key"],
             )
-        assert len(caught) == 1
         assert source.as_table()["tag"].equals(table["tag"])
         sources.append(source)
 
@@ -161,8 +166,39 @@ def test_datagram_ingestion_warns_when_construction_or_update_supplies_a_float(
     assert table.schema.field("y").nullable is nullable
 
 
+@pytest.mark.parametrize("row_type", [Datagram, Tag, Data])
+def test_materialized_datagram_updates_keep_python_float32_declarations(
+    row_type: type[Datagram],
+) -> None:
+    row = row_type(
+        {"x": cast(DataValue, cast(object, np.float32(0.1)))},
+        python_schema={"x": np.float32 | None},
+    )
+    original = row.as_table()
+    row = row.rename({"x": "reading"}).select("reading")
+    with pytest.warns(ValueConversionWarning) as caught:
+        updated = row.update(reading=0.2)
+    with pytest.warns(ValueConversionWarning):
+        updated = updated.update(reading=0.3)
+
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    table = updated.as_table()
+    assert table["reading"].equals(pa.chunked_array([[0.3]], type=pa.float32()))
+    assert table.schema.field("reading").nullable == original.schema.field("x").nullable
+
+
+def test_arrow_only_datagram_update_stays_quiet_after_reading_python_schema() -> None:
+    row = Datagram(pa.table({"x": pa.array([0.1], type=pa.float32())}))
+    assert "x" in row.schema()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ValueConversionWarning)
+        updated = row.update(x=0.2)
+    assert updated.as_table()["x"].equals(pa.chunked_array([[0.2]], type=pa.float32()))
+
+
 @pytest.mark.parametrize("source_type", [DictSource, ListSource])
-def test_source_warning_uses_first_non_null_value_per_float32_column(
+def test_source_warning_uses_only_first_value_per_float32_column(
     source_type: type[DictSource | ListSource],
 ) -> None:
     def convert(values: list[float | np.float32 | None]) -> pa.Table:
@@ -179,15 +215,20 @@ def test_source_warning_uses_first_non_null_value_per_float32_column(
             source = ListSource("x", values, data_schema=schema)
         return source.as_table()
 
-    with pytest.warns(ValueConversionWarning) as caught:
-        warned = convert([None, 0.1, np.float32(0.2)])
-    assert len(caught) == 1
-
     with warnings.catch_warnings():
         warnings.simplefilter("error", ValueConversionWarning)
-        quiet = convert([None, np.float32(0.1), 0.2])
+        quiet = convert([None, 0.1, np.float32(0.2)])
         all_null = convert([None, None])
-    assert quiet["x"].equals(warned["x"])
+    with pytest.warns(ValueConversionWarning) as caught:
+        warned = convert([0.1, None, np.float32(0.2)])
+
+    assert len(caught) == 1
+    assert quiet["x"].to_pylist() == [
+        None,
+        float(np.float32(0.1)),
+        float(np.float32(0.2)),
+    ]
+    assert warned["x"].equals(quiet.take(pa.array([1, 0, 2]))["x"])
     assert all_null["x"].null_count == 2
 
 
