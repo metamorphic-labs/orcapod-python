@@ -41,26 +41,30 @@ def test_saved_job_reopens_s3_tables_with_environment_credentials(
         "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
     }
     database = DeltaTableDatabase(s3_base_uri, storage_options=options)
-    database.add_record(("table",), b"id", pa.table({"x": [1]}), flush=True)
+    data = pa.table({"x": [1], "y": [2]})
+    database.add_record(("table",), b"id", data, flush=True)
     path = tmp_path / "job.json"
     with PipelineJob(database=database) as job:
         source = ArrowTableSource(
-            pa.table({"tag": [1], "x": [1]}),
+            pa.table({"t1": [1], "t2": [2], "x": [1], "y": [2]}),
             source_id="data",
-            tag_columns=["tag"],
+            tag_columns=["t1", "t2"],
             tag_only_columns=True,
         )
-        _ = source.select_data_columns(["x"], label="selected")
+        _ = source.select_data_columns(["x", "y"], label="selected")
     job.save(path)
 
-    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+    credential_keys = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+    for key in credential_keys:
         monkeypatch.setenv(key, options.pop(key))
     loaded = PipelineJob.load(path).database
     assert isinstance(loaded, DeltaTableDatabase)
     rows = loaded.get_record_by_id(("table",), b"id")
     assert rows is not None
-    assert rows["x"].to_pylist() == [1]
-    assert loaded.to_config()["storage_options"] == options
+    assert rows.select(["x", "y"]) == data
+    assert loaded.to_config()["storage_options"] == options | dict.fromkeys(
+        credential_keys
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -137,7 +137,7 @@ def test_delta_job_and_cached_source(
 
     loaded_database = PipelineJob.load(path).database
     assert isinstance(loaded_database, DeltaTableDatabase)
-    assert loaded_database.to_config()["storage_options"] == public
+    assert loaded_database.to_config()["storage_options"] == public | private
     assert PipelineJob.load(path, database=database).database is database
 
     bindings = _save(path, CachedSource(_arrow_source(), cache_database=database))
@@ -145,6 +145,7 @@ def test_delta_job_and_cached_source(
     assert cached["cache_database"]["storage_options"] == public | private
 
 
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     ("uri", "public", "private_keys"),
     [
@@ -208,6 +209,7 @@ def test_delta_job_and_cached_source(
                 "aws_container_credentials_relative_uri": "/v2/credentials/fixture",
                 "aws_role_arn": "arn:aws:iam::123456789012:role/fixture",
                 "role_session_name": "fixture-session",
+                "aws_web_identity_token_file": "/var/run/fixture/web-identity.jwt",
                 "aws_request_payer": "true",
                 "aws_virtual_hosted_style_request": "false",
                 "aws_skip_signature": "false",
@@ -218,7 +220,6 @@ def test_delta_job_and_cached_source(
                 "access_key_id",
                 "secret_access_key",
                 "aws_token",
-                "aws_web_identity_token_file",
                 "container_authorization_token_file",
                 "aws_sse_customer_key_base64",
             ),
@@ -227,13 +228,18 @@ def test_delta_job_and_cached_source(
     ],
 )
 def test_delta_cloud_options_reach_backend_after_round_trip(
-    tmp_path: Path, uri: str, public: dict[str, str], private_keys: tuple[str, ...]
+    tmp_path: Path,
+    uri: str,
+    public: dict[str, str],
+    private_keys: tuple[str, ...],
+    reverse: bool,
 ) -> None:
     path = tmp_path / "job.json"
     private = dict.fromkeys((*private_keys, "unknown_option"), SECRET)
-    if uri.startswith("gs://"):
-        private["proxy_url"] = f"http://fixture-user:{SECRET}@proxy.example.test:8080"
-    database = DeltaTableDatabase(uri, storage_options=public | private)
+    options = public | private
+    if reverse:
+        options = dict(reversed(options.items()))
+    database = DeltaTableDatabase(uri, storage_options=options)
     with PipelineJob(database=database) as job:
         _ = _arrow_source().select_data_columns(["x", "y"], label="selected")
     job.save(path)
@@ -277,6 +283,123 @@ def test_delta_azure_round_trip_uses_environment_access_key(
     with patch("deltalake.DeltaTable", side_effect=open_table) as open_delta:
         assert not loaded.table_exists(("table",))
         open_delta.assert_called_once()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_delta_saved_urls_strip_credentials_and_keep_routing(
+    tmp_path: Path, reverse: bool
+) -> None:
+    uri = "az://fixtures/data"
+    public = {
+        "azure_storage_account_name": "fixtureaccount",
+        "azure_storage_endpoint": "https://storage.example.test:8443/account?route=a%20b",
+        "azure_identity_endpoint": "https://identity.example.test/tenant",
+        "azure_proxy_url": "proxy.example.test:3128",
+    }
+    options = public | {
+        "azure_storage_endpoint": (
+            f"https://fixture-user:{SECRET}@storage.example.test:8443/account"
+            "?route=a%20b&%53IG=synthetic-sas-signature"
+        ),
+        "azure_identity_endpoint": (
+            "https://identity.example.test/tenant?X-Amz-Signature=synthetic-signature"
+            "&X-Goog-Credential=synthetic-credential&ACCESS_TOKEN=synthetic-token"
+        ),
+        "azure_proxy_url": f"fixture-proxy-user:{SECRET}@proxy.example.test:3128",
+        "azure_authority_host": f"https://[broken-{SECRET}",
+    }
+    if reverse:
+        options = dict(reversed(options.items()))
+    path = tmp_path / "job.json"
+    bindings = _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
+    raw = path.read_text()
+    for credential in (
+        "fixture-user",
+        "fixture-proxy-user",
+        "synthetic-sas-signature",
+        "synthetic-signature",
+        "synthetic-credential",
+        "synthetic-token",
+    ):
+        assert credential not in raw
+    assert bindings["database"]["storage_options"] == public | {
+        "azure_authority_host": None,
+    }
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:
+        assert not loaded.table_exists(("table",))
+        open_table.assert_called_once_with(f"{uri}/table", storage_options=public)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("arn_key", "session_key", "token_file_key"),
+    [
+        (
+            "AWS_IAM_ROLE_ARN",
+            "AWS_IAM_ROLE_SESSION_NAME",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+        ),
+        (
+            "AWS_S3_ASSUME_ROLE_ARN",
+            "AWS_S3_ROLE_SESSION_NAME",
+            "web_identity_token_file",
+        ),
+    ],
+)
+def test_delta_aws_role_settings_reach_backend_after_round_trip(
+    tmp_path: Path, reverse: bool, arn_key: str, session_key: str, token_file_key: str
+) -> None:
+    uri = "s3://fixtures/data"
+    public = {
+        arn_key: "arn:aws:iam::123456789012:role/fixture",
+        session_key: "fixture-session",
+        token_file_key: str(tmp_path / "web-identity.jwt"),
+        "AWS_REGION": "us-east-1",
+    }
+    private = {"AWS_EXTERNAL_ID": SECRET, "AWS_SECRET_ACCESS_KEY": SECRET}
+    options = public | private
+    if reverse:
+        options = dict(reversed(options.items()))
+    path = tmp_path / "job.json"
+    bindings = _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
+    assert bindings["database"]["storage_options"] == public | dict.fromkeys(private)
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:
+        assert not loaded.table_exists(("table",))
+        open_table.assert_called_once_with(f"{uri}/table", storage_options=public)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("public", [{}, PUBLIC_OPTIONS])
+def test_delta_resave_keeps_redacted_option_names(
+    tmp_path: Path, reverse: bool, public: dict[str, str]
+) -> None:
+    uri = "s3://fixtures/data"
+    options = public | PRIVATE_OPTIONS
+    if reverse:
+        options = dict(reversed(options.items()))
+    path = tmp_path / "job.json"
+    initial = _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
+    loaded = PipelineJob.load(path)
+    assert isinstance(loaded.database, DeltaTableDatabase)
+    with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:
+        assert not loaded.database.table_exists(("table",))
+        open_table.assert_called_once_with(
+            f"{uri}/table", storage_options=public or None
+        )
+    loaded.save(path)
+    resaved = json.loads(path.read_text())["bindings"]["database"]
+    assert json.dumps(resaved["storage_options"]) == json.dumps(
+        initial["database"]["storage_options"]
+    )
+
+    scoped = _save(path, _arrow_source(), loaded.database.at("scope", "nested"))
+    assert scoped["database"]["storage_options"] == public | dict.fromkeys(
+        PRIVATE_OPTIONS
+    )
 
 
 @pytest.mark.usefixtures("postgres")

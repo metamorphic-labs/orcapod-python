@@ -529,9 +529,12 @@ the **Nodes** table below the picture for each node's columns and status.
 `job.save(path)` writes the graph, database locations and source settings to a JSON file.
 The file holds no credentials for Orcapod's built-in storage and sources. Delta database
 configs keep option names and supported non-credential settings for S3, Azure, and GCS,
-including account names, regions, endpoints, and HTTP client options.
-Omitted option values are written as JSON `null`. PostgreSQL configs keep connection
-settings such as the host and password-file path and omit passwords. A user-written
+including account names, regions, endpoints, HTTP client options, and AWS role settings
+such as the role ARN, session name, and web identity token file path. Saved option URLs
+omit user info and credential query parameters, including SAS signatures.
+Omitted option values are written as JSON `null` and stay that way when a loaded job
+is saved again. PostgreSQL configs keep connection settings such as the host and
+password-file path and omit passwords. A user-written
 `PollingSource` implementer is responsible for keeping credentials out of its
 `to_config()` return value.
 
