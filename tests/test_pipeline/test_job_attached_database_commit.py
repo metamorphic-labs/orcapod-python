@@ -251,6 +251,49 @@ async def test_execution_error_still_flushes_a_manually_attached_store(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_interrupted_best_effort_flush_clears_run_and_retries_both_attachments(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed run clears both nodes as on main and retries both unfinished logs."""
+    first = DeltaTableDatabase(tmp_path / "first")
+    second = DeltaTableDatabase(tmp_path / "second")
+    job = _make_job(InMemoryArrowDatabase(), second, source)
+    job.nodes["other"].attach_databases(
+        pipeline_database=first, cache_mode=CacheMode.LOG
+    )
+
+    class FailRun(NoOpObserver):
+        def on_run_end(self, run_id: str) -> None:
+            raise RuntimeError("observer failed")
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(first, "flush", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            await _run(job, runner, observer=FailRun())
+    assert job.nodes["other"].as_table().num_rows == 0
+    assert job.nodes["grouped"].as_table().num_rows == 0
+    assert not list(tmp_path.rglob("_delta_log"))
+
+    # Rebind so the retry can commit the original logs only through enrollment.
+    replacement = InMemoryArrowDatabase()
+    for label in ("other", "grouped"):
+        job.nodes[label].attach_databases(
+            pipeline_database=replacement, cache_mode=CacheMode.LOG
+        )
+    await _run(job, runner)
+    for name in ("first", "second"):
+        (log,) = (tmp_path / name).rglob("_delta_log")
+        assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
 async def test_persistent_cache_hits_leave_the_unused_ephemeral_store_alone(
     tmp_path: Path,
     runner: str,

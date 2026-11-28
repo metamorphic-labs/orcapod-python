@@ -1580,7 +1580,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             # Retry remaining writes. Function records with failed results have
             # been withdrawn, and pending results still gate their dependent records.
             # A cancelled or interrupted run clears its nodes without flushing here.
-            if isinstance(run_error, Exception) and not load_only:
+            best_effort = isinstance(run_error, Exception) and not load_only
+            if best_effort:
                 owned = (
                     prepared.pipeline_db,
                     prepared.result_db,
@@ -1595,14 +1596,25 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     commit_best_effort(
                         run_error, lambda: self._flush_owned(database, prepared.writes)
                     )
-                for queue, database in self._additional_flushes(prepared).items():
-                    commit_best_effort(
-                        run_error,
-                        lambda: self._flush_attachment(
-                            queue, database, prepared.writes
-                        ),
-                    )
-            clear_run_rows(plan.to_run)
+            # Once the owned sequence returns, clear the failed run even if an
+            # attachment interrupts cleanup. Keep the attachments it prevented
+            # us from attempting, in addition to the one that interrupted us.
+            additional: dict[int, ArrowDatabaseProtocol] = {}
+            try:
+                if best_effort:
+                    additional = self._additional_flushes(prepared)
+                    for queue in tuple(additional):
+                        database = additional.pop(queue)
+                        commit_best_effort(
+                            run_error,
+                            lambda: self._flush_attachment(
+                                queue, database, prepared.writes
+                            ),
+                        )
+            finally:
+                clear_run_rows(plan.to_run)
+                for queue, attachment in additional.items():
+                    self._retain_attachment_flush(queue, attachment, prepared.writes)
             raise
 
     def _additional_flushes(
