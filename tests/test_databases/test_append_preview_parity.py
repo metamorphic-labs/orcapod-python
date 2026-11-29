@@ -9,7 +9,6 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 from uuid import UUID
 
 import numpy as np
@@ -102,7 +101,9 @@ _PREVIEWS = {"memory", "extension-memory"}
 
 def _converter() -> UniversalTypeConverter:
     """Get the built-in context's converter, including its logical type registry."""
-    return cast(UniversalTypeConverter, resolve_context(None).type_converter)
+    converter = resolve_context(None).type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    return converter
 
 
 def _open_database(backend: str, path: Path) -> Callable[[], ArrowDatabaseProtocol]:
