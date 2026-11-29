@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from itertools import permutations
 from pathlib import Path
 from random import Random
@@ -15,7 +16,6 @@ from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
 from orcapod.core.identity_chains import (
     NAME_CHAIN_HASH_LABEL,
     NODE_HASH_LABEL,
-    SLOT_NAME_HASH_LABEL,
     SOURCE_CHAIN_HASH_LABEL,
 )
 from orcapod.databases import InMemoryArrowDatabase
@@ -65,6 +65,18 @@ def _source(
     return DictSource(rows, tag_columns=tags, tag_only_columns=True, source_id=name)
 
 
+def _chain(label: str, entry: object, *children: ContentHash) -> ContentHash:
+    """Compute the specified node preimage independently of the identity walk."""
+    return SemanticAwarePythonHasher(hasher_id=label).hash_object(
+        (entry, list(children))
+    )
+
+
+def _source_leaf(identity: ContentHash) -> ContentHash:
+    """Compute a leaf's source chain from its legacy source identity."""
+    return _chain(SOURCE_CHAIN_HASH_LABEL, ("source", identity))
+
+
 def _hashes(element: IdentityChainProtocol) -> tuple[object, object]:
     """Read both combined hashes before the content hash switch."""
     return element._chain_content_hash(), element.node_hash()
@@ -104,33 +116,142 @@ def test_chain_agrees_across_plain_recorded_and_job_forms(
     node = job.nodes["last"]
     assert plain.pipeline_hash() == recorded.pipeline_hash() == node.pipeline_hash()
     assert _hashes(plain) == _hashes(recorded) == _hashes(node)
-    assert plain.source_chain() == first.source_chain() == source.content_hash()
-    assert plain.name_chain() == first.name_chain() == source.name_chain()
-    assert node.source_chain() == job.nodes["first"].source_chain()
-    assert node.name_chain() == job.nodes["first"].name_chain()
+    assert source.source_chain() == _source_leaf(source.content_hash())
+    assert source.name_chain() == _chain(NAME_CHAIN_HASH_LABEL, ("slot", "reading"))
+    for label, leaf, intermediate, last in (
+        (
+            SOURCE_CHAIN_HASH_LABEL,
+            source.source_chain(),
+            first.source_chain(),
+            plain.source_chain(),
+        ),
+        (
+            NAME_CHAIN_HASH_LABEL,
+            source.name_chain(),
+            first.name_chain(),
+            plain.name_chain(),
+        ),
+    ):
+        assert intermediate == _chain(label, None, leaf)
+        assert last == _chain(label, None, intermediate)
+        assert len({leaf, intermediate, last}) == 3
     assert plain.node_hash() != first.node_hash()
     assert plain._chain_content_hash() != first._chain_content_hash()
     assert _hashes(double.pod(first, label="another label")) == _hashes(plain)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
+def test_name_entry_belongs_to_the_node_that_contributes_it(
+    reverse: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Moving or adding a name at one step distinguishes all downstream nodes."""
+    from orcapod.operators import SelectDataColumns
+
+    source = _source("a", reverse)
+    columns = ["y", "x"] if reverse else ["x", "y"]
+    b = SelectDataColumns(columns)(source)
+    named_b = SelectDataColumns(columns)(source)
+    c = add.pod(b)
+    named_c = add.pod(b)
+    c_after_name = add.pod(named_b)
+
+    # Test-only contribution points. Production steps have labels and no names.
+    for named_node in (named_b, named_c):
+        monkeypatch.setattr(
+            named_node, "_identity_entries", lambda: (None, ("name", "x"))
+        )
+    for unnamed, named in ((b, named_b), (c, named_c)):
+        assert unnamed.name_chain() != named.name_chain()
+        assert unnamed._chain_content_hash() == named._chain_content_hash()
+    assert named_c.name_chain() == _chain(
+        NAME_CHAIN_HASH_LABEL, ("name", "x"), b.name_chain()
+    )
+
+    # The collision moved x from B to C. The third case leaves C unnamed on B.
+    for branches in (
+        (c_after_name, named_c, c),
+        tuple(double.pod(step) for step in (c_after_name, named_c, c)),
+    ):
+        assert len({step.pipeline_hash() for step in branches}) == 1
+        assert len({step._chain_content_hash() for step in branches}) == 1
+        assert len({step.name_chain() for step in branches}) == 3
+        assert len({step.node_hash() for step in branches}) == 3
+
+
+def test_empty_names_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Slot names and test-only name entries must be nonempty."""
+    source = _source("a", False)
+    with pytest.raises(ValueError, match="slot name cannot be empty"):
+        _ = SourceNode.from_stream(source, name="")
+    node = add.pod(source)
+    monkeypatch.setattr(node, "_identity_entries", lambda: (None, ("name", "")))
+    with pytest.raises(ValueError, match="node name cannot be empty"):
+        _ = node.name_chain()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("run_async", [False, True])
-def test_diamond_pools_both_occurrences(reverse: bool, run_async: bool) -> None:
-    source = _source("diamond", reverse)
-    x = source.select_data_columns(["x"])
-    y = source.select_data_columns(["y"])
+def test_diamond_pools_both_occurrences(
+    reverse: bool, run_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared intermediate is hashed once, with one chain value on both paths."""
+    from orcapod.core import identity_chains
+
+    source = DictSource(
+        [
+            dict(reversed(tuple(row.items()))) if reverse else row
+            for row in (
+                {"region": "north", "item": 1, "x": 5, "y": 7, "u": 11, "v": 13},
+                {"region": "south", "item": 2, "x": 17, "y": 19, "u": 23, "v": 29},
+            )
+        ],
+        tag_columns=["item", "region"] if reverse else ["region", "item"],
+        tag_only_columns=True,
+        source_id="diamond",
+    )
+    all_data = ["x", "y", "u", "v"]
+    left, right = ["x", "y"], ["u", "v"]
+    if reverse:
+        all_data.reverse()
+        left.reverse()
+        right.reverse()
+    shared = source.select_data_columns(all_data)
+    x = shared.select_data_columns(left)
+    y = shared.select_data_columns(right)
     diamond = Rejoin()(x, y)
+
+    original_hash = identity_chains._hash  # pyright: ignore[reportPrivateUsage]  # Count chain digests.
+    counts: Counter[str] = Counter()
+
+    def count_hash(label: str, preimage: tuple[object, ...]) -> ContentHash:
+        counts[label] += 1
+        return original_hash(label, preimage)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(identity_chains, "_hash", count_hash)
+        hashes = _hashes(diamond)
+        assert counts == {
+            SOURCE_CHAIN_HASH_LABEL: 5,
+            NAME_CHAIN_HASH_LABEL: 5,
+            identity_chains.CONTENT_HASH_LABEL: 1,
+            NODE_HASH_LABEL: 1,
+        }
+        counts.clear()
+        assert _hashes(diamond) == hashes
+        assert not counts
+
     assert diamond.source_chain() != source.source_chain()
     assert diamond.name_chain() != source.name_chain()
-    assert _hashes(diamond) == _hashes(Rejoin()(y, x))
+    assert hashes == _hashes(Rejoin()(y, x))
 
     job = PipelineJob(name="diamond", database=InMemoryArrowDatabase())
     with job:
-        left = source.select_data_columns(["x"], label="left")
-        right = source.select_data_columns(["y"], label="right")
-        Rejoin()(left, right, label="diamond_result")
+        base = source.select_data_columns(all_data, label="shared")
+        x_node = base.select_data_columns(left, label="left")
+        y_node = base.select_data_columns(right, label="right")
+        Rejoin()(x_node, y_node, label="diamond_result")
     _run(job, run_async)
-    assert _hashes(job.nodes["diamond_result"]) == _hashes(diamond)
+    assert _hashes(job.nodes["diamond_result"]) == hashes
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -155,7 +276,8 @@ def test_slots_keep_their_names_across_bindings(reverse: bool, run_async: bool) 
     }
     for invocation in invocations:
         assert invocation.label is not None
-        assert invocation.source_chain() is None
+        with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
+            _ = invocation.source_chain()
         assert invocation.node_hash() == blueprint.nodes[invocation.label].node_hash()
 
     job = PipelineJob.from_pipeline(
@@ -229,7 +351,10 @@ def test_unbound_blueprint_names_all_upstream_slots() -> None:
     assert result.pipeline_hash() == invocation.pipeline_hash()
     assert result.node_hash() == invocation.node_hash()
     for element in (invocation, result):
-        assert element.source_chain() is None
+        with pytest.raises(
+            UnboundSourceError, match="undefined.*left_slot.*right_slot"
+        ):
+            _ = element.source_chain()
         with pytest.raises(UnboundSourceError, match="unbound.*left_slot.*right_slot"):
             element._chain_content_hash()
 
@@ -263,14 +388,15 @@ def test_loaded_blueprint_chains_use_saved_unary_structure(tmp_path: Path) -> No
     assert operator.pipeline_hash() == pipeline.nodes["picked"].pipeline_hash()
     assert operator.name_chain() == pipeline.nodes["picked"].name_chain()
     assert operator.node_hash() == pipeline.nodes["picked"].node_hash()
-    assert operator.source_chain() is None
+    with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
+        _ = operator.source_chain()
     with pytest.raises(UnboundSourceError, match="unbound.*lists"):
         operator._chain_content_hash()
 
 
 @pytest.mark.filterwarnings("ignore:Index is provisional")
 def test_loaded_index_job_chains_survive_rebinding(tmp_path: Path) -> None:
-    """A saved Index passes its input chains through while remaining read-only."""
+    """A saved Index hashes its input chains while remaining read-only."""
     from orcapod.core.nodes.operator_node import OperatorJobNode
 
     source = DictSource(
@@ -294,7 +420,8 @@ def test_loaded_index_job_chains_survive_rebinding(tmp_path: Path) -> None:
     assert restored.content_hash() == original.content_hash()
     assert restored.name_chain() == original.name_chain()
     assert restored.node_hash() == original.node_hash()
-    assert restored.source_chain() is None
+    with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
+        _ = restored.source_chain()
     with pytest.raises(UnboundSourceError, match="unbound.*lists"):
         restored._chain_content_hash()
 
@@ -309,7 +436,9 @@ def test_loaded_index_job_chains_survive_rebinding(tmp_path: Path) -> None:
         source_id="replacement",
     )
     loaded.bind(sources={"lists": replacement})
-    assert restored.source_chain() == replacement.source_chain()
+    assert restored.source_chain() == _chain(
+        SOURCE_CHAIN_HASH_LABEL, None, replacement.source_chain()
+    )
     assert restored._chain_content_hash() != original._chain_content_hash()
     assert restored.node_hash() == original.node_hash()
 
@@ -334,7 +463,8 @@ def test_loaded_pick_job_chains_survive_rebinding(tmp_path: Path) -> None:
     assert restored.producer is None
     assert restored.pipeline_hash() == original.pipeline_hash()
     assert restored.content_hash() == original.content_hash()
-    assert restored.source_chain() is None
+    with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
+        _ = restored.source_chain()
     with pytest.raises(UnboundSourceError, match="unbound.*input"):
         _ = restored._chain_content_hash()
     loaded.bind(sources={"input": source})
@@ -362,6 +492,48 @@ def _data_tags(name: str, reverse: bool = False) -> DictSource:
 
 
 @pytest.mark.parametrize("reverse", [False, True])
+def test_nested_joins_keep_source_pairings(reverse: bool) -> None:
+    """Swapping sources across the inner joins changes the outer content identity."""
+    from orcapod.operators import DropNulls, SelectDataColumns
+
+    a, b, c, d = (_data_tags(name, reverse) for name in "abcd")
+    columns = ["y", "x"] if reverse else ["x", "y"]
+    f, g = SelectDataColumns(columns), DropNulls(columns)
+
+    def join(left: StreamProtocol, right: StreamProtocol) -> StreamProtocol:
+        return Join()(*(right, left) if reverse else (left, right))
+
+    fa, fc, gb, gd = f(a), f(c), g(b), g(d)
+    assert fa.pipeline_hash() == fc.pipeline_hash()
+    assert gb.pipeline_hash() == gd.pipeline_hash()
+    assert fa.pipeline_hash() != gb.pipeline_hash()
+    original = join(join(fa, gb), join(fc, gd))
+    crossed = join(join(fa, gd), join(fc, gb))
+    assert original.pipeline_hash() == crossed.pipeline_hash()
+    assert original.source_chain() != crossed.source_chain()
+    assert original._chain_content_hash() != crossed._chain_content_hash()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_swapping_source_bindings_at_one_tied_join(reverse: bool) -> None:
+    """Equal structural inputs exchange sources without changing either identity."""
+    from orcapod.core.nodes.source_node import SourceJobNode
+
+    a, b = _data_tags("a", reverse), _data_tags("b", reverse)
+
+    def joined(left: DictSource, right: DictSource) -> StreamProtocol:
+        x = SourceJobNode.from_stream(left, name="x")
+        y = SourceJobNode.from_stream(right, name="y")
+        assert x.pipeline_hash() == y.pipeline_hash()
+        return Join()(*(y, x) if reverse else (x, y))
+
+    original, swapped = joined(a, b), joined(b, a)
+    assert original.source_chain() == swapped.source_chain()
+    assert original.name_chain() == swapped.name_chain()
+    assert _hashes(original) == _hashes(swapped)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("run_async", [False, True])
 def test_commutative_equal_structure_sorts_the_chains_independently(
     reverse: bool, run_async: bool
@@ -371,32 +543,28 @@ def test_commutative_equal_structure_sorts_the_chains_independently(
     assert left.pipeline_hash() == right.pipeline_hash()
     result = Join()(left, right)
     swapped = Join()(right, left)
-    left_source, right_source = left.source_chain(), right.source_chain()
-    assert left_source is not None and right_source is not None
-    sources = tuple(sorted((left_source, right_source), key=ContentHash.to_string))
-    names = tuple(
-        sorted((left.name_chain(), right.name_chain()), key=ContentHash.to_string)
+    sources = sorted(
+        (left.source_chain(), right.source_chain()), key=ContentHash.to_string
     )
+    names = sorted((left.name_chain(), right.name_chain()), key=ContentHash.to_string)
     assert (
         result.source_chain()
         == swapped.source_chain()
-        == SemanticAwarePythonHasher(hasher_id=SOURCE_CHAIN_HASH_LABEL).hash_object(
-            sources
-        )
+        == _chain(SOURCE_CHAIN_HASH_LABEL, None, *sources)
     )
     assert (
         result.name_chain()
         == swapped.name_chain()
-        == SemanticAwarePythonHasher(hasher_id=NAME_CHAIN_HASH_LABEL).hash_object(names)
+        == _chain(NAME_CHAIN_HASH_LABEL, None, *names)
     )
     assert _hashes(result) == _hashes(swapped)
     repeat = Join()(left, left)
-    expected_sources = SemanticAwarePythonHasher(
-        hasher_id=SOURCE_CHAIN_HASH_LABEL
-    ).hash_object((left.source_chain(), left.source_chain()))
-    expected_names = SemanticAwarePythonHasher(
-        hasher_id=NAME_CHAIN_HASH_LABEL
-    ).hash_object((left.name_chain(), left.name_chain()))
+    expected_sources = _chain(
+        SOURCE_CHAIN_HASH_LABEL, None, left.source_chain(), left.source_chain()
+    )
+    expected_names = _chain(
+        NAME_CHAIN_HASH_LABEL, None, left.name_chain(), left.name_chain()
+    )
     assert repeat.source_chain() == expected_sources
     assert repeat.name_chain() == expected_names
 
@@ -520,8 +688,7 @@ def test_nested_symmetry_keeps_repeated_ordered_pairs(
         (SOURCE_CHAIN_HASH_LABEL, pair.source_chain(), result.source_chain()),
         (NAME_CHAIN_HASH_LABEL, pair.name_chain(), result.name_chain()),
     ):
-        hasher = SemanticAwarePythonHasher(hasher_id=label)
-        assert result_chain == hasher.hash_object((group_chain, group_chain))
+        assert result_chain == _chain(label, None, group_chain, group_chain)
 
 
 def test_mixed_nested_symmetry_uses_pipeline_order(
@@ -549,8 +716,7 @@ def test_mixed_nested_symmetry_uses_pipeline_order(
         ),
         (NAME_CHAIN_HASH_LABEL, a.name_chain(), pair.name_chain(), result.name_chain()),
     ):
-        hasher = SemanticAwarePythonHasher(hasher_id=label)
-        assert result_chain == hasher.hash_object((leaf_chain, pair_chain))
+        assert result_chain == _chain(label, None, leaf_chain, pair_chain)
     assert all(_hashes(result))
 
 
@@ -687,10 +853,11 @@ def test_source_proxy_uses_saved_identity_and_slot_name(
     for method in ("content_hash", "pipeline_hash", "head", "iter_data"):
         monkeypatch.setattr(source, method, unexpected_delegate_access)
 
-    name = SemanticAwarePythonHasher(hasher_id=SLOT_NAME_HASH_LABEL).hash_object(
-        ("slot", "unknown" if anonymous else source.source_name)
+    name = _chain(
+        NAME_CHAIN_HASH_LABEL, ("slot", "unknown" if anonymous else source.source_name)
     )
-    assert proxy.content_hash() == proxy.source_chain() == content_hash
+    assert proxy.content_hash() == content_hash
+    assert proxy.source_chain() == _source_leaf(content_hash)
     assert proxy.pipeline_hash() == pipeline_hash
     assert proxy.name_chain() == name
     assert proxy.node_hash() == SemanticAwarePythonHasher(
@@ -786,7 +953,8 @@ def test_raw_arrow_chains_reuse_warm_legacy_content_hash(
         pytest.fail("identity must reuse the warm Arrow digest")
 
     monkeypatch.setattr(ArrowTableStream, "_identity_table", unexpected_row_hash)
-    assert raw.source_chain() == expected
+    assert raw.source_chain() == _source_leaf(expected)
+    assert raw.name_chain() == _chain(NAME_CHAIN_HASH_LABEL, ("slot", None))
     assert raw._chain_content_hash()
 
 
@@ -818,9 +986,9 @@ def test_plain_derived_binding_has_no_content_when_origin_is_unbound(
     before = result.source_chain(), *_hashes(result)
 
     slot.bound_source = None
-    assert origin.source_chain() is None
-    assert binding.source_chain() is None
-    assert result.source_chain() is None
+    for stream in (origin, binding, result):
+        with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
+            _ = stream.source_chain()
     with pytest.raises(UnboundSourceError, match="Content identity is undefined"):
         _ = result._chain_content_hash()
     assert result.node_hash() == before[2]
@@ -861,7 +1029,12 @@ def test_chain_hashes_are_memoized_through_a_long_chain(
     monkeypatch.setattr(identity_chains.IdentityWalk, "visit", count_visit)
     before = _hashes(result)
     assert len({id(element) for element in visits}) == 51
-    assert hashes
+    assert Counter(hashes) == {
+        SOURCE_CHAIN_HASH_LABEL: 51,
+        NAME_CHAIN_HASH_LABEL: 51,
+        identity_chains.CONTENT_HASH_LABEL: 1,
+        NODE_HASH_LABEL: 1,
+    }
     hashes.clear()
     visits.clear()
     assert _hashes(result) == before
@@ -872,7 +1045,10 @@ def test_chain_hashes_are_memoized_through_a_long_chain(
     after = _hashes(result)
     assert after[0] != before[0]
     assert after[1] == before[1]
-    assert hashes == [identity_chains.CONTENT_HASH_LABEL]
+    assert Counter(hashes) == {
+        SOURCE_CHAIN_HASH_LABEL: 51,
+        identity_chains.CONTENT_HASH_LABEL: 1,
+    }
     assert len({id(element) for element in visits}) == 51
     hashes.clear()
     assert _hashes(result) == after
@@ -897,11 +1073,12 @@ def test_unbound_slot_binding_has_no_source_chain(inner_job: bool) -> None:
         slot.bound_source = None
         with pytest.raises(SourceSpecMismatchError, match="depends on source slot"):
             outer.bind(sources={"reading": slot})
-        assert outer.nodes["result"].source_chain() == source.content_hash()
+        assert outer.nodes["result"].source_chain() == add.pod(source).source_chain()
         return
     outer.bind(sources={"reading": SourceNode.from_stream(source, name="inner_slot")})
     result = outer.nodes["result"]
-    assert result.source_chain() is None
+    with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
+        _ = result.source_chain()
     with pytest.raises(UnboundSourceError, match="unbound.*reading"):
         result._chain_content_hash()
 
@@ -1134,12 +1311,15 @@ def test_overlapping_identity_read_cannot_publish_stale_chain(
             except TimeoutError:
                 pass
             else:
-                assert result.source_chain() == rebound.content_hash()
+                assert (
+                    result.source_chain()
+                    == rebound.select_data_columns(["x"]).source_chain()
+                )
         finally:
             resume.set()
         first.result(timeout=5)
         rebinding.result(timeout=5)
-    assert result.source_chain() == rebound.content_hash()
+    assert result.source_chain() == rebound.select_data_columns(["x"]).source_chain()
 
 
 def test_identity_memo_is_invalidated_before_binding_is_visible(
@@ -1159,7 +1339,7 @@ def test_identity_memo_is_invalidated_before_binding_is_visible(
     result = job.nodes["projection"]
     slot = job.nodes["reading"]
     assert isinstance(slot, SourceJobNode)
-    assert result.source_chain() == source.content_hash()
+    assert result.source_chain() == source.select_data_columns(["x"]).source_chain()
     original = slot._invalidate_identity_chains  # pyright: ignore[reportPrivateUsage]  # Inspect the binding at the invalidation boundary.
     invalidating, resume = Event(), Event()
 
@@ -1178,49 +1358,47 @@ def test_identity_memo_is_invalidated_before_binding_is_visible(
             resume.set()
         bind.result(timeout=5)
     assert slot.bound_source is rebound
-    assert result.source_chain() == rebound.content_hash()
+    assert result.source_chain() == rebound.select_data_columns(["x"]).source_chain()
 
 
-def test_identity_terms_accept_canonical_semantic_values(
+def test_identity_entries_accept_canonical_semantic_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Terms accepted by semantic hashing can include dictionaries and lists."""
+    """Tagged extension payloads can include dictionaries and lists."""
     source = _source("reading", False)
     result = source.select_data_columns(["x"])
-    source_term, name_term = {"mode": "x"}, ["variant"]
-    monkeypatch.setattr(result, "_identity_terms", lambda: (source_term, name_term))
-    for label, upstream, term, chain in (
+    source_entry, name_entry = ("mode", {"mode": "x"}), ("variant", ["variant"])
+    monkeypatch.setattr(result, "_identity_entries", lambda: (source_entry, name_entry))
+    for label, upstream, entry, chain in (
         (
             SOURCE_CHAIN_HASH_LABEL,
             source.source_chain(),
-            source_term,
+            source_entry,
             result.source_chain,
         ),
-        (NAME_CHAIN_HASH_LABEL, source.name_chain(), name_term, result.name_chain),
+        (NAME_CHAIN_HASH_LABEL, source.name_chain(), name_entry, result.name_chain),
     ):
-        expected = SemanticAwarePythonHasher(hasher_id=label).hash_object(
-            ("term", upstream, term)
-        )
+        expected = _chain(label, entry, upstream)
         assert chain() == expected
         assert chain() == expected
 
 
-def test_name_term_memo_respects_semantic_types_after_rebind(
+def test_name_entry_memo_respects_semantic_types_after_rebind(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Python-equal terms can encode distinct semantic values."""
+    """Python-equal tagged payloads can encode distinct semantic values."""
     source = _source("reading", False)
-    job = PipelineJob(name="name_terms", database=InMemoryArrowDatabase())
+    job = PipelineJob(name="name_entrys", database=InMemoryArrowDatabase())
     with job:
         _ = source.select_data_columns(["x"], label="result")
     result = job.nodes["result"]
     term: bool | int = True
-    monkeypatch.setattr(result, "_identity_terms", lambda: (None, term))
+    monkeypatch.setattr(result, "_identity_entries", lambda: (None, ("test", term)))
     first = result.name_chain()
     term = 1
     job.bind({"reading": _source("rebound", False)})
-    expected = SemanticAwarePythonHasher(hasher_id=NAME_CHAIN_HASH_LABEL).hash_object(
-        ("term", job.nodes["reading"].name_chain(), term)
+    expected = _chain(
+        NAME_CHAIN_HASH_LABEL, ("test", term), job.nodes["reading"].name_chain()
     )
     assert first != expected
     assert result.name_chain() == expected

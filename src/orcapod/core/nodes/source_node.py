@@ -555,6 +555,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         config: OrcapodConfig | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
     ) -> None:
+        if name == "":
+            raise ValueError("A source slot name cannot be empty.")
         super().__init__(label=label, data_context=data_context, config=config)
         if isinstance(tag_schema, pa.Schema) or isinstance(data_schema, pa.Schema):
             # A slot declared in Arrow holds exactly those types (ITL-640).
@@ -771,9 +773,9 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             return self.name, None
         if isinstance(bound, RootSource):
             return self.name, walk.binding_hash(bound)
-        sources = walk.visit(bound).sources
-        if sources is None or isinstance(bound, SourceNodeBase):
-            return self.name, sources
+        chains = walk.visit(bound)
+        if chains.sources is None or isinstance(bound, SourceNodeBase):
+            return self.name, chains.leaf_source
         return self.name, walk.binding_hash(bound)
 
     def _bound_stream(self) -> "StreamProtocol | None":
