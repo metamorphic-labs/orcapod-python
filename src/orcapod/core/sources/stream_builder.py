@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pyarrow as pa
 
+from orcapod.core.sources import dict_keys
 from orcapod.core.sources.source_ids import (
     build_source_id,
     hash_source_name,
@@ -23,7 +24,11 @@ from orcapod.core.sources.source_ids import (
     require_source_name,
 )
 from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
-from orcapod.errors import InputValidationError, RowIdentifierError
+from orcapod.errors import (
+    InputValidationError,
+    RepeatedDictKeyError,
+    RowIdentifierError,
+)
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
@@ -44,6 +49,7 @@ if TYPE_CHECKING:
     from orcapod.contexts import DataContext
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
+    from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
 
 def _stored_logical_fields(field: pa.Field[Any]) -> Iterator[tuple[str, str]]:
@@ -931,10 +937,44 @@ class SourceStreamBuilder:
             row_identifiers,
         )
         # Nullable flags are already correct — the caller set them.
-        return stream_from_derived_table(
-            table=table,
+        return source_stream(
+            table,
+            self._data_context.type_converter,
             tag_columns=tag_columns,
             system_tag_columns=system_tag_columns,
             data_tags=data_tags,
             allow_sparse_join_tags=False,
         )
+
+
+def source_stream(
+    table: pa.Table,
+    converter: TypeConverterProtocol,
+    *,
+    tag_columns: Collection[str],
+    system_tag_columns: Collection[str] = (),
+    data_tags: Collection[str] = (),
+    data_context: DataContext | None = None,
+) -> ArrowTableStream:
+    """Validate and wrap a source's rows, including batches and stored records.
+
+    Only columns whose type contains a dict need a value scan. Raw streams and
+    operator results check dicts on Python reads.
+    """
+    if table.num_rows:
+        # Name the first offending column consistently across table layouts.
+        for index, field in sorted(
+            enumerate(table.schema), key=lambda item: item[1].name
+        ):
+            if dict_keys.holds_dict_type(field.type, converter):
+                try:
+                    dict_keys.refuse_repeated_dict_keys(table.column(index), converter)
+                except RepeatedDictKeyError as exc:
+                    raise exc.in_column(field.name) from exc
+    return stream_from_derived_table(
+        table,
+        tag_columns=tag_columns,
+        system_tag_columns=system_tag_columns,
+        data_tags=data_tags,
+        data_context=data_context,
+    )
