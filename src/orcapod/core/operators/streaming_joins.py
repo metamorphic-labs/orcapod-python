@@ -76,7 +76,7 @@ except those the sync path still merges before it (``StreamingJoin._close``).
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar
 
 import numpy as np
@@ -94,7 +94,6 @@ from orcapod.core.operators.join import (
     _matched_pairs,  # pyright: ignore[reportPrivateUsage]  # Join's one rule
     _with_common_key,  # pyright: ignore[reportPrivateUsage]  # Join's one rule
     null_token_list_error,
-    repeated_system_tag_suffixes,
 )
 from orcapod.core.operators.base import require_shared_arrow_type
 from orcapod.core.operators.merge_join import (
@@ -119,6 +118,7 @@ from orcapod.core.operators.static_output_pod import (
 from orcapod.core.streams.base import ZERO_ROW_INPUT_COLUMNS, row_built_columns
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.system_constants import constants
+from orcapod.types.argument_groups import pipeline_order
 from orcapod.utils import arrow_utils
 
 # The column groups an operator input and result are read with: user tags, system tags,
@@ -130,9 +130,7 @@ TRANSPORT_COLUMNS: dict[str, bool] = {"source": True, "system_tags": True}
 _ROW = ("__streaming_left_row", "__streaming_right_row")
 
 
-def _row_built_zero_rows(
-    stream: StreamProtocol, *, strip_system_tag_metadata: bool = False
-) -> tuple[StreamProtocol, bool]:
+def _row_built_zero_rows(stream: StreamProtocol) -> tuple[StreamProtocol, bool]:
     """``stream`` with no rows, as an input rebuilt from rows of it reads.
 
     The zero-row input (``_materialize_upstream`` with no rows) put through F: what
@@ -140,7 +138,6 @@ def _row_built_zero_rows(
 
     Args:
         stream: An input stream (its description).
-        strip_system_tag_metadata: Use the row-built fields of a tied Join input.
 
     Returns:
         The zero-row stream in the row-built form, and whether its Arrow types differ
@@ -151,14 +148,6 @@ def _row_built_zero_rows(
     zero = pod._materialize_upstream([], stream)  # pyright: ignore[reportPrivateUsage]  # the operators' one form of an input
     table = zero.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
     row_built = row_built_columns(table, stream.keys()).replace_schema_metadata(None)
-    if strip_system_tag_metadata:
-        fields = [
-            field.remove_metadata()
-            if field.name.startswith(constants.SYSTEM_TAG_PREFIX)
-            else field
-            for field in row_built.schema
-        ]
-        row_built = pa.Table.from_arrays(row_built.columns, schema=pa.schema(fields))
     differs = any(
         field.type != table.schema.field(field.name).type for field in row_built.schema
     )
@@ -411,8 +400,6 @@ class StreamingJoinKernel(ABC):
         self,
         operator: StaticOutputOperatorPod,
         inputs: Sequence[StreamProtocol],
-        *,
-        strip_system_tag_metadata: Collection[int] = (),
     ) -> None:
         if not inputs or (self.ARITY is not None and len(inputs) != self.ARITY):
             raise ValueError(
@@ -424,12 +411,7 @@ class StreamingJoinKernel(ABC):
         self.inputs: tuple[StreamProtocol, ...] = tuple(inputs)
         # Each input as the sync path reads rows of it, with no rows (the row-built
         # form), and whether that differs from how it reads the input with none.
-        built = [
-            _row_built_zero_rows(
-                stream, strip_system_tag_metadata=index in strip_system_tag_metadata
-            )
-            for index, stream in enumerate(self.inputs)
-        ]
+        built = [_row_built_zero_rows(stream) for stream in self.inputs]
         self._zero_rows: tuple[StreamProtocol, ...] = tuple(z for z, _ in built)
         self._null_typed: tuple[bool, ...] = tuple(d for _, d in built)
         # Every batch uses its input's declared fields in the row-built layout.
@@ -687,19 +669,10 @@ class StreamingJoin(StreamingJoinKernel):
 
     def __init__(self, operator: Join, inputs: Sequence[StreamProtocol]) -> None:
         hashes = [stream.pipeline_hash() for stream in inputs]
-        suffixes = operator._compute_system_tag_suffixes(hashes)  # pyright: ignore[reportPrivateUsage]  # Join's naming rule
-        repeated = repeated_system_tag_suffixes(suffixes)
-        super().__init__(
-            operator,
-            inputs,
-            strip_system_tag_metadata={
-                i
-                for i, suffix in enumerate(suffixes)
-                if constants.BLOCK_SEPARATOR + suffix in repeated
-            },
-        )
+        self._suffixes = operator._compute_system_tag_suffixes(hashes)  # pyright: ignore[reportPrivateUsage]  # Join's naming rule
+        super().__init__(operator, inputs)
         self._join = operator
-        order = sorted(range(len(inputs)), key=lambda i: hashes[i].to_hex())
+        order = pipeline_order(hashes)
         self._position = {index: position for position, index in enumerate(order)}
         self._renames: dict[int, dict[str, str]] = {}
         self._links: list[_BinaryLink] = []
@@ -766,7 +739,7 @@ class StreamingJoin(StreamingJoinKernel):
                 return table
             for name in sorted(self._merged_source):
                 table = Join._fold_source_column(table, name)  # pyright: ignore[reportPrivateUsage]  # Join's one rule
-            return arrow_utils.sort_system_tag_values(table)
+            return arrow_utils.sort_system_tag_values(table, self._suffixes)
 
         return finish
 
@@ -787,9 +760,7 @@ class StreamingJoin(StreamingJoinKernel):
         if not self._links:
             return [table]
         position = self._position[input_index]
-        table = arrow_utils.append_to_system_tags(
-            table, self._suffix(input_index, position)
-        )
+        table = arrow_utils.append_to_system_tags(table, self._suffixes[input_index])
         if rename := self._renames.get(input_index):
             table = table.rename_columns([rename.get(c, c) for c in table.column_names])
         step, side = (0, 0) if position == 0 else (position - 1, 1)

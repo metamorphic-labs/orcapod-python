@@ -25,6 +25,7 @@ from orcapod.operators import Index, Join, MergeJoin, Rejoin
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import DictSource, SourceProxy
 from orcapod.types import ContentHash
+from orcapod.types.argument_groups import SymmetricGroup
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -598,12 +599,36 @@ def test_commutative_equal_structure_sorts_the_chains_independently(
     assert _hashes(job.nodes["joined"]) == _hashes(result)
 
 
-@pytest.mark.xfail(strict=True, reason="ITL-1590: legacy P drops content-equal inputs")
-def test_equal_structure_join_pipeline_hash_depends_only_on_structure() -> None:
-    """Pin the legacy structure hash's dependence on content equality at ties."""
+def test_equal_structure_join_pipeline_hash_depends_only_on_structure(
+    tmp_path: Path,
+) -> None:
+    """A tie has the same structure for identical, equal and distinct operands."""
     left, right = _data_tags("a"), _data_tags("b")
     assert left.pipeline_hash() == right.pipeline_hash()
-    assert Join()(left, left).pipeline_hash() == Join()(left, right).pipeline_hash()
+    equal_left = _data_tags("a")
+    assert left == equal_left and left is not equal_left
+    expected = Join()(left, right).pipeline_hash()
+    assert Join()(left, left).pipeline_hash() == expected
+    assert Join()(left, equal_left).pipeline_hash() == expected
+    assert Join()(left).pipeline_hash() != expected
+    assert Join()(left, left, right).pipeline_hash() != expected
+
+    job = PipelineJob(name="repeated_inputs", database=InMemoryArrowDatabase())
+    with job:
+        _ = Join()(left, left, label="repeated")
+    invocation = next(
+        inv for inv in job._invocation_lut.values() if inv.label == "repeated"
+    )
+    assert invocation.input_streams == (left, left)
+    assert invocation.pipeline_hash() == expected
+    assert job.nodes["repeated"].pipeline_hash() == expected
+    assert len(job.nodes["repeated"].upstreams) == 2
+    path = tmp_path / "repeated.json"
+    job.save(path)
+    loaded = PipelineJob.load(path, database=InMemoryArrowDatabase())
+    assert loaded.nodes["repeated"].pipeline_hash() == expected
+    upstreams = loaded.nodes["repeated"].upstreams
+    assert len(upstreams) == 2 and upstreams[0] is upstreams[1]
 
 
 @pytest.mark.parametrize("missing_builtin", [False, True])
@@ -701,7 +726,7 @@ def test_nested_symmetry_keeps_repeated_ordered_pairs(
             self, streams: Collection[StreamProtocol]
         ) -> ArgumentGroup:
             a, b, c, d = streams
-            return frozenset(((a, b), (c, d)))
+            return SymmetricGroup(((a, b), (c, d)))
 
     allow_synthetic_symmetry(PairJoin)
     left, right = _data_tags("a"), _data_tags("b")
@@ -725,7 +750,7 @@ def test_mixed_nested_symmetry_uses_pipeline_order(
             self, streams: Collection[StreamProtocol]
         ) -> ArgumentGroup:
             a, b, c = streams
-            return frozenset((a, (b, c)))
+            return SymmetricGroup((a, (b, c)))
 
     allow_synthetic_symmetry(MixedJoin)
     a, b, c = (_data_tags(name) for name in "abc")
@@ -744,7 +769,7 @@ def test_mixed_nested_symmetry_uses_pipeline_order(
 
 
 @pytest.fixture
-def collapsed_nested_pair(
+def repeated_nested_pair(
     allow_synthetic_symmetry: Callable[[type], None],
 ) -> tuple[StreamProtocol, StreamProtocol]:
     """Build the review's two orderings of content-equal, differently named slots."""
@@ -756,7 +781,7 @@ def collapsed_nested_pair(
             self, streams: Collection[StreamProtocol]
         ) -> ArgumentGroup:
             a, b, c, d = streams
-            return frozenset(((a, b), (d, c)))
+            return SymmetricGroup(((a, b), (d, c)))
 
     allow_synthetic_symmetry(ReversedPairJoin)
     source = _data_tags("reading")
@@ -770,41 +795,36 @@ def collapsed_nested_pair(
     a, b, c, d = (cast("StreamProtocol", job.nodes[name]) for name in "abcd")
     assert a == b == c == d
     symmetry = ReversedPairJoin().argument_symmetry((a, b, c, d))
-    assert isinstance(symmetry, frozenset) and len(symmetry) == 1
+    assert isinstance(symmetry, SymmetricGroup) and len(symmetry.members) == 2
     return ReversedPairJoin()(a, b, c, d), ReversedPairJoin()(d, c, b, a)
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="ITL-1590: a nested group loses a pair"
-)
-def test_nested_symmetry_preserves_order_in_collapsed_pairs(
-    collapsed_nested_pair: tuple[StreamProtocol, StreamProtocol],
+def test_nested_symmetry_preserves_order_in_equal_pairs(
+    repeated_nested_pair: tuple[StreamProtocol, StreamProtocol],
 ) -> None:
     """Swapping the commutative groups preserves their ordered name chains."""
-    original, swapped = collapsed_nested_pair
+    original, swapped = repeated_nested_pair
     assert original.pipeline_hash() == swapped.pipeline_hash()
     assert original.source_chain() == swapped.source_chain()
     assert original.name_chain() == swapped.name_chain()
 
 
-def test_combined_hashes_refuse_collapsed_commutative_groups(
-    collapsed_nested_pair: tuple[StreamProtocol, StreamProtocol],
+def test_combined_hashes_keep_repeated_commutative_arguments(
+    repeated_nested_pair: tuple[StreamProtocol, StreamProtocol],
 ) -> None:
-    """A collapsed group makes both combined hashes undefined, including downstream."""
+    """Repeated occurrences are retained through downstream identities."""
     from orcapod.operators import SelectDataColumns
 
     source = _data_tags("reading")
     repeated = Join()(source, source)
-    for result in (repeated, *collapsed_nested_pair):
+    for result in (repeated, *repeated_nested_pair):
         assert result.pipeline_hash()
         assert result.content_hash()
         unary = SelectDataColumns(["x", "y"])(result)
         ordered = MergeJoin()(result, source)
         for stream in (result, unary, ordered):
-            with pytest.raises(ValueError, match="commutative.*ITL-1590"):
-                _ = stream.node_hash()
-            with pytest.raises(ValueError, match="commutative.*ITL-1590"):
-                _ = stream._chain_content_hash()
+            assert stream.node_hash()
+            assert stream._chain_content_hash()
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -950,8 +970,8 @@ def test_raw_arrow_identities_do_not_hash_rows(
     with monkeypatch.context() as guard:
         guard.setattr(ArrowTableStream, "_identity_table", unexpected_row_hash)
         assert left.node_hash()
+        assert joined.node_hash()
         for accessor in (
-            joined.node_hash,
             joined._chain_content_hash,
             left.source_chain,
             left._chain_content_hash,

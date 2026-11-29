@@ -86,6 +86,7 @@ from orcapod.system_constants import (
     constants,
 )
 from orcapod.types import Condition
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.operators import (
     AddTags,
     Batch,
@@ -662,7 +663,7 @@ def _commutative_cases() -> list[Any]:
         for case in cases
         for role in case.roles
         if len(case.inputs) > 1
-        and isinstance(case.build().argument_symmetry([]), frozenset)
+        and isinstance(case.build().argument_symmetry([]), SymmetricGroup)
     ]
 
 
@@ -677,6 +678,44 @@ def test_the_order_of_the_inputs_of_a_commutative_operator_changes_nothing(
             for order in itertools.permutations(inputs)
         }
     )
+
+
+@pytest.mark.parametrize("arity", [2, 3, 4])
+def test_tied_join_permutations_keep_optional_revision_with_its_ids(arity: int) -> None:
+    """A sparse custom field follows its operand into the canonical position."""
+    identifiers = ("b", "a", "0", "z")[:arity]
+    expected = dict(zip(identifiers, ("A", "B", None, "D")[:arity], strict=True))
+    inputs = []
+    for source_id, revision in expected.items():
+        table = pa.table(
+            {
+                "k": pa.array([1], type=pa.int64()),
+                "_tag_source_id": pa.array([source_id], type=pa.large_string()),
+                "_tag_record_id": pa.array(
+                    [f"record-{source_id}"], type=pa.large_string()
+                ),
+            }
+        )
+        if revision is not None:
+            table = table.append_column(
+                pa.field("_tag_revision", pa.large_string(), nullable=False),
+                pa.array([revision], type=pa.large_string()),
+            )
+        inputs.append(ArrowTableStream(table, tag_columns=["k"], data_tags=["k"]))
+    hashes = {stream.pipeline_hash().to_hex() for stream in inputs}
+    (digest,) = hashes
+    results = {}
+    for permutation in itertools.permutations(range(arity)):
+        stream = Join()(*(inputs[index] for index in permutation))
+        [(tag, _)] = stream.iter_data()
+        system_tags = tag.system_tags()
+        for position, source_id in enumerate(sorted(identifiers)):
+            suffix = f"::{digest}:{position}"
+            assert system_tags[f"_tag_source_id{suffix}"] == source_id
+            assert system_tags[f"_tag_record_id{suffix}"] == f"record-{source_id}"
+            assert system_tags[f"_tag_revision{suffix}"] == expected[source_id]
+        results[repr(permutation)] = with_async(stream)
+    assert_all_equal(results)
 
 
 def test_the_commutative_case_is_the_join() -> None:

@@ -1035,7 +1035,7 @@ def test_tied_join_table_keeps_declared_identifier_fields(
     reverse_columns: bool,
     metadata: str,
 ) -> None:
-    """Keep table identifier flags and infer tied identifiers when reading rows."""
+    """Keep the same declared identifier fields on every matched row."""
     source_id = "_tag_source_id::seed"
     record_id = "_tag_record_id::seed"
     schema = pa.schema(
@@ -1105,13 +1105,9 @@ def test_tied_join_table_keeps_declared_identifier_fields(
             for tag, data in rows:
                 tag_table = tag.as_table(columns=columns)
                 for field in tag_table.schema:
-                    if field.name.startswith(record_id):
-                        assert field.nullable == (tag_table[field.name].null_count > 0)
-                        assert field.metadata is None
-                    else:
-                        assert field.equals(
-                            table.schema.field(field.name), check_metadata=True
-                        )
+                    assert field.equals(
+                        table.schema.field(field.name), check_metadata=True
+                    )
                 data_table = data.as_table()
                 assert data_table.schema.equals(
                     table.select(data_table.column_names).schema, check_metadata=True
@@ -1181,9 +1177,7 @@ def _tied_join_outputs(
     # The kernel returns Arrow batches. Use Join's row reader to calculate the
     # entry IDs corresponding to those tables, and check the emitted fields as-is.
     tag_names = inputs[0].keys()[0]
-    stream = join._join_result_stream(  # pyright: ignore[reportPrivateUsage]  # the kernel returns tables, not rows
-        table, inputs, tag_columns=tag_names, data_tags=tag_names
-    )
+    stream = ArrowTableStream(table, tag_columns=tag_names, data_tags=tag_names)
     layout = stream.as_table(columns=columns).column_names
     return table.select(layout), list(stream.iter_data())
 
@@ -1252,8 +1246,50 @@ def test_standalone_tied_join_keeps_custom_tags_with_ids(arity: int) -> None:
             expected[f"{name}::{suffix}:{position}"] = value
 
     for order in itertools.permutations(inputs):
-        [(tag, _)] = async_rows(Join(), *order)
-        assert tag.system_tags() == expected
+        for mode in ("sync", "rows", "batches"):
+            table, [(tag, _)] = _tied_join_outputs(mode, Join(), order)
+            assert tag.system_tags() == expected
+            assert {name: table[name][0].as_py() for name in expected} == expected
+
+
+@pytest.mark.parametrize("arity", [2, 3, 4])
+def test_sparse_tied_join_bundles_agree_in_all_modes(arity: int) -> None:
+    """A missing revision moves with its source and record IDs."""
+    inputs = _tied_join_inputs(arity, distinct_revisions=True)
+    columns = {"system_tags": True}
+    table = inputs[-1].as_table(columns=columns).drop(["_tag_rev"])
+    inputs[-1] = ArrowTableStream(table, tag_columns=["k"], data_tags=["k"])
+    digest = inputs[0].pipeline_hash().to_hex()
+    join = Join()
+    expected_table, expected_rows = _tied_join_outputs("sync", join, inputs)
+    hasher = get_default_arrow_hasher()
+    [(expected_tag, expected_data)] = expected_rows
+    expected_id = entry_id(hasher, expected_tag, expected_data)
+    bundles = []
+    for operand in inputs:
+        [values] = operand.as_table(columns=columns).to_pylist()
+        bundles.append(
+            (values["_tag_source_id"], values["_tag_record_id"], values.get("_tag_rev"))
+        )
+    for order in itertools.permutations(inputs):
+        prediction, _ = join.output_schema(*order, columns=columns)
+        for mode in ("sync", "rows", "batches"):
+            actual, [(tag, data)] = _tied_join_outputs(mode, join, order)
+            assert actual.equals(expected_table, check_metadata=True)
+            assert entry_id(hasher, tag, data) == expected_id
+            assert data.source_info_table().equals(
+                expected_data.source_info_table(), check_metadata=True
+            )
+            for position, (source_id, record_id, revision) in enumerate(
+                sorted(bundles)
+            ):
+                suffix = f"::{digest}:{position}"
+                assert actual[f"_tag_source_id{suffix}"][0].as_py() == source_id
+                assert actual[f"_tag_record_id{suffix}"][0].as_py() == record_id
+                name = f"_tag_rev{suffix}"
+                assert actual[name][0].as_py() == revision
+                assert actual.schema.field(name).nullable
+                assert prediction[name] == (str | None)
 
 
 def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
@@ -1320,6 +1356,37 @@ def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
         inputs.append(ArrowTableStream(table, tag_columns=["k"], data_tags=["k"]))
     assert len({stream.pipeline_hash() for stream in inputs}) == 1
     return inputs
+
+
+@pytest.mark.parametrize("arity", [2, 3, 4])
+def test_required_source_system_tags_follow_their_tied_inputs(arity: int) -> None:
+    """A required source revision stays with its IDs and fields in all modes."""
+    inputs = _tied_declaration_inputs(arity, "source")
+    columns = {"system_tags": True}
+    join = Join()
+    expected, _ = _tied_join_outputs("sync", join, inputs)
+    bundles = []
+    for operand in inputs:
+        [(tag, _)] = operand.iter_data()
+        bundles.append(tag.system_tags())
+    source_col = next(name for name in bundles[0] if name.startswith("_tag_source_id"))
+    digest = inputs[0].pipeline_hash().to_hex()
+    hasher = get_default_arrow_hasher()
+    for order in itertools.permutations(inputs):
+        ids = set()
+        for mode in ("sync", "rows", "batches"):
+            table, [(tag, data)] = _tied_join_outputs(mode, join, order)
+            assert table.equals(expected, check_metadata=True)
+            ids.add(entry_id(hasher, tag, data))
+            for position, bundle in enumerate(
+                sorted(bundles, key=lambda values: str(values[source_col]))
+            ):
+                for name, value in bundle.items():
+                    joined = f"{name}::{digest}:{position}"
+                    assert table[joined][0].as_py() == value
+                    assert not table.schema.field(joined).nullable
+        assert len(ids) == 1
+    assert join.output_schema(*inputs, columns=columns)[0]["k"] is int
 
 
 def _ipc_bytes(table: pa.Table) -> bytes:
@@ -1437,10 +1504,8 @@ def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
 
 @pytest.mark.parametrize("arity", [2, 3, 4])
 @pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
-def test_tied_join_with_asymmetric_empty_input_matches_main(
-    arity: int, mode: str
-) -> None:
-    """Keep main's zero-row layout when a tied input omits a record ID."""
+def test_tied_join_with_asymmetric_empty_input(arity: int, mode: str) -> None:
+    """Declare optional record IDs at every tied position, even with zero rows."""
     inputs = _tied_join_inputs(arity)
     columns = {"system_tags": True}
     empty_table = (
@@ -1450,10 +1515,9 @@ def test_tied_join_with_asymmetric_empty_input_matches_main(
     for order in itertools.permutations(inputs):
         join = Join()
         tags, _ = join.output_schema(*order, columns=columns)
-        assert (
-            len([name for name in tags if name.startswith("_tag_record_id")])
-            == arity - 1
-        )
+        ids = [name for name in tags if name.startswith("_tag_record_id")]
+        assert len(ids) == arity
+        assert all(tags[name] == (str | None) for name in ids)
         table, rows = _tied_join_outputs(mode, join, order)
         assert not rows and not table.num_rows
         if mode != "rows":

@@ -1265,9 +1265,10 @@ these preimages anywhere else.
 
 1. Name-preserving — single-stream ops. Column name/value pass through unchanged.
 2. Name-extending — multi-input ops. System tag column name gets
-   ::{pipeline_hash}:{canonical_position} appended. Commutative operators sort by
-   pipeline_hash and sort system tag values per row. MergeJoin is ordered (ITL-1281): the
-   position is the argument index and nothing is sorted.
+   ::{pipeline_hash}:{canonical_position} appended. Commutative operators sort by pipeline
+   hash. Within a tie, each row sorts complete system-tag bundles by source and record IDs.
+   Custom tags travel with their operand and a missing field appears as null. MergeJoin
+   uses argument positions (ITL-1281).
 3. Reducing — many→one ops (Batch, GroupBy). Data columns become list[T]; Batch makes every
    user tag list[T] and keeps it a tag, while GroupBy keeps its scalar keys and drops every
    other user tag (ITL-1070). No tag ever moves to the data group. Source-info columns become
@@ -1290,7 +1291,10 @@ these preimages anywhere else.
   else: blocks) only for a module `import orcapod` never loads (networkx, deltalake,
   pyarrow.fs, pyarrow.dataset, git) and the optional extras (psycopg, ray, spiral);
   tests/test_utils/test_lazy_module_use.py checks it.
-- Argument symmetry — operators return frozenset (commutative) or tuple (ordered).
+- Argument symmetry — operators return SymmetricGroup (commutative) or tuple (ordered).
+  Preserve every occurrence in the pipeline hash and chains. Sort a commutative group by
+  upstream pipeline hash, and order tied members in each chain by that chain's own values.
+  The legacy content hash keeps its set preimage.
 - StaticOutputPod.process() → DynamicPodStream — wraps static_process() with staleness
   detection and automatic recomputation.
 - Source delegation — CSVSource, DictSource, etc. create an internal ArrowTableSource.

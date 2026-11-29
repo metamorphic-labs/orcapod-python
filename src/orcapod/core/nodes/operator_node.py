@@ -40,7 +40,11 @@ from orcapod.core.data_tags import (
 )
 from orcapod.channels import Channel, ChannelClosed, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
-from orcapod.core.identity_chains import require_builtin_operator_identity
+from orcapod.core.identity_chains import (
+    content_argument_group,
+    structural_argument_group,
+    require_builtin_operator_identity,
+)
 from orcapod.core.operators.static_output_pod import (
     StaticOutputOperatorPod,
     produced_stream,
@@ -295,7 +299,10 @@ class OperatorNodeBase(StreamBase):
     # ------------------------------------------------------------------
 
     def identity_structure(self) -> Any:
-        return self.pipeline_identity_structure()
+        require_builtin_operator_identity(self._operator)
+        return self._operator, content_argument_group(
+            self._operator.argument_symmetry(self._input_streams)
+        )
 
     def _identity_leaf(self, walk: IdentityWalkProtocol) -> None:
         """Require the operator's grouping unless the saved unary form suffices."""
@@ -328,7 +335,13 @@ class OperatorNodeBase(StreamBase):
 
     def pipeline_identity_structure(self) -> Any:
         require_builtin_operator_identity(self._operator)
-        return (self._operator, self._operator.argument_symmetry(self._input_streams))
+        return (
+            self._operator,
+            structural_argument_group(
+                self._input_streams,
+                self._operator.argument_symmetry(self._input_streams),
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Read-only overrides (for deserialized nodes without live operator)
@@ -1466,17 +1479,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         declared = self._typed_zero_row_table()
         if declared is not None:
-            from orcapod.core.operators.join import Join
-
-            # On tied Join paths, the table describes the input declarations
-            # while rows infer their own provenance fields from the values.
-            row_inferred = (
-                self._operator.row_inferred_system_tags(
-                    self._input_streams, declared.column_names
-                )
-                if isinstance(self._operator, Join)
-                else frozenset()
-            )
             expected_fields = {field.name: field for field in declared.schema}
             actual_fields = {field.name: field for field in output_table.schema}
             for name in sorted(expected_fields.keys() | actual_fields.keys()):
@@ -1485,10 +1487,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 if (
                     expected is not None
                     and actual is not None
-                    and (
-                        name in row_inferred
-                        or expected.equals(actual, check_metadata=True)
-                    )
+                    and expected.equals(actual, check_metadata=True)
                 ):
                     continue
                 raise InputValidationError(

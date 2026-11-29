@@ -1298,8 +1298,9 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
    through unchanged.
 2. **Name-extending** — multi-input ops (join, merge join). Each input's system tag column
    name gets `::{pipeline_hash}:{canonical_position}` appended. Commutative operators
-   canonically order inputs by `pipeline_hash` and sort system tag values per row. `MergeJoin`
-   is ordered (ITL-1281): the position is the argument index and nothing is sorted.
+   canonically order inputs by pipeline hash. Inside a tie, each row sorts the complete
+   system-tag bundles by source and record IDs, keeping all custom tags with their input.
+   A field missing in an operand appears as null. `MergeJoin` uses argument positions (ITL-1281).
 3. **Reducing** — many→one ops (`Batch`, `GroupBy`). Data columns become `list[T]`; `Batch`
    makes every user tag `list[T]` and keeps it a tag, while `GroupBy` keeps its scalar keys and
    drops every other user tag (ITL-1070). No tag ever moves to the data group. Source-info
@@ -1337,7 +1338,9 @@ and `as_table()` methods. `all_info=True` sets everything to True.
   and for the optional extras (psycopg, ray, spiral).
   `tests/test_utils/test_lazy_module_use.py` checks it.
 - **Argument symmetry** — each operator declares `argument_symmetry(streams)` returning
-  `frozenset` (commutative) or `tuple` (ordered). Determines how upstream hashes combine.
+  `SymmetricGroup` (commutative) or `tuple` (ordered). Each occurrence enters the pipeline
+  hash and both chains. A commutative group is sorted by upstream pipeline hash, and each
+  chain orders tied members by its own values. The legacy content hash keeps its set preimage.
 - **`StaticOutputPod.process()` → `DynamicPodStream`** — wraps `static_process()` output
   with timestamp-based staleness detection and automatic recomputation.
 - **Source delegation** — CSVSource, DictSource, etc. all create an internal

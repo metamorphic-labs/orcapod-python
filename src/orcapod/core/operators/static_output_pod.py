@@ -36,6 +36,8 @@ from orcapod.core.data_tags import (
 )
 from orcapod.core.function_pod import FunctionPodStream
 from orcapod.core.identity_chains import (
+    content_argument_group,
+    structural_argument_group,
     refuse_identity_io,
     require_builtin_operator_identity,
 )
@@ -253,14 +255,14 @@ class StaticOutputOperatorPod(TraceableBase):
         """Describe symmetry/ordering constraints on input arguments.
 
         Returns a structure encoding which arguments can be reordered:
-        - ``frozenset``: Arguments commute (order doesn't matter).
+        - ``SymmetricGroup``: All argument occurrences commute.
         - ``tuple``: Arguments have fixed positions.
         - Nesting expresses partial symmetry.
 
         Examples:
             Full symmetry (Join)::
 
-                return frozenset([a, b, c])
+                return SymmetricGroup((a, b, c))
 
             No symmetry (Concatenate)::
 
@@ -268,7 +270,7 @@ class StaticOutputOperatorPod(TraceableBase):
 
             Partial symmetry::
 
-                return (frozenset([a, b]), c)
+                return (SymmetricGroup((a, b)), c)
         """
         ...
 
@@ -1749,7 +1751,9 @@ class DynamicPodStream(StreamBase):
         self._pod._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
         structure = (self._pod,)
         if self._upstreams:
-            structure += (self._pod.argument_symmetry(self._upstreams),)
+            structure += (
+                content_argument_group(self._pod.argument_symmetry(self._upstreams)),
+            )
         return structure
 
     def pipeline_identity_structure(self) -> Any:
@@ -1757,7 +1761,11 @@ class DynamicPodStream(StreamBase):
         self._pod._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
         structure = (self._pod,)
         if self._upstreams:
-            structure += (self._pod.argument_symmetry(self._upstreams),)
+            structure += (
+                structural_argument_group(
+                    self._upstreams, self._pod.argument_symmetry(self._upstreams)
+                ),
+            )
         return structure
 
     @property

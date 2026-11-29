@@ -19,6 +19,7 @@ from orcapod.core.operators import (
 )
 from orcapod.core.streams import ArrowTableStream
 from orcapod.protocols.core_protocols import PodProtocol, StreamProtocol
+from orcapod.types.argument_groups import SymmetricGroup
 
 # PolarsFilter is built here on purpose; the warning of every construction is tested in
 # test_polars_filter_warning.py (ITL-1296).
@@ -512,7 +513,7 @@ class TestJoinBehavior:
     def test_join_is_commutative(self, simple_stream, disjoint_stream):
         op = Join()
         sym = op.argument_symmetry([simple_stream, disjoint_stream])
-        assert isinstance(sym, frozenset)
+        assert isinstance(sym, SymmetricGroup)
 
 
 class TestJoinWithListExtensionColumn:
@@ -1064,21 +1065,23 @@ class TestArgumentSymmetryType:
         assert isinstance(sym, tuple)
         assert sym == (simple_stream,)
 
-    # --- Join: commutative → frozenset ---
+    # --- Join: interchangeable input occurrences ---
 
-    def test_join_argument_symmetry_is_frozenset(self, simple_stream, disjoint_stream):
+    def test_join_argument_symmetry_preserves_occurrences(
+        self, simple_stream, disjoint_stream
+    ):
         op = Join()
-        sym = op.argument_symmetry([simple_stream, disjoint_stream])
-        assert isinstance(sym, frozenset)
-        assert sym == frozenset([simple_stream, disjoint_stream])
+        sym = op.argument_symmetry([simple_stream, disjoint_stream, simple_stream])
+        assert isinstance(sym, SymmetricGroup)
+        assert sym.members == (simple_stream, disjoint_stream, simple_stream)
 
     def test_join_argument_symmetry_order_invariant(
         self, simple_stream, disjoint_stream
     ):
         op = Join()
-        sym_ab = op.argument_symmetry([simple_stream, disjoint_stream])
-        sym_ba = op.argument_symmetry([disjoint_stream, simple_stream])
-        assert sym_ab == sym_ba
+        ab = op(simple_stream, disjoint_stream)
+        ba = op(disjoint_stream, simple_stream)
+        assert ab.pipeline_hash() == ba.pipeline_hash()
 
     # --- SemiJoin: non-commutative → tuple (order preserved) ---
 
@@ -1110,7 +1113,7 @@ class TestArgumentSymmetryIdentity:
     must include the operator and the input stream.
 
     For commutative operators (Join): swapping inputs must produce the same
-    identity_structure, content_hash, pipeline_identity_structure, pipeline_hash.
+    identity_structure, content_hash and pipeline_hash.
 
     For non-commutative operators (SemiJoin): swapping inputs must produce
     different values for all four.
@@ -1180,16 +1183,6 @@ class TestArgumentSymmetryIdentity:
         out_ab = op.process(simple_stream, disjoint_stream)
         out_ba = op.process(disjoint_stream, simple_stream)
         assert out_ab.content_hash() == out_ba.content_hash()
-
-    def test_join_swapped_inputs_same_pipeline_identity_structure(
-        self, simple_stream, disjoint_stream
-    ):
-        op = Join()
-        out_ab = op.process(simple_stream, disjoint_stream)
-        out_ba = op.process(disjoint_stream, simple_stream)
-        assert (
-            out_ab.pipeline_identity_structure() == out_ba.pipeline_identity_structure()
-        )
 
     def test_join_swapped_inputs_same_pipeline_hash(
         self, simple_stream, disjoint_stream

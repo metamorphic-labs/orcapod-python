@@ -27,6 +27,8 @@ import pyarrow as pa
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
 from orcapod.core.identity_chains import (
+    content_argument_group,
+    structural_argument_group,
     IdentityChainsMixin,
     reading_identity_chains,
     require_builtin_operator_identity,
@@ -781,21 +783,28 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def upstreams(self) -> tuple[StreamProtocol, ...]: ...
 
     def identity_structure(self) -> Any:
+        producer, arguments = self._producer_identity_structure()
+        return producer, content_argument_group(arguments)
+
+    def _producer_identity_structure(self) -> tuple[PodProtocol, ArgumentGroup]:
+        """Describe the step and every upstream occurrence."""
         producer = self.producer
-        if producer is not None:
-            if reading_identity_chains():
-                from orcapod.core.operators.static_output_pod import (
-                    StaticOutputOperatorPod,
-                )
+        if producer is None:
+            raise NotImplementedError("StreamBase.identity_structure")
+        if reading_identity_chains():
+            from orcapod.core.operators.static_output_pod import (
+                StaticOutputOperatorPod,
+            )
 
-                if isinstance(producer, StaticOutputOperatorPod):
-                    require_builtin_operator_identity(producer)
-            return (producer, producer.argument_symmetry(self.upstreams))
-
-        raise NotImplementedError("StreamBase.identity_structure")
+            if isinstance(producer, StaticOutputOperatorPod):
+                require_builtin_operator_identity(producer)
+        return producer, producer.argument_symmetry(self.upstreams)
 
     def pipeline_identity_structure(self) -> Any:
-        return self.identity_structure()
+        if self.producer is None:
+            return self.identity_structure()
+        producer, arguments = self._producer_identity_structure()
+        return producer, structural_argument_group(self.upstreams, arguments)
 
     @property
     def is_stale(self) -> bool:

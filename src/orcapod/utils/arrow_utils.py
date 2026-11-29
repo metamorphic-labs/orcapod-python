@@ -1760,173 +1760,140 @@ def aggregated_list_array(
     return pa.LargeListArray.from_arrays(offsets, values, type=list_type)
 
 
-def _parse_system_tag_column(
-    col_name: str,
-) -> tuple[str, str, str] | None:
-    """Parse a system tag column name into (field_type, provenance_path, position).
+def _system_tag_field_order(name: str) -> tuple[int, str]:
+    """Put source IDs first, then record IDs, then other system tags by name."""
+    kind = name.split(constants.BLOCK_SEPARATOR, 1)[0]
+    priority = {
+        constants.SYSTEM_TAG_SOURCE_ID_PREFIX: 0,
+        constants.SYSTEM_TAG_RECORD_ID_PREFIX: 1,
+    }
+    return priority.get(kind, 2), name
 
-    For example:
-        _tag_source_id::abc123::def456:0
-        → field_type="source_id", provenance_path="abc123::def456", position="0"
 
-        _tag_record_id::abc123::def456:0
-        → field_type="record_id", provenance_path="abc123::def456", position="0"
+def _tied_system_tag_columns(
+    names: Collection[str], suffixes: Collection[str] = ()
+) -> Iterator[list[dict[str, str]]]:
+    """Group whole operand bundles by their outermost pipeline hash.
 
-    Returns None if the column doesn't end with a :position suffix.
+    Each element maps an input's original field name (including any inner
+    provenance path) to its joined column name. Explicit suffixes also describe
+    inputs with no system tags, so a missing field can move with its input.
     """
-    # Strip the trailing :position
-    base, sep, position = col_name.rpartition(constants.FIELD_SEPARATOR)
-    if not sep or not position.isdigit():
-        return None
-
-    # Determine field type by checking known prefixes
-    prefix = constants.SYSTEM_TAG_PREFIX
-    if not base.startswith(prefix):
-        return None
-
-    after_prefix = base[len(prefix) :]  # e.g. "source_id::abc123::def456"
-
-    # Extract field_type and provenance_path
-    # field_type is everything before the first BLOCK_SEPARATOR
-    field_type, block_sep, provenance_path = after_prefix.partition(
-        constants.BLOCK_SEPARATOR
-    )
-    if not block_sep:
-        return None
-
-    return field_type, provenance_path, position
-
-
-def _system_tag_position_groups(
-    names: Collection[str],
-) -> dict[str, dict[str, dict[str, str]]]:
-    """Group system-tag columns by provenance path, position, and field kind."""
-    groups: dict[str, dict[str, dict[str, str]]] = {}
+    groups: dict[str, dict[int, set[str]]] = {}
+    for suffix in suffixes:
+        digest, _, position = suffix.rpartition(constants.FIELD_SEPARATOR)
+        groups.setdefault(digest, {})[int(position)] = set()
     for name in names:
-        if (parsed := _parse_system_tag_column(name)) is not None:
-            field_type, provenance_path, position = parsed
-            groups.setdefault(provenance_path, {}).setdefault(position, {})[
-                field_type
-            ] = name
-    return groups
-
-
-def sorted_system_tag_nullability(
-    nullable_by_name: Mapping[str, bool],
-) -> dict[str, bool]:
-    """Give each movable system-tag field the nullability of all its inputs."""
-    nullable = dict(nullable_by_name)
-    for positions in _system_tag_position_groups(nullable).values():
-        if len(positions) <= 1:
+        if not name.startswith(constants.SYSTEM_TAG_PREFIX):
             continue
-        for prefix in (
-            constants.SYSTEM_TAG_SOURCE_ID_PREFIX,
-            constants.SYSTEM_TAG_RECORD_ID_PREFIX,
-        ):
-            kind = prefix.removeprefix(constants.SYSTEM_TAG_PREFIX)
-            names = [fields[kind] for fields in positions.values() if kind in fields]
-            can_hold_null = len(names) != len(positions) or any(
-                nullable_by_name[name] for name in names
-            )
-            nullable.update(dict.fromkeys(names, can_hold_null))
-    return nullable
+        base, sep, suffix = name.rpartition(constants.BLOCK_SEPARATOR)
+        digest, _, position = suffix.rpartition(constants.FIELD_SEPARATOR)
+        if sep and position.isdigit():
+            groups.setdefault(digest, {}).setdefault(int(position), set()).add(base)
+
+    for digest, positions in groups.items():
+        if len(positions) < 2:
+            continue
+        bases = sorted(set().union(*positions.values()), key=_system_tag_field_order)
+        yield [
+            {
+                base: f"{base}{constants.BLOCK_SEPARATOR}{digest}"
+                f"{constants.FIELD_SEPARATOR}{position}"
+                for base in bases
+            }
+            for position in sorted(positions)
+        ]
 
 
-def sort_system_tag_values(table: "pa.Table") -> "pa.Table":
-    """Sort paired system tag values for columns that share the same provenance path.
+def sort_system_tag_values(
+    table: "pa.Table", suffixes: Collection[str] = ()
+) -> "pa.Table":
+    """Sort a tied Join row by source and record ID, moving each operand intact.
 
-    System tag columns come in (source_id, record_id) pairs. Columns that differ
-    only by their canonical position (the final :N) represent streams with the same
-    pipeline_hash that were joined. For commutativity, paired (source_id, record_id)
-    tuples must be sorted together per row so that the result is independent of
-    input order.
-
-    Algorithm:
-    1. Parse each system tag column into (field_type, provenance_path, position)
-    2. Group by provenance_path — source_id and record_id at the same path+position
-       are paired
-    3. For each group with >1 position, sort per-row by (source_id, record_id) tuples
-    4. Assign sorted values back to both columns at each position
+    Remaining system-tag values break ID ties in field-name order. Each
+    destination can receive every declaration of its field, including a null
+    from an input that omitted it.
     """
-    sys_tag_cols = [
-        c for c in table.column_names if c.startswith(constants.SYSTEM_TAG_PREFIX)
-    ]
-
-    if not sys_tag_cols:
-        return table
-
-    groups = _system_tag_position_groups(sys_tag_cols)
-    nullable = sorted_system_tag_nullability(
-        {name: table.schema.field(name).nullable for name in sys_tag_cols}
-    )
-
-    source_id_field = constants.SYSTEM_TAG_SOURCE_ID_PREFIX[
-        len(constants.SYSTEM_TAG_PREFIX) :
-    ]
-    record_id_field = constants.SYSTEM_TAG_RECORD_ID_PREFIX[
-        len(constants.SYSTEM_TAG_PREFIX) :
-    ]
-
-    # For each provenance_path group with >1 position, sort paired tuples per row
-    for positions in groups.values():
-        if len(positions) <= 1:
+    for bundles in _tied_system_tag_columns(table.column_names, suffixes):
+        if not bundles[0]:
             continue
+        names = list(bundles[0])
+        id_names = [name for name in names if _system_tag_field_order(name)[0] < 2]
+        extras = names[len(id_names) :]
+        values: list[dict[str, list[Any]]] = [
+            {
+                base: table[name].to_pylist()
+                for base, name in bundle.items()
+                if name in table.column_names
+            }
+            for bundle in bundles
+        ]
+        null_values = [None] * table.num_rows
+        selection: list[list[int]] = [[] for _ in bundles]
+        for row in range(table.num_rows):
 
-        # Sort positions numerically
-        sorted_positions = sorted(positions.keys(), key=int)
+            def key(index: int) -> tuple[object, ...]:
+                bundle = values[index]
+                ids = [bundle.get(name, null_values)[row] for name in id_names]
+                return (
+                    *((value is not None, value) for value in ids),
+                    *(repr(bundle.get(name, null_values)[row]) for name in extras),
+                )
 
-        # Collect paired column names for each position
-        paired_cols: list[tuple[str | None, str | None]] = []
-        for pos in sorted_positions:
-            field_map = positions[pos]
-            sid_col = field_map.get(source_id_field)
-            rid_col = field_map.get(record_id_field)
-            paired_cols.append((sid_col, rid_col))
+            for target, source in enumerate(sorted(range(len(bundles)), key=key)):
+                selection[target].append(source * table.num_rows + row)
+        indices = [pa.array(rows, type=pa.int64()) for rows in selection]
 
-        # Get values for all paired columns
-        sid_values = []
-        rid_values = []
-        for sid_col, rid_col in paired_cols:
-            sid_values.append(
-                table.column(sid_col).to_pylist()
-                if sid_col
-                else [None] * table.num_rows
-            )
-            rid_values.append(
-                table.column(rid_col).to_pylist()
-                if rid_col
-                else [None] * table.num_rows
-            )
-
-        # Sort per row by (source_id, record_id) tuples
-        n_positions = len(sorted_positions)
-        sorted_sid: list[list] = [[] for _ in range(n_positions)]
-        sorted_rid: list[list] = [[] for _ in range(n_positions)]
-
-        for row_idx in range(table.num_rows):
-            row_tuples = [
-                (sid_values[pos_idx][row_idx], rid_values[pos_idx][row_idx])
-                for pos_idx in range(n_positions)
+        fields: dict[str, tuple[pa.Field[Any], pa.Array[Any]]] = {}
+        for base in names:
+            columns = [bundle[base] for bundle in bundles]
+            present = [
+                table.schema.field(name)
+                for name in columns
+                if name in table.column_names
             ]
-            row_tuples.sort()
-            for pos_idx, (sid_val, rid_val) in enumerate(row_tuples):
-                sorted_sid[pos_idx].append(sid_val)
-                sorted_rid[pos_idx].append(rid_val)
+            kind = normalize_to_large_types(present[0].type)
+            if any(normalize_to_large_types(field.type) != kind for field in present):
+                raise ValueError(
+                    f"Tied Join system tag {base!r} has incompatible types."
+                )
+            nullable = len(present) != len(bundles) or any(f.nullable for f in present)
+            arrays = [
+                table[name].cast(kind).combine_chunks()
+                if name in table.column_names
+                else pa.nulls(table.num_rows, type=cast(Any, kind))
+                for name in columns
+            ]
+            joined = pa.concat_arrays(arrays)
+            for name, take in zip(columns, indices, strict=True):
+                fields[name] = (
+                    pa.field(name, kind, nullable=nullable),
+                    joined.take(take),
+                )
 
-        # Replace columns with sorted values
-        for pos_idx, (sid_col, rid_col) in enumerate(paired_cols):
-            for name, values in (
-                (sid_col, sorted_sid[pos_idx]),
-                (rid_col, sorted_rid[pos_idx]),
-            ):
-                if name is not None:
-                    index = table.schema.get_field_index(name)
-                    field = pa.field(
-                        name, table.schema.field(index).type, nullable=nullable[name]
-                    )
-                    table = table.set_column(
-                        index, field, pa.array(values, type=field.type)
-                    )
+        # Replace the group's columns together, keeping the rest of the layout.
+        existing = set(table.column_names) & fields.keys()
+        before = next(
+            i for i, name in enumerate(table.column_names) if name in existing
+        )
+        order = (
+            [name for name in table.column_names[:before] if name not in existing]
+            + [name for bundle in bundles for name in bundle.values()]
+            + [name for name in table.column_names[before:] if name not in existing]
+        )
+        columns = [
+            fields[name] if name in fields else (table.schema.field(name), table[name])
+            for name in order
+        ]
+        table = pa.Table.from_arrays(
+            [array for _, array in columns],
+            schema=pa.schema(
+                [field for field, _ in columns],
+                metadata=dict[bytes | str, bytes | str](table.schema.metadata.items())
+                if table.schema.metadata is not None
+                else None,
+            ),
+        )
 
     return table
 

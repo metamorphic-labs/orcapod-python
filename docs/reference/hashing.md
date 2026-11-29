@@ -314,8 +314,7 @@ hash combines the pipeline hash and the source chain. Reading either the source 
 or the chain-based content hash raises `UnboundSourceError` while a contributing slot
 is unbound. The chain-based content hash is available internally as
 `_chain_content_hash()` until the switch to `content_hash()`. Orcapod continues to use
-the existing hashes for graph keys and persistence. ITL-1590 tracks cases where the
-existing pipeline hash depends on source equality within a commutative input tie.
+the existing content hashes for graph keys and persistence.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
 input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
@@ -334,11 +333,8 @@ need the pipeline hash report that it is undefined until the schema is known.
 Polling source chain reads use the memoized legacy content hash when available,
 including when only the wrapped polling source has memoized it.
 If computing that hash would call the polling implementation, the identity read
-raises an undefined-identity error. This includes `name_chain()` and
-`node_hash()` on a `Join` over a cold polling stream, even with a declared
-schema. The legacy symmetry check uses the inputs' content digests to form a
-set. The step 1 accessors report an undefined identity when that check needs
-the polling implementation.
+raises an undefined-identity error. With a declared polling schema, a downstream Join
+can compute its name chain and node hash without reading any source digest.
 
 A plain derived source, including one wrapped in a cache, reports an undefined source chain while
 a contributing slot of its origin is unbound. Chain accessors report an undefined
@@ -460,7 +456,7 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |
 | in-memory topological sort of compiled and restored nodes, using the pipeline hash to order ready invocations | `pipeline/base.py:AbstractPipelineBase._ordered_node_map.<locals>.order_key` |
-| canonical input order (sort by digest). Inputs with equal pipeline hashes (developer decision, November 16, 2026, ITL-1154: kept as it is): system-tag column names follow the stable pipeline-hash sort; each row's values are sorted by (source id, record id) by `sort_system_tag_values`, so the result does not depend on argument order; the operator's identity holds its inputs as a frozenset | `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>` |
+| canonical input order by pipeline digest | `types/argument_groups.py:pipeline_order.<locals>.<lambda>` |
 | canonical input order for source and name chains (pipeline inputs' canonical JSON, then each chain's labelled hash within a tie) | `core/identity_chains.py:_pool_group` |
 | in-memory identity and repr | `core/base.py:ContentIdentifiableBase.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__eq__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__repr__` |
 | comparing a stored hash with the computed one; comparing two schema hashes (bind, a stored read, a polled batch); error text | `core/nodes/source_node.py:SourceNodeBase._arrow_type_issue`, `core/sources/derived_source.py:DerivedSource._require_origin_types`, `core/sources/polling_source.py:PollingSource._require_declared_types`, `core/nodes/operator_node.py:OperatorJobNode._read_run_records`, `core/sources/source_proxy.py:SourceProxy.bind`, `core/data_function_proxy.py:DataFunctionProxy.bind`, `pipeline/job.py:PipelineJob.bind`, `errors.py:EphemeralResultMissingError.__init__` |
@@ -682,7 +678,7 @@ The table below shows what each class returns from `identity_structure()`.
 | `SpiralDBTableSource` | `(source_id, Arrow schema identity, record ID key tuple)`, the rule of every root source (no class name, ITL-1425), then the sorted `tags_as_data` items when given | A restriction (`where`, `limit`, `asof`) chooses rows of the same table and adds nothing |
 | `CachedSource` | the wrapped source's identity | |
 | Operators (unary) | `(operator_class_name, upstream_stream)` | Stream reference resolved via `content_resolver` |
-| Operators (binary/N-ary) | `(operator_class_name, argument_symmetry(streams))` | `frozenset` for commutative (Join); `tuple` for ordered (SemiJoin, MergeJoin: ITL-1281) |
+| Operators (binary/N-ary) | `(operator_class_name, argument_symmetry(streams))` | `SymmetricGroup` for commutative pipeline identity (Join); `tuple` for ordered operators (SemiJoin, MergeJoin: ITL-1281). The legacy content identity keeps its set preimage. |
 | `SelectTagColumns`, `SelectDataColumns`, `DropTagColumns`, `DropDataColumns`, `SelectColumns`, `DropColumns` | `(operator_class_name, sorted unique column names as a list, strict)` | The operators act on a set of names: a list, a tuple, a set, a single string, a repeated or a reordered name list give one hash (ITL-942) |
 | `MapTags`, `MapData`, `MapColumns` | `(operator_class_name, name_map, drop_unmapped, strict)` | An operator's identity is its full configuration, `strict` included, as for the column selection operators (ITL-1160) |
 | `AddTags` | `(operator_class_name, ((name, value), ...) in name order)` | The new tags are a set: the order they are given in never enters the identity, and the tags are placed in name order (ITL-1269) |
@@ -745,18 +741,17 @@ applies to this table and to its row hashes, which are `hash_table` digests. Row
 only in such bits tie in step 2 and get equal row hashes in step 3, so their order is
 arbitrary; that is harmless because the final table hash ignores the same bits.
 
-**Inputs of a commutative operator are a set (kept by decision, ITL-942).** A pipeline hash
-covers the structure of the pipeline, not only its schemas: a commutative operator's identity
-holds its inputs (`Join`'s) as an unordered set compared by identity, so input order never
-matters, and two inputs with the same source identity (same class, schemas and `source_id`)
-count as one input.
+A commutative operator's pipeline preimage uses its input pipeline hashes in digest
+order, keeping every occurrence (ITL-1590). It retains the existing tagged representation
+of the sorted items. The source and name chains each sort their own values inside a
+structural tie.
 
-**Inputs with equal pipeline hashes tie, and argument order never breaks the tie** (developer
-decision, November 16, 2026, ITL-1154). The system-tag column names follow the stable
-pipeline-hash sort, and each row's system-tag values at the tied positions are sorted by
-(source id, record id) (`arrow_utils.sort_system_tag_values`), so `Join()(a, b)` and
-`Join()(b, a)` over two sources of one schema give the same rows, the same column names
-and the same hashes.
+Each joined row assigns a tied group's positions by sorting complete system-tag bundles
+by source and record IDs. Other system tags break ID ties in field-name order. An input's
+tags move together, including tags that carry inner provenance paths. A missing field
+contributes a null value. Each position declares the union of the fields it can receive,
+with nullable declarations for fields that can be absent or null and no top-level metadata
+on moved fields. Tables, row channels and record batches share this rule.
 
 **`MergeJoin` is ordered** (developer decision, November 19, 2026, ITL-1281). Its identity
 holds its inputs as a tuple, in argument order. So `MergeJoin()(a, b)` and `MergeJoin()(b, a)`

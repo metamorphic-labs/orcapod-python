@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -16,6 +17,7 @@ from weakref import WeakValueDictionary
 from orcapod.errors import UnboundSourceError
 from orcapod.protocols.hashing_protocols import IdentityChains
 from orcapod.types import ContentHash
+from orcapod.types.argument_groups import SymmetricGroup
 
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import ArgumentGroup, StreamProtocol
@@ -151,81 +153,67 @@ _ChainEntry = tuple[str, object] | None
 _ChainHasher = Callable[[str, _ChainEntry, tuple[ContentHash, ...]], ContentHash]
 
 
+def structural_argument_group(
+    inputs: tuple[StreamProtocol, ...], group: ArgumentGroup
+) -> ArgumentGroup:
+    """Read a symmetry declaration without losing argument occurrences.
+
+    A flat legacy set declares that all inputs commute. Nested declarations
+    must express each occurrence explicitly, since a missing nested group
+    cannot be reconstructed from the surviving members.
+    """
+    if isinstance(group, frozenset) and all(
+        any(member is stream for stream in inputs) for member in group
+    ):
+        return SymmetricGroup(inputs)
+
+    def occurrences(node: ArgumentGroup) -> Iterator[int]:
+        if isinstance(node, SymmetricGroup):
+            children = node.members
+        elif isinstance(node, (tuple, frozenset)):
+            children = node
+        else:
+            yield id(node)
+            return
+        for child in children:
+            yield from occurrences(child)
+
+    if Counter(occurrences(group)) != Counter(map(id, inputs)):
+        raise ValueError("argument_symmetry must describe every argument occurrence")
+    return group
+
+
 def encode_input_symmetry(
-    inputs: tuple[StreamProtocol, ...],
-    symmetry: Callable[[tuple[StreamProtocol, ...]], ArgumentGroup],
-) -> tuple[InputSymmetry | None, bool]:
-    """Encode argument positions and report whether a symmetric group lost inputs."""
+    inputs: tuple[StreamProtocol, ...], group: ArgumentGroup
+) -> InputSymmetry:
+    """Encode each argument occurrence as a position in the symmetry tree."""
     if len(inputs) < 2:
-        return None, False
+        return list(range(len(inputs)))
 
+    group = structural_argument_group(inputs, group)
     remaining = dict(enumerate(inputs))
-    symmetric: list[tuple[ArgumentGroup, InputSymmetry, list[InputSymmetry]]] = []
 
-    def encode(
-        group: ArgumentGroup, available: dict[int, StreamProtocol], *, repeat: bool
-    ) -> InputSymmetry:
-        if isinstance(group, tuple):
-            return [encode(child, available, repeat=repeat) for child in group]
-        if isinstance(group, frozenset):
-            children: list[InputSymmetry] = []
-            for child in group:
-                position = encode(child, available, repeat=repeat)
-                children.append(position)
-                if not repeat:
-                    symmetric.append((child, position, children))
-            return _SymmetricInputs(children)
-        index = next(
-            (index for index, stream in available.items() if stream is group), None
-        )
-        if index is None and repeat:
-            index = next(
-                (index for index, stream in available.items() if stream == group),
-                None,
-            )
-        if index is not None:
-            del available[index]
-            return index
-        raise ValueError("argument_symmetry did not group arguments by occurrence")
+    def encode(node: ArgumentGroup) -> InputSymmetry:
+        if isinstance(node, tuple):
+            return [encode(child) for child in node]
+        if isinstance(node, SymmetricGroup):
+            return _SymmetricInputs([encode(child) for child in node.members])
+        if isinstance(node, frozenset):
+            return _SymmetricInputs([encode(child) for child in node])
+        index = next(index for index, stream in remaining.items() if stream is node)
+        del remaining[index]
+        return index
 
-    group = symmetry(inputs)
-    try:
-        grouped = encode(group, remaining, repeat=False)
-    except ValueError:
-        # Use argument order when the callback does not return the input streams.
-        return None, False
-
-    collapsed = bool(remaining and symmetric)
-    # A frozenset can collapse an equal leaf or an entire equal subgroup.
-    # Keep the standalone chains' existing fallback. This can recover repeats,
-    # but cannot recover the order of equal inputs within a missing subgroup.
-    if remaining:
-        members = [
-            (child, siblings, _input_positions(encoded))
-            for child, encoded, siblings in symmetric
-        ]
-        members.sort(
-            key=lambda member: (-len(member[2]), min(member[2], default=len(inputs)))
-        )
-        for child, siblings, positions in members:
-            while positions and len(remaining) >= len(positions):
-                available = remaining.copy()
-                try:
-                    siblings.append(encode(child, available, repeat=True))
-                except ValueError:
-                    break
-                remaining = available
-    if remaining:
-        return None, collapsed
-    return (None if grouped == list(range(len(inputs))) else grouped), collapsed
+    return encode(group)
 
 
-def _input_positions(group: InputSymmetry) -> tuple[int, ...]:
-    """Return every explicit position in a grouping."""
-    if isinstance(group, int):
-        return (group,)
-    children = group.children if isinstance(group, _SymmetricInputs) else group
-    return tuple(index for child in children for index in _input_positions(child))
+def content_argument_group(group: ArgumentGroup) -> ArgumentGroup:
+    """Use the existing preimage until the content hash switches to the chains."""
+    if isinstance(group, SymmetricGroup):
+        return frozenset(content_argument_group(child) for child in group.members)
+    if isinstance(group, tuple):
+        return tuple(content_argument_group(child) for child in group)
+    return group
 
 
 def _has_symmetric_group(group: InputSymmetry) -> bool:
@@ -295,12 +283,6 @@ def _pool_group(
         else None,
         hash_chain(NAME_CHAIN_HASH_LABEL, name_entry, tuple(names)),
     )
-
-
-def _require_complete_symmetry(chains: IdentityChains) -> None:
-    """Refuse to combine chains if a commutative ancestor lost input order."""
-    if chains.collapsed_input_symmetry:
-        raise ValueError("A commutative group dropped content-equal inputs (ITL-1590).")
 
 
 class IdentityChainsMixin(ABC):
@@ -478,9 +460,11 @@ class IdentityChainsMixin(ABC):
         upstreams = tuple(walk.visit(stream) for stream in inputs)
 
         # Symmetric groups use structural ordering. Occurrences keep repeats.
-        group, collapsed = encode_input_symmetry(inputs, self._identity_symmetry)
-        if group is None:
-            group = list[InputSymmetry](range(len(inputs)))
+        group = (
+            encode_input_symmetry(inputs, self._identity_symmetry(inputs))
+            if len(inputs) >= 2
+            else list[InputSymmetry](range(len(inputs)))
+        )
         from orcapod.hashing.semantic_hashing.semantic_hasher import (
             canonical_json,
             nested_hash,
@@ -512,8 +496,6 @@ class IdentityChainsMixin(ABC):
             frozenset(
                 name for upstream in upstreams for name in upstream.unbound_slots
             ),
-            collapsed_input_symmetry=collapsed
-            or any(upstream.collapsed_input_symmetry for upstream in upstreams),
         )
 
     def source_chain(self) -> ContentHash:
@@ -537,12 +519,7 @@ class IdentityChainsMixin(ABC):
             return chains.sources
 
     def name_chain(self) -> ContentHash:
-        """Return the chain of source-slot names.
-
-        Raises:
-            ValueError: If legacy symmetry needs an unavailable input digest,
-                such as for a Join over a cold polling source in step 1.
-        """
+        """Return the chain of source-slot names."""
         with self._identity_lock, _identity_read():
             return (
                 IdentityWalk(self._identity_hasher, include_sources=False)
@@ -555,12 +532,10 @@ class IdentityChainsMixin(ABC):
 
         Raises:
             UnboundSourceError: If any contributing source slot is unbound.
-            ValueError: If a commutative group dropped content-equal inputs.
         """
         with self._identity_lock, _identity_read():
             walk = IdentityWalk(self._identity_hasher, include_sources=True)
             chains = walk.visit(self)
-            _require_complete_symmetry(chains)
             if chains.sources is None:
                 names = ", ".join(repr(name) for name in sorted(chains.unbound_slots))
                 raise UnboundSourceError(
@@ -571,17 +546,10 @@ class IdentityChainsMixin(ABC):
             )
 
     def node_hash(self) -> ContentHash:
-        """Combine structure and slot names.
-
-        Raises:
-            ValueError: If a commutative group dropped content-equal inputs
-                (ITL-1590) or legacy symmetry needs an unavailable input digest,
-                such as for a Join over a cold polling source in step 1.
-        """
+        """Combine structure and slot names."""
         with self._identity_lock, _identity_read():
             walk = IdentityWalk(self._identity_hasher, include_sources=False)
             chains = walk.visit(self)
-            _require_complete_symmetry(chains)
             structure = chains.node_pipeline_hash or chains.pipeline_hash
             return self._identity_hash(
                 NODE_HASH_LABEL, (structure(walk.hasher), chains.names)

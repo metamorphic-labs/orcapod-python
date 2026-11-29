@@ -2,9 +2,8 @@ import asyncio
 import functools
 import itertools
 import json
-from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Sequence
-from typing import Any, ClassVar, get_args
+from collections.abc import Callable, Collection, Sequence
+from typing import Any, ClassVar
 
 import polars as pl
 import pyarrow as pa
@@ -47,7 +46,8 @@ from orcapod.protocols.core_protocols import (
     TagProtocol,
 )
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, ContentHash, DataType, Schema
+from orcapod.types import ColumnConfig, ContentHash, Schema
+from orcapod.types.argument_groups import SymmetricGroup, pipeline_order
 from orcapod.utils import arrow_utils, schema_utils
 
 # The row-number columns of the frames Polars joins (``_inner_join``); a tag, so a
@@ -73,29 +73,6 @@ _PENDING_MEMBERS = "\x00join-pending-members\x00"
 # which a row whose key holds a top-level null matches nothing (a null list, struct or
 # ``decimal256`` key too, which a single-key Polars join would match with another null).
 _COMMON_JOIN_KEY = "_common"
-
-
-def repeated_system_tag_suffixes(suffixes: Sequence[str]) -> frozenset[str]:
-    """Return the printed positional suffixes whose hash prefix occurs twice or more."""
-    prefixes = [suffix.rsplit(constants.FIELD_SEPARATOR, 1)[0] for suffix in suffixes]
-    counts = Counter(prefixes)
-    return frozenset(
-        constants.BLOCK_SEPARATOR + suffix
-        for suffix, prefix in zip(suffixes, prefixes, strict=True)
-        if counts[prefix] > 1
-    )
-
-
-def _system_tag_names_with_suffixes(
-    names: Collection[str], suffixes: Collection[str]
-) -> frozenset[str]:
-    """Select system-tag fields from operands whose printed hash suffix is shared."""
-    endings = tuple(suffixes)
-    return frozenset(
-        name
-        for name in names
-        if name.startswith(constants.SYSTEM_TAG_PREFIX) and name.endswith(endings)
-    )
 
 
 def _with_common_key(table: "pa.Table") -> "pa.Table":
@@ -374,13 +351,14 @@ class Join(NonZeroInputOperator):
             raise InputValidationError(f"Input streams are not compatible: {e}") from e
 
     def order_input_streams(self, *streams: StreamProtocol) -> list[StreamProtocol]:
-        # Canonically order by pipeline_hash for deterministic operation.
-        # pipeline_hash is structure-only, so streams with the same schema+topology
-        # get the same ordering regardless of data content.
-        return sorted(streams, key=lambda s: s.pipeline_hash().to_hex())
+        """Return the inputs in structural order, retaining every occurrence."""
+        return [
+            streams[index]
+            for index in pipeline_order([s.pipeline_hash() for s in streams])
+        ]
 
     def argument_symmetry(self, streams: Collection) -> ArgumentGroup:
-        return frozenset(streams)
+        return SymmetricGroup(tuple(streams))
 
     def output_schema(
         self,
@@ -594,30 +572,21 @@ class Join(NonZeroInputOperator):
         appending ::{pipeline_hash}:{canonical_position}. This method
         computes those output column names without performing the join.
         """
-        ordered_streams = self.order_input_streams(*streams)
-
-        system_tag_fields: dict[str, DataType] = {}
-        for idx, stream in enumerate(ordered_streams):
-            stream_tag_schema, _ = stream.output_schema(columns={"system_tags": True})
-            for col_name, col_type in stream_tag_schema.items():
-                if col_name.startswith(constants.SYSTEM_TAG_PREFIX):
-                    new_name = (
-                        f"{col_name}{constants.BLOCK_SEPARATOR}"
-                        f"{stream.pipeline_hash().to_hex()}:{idx}"
-                    )
-                    system_tag_fields[new_name] = col_type
-        nullable = arrow_utils.sorted_system_tag_nullability(
-            {
-                name: kind is type(None) or type(None) in get_args(kind)
-                for name, kind in system_tag_fields.items()
-            }
-        )
-        return Schema(
-            {
-                name: kind | None if nullable[name] else kind
-                for name, kind in system_tag_fields.items()
-            }
-        )
+        hashes = [stream.pipeline_hash() for stream in streams]
+        suffixes = self._compute_system_tag_suffixes(hashes)
+        fields = [
+            field.with_name(f"{field.name}{constants.BLOCK_SEPARATOR}{suffixes[index]}")
+            for index in pipeline_order(hashes)
+            for field in streams[index].arrow_schema()
+            if field.name.startswith(constants.SYSTEM_TAG_PREFIX)
+        ]
+        if not fields:
+            return Schema({})
+        declarations = arrow_utils.sort_system_tag_values(
+            pa.schema(fields).empty_table(), suffixes
+        ).schema
+        converter = self.data_context.type_converter
+        return Schema(converter.arrow_schema_to_python_schema(declarations))
 
     def static_process(self, *streams: StreamProtocol) -> StreamProtocol:
         """Join the streams on their shared tag columns.
@@ -635,12 +604,14 @@ class Join(NonZeroInputOperator):
 
         # Canonically order streams by pipeline_hash for deterministic
         # system tag column names regardless of input order (Join is commutative)
-        ordered_streams = self.order_input_streams(*streams)
+        hashes = [stream.pipeline_hash() for stream in streams]
+        suffixes = self._compute_system_tag_suffixes(hashes)
+        order = pipeline_order(hashes)
         # The output column order, and the check that no two inputs share a
         # data column (meta columns are dropped, so they never collide).
         tag_schema, data_schema = self._joined_user_schemas(*streams)
 
-        stream = ordered_streams[0]
+        stream = streams[order[0]]
 
         tag_keys, _ = [set(k) for k in stream.keys()]
         data_tags = set(stream_data_tags(stream))
@@ -654,10 +625,11 @@ class Join(NonZeroInputOperator):
         table = _with_common_key(table)
         table = arrow_utils.append_to_system_tags(
             table,
-            f"{stream.pipeline_hash().to_hex()}:0",
+            suffixes[order[0]],
         )
 
-        for idx, next_stream in enumerate(ordered_streams[1:], start=1):
+        for idx in order[1:]:
+            next_stream = streams[idx]
             next_tag_keys, _ = next_stream.keys()
             next_table = without_meta_columns(
                 next_stream.as_table(columns={"source": True, "system_tags": True}),
@@ -665,7 +637,7 @@ class Join(NonZeroInputOperator):
             )
             next_table = arrow_utils.append_to_system_tags(
                 next_table,
-                f"{next_stream.pipeline_hash().to_hex()}:{idx}",
+                suffixes[idx],
             )
             # trick to ensure that there will always be at least one shared key
             # this ensure that no overlap in keys lead to full caretesian product
@@ -739,7 +711,7 @@ class Join(NonZeroInputOperator):
             table = self._fold_source_column(table, name)
 
         # Sort system tag values for same-pipeline-hash streams to ensure commutativity
-        table = arrow_utils.sort_system_tag_values(table)
+        table = arrow_utils.sort_system_tag_values(table, suffixes)
 
         # Lay the columns out in the order ``output_schema`` defines (see
         # ``_joined_user_schemas``): tags, then data, then the hidden columns.
@@ -755,51 +727,10 @@ class Join(NonZeroInputOperator):
             + data_order
             + [col for col in table.column_names if col not in listed]
         )
-        return self._join_result_stream(
+        return ArrowTableStream(
             result_table,
-            streams,
             tag_columns=tuple(tag_order),
             data_tags=data_tag_names(tag_schema, data_schema),
-        )
-
-    def row_inferred_system_tags(
-        self, streams: Sequence[StreamProtocol], names: Collection[str]
-    ) -> frozenset[str]:
-        """Return the Join output columns whose row tags are built from values."""
-        suffixes = self._compute_system_tag_suffixes(
-            [stream.pipeline_hash() for stream in streams]
-        )
-        return _system_tag_names_with_suffixes(
-            names, repeated_system_tag_suffixes(suffixes)
-        )
-
-    def _join_result_stream(
-        self,
-        result_table: pa.Table,
-        streams: Sequence[StreamProtocol],
-        *,
-        tag_columns: Collection[str],
-        data_tags: Collection[str],
-    ) -> ArrowTableStream:
-        """Keep the table's fields and apply tied provenance inference to row reads."""
-        inferred = self.row_inferred_system_tags(streams, result_table.column_names)
-        if any(
-            field.name in inferred
-            and (
-                field.nullable
-                or field.metadata
-                or not pa.types.is_large_string(field.type)
-            )
-            for field in result_table.schema
-        ):
-            return _TiedJoinStream(
-                result_table,
-                tag_columns=tag_columns,
-                data_tags=data_tags,
-                inferred_system_tags=inferred,
-            )
-        return ArrowTableStream(
-            result_table, tag_columns=tag_columns, data_tags=data_tags
         )
 
     @staticmethod
@@ -923,11 +854,7 @@ class Join(NonZeroInputOperator):
         """
         hex_strings = [h.to_hex() for h in input_pipeline_hashes]
 
-        # Canonical order: sorted by full hex (same as order_input_streams).
-        # Use the original index as a tiebreaker so that inputs with
-        # identical pipeline hashes still receive distinct positions
-        # (matching Python's stable sort used by order_input_streams).
-        ranked = sorted(range(len(hex_strings)), key=lambda i: hex_strings[i])
+        ranked = pipeline_order(input_pipeline_hashes)
         canon_position = [0] * len(hex_strings)
         for canon_idx, orig_idx in enumerate(ranked):
             canon_position[orig_idx] = canon_idx
@@ -1001,7 +928,6 @@ class Join(NonZeroInputOperator):
         """
         n = len(inputs)
         if n == 2:
-            repeated_suffixes = repeated_system_tag_suffixes(suffixes)
             # Join in canonical order so the merged tag and data keys follow
             # the order ``output_schema`` defines, whatever the operand order.
             left_idx, right_idx = self._canonical_input_order(suffixes)
@@ -1013,9 +939,7 @@ class Join(NonZeroInputOperator):
                 rt: TagProtocol,
                 rp: DataProtocol,
             ) -> tuple[TagProtocol, DataProtocol]:
-                return self._merge_pair_rename(
-                    lt, lp, rt, rp, pair_suffixes, repeated_suffixes
-                )
+                return self._merge_pair_rename(lt, lp, rt, rp, pair_suffixes)
 
             await self._binary_streaming_join(
                 inputs[left_idx],
@@ -1083,7 +1007,6 @@ class Join(NonZeroInputOperator):
         # compared with every other input's as it arrives, whether or not any row
         # matches (the sync path compares the inputs' tables before it joins).
         first_rows: dict[int, tuple[TagProtocol, DataProtocol]] = {}
-        repeated_suffixes = repeated_system_tag_suffixes(suffixes)
 
         def declare(position: int, tag: TagProtocol, data: DataProtocol) -> None:
             for other, (other_tag, other_data) in sorted(first_rows.items()):
@@ -1106,7 +1029,6 @@ class Join(NonZeroInputOperator):
                         inputs[orig_idx],
                         ch.writer,
                         suffixes[orig_idx],
-                        repeated_suffixes,
                         functools.partial(declare, position),
                     )
                 )
@@ -1133,7 +1055,7 @@ class Join(NonZeroInputOperator):
                             self._merge_pair_passthrough,
                             final=is_last,
                             merged_so_far=merged_so_far,
-                            repeated_suffixes=repeated_suffixes,
+                            suffixes=suffixes if is_last else (),
                         ),
                     )
                 )
@@ -1327,7 +1249,6 @@ class Join(NonZeroInputOperator):
         ch_in: ReadableChannel[tuple[TagProtocol, DataProtocol]],
         ch_out: WritableChannel[tuple[TagProtocol, DataProtocol]],
         suffix: str,
-        repeated_suffixes: Collection[str],
         on_first_row: Callable[[TagProtocol, DataProtocol], None],
     ) -> None:
         """Read rows and rename system-tag keys by appending the per-input suffix.
@@ -1348,7 +1269,6 @@ class Join(NonZeroInputOperator):
                         Join._merge_tag_tables(tag, None),
                         arrow_utils.append_to_system_tags(system_tags, suffix),
                         tag.data_context_key,
-                        repeated_suffixes,
                     )
                 await ch_out.send((tag, pkt))
         finally:
@@ -1435,7 +1355,7 @@ class Join(NonZeroInputOperator):
         table: "pa.Table | None",
         system_tags: "pa.Table | None",
         data_context_key: str,
-        repeated_suffixes: Collection[str],
+        suffixes: Sequence[str] = (),
     ) -> TagProtocol:
         """Build a tag, sorting by value for tied system-tag paths."""
         if system_tags is None:
@@ -1443,27 +1363,8 @@ class Join(NonZeroInputOperator):
                 table if table is not None else {}, data_context=data_context_key
             )
 
-        names = system_tags.column_names
-        tied_names = _system_tag_names_with_suffixes(names, repeated_suffixes)
-        if tied_names:
-            from orcapod.contexts import resolve_context
-
-            converter = resolve_context(data_context_key).type_converter
-            tied = system_tags.select([name for name in names if name in tied_names])
-            values = Join._sort_merged_system_tags(
-                converter.arrow_table_to_python_dicts(tied)[0]
-            )
-            if len(tied_names) == len(names):
-                return Tag(
-                    table if table is not None else {},
-                    system_tags=values,
-                    data_context=data_context_key,
-                )
-            inferred = Tag({}, system_tags=values, data_context=data_context_key)
-            kept = system_tags.drop_columns(list(tied_names))
-            inferred_table = inferred._ensure_system_tags_table()  # pyright: ignore[reportPrivateUsage]  # use Tag's system-field inference
-            system_tags = arrow_utils.hstack_tables(kept, inferred_table).select(names)
-
+        if suffixes:
+            system_tags = arrow_utils.sort_system_tag_values(system_tags, suffixes)
         if table is not None:
             system_tags = arrow_utils.hstack_tables(table, system_tags)
         return Tag(system_tags, data_context=data_context_key)
@@ -1709,7 +1610,6 @@ class Join(NonZeroInputOperator):
         right_tag: TagProtocol,
         right_pkt: DataProtocol,
         suffixes: list[str],
-        repeated_suffixes: Collection[str],
     ) -> tuple[TagProtocol, DataProtocol]:
         """Merge a matched pair, renaming system tags with per-side suffixes.
 
@@ -1727,7 +1627,7 @@ class Join(NonZeroInputOperator):
             Join._merge_tag_tables(left_tag, right_tag),
             merged_sys,
             left_tag.data_context_key,
-            repeated_suffixes,
+            suffixes,
         )
         return merged_tag, Join._merge_data(left_tag, left_pkt, right_tag, right_pkt)
 
@@ -1738,7 +1638,7 @@ class Join(NonZeroInputOperator):
         right_tag: TagProtocol,
         right_pkt: DataProtocol,
         *,
-        repeated_suffixes: Collection[str],
+        suffixes: Sequence[str],
         final: bool = True,
         merged_so_far: set[str] | None = None,
     ) -> tuple[TagProtocol, DataProtocol]:
@@ -1760,7 +1660,7 @@ class Join(NonZeroInputOperator):
             Join._merge_tag_tables(left_tag, right_tag),
             merged_sys,
             left_tag.data_context_key,
-            repeated_suffixes,
+            suffixes,
         )
         return merged_tag, Join._merge_data(
             left_tag,
@@ -1770,64 +1670,6 @@ class Join(NonZeroInputOperator):
             final=final,
             merged_so_far=merged_so_far,
         )
-
-    @staticmethod
-    def _sort_merged_system_tags(merged_sys: dict) -> dict:
-        """Sort system tag values within same-provenance-path groups.
-
-        When two joined inputs share a pipeline_hash, their system tag
-        columns share a provenance path but occupy different canonical
-        positions.  Sorting the paired (source_id, record_id) values
-        across positions ensures commutativity — mirroring what
-        ``sort_system_tag_values`` does on Arrow tables in
-        ``static_process``.
-        """
-        sys_prefix = constants.SYSTEM_TAG_PREFIX
-        block_sep = constants.BLOCK_SEPARATOR
-        field_sep = constants.FIELD_SEPARATOR
-
-        # Parse keys → groups[provenance_path][position][field_type] = key
-        groups: dict[str, dict[str, dict[str, str]]] = {}
-        for key in merged_sys:
-            if not key.startswith(sys_prefix):
-                continue
-            base, sep, position = key.rpartition(field_sep)
-            if not sep or not position.isdigit():
-                continue
-            after_prefix = base[len(sys_prefix) :]
-            field_type, bsep, prov_path = after_prefix.partition(block_sep)
-            if not bsep:
-                continue
-            groups.setdefault(prov_path, {}).setdefault(position, {})[field_type] = key
-
-        sid_field = constants.SYSTEM_TAG_SOURCE_ID_PREFIX[len(sys_prefix) :]
-        rid_field = constants.SYSTEM_TAG_RECORD_ID_PREFIX[len(sys_prefix) :]
-
-        for _prov_path, positions in groups.items():
-            if len(positions) <= 1:
-                continue
-
-            sorted_pos_keys = sorted(positions.keys(), key=int)
-
-            # Collect (sort_key, {field_type: value}) per position
-            entries: list[tuple[tuple, dict[str, object]]] = []
-            for pos in sorted_pos_keys:
-                fmap = positions[pos]
-                sid_val = merged_sys.get(fmap.get(sid_field, ""))
-                rid_val = merged_sys.get(fmap.get(rid_field, ""))
-                vals = {ft: merged_sys[k] for ft, k in fmap.items()}
-                entries.append(((sid_val or "", rid_val or b""), vals))
-
-            entries.sort(key=lambda e: e[0])
-
-            # Write sorted values back to the original position keys
-            for pos, (_, sorted_vals) in zip(sorted_pos_keys, entries):
-                fmap = positions[pos]
-                for field_type, key in fmap.items():
-                    if field_type in sorted_vals:
-                        merged_sys[key] = sorted_vals[field_type]
-
-        return merged_sys
 
     def rows_dropped_text(
         self,
@@ -1847,23 +1689,3 @@ class Join(NonZeroInputOperator):
 
     def __repr__(self) -> str:
         return "Join()"
-
-
-class _TiedJoinStream(ArrowTableStream):
-    """A Join table whose tied system-tag fields are inferred on row reads."""
-
-    def __init__(
-        self,
-        table: pa.Table,
-        *,
-        tag_columns: Collection[str],
-        data_tags: Collection[str],
-        inferred_system_tags: frozenset[str],
-    ) -> None:
-        super().__init__(table, tag_columns=tag_columns, data_tags=data_tags)
-        self._inferred_system_tags = inferred_system_tags
-
-    def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:
-        return Tag.rows_of(
-            table, self.data_context, infer_system_tags=self._inferred_system_tags
-        )

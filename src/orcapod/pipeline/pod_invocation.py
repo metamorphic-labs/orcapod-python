@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 from orcapod.contexts import resolve_context
 from orcapod.core.base import ContentIdentifiableBase, PipelineElementBase
 from orcapod.core.identity_chains import (
+    content_argument_group,
+    structural_argument_group,
     IdentityChainsMixin,
     require_builtin_operator_identity,
 )
@@ -111,11 +113,21 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         """
         if isinstance(self, OperatorInvocation):
             require_builtin_operator_identity(self._pod)
-        return (self._pod, self._pod.argument_symmetry(self._input_streams))
+        return (
+            self._pod,
+            content_argument_group(self._pod.argument_symmetry(self._input_streams)),
+        )
 
     def pipeline_identity_structure(self) -> Any:
-        """Return same as ``identity_structure()``."""
-        return self.identity_structure()
+        """Return the pod and its complete structural argument group."""
+        if isinstance(self, OperatorInvocation):
+            require_builtin_operator_identity(self._pod)
+        return (
+            self._pod,
+            structural_argument_group(
+                self._input_streams, self._pod.argument_symmetry(self._input_streams)
+            ),
+        )
 
 
 class FunctionInvocation(PodInvocation):

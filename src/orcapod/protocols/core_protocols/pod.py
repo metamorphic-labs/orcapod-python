@@ -7,10 +7,11 @@ from orcapod.protocols.core_protocols.streams import StreamProtocol
 from orcapod.protocols.core_protocols.traceable import TraceableProtocol
 from orcapod.types import ColumnConfig, Schema
 
-# Core recursive types
-ArgumentGroup: TypeAlias = "SymmetricGroup | OrderedGroup | StreamProtocol"
+from orcapod.types.argument_groups import SymmetricGroup
 
-SymmetricGroup: TypeAlias = frozenset[ArgumentGroup]  # Order-independent
+# Core recursive types
+ArgumentGroup: TypeAlias = "SymmetricGroup[ArgumentGroup] | frozenset[ArgumentGroup] | OrderedGroup | StreamProtocol"
+
 OrderedGroup: TypeAlias = tuple[ArgumentGroup, ...]  # Order-dependent
 
 
@@ -70,19 +71,19 @@ class PodProtocol(TraceableProtocol, Protocol):
         Describe symmetry/ordering constraints on input arguments.
 
         Returns a structure encoding which arguments can be reordered:
-        - SymmetricGroup (frozenset): Arguments commute (order doesn't matter)
+        - SymmetricGroup: Arguments commute (order doesn't matter)
         - OrderedGroup (tuple): Arguments have fixed positions
         - Nesting expresses partial symmetry
 
         Examples:
             Full symmetry (Join):
-                return frozenset([a, b, c])
+                return SymmetricGroup((a, b, c))
 
             No symmetry (Concatenate):
                 return (a, b, c)
 
             Partial symmetry:
-                return (frozenset([a, b]), c)
+                return (SymmetricGroup((a, b)), c)
                 # a,b are interchangeable, c has fixed position
         """
         ...

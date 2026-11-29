@@ -46,7 +46,7 @@ def test_every_multi_input_operator_is_classified() -> None:
         ):
             continue
         # Placeholders stand for two different streams: only the kind of the
-        # returned group (tuple: ordered, frozenset: commutative) is read.
+        # returned group (tuple: ordered, SymmetricGroup: commutative) is read.
         two_inputs: Any = ("a", "b")
         symmetry = cls().argument_symmetry(two_inputs)
         (ordered if isinstance(symmetry, tuple) else commutative).add(name)
