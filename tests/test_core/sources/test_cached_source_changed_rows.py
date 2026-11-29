@@ -278,6 +278,15 @@ def test_a_changed_value_is_refused_in_the_job_that_cached_it(
 def test_unchanged_cache_io_matches_main_except_conflict_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Pin the database calls for each phase with unchanged source rows.
+
+    Initial ingestion makes two full reads, two schema checks, three refreshes,
+    one append, and one flush. Warm freshness and reads make zero calls. A
+    reopened cache's preview and freshness check each make one projected read,
+    one schema check, and one refresh. Reading the reopened cache makes one
+    full read, one projected read, three schema checks, two refreshes, one
+    append, and one flush. Each phase makes zero calls of any unlisted kind.
+    """
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     db = InMemoryArrowDatabase()
@@ -301,6 +310,15 @@ def test_unchanged_cache_io_matches_main_except_conflict_validation(
         refresh: int = 0,
         writes: int = 0,
     ) -> None:
+        """Assert one phase's exact I/O counts and reset every spy for the next.
+
+        Args:
+            full: Expected full reads.
+            projected: Expected projected reads.
+            schema: Expected schema checks.
+            refresh: Expected table refreshes.
+            writes: Expected calls each to `add_records` and `flush`.
+        """
         assert tuple(spies[name].call_count for name in methods) == (
             full,
             projected,
@@ -337,6 +355,12 @@ def test_unchanged_cache_io_matches_main_except_conflict_validation(
 def test_warm_refusal_preserves_the_held_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Verify that refusing changed rows preserves the same held stream object.
+
+    The refusal happens before any append or flush. It preserves the source
+    bindings and freshness timestamps, and leaves the stored rows and metadata
+    intact.
+    """
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     db = InMemoryArrowDatabase()
