@@ -1063,6 +1063,10 @@ cached source presents it, and it is part of no record id, source-info token or 
 delivered again keeps its first write time. Nothing selects rows by it
 today.
 
+The cache database must support the `__recorded_at` timestamp type (`timestamp[us, tz=UTC]`).
+SQLite lacks this support, so constructing a cached source with a SQLite cache raises
+`UnstorableColumnError` (ITL-1766).
+
 ### `DerivedSource`
 
 A `DerivedSource` is a source whose rows come from something Orcapod already has: another

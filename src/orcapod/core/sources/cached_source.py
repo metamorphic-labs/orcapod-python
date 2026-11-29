@@ -186,6 +186,8 @@ class CachedSource(RootSource):
 
         Raises:
             ValueError: If ``source`` is restricted (a condition or a limit).
+            UnstorableColumnError: If ``cache_database`` cannot store the cache's
+                own columns, as with ``__recorded_at`` on SQLite (ITL-1766).
         """
         from orcapod.pipeline.restrictions import refuse_restricted_cache_input
 
