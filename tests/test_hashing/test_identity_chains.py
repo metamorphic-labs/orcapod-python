@@ -14,6 +14,7 @@ import pytest
 from typing_extensions import override
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod.core.base import content_equality
 from orcapod.core.identity_chains import (
     NAME_CHAIN_HASH_LABEL,
     NODE_HASH_LABEL,
@@ -777,9 +778,11 @@ def collapsed_nested_pair(
             )
     job.bind(dict.fromkeys("abcd", source))
     a, b, c, d = (cast("StreamProtocol", job.nodes_by_label[name]) for name in "abcd")
-    assert a == b == c == d
-    symmetry = ReversedPairJoin().argument_symmetry((a, b, c, d))
-    assert isinstance(symmetry, frozenset) and len(symmetry) == 1
+    assert len({a, b, c, d}) == 4
+    with content_equality():
+        assert a == b == c == d
+        symmetry = ReversedPairJoin().argument_symmetry((a, b, c, d))
+        assert isinstance(symmetry, frozenset) and len(symmetry) == 1
     return ReversedPairJoin()(a, b, c, d), ReversedPairJoin()(d, c, b, a)
 
 
