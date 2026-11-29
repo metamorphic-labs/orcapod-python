@@ -903,7 +903,7 @@ Every source gets one block, in source-name order, and the steps are listed from
 upward. A join's unmatched rows are listed too (`rows without a match in 'probes' are
 dropped (Join)`), as are `SemiJoin`, `MergeJoin`, `Rejoin`, `DropNulls`,
 `PolarsFilter` (not recommended: see [PolarsFilter](#polarsfilter)),
-`Batch(drop_partial_batch=True)` and `Pick` or `Index` when a miss drops the row. A derived or
+`Batch(drop_partial_batch=True)` and `Pick` or `Index` with `fail_on_miss=False`. A derived or
 cached source cannot say what it reads (it reads rows stored earlier): its block says "not
 known for this source kind". The result is an `Explanation` (`orcapod.types`), plain data
 whose `text()` is what it prints. The preview of a `Filter` directly over a source shows the
@@ -1182,9 +1182,32 @@ plain: a constant tag is never a data value.
 `Index(column, i)` extracts one element from a list-typed data column (for example, a column
 produced by `Batch` or `GroupBy`). See the [API reference](../api/operators.md).
 
-With `out=None` the extracted value replaces the column in place; with `out="name"` it is added
-as a new column and the original is kept. A row whose list is too short, or whose dict lacks the
-key, is skipped (or raises `RuntimeError` with `fail_on_miss=True`).
+With `out=None` the extracted value replaces the column in place. With `out="name"` it is added
+as a new column and the original is kept. By default, a missing dict key or an out-of-bounds
+list index raises `InputValidationError` naming the operator, column and key or index. Set
+`fail_on_miss=False` to drop such rows. `stream.pick(...)` and `stream.index(...)` follow the
+same rule. Explicit dropping gives the operator a distinct identity.
+
+```python
+from orcapod.sources import DictSource
+
+readings = DictSource(
+    [
+        {"sensor": "a", "run": 1, "meta": {"level": 10}, "samples": [1, 2]},
+        {"sensor": "b", "run": 1, "meta": {"level": 20}, "samples": [3]},
+        {"sensor": "c", "run": 1, "meta": {"other": 30}, "samples": [4, 5]},
+    ],
+    tag_columns=["sensor", "run"],
+    tag_only_columns=True,
+    data_schema={"sensor": str, "run": int, "meta": dict[str, int], "samples": list[int]},
+)
+levels = readings.pick("meta", "level", out="level", fail_on_miss=False)
+seconds = readings.index("samples", 1, out="second", fail_on_miss=False)
+print(sorted((tag["sensor"], data["level"]) for tag, data in levels.iter_data()))
+# [('a', 10), ('b', 20)]
+print(sorted((tag["sensor"], data["second"]) for tag, data in seconds.iter_data()))
+# [('a', 2), ('c', 5)]
+```
 
 Every other column keeps its input Arrow type, and the extracted column takes the input's
 element or value Arrow type (a `list<int8>` column yields `int8`), both normalized to their
@@ -1203,7 +1226,8 @@ release may change it, and with it the content and pipeline hashes, stored paths
 ids of its results and of every step downstream of it. A pipeline that contains one keeps its
 hashes across releases only until such a change: after it, those steps compute their results
 again instead of reusing them. Nothing stored is lost or wrong; the earlier rows stay where
-they are.
+they are. A provisional operator's behaviour and arguments may change in a later version,
+not only its identity and hashes.
 
 The provisional operators are listed in one place:
 
@@ -1217,13 +1241,13 @@ print(sorted(PROVISIONAL_OPERATORS))
 They are the operators whose identity choice is not yet obvious and solid (developer,
 November 19, 2026). Each name maps to the issue that decides its identity or output:
 
-| Operator | What is still open |
+| Operator | Why it is provisional |
 |---|---|
 | `GroupBy`, `Batch` | their output for a data-tag and its data column (ITL-1017) |
 | `MergeJoin` | its rules for data-tags (ITL-1018); it became ordered in this release |
 | `MapTags` | its rename rules for data-tags (ITL-1018) |
 | `MapColumns` | its behaviour with data-tags (ITL-1022) |
-| `Pick`, `Index` | the policy for a miss, which changes the output (ITL-439) |
+| `Pick`, `Index` | their miss policy changed in this release (ITL-439) |
 | `PolarsFilter` (not recommended: see [PolarsFilter](#polarsfilter)) | whether the order of its predicates belongs to its identity (ITL-1247) |
 | `TagBy`, `AddTags` | days old, their identities just changed: the review of the tag operators (ITL-1290) |
 | `Filter` | new: a row filter over a condition, provisional until its first use has shown what the canonical form of a condition must hold; its spelling and literal rule await the developer's decision (ITL-1374) |
