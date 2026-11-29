@@ -27,9 +27,8 @@ the rows so it can encode and order the payload once per column. Rows without
 tokens stay aligned with rows that carry them. A custom table writer still
 validates function output through the supplied writer.
 An explicit Arrow schema override compares its retained fields in the user
-class's declared order after coercing them to their target Arrow types. A
-list-view override carries the Arrow values into the view at their stored
-precision.
+class's declared order after coercing them to their target Arrow types. Nested list-view and map overrides retain stored temporal
+precision when the Arrow builder rebuilds the projection.
 Columns omitted by an Arrow schema override are skipped during checked-set
 writes, including when the override has no fields.
 Explicit native writes reuse converters by Python type, even when Arrow
@@ -37,6 +36,5 @@ schema metadata changes between writes.
 Sets of other logical types keep their native sort. For user-defined scalar
 storage, one Arrow pass per table column rejects NaNs and duplicate stored
 values. The same ordering rules apply to classes rebuilt from metadata.
-Directly constructed set codecs validate even without a set registry entry.
 The conversion boundary supplies the column name. Rebuilding sets of user
 classes can change affected row hashes.

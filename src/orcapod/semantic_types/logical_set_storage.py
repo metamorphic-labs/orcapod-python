@@ -16,10 +16,7 @@ import pyarrow.compute as pc
 from orcapod.errors import LogicalSetCanonicalOrderError
 
 if TYPE_CHECKING:
-    from orcapod.logical_types.protocols import (
-        LogicalTypeProtocol,
-        TypeConverterProtocol,
-    )
+    from orcapod.logical_types.protocols import TypeConverterProtocol
 
     _ListArray = (
         pa.ListArray[Any]
@@ -561,18 +558,13 @@ def storage_plan(
     fallback: Callable[[Any], _Encode],
     *,
     canonical: bool = False,
-    set_codec: LogicalTypeProtocol | None = None,
 ) -> _StoragePlan:
     """Resolve the operations for a column containing sets of logical types."""
     from orcapod.logical_types.list_logical_type_factory import ListLogicalType
     from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
     from orcapod.semantic_types.universal_converter import _none_not_admitted
 
-    logical_type = (
-        set_codec
-        if set_codec is not None
-        else converter.get_logical_type_for_python_type(annotation)
-    )
+    logical_type = converter.get_logical_type_for_python_type(annotation)
     origin = get_origin(annotation)
     args = get_args(annotation)
 

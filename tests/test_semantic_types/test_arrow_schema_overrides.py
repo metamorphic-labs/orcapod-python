@@ -59,6 +59,74 @@ def test_reordered_set_list_view_preserves_nanosecond_storage(
 
 
 @dataclass(frozen=True)
+class ListTicks:
+    order: int
+    ticks: list[int] = field(hash=False)
+
+
+@dataclass(frozen=True)
+class MapTicks:
+    order: int
+    ticks: dict[str, int] = field(hash=False)
+
+
+@pytest.mark.parametrize("precomputed", [False, True])
+@pytest.mark.parametrize("outer", [pa.list_, pa.list_view, pa.large_list_view])
+@pytest.mark.parametrize("inner", ["list-view", "large-list-view", "map"])
+def test_nested_set_projection_preserves_nanosecond_storage(
+    precomputed: bool, outer: Callable[[pa.DataType], pa.DataType], inner: str
+) -> None:
+    """Both public writers preserve the raw ticks that distinguish two members."""
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    tick_type = pa.time64("ns")
+    if inner == "map":
+        python_schema = {"data": set[MapTicks]}
+        rows = [{"data": {MapTicks(1, {"t": 456}), MapTicks(1, {"t": 123})}}]
+        nested = pa.map_(pa.string(), tick_type)
+    else:
+        python_schema = {"data": set[ListTicks]}
+        rows = [{"data": {ListTicks(1, [456]), ListTicks(1, [123])}}]
+        nested = (
+            pa.list_view(tick_type)
+            if inner == "list-view"
+            else pa.large_list_view(tick_type)
+        )
+    converter.ensure_types_registered_for_schemas(Schema(python_schema))
+    target = pa.schema(
+        [("data", outer(pa.struct([("order", pa.int64()), ("ticks", nested)])))]
+    )
+    if precomputed:
+        table = SemanticSchemaConverter(
+            converter, python_schema
+        ).python_dicts_to_arrow_table(rows, target)
+    else:
+        table = converter.python_dicts_to_arrow_table(rows, python_schema, target)
+    column = table["data"].combine_chunks()
+    assert isinstance(column, (pa.ListArray, pa.ListViewArray, pa.LargeListViewArray))
+    points = column.values
+    assert isinstance(points, pa.StructArray)
+    ticks = points.field("ticks")
+    if isinstance(ticks, pa.MapArray):
+        values = ticks.items
+    else:
+        assert isinstance(ticks, (pa.ListViewArray, pa.LargeListViewArray))
+        values = ticks.values
+    assert values.cast(pa.int64()).to_pylist() == [123, 456]
+
+
+def test_precomputed_native_empty_override_uses_default_schema() -> None:
+    """A native-only empty Arrow override falls back to the inferred schema."""
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    writer = SemanticSchemaConverter(converter, {"n": int})
+    table = writer.python_dicts_to_arrow_table([{"n": 7}], pa.schema([]))
+    assert table.schema == writer.arrow_schema
+    assert table.num_rows == 1
+    assert table.to_pylist() == [{"n": 7}]
+
+
+@dataclass(frozen=True)
 class Reading:
     """The time component can survive an explicit timestamp override."""
 
@@ -123,6 +191,10 @@ def _override_cases() -> Iterator[Any]:
         ),
         *((pa.time32(unit), time(11), time(12)) for unit in ("s", "ms")),
         *((pa.time64(unit), time(11), time(12)) for unit in ("us", "ns")),
+        (pa.time64("ns"), 123, 456),
+        (pa.list_view(pa.time64("ns")), [123], [456]),
+        (pa.large_list_view(pa.time64("ns")), [123], [456]),
+        (pa.map_(pa.string(), pa.time64("ns")), [("t", 123)], [("t", 456)]),
         *(
             (pa.duration(unit), timedelta(seconds=11), timedelta(seconds=12))
             for unit in ("s", "ms", "us", "ns")

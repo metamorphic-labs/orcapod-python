@@ -33,7 +33,6 @@ from upath import UPath
 import orcapod as op
 from orcapod.contexts import create_registry, get_default_context
 from orcapod.errors import CanonicalOrderError, RowFailuresWarning
-from orcapod.logical_types import ListLogicalType
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.identifier import version_metadata
 from orcapod.logical_types.protocols import TypeConverterProtocol
@@ -143,30 +142,6 @@ def registered_types(monkeypatch: pytest.MonkeyPatch) -> None:
     converter.register_logical_type(LogicalReading())
     converter.register_logical_type(LogicalWord())
     monkeypatch.setattr(get_default_context(), "type_converter", converter)
-
-
-def test_unregistered_set_codec_checks_duplicate_scalar_storage() -> None:
-    """A directly constructed codec validates its set without a registry binding."""
-    word_type = LogicalWord()
-
-    class ElementConverter:
-        def get_logical_type_for_python_type(
-            self, annotation: Any
-        ) -> LogicalWord | None:
-            return word_type if annotation is Word else None
-
-        def python_to_storage(self, value: Any, annotation: Any) -> Any:
-            if annotation is Word:
-                return word_type.python_to_storage(value)
-            return sorted(word_type.python_to_storage(item) for item in value)
-
-    converter = cast(TypeConverterProtocol, cast(object, ElementConverter()))
-    codec = ListLogicalType(word_type, is_set=True)
-    values = codec.python_to_storage({Word("Z"), Word("a")}, converter)
-    assert isinstance(values, pa.Array)
-    assert values.to_pylist() == ["a", "z"]
-    with pytest.raises(CanonicalOrderError, match="duplicate"):
-        codec.python_to_storage({Word("A"), Word("a")}, converter)
 
 
 @dataclasses.dataclass(frozen=True)

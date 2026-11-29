@@ -170,12 +170,13 @@ class SemanticSchemaConverter:
                 when the caller needs to enforce specific field types or nullable
                 flags that differ from what was inferred at construction time.
         """
-        schema = self.arrow_schema if arrow_schema is None else arrow_schema
         if not self._checked_columns:
             return pa.Table.from_pylist(
-                self.python_dicts_to_struct_dicts(data), schema=schema
+                self.python_dicts_to_struct_dicts(data),
+                schema=arrow_schema or self.arrow_schema,
             )
 
+        schema = self.arrow_schema if arrow_schema is None else arrow_schema
         checked_columns = (
             self._checked_columns
             if schema is self.arrow_schema
