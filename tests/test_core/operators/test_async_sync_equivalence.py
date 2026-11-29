@@ -1096,23 +1096,25 @@ def _join_batch_table(join: Join, inputs: Sequence[StreamProtocol]) -> pa.Table:
 
 
 @pytest.mark.parametrize("arity", [2, 3, 4])
-@pytest.mark.parametrize("fold", ["none", "batch", "group"])
-def test_tied_join_bundles_agree_across_modes(arity: int, fold: str) -> None:
+@pytest.mark.parametrize("shape", ["source", "diamond", "batch", "group"])
+def test_tied_join_bundles_agree_across_modes(arity: int, shape: str) -> None:
     """Every permutation emits the same intact joined or folded provenance bundles."""
 
     def source(name: str) -> ArrowTableSource:
         keys = [2, 1] if name in ("b", "z", "v") else [1, 2]
         return _source({"k": pa.array(keys)}, ("k",), name, with_data_tags=True)
 
-    shared = source("0")
-    branches: list[StreamProtocol] = [
-        Join()(shared, source(low), source(high))
-        for low, high in (("a", "z"), ("b", "w"), ("c", "v"), ("d", "u"))[:arity]
-    ]
-    if fold == "batch":
-        branches = [Batch(batch_size=1)(branch) for branch in branches]
-    elif fold == "group":
-        branches = [GroupBy(["k"])(branch) for branch in branches]
+    pairs = (("a", "z"), ("b", "w"), ("c", "v"), ("d", "u"))[:arity]
+    branches: list[StreamProtocol]
+    if shape == "source":
+        branches = [source(low) for low, _ in pairs]
+    else:
+        shared = source("0")
+        branches = [Join()(shared, source(low), source(high)) for low, high in pairs]
+        if shape == "batch":
+            branches = [Batch(batch_size=1)(branch) for branch in branches]
+        elif shape == "group":
+            branches = [GroupBy(["k"])(branch) for branch in branches]
 
     hashes = {branch.pipeline_hash() for branch in branches}
     assert len(hashes) == 1
@@ -1181,7 +1183,8 @@ def test_tied_join_bundles_agree_across_modes(arity: int, fold: str) -> None:
 
 
 @pytest.mark.parametrize("arity", [2, 3, 4])
-def test_tied_join_keeps_nullable_record_id_declarations(arity: int) -> None:
+@pytest.mark.parametrize("mode", ["run", "execute", "channel"])
+def test_tied_join_keeps_nullable_record_id_declarations(arity: int, mode: str) -> None:
     """Table iteration, batches, and direct LOG writes keep the output declaration."""
     originals = [
         _source({"k": pa.array([1, 2])}, ("k",), name, with_data_tags=True)
@@ -1234,7 +1237,26 @@ def test_tied_join_keeps_nullable_record_id_declarations(arity: int) -> None:
         node = OperatorJobNode(
             join, ordered, pipeline_database=store, cache_mode=CacheMode.LOG
         )
-        node.run()
+
+        async def run_channel() -> list[Row]:
+            channels = [Channel[Row](buffer_size=8) for _ in ordered]
+            output = Channel[Row](buffer_size=8)
+            for operand, channel in zip(ordered, channels, strict=True):
+                for row in operand.iter_data():
+                    await channel.writer.send(row)
+                await channel.writer.close()
+            await node.async_execute(
+                [channel.reader for channel in channels], output.writer
+            )
+            return await output.reader.collect()
+
+        if mode == "run":
+            _ = node.run()
+            rows = list(node.iter_data())
+        elif mode == "execute":
+            rows = list(node.execute(*ordered).iter_data())
+        else:
+            rows = asyncio.run(run_channel())
         store.flush()
         (path,) = store.list_table_paths()
         stored = store.get_all_records(path, record_id_column="_record_hash")
@@ -1242,16 +1264,19 @@ def test_tied_join_keeps_nullable_record_id_declarations(arity: int) -> None:
         assert stored.select(records).schema.equals(
             table.select(records).schema, check_metadata=True
         )
-        assert stored[ENTRY_ID_COL].to_pylist() == [
+        assert sorted(stored[ENTRY_ID_COL].to_pylist()) == sorted(
             entry_id(get_default_arrow_hasher(), tag, data).to_prefixed_digest()
-            for tag, data in node.iter_data()
-        ]
+            for tag, data in rows
+        )
 
 
-def test_tied_join_orders_raw_and_sourced_layouts() -> None:
+@pytest.mark.parametrize("empty", [False, True])
+def test_tied_join_orders_raw_and_sourced_layouts(empty: bool) -> None:
     """A raw operand naturally has the empty provenance bundle."""
     table = pa.table({"k": [1]})
-    raw = ArrowTableStream(table, tag_columns=["k"], data_tags=["k"])
+    raw = ArrowTableStream(
+        table.slice(0, 0) if empty else table, tag_columns=["k"], data_tags=["k"]
+    )
     a, z = [
         ArrowTableSource(table, tag_columns=["k"], source_id=name)
         for name in ("a", "z")
