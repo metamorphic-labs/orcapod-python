@@ -490,7 +490,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     # class this process has not registered yet (ITL-1138).
                     node._keep_saved(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
                         pipeline_hash=descriptor.get("pipeline_hash"),
-                        content_hash=descriptor.get("content_hash"),
                         saved_types={"tag": saved_tag, "data": saved_data},
                         nullable=saved_nullable,
                     )

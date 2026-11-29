@@ -587,7 +587,6 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         # A slot rebuilt from a saved job keeps the saved hashes (ITL-1138); see
         # ``_keep_saved``.
         self._saved_pipeline_hash: ContentHash | None = None
-        self._saved_content_hash: ContentHash | None = None
         # The saved Arrow type texts of an unresolved loaded slot (a column's class not
         # registered yet): while set, the one source of truth for the slot's column
         # types, from which ``_resolve`` derives the Arrow pair and the Python types
@@ -608,15 +607,13 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         self,
         *,
         pipeline_hash: str | None,
-        content_hash: str | None,
         saved_types: Mapping[str, Mapping[str, str]],
         nullable: Mapping[str, Collection[str]],
     ) -> None:
         """Keep what a saved job recorded for this slot (ITL-1138, ITL-640).
 
-        The slot returns the saved pipeline hash, and the saved content hash while no
-        source is bound, as loaded function and operator nodes return theirs, so its
-        stored address does not depend on what the loading process had registered.
+        The slot returns the saved pipeline hash so its structure does not depend on
+        what the loading process had registered.
 
         A slot whose saved types the load could not read whole (a user class nothing
         in this process has registered yet) is unresolved: its saved Arrow type texts
@@ -625,14 +622,11 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
 
         Args:
             pipeline_hash: The saved pipeline hash text, or ``None`` if not saved.
-            content_hash: The saved content hash text, or ``None`` if not saved.
             saved_types: The saved type texts, ``{"tag": {...}, "data": {...}}``.
             nullable: The saved nullable column names per role.
         """
         if pipeline_hash is not None:
             self._saved_pipeline_hash = ContentHash.from_string(pipeline_hash)
-        if content_hash is not None:
-            self._saved_content_hash = ContentHash.from_string(content_hash)
         if self._given_arrow_schemas is None or self._pending_columns():
             # One state: the texts hold the types, and the Arrow pair and the Python
             # types are both derived from them by ``_resolve``, together.
@@ -650,14 +644,12 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         ``from_slot``, ``as_node``, ...), so no copy drops a piece: the given Arrow
         schemas, the saved Arrow type texts of an unresolved slot (ITL-640) and the
         saved pipeline hash, which does not depend on the slot's name, are always
-        kept. The label and saved content hash are kept when this slot has *other*'s
-        name.
+        kept. The label is kept when this slot has *other*'s name.
         """
         self._saved_pipeline_hash = other._saved_pipeline_hash
         self._given_arrow_schemas = other._given_arrow_schemas
         if self._name == other._name:
             self._label = other._label
-            self._saved_content_hash = other._saved_content_hash
         self._saved_arrow_texts = other._saved_arrow_texts
 
     def _pending_columns(self) -> dict[str, str]:
