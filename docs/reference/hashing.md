@@ -157,6 +157,10 @@ renaming a label moves every hash it feeds, and with it the paths and keys built
 
 ### Default source ids and row identifiers
 
+!!! warning "Provisional"
+    The [`tags_as_data` argument](../concepts/sources.md#provisional-sources) may
+    change or be removed in a later version.
+
 A source id is the source's name (rule 7), and every source id is `<kind>_v<N>:<name>`
 (developer, November 23, 2026, ITL-1425). The kind part, `<kind>_v<N>`, is the class's
 `SOURCE_KIND` (also its config type key: one vocabulary) and its `SOURCE_VERSION`, the

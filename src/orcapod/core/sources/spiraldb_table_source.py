@@ -60,6 +60,7 @@ from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.source_ids import joined_location, location_source_name
 from orcapod.core.sources.derived_source import validate_tags_as_data
+from orcapod.core.sources.provisional import warn_provisional_tags_as_data
 from orcapod.core.sources.stream_builder import (
     require_custom_system_tags,
     require_supported_nullable_types,
@@ -274,7 +275,9 @@ class SpiralDBTableSource(RootSource):
             a data-tag: also a data column of the same name (ITL-1023).
         tags_as_data: Maps a key column that is a tag column of this source to the
             name of a data column that receives a copy of it, as in
-            ``DerivedSource``. ``None`` (default) or an empty mapping copies nothing.
+            ``DerivedSource``. This argument is provisional and may change or be
+            removed in a later version. ``None`` (default) or an empty mapping
+            copies nothing.
 
     Raises:
         ValueError: If the table is not found, has no key schema, a tag column or a
@@ -365,6 +368,8 @@ class SpiralDBTableSource(RootSource):
         self._batch_rows = batch_rows
         self._given_asof = asof
         self._tags_as_data: dict[str, str] = dict(tags_as_data) if tags_as_data else {}
+        if self._tags_as_data:
+            warn_provisional_tags_as_data()
         location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
 
         try:

@@ -806,6 +806,11 @@ columns, copied as each batch is read (so the source still reads no rows when bu
 name; you name the copy, which comes after the table's data columns, with the key column's
 type, never null:
 
+!!! warning "Provisional"
+    `tags_as_data` may change or be removed in a later version. When in doubt, start
+    with a data-tag at the source, or start with data and promote it to a data-tag
+    if needed. How to promote a plain tag to a data-tag is still being designed.
+
 <!-- docs-test: skip -->
 ```python
 spikes = SpiralDBTableSource(
@@ -908,7 +913,8 @@ reads it through its data role, under the same name (see
 never receives it. When a plain tag's value is also needed as data (a session's start time
 identifies the session, and it is also what you subtract to get an elapsed time), or you want
 the value as a data column under another name, pass `tags_as_data` to get a source that keeps
-the tag and also offers its value as a data column under a name you choose:
+the tag and also offers its value as a data column under a name you choose.
+See the [provisional status of `tags_as_data`](#provisional-sources).
 
 ```python
 from datetime import datetime, timezone
@@ -1021,6 +1027,15 @@ Building one, directly, through `node.as_source()` on a function or operator nod
 saved config or by loading a saved job, issues `orcapod.errors.ProvisionalHashWarning` once
 per source kind per process; filter its class to silence it, as for
 [provisional operators](operators.md#provisional-operators).
+
+!!! warning "Provisional"
+    `tags_as_data` may change or be removed in a later version. When in doubt, start
+    with a data-tag at the source, or start with data and promote it to a data-tag
+    if needed. How to promote a plain tag to a data-tag is still being designed.
+
+    A non-empty mapping warns once per process across `DerivedSource`,
+    `node.as_source()` and `SpiralDBTableSource`. This warning covers the argument
+    itself and is separate from the warning about `DerivedSource` identity.
 
 ## What a source does at a run
 

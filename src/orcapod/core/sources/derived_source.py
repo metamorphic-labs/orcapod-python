@@ -15,7 +15,10 @@ from orcapod.core.data_tags import (
 from typing_extensions import override
 
 from orcapod.core.sources.base import RootSource
-from orcapod.core.sources.provisional import warn_provisional_source
+from orcapod.core.sources.provisional import (
+    warn_provisional_source,
+    warn_provisional_tags_as_data,
+)
 from orcapod.core.sources.reload import same_rows
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
@@ -170,7 +173,8 @@ class DerivedSource(RootSource):
             ``<algorithm label>:<hex>`` of the origin's content hash, so its id is
             ``derived_v1:semantic_v1:<hex>``.
         tags_as_data: Maps a tag column of the origin to the name of the data
-            column that receives a copy of it.
+            column that receives a copy of it. This argument is provisional and
+            may change or be removed in a later version.
         record_id_columns: Key columns whose values identify a row in record IDs and
             provenance tokens, instead of the row position. Only with
             ``tags_as_data``.
@@ -301,6 +305,8 @@ class DerivedSource(RootSource):
             # (ITL-1425): ``derived_v1:<algorithm label>:<hex>``.
             source_id = hash_source_name(origin.content_hash())
         super().__init__(source_id=source_id, **kwargs)
+        if self._tags_as_data:
+            warn_provisional_tags_as_data()
         self._origin = origin
         self._record_id_columns = key_columns
         self._key_columns = key_columns or ()

@@ -38,6 +38,10 @@ wanted on purpose starts a new data context version. It never edits a released v
     the developer's approval of the exact list. So the promise on this page holds for a
     pipeline only when it contains none of them. See [Provisional files](#provisional-files).
 
+!!! warning "Provisional"
+    The [`tags_as_data` argument](../concepts/sources.md#provisional-sources) may
+    change or be removed in a later version.
+
 ## The pieces at a glance
 
 The mechanism has five layers. Each one is checked against the layer below it, and the last

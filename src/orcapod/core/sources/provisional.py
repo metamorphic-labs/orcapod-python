@@ -54,3 +54,14 @@ def warn_provisional_source(name: str) -> None:
         "docs/concepts/sources.md. To silence: warnings.filterwarnings('ignore', "
         "category=orcapod.errors.ProvisionalHashWarning).",
     )
+
+
+def warn_provisional_tags_as_data() -> None:
+    """Warn that the tag-copy argument is provisional, independently of source identity."""
+    warn_provisional_use(
+        "tags_as_data",
+        "tags_as_data is provisional and may change or be removed in a later version. "
+        "When in doubt, declare the column as a data-tag (or at least as data) at the "
+        "source.",
+        record_identity=False,
+    )

@@ -1,10 +1,10 @@
-"""Uses of provisional features: the record of which ones a block of code used (ITL-1266).
+"""Warnings for provisional features and tracking of provisional identities (ITL-1266).
 
-A provisional feature is one whose identity is not frozen with the current data context: a
+A feature whose identity is not frozen with the current data context can be a
 provisional operator (``core/operators/provisional.py``) or a provisional source
-(``core/sources/provisional.py``). Its hashes may change in a later
-release, so the golden values that depend on it are kept outside the frozen golden files.
-Each provisional feature calls ``note_provisional_use`` with its name whenever it is used,
+(``core/sources/provisional.py``). Its hashes may change in a later release, so the golden
+values that depend on it are kept outside the frozen golden files.
+Each such feature calls ``note_provisional_use`` with its name whenever it is used,
 before its once-per-process warning; ``recording_provisional_uses`` collects those names
 for a block of code. The golden hash tool runs each golden case inside one, so a case that
 uses a provisional feature it does not declare is refused. Recording changes no warning:
@@ -79,19 +79,25 @@ def provisional_class_name(cls: type) -> str | None:
     return None
 
 
-def warn_provisional_use(name: str, message: str) -> None:
-    """Note the use of a provisional feature and warn, once per feature per process.
+def warn_provisional_use(
+    name: str, message: str, *, record_identity: bool = True
+) -> None:
+    """Warn once per feature per process and optionally record identity use.
 
-    The use is noted every time (``note_provisional_use``). ``ProvisionalHashWarning``
-    is issued the first time ``name`` is used in the process, and recorded as issued only
-    after ``warnings.warn`` returns, so under an error filter every use raises. It is
-    attributed to the first frame outside Orcapod, the code that used the feature.
+    With ``record_identity``, the use is noted every time (``note_provisional_use``).
+    ``ProvisionalHashWarning`` is issued the first time ``name`` is used in the process,
+    and recorded as issued only after ``warnings.warn`` returns, so under an error filter
+    every use raises. It is attributed to the first frame outside Orcapod, the code that
+    used the feature.
 
     Args:
         name: The feature's name, e.g. ``PolarsFilter`` or ``PollingSource``.
         message: The warning text.
+        record_identity: Whether golden cases must declare this provisional identity.
+            Pass false for provisional APIs that do not change the hash freeze.
     """
-    note_provisional_use(name)
+    if record_identity:
+        note_provisional_use(name)
     if name in _issued:
         return
     with _lock:

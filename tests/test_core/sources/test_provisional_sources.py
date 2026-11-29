@@ -270,8 +270,9 @@ def test_derived_source_warns_once_for_every_form_and_node_kind() -> None:
             _ = build(job)
             _ = build(job)
     messages = _provisional_warnings(caught)
-    assert len(messages) == 1, messages
+    assert len(messages) == 2, messages
     assert messages[0].startswith("DerivedSource is provisional")
+    assert messages[1].startswith("tags_as_data is provisional")
 
 
 @pytest.mark.parametrize("form", sorted(DERIVED_FORMS))
@@ -284,10 +285,28 @@ def test_each_derived_form_warns_in_a_new_process(form: str) -> None:
         warnings.simplefilter("always")
         with recording_provisional_uses() as used:
             _ = DERIVED_FORMS[form](job)
-    assert [m.split(" ", 1)[0] for m in _provisional_warnings(caught)] == [
-        "DerivedSource"
-    ]
+            _ = DERIVED_FORMS[form](job)
+    identity, *feature = _provisional_warnings(caught)
+    assert identity.startswith("DerivedSource is provisional")
+    if form.startswith("tags_as_data"):
+        assert feature == [
+            "tags_as_data is provisional and may change or be removed in a later "
+            "version. When in doubt, declare the column as a data-tag (or at least "
+            "as data) at the source."
+        ]
+    else:
+        assert feature == []
     assert used == {"DerivedSource"}
+
+
+def test_an_empty_mapping_does_not_warn_about_tags_as_data() -> None:
+    job = _ran_job()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ = DerivedSource(_origin(), tags_as_data={}, source_id="empty")
+        _ = job.nodes["total"].as_source(tags_as_data={}, source_id="empty_node")
+    (identity,) = _provisional_warnings(caught)
+    assert identity.startswith("DerivedSource is provisional")
 
 
 def _csv_origin(tmp_path: Any) -> Any:
@@ -313,7 +332,8 @@ def test_derived_source_from_config_warns(tmp_path: Any) -> None:
         rebuilt = DerivedSource.from_config(config)
     assert rebuilt.source_id == "derived_v1:copied"
     assert [m.split(" ", 1)[0] for m in _provisional_warnings(caught)] == [
-        "DerivedSource"
+        "DerivedSource",
+        "tags_as_data",
     ]
 
 
@@ -337,7 +357,8 @@ def test_a_loaded_job_reading_a_derived_source_warns(tmp_path: Any) -> None:
         loaded = PipelineJob.load(path, database=InMemoryArrowDatabase())
     assert isinstance(loaded.sources["copied"], DerivedSource)
     assert [m.split(" ", 1)[0] for m in _provisional_warnings(caught)] == [
-        "DerivedSource"
+        "DerivedSource",
+        "tags_as_data",
     ]
 
 
