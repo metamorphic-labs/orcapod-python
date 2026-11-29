@@ -227,9 +227,17 @@ required items. That field has a different Arrow schema identity from the defaul
 nullable item. Use matching nested flags when joining sources or binding a slot.
 
 The inner field's `nullable` flag is part of a list column's type. Orcapod preserves the
-inner field's name and metadata as given and ignores both when hashing or comparing list
-column types. For example, changing the inner field name from `item` to `element` leaves
-the pipeline hash unchanged.
+inner field's name and metadata in the source's Arrow schema. When hashing the schema,
+Orcapod ignores the item name and ordinary metadata. An Arrow extension identifier,
+stored in `ARROW:extension:*` metadata, contributes to the hash.
+
+Streaming joins compare the types of incoming user columns without considering list item
+names or metadata. They check source-info columns more strictly. When validating a
+materialized operator result against its declared schema before caching it, Orcapod also
+checks the item names and metadata of the fields it validates.
+
+This example compares the original source's pipeline hash with the hash after each schema
+change.
 
 ```python
 import pyarrow as pa
@@ -237,14 +245,24 @@ import pyarrow as pa
 from orcapod.sources import ArrowTableSource
 
 
-def list_source(field_name):
-    list_type = pa.large_list(pa.field(field_name, pa.int64()))
-    table = pa.table({"values": pa.array([[1, 2]], type=list_type)})
-    return ArrowTableSource(table)
+def list_source(field_name="item", *, nullable=True, metadata=None):
+    item = pa.field(field_name, pa.binary(16), nullable=nullable, metadata=metadata)
+    values = pa.array([[bytes(16)]], type=pa.large_list(item))
+    return ArrowTableSource(pa.table({"values": values}))
 
 
-print(list_source("item").pipeline_hash() == list_source("element").pipeline_hash())
-# True
+original = list_source().pipeline_hash()
+print("Renamed item:", original == list_source("element").pipeline_hash())
+# Renamed item: True
+with_note = list_source(metadata={"note": "example"}).pipeline_hash()
+print("Ordinary metadata:", original == with_note)
+# Ordinary metadata: True
+print("Required item:", original == list_source(nullable=False).pipeline_hash())
+# Required item: False
+
+uuid_metadata = {"ARROW:extension:name": "arrow.uuid", "ARROW:extension:metadata": ""}
+print("UUID extension:", original == list_source(metadata=uuid_metadata).pipeline_hash())
+# UUID extension: False
 ```
 
 When `DictSource` or `ListSource` builds a source from Python values, it checks the
