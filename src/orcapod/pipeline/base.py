@@ -395,7 +395,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         uses = tuple(self._source_uses(invocation))
         require_live_source_bindings(stream for _, stream in uses)
         key = graph_hash(invocation).to_string()
-        input_keys = tuple(graph_hash(upstream).to_string() for upstream in inputs)
+        input_keys = tuple(self._input_graph_key(upstream) for upstream in inputs)
         # Checked before anything is recorded, so a refused invocation leaves the
         # graph as it was. A restriction does not change a source's identity, so the
         # pipeline keeps one restriction (or none) per source identity, whatever
@@ -406,6 +406,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_one_restriction(stream for _, stream in uses)
 
         return key, input_keys
+
+    def _input_graph_key(self, upstream: StreamProtocol) -> str:
+        """Return the capture graph key for an invocation input."""
+        return graph_hash(upstream).to_string()
 
     def _remember_invocation(
         self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]

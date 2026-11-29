@@ -1400,7 +1400,12 @@ def _job(
     job.save(saved)
     loaded = PipelineJob.load(saved, database=database)
     out["loaded"] = {
-        label: (node.content_hash().to_string(), node.pipeline_hash().to_string())
+        label: (
+            None
+            if isinstance(node, SourceJobNode)
+            else node.content_hash().to_string(),
+            node.pipeline_hash().to_string(),
+        )
         for label, node in sorted(loaded.nodes.items())
     }
     # The loaded job is the job that was saved, not only equal across arrangements:
@@ -1436,7 +1441,7 @@ def test_a_jobs_operators_and_side_effect_do_not_depend_on_the_arrangement(
 
     The loaded job must have the saved job's pipeline hash at every node and content
     hash at every node but the source slots, which are left out because an in-memory
-    table is not saved, so a loaded source slot is unbound and has another content hash.
+    table is not saved, so a loaded source slot has no content hash.
     """
     assert_all_equal(_jobs_by_arrangement(role, tmp_path, pod=False))
 

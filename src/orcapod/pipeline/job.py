@@ -244,6 +244,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if exc_type is None and self._auto_compile:
             self.compile()
 
+    def _input_graph_key(self, upstream: cp.StreamProtocol) -> str:
+        """Reuse an active slot's recorded key when capturing from that slot."""
+        if isinstance(upstream, SourceJobNode):
+            for key, slot in self._persistent_node_map.items():
+                if slot is upstream:
+                    return key
+        return super()._input_graph_key(upstream)
+
     def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
         """Require original bindings and refuse captures that can detach a slot."""
         # ITL-1559: refuse additive capture until the relationship between captured

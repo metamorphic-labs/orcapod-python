@@ -1,8 +1,7 @@
 # Hashing Reference
 
 This document is a developer-facing reference for every hash computation site in the
-orcapod-python framework. For conceptual background on the two identity chains
-(`content_hash` and `pipeline_hash`), see [Identity & Hashing](../concepts/identity.md).
+orcapod-python framework. For conceptual background on pipeline, content, and node identity, see [Identity & Hashing](../concepts/identity.md).
 Every hash listed here that Orcapod stores or embeds in a name is pinned as a golden value;
 how released values are protected is described in [Golden Hashes](golden-hashes.md). A
 release freezes every golden value except those of the provisional operators
@@ -148,7 +147,7 @@ stored = rule_store.get_all_records(pipeline_table)
 print(ContentHash.from_prefixed_digest(stored["__input_data_hash"][0].as_py()))
 # arrow_v1:000002fcbe7eec1821a57679d34084a583d8282798563aa706ecb9c0c24382580de4df
 print(ContentHash.from_prefixed_digest(stored["__node_content_hash"][0].as_py()))
-# semantic_v1:8012c762a770c5bc66c326389084dc4091cb7abbca18540e3728a5e43f1ab671
+# content_hash_v1:d688b2f1a0a210237819bf8acbbde5a7f784dff473250504bc7f2d3d1510b17a
 print([name for name in stored.column_names if name.startswith("_tag_source_id")])
 # ['_tag_source_id::a6cc3f4239c696722e50039db2c30e3fbd35b07dbfe9e07fe406ca71b5035af2']
 ```
@@ -187,7 +186,7 @@ read differently after it; a new version is a new source id, so a new source.
 | `DictSource` | `dict_v1` | `dict_v1:arrow_v1:<hex>` of the table |
 | `ListSource` | `list_v1` | `list_v1:arrow_v1:<hex>` of the table |
 | `DataFrameSource` | `data_frame_v1` | `data_frame_v1:arrow_v1:<hex>` of the table |
-| `DerivedSource` (a node's records; `node.as_source()`) | `derived_v1` | `derived_v1:semantic_v1:<hex>` of the node's content hash |
+| `DerivedSource` (a node's records; `node.as_source()`) | `derived_v1` | `derived_v1:content_hash_v1:<hex>` of the node's content hash |
 | `DerivedSource` with `tags_as_data` | `derived_v1` | none: `source_id` is required (developer, November 21, 2026, ITL-1313). Its former default, a hash of the derivation, was of questionable stability: `record_id_columns=None` and `()`, one key policy, gave two ids |
 | `CSVSource` | `csv_v1` | `csv_v1:<file path as passed>` |
 | `DeltaTableSource` | `delta_table_v1` | `delta_table_v1:<path or URI of the table folder as passed>` |
@@ -329,7 +328,7 @@ A polling source, including one wrapped in a cache, can report its source chain,
 name chain, and node hash before it knows its schema. The node hash combines a
 pending polling-source structure term with the name chain without polling. Once a batch
 supplies the schema, the node hash combines the pipeline hash with the same name
-chain. The chain-based content hash requires the schema. Downstream identities that
+chain. Computing a downstream content hash requires the schema. Downstream identities that
 need the pipeline hash report that it is undefined until the schema is known.
 Polling source chain reads use the memoized legacy content hash when available,
 including when only the wrapped polling source has memoized it.
@@ -603,13 +602,13 @@ id, and with it the record id.
 | Site | Item | Value |
 |------|------|-------|
 | 12 | `run_id` | *(non-deterministic — changes each run)* |
-| 13 | `snapshot_hash` | `ec336c684fa5c875` |
+| 13 | `snapshot_hash` | `d295425492d5ff37` |
 | 14 | `datagram_uuid` | *(time-ordered UUID v7 — changes each run)* |
 
-> `snapshot_hash = "ec336c684fa5c875"` is deterministic: the pipeline has one leaf node whose
+> `snapshot_hash = "d295425492d5ff37"` is deterministic: the pipeline has one leaf node whose
 > `content_hash().to_string()` is
-> `"semantic_v1:195343e1e04294d53c252fba6b24a048688a0bfaf8236df866a9e881d6ab2d8e"`.
-> `hashlib.sha256(leaf_hash.encode()).hexdigest()[:16]` = `"ec336c684fa5c875"`. The hash
+> `"content_hash_v1:926dc37cd13e4397a487da2bc940f8d88a9fe2c03ee88b090e13380074cce766"`.
+> `hashlib.sha256(leaf_hash.encode()).hexdigest()[:16]` = `"d295425492d5ff37"`. The hash
 > enters with its label.
 
 ---
@@ -623,7 +622,7 @@ SHA-256 digest.
 
 ### Algorithm — `SemanticAwarePythonHasher`
 
-1. Call `identity_structure()` (for content hash) or `pipeline_identity_structure()` (for pipeline hash) on the object.
+1. Use the object’s identity structure, its pipeline identity structure, or the pair of pipeline hash and source chain for a stream’s or node’s content hash.
 2. Recursively expand the structure: `ContentIdentifiable` objects are replaced by their hash via a **resolver callback** (see below); containers (list, dict, tuple, set) are serialised to nested JSON. A nested hash (of a type, a schema, a pod, a stream, a value with its own hasher) enters as `{"__type__": "hash", "label": "<label>", "digest": "<hex digest>"}`: with its label (see [The hash label rule](#the-hash-label-rule)).
 3. JSON-serialise the expanded structure and compute `hashlib.sha256(json_bytes).digest()` → `ContentHash`.
 

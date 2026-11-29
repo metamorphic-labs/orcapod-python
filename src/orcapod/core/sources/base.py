@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from orcapod import contexts
 from orcapod.config import OrcapodConfig
-from orcapod.core.base import ContentIdentifiableBase, live_content_hashes
+from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.streams.base import (
     StreamBase,
     reads_as_its_class,
@@ -226,15 +226,7 @@ class RootSource(StreamBase):
             The content hash, unchanged by the record.
         """
         self._note_provisional_identity_use()
-        if self._content_hash_depends_on_bindings:
-            with self._identity_lock, live_content_hashes():
-                return ContentIdentifiableBase.content_hash(self, hasher)
         return ContentIdentifiableBase.content_hash(self, hasher)
-
-    @property
-    def _content_hash_depends_on_bindings(self) -> bool:
-        """A root source's address has no upstream binding."""
-        return False
 
     def pipeline_hash(
         self, hasher: SemanticHasherProtocol | None = None

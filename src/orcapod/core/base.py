@@ -22,9 +22,6 @@ _live_content_hashes: ContextVar[
 @contextmanager
 def live_content_hashes() -> Iterator[None]:
     """Compute content hashes in a temporary cache for a live binding read."""
-    if _live_content_hashes.get() is not None:
-        yield
-        return
     token = _live_content_hashes.set({})
     try:
         yield

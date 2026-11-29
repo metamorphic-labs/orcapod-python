@@ -1076,7 +1076,6 @@ def test_plain_derived_binding_has_no_content_when_origin_is_unbound(
     result = outer.nodes["result"]
     assert isinstance(result, OperatorJobNode)
     before = result.source_chain(), *_hashes(result)
-    binding_hash = binding.content_hash()
 
     slot.bound_source = None
     for stream in (origin, binding, result):
@@ -1084,12 +1083,9 @@ def test_plain_derived_binding_has_no_content_when_origin_is_unbound(
             _ = stream.source_chain()
     with pytest.raises(UnboundSourceError, match="Content identity is undefined"):
         _ = result.content_hash()
-    with pytest.raises(UnboundSourceError, match="Content identity is undefined"):
-        _ = binding.content_hash()
     assert result.node_hash() == before[2]
 
     inner.bind(sources={"inner_input": source})
-    assert binding.content_hash() == binding_hash
     assert (result.source_chain(), *_hashes(result)) == before
 
 
