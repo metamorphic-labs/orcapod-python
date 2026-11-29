@@ -387,5 +387,6 @@ def test_job_over_stored_results_refreshes_after_origin_rebind(
     assert node.as_table()["value"].to_pylist() == []
 
     _run(j1, run_async)
+    assert source.as_table()["value"].to_pylist() == [112]
     _run(j2, run_async)
     assert node.as_table()["value"].to_pylist() == [112]
