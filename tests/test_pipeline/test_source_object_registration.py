@@ -111,7 +111,7 @@ def _rebind(job: PipelineJob, sources: dict[str, StreamProtocol], setter: bool) 
         for name, source in sources.items():
             job.nodes_by_label[name].bound_source = source
     else:
-        job.bind(sources=sources)
+        job.bind(sources=dict(sources))
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -150,8 +150,9 @@ def test_bind_refuses_two_objects_with_one_hash(
     assert "slot 'a'" in str(error.value) and "slot 'b'" in str(error.value)
     assert job.sources == before
 
-    job.bind(sources={"a": first, "b": first})
-    assert job.sources["a"] is job.sources["b"] is first
+    with pytest.raises(InconsistentSourceError, match="One source object on two slots"):
+        job.bind(sources={"a": first, "b": first})
+    assert job.sources == before
     job.bind(sources={"a": _source(tmp_path, kind, "replacement")})
     job.bind(sources={"b": second})
     assert job.sources["b"] is second
@@ -231,57 +232,25 @@ def test_load_refuses_one_source_id_with_different_key_columns(
 
 @pytest.mark.parametrize("slots", [("a", "b"), ("c", "b", "a")])
 @pytest.mark.parametrize("orchestrator", ORCHESTRATORS)
-def test_load_reuses_one_object_for_identical_saved_configs(
+def test_bind_refuses_one_source_for_identical_saved_configs(
     tmp_path: Path, slots: tuple[str, ...], orchestrator: Orchestrator
 ) -> None:
     job = _job(tmp_path, slots)
-    db = InMemoryArrowDatabase()
     source = _source(tmp_path, "csv", "shared")
-    job.bind(database=db, sources=dict.fromkeys(slots, source))
-    job.run(orchestrator=orchestrator())
-    path = tmp_path / "job.json"
-    job.save(path)
-    saved = json.loads(path.read_text())
-    configs = saved["bindings"]["sources"]
-    assert all(configs[name] == configs[slots[0]] for name in slots)
-
-    loaded = PipelineJob.load(path, database=db)
-    shared = loaded.sources[slots[0]]
-    for name in slots:
-        assert loaded.sources[name] is shared
-    copied = tmp_path / "copied.json"
-    loaded.save(copied)
-    assert copied.read_bytes() == path.read_bytes()
-
-    def rows(graph: PipelineJob, name: str) -> list[dict[str, Any]]:
-        return (
-            graph.nodes_by_label[name]
-            .as_table(columns={"sort_by_tags": True})
-            .to_pylist()
-        )
-
-    stored = {
-        table_path: db.get_all_records(table_path)
-        for table_path in db.list_table_paths()
-    }
-    loaded.run(orchestrator=orchestrator(), load_only=True)
-    for name in slots:
-        assert rows(loaded, name) == ROWS
-        assert rows(loaded, f"result_{name}") == rows(job, f"result_{name}")
-    assert {
-        table_path: db.get_all_records(table_path)
-        for table_path in db.list_table_paths()
-    } == stored
-
-    replacement = _source(tmp_path, "csv", "replacement")
-    loaded.bind(sources={slots[0]: replacement})
-    assert loaded.sources[slots[0]] is replacement
-    for name in slots[1:]:
-        assert loaded.sources[name] is shared
+    if len(slots) == 1:
+        job.bind(sources={slots[0]: source})
+        assert job.run(orchestrator=orchestrator()).ok
+    else:
+        before = job.sources
+        with pytest.raises(
+            InconsistentSourceError, match="One source object on two slots"
+        ):
+            job.bind(sources=dict.fromkeys(slots, source))
+        assert job.sources == before
 
 
 @pytest.mark.parametrize("reverse_keys", [False, True])
-def test_load_shares_repeated_configs_written_by_main(
+def test_load_refuses_repeated_configs_written_by_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reverse_keys: bool
 ) -> None:
     # origin/main (f55ed6d7) wrote a separate, identical config for each of two
@@ -299,18 +268,14 @@ def test_load_shares_repeated_configs_written_by_main(
         path = tmp_path / "reordered.json"
         path.write_text(json.dumps(saved))
 
-    job = PipelineJob.load(path)
-    assert job.sources["a"] is job.sources["b"]
-    assert job.nodes_by_label["a"].as_table().to_pylist() == ROWS
-    assert job.nodes_by_label["b"].as_table().to_pylist() == ROWS
+    with pytest.raises(InconsistentSourceError, match="One source object on two slots"):
+        PipelineJob.load(path)
 
 
-@pytest.mark.parametrize("slots", [("a",), ("a", "b")], ids=["ordinary", "shared"])
 @pytest.mark.parametrize("orchestrator", ORCHESTRATORS)
-def test_status_keeps_main_run_uri(
-    tmp_path: Path, slots: tuple[str, ...], orchestrator: Orchestrator
-) -> None:
-    """Persist the URI measured on main (208ce487) for both graph shapes."""
+def test_status_keeps_main_run_uri(tmp_path: Path, orchestrator: Orchestrator) -> None:
+    """Persist the URI measured on main (208ce487)."""
+    slots = ("a",)
     db = InMemoryArrowDatabase()
     with PipelineJob("check", database=db) as job:
         for slot in slots:
@@ -326,27 +291,15 @@ def test_status_keeps_main_run_uri(
     assert set(status["_status_pipeline_uri"].to_pylist()) == {"check@96d2b8dd9a7400ff"}
 
 
-def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> None:
-    """Load distinct blueprint nodes that feed the same pod from a shared source."""
-    db = InMemoryArrowDatabase()
-    with PipelineJob(database=db) as job:
+def test_itl_1554_shared_slots_feeding_the_same_pod_are_refused(tmp_path: Path) -> None:
+    with PipelineJob() as job:
         for slot in ("a", "b"):
             total.pod(_source(tmp_path, "dict", slot), label=f"total_{slot}")
     source = _source(tmp_path, "csv", "shared")
-    job.bind(sources={"a": source, "b": source})
-    job.run()
-    path = tmp_path / "job.json"
-    job.save(path)
-
-    loaded = PipelineJob.load(path, database=db)
-    assert set(loaded.nodes) == set(job.nodes)
-    loaded.run(load_only=True)
-    # The live run schedules one representative. Both loaded stubs can
-    # replay those shared rows from the same stored content identity.
-    result = job.total_a.as_table()
-    assert result.num_rows > 0
-    for name in ("total_a", "total_b"):
-        assert loaded.nodes_by_label[name].as_table().equals(result)
+    before = job.sources
+    with pytest.raises(InconsistentSourceError, match="One source object on two slots"):
+        job.bind(sources={"a": source, "b": source})
+    assert job.sources == before
 
 
 @pytest.mark.parametrize("kind", ["equal", "different", "csv"])
@@ -849,38 +802,25 @@ def test_source_slot_refuses_composite_with_conflicting_roots(
     assert slot.bound_source is first
 
 
-def test_coalesced_captures_release_duplicate_projections(tmp_path: Path) -> None:
-    import gc
-    from weakref import ref
-
+def test_coalesced_captures_reuse_the_projection(tmp_path: Path) -> None:
     source = _source(tmp_path, "dict", "shared")
+    projection = source.select_data_columns(["x", "y"])
     graph = Pipeline("retention")
-
-    def capture_projection():
-        projection = source.select_data_columns(["x", "y"])
+    for _ in range(8):
         with graph:
-            _ = total.pod(projection, label="step")
-        return ref(projection)
-
-    projections = [capture_projection() for _ in range(8)]
-    _ = gc.collect()
-
-    assert "step" in graph.nodes_by_label
-    assert sum(projection_ref() is not None for projection_ref in projections) <= 2
+            total.pod(projection, label="step")
+    assert set(graph.function_pods) == {"step"}
+    assert len(graph.source_pods) == 1
 
 
 def test_capture_reports_both_uses_of_slots_with_the_same_name(tmp_path: Path) -> None:
-    from orcapod.core.nodes.source_node import SourceJobNode
-
     first, second = _pair(tmp_path, "different", False)
-    left = SourceJobNode.from_stream(first, name="same")
-    right = SourceJobNode.from_stream(second, name="same")
     with Pipeline("diagnostics"):
-        total.pod(left, label="first")
+        total.pod(first, label="first")
         with pytest.raises(
             InconsistentSourceError, match="distinct source objects"
         ) as error:
-            difference.pod(right, label="second")
+            difference.pod(second, label="second")
     message = str(error.value)
     assert "step 'first'" in message and "step 'second'" in message
 
@@ -906,31 +846,6 @@ def test_plain_derived_collision_only_suggests_reusing_the_object(
     assert "source_id" not in str(error.value)
 
 
-def test_compile_refuses_schema_conflict_introduced_through_live_slot() -> None:
-    import pyarrow as pa
-
-    from orcapod.core.nodes.source_node import SourceJobNode
-    from orcapod.sources import ArrowTableSource
-
-    def source(name: str, kind: pa.DataType) -> ArrowTableSource:
-        return ArrowTableSource(
-            pa.table({"x": pa.array([1], type=kind), "y": [2]}),
-            source_id=name,
-            infer_nullable=True,
-        )
-
-    first = SourceJobNode.from_stream(source("shared", pa.int32()), name="same")
-    second = SourceJobNode.from_stream(source("other", pa.int64()), name="same")
-    with Pipeline("compile", auto_compile=False) as pipeline:
-        total.pod(first, label="first")
-        difference.pod(second, label="second")
-    second.bound_source = source("shared", pa.int64())
-    with pytest.raises(InconsistentSourceError, match="different schemas") as error:
-        pipeline.compile()
-    assert "step 'first'" in str(error.value) and "step 'second'" in str(error.value)
-
-
-@pytest.mark.filterwarnings("ignore::orcapod.errors.SemiJoinIgnoredColumnWarning")
 def test_source_slot_run_checks_roots_changed_after_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1133,6 +1048,13 @@ def test_swapping_or_rotating_slots_blocks_capture_but_preserves_rows(
         for name, source in sources.items():
             total.pod(source, label=f"original_{name}")
     rotated = names[1:] + names[:1]
+    if setter:
+        with pytest.raises(
+            InconsistentSourceError, match="One source object on two slots"
+        ):
+            _rebind(job, {names[0]: sources[rotated[0]]}, setter=True)
+        assert all(job.sources[name] is sources[name] for name in names)
+        return
     _rebind(
         job,
         {slot: sources[name] for slot, name in zip(names, rotated, strict=True)},
@@ -1155,15 +1077,11 @@ def test_swapping_or_rotating_slots_blocks_capture_but_preserves_rows(
         offset = 10 * ((index + 1) % len(names))
         assert sorted(before.as_table()["out"].to_pylist()) == [offset + 3, offset + 7]
 
-    restored, *still_changed = names
-    _rebind(job, {restored: sources[restored]}, setter)
-    with job:
-        with pytest.raises(InconsistentSourceError, match="not as captured") as error:
-            difference.pod(sources[restored], label="added")
-        assert repr(restored) not in str(error.value)
-        assert all(repr(name) in str(error.value) for name in still_changed)
-
-    _rebind(job, {name: sources[name] for name in still_changed}, setter)
+    restored = names[0]
+    with pytest.raises(InconsistentSourceError, match="One source object on two slots"):
+        job.bind(sources={restored: sources[restored]})
+    assert job.sources[restored] is sources[rotated[0]]
+    job.bind(sources=dict(sources))
     with job:
         difference.pod(sources[restored], label="added")
     job.run(orchestrator=orchestrator())
@@ -1225,8 +1143,9 @@ def test_rebound_job_refuses_same_pod_or_prebuilt_recapture(
             total.pod(first, label="original_a")
         total.pod(second, label="original_b")
     if setter:
-        job.nodes_by_label["a"].bound_source = second
+        job.nodes_by_label["a"].bound_source = None
         job.nodes_by_label["b"].bound_source = first
+        job.nodes_by_label["a"].bound_source = second
     else:
         job.bind(sources={"a": second, "b": first})
     job.compile()
@@ -1687,7 +1606,7 @@ def test_prebuilt_stream_over_own_slot_is_refused_before_rebinding(
         ) as error:
             total.pod(prebuilt, label="rejected")
         assert "ITL-1559" in str(error.value)
-        assert "inside the job" in str(error.value)
+        assert "from outside this pipeline" in str(error.value)
 
     assert not outer.nodes_by_label
     assert set(job.nodes_by_label) == {"a", "direct"}

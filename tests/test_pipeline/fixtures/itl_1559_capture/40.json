@@ -1,0 +1,135 @@
+{
+  "orcapod_pipeline_job_version": "0.4.0",
+  "orcapod_version": "0.4.0",
+  "run": {
+    "run_id": null,
+    "status": "pending",
+    "unbound_sources": [],
+    "node_job_content_hashes": {
+      "joined": "semantic_v1:c30a802131ca7a4ad7576fb282ec84e9e2ceb0c910afaeae54d40d122732b6f3"
+    }
+  },
+  "pipeline": {
+    "orcapod_pipeline_version": "0.4.0",
+    "orcapod_version": "0.4.0",
+    "pipeline": {
+      "name": [
+        "j"
+      ]
+    },
+    "nodes": {
+      "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042": {
+        "node_type": "source",
+        "label": "a",
+        "content_hash": "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
+        "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
+        "output_schema": {
+          "tag": {
+            "id": "int64"
+          },
+          "data": {
+            "x": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "source_node",
+          "a"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "source_config": {
+          "source_type": "node",
+          "name": "a",
+          "tag_schema": {
+            "id": "int64"
+          },
+          "data_schema": {
+            "x": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "reconstructable": true
+      },
+      "semantic_v1:1fedcec9bb98b299924cfff9f6fdf7402209b3409d6a567274bc654140aa7cc6": {
+        "node_type": "operator",
+        "label": "joined",
+        "content_hash": "semantic_v1:1fedcec9bb98b299924cfff9f6fdf7402209b3409d6a567274bc654140aa7cc6",
+        "pipeline_hash": "semantic_v1:71aebb377ecd458be3c23a73ea8a1f2592a99dfb9683779336532d3ea6f64f61",
+        "output_schema": {
+          "tag": {
+            "id": "int64"
+          },
+          "data": {
+            "x": "large_list<item: int64>"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "MergeJoin",
+          "cc4a3c03deacdd328626d12e95ace2f5d8a27ca8f6180a22872addf92cf46627"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "inputs": [
+          "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
+          "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042"
+        ],
+        "operator_config": {
+          "class_name": "MergeJoin",
+          "module_path": "orcapod.core.operators.merge_join",
+          "config": {}
+        },
+        "table_scope": "pipeline_hash"
+      }
+    },
+    "edges": [
+      [
+        "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
+        "semantic_v1:1fedcec9bb98b299924cfff9f6fdf7402209b3409d6a567274bc654140aa7cc6"
+      ]
+    ]
+  },
+  "bindings": {
+    "sources": {
+      "a": {
+        "source_type": "dict",
+        "tag_columns": [
+          "id"
+        ],
+        "tag_only_columns": true,
+        "source_name": "a",
+        "source_name_given": true,
+        "source_version": 1,
+        "full_source_id": "dict_v1:a",
+        "content_hash": "semantic_v1:d6645922d3eabe76dad679f19ebd7eaf710833654d1dfcc7b626eae517a5df06",
+        "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
+        "tag_schema": {
+          "id": "int64"
+        },
+        "data_schema": {
+          "x": "int64"
+        },
+        "nullable": {
+          "tag": [],
+          "data": []
+        }
+      }
+    },
+    "database": {
+      "type": "in_memory",
+      "base_path": [],
+      "max_hierarchy_depth": 10
+    },
+    "result_database": null
+  }
+}

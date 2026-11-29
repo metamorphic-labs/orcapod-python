@@ -28,8 +28,9 @@ Most sources use their schema, `source_id` and key columns in their identity (th
   matching those fields gives the same content hash even when the rows differ.
   `DerivedSource(tags_as_data=...)` also hashes the tag-copy mapping. A derived source
   without tag copies takes its identity from the producing node's content hash.
-  A pipeline or job registers one source object per content hash at capture, binding,
-  loading and execution.
+  A slot name holds one source or stream object. A job reads a source object through
+  one slot. At capture, binding, loading and execution, equal-content root source
+  objects must be reused.
   See [source consistency](sources.md#source-ids-name-the-kind-that-reads-the-data).
 
 Two sources that differ only in their key columns name the same rows differently, so they

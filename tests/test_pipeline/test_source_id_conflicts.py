@@ -522,10 +522,11 @@ def test_bind_checks_all_prospective_slots_atomically(
     assert job.sources["left"] is second
     with pytest.raises(InconsistentSourceError, match="distinct source objects"):
         job.bind(sources={"right": first})
-    job.bind(sources={"right": second})
-    assert job.sources["right"] is second
-    with pytest.raises(InconsistentSourceError, match="distinct source objects"):
-        job.bind(sources={"left": _dict(100)})
+    before = job.sources
+    with pytest.raises(InconsistentSourceError, match="One source object on two slots"):
+        job.bind(sources={"right": second})
+    assert job.sources == before
+    assert job.sources["left"] is second
 
 
 def test_from_pipeline_checks_the_initial_bind() -> None:

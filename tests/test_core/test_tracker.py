@@ -605,7 +605,7 @@ class TestPipelineRecording:
             tracker.record_function_pod_invocation(pod, stream)
 
         # Recording preserves the raw stream under its named capture key.
-        capture_key = graph_key(stream, capture_slots=True)
+        (capture_key,) = tracker._source_streams
         assert capture_key in tracker._source_streams
         assert tracker._source_streams[capture_key] is stream
 

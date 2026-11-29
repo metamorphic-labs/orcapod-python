@@ -131,8 +131,8 @@ and its content hash.
 Capturing into a loaded job or recompiling it can lose its restored graph
 (ITL-1560). Recompilation preserves the loaded job's public `sources` mapping.
 
-The same rule applies to wrappers. Each of these pairs raises
-`InconsistentSourceError` when the objects share one content hash.
+A slot name identifies one leaf object. A job binds a source object to one slot.
+The table gives the remedy when capture or binding raises `InconsistentSourceError`.
 
 | Sources used together | How to share the source |
 | --- | --- |
@@ -141,6 +141,10 @@ The same rule applies to wrappers. Each of these pairs raises
 | Two calls to `node.as_source()` on one node | Call `as_source()` once and reuse the result. |
 | Two `DerivedSource(tags_as_data=...)` objects with the same hash | Build one derived source and reuse it. |
 | A source or its cache paired with a `SourceProxy` restored for it | Choose one source object and reuse it. |
+| One source object on two slots of a job, including in a saved job | Bind it to one slot and branch from that slot. |
+| Two independently built streams or declarations sharing a slot name | Reuse the original object, or declare one under another name with `SourceNode.from_stream(stream, name=...)`. |
+| An explicit slot and a root source taking one name | Rename the explicit slot, or pass the root source directly. |
+| A job node, job slot or a prebuilt stream over either captured into a blueprint | Pass the source itself, or use `node.as_source()` to read another job's stored results. |
 
 ```python
 from orcapod import Pipeline, function_pod

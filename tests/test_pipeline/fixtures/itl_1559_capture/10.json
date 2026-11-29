@@ -1,0 +1,142 @@
+{
+  "orcapod_pipeline_job_version": "0.4.0",
+  "orcapod_version": "0.4.0",
+  "run": {
+    "run_id": null,
+    "status": "pending",
+    "unbound_sources": [],
+    "node_job_content_hashes": {
+      "p": "semantic_v1:02e0b42d5a7e3ee1c56dff9284e14c49215efa8eb21e834cc6ca725a62ce2512"
+    }
+  },
+  "pipeline": {
+    "orcapod_pipeline_version": "0.4.0",
+    "orcapod_version": "0.4.0",
+    "pipeline": {
+      "name": [
+        "j"
+      ]
+    },
+    "nodes": {
+      "semantic_v1:1fa78ac3864025af0e71b4dae52720a9b496285a5c69b8f15d7e0bd18eea004b": {
+        "node_type": "source",
+        "label": "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
+        "content_hash": "semantic_v1:1fa78ac3864025af0e71b4dae52720a9b496285a5c69b8f15d7e0bd18eea004b",
+        "pipeline_hash": "semantic_v1:43bcb03c8074d4a8a705659562a951d7770a37034bc7b0ba5a3a0483cfed42db",
+        "output_schema": {
+          "tag": {
+            "id": "int64"
+          },
+          "data": {
+            "doubled": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "source_node",
+          "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "source_config": {
+          "source_type": "node",
+          "name": "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
+          "tag_schema": {
+            "id": "int64"
+          },
+          "data_schema": {
+            "doubled": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "reconstructable": true
+      },
+      "semantic_v1:c3be90a915fda809f261da013dddbaaa2c4a18402c3dd0402acece0f8c3c1c87": {
+        "node_type": "function",
+        "label": "p",
+        "content_hash": "semantic_v1:c3be90a915fda809f261da013dddbaaa2c4a18402c3dd0402acece0f8c3c1c87",
+        "pipeline_hash": "semantic_v1:d7e01a4bb8c79bea25653e1ba804a693c1945257cf8bf39214901e883413f464",
+        "output_schema": {
+          "tag": {
+            "id": "int64"
+          },
+          "data": {
+            "plus": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "plus",
+          "768789a29a3d95a24e13295ed9c62f7a3c079cf5c281b2518afdb2cfe0d960b7",
+          "v0",
+          "python.function.v1"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "function_config": {
+          "uri": [
+            "plus",
+            "768789a29a3d95a24e13295ed9c62f7a3c079cf5c281b2518afdb2cfe0d960b7",
+            "v0",
+            "python.function.v1"
+          ],
+          "data_function": {
+            "data_function_type_id": "python.function.v1",
+            "uri": [
+              "plus",
+              "768789a29a3d95a24e13295ed9c62f7a3c079cf5c281b2518afdb2cfe0d960b7",
+              "v0",
+              "python.function.v1"
+            ],
+            "config": {
+              "module_path": "tests.test_pipeline.test_capture_boundary",
+              "callable_name": "plus",
+              "version": "v0.0",
+              "input_data_schema": {
+                "doubled": "<class 'int'>"
+              },
+              "output_data_schema": {
+                "plus": "<class 'int'>"
+              },
+              "output_keys": [
+                "plus"
+              ]
+            }
+          },
+          "pod_config": null,
+          "ctx_arg_name": null
+        },
+        "table_scope": "pipeline_hash",
+        "fall_through_tags": []
+      }
+    },
+    "edges": [
+      [
+        "semantic_v1:1fa78ac3864025af0e71b4dae52720a9b496285a5c69b8f15d7e0bd18eea004b",
+        "semantic_v1:c3be90a915fda809f261da013dddbaaa2c4a18402c3dd0402acece0f8c3c1c87"
+      ]
+    ]
+  },
+  "bindings": {
+    "sources": {
+      "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe": {
+        "source_type": "unknown"
+      }
+    },
+    "database": {
+      "type": "in_memory",
+      "base_path": [],
+      "max_hierarchy_depth": 10
+    },
+    "result_database": null
+  }
+}

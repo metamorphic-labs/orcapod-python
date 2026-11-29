@@ -1,0 +1,54 @@
+{
+  "adjacency": {
+    "ArrowTableStream:21c877d870de03cb119f7a1873ff4fa26daad95fee88250f18ea1987c4c2d227": [
+      [],
+      [
+        "d2"
+      ]
+    ],
+    "ArrowTableStream:b13f84a32964f4d42458a470bbf237961310965fb23d61f0aa2d58bdf24aa8ab": [
+      [],
+      [
+        "d1"
+      ]
+    ],
+    "d1": [
+      [
+        "ArrowTableStream:b13f84a32964f4d42458a470bbf237961310965fb23d61f0aa2d58bdf24aa8ab"
+      ],
+      []
+    ],
+    "d2": [
+      [
+        "ArrowTableStream:21c877d870de03cb119f7a1873ff4fa26daad95fee88250f18ea1987c4c2d227"
+      ],
+      []
+    ]
+  },
+  "dag_nodes": [
+    "ArrowTableStream:21c877d870de03cb119f7a1873ff4fa26daad95fee88250f18ea1987c4c2d227",
+    "ArrowTableStream:b13f84a32964f4d42458a470bbf237961310965fb23d61f0aa2d58bdf24aa8ab",
+    "d1",
+    "d2"
+  ],
+  "edges": [
+    [
+      "ArrowTableStream:21c877d870de03cb119f7a1873ff4fa26daad95fee88250f18ea1987c4c2d227",
+      "d2"
+    ],
+    [
+      "ArrowTableStream:b13f84a32964f4d42458a470bbf237961310965fb23d61f0aa2d58bdf24aa8ab",
+      "d1"
+    ]
+  ],
+  "labels": [
+    "ArrowTableStream:21c877d870de03cb119f7a1873ff4fa26daad95fee88250f18ea1987c4c2d227",
+    "ArrowTableStream:b13f84a32964f4d42458a470bbf237961310965fb23d61f0aa2d58bdf24aa8ab",
+    "d1",
+    "d2"
+  ],
+  "source_pods": [
+    "ArrowTableStream:21c877d870de03cb119f7a1873ff4fa26daad95fee88250f18ea1987c4c2d227",
+    "ArrowTableStream:b13f84a32964f4d42458a470bbf237961310965fb23d61f0aa2d58bdf24aa8ab"
+  ]
+}

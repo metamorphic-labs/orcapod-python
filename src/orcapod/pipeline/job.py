@@ -20,7 +20,7 @@ from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
-from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.nodes.source_node import SourceJobNode, SourceNodeBase
 from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
@@ -410,7 +410,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for key, stream in self._source_streams.items():
             if key in self._invocation_lut:
                 continue
-            compiled_key = self._compiled_keys.get(key, key)
+            compiled_key = key
             slot = self._persistent_node_map.get(compiled_key)
             if compiled_key in self._rebound_source_keys and isinstance(
                 slot, SourceJobNode
@@ -429,7 +429,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _source_node_from_recording(self, key: str) -> SourceJobNode:
         """Preserve an explicit binding when recompiling its slot."""
         stream = self._source_streams[key]
-        compiled_key = self._compiled_keys.get(key, key)
+        compiled_key = key
         if compiled_key in self._rebound_source_keys:
             slot = self._persistent_node_map.get(compiled_key)
             if isinstance(slot, SourceJobNode):
@@ -442,7 +442,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             elif isinstance(stream, RootSource):
                 name = stream.source_name
             raise binding_dependency_error(dependency, name)
-        return self.source_node_class.from_stream(stream)
+        captured = self._capture_nodes[key]
+        assert isinstance(captured, SourceNodeBase)
+        return self.source_node_class.from_stream(stream, name=captured.name)
 
     def compile(self) -> None:
         """Compile recorded invocations into a frozen DAG of job nodes.

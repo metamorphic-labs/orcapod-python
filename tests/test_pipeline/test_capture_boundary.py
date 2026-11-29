@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
+import orcapod
+
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod.core.operators import MergeJoin
 from orcapod.core.nodes.source_node import SourceJobNode, slot_name_for
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import InconsistentSourceError
-from orcapod.sources import DictSource
+from orcapod.errors import InconsistentSourceError, SourceSpecMismatchError
+from orcapod.pipeline.dag import OrcaDAG
+from orcapod.sources import CachedSource, DictSource
+from orcapod.types import Schema
 
 
 @function_pod(output_keys="doubled")
@@ -58,7 +67,7 @@ def new_job() -> PipelineJob:
     return PipelineJob("j", database=InMemoryArrowDatabase())
 
 
-def snapshot(graph: Pipeline | PipelineJob) -> tuple:
+def snapshot(graph: Pipeline | PipelineJob) -> tuple[object, ...]:
     return (
         tuple(graph.graph.nodes),
         tuple(graph.graph.edges),
@@ -256,3 +265,690 @@ def test_r52_standalone_job_slot_into_blueprint_refused() -> None:
     slot = SourceJobNode.from_stream(src(), name="slot")
     with Pipeline("p") as graph:
         refused(graph, lambda: double.pod(slot), foreign())
+
+
+def test_r08_equal_content_objects_refused() -> None:
+    for base in (3, 10):
+        with new_job() as job:
+            double.pod(src(), label="d")
+            refused(
+                job,
+                lambda: triple.pod(src(base=base), label="t"),
+                "Source 'dict_v1:a' has distinct source objects with one content hash "
+                "in step 'd' and step 't'. Build the source once and reuse the object. "
+                "If the source ID contributes to the hash, give each source its own source_id.",
+            )
+
+
+@pytest.mark.parametrize("graph_type", [Pipeline, PipelineJob])
+def test_r09_one_name_other_keys_refused(graph_type) -> None:
+    with graph_type("p") as graph:
+        double.pod(src(), label="d")
+        refused(
+            graph,
+            lambda: triple.pod(src(record_id_columns=["id"]), label="t"),
+            "Source 'dict_v1:a' has different key columns (record_id_columns) in "
+            "step 'd' and step 't'. Give the sources different source_id values. "
+            "ITL-1506 tracks distinct readings in distinct named slots.",
+        )
+
+
+def test_r15_prebuilt_over_own_slot_refused() -> None:
+    with new_job() as job:
+        double.pod(src(), label="d")
+    prebuilt = triple.pod(job.a)
+    with job:
+        refused(
+            job,
+            lambda: identity.pod(prebuilt),
+            "Capturing a prebuilt stream over source slot 'a' is not supported yet "
+            "(ITL-1559). Build the step inside the job from its slot, or pass the "
+            "source itself.",
+        )
+
+
+def test_r16_raw_without_system_tags_refused() -> None:
+    upstream = raw(src(), tagged=False)
+    with new_job() as job:
+        refused(
+            job,
+            lambda: double.pod(upstream),
+            missing_system_tags(slot_name_for(upstream)),
+            SourceSpecMismatchError,
+        )
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_r20_other_job_into_job_refused(bound: bool) -> None:
+    inner = instance(src() if bound else None)
+    with new_job() as job:
+        refused(job, lambda: plus.pod(inner.output), foreign(graph="job"))
+        refused(job, lambda: triple.pod(inner.slot), foreign(graph="job"))
+
+
+def test_r30_two_derived_objects_refused() -> None:
+    inner = instance(src())
+    inner.run()
+    first, second = inner.output.as_source(), inner.output.as_source()
+    with new_job() as job:
+        plus.pod(first, label="p1")
+        refused(
+            job,
+            lambda: plus.pod(second, label="p2"),
+            f"Source {first.source_id!r} has distinct source objects with one content "
+            "hash in step 'p1' and step 'p2'. Build the source once and reuse the object. "
+            "If the source ID contributes to the hash, give each source its own source_id.",
+        )
+
+
+def test_r31_loaded_derived_source_refused(tmp_path: Path) -> None:
+    inner = instance(src())
+    inner.run()
+    path = tmp_path / "inner.json"
+    inner.save(path)
+    loaded = PipelineJob.load(path, database=inner.database)
+    upstream = loaded.output.as_source()
+    with new_job() as job:
+        refused(
+            job,
+            lambda: plus.pod(upstream),
+            missing_system_tags(upstream.source_name),
+            SourceSpecMismatchError,
+        )
+
+
+def test_r33_cached_and_wrapped_refused() -> None:
+    source = src()
+    cache = CachedSource(source, cache_database=InMemoryArrowDatabase())
+    with new_job() as job:
+        double.pod(cache, label="d")
+        refused(
+            job,
+            lambda: triple.pod(source, label="t"),
+            "Source 'dict_v1:a' has distinct source objects with one content hash "
+            "in step 'd' and step 't'. Build the source once and reuse the object. "
+            "If the source ID contributes to the hash, give each source its own source_id.",
+        )
+
+
+def test_r36_slot_name_other_schema_refused() -> None:
+    with Pipeline("p") as graph:
+        double.pod(SourceNode.from_stream(src(), name="x"), label="d")
+        other = SourceNode(
+            name="x", tag_schema=Schema({}), data_schema=Schema({"x": int})
+        )
+        refused(
+            graph,
+            lambda: triple.pod(other, label="t"),
+            "Pipeline 'p' has 2 source nodes all named 'x' but with different schemas. "
+            "Assign distinct source_id values to the conflicting sources so each slot "
+            "has a unique, stable identity.",
+        )
+
+
+@function_pod(output_keys="value")
+def identity(tripled: int) -> int:
+    return tripled
+
+
+def missing_system_tags(name: str) -> str:
+    return (
+        f"SourceNode '{name}' is not compatible with the provided source. "
+        "a source must carry exactly one source-id and one record-id system-tag "
+        "column and no other, not []: a stream without system-tag columns "
+        "(a raw ArrowTableStream) cannot be bound or used as a pipeline's input; "
+        "wrap its table as a source, e.g. ArrowTableSource(stream.as_table(), "
+        "tag_columns=[...]) (binding such a stream is planned, ITL-1127)"
+    )
+
+
+def listings(graph: Pipeline | PipelineJob) -> dict[str, Any]:
+    dag = cast("OrcaDAG[Any]", graph.dag)
+    return {
+        "labels": sorted(graph.nodes),
+        "dag_nodes": sorted(node.label for node in dag.nodes()),
+        "edges": sorted([up.label, down.label] for up, down in dag.edges()),
+        "adjacency": {
+            node.label: [
+                sorted(up.label for up in dag.predecessors(node)),
+                sorted(down.label for down in dag.successors(node)),
+            ]
+            for node in dag.nodes()
+        },
+        "source_pods": sorted(graph.source_pods),
+    }
+
+
+@pytest.fixture(autouse=True)
+def saved_writer_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The main fixtures use one version string so this metadata can be compared
+    # byte for byte when installed from a different Git revision.
+    monkeypatch.setattr(orcapod, "__version__", "0.4.0")
+
+
+@pytest.fixture(params=["sync", "async"])
+def mode(request: pytest.FixtureRequest) -> str:
+    return request.param
+
+
+def run(job: PipelineJob, mode: str) -> None:
+    if mode == "async":
+        asyncio.run(job.run_async())
+    else:
+        job.run()
+
+
+def accepted(
+    row: str,
+    graph: Pipeline | PipelineJob,
+    tmp_path: Path,
+    *,
+    slots: set[str],
+    labels: set[str],
+    mode: str = "sync",
+    rows: dict[str, tuple[str, list[int]]] | None = None,
+) -> None:
+    path = tmp_path / f"{row}.json"
+    graph.save(path)
+    baseline = Path(__file__).with_name("fixtures") / "itl_1559_capture"
+    assert path.read_bytes() == (baseline / path.name).read_bytes()
+    assert listings(graph) == json.loads(
+        (baseline / f"{row}.listings.json").read_text()
+    )
+    assert set(graph.nodes) == labels
+    assert {node.name for node in graph.source_pods.values()} == slots
+    assert set(graph.graph.nodes) == {
+        node.node_hash().to_string() for node in graph.nodes.values()
+    }
+    assert len(graph.dag) == len(labels)
+    if rows is not None:
+        assert isinstance(graph, PipelineJob)
+        run(graph, mode)
+        for label, (column, values) in rows.items():
+            assert (
+                graph.nodes[label]
+                .as_table(columns={"sort_by_tags": True})[column]
+                .to_pylist()
+                == values
+            )
+
+
+def test_r01_step_inside_graph(tmp_path: Path, mode: str) -> None:
+    with new_job() as job:
+        step = double.pod(src(), label="d")
+        plus.pod(step, label="p")
+    accepted(
+        "01",
+        job,
+        tmp_path,
+        slots={"a"},
+        labels={"a", "d", "p"},
+        mode=mode,
+        rows={"d": ("doubled", [6, 8]), "p": ("plus", [7, 9])},
+    )
+
+
+def test_r02_own_node_later_capture(tmp_path: Path, mode: str) -> None:
+    with new_job() as job:
+        double.pod(src(), label="d")
+    with job:
+        plus.pod(job.d, label="p")
+    accepted(
+        "02",
+        job,
+        tmp_path,
+        slots={"a"},
+        labels={"a", "d", "p"},
+        mode=mode,
+        rows={"p": ("plus", [7, 9])},
+    )
+
+
+def test_r03_root_once(tmp_path: Path, mode: str) -> None:
+    with new_job() as job:
+        double.pod(src(), label="d")
+    accepted(
+        "03",
+        job,
+        tmp_path,
+        slots={"a"},
+        labels={"a", "d"},
+        mode=mode,
+        rows={"d": ("doubled", [6, 8])},
+    )
+
+
+def test_r04_same_object_same_pod(tmp_path: Path, mode: str) -> None:
+    source = src()
+    with new_job() as job:
+        double.pod(source, label="d1")
+        double.pod(source, label="d2")
+    accepted(
+        "04",
+        job,
+        tmp_path,
+        slots={"a"},
+        labels={"a", "d1"},
+        mode=mode,
+        rows={"d1": ("doubled", [6, 8])},
+    )
+
+
+def test_r05_same_object_two_pods(tmp_path: Path, mode: str) -> None:
+    source = src()
+    with new_job() as job:
+        double.pod(source, label="d")
+        triple.pod(source, label="t")
+    accepted(
+        "05",
+        job,
+        tmp_path,
+        slots={"a"},
+        labels={"a", "d", "t"},
+        mode=mode,
+        rows={"d": ("doubled", [6, 8]), "t": ("tripled", [9, 12])},
+    )
+
+
+def test_r10_prebuilt_once(tmp_path: Path, mode: str) -> None:
+    leaf = double.pod(src())
+    with new_job() as job:
+        plus.pod(leaf, label="p")
+    name = slot_name_for(leaf)
+    accepted(
+        "10",
+        job,
+        tmp_path,
+        slots={name},
+        labels={name, "p"},
+        mode=mode,
+        rows={"p": ("plus", [7, 9])},
+    )
+
+
+def test_r11_prebuilt_same_object_twice(tmp_path: Path, mode: str) -> None:
+    leaf = double.pod(src())
+    with new_job() as job:
+        plus.pod(leaf, label="p1")
+        plus.pod(leaf, label="p2")
+    name = slot_name_for(leaf)
+    accepted(
+        "11",
+        job,
+        tmp_path,
+        slots={name},
+        labels={name, "p1"},
+        mode=mode,
+        rows={"p1": ("plus", [7, 9])},
+    )
+
+
+def test_r13_prebuilt_other_content(tmp_path: Path, mode: str) -> None:
+    first, second = double.pod(src()), double.pod(src("b", 8))
+    with new_job() as job:
+        plus.pod(first, label="p1")
+        plus.pod(second, label="p2")
+    slots = {slot_name_for(first), slot_name_for(second)}
+    accepted(
+        "13",
+        job,
+        tmp_path,
+        slots=slots,
+        labels=slots | {"p1", "p2"},
+        mode=mode,
+        rows={"p1": ("plus", [7, 9]), "p2": ("plus", [17, 19])},
+    )
+
+
+def test_r14_prebuilt_and_its_root(tmp_path: Path, mode: str) -> None:
+    source = src()
+    leaf = double.pod(source)
+    with new_job() as job:
+        triple.pod(source, label="t")
+        plus.pod(leaf, label="p")
+    slots = {"a", slot_name_for(leaf)}
+    accepted(
+        "14",
+        job,
+        tmp_path,
+        slots=slots,
+        labels=slots | {"p", "t"},
+        mode=mode,
+        rows={"p": ("plus", [7, 9]), "t": ("tripled", [9, 12])},
+    )
+
+
+def test_r17_raw_once(tmp_path: Path, mode: str) -> None:
+    upstream = raw(src())
+    with new_job() as job:
+        double.pod(upstream, label="d")
+    name = slot_name_for(upstream)
+    accepted(
+        "17",
+        job,
+        tmp_path,
+        slots={name},
+        labels={name, "d"},
+        mode=mode,
+        rows={"d": ("doubled", [6, 8])},
+    )
+
+
+@pytest.mark.parametrize("job_graph", [False, True])
+def test_r18_raw_two_distinct(tmp_path: Path, mode: str, job_graph: bool) -> None:
+    graph = new_job() if job_graph else Pipeline("p")
+    table = src().as_table(columns={"system_tags": job_graph})
+    first, second = (
+        ArrowTableStream(table.slice(i, 1), tag_columns=["id"]) for i in range(2)
+    )
+    with graph:
+        double.pod(first, label="d1")
+        double.pod(second, label="d2")
+    slots = {slot_name_for(first), slot_name_for(second)}
+    accepted(
+        "18-job" if job_graph else "18-blueprint",
+        graph,
+        tmp_path,
+        slots=slots,
+        labels=slots | {"d1", "d2"},
+        mode=mode,
+        rows={"d1": ("doubled", [6]), "d2": ("doubled", [8])} if job_graph else None,
+    )
+
+
+def test_r29_derived_source(tmp_path: Path, mode: str) -> None:
+    inner = instance(src())
+    run(inner, mode)
+    upstream = inner.output.as_source()
+    with new_job() as job:
+        plus.pod(upstream, label="p")
+    name = upstream.source_name
+    accepted(
+        "29",
+        job,
+        tmp_path,
+        slots={name},
+        labels={name, "p"},
+        mode=mode,
+        rows={"p": ("plus", [7, 9])},
+    )
+
+
+def test_r32_cached_source(tmp_path: Path, mode: str) -> None:
+    upstream = CachedSource(src(), cache_database=InMemoryArrowDatabase())
+    with new_job() as job:
+        double.pod(upstream, label="d")
+    accepted(
+        "32",
+        job,
+        tmp_path,
+        slots={"a"},
+        labels={"a", "d"},
+        mode=mode,
+        rows={"d": ("doubled", [6, 8])},
+    )
+
+
+def test_r34_slot_name_same_leaf(tmp_path: Path, mode: str) -> None:
+    source = src()
+    with Pipeline("p") as graph:
+        double.pod(SourceNode.from_stream(source, name="x"), label="d")
+        triple.pod(SourceNode.from_stream(source, name="x"), label="t")
+    accepted("34", graph, tmp_path, slots={"x"}, labels={"x", "d", "t"})
+    job = PipelineJob.from_pipeline(
+        graph, database=InMemoryArrowDatabase(), sources={"x": source}
+    )
+    run(job, mode)
+    assert job.d.as_table()["doubled"].to_pylist() == [6, 8]
+    assert job.t.as_table()["tripled"].to_pylist() == [9, 12]
+
+
+def test_r39_slot_name_equals_step_label(tmp_path: Path, mode: str) -> None:
+    with Pipeline("p") as graph:
+        double.pod(src(), label="a")
+    accepted("39", graph, tmp_path, slots={"a"}, labels={"a", "a_1"})
+    job = PipelineJob.from_pipeline(
+        graph, database=InMemoryArrowDatabase(), sources={"a": src()}
+    )
+    run(job, mode)
+    assert job.a.as_table()["doubled"].to_pylist() == [6, 8]
+
+
+def test_r40_merge_join_repeated_input(tmp_path: Path, mode: str) -> None:
+    source = src()
+    with new_job() as job:
+        MergeJoin()(source, source, label="joined")
+    accepted("40", job, tmp_path, slots={"a"}, labels={"a", "joined"})
+    assert job.graph[job.a.node_hash().to_string()][job.joined.node_hash().to_string()][
+        "positions"
+    ] == (0, 1)
+
+    message = (
+        "BinaryOperator requires exactly two input streams"
+        if mode == "sync"
+        else r"zip\(\) argument 2 is longer"
+    )
+    with pytest.raises(ValueError, match=message):
+        run(job, mode)
+
+
+def test_r41_label_kept_as_main(tmp_path: Path, mode: str) -> None:
+    source = src()
+    with new_job() as job:
+        double.pod(source, label="r1")
+        double.pod(source, label="r2")
+        double.pod(source)
+    accepted(
+        "41",
+        job,
+        tmp_path,
+        slots={"a"},
+        labels={"a", "r1"},
+        mode=mode,
+        rows={"r1": ("doubled", [6, 8])},
+    )
+
+
+def check_foreign(first: PipelineJob, second: PipelineJob) -> None:
+    assert second.output not in first.dag
+    assert second.slot not in first.dag
+    with pytest.raises(KeyError):
+        _ = first.dag.predecessors(second.output)
+    with pytest.raises(KeyError):
+        _ = first.dag.successors(second.slot)
+
+
+def check_own(
+    graph: Pipeline | PipelineJob, label: str = "output", slot: str = "slot"
+) -> None:
+    output = graph.nodes[label]
+    source = graph.nodes[slot]
+    assert output is getattr(graph, label)
+    assert source is getattr(graph, slot)
+    assert output in graph.dag
+    assert source in graph.dag
+    assert any(node is source for node in graph.dag.predecessors(output))
+    assert any(node is output for node in graph.dag.successors(source))
+
+
+def test_r42_foreign_object_lookup() -> None:
+    check_foreign(instance(src("first")), instance(src("second", 7)))
+
+
+def test_r43_instances_different_sources() -> None:
+    first, second = instance(src("first")), instance(src("second", 7))
+    assert first.output != second.output
+    assert hash(first.output) != hash(second.output)
+    assert first.nodes["output"] is first.output
+    check_foreign(first, second)
+
+
+def test_r44_instances_same_source_object() -> None:
+    source = src()
+    first, second = instance(source), instance(source)
+    assert first.output == second.output
+    assert hash(first.output) == hash(second.output)
+    check_own(first)
+    check_foreign(first, second)
+
+
+def test_r45_instances_equal_source_objects() -> None:
+    first, second = instance(src()), instance(src())
+    assert first.output == second.output
+    assert hash(first.output) == hash(second.output)
+    check_own(first)
+    check_foreign(first, second)
+
+
+def test_r46_unbound_instances() -> None:
+    first, second = instance(), instance()
+    assert first.output == second.output
+    assert hash(first.output) == hash(second.output)
+    check_own(first)
+    check_foreign(first, second)
+
+
+def test_r47_bound_and_unbound_instance() -> None:
+    first, second = instance(src()), instance()
+    assert first.output != second.output
+    assert hash(first.output) != hash(second.output)
+    check_foreign(first, second)
+
+
+def test_r48_own_node_after_from_pipeline_bind() -> None:
+    check_own(instance(src()))
+
+
+def test_r49_own_node_captured_job() -> None:
+    with new_job() as job:
+        double.pod(src(), label="d")
+    check_own(job, "d", "a")
+
+
+def test_r50_own_node_unbound_then_bind() -> None:
+    job = instance()
+    output = job.output
+    check_own(job)
+    job.bind(sources={"slot": src()})
+    check_own(job)
+    assert job.output is output
+
+
+def test_r51_blueprint_membership() -> None:
+    graph = blueprint()
+    job = PipelineJob.from_pipeline(graph)
+    check_own(graph)
+    assert job.output not in graph.dag
+    assert job.slot not in graph.dag
+    with pytest.raises(KeyError):
+        _ = graph.dag.predecessors(job.output)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        test_r01_step_inside_graph,
+        test_r02_own_node_later_capture,
+        test_r03_root_once,
+        test_r04_same_object_same_pod,
+        test_r05_same_object_two_pods,
+        test_r10_prebuilt_once,
+        test_r11_prebuilt_same_object_twice,
+        test_r13_prebuilt_other_content,
+        test_r14_prebuilt_and_its_root,
+        test_r17_raw_once,
+        pytest.param(partial(test_r18_raw_two_distinct, job_graph=True), id="r18_job"),
+        pytest.param(
+            partial(test_r18_raw_two_distinct, job_graph=False), id="r18_blueprint"
+        ),
+        test_r29_derived_source,
+        test_r32_cached_source,
+        test_r34_slot_name_same_leaf,
+        test_r39_slot_name_equals_step_label,
+        test_r40_merge_join_repeated_input,
+        test_r41_label_kept_as_main,
+    ],
+    ids=lambda test: test.__name__,
+)
+def test_graph_layer_uses_no_node_equality(
+    case: Callable[[Path, str], None],
+    tmp_path: Path,
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextvars import ContextVar
+
+    from orcapod.core.nodes.source_node import SourceNodeBase
+    from orcapod.core.streams.base import StreamBase
+    from orcapod.pipeline import dag, graph
+    from orcapod.pipeline.pod_invocation import PodInvocation
+
+    projecting = ContextVar("projecting", default=False)
+    projection = dag.project_legacy_graph
+
+    def allow_projection(*args, **kwargs):
+        token = projecting.set(True)
+        try:
+            return projection(*args, **kwargs)
+        finally:
+            projecting.reset(token)
+
+    def guard(method):
+        def checked(node, *args):
+            assert projecting.get(), f"{type(node).__name__}.{method.__name__}"
+            return method(node, *args)
+
+        return checked
+
+    monkeypatch.setattr(dag, "project_legacy_graph", allow_projection)
+    monkeypatch.setattr(graph, "project_legacy_graph", allow_projection)
+    for cls in (StreamBase, SourceNodeBase, PodInvocation):
+        monkeypatch.setattr(cls, "__hash__", guard(cls.__hash__))
+        monkeypatch.setattr(cls, "__eq__", guard(cls.__eq__))
+    case(tmp_path, mode)
+    loaded: Pipeline | PipelineJob
+    for path in tmp_path.glob("*.json"):
+        descriptor = json.loads(path.read_text())
+        if "orcapod_pipeline_job_version" in descriptor:
+            loaded = PipelineJob.load(path, database=InMemoryArrowDatabase())
+            _ = loaded.run(load_only=True)
+            for node in loaded.dag:
+                if not isinstance(node, SourceJobNode):
+                    node.clear_cache()
+        else:
+            loaded = Pipeline.load(path)
+        _ = listings(loaded)
+
+
+def test_keys_fixed_at_capture(tmp_path: Path) -> None:
+    with Pipeline("fixed", auto_compile=False) as graph:
+        double.pod(src(), label="d")
+    keys = set(graph.graph.nodes)
+    graph.compile()
+    assert set(graph.graph.nodes) == keys
+    job = PipelineJob.from_pipeline(graph, database=InMemoryArrowDatabase())
+    path = tmp_path / "keys.json"
+    job.save(path)
+    wire_keys = set(json.loads(path.read_text())["pipeline"]["nodes"])
+    for source in (src(), src("rebound", 8)):
+        job.bind(sources={"a": source})
+        job.compile()
+        assert set(job.graph.nodes) == keys
+        job.save(path)
+        assert set(json.loads(path.read_text())["pipeline"]["nodes"]) == wire_keys
+
+
+def test_names_before_comparison() -> None:
+    source = src()
+    outside = double.pod(source)
+    with new_job() as job:
+        inside = double.pod(source, label="inside")
+        plus.pod(inside, label="after_inside")
+        plus.pod(outside, label="after_outside")
+    assert {node.name for node in job.source_pods.values()} == {
+        "a",
+        slot_name_for(outside),
+    }
+    assert job.after_inside.upstreams[0] is job.inside
+    assert job.after_outside.upstreams[0] is job.source_pods[slot_name_for(outside)]
+    assert job.after_inside.node_hash() != job.after_outside.node_hash()

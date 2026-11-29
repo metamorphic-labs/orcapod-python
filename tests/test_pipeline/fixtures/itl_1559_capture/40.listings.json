@@ -1,0 +1,33 @@
+{
+  "adjacency": {
+    "a": [
+      [],
+      [
+        "joined"
+      ]
+    ],
+    "joined": [
+      [
+        "a"
+      ],
+      []
+    ]
+  },
+  "dag_nodes": [
+    "a",
+    "joined"
+  ],
+  "edges": [
+    [
+      "a",
+      "joined"
+    ]
+  ],
+  "labels": [
+    "a",
+    "joined"
+  ],
+  "source_pods": [
+    "a"
+  ]
+}

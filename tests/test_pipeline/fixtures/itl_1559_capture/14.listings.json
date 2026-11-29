@@ -1,0 +1,54 @@
+{
+  "adjacency": {
+    "a": [
+      [],
+      [
+        "t"
+      ]
+    ],
+    "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe": [
+      [],
+      [
+        "p"
+      ]
+    ],
+    "p": [
+      [
+        "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe"
+      ],
+      []
+    ],
+    "t": [
+      [
+        "a"
+      ],
+      []
+    ]
+  },
+  "dag_nodes": [
+    "a",
+    "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
+    "p",
+    "t"
+  ],
+  "edges": [
+    [
+      "a",
+      "t"
+    ],
+    [
+      "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
+      "p"
+    ]
+  ],
+  "labels": [
+    "a",
+    "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
+    "p",
+    "t"
+  ],
+  "source_pods": [
+    "a",
+    "double:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe"
+  ]
+}

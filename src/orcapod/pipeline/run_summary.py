@@ -17,13 +17,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from orcapod.core.result_cache import ResultCache
-from orcapod.pipeline.dag import node_key_in, predecessors_of
 from orcapod.pipeline.observer import NoOpLogger
 from orcapod.pipeline.observer_losses import ascii_loss_text
 from orcapod.pipeline.restrictions import restriction_text
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
     from types import FrameType
 
     from orcapod.pipeline.observer_losses import LostObserverEvents
@@ -46,7 +45,7 @@ class NodeRunSummary:
     """What one function node did with its rows in a run.
 
     Attributes:
-        label: The node's display label.
+        label: The node's label, its key in ``job.nodes``.
         computed: Rows whose function ran and returned.
         reused: Rows whose result was read from the database instead.
         failed: Rows whose function raised; the run skipped them.
@@ -59,7 +58,6 @@ class NodeRunSummary:
             the rows those results would have given (a group may be partial).
         held: The rows of a node the run did not run because it held a current run
             from its previous run (ITL-1095): it computed, read and wrote nothing.
-        node_key: The graph key of the executing node.
     """
 
     label: str
@@ -70,7 +68,6 @@ class NodeRunSummary:
     not_stored: int = 0
     inputs_incomplete: tuple[str, ...] = ()
     held: int = 0
-    node_key: str | None = None
 
     @property
     def rows(self) -> int:
@@ -91,8 +88,8 @@ class RunSummary:
 
     Attributes:
         job_name: The job's name.
-        nodes: Per function node, in run order, keyed by graph identity.
-        nodes_by_label: The same summaries indexed by display label.
+        nodes: Per function node, in run order, keyed by label.
+        nodes_by_label: The same summaries indexed by label.
         load_only: Whether the run was a load-only run (``job.run(load_only=True)``):
             it computed nothing; ``reused`` counts the rows it loaded.
         target: For the run of one node and the nodes it depends on
@@ -155,13 +152,8 @@ class RunSummary:
                 observer kind.
         """
         self.job_name: str = job_name
-        self.nodes: Mapping[str, NodeRunSummary] = {
-            node.node_key if node.node_key is not None else node.label: node
-            for node in nodes
-        }
-        self.nodes_by_label: Mapping[str, NodeRunSummary] = {
-            node.label: node for node in nodes
-        }
+        self.nodes: Mapping[str, NodeRunSummary] = {node.label: node for node in nodes}
+        self.nodes_by_label = self.nodes
         self.load_only: bool = load_only
         self.target: str | None = target
         self.unchecked_sources: tuple[str, ...] = tuple(unchecked_sources)
@@ -223,14 +215,12 @@ class RunSummary:
         Raises:
             KeyError: If no function node of the run has that label.
         """
-        if label is not None and label not in self.nodes_by_label:
+        if label is not None and label not in self.nodes:
             raise KeyError(
                 f"No function node {label!r} in this run; its function nodes are "
-                f"{sorted(self.nodes_by_label)}."
+                f"{sorted(self.nodes)}."
             )
-        candidates = (
-            [self.nodes_by_label[label]] if label is not None else self.nodes.values()
-        )
+        candidates = [self.nodes[label]] if label is not None else self.nodes.values()
         for node in candidates:
             if node.first_error is not None:
                 traceback.print_exception(node.first_error)
@@ -457,7 +447,7 @@ def _traceback_call(label: str, target: str | None = None) -> str:
     A JSON string is a valid Python string literal, and keeps double quotes. A node
     run's summary is kept on its node (``target``), a job run's on the job.
     """
-    owner = "job" if target is None else f"job.nodes_by_label[{json.dumps(target)}]"
+    owner = "job" if target is None else f"job.nodes[{json.dumps(target)}]"
     return f"{owner}.last_run.print_traceback({json.dumps(label)})"
 
 
@@ -540,33 +530,27 @@ class RunCountingObserver:
         self._reused: dict[str, int] = {}
         self._failed: dict[str, int] = {}
         self._first_error: dict[str, BaseException] = {}
-        self._node_keys: dict[str, str] = {}
 
-    def node_summary(self, label: str, node_key: str | None = None) -> NodeRunSummary:
+    def node_summary(self, label: str) -> NodeRunSummary:
         """The counts of node ``label``; zeros when it saw no rows.
 
         Args:
             label: The node's label.
-            node_key: The graph key, when supplied by the run plan.
 
         Returns:
             The node's summary.
         """
         with self._lock:
-            observed_key = self._node_keys.get(label, label)
             return NodeRunSummary(
                 label=label,
-                computed=self._computed.get(observed_key, 0),
-                reused=self._reused.get(observed_key, 0),
-                failed=self._failed.get(observed_key, 0),
-                first_error=self._first_error.get(observed_key),
-                node_key=node_key
-                if node_key is not None
-                else self._node_keys.get(label),
+                computed=self._computed.get(label, 0),
+                reused=self._reused.get(label, 0),
+                failed=self._failed.get(label, 0),
+                first_error=self._first_error.get(label),
             )
 
     def contextualize(self, *identity_path: str) -> RunCountingObserver:
-        """Return this observer, which tracks all nodes in the run."""
+        """Return this observer: counts are keyed by node label, not identity path."""
         return self
 
     def on_run_start(self, run_id: str, pipeline_uri: str = "") -> None:
@@ -578,9 +562,7 @@ class RunCountingObserver:
     def on_node_start(
         self, node_label: str, node_hash: str, tag_schema: SchemaLike | None = None
     ) -> None:
-        """Associate subsequent row events with the node's graph key."""
-        with self._lock:
-            self._node_keys[node_label] = node_hash
+        """Nothing to count."""
 
     def on_node_end(self, node_label: str, node_hash: str) -> None:
         """Nothing to count."""
@@ -606,17 +588,15 @@ class RunCountingObserver:
         )
         counts = self._reused if from_store else self._computed
         with self._lock:
-            key = self._node_keys.get(node_label, node_label)
-            counts[key] = counts.get(key, 0) + 1
+            counts[node_label] = counts.get(node_label, 0) + 1
 
     def on_data_crash(
         self, node_label: str, tag: TagProtocol, data: DataProtocol, error: Exception
     ) -> None:
         """Count the row as failed; keep the node's first error."""
         with self._lock:
-            key = self._node_keys.get(node_label, node_label)
-            self._failed[key] = self._failed.get(key, 0) + 1
-            _ = self._first_error.setdefault(key, error)
+            self._failed[node_label] = self._failed.get(node_label, 0) + 1
+            _ = self._first_error.setdefault(node_label, error)
 
     def create_data_logger(self, tag: TagProtocol, data: DataProtocol) -> Any:
         """No logging of its own."""
@@ -650,23 +630,24 @@ def run_node_summaries(
     )
 
     order = list(dag.topological_sort())
-    position = {node_key_in(dag, node): index for index, node in enumerate(order)}
-    skipping_above: dict[Hashable, set[Hashable]] = {}
+    position = {id(node): index for index, node in enumerate(order)}
+    skipping_above: dict[int, set[int]] = {}
     summaries: list[NodeRunSummary] = []
     for node in order:
-        above: set[Hashable] = set()
-        for upstream in predecessors_of(dag, node):
-            above |= skipping_above.get(node_key_in(dag, upstream), set())
+        above: set[int] = set()
+        for upstream in dag.predecessors(node):
+            above |= skipping_above.get(id(upstream), set())
             if getattr(upstream, "last_run_not_stored", 0):
-                above.add(node_key_in(dag, upstream))
-        skipping_above[node_key_in(dag, node)] = above
+                above.add(id(upstream))
+        skipping_above[id(node)] = above
         # A stream outside the job (in a node.run() graph) is no node of the run.
         if getattr(node, "node_type", None) is None:
             continue
         if not (is_function_node(node) or is_side_effect_function_node(node)):
             continue
-        node_key = str(node_key_in(dag, node))
-        held_rows = held.get(node) if held is not None else None
+        held_rows = next(
+            (count for other, count in (held or {}).items() if other is node), None
+        )
         labels = tuple(
             order[index].label for index in sorted(position[key] for key in above)
         )
@@ -684,13 +665,12 @@ def run_node_summaries(
                     not_stored=getattr(node, "last_run_not_stored", 0),
                     inputs_incomplete=labels,
                     held=held_rows,
-                    node_key=node_key,
                 )
             )
             continue
         summaries.append(
             replace(
-                counter.node_summary(label, node_key),
+                counter.node_summary(label),
                 not_stored=getattr(node, "last_run_not_stored", 0),
                 inputs_incomplete=labels,
             )

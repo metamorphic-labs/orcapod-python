@@ -1,0 +1,182 @@
+{
+  "orcapod_pipeline_version": "0.4.0",
+  "orcapod_version": "0.4.0",
+  "pipeline": {
+    "name": [
+      "p"
+    ]
+  },
+  "nodes": {
+    "semantic_v1:aa9723be14dfa41a1ab3a6b938a12df9a5892f147171c38900189dfabebfeda0": {
+      "node_type": "source",
+      "label": "x",
+      "content_hash": "semantic_v1:aa9723be14dfa41a1ab3a6b938a12df9a5892f147171c38900189dfabebfeda0",
+      "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
+      "output_schema": {
+        "tag": {
+          "id": "int64"
+        },
+        "data": {
+          "x": "int64"
+        },
+        "nullable": {
+          "tag": [],
+          "data": []
+        }
+      },
+      "node_uri": [
+        "source_node",
+        "x"
+      ],
+      "data_context_key": "std:v1:default",
+      "config": null,
+      "source_config": {
+        "source_type": "node",
+        "name": "x",
+        "tag_schema": {
+          "id": "int64"
+        },
+        "data_schema": {
+          "x": "int64"
+        },
+        "nullable": {
+          "tag": [],
+          "data": []
+        }
+      },
+      "reconstructable": true
+    },
+    "semantic_v1:7d7cddf74b3b9d02b1e38c71ff5c6721fd66a298112e9aea93be4f700ac4e00c": {
+      "node_type": "function",
+      "label": "d",
+      "content_hash": "semantic_v1:7d7cddf74b3b9d02b1e38c71ff5c6721fd66a298112e9aea93be4f700ac4e00c",
+      "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
+      "output_schema": {
+        "tag": {
+          "id": "int64"
+        },
+        "data": {
+          "doubled": "int64"
+        },
+        "nullable": {
+          "tag": [],
+          "data": []
+        }
+      },
+      "node_uri": [
+        "double",
+        "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+        "v0",
+        "python.function.v1"
+      ],
+      "data_context_key": "std:v1:default",
+      "config": null,
+      "function_config": {
+        "uri": [
+          "double",
+          "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+          "v0",
+          "python.function.v1"
+        ],
+        "data_function": {
+          "data_function_type_id": "python.function.v1",
+          "uri": [
+            "double",
+            "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+            "v0",
+            "python.function.v1"
+          ],
+          "config": {
+            "module_path": "tests.test_pipeline.test_capture_boundary",
+            "callable_name": "double",
+            "version": "v0.0",
+            "input_data_schema": {
+              "x": "<class 'int'>"
+            },
+            "output_data_schema": {
+              "doubled": "<class 'int'>"
+            },
+            "output_keys": [
+              "doubled"
+            ]
+          }
+        },
+        "pod_config": null,
+        "ctx_arg_name": null
+      },
+      "table_scope": "pipeline_hash",
+      "fall_through_tags": []
+    },
+    "semantic_v1:876edc759b78b284f3192285a11c33ac65d5fedf6e4601db8cff2b6218caf765": {
+      "node_type": "function",
+      "label": "t",
+      "content_hash": "semantic_v1:876edc759b78b284f3192285a11c33ac65d5fedf6e4601db8cff2b6218caf765",
+      "pipeline_hash": "semantic_v1:bb10ba62f2d80dbe9d36382f27882d0ceff948c4be9d76ed41a4ba084740f2e5",
+      "output_schema": {
+        "tag": {
+          "id": "int64"
+        },
+        "data": {
+          "tripled": "int64"
+        },
+        "nullable": {
+          "tag": [],
+          "data": []
+        }
+      },
+      "node_uri": [
+        "triple",
+        "26c5b4f8dba9c129958188b3ce9866ab893778107af663614edef70d99bda9ce",
+        "v0",
+        "python.function.v1"
+      ],
+      "data_context_key": "std:v1:default",
+      "config": null,
+      "function_config": {
+        "uri": [
+          "triple",
+          "26c5b4f8dba9c129958188b3ce9866ab893778107af663614edef70d99bda9ce",
+          "v0",
+          "python.function.v1"
+        ],
+        "data_function": {
+          "data_function_type_id": "python.function.v1",
+          "uri": [
+            "triple",
+            "26c5b4f8dba9c129958188b3ce9866ab893778107af663614edef70d99bda9ce",
+            "v0",
+            "python.function.v1"
+          ],
+          "config": {
+            "module_path": "tests.test_pipeline.test_capture_boundary",
+            "callable_name": "triple",
+            "version": "v0.0",
+            "input_data_schema": {
+              "x": "<class 'int'>"
+            },
+            "output_data_schema": {
+              "tripled": "<class 'int'>"
+            },
+            "output_keys": [
+              "tripled"
+            ]
+          }
+        },
+        "pod_config": null,
+        "ctx_arg_name": null
+      },
+      "table_scope": "pipeline_hash",
+      "fall_through_tags": []
+    }
+  },
+  "edges": [
+    [
+      "semantic_v1:aa9723be14dfa41a1ab3a6b938a12df9a5892f147171c38900189dfabebfeda0",
+      "semantic_v1:7d7cddf74b3b9d02b1e38c71ff5c6721fd66a298112e9aea93be4f700ac4e00c"
+    ],
+    [
+      "semantic_v1:aa9723be14dfa41a1ab3a6b938a12df9a5892f147171c38900189dfabebfeda0",
+      "semantic_v1:876edc759b78b284f3192285a11c33ac65d5fedf6e4601db8cff2b6218caf765"
+    ]
+  ]
+}

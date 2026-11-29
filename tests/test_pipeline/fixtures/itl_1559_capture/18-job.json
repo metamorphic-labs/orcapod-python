@@ -1,0 +1,250 @@
+{
+  "orcapod_pipeline_job_version": "0.4.0",
+  "orcapod_version": "0.4.0",
+  "run": {
+    "run_id": null,
+    "status": "pending",
+    "unbound_sources": [],
+    "node_job_content_hashes": {
+      "d1": "semantic_v1:b7846bef1a5f57f096bea3cc272154d33a7cce8f4af641ea3c091e3e3bc1a654",
+      "d2": "semantic_v1:f3fef0d9db618f8c2ba6b9fce57a914511c53f9cee37ad125f4067e1446924ef"
+    }
+  },
+  "pipeline": {
+    "orcapod_pipeline_version": "0.4.0",
+    "orcapod_version": "0.4.0",
+    "pipeline": {
+      "name": [
+        "j"
+      ]
+    },
+    "nodes": {
+      "semantic_v1:72662fbd991c89188ab855e5d991ac263d1d49fdf148261f4bfd75bc9555dd4a": {
+        "node_type": "source",
+        "label": "ArrowTableStream:5c764da3752aecedafd7810ffd3bf83941bf7396c5cab8d3e66a05f8e4a1e0c8",
+        "content_hash": "semantic_v1:72662fbd991c89188ab855e5d991ac263d1d49fdf148261f4bfd75bc9555dd4a",
+        "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
+        "output_schema": {
+          "tag": {
+            "id": "int64"
+          },
+          "data": {
+            "x": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "source_node",
+          "ArrowTableStream:5c764da3752aecedafd7810ffd3bf83941bf7396c5cab8d3e66a05f8e4a1e0c8"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "source_config": {
+          "source_type": "node",
+          "name": "ArrowTableStream:5c764da3752aecedafd7810ffd3bf83941bf7396c5cab8d3e66a05f8e4a1e0c8",
+          "tag_schema": {
+            "id": "int64"
+          },
+          "data_schema": {
+            "x": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "reconstructable": true
+      },
+      "semantic_v1:9bb1a1be8734be3981c822ffa3edf5a4b765b3db790c84fb68025dc1706a0e98": {
+        "node_type": "source",
+        "label": "ArrowTableStream:740703a7ea76f1fdcc72d899bf8148b93087f2f887f6479c28c1e5d9bd0d946c",
+        "content_hash": "semantic_v1:9bb1a1be8734be3981c822ffa3edf5a4b765b3db790c84fb68025dc1706a0e98",
+        "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
+        "output_schema": {
+          "tag": {
+            "id": "int64"
+          },
+          "data": {
+            "x": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "source_node",
+          "ArrowTableStream:740703a7ea76f1fdcc72d899bf8148b93087f2f887f6479c28c1e5d9bd0d946c"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "source_config": {
+          "source_type": "node",
+          "name": "ArrowTableStream:740703a7ea76f1fdcc72d899bf8148b93087f2f887f6479c28c1e5d9bd0d946c",
+          "tag_schema": {
+            "id": "int64"
+          },
+          "data_schema": {
+            "x": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "reconstructable": true
+      },
+      "semantic_v1:ec2b293d01c980a2276fb3f4cd485bbdcda2c649a8fe59354e0ce2d5b1392a93": {
+        "node_type": "function",
+        "label": "d1",
+        "content_hash": "semantic_v1:ec2b293d01c980a2276fb3f4cd485bbdcda2c649a8fe59354e0ce2d5b1392a93",
+        "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
+        "output_schema": {
+          "tag": {
+            "id": "int64"
+          },
+          "data": {
+            "doubled": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "double",
+          "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+          "v0",
+          "python.function.v1"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "function_config": {
+          "uri": [
+            "double",
+            "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+            "v0",
+            "python.function.v1"
+          ],
+          "data_function": {
+            "data_function_type_id": "python.function.v1",
+            "uri": [
+              "double",
+              "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+              "v0",
+              "python.function.v1"
+            ],
+            "config": {
+              "module_path": "tests.test_pipeline.test_capture_boundary",
+              "callable_name": "double",
+              "version": "v0.0",
+              "input_data_schema": {
+                "x": "<class 'int'>"
+              },
+              "output_data_schema": {
+                "doubled": "<class 'int'>"
+              },
+              "output_keys": [
+                "doubled"
+              ]
+            }
+          },
+          "pod_config": null,
+          "ctx_arg_name": null
+        },
+        "table_scope": "pipeline_hash",
+        "fall_through_tags": []
+      },
+      "semantic_v1:fe232d18e97650b67e0e61babb2105a62c2161503329f4d6e0a0a0710147789a": {
+        "node_type": "function",
+        "label": "d2",
+        "content_hash": "semantic_v1:fe232d18e97650b67e0e61babb2105a62c2161503329f4d6e0a0a0710147789a",
+        "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
+        "output_schema": {
+          "tag": {
+            "id": "int64"
+          },
+          "data": {
+            "doubled": "int64"
+          },
+          "nullable": {
+            "tag": [],
+            "data": []
+          }
+        },
+        "node_uri": [
+          "double",
+          "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+          "v0",
+          "python.function.v1"
+        ],
+        "data_context_key": "std:v1:default",
+        "config": null,
+        "function_config": {
+          "uri": [
+            "double",
+            "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+            "v0",
+            "python.function.v1"
+          ],
+          "data_function": {
+            "data_function_type_id": "python.function.v1",
+            "uri": [
+              "double",
+              "ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be",
+              "v0",
+              "python.function.v1"
+            ],
+            "config": {
+              "module_path": "tests.test_pipeline.test_capture_boundary",
+              "callable_name": "double",
+              "version": "v0.0",
+              "input_data_schema": {
+                "x": "<class 'int'>"
+              },
+              "output_data_schema": {
+                "doubled": "<class 'int'>"
+              },
+              "output_keys": [
+                "doubled"
+              ]
+            }
+          },
+          "pod_config": null,
+          "ctx_arg_name": null
+        },
+        "table_scope": "pipeline_hash",
+        "fall_through_tags": []
+      }
+    },
+    "edges": [
+      [
+        "semantic_v1:72662fbd991c89188ab855e5d991ac263d1d49fdf148261f4bfd75bc9555dd4a",
+        "semantic_v1:fe232d18e97650b67e0e61babb2105a62c2161503329f4d6e0a0a0710147789a"
+      ],
+      [
+        "semantic_v1:9bb1a1be8734be3981c822ffa3edf5a4b765b3db790c84fb68025dc1706a0e98",
+        "semantic_v1:ec2b293d01c980a2276fb3f4cd485bbdcda2c649a8fe59354e0ce2d5b1392a93"
+      ]
+    ]
+  },
+  "bindings": {
+    "sources": {
+      "ArrowTableStream:5c764da3752aecedafd7810ffd3bf83941bf7396c5cab8d3e66a05f8e4a1e0c8": {
+        "source_type": "unknown"
+      },
+      "ArrowTableStream:740703a7ea76f1fdcc72d899bf8148b93087f2f887f6479c28c1e5d9bd0d946c": {
+        "source_type": "unknown"
+      }
+    },
+    "database": {
+      "type": "in_memory",
+      "base_path": [],
+      "max_hierarchy_depth": 10
+    },
+    "result_database": null
+  }
+}

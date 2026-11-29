@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -163,9 +164,8 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         """Resolve the legacy key for captured, restored, and job-derived nodes."""
         if key in self._saved_keys:
             return self._saved_keys[key]
-        capture_key = self._capture_keys.get(key, key)
-        if capture_key in self._captured_wire_keys:
-            return self._captured_wire_keys[capture_key]
+        if key in self._captured_wire_keys:
+            return self._captured_wire_keys[key]
         return element.content_hash().to_string()
 
     def save(self, path: str | Path) -> None:
@@ -209,18 +209,14 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             for key, node in self._persistent_node_map.items()
         )
         capture_order = {
-            self._compiled_keys[key]: node
+            key: self._persistent_node_map[key]
             for key in self._captured_wire_keys
-            if key in self._compiled_keys
-            and (node := self._persistent_node_map.get(self._compiled_keys[key]))
-            is not None
+            if key in self._persistent_node_map
         }
 
         def prefer(candidate: str, previous: str) -> bool:
-            current = self._invocation_lut.get(
-                self._capture_keys.get(candidate, candidate)
-            )
-            prior = self._invocation_lut.get(self._capture_keys.get(previous, previous))
+            current = self._invocation_lut.get(candidate)
+            prior = self._invocation_lut.get(previous)
             return (
                 current is not None
                 and prior is not None
@@ -253,7 +249,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             for wire in nx.topological_sort(wire_graph):
                 key = keys[wire]
                 node = nodes_to_save[key]
-                invocation = self._invocation_lut.get(self._capture_keys.get(key, key))
+                invocation = self._invocation_lut.get(key)
                 if invocation is not None:
                     upstreams = tuple(
                         wire_nodes[file_keys[aliases[graph_key(upstream)]]]
@@ -880,8 +876,9 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         clone._persistent_node_map = self._persistent_node_map
         clone._saved_keys = self._saved_keys
         clone._captured_wire_keys = self._captured_wire_keys
-        clone._capture_keys = self._capture_keys
-        clone._compiled_keys = self._compiled_keys
+        clone._capture_nodes = self._capture_nodes
+        clone._capture_leaves = self._capture_leaves
+        clone._captured_calls = self._captured_calls
         clone._capture_graph = self._capture_graph
         clone._loaded_input_keys = self._loaded_input_keys
         clone._node_graph = self._node_graph

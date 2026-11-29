@@ -46,23 +46,22 @@ def graph_key(
     element: _GraphIdentity | None,
     *,
     legacy_key: str | None = None,
-    capture_slots: bool = False,
+    use_published: bool = True,
 ) -> str:
     """Use the node hash or retain a separately namespaced legacy graph key."""
     if element is not None:
         if (
-            isinstance(element, IdentityChainsMixin)
+            use_published
+            and isinstance(element, IdentityChainsMixin)
             and element._compiled_graph_key is not None
         ):
             return element._compiled_graph_key
         try:
-            if capture_slots and isinstance(element, IdentityChainsMixin):
-                return element._node_hash(capture_slots=True).to_string()
             return element.node_hash().to_string()
         except UndefinedIdentityError:
             if legacy_key is None:
                 legacy_key = (
-                    element._legacy_graph_identity(capture_slots=capture_slots)
+                    element._legacy_graph_identity(use_published=use_published)
                     if isinstance(element, IdentityChainsMixin)
                     else element.pipeline_hash().to_string()
                 )
@@ -153,11 +152,9 @@ class IdentityWalk:
         hasher: SemanticHasherProtocol,
         *,
         include_sources: bool,
-        capture_slots: bool = False,
     ) -> None:
         self.hasher = hasher
         self.include_sources = include_sources
-        self.capture_slots = capture_slots
         self._consumer: IdentityChainsMixin | None = None
 
     def depend_on(self, element: IdentityChainsMixin) -> None:
@@ -166,18 +163,6 @@ class IdentityWalk:
         if consumer is not None and consumer is not element:
             element._identity_dependents[id(consumer)] = consumer
             consumer._identity_dependencies[id(element)] = element
-
-    def capture_slot_name(self, stream: StreamProtocol) -> str:
-        """Name a captured raw leaf using the digest also used when promoting it."""
-        from orcapod.core.nodes.source_node import slot_name_for
-
-        # Ordinary node hashes cannot read data. Capture already needs this
-        # digest to declare the implicit slot, so allow that one content read.
-        token = _reading_chains.set(False)
-        try:
-            return slot_name_for(stream)
-        finally:
-            _reading_chains.reset(token)
 
     def binding_hash(self, stream: ContentIdentifiableProtocol) -> ContentHash | None:
         """Resolve the legacy preimage with live slot bindings and a transient cache."""
@@ -452,10 +437,10 @@ class IdentityChainsMixin(ABC):
 
     _compiled_graph_key: str | None = None
 
-    def _legacy_graph_identity(self, *, capture_slots: bool = False) -> str:
+    def _legacy_graph_identity(self, *, use_published: bool = True) -> str:
         """Address a legacy node by structure, slot name and positioned inputs."""
         inputs = tuple(
-            graph_key(stream, capture_slots=capture_slots)
+            graph_key(stream, use_published=use_published)
             for stream in self._identity_inputs()
         )
         return _hash(
@@ -464,7 +449,7 @@ class IdentityChainsMixin(ABC):
         ).to_string()
 
     # Defaults cover loaded stubs constructed without __init__.
-    _identity_cache: dict[tuple[str, bool, bool], IdentityChains] | None = None
+    _identity_cache: dict[tuple[str, bool], IdentityChains] | None = None
     _identity_name_hashes: dict[tuple[str, tuple[object, ...]], ContentHash] | None = (
         None
     )
@@ -582,10 +567,10 @@ class IdentityChainsMixin(ABC):
         if self._identity_cache is None:
             self._identity_cache = {}
         hasher_id = walk.hasher.hasher_id
-        full_key = (hasher_id, True, walk.capture_slots)
+        full_key = (hasher_id, True)
         if not walk.include_sources and full_key in self._identity_cache:
             return self._identity_cache[full_key]
-        key = (hasher_id, walk.include_sources, walk.capture_slots)
+        key = (hasher_id, walk.include_sources)
         if key not in self._identity_cache:
             self._identity_cache[key] = self._compute_identity_chains(walk)
         return self._identity_cache[key]
@@ -732,14 +717,10 @@ class IdentityChainsMixin(ABC):
                 (ITL-1590) or legacy symmetry needs an unavailable input digest,
                 such as for a Join over a cold polling source in step 1.
         """
-        return self._node_hash(capture_slots=False)
-
-    def _node_hash(self, *, capture_slots: bool) -> ContentHash:
         with self._identity_lock, _identity_read():
             walk = IdentityWalk(
                 self._identity_hasher,
                 include_sources=False,
-                capture_slots=capture_slots,
             )
             chains = walk.visit(self)
             _require_complete_symmetry(chains)

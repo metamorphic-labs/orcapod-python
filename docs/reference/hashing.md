@@ -316,11 +316,12 @@ upstream is hashed once per chain.
 hash combines the pipeline hash and the source chain. Reading either the source chain
 or the chain-based content hash raises `UnboundSourceError` while a contributing slot
 is unbound. The chain-based content hash is available internally as
-`_chain_content_hash()` until the switch to `content_hash()`. Compiled nodes use their
-graph keys for Python hashing and equality, so graph listings retain distinct slots
-even when those slots read the same source. Hash computation and execution keep
-using legacy content equality. Saved blueprints retain the legacy wire keys from
-capture. ITL-1590 tracks cases where the existing pipeline hash depends on source
+`_chain_content_hash()` until the switch to `content_hash()`. The graph records nodes, edges and labels under node hashes fixed at capture.
+Blueprint identity follows the declaration and job identity follows the computation
+over the bound data. Python equality and hashing keep their content-based behavior.
+Use `job.nodes[label]` or `job.<label>` to look up a node. DAG membership and adjacency
+follow the receiving graph's own node objects. Saved blueprints retain the legacy
+wire keys from capture. ITL-1590 tracks cases where the existing pipeline hash depends on source
 equality within a commutative input tie.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
 input uses the saved pipeline hash and hashes that input's chains, even when
