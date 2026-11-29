@@ -24,7 +24,6 @@ from orcapod.config import OrcapodConfig
 import orcapod.core.row_ids as row_ids
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_function import CachedDataFunction, PythonDataFunction
-from orcapod.core.data_function_proxy import DataFunctionProxy
 from orcapod.core.datagrams import Data
 from orcapod.core.data_tags import (
     materialization_diagnostic_off,
@@ -67,9 +66,6 @@ from orcapod.protocols.core_protocols import (
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
-from orcapod.semantic_types.narrow_float_keys import (
-    require_python_schema_without_narrow_float_keys,
-)
 from orcapod.system_constants import constants
 from orcapod.types import (
     ColumnConfig,
@@ -91,6 +87,8 @@ from orcapod.hooks import (
     PostRunPayload,
     RunStats,
 )
+
+from orcapod.semantic_types._schema_conversion import struct_dicts_for_rows
 
 logger = logging.getLogger(__name__)
 
@@ -150,17 +148,8 @@ class _FunctionPodBase(TraceableBase):
                 f"(schema keys: {list(data_function.input_data_schema.keys())})"
             )
         self._ctx_arg_name: str | None = ctx_arg_name
-        converter = self.data_context.type_converter
-        # A proxy's types come from its saved schema.
-        if not isinstance(data_function, DataFunctionProxy):
-            require_python_schema_without_narrow_float_keys(
-                self.input_data_schema, converter
-            )
-            require_python_schema_without_narrow_float_keys(
-                data_function.output_data_schema, converter
-            )
         # Register types for schema validation, excluding ctx (not a data column).
-        converter.ensure_types_registered_for_schemas(
+        self.data_context.type_converter.ensure_types_registered_for_schemas(
             self.input_data_schema,
             data_function.output_data_schema,
         )
@@ -993,6 +982,7 @@ class FunctionPod(_FunctionPodBase):
             function_name=name or getattr(fn, "__name__", "unknown"),
             version=version,
             label=label,
+            _ctx_arg_name=ctx_arg_name,
         )
         return cls(
             data_function=data_function,
@@ -1701,8 +1691,8 @@ class FunctionPodStream(StreamBase):
         # typed from their values.
         python_schema = dict(infer_python_schema_from_pylist_data(all_data))
         python_schema.update(self.output_schema()[1])
-        struct_data = converter.python_dicts_to_struct_dicts(
-            all_data, python_schema=python_schema
+        struct_data = struct_dicts_for_rows(
+            converter, all_data, python_schema=python_schema
         )
         all_tags_as_tables = arrow_utils.concat_tables_by_name(tag_tables)
         all_data_as_tables: pa.Table = pa.Table.from_pylist(
@@ -1996,6 +1986,7 @@ def function_pod(
             version=version,
             label=label,
             executor=executor,
+            _ctx_arg_name=ctx_arg,
             **kwargs,
         )
 

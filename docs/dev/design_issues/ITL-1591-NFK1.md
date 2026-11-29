@@ -12,7 +12,9 @@ that representation can have fewer entries than the original.
 **Fix:** D41 selects fallback (b) for D16 and D25. At a Python declaration boundary,
 `semantic_types/narrow_float_keys.py` raises `NarrowFloatKeyError` for a narrow-float
 dict key or set element. It checks function pod inputs and outputs, source and
-stream slot Python schemas, and datagrams. It follows native container annotations
+stream slot Python schemas, datagrams, and explicit schemas at public converter
+entry points. Row construction and conversion use the existing schema without
+running declaration validation. The check follows native container annotations
 and stored fields of native user classes, including nested classes. A registered
 custom logical type owns its storage. Plain narrow-float values, list elements and
 dict values remain supported.

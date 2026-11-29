@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from types import UnionType
 from typing import (
     TYPE_CHECKING,
@@ -32,9 +30,6 @@ _REMEDY = (
     "Two distinct values can narrow to the same stored value and lose an entry. "
     "Declare the key or element as float, an integer, or a string."
 )
-_materializing_inferred_schema = ContextVar(
-    "materializing_inferred_schema", default=False
-)
 
 
 class NarrowFloatKeyError(InputValidationError, ValueError):
@@ -45,16 +40,6 @@ class _LogicalTypeLookup(Protocol):
     """Read Python registrations without creating new ones."""
 
     def get_logical_type(self, python_type: type) -> LogicalTypeProtocol | None: ...
-
-
-@contextmanager
-def materializing_inferred_schema() -> Iterator[None]:
-    """Keep internal row conversion from treating inferred types as declarations."""
-    token = _materializing_inferred_schema.set(True)
-    try:
-        yield
-    finally:
-        _materializing_inferred_schema.reset(token)
 
 
 def _float_width(annotation: object) -> str | None:
@@ -119,14 +104,13 @@ def _violations(
 
 
 def require_python_schema_without_narrow_float_keys(
-    schema: SchemaLike, converter: _LogicalTypeLookup
+    schema: SchemaLike, converter: _LogicalTypeLookup, *other_schemas: SchemaLike
 ) -> None:
-    """Check declared Python columns without converting values or Arrow types."""
-    if _materializing_inferred_schema.get():
-        return
-    for name, annotation in schema.items():
-        if found := sorted(set(_violations(annotation, converter))):
-            error = NarrowFloatKeyError(
-                f"{NARROW_FLOAT_KEYS_NOT_SUPPORTED}: {', '.join(found)}. {_REMEDY}"
-            )
-            raise with_context(f"Column {name!r} ({annotation})", error)
+    """Check the Python schemas of one declaration."""
+    for declared_schema in (schema, *other_schemas):
+        for name, annotation in declared_schema.items():
+            if found := sorted(set(_violations(annotation, converter))):
+                error = NarrowFloatKeyError(
+                    f"{NARROW_FLOAT_KEYS_NOT_SUPPORTED}: {', '.join(found)}. {_REMEDY}"
+                )
+                raise with_context(f"Column {name!r} ({annotation})", error)

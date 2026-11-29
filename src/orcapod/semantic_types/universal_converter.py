@@ -56,11 +56,11 @@ from orcapod.types import DataType, Schema, SchemaLike
 from orcapod.utils import arrow_utils
 
 if TYPE_CHECKING:
-    from orcapod.logical_types.registry import LogicalTypeRegistry
     from orcapod.logical_types.protocols import (
         LogicalTypeFactoryProtocol,
         LogicalTypeProtocol,
     )
+    from orcapod.logical_types.registry import LogicalTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -1081,6 +1081,11 @@ class UniversalTypeConverter:
         (Optional[T]) maps to ``nullable=True``; plain ``T`` maps to
         ``nullable=False``.  This uses caches for type conversion.
         """
+        require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_schema_to_arrow_schema(python_schema)
+
+    def _python_schema_to_arrow_schema(self, python_schema: SchemaLike) -> pa.Schema:
+        """Convert types already known to the caller."""
         fields = []
         for field_name, python_type in python_schema.items():
             try:
@@ -1281,6 +1286,16 @@ class UniversalTypeConverter:
 
         This uses the main conversion logic and caches results for performance.
         """
+        if python_schema is not None:
+            require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_dicts_to_struct_dicts(python_dicts, python_schema)
+
+    def _python_dicts_to_struct_dicts(
+        self,
+        python_dicts: list[dict[str, Any]],
+        python_schema: SchemaLike | None = None,
+    ) -> list[dict[str, Any]]:
+        """Convert rows under an existing or inferred schema."""
         if python_schema is None:
             python_schema = infer_python_schema_from_pylist_data(python_dicts)
 
@@ -1375,6 +1390,17 @@ class UniversalTypeConverter:
         """
         if python_schema is not None:
             require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_dicts_to_arrow_table(
+            python_dicts, python_schema, arrow_schema
+        )
+
+    def _python_dicts_to_arrow_table(
+        self,
+        python_dicts: list[dict[str, Any]],
+        python_schema: SchemaLike | None = None,
+        arrow_schema: pa.Schema | None = None,
+    ) -> pa.Table:
+        """Materialize rows under an existing or inferred schema."""
         if python_schema is not None and arrow_schema is not None:
             logger.warning(
                 "Both Python and Arrow schemas are provided. If they are not compatible, this may lead to unexpected behavior."
@@ -1392,7 +1418,7 @@ class UniversalTypeConverter:
             # a no-op for primitives and already-registered types.
             assert python_schema is not None, "Python schema should not be None here"
             self.ensure_types_registered_for_schemas(python_schema)
-            arrow_schema = self.python_schema_to_arrow_schema(python_schema)
+            arrow_schema = self._python_schema_to_arrow_schema(python_schema)
 
         if python_schema is None:
             assert arrow_schema is not None, (
@@ -1400,7 +1426,7 @@ class UniversalTypeConverter:
             )
             python_schema = self.arrow_schema_to_python_schema(arrow_schema)
 
-        struct_dicts = self.python_dicts_to_struct_dicts(
+        struct_dicts = self._python_dicts_to_struct_dicts(
             python_dicts, python_schema=python_schema
         )
 

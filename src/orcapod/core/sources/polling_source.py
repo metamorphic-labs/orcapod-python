@@ -60,12 +60,14 @@ from orcapod.utils.schema_utils import (
     declared_arrow_schema,
 )
 
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
+
 if TYPE_CHECKING:
-    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from polars._typing import FrameInitTypes
 
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import Schema
 
 T = TypeVar("T")
@@ -928,8 +930,8 @@ class PollingSource(RootSource, Generic[T]):
         # Handle Object-dtype columns (same pattern as DataFrameSource)
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
         if object_columns:
-            sub_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-                df.select(object_columns).to_dicts()
+            sub_table = arrow_table_for_rows(
+                self.data_context.type_converter, df.select(object_columns).to_dicts()
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 

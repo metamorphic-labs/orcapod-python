@@ -22,6 +22,11 @@ from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
 
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
+
 
 class DictSource(RootSource):
     """A source backed by a collection of Python dictionaries.
@@ -64,6 +69,10 @@ class DictSource(RootSource):
         **kwargs: Any,
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
+        if not isinstance(data_schema, pa.Schema) and data_schema is not None:
+            require_python_schema_without_narrow_float_keys(
+                data_schema, self.data_context.type_converter
+            )
         tag_columns = _normalize_column_list(tag_columns)
 
         # Read the first input row before its origin is erased by dict(row).
@@ -87,12 +96,14 @@ class DictSource(RootSource):
         # pa.Schema directly via data_schema; route to the converter accordingly.
         if isinstance(data_schema, pa.Schema):
             require_supported_nullable_types(data_schema)
-            arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
+            arrow_table = arrow_table_for_rows(
+                self.data_context.type_converter,
                 rows,
                 arrow_schema=data_schema,
             )
         else:
-            arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
+            arrow_table = arrow_table_for_rows(
+                self.data_context.type_converter,
                 rows,
                 python_schema=data_schema,
             )

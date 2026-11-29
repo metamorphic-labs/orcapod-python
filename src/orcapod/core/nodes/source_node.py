@@ -77,18 +77,18 @@ from orcapod.utils.schema_utils import (
 )
 
 if TYPE_CHECKING:
-    from orcapod.pipeline.job import PipelineJob
-    from orcapod.types.explanation import Explanation
     from orcapod.channels import WritableChannel
+    from orcapod.pipeline.job import PipelineJob
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.core_protocols.streams import (
         RecordBatchInput,
     )
-    from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
     from orcapod.protocols.hashing_protocols import (
         IdentityWalkProtocol,
         SemanticHasherProtocol,
     )
+    from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+    from orcapod.types.explanation import Explanation
 
 logger = logging.getLogger(__name__)
 
@@ -587,8 +587,9 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             data_schema = Schema(converter.arrow_schema_to_python_schema(data_schema))
         elif not _inherited_types:
             converter = self.data_context.type_converter
-            require_python_schema_without_narrow_float_keys(tag_schema, converter)
-            require_python_schema_without_narrow_float_keys(data_schema, converter)
+            require_python_schema_without_narrow_float_keys(
+                tag_schema, converter, data_schema
+            )
         self._name = name
         self._tag_schema = tag_schema
         self._data_schema = data_schema
@@ -1685,13 +1686,12 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     "SourceJobNode requires either explicit tag_schema/data_schema "
                     "or a bound_source to derive schemas from."
                 )
-            if not _inherited_types:
+            declared_schema = tag_schema if tag_schema is not None else data_schema
+            if declared_schema is not None and not _inherited_types:
                 converter = contexts.resolve_context(data_context).type_converter
-                for schema in (tag_schema, data_schema):
-                    if schema is not None:
-                        require_python_schema_without_narrow_float_keys(
-                            schema, converter
-                        )
+                require_python_schema_without_narrow_float_keys(
+                    declared_schema, converter
+                )
             derived_tag, derived_data = bound_source.output_schema()
             if arrow_schemas is None:
                 # Each role's Arrow schema from where that role comes from: an omitted
