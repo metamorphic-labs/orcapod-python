@@ -914,7 +914,7 @@ def test_native_arrow_logical_fields(
         map_type = pa.map_(key, item)  # pyright: ignore[reportArgumentType]  # PyArrow accepts fields.
         # PyArrow accepts int32 offsets and an explicit map type.
         array = pa.MapArray.from_arrays(
-            offsets,
+            offsets,  # pyright: ignore[reportArgumentType]
             paths,
             others,
             type=map_type,  # pyright: ignore[reportArgumentType]
