@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 def _stored_logical_fields(field: pa.Field[Any]) -> Iterator[tuple[str, str]]:
     """Yield the field paths and identifiers of logical types in storage form."""
-    arrow_type = field.type
+    arrow_type: pa.DataType = field.type
     if isinstance(arrow_type, pa.BaseExtensionType):
         # The live extension owns its storage layout.
         return
@@ -59,6 +59,9 @@ def _stored_logical_fields(field: pa.Field[Any]) -> Iterator[tuple[str, str]]:
         yield repr(field.name), f"{decoded!r} ({payload or b''!r})"
     elif payload is not None:
         yield repr(field.name), f"<missing extension name> ({payload!r})"
+    # PyArrow exposes the dictionary's value type separately from its fields.
+    if isinstance(arrow_type, pa.DictionaryType):
+        yield from _stored_logical_fields(pa.field(field.name, arrow_type.value_type))
     for index in range(arrow_type.num_fields):
         for path, identifier in _stored_logical_fields(arrow_type.field(index)):
             yield f"{field.name!r}.{path}", identifier
@@ -106,11 +109,17 @@ def read_arrow_frame_input(
         return None
     if isinstance(data, (pl.DataFrame, pl.Series)):
         return None
+    # C import can rehydrate stored fields or turn live extensions into storage.
+    # The original PyArrow fields are authoritative for native inputs.
     input_schema = None
     if isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
-        # C import can rehydrate stored fields or turn live extensions into storage.
-        # The original PyArrow field type is authoritative for native inputs.
         input_schema = data.schema
+    elif isinstance(data, (pa.Array, pa.ChunkedArray)) and pa.types.is_struct(
+        data.type
+    ):
+        # Passing the StructType directly to pa.schema would also use C import.
+        input_schema = pa.schema(list(data.type))
+    if input_schema is not None:
         require_live_logical_types(input_schema, exclude=system_tag_columns)
     # Like Polars, prefer the array export when both are available.
     if hasattr(data, "__arrow_c_array__"):
@@ -705,9 +714,8 @@ class SourceStreamBuilder:
                 have chosen on purpose. Needs key columns and no ``source_id``.
             from_origin: The table came from an existing Orcapod source or job
                 node, after that origin's own validation and decoding.
-            input_schema: The original Arrow schema when frame conversion can
-                change the representation of a logical field. Used only to
-                determine whether the external input carried stored logical types.
+            input_schema: The Arrow schema to validate for stored logical types
+                when a conversion may have changed the fields in the table.
 
         Returns:
             SourceStreamResult with enriched stream and metadata.
@@ -746,6 +754,12 @@ class SourceStreamBuilder:
         # so say so here rather than report the tag as missing (ITL-1080).
         schema_utils.require_names_not_meta(tag_columns_tuple)
 
+        if not from_origin:
+            require_live_logical_types(
+                table.schema if input_schema is None else input_schema,
+                exclude=system_tag_columns_tuple,
+            )
+
         # Dictionary-encoded columns are not currently supported (ITL-1264,
         # ITL-1277). The stream refuses them too; checking first reports the
         # dictionary, not a key column error, and before anything is hashed. It runs
@@ -764,13 +778,8 @@ class SourceStreamBuilder:
             )
 
         # 1. Drop system columns from raw input.
-        raw_schema = table.schema
         table = arrow_utils.drop_system_columns(table)
         require_custom_system_tags(table, system_tag_columns_tuple)
-        if not from_origin:
-            require_live_logical_types(
-                raw_schema if input_schema is None else input_schema
-            )
 
         # 2. Validate tag_columns. A table with no columns at all (e.g. a
         # DictSource built from no rows and no schema) gets its own error, since

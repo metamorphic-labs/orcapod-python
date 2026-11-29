@@ -906,8 +906,9 @@ class PollingSource(RootSource, Generic[T]):
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
         arrow_frame = read_arrow_frame_input(data)
+        input_schema = None
         if arrow_frame is not None:
-            data, _ = arrow_frame
+            data, input_schema = arrow_frame
         df = pl.DataFrame(data)
         if len(df.columns) == 0:
             logger.debug(
@@ -915,12 +916,10 @@ class PollingSource(RootSource, Generic[T]):
                 self.source_id,
             )
             return None
-        return self._build_stream_from_df(
-            df, arrow_input_checked=arrow_frame is not None
-        )
+        return self._build_stream_from_df(df, input_schema=input_schema)
 
     def _build_stream_from_df(
-        self, df: pl.DataFrame, *, arrow_input_checked: bool
+        self, df: pl.DataFrame, *, input_schema: pa.Schema | None
     ) -> ArrowTableStream | None:
         """Build an ``ArrowTableStream`` from a Polars DataFrame.
 
@@ -941,8 +940,9 @@ class PollingSource(RootSource, Generic[T]):
         require_supported_nullable_types(raw.schema)
         # An Arrow input has already been checked against its authoritative schema.
         # Polars conversion can export a live, unregistered extension as storage.
-        if not arrow_input_checked:
-            require_live_logical_types(raw.schema)
+        if input_schema is None:
+            input_schema = raw.schema
+            require_live_logical_types(input_schema)
         arrow_table = arrow_utils.drop_system_columns(raw)
 
         # Establish canonical schema on first call; apply it on every call.
@@ -992,6 +992,7 @@ class PollingSource(RootSource, Generic[T]):
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns,
+            input_schema=input_schema,
         )
         return result.stream
 

@@ -55,6 +55,7 @@ from orcapod.operators import DropNulls
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import RootSource
+from orcapod.system_constants import constants
 from orcapod.types import CacheMode, ColumnInfo, Cursor, DataValue
 from orcapod.utils.arrow_utils import (
     normalize_extension_columns,
@@ -869,6 +870,122 @@ def test_frame_sources_accept_live_unregistered_extensions(
         else None
     )
     assert [row["value"] for _, row in actual.iter_data()] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "route", ["arrow", "dataframe", "polling-sync", "polling-async"]
+)
+@pytest.mark.parametrize("layout", ["top-level", "struct", "list", "map"])
+@pytest.mark.parametrize("registered", [False, True], ids=["unregistered", "path"])
+@pytest.mark.parametrize("stored", [False, True], ids=["live", "stored"])
+def test_native_arrow_logical_fields(
+    route: str, layout: str, registered: bool, stored: bool
+) -> None:
+    """Validate the original field types before any Arrow C import."""
+    if registered:
+        leaves = _live_paths()
+    else:
+        ext = _UnregisteredExtension()
+        leaves = pa.table(
+            {
+                name: pa.ExtensionArray.from_storage(
+                    ext, pa.array(values, type=pa.large_string())
+                )
+                for name, values in (("path", ["a", "c"]), ("other", ["b", "d"]))
+            }
+        )
+    if stored:
+        leaves = normalize_extension_columns(leaves)
+    path, other = leaves.schema
+    paths, others = (column.combine_chunks() for column in leaves.columns)
+    offsets = pa.array([0, 1, 2], type=pa.int32())
+    # All routes validate system columns before discarding them. Use one to
+    # exercise the nested guard independently of existing hash and cast limits.
+    nested_name = f"{constants.SYSTEM_TAG_PREFIX}logical"
+    if layout == "struct":
+        array = pa.StructArray.from_arrays([paths, others], fields=[path, other])
+        table = pa.table({nested_name: array})
+    elif layout == "list":
+        array = pa.ListArray.from_arrays(offsets, paths, type=pa.list_(path))
+        table = pa.table({nested_name: array})
+    elif layout == "map":
+        key = path.with_name("key").with_nullable(False)
+        item = other.with_name("value")
+        map_type = pa.map_(key, item)  # pyright: ignore[reportArgumentType]  # PyArrow accepts fields.
+        # PyArrow accepts int32 offsets and an explicit map type.
+        array = pa.MapArray.from_arrays(
+            offsets,
+            paths,
+            others,
+            type=map_type,  # pyright: ignore[reportArgumentType]
+        )
+        table = pa.table({nested_name: array})
+    else:
+        table = leaves
+    table = table.append_column("k", pa.array([1, 2]))
+    if layout != "top-level":
+        table = table.append_column("payload", pa.array([1, 2]))
+    name = "path" if layout == "top-level" else "payload"
+
+    async def read_async(poll: PollingSource[int]) -> object:
+        async with contextlib.aclosing(poll.async_iter_data()) as rows:
+            _, data = await anext(rows)
+            return data[name]
+
+    def read(data: FrameInitTypes) -> object:
+        if route == "arrow":
+            return next(ArrowTableSource(table).iter_data())[1][name]
+        if route == "dataframe":
+            return next(DataFrameSource(data).iter_data())[1][name]
+        poll = PollingSource(
+            _Poll(None, data), ["k"], source_id="poll", record_id_columns="k"
+        )
+        if route == "polling-async":
+            return asyncio.run(read_async(poll))
+        assert poll.check_for_new_data()
+        return next(poll.iter_data())[1][name]
+
+    # A struct exported as an array or a stream can change the field types when
+    # imported through the Arrow C interface. Cover both native representations.
+    native_inputs: list[FrameInitTypes] = [table]
+    if route != "arrow":
+        struct = table.to_struct_array()
+        native_inputs.extend([struct, struct.chunk(0)])
+    for data in native_inputs:
+        if stored:
+            with pytest.raises(InputValidationError, match="stored form") as error:
+                _ = read(data)
+            message = str(error.value)
+            assert ("orcapod.path" if registered else "test.source.live") in message
+            if layout in ("top-level", "struct"):
+                assert "'path'" in message and "'other'" in message
+            elif layout == "list":
+                assert f"{nested_name!r}.'path'" in message
+            else:
+                assert ".'key'" in message and ".'value'" in message
+        else:
+            expected = Path("a") if registered else "a"
+            assert read(data) == (expected if layout == "top-level" else 1)
+
+
+@pytest.mark.parametrize(
+    "list_kind",
+    ["list", "large-list", "fixed-size-list", "list-view", "large-list-view"],
+)
+def test_stored_field_in_dictionary_value_list(list_kind: str) -> None:
+    child = _stored_paths().schema.field("path")
+    list_type = {
+        "list": pa.list_(child),
+        "large-list": pa.large_list(child),
+        "fixed-size-list": pa.list_(child, 1),
+        "list-view": pa.list_view(child),
+        "large-list-view": pa.large_list_view(child),
+    }[list_kind]
+    # PyArrow permits a nested dictionary value type.
+    encoded = pa.dictionary(pa.int8(), list_type)  # pyright: ignore[reportArgumentType]
+    schema = pa.schema([pa.field("encoded", encoded)])
+    with pytest.raises(InputValidationError, match=r"'encoded'\.'path'.*orcapod.path"):
+        stream_builder.require_live_logical_types(schema)
 
 
 @pytest.mark.parametrize("kind", ["dataframe", "polling"])

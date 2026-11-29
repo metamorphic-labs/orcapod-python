@@ -161,7 +161,7 @@ class DataFrameSource(RootSource):
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
             system_tag_columns=system_tag_columns,
-            input_schema=input_schema if schema is None else None,
+            input_schema=input_schema if schema is None else schema,
         )
 
         self._stream = result.stream
