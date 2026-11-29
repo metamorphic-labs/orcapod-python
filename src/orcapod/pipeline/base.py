@@ -335,12 +335,20 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     def _record_invocation(self, invocation: PodInvocation) -> None:
         """Validate the invocation and record it immediately."""
         key, input_keys = self._validate_invocation(invocation)
+        inputs = tuple(zip(input_keys, invocation.input_streams, strict=True))
+        captured: dict[str, PodInvocation | StreamProtocol] = {key: invocation}
+        for upstream_key, upstream in inputs:
+            captured.setdefault(upstream_key, upstream)
+        self._remember_wire_keys(captured)
         self._remember_invocation(key, invocation, input_keys)
         self._record_edges(key)
-        for upstream, upstream_key in zip(
-            invocation.input_streams, input_keys, strict=True
-        ):
+        for upstream_key, upstream in inputs:
             self._source_streams.setdefault(upstream_key, upstream)
+
+    def _remember_wire_keys(
+        self, captured: dict[str, PodInvocation | StreamProtocol]
+    ) -> None:
+        """Record legacy wire keys when the capture itself is serializable."""
 
     def _record_edges(self, key: str) -> None:
         """Record each input occurrence with its argument position."""
@@ -899,11 +907,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_live_source_bindings(inputs)
         require_consistent_sources(invocation_source_uses(graph.invocations))
         instance._source_streams = dict(graph.source_streams)
+        captured: dict[str, PodInvocation | StreamProtocol] = dict(graph.source_streams)
         for inv in graph.invocations:
             key = graph_key(inv)
+            captured.setdefault(key, inv)
             input_keys = tuple(map(graph_key, inv.input_streams))
             instance._remember_invocation(key, inv, input_keys)
             instance._record_edges(key)
+        instance._remember_wire_keys(captured)
         # Also add source hashes as isolated nodes (no incoming edges)
         for h in graph.source_streams:
             if h not in instance._capture_graph:

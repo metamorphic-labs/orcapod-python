@@ -19,6 +19,7 @@ from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import OrcaDAG, indexed_dag
+from orcapod.pipeline.pod_invocation import PodInvocation
 from orcapod.protocols import core_protocols as cp
 from orcapod.utils.lazy_module import LazyModule
 
@@ -94,6 +95,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         # A loaded blueprint's operator input keys in argument order (ITL-1417).
         self._loaded_input_keys: dict[str, list[str]] = {}
         self._saved_keys: dict[str, str] = {}
+        self._captured_wire_keys: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Context manager — respects auto_compile flag
@@ -111,6 +113,27 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
     # ------------------------------------------------------------------
     # Serialization
     # ------------------------------------------------------------------
+
+    def _remember_wire_keys(
+        self, captured: dict[str, PodInvocation | cp.StreamProtocol]
+    ) -> None:
+        """Freeze the legacy keys before adding the capture to the topology."""
+        self._captured_wire_keys.update(
+            {
+                key: self._wire_key(key, element)
+                for key, element in captured.items()
+                if key not in self._captured_wire_keys
+            }
+        )
+
+    def _wire_key(self, key: str, element: PodInvocation | cp.StreamProtocol) -> str:
+        """Resolve the legacy key for captured, restored, and job-derived nodes."""
+        if key in self._saved_keys:
+            return self._saved_keys[key]
+        capture_key = self._capture_keys.get(key, key)
+        if capture_key in self._captured_wire_keys:
+            return self._captured_wire_keys[capture_key]
+        return element.content_hash().to_string()
 
     def save(self, path: str | Path) -> None:
         """Serialize the pure pipeline blueprint to a JSON file.
@@ -176,17 +199,10 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         nodes: dict[str, Any] = {}
         # The file format still uses the legacy keys at every reference site.
         file_keys = dict(self._saved_keys)
-        for key, node in self._persistent_node_map.items():
-            captured = self._capture_keys.get(key)
-            if key in self._saved_keys:
-                file_keys[key] = self._saved_keys[key]
-            elif captured is not None:
-                original = self._invocation_lut.get(captured)
-                if original is None:
-                    original = self._source_streams[captured]
-                file_keys[key] = original.content_hash().to_string()
-            else:
-                file_keys[key] = node.content_hash().to_string()
+        file_keys.update(
+            (key, self._wire_key(key, node))
+            for key, node in self._persistent_node_map.items()
+        )
         key_of = {
             id(node): file_keys[key] for key, node in self._persistent_node_map.items()
         }
@@ -757,6 +773,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         clone._hash_graph = self._hash_graph
         clone._persistent_node_map = self._persistent_node_map
         clone._saved_keys = self._saved_keys
+        clone._captured_wire_keys = self._captured_wire_keys
         clone._capture_keys = self._capture_keys
         clone._compiled_keys = self._compiled_keys
         clone._capture_graph = self._capture_graph

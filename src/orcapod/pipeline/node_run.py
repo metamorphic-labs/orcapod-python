@@ -407,21 +407,28 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
 
 def legacy_execution_dag(graph: OrcaDAG[NodeT]) -> OrcaDAG[NodeT]:
     """Schedule the first representative of each legacy content identity."""
+    from orcapod.core.base import content_equality
     from orcapod.pipeline.dag import keyed_dag, node_key_in, nodes_of
 
     representatives: dict[NodeT, NodeT] = {}
     aliases = {}
-    for node in nodes_of(graph):
-        representative = representatives.setdefault(node, node)
-        aliases[node_key_in(graph, node)] = node_key_in(graph, representative)
+    with content_equality():
+        for node in nodes_of(graph):
+            representative = representatives.setdefault(node, node)
+            aliases[node_key_in(graph, node)] = representative
     if len(representatives) == len(aliases):
         return graph
 
-    projected = keyed_dag(lambda node: aliases[node_key_in(graph, node)])
+    projected = keyed_dag(
+        lambda node: node_key_in(graph, aliases[node_key_in(graph, node)])
+    )
     for node in representatives.values():
         projected.add_node(node)
     for upstream, downstream in graph.edges():
-        projected.add_edge(representatives[upstream], representatives[downstream])
+        projected.add_edge(
+            aliases[node_key_in(graph, upstream)],
+            aliases[node_key_in(graph, downstream)],
+        )
     return projected
 
 

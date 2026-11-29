@@ -32,7 +32,7 @@ from orcapod.sources import DictSource
 from orcapod.types import SchemaLike
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN = "1fb2a7f7fab5e79a1de1f6f6a30d6a309c8b8306"
+MAIN = "14def388091efa8830e88721fbac62de68181e89"
 CALLS: list[int] = []
 
 
@@ -272,6 +272,194 @@ def test_graph_and_job_public_collection_contract(baseline: Path | None) -> None
         assert actual == probe(baseline, "api")
 
 
+def public_job_views() -> dict[str, Any]:
+    """Walk each public job topology view through binding and rebinding."""
+
+    def describe(job, original=None):
+        def public_members(obj):
+            return {
+                name: type(getattr(obj, name)).__name__
+                for name in dir(type(obj))
+                if not name.startswith("_") and name != "nodes_by_label"
+            }
+
+        def node_labels(nodes):
+            return sorted(node.label for node in nodes)
+
+        def listing(nodes):
+            return [type(nodes).__name__, node_labels(nodes)]
+
+        def mapping(nodes):
+            return [
+                type(nodes).__name__,
+                type(nodes.keys()).__name__,
+                type(nodes.items()).__name__,
+                listing(nodes.values()),
+            ]
+
+        dag = job.dag
+        graph = job.graph
+        vertices = list(dag)
+        labels = {key: attrs["label"] for key, attrs in graph.nodes(data=True)}
+        node_index = {key: node.label for key, node in job.nodes.items()}
+        is_head = hasattr(job, "nodes_by_label")
+        if is_head:
+            assert node_index == labels
+            assert all(key.startswith(("node_hash_v1:", "legacy:")) for key in labels)
+        else:
+            assert set(node_index) == set(node_index.values())
+            assert all(key.startswith("semantic_v1:") for key in labels)
+
+        def lookup(view, node, method):
+            try:
+                value = method(node)
+            except KeyError:
+                # Main inserted the node under its old Python hash. Its
+                # unbound view records the entry still present under that key.
+                assert not is_head and original is not None
+                return original["members"][view][node.label]
+            return value
+
+        def adjacency(method):
+            return {
+                node.label: lookup(method.__name__, node, lambda n: listing(method(n)))
+                for node in vertices
+            }
+
+        def hash_adj(items):
+            return {
+                labels[key]: sorted(labels[neighbour] for neighbour in neighbours)
+                for key, neighbours in items
+            }
+
+        return {
+            "types": {
+                "dag": public_members(dag),
+                "graph": public_members(graph),
+                "job": public_members(job),
+                "nodes": public_members(job.nodes),
+            },
+            "members": {
+                "nodes": listing(dag.nodes()),
+                "iteration": listing(dag),
+                "sorted": listing(dag.topological_sort()),
+                "job_nodes": mapping(job.nodes),
+                "labels": mapping(getattr(job, "nodes_by_label", job.nodes)),
+                "source_pods": mapping(job.source_pods),
+                "function_pods": mapping(job.function_pods),
+                "operator_pods": mapping(job.operator_pods),
+                "blueprint_nodes": mapping(job.compiled_pipeline.nodes),
+                "invocation_sources": mapping(job.to_invocations().source_streams),
+                "invocations": listing(job.to_invocations().invocations),
+                "graph_nodes": sorted(labels.values()),
+                "edges": sorted((up.label, down.label) for up, down in dag.edges()),
+                "graph_edges": sorted(
+                    (labels[up], labels[down]) for up, down in graph.edges
+                ),
+                "successors": adjacency(dag.successors),
+                "predecessors": adjacency(dag.predecessors),
+                "ancestors": adjacency(dag.ancestors),
+                "graph_successors": hash_adj(graph.succ.items()),
+                "graph_predecessors": hash_adj(graph.pred.items()),
+                "degrees": {
+                    node.label: lookup("degrees", node, dag.in_degree)
+                    for node in vertices
+                },
+                "attrs": {
+                    node.label: lookup("attrs", node, dag.node_attrs)
+                    for node in vertices
+                },
+                "size": len(dag),
+                "runnable": {
+                    label: job.is_runnable(label) for label in labels.values()
+                },
+                "unbound": sorted(job.unbound_sources),
+                "complete": job.is_complete(),
+                "sources": sorted(job.sources),
+            },
+        }
+
+    first, second = source("first", 3), source("second", 8)
+    with Pipeline("public") as blueprint:
+        double.pod(SourceNode.from_stream(first, name="a"), label="result_a")
+        double.pod(SourceNode.from_stream(second, name="b"), label="result_b")
+    job = PipelineJob.from_pipeline(blueprint, database=InMemoryArrowDatabase())
+    states = {"unbound": describe(job)}
+    job.bind(sources={"a": first, "b": second})
+    states["distinct"] = describe(job, states["unbound"])
+    job.bind(sources={"a": first, "b": first})
+    states["shared"] = describe(job, states["unbound"])
+    job.bind(sources={"b": source("replacement", 13)})
+    states["rebound"] = describe(job, states["unbound"])
+    with Pipeline("legacy") as legacy:
+        CustomSelect(["x"])(SourceNode.from_stream(first, name="a"), label="legacy")
+    states["legacy"] = describe(PipelineJob.from_pipeline(legacy))
+    return states
+
+
+def test_public_job_topology_keeps_every_slot(baseline: Path | None) -> None:
+    actual = probe(ROOT / "src", "views")
+    expected = actual["unbound"]["members"]
+    for name in ("distinct", "shared", "rebound"):
+        members = actual[name]["members"]
+        for view, value in expected.items():
+            if view not in {"runnable", "unbound", "complete", "sources"}:
+                assert members[view] == value, (name, view)
+    if baseline is not None:
+        main = probe(baseline, "views")
+        # Main rehashes nodes in its topological sorter and loses a shared
+        # slot there. Its ordinary iteration still reports the full graph.
+        shared = main["shared"]["members"]
+        assert set(shared["sorted"][1]) < set(shared["iteration"][1])
+        shared["sorted"] = main["unbound"]["members"]["sorted"]
+        assert actual == main
+
+
+def test_keyed_dag_views_keep_content_equal_neighbours() -> None:
+    first, second = source("first", 3), source("second", 8)
+    with PipelineJob("public") as job:
+        double.pod(first, label="result_a")
+        double.pod(second, label="result_b")
+
+    dag = job.dag
+    view = dag.nodes()
+    job.bind(sources={"first": first, "second": first})
+    assert job.first.content_hash() == job.second.content_hash()
+    dag.add_edge(job.second, job.result_a)
+    assert {node.label for node in view} == {"first", "second", "result_a", "result_b"}
+    for members in (dag.predecessors(job.result_a), dag.ancestors(job.result_a)):
+        assert type(members) is frozenset
+        assert {node.label for node in members} == {"first", "second"}
+        assert job.first in members and job.second in members
+
+
+def save_captured_blueprint(path: Path) -> None:
+    """Save a separate blueprint that captured a live slot before its rebind."""
+    with PipelineJob("upstream", database=InMemoryArrowDatabase()) as job:
+        double.pod(source("first", 3), label="upstream_result")
+    with Pipeline("blueprint") as blueprint:
+        selected = CustomSelect(["x"])(job.first, label="selected")
+        double.pod(selected, label="down")
+    blueprint.save(path / "before.json")
+    job.bind(sources={"first": source("second", 4)})
+    blueprint.save(path / "after.json")
+
+
+def test_blueprint_wire_keys_survive_upstream_rebind(
+    tmp_path: Path, baseline: Path | None
+) -> None:
+    branch = tmp_path / "branch"
+    probe(ROOT / "src", "wire", str(branch))
+    before = (branch / "before.json").read_bytes()
+    after = (branch / "after.json").read_bytes()
+    assert before == after
+    if baseline is not None:
+        main = tmp_path / "main"
+        probe(baseline, "wire", str(main))
+        assert before == (main / "before.json").read_bytes()
+        assert after == (main / "after.json").read_bytes()
+
+
 class CustomSelect(SelectDataColumns):
     """A plain custom operator without step 1 identity support."""
 
@@ -315,5 +503,10 @@ def test_legacy_keys_and_observer_addresses_survive_binding(mode: str) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "api":
         print(json.dumps(api()))
+    elif sys.argv[1] == "views":
+        print(json.dumps(public_job_views()))
+    elif sys.argv[1] == "wire":
+        save_captured_blueprint(Path(sys.argv[2]))
+        print("{}")
     else:
         print(json.dumps(stored_run(Path(sys.argv[2]), sys.argv[3]), default=str))

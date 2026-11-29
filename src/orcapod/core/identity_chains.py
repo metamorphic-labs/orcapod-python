@@ -77,9 +77,12 @@ _reading_chains: ContextVar[bool] = ContextVar("reading_identity_chains", defaul
 @contextmanager
 def _identity_read() -> Iterator[None]:
     """Guard recursive identity evaluation against fetching or reading rows."""
+    from orcapod.core.base import content_equality
+
     token = _reading_chains.set(True)
     try:
-        yield
+        with content_equality():
+            yield
     finally:
         _reading_chains.reset(token)
 

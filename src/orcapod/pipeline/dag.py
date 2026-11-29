@@ -111,19 +111,24 @@ def keyed_dag(key: Callable[[NodeT], Hashable]) -> OrcaDAG[NodeT]:
 
 def indexed_dag(nodes: Mapping[str, NodeT]) -> OrcaDAG[NodeT]:
     """Index compiled nodes, accepting content-equal detached nodes for lookup."""
+    from orcapod.core.base import content_equality
+
     addresses = {id(node): key for key, node in nodes.items()}
 
     def key_for(node: NodeT) -> Hashable:
         key = addresses.get(id(node))
         if key is not None:
             return key
-        node_hash = hash(node)
-        for key, member in nodes.items():
-            if hash(member) == node_hash and member == node:
-                return key
+        with content_equality():
+            node_hash = hash(node)
+            for key, member in nodes.items():
+                if hash(member) == node_hash and member == node:
+                    return key
         return node
 
-    return keyed_dag(key_for)
+    dag = keyed_dag(key_for)
+    dag._node_view = {}
+    return dag
 
 
 def nodes_of(graph: GraphProtocol[NodeT]) -> Iterable[NodeT]:
@@ -196,6 +201,7 @@ class OrcaDAG(Generic[NodeT]):
     def __init__(self) -> None:
         self._key: Callable[[NodeT], Hashable] | None = None
         self._nodes: dict[Hashable, NodeT] = {}
+        self._node_view: dict[NodeT, None] | None = None
         self._attrs: dict[Hashable, dict[str, Any]] = {}
         self._successors: dict[Hashable, dict[Hashable, None]] = {}
         self._predecessors: dict[Hashable, dict[Hashable, None]] = {}
@@ -225,6 +231,8 @@ class OrcaDAG(Generic[NodeT]):
         key = self._key_for(node)
         if key not in self._attrs:
             self._nodes[key] = node
+            if self._node_view is not None:
+                self._node_view[node] = None
             self._attrs[key] = {}
             self._successors[key] = {}
             self._predecessors[key] = {}
@@ -299,7 +307,11 @@ class OrcaDAG(Generic[NodeT]):
         """
         if self._key is None:
             return cast("Iterable[NodeT]", self._nodes.keys())
-        return dict.fromkeys(self._nodes.values()).keys()
+        if self._node_view is not None:
+            # Compiled nodes use their graph key as Python identity, so the
+            # native keys view retains vertices that read the same content.
+            return self._node_view.keys()
+        return self._nodes.values()
 
     def edges(self) -> Iterable[tuple[NodeT, NodeT]]:
         """Return an iterable over all (source, target) edge pairs.

@@ -312,9 +312,12 @@ upstream is hashed once per chain.
 hash combines the pipeline hash and the source chain. Reading either the source chain
 or the chain-based content hash raises `UnboundSourceError` while a contributing slot
 is unbound. The chain-based content hash is available internally as
-`_chain_content_hash()` until the switch to `content_hash()`. Orcapod uses the node hash
-for graph keys where available and keeps the existing hashes for persistence. ITL-1590 tracks cases where the
-existing pipeline hash depends on source equality within a commutative input tie.
+`_chain_content_hash()` until the switch to `content_hash()`. Compiled nodes use their
+graph keys for Python hashing and equality, so graph listings retain distinct slots
+even when those slots read the same source. Hash computation and execution keep
+using legacy content equality. Saved blueprints retain the legacy wire keys from
+capture. ITL-1590 tracks cases where the existing pipeline hash depends on source
+equality within a commutative input tie.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
 input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
@@ -421,7 +424,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | side-effect log key and `entry_id` | `side_effects.py:_execute_side_effect_row` |
 | the `_content_hash` column | `core/streams/arrow_table_stream.py:ArrowTableStream._assemble_table.<locals>.hashes`, `core/function_pod.py:FunctionPodStream.as_table.<locals>.all_content_hashes`, `core/function_pod.py:FunctionPodStream.head.<locals>.shown_content_hashes`, `core/function_pod.py:FunctionPodStream.head.<locals>.<lambda>`, `core/nodes/function_node.py:FunctionNodeBase.as_table.<locals>.all_content_hashes`, `core/nodes/function_node.py:FunctionNodeBase._head_of_pairs.<locals>.<lambda>`, `side_effects.py:_table_of_rows` |
 | `__pf_var_function_signature_hash`, `__pf_var_function_content_hash` | `core/data_function.py:function_signature_hash`, `core/data_function.py:function_content_hash`, `core/data_function.py:PythonDataFunction.__init__` |
-| saved pipeline and job files | `pipeline/graph.py:Pipeline.save`, `pipeline/job.py:PipelineJob.save`, `pipeline/job.py:PipelineJob.as_pipeline`, `core/sources/base.py:RootSource._identity_config` |
+| saved pipeline and job files | `pipeline/graph.py:Pipeline._wire_key`, `pipeline/graph.py:Pipeline.save`, `pipeline/job.py:PipelineJob.save`, `pipeline/job.py:PipelineJob.as_pipeline`, `core/sources/base.py:RootSource._identity_config` |
 | cached file hashes (in-memory writes compare validated hashes, SQLite and PostgreSQL read and write `b"sha256:" + digest`) | `hashing/hash_cachers.py:InMemoryHashCacher.put`, `hashing/hash_cachers.py:SqliteHashCacher.get`, `hashing/hash_cachers.py:SqliteHashCacher.put`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.get`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.put`, `hashing/file_hashers.py:parse_stored_file_hash`, `hashing/file_hashers.py:serialize_storable_file_hash` |
 | `InvocationContext.invocation_hash` (`<label>:<hex>::<label>:<hex>`; its redesign is a side-effect follow-up) | `invocation.py:_serialize_component` |
 

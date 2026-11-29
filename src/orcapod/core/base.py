@@ -17,6 +17,22 @@ logger = logging.getLogger(__name__)
 _live_content_hashes: ContextVar[
     dict[int, tuple[object, dict[str, ContentHash]]] | None
 ] = ContextVar("live_content_hashes", default=None)
+_use_content_equality: ContextVar[bool] = ContextVar(
+    "use_content_equality", default=False
+)
+
+
+@contextmanager
+def content_equality() -> Iterator[None]:
+    """Use legacy Python equality inside content and storage operations."""
+    if _use_content_equality.get():
+        yield
+        return
+    token = _use_content_equality.set(True)
+    try:
+        yield
+    finally:
+        _use_content_equality.reset(token)
 
 
 @contextmanager
@@ -128,7 +144,8 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
     object is determined by the structure returned by the `identity_structure` method.
     The hash of the object is computed based on the `identity_structure` using the provided `ObjectHasher`,
     which defaults to the one returned by `get_default_semantic_hasher`.
-    Two content-identifiable objects are considered equal if their `identity_structure` returns the same value.
+    Objects compare their identity structures by default. Compiled nodes compare
+    their stable graph keys in Python collections.
     """
 
     def __init__(
@@ -197,36 +214,32 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
             return obj.content_hash(hasher)
 
         if cache_key not in cache:
-            cache[cache_key] = hasher.hash_object(
-                self.identity_structure(), resolver=content_resolver
-            )
+            with content_equality():
+                cache[cache_key] = hasher.hash_object(
+                    self.identity_structure(), resolver=content_resolver
+                )
         return cache[cache_key]
 
     def __hash__(self) -> int:
-        """
-        Hash implementation that uses the identity structure if provided,
-        otherwise falls back to the superclass's hash method.
-
-        Returns:
-            int: A hash value based on either content or identity
-        """
-        # Get the identity structure
+        """Hash a compiled node by its graph key, or another object by content."""
+        if not _use_content_equality.get():
+            key = getattr(self, "_compiled_graph_key", None)
+            if key is not None:
+                return hash(key)
         return self.content_hash().to_int()
 
     def __eq__(self, other: object) -> bool:
-        """
-        Equality check that compares the identity structures of two objects.
-
-        Args:
-            other (object): The object to compare against.
-
-        Returns:
-            bool: True if both objects have the same identity structure, False otherwise.
-        """
+        """Compare compiled graph keys or the objects' identity structures."""
         if not isinstance(other, ContentIdentifiableBase):
             return NotImplemented
 
-        return self.identity_structure() == other.identity_structure()
+        if not _use_content_equality.get():
+            key = getattr(self, "_compiled_graph_key", None)
+            other_key = getattr(other, "_compiled_graph_key", None)
+            if key is not None or other_key is not None:
+                return key == other_key
+        with content_equality():
+            return self.identity_structure() == other.identity_structure()
 
     def _invalidate_content_hash_cache(self) -> None:
         """Invalidate the cached content hash.
@@ -303,9 +316,10 @@ class PipelineElementBase(DataContextMixin, ABC):
                     return obj.pipeline_hash(hasher)
                 return obj.content_hash(hasher)
 
-            self._pipeline_hash_cache[cache_key] = hasher.hash_object(
-                self.pipeline_identity_structure(), resolver=pipeline_resolver
-            )
+            with content_equality():
+                self._pipeline_hash_cache[cache_key] = hasher.hash_object(
+                    self.pipeline_identity_structure(), resolver=pipeline_resolver
+                )
         return self._pipeline_hash_cache[cache_key]
 
     def _invalidate_pipeline_hash_cache(self) -> None:
