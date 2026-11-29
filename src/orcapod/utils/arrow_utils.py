@@ -1770,7 +1770,7 @@ def _system_tag_field_order(name: str) -> tuple[int, str]:
     return priority.get(kind, 2), name
 
 
-def _tied_system_tag_columns(
+def tied_system_tag_columns(
     names: Collection[str], suffixes: Collection[str] = ()
 ) -> Iterator[list[dict[str, str]]]:
     """Group whole operand bundles by their outermost pipeline hash.
@@ -1814,7 +1814,7 @@ def sort_system_tag_values(
     destination can receive every declaration of its field, including a null
     from an input that omitted it.
     """
-    for bundles in _tied_system_tag_columns(table.column_names, suffixes):
+    for bundles in tied_system_tag_columns(table.column_names, suffixes):
         if not bundles[0]:
             continue
         names = list(bundles[0])

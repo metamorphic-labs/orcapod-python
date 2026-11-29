@@ -46,7 +46,7 @@ from orcapod.protocols.core_protocols import (
     TagProtocol,
 )
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, ContentHash, Schema
+from orcapod.types import ColumnConfig, ContentHash, DataType, Schema
 from orcapod.types.argument_groups import SymmetricGroup, pipeline_order
 from orcapod.utils import arrow_utils, schema_utils
 
@@ -574,19 +574,47 @@ class Join(NonZeroInputOperator):
         """
         hashes = [stream.pipeline_hash() for stream in streams]
         suffixes = self._compute_system_tag_suffixes(hashes)
-        fields = [
-            field.with_name(f"{field.name}{constants.BLOCK_SEPARATOR}{suffixes[index]}")
-            for index in pipeline_order(hashes)
-            for field in streams[index].arrow_schema()
-            if field.name.startswith(constants.SYSTEM_TAG_PREFIX)
-        ]
-        if not fields:
-            return Schema({})
-        declarations = arrow_utils.sort_system_tag_values(
-            pa.schema(fields).empty_table(), suffixes
-        ).schema
-        converter = self.data_context.type_converter
-        return Schema(converter.arrow_schema_to_python_schema(declarations))
+        system_tags: dict[str, DataType] = {}
+        # Stay on the memoized schema walk. Asking upstreams for Arrow schemas
+        # would run their typed zero-row processing again along shared paths.
+        for index in pipeline_order(hashes):
+            tag_schema, _ = streams[index].output_schema(columns={"system_tags": True})
+            for name, kind in tag_schema.items():
+                if name.startswith(constants.SYSTEM_TAG_PREFIX):
+                    system_tags[
+                        f"{name}{constants.BLOCK_SEPARATOR}{suffixes[index]}"
+                    ] = kind
+
+        for bundles in arrow_utils.tied_system_tag_columns(system_tags, suffixes):
+            if not bundles[0]:
+                continue
+            kinds: dict[str, DataType] = {}
+            for base in bundles[0]:
+                fields = [
+                    system_tags[bundle[base]]
+                    for bundle in bundles
+                    if bundle[base] in system_tags
+                ]
+                kind = fields[0]
+                for field_type in fields[1:]:
+                    kind = kind | field_type
+                if len(fields) < len(bundles):
+                    kind = kind | None
+                kinds[base] = kind
+
+            replacements = {
+                name: kinds[base] for bundle in bundles for base, name in bundle.items()
+            }
+            first = next(name for name in system_tags if name in replacements)
+            updated: dict[str, DataType] = {}
+            for name, kind in system_tags.items():
+                if name == first:
+                    updated.update(replacements)
+                if name not in replacements:
+                    updated[name] = kind
+            system_tags = updated
+
+        return Schema(system_tags)
 
     def static_process(self, *streams: StreamProtocol) -> StreamProtocol:
         """Join the streams on their shared tag columns.
