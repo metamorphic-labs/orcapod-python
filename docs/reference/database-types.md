@@ -23,6 +23,9 @@ preserve a nested extension. Use the corresponding Orcapod container or class ty
 to keep the logical type: it stores its children in Arrow storage form within one
 top-level logical column.
 
+Orcapod 0.4.0 refuses declarations of sets of struct-stored user classes before storage.
+Use `list[T]` for those classes.
+
 What a cell says:
 
 - **kept**: read back exactly: the Arrow type with the name, nullability and metadata of
@@ -287,9 +290,6 @@ fields is not covered: a struct whose fields are in another order is another typ
 | `dict[str, int]` | kept | kept (recorded type) | refused | refused |
 | `user class, exact (dataclass)` | kept | kept | refused | refused |
 | `user class, structural (orcapod.dataclass)` | kept | kept | refused | refused |
-
-Orcapod 0.4.0 refuses declarations of sets of struct-stored user classes before storage.
-Use `list[T]` for those classes.
 
 ## Library value type
 
