@@ -1039,20 +1039,8 @@ def test_password_removal_preserves_source_object_consistency(
     assert first.content_hash() == second.content_hash()
     with pytest.raises(InconsistentSourceError, match="distinct source objects"):
         job.bind(sources={a: first, b: second})
-
-    job.bind(sources={a: first, b: first})
-    job.save(path)
-    loaded = PipelineJob.load(path)
-    assert loaded.sources[a] is loaded.sources[b]
-
-    # Older files that explicitly recorded different credentials still take
-    # separate rebuild paths and are subject to the normal consistency check.
-    legacy = json.loads(path.read_text())
-    legacy["bindings"]["sources"][a]["dsn"] = _dsn()
-    legacy["bindings"]["sources"][b]["dsn"] = _dsn("other-password")
-    _ = path.write_text(json.dumps(legacy))
-    with pytest.raises(InconsistentSourceError, match="distinct source objects"):
-        _ = PipelineJob.load(path)
+    with pytest.raises(InconsistentSourceError, match="One source object on two slots"):
+        job.bind(sources={a: first, b: first})
 
     second = PostgreSQLTableSource(
         _dsn("other-password"),
@@ -1066,3 +1054,19 @@ def test_password_removal_preserves_source_object_consistency(
     assert loaded.sources[a] is not loaded.sources[b]
     assert loaded.sources[a].content_hash() == first.content_hash()
     assert loaded.sources[b].content_hash() == second.content_hash()
+
+    # Repeated saved configs rebuild one object and hit step 3's binding check.
+    legacy = json.loads(path.read_text())
+    configs = legacy["bindings"]["sources"]
+    configs[b] = dict(configs[a])
+    _ = path.write_text(json.dumps(legacy))
+    with pytest.raises(InconsistentSourceError, match="One source object on two slots"):
+        _ = PipelineJob.load(path)
+
+    # Legacy configs with different credentials rebuild distinct objects with
+    # one content identity and hit the existing source-consistency check.
+    configs[a]["dsn"] = _dsn()
+    configs[b]["dsn"] = _dsn("other-password")
+    _ = path.write_text(json.dumps(legacy))
+    with pytest.raises(InconsistentSourceError, match="distinct source objects"):
+        _ = PipelineJob.load(path)
