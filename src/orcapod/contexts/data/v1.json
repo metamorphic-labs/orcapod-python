@@ -250,19 +250,19 @@
                 "digest": "4d7e6efa1eb0e72175a18d6b40b933d61c6817b1499d590b10e7d016b642f6ba"
             },
             {
-                "date": "2026-11-28",
+                "date": "2026-11-29",
                 "release": null,
                 "added": {
-                    "pipeline-02.json": "67a7ed65c5ad810d4ccbe5c01d543770c10a3596ac6eecd3b6796a79cd284d94"
+                    "pipeline-02.json": "cca93cb45ed48622bc58e77d344f8e536a89ee1d5da63c6a8d0b121361c64b5f"
                 },
                 "previous": "4d7e6efa1eb0e72175a18d6b40b933d61c6817b1499d590b10e7d016b642f6ba",
-                "digest": "798829ea585e0749af187b6265f163c1ef871ab50967b3c22bf7b3217ca65b32"
+                "digest": "a900909f035bbec5eb67869b6b0c87648bcf3446171f2d16a862f5f3e672c437"
             }
         ],
         "provisional": {
             "arrow.json": "02bcc0c62d70f002336a54976a8dccee7c61dffd66a29a7a74c9fb3178d7a1b1",
             "datagram.json": "6dfd07810f954d7ba1a0e17db337643e6f5a1a579b982c3bc327a256e5e70665",
-            "pipeline.json": "48c29e9ed3658241324213506896744b9bf6f60249c8877a5fb935880ac0bde5",
+            "pipeline.json": "85d40b12b2beb5e33736bd6a025723469af8f25f960797e8a311c1fd722bee5f",
             "schema.json": "470ad4ae62ebe6d47c1ed5b84c3b46b618eb0e8fb9b6bdf6400ad6cdb602c60f",
             "semantic.json": "20bf56643b67baadb3fc62dd5d3c9f016bba5f642b3b69cb63d14561772a0dc5",
             "torch.json": "cdfb873bb0c0404ff57a1cf085517c8610cb7b41f1c87ec045f3e27ea1cde451"

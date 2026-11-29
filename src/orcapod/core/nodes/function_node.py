@@ -467,9 +467,12 @@ class FunctionNodeBase(StreamBase):
                     f"{expected_data_schema}: {reason}"
                 )
 
+            output_keys = function_pod.data_function.output_data_schema.keys()
+            schema_utils.require_names_not_system(
+                {*incoming_tag_types, *incoming_data_types, *output_keys}
+            )
             schema_utils.require_output_keys_not_tags(
-                incoming_tag_types.keys(),
-                function_pod.data_function.output_data_schema.keys(),
+                incoming_tag_types.keys(), output_keys
             )
 
         self._input_stream = input_stream
@@ -1375,10 +1378,10 @@ def _joined_from_stored(
 ) -> "pa.Table":
     """Build the joined records from the stored tables, by the rows Polars matched.
 
-    The layout is the one Polars' join and diagonal concatenation gave: every
-    pipeline-table column, then each result column other than the record id (a name
-    the pipeline table also has takes the suffix ``_right``), in order of first
-    appearance across ``parts``; a column a part lacks is null in that part's rows.
+    Pipeline columns come first, followed by result columns in order of first
+    appearance across ``parts``. The result's copy of the record id is skipped.
+    Overlaps take the suffix ``_right``. Input and output tokens already have
+    distinct names. A column a part lacks is null in that part's rows.
 
     Args:
         matched: The matched rows, in output order: a ``_TAGINFO_ROW`` column and,
@@ -1400,7 +1403,7 @@ def _joined_from_stored(
         for name in results.column_names:
             if name == constants.DATA_RECORD_ID:
                 continue
-            out = f"{name}_right" if name in taginfo.column_names else name
+            out = f"{name}_right" if name in names else name
             result_names.setdefault(out, name)
     part_rows = []
     for row_column, _ in parts:
@@ -3323,7 +3326,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # (``row_ids.instance_id_preimage`` takes the same table): a stored row
         # gives its instance id again from its own columns, whatever their types
         # (ITL-1471). Never typed again from the token values.
-        input_source_table = input_data.source_info_table()
+        input_source_table = row_ids.input_source_info_table(input_data)
 
         # Build the meta columns table.
         meta_table = pa.Table.from_pydict(
@@ -3429,15 +3432,35 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         path = self._versioned_pipeline_path
         existing = database.get_table_schema(path)
         if existing is not None:
+            self._check_pipeline_source_columns(database, path, existing)
             self._check_pipeline_write_schema(database, path, existing)
         # The type of each token column the table holds, for
         # ``_require_one_type_per_token_column``.
         self._token_column_types = {
             field.name: arrow_utils.normalize_to_large_types(field.type, keep_null=True)
             for field in existing or ()
-            if field.name.startswith(constants.SOURCE_PREFIX)
+            if field.name.startswith(constants.INPUT_SOURCE_PREFIX)
         }
         self._pipeline_preflight_checked = True
+
+    def _check_pipeline_source_columns(
+        self,
+        database: ArrowDatabaseProtocol,
+        path: tuple[str, ...],
+        schema: pa.Schema,
+    ) -> None:
+        """Refuse pre-rename input tokens stored at the same layout path."""
+        old_columns = [
+            name for name in schema.names if name.startswith(constants.SOURCE_PREFIX)
+        ]
+        if old_columns:
+            raise StoredTableSchemaError(
+                f"Incompatible input source-info columns in the "
+                f"{describe_database_table(database, path)}: {old_columns}. "
+                f"Expected {constants.INPUT_SOURCE_PREFIX}<column>. "
+                "Rebuild the pipeline table with the current version of Orcapod.",
+                node_label=self.label,
+            )
 
     def _check_pipeline_write_schema(
         self,
@@ -3490,7 +3513,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Calls ``_fetch_joined_records`` to obtain the raw joined table, then
         applies ``ColumnConfig``-driven column dropping to produce a
-        user-facing result. ``NODE_CONTENT_HASH_COL``, ``RECORD_ID_COL``,
+        user-facing result. When source info is requested, input tokens use
+        ``_input_source_`` and output tokens and fall-through data-tags use
+        ``_source_``. ``NODE_CONTENT_HASH_COL``, ``RECORD_ID_COL``,
         and ``INSTANCE_ID_COL``
         are always dropped — they are internal discriminator columns, not
         user-facing data. These columns are listed explicitly to ensure they are
@@ -3544,7 +3569,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
         if not column_config.source and not column_config.all_info:
             drop_columns.extend(
-                c for c in joined.column_names if c.startswith(constants.SOURCE_PREFIX)
+                c
+                for c in joined.column_names
+                if c.startswith(
+                    (constants.SOURCE_PREFIX, constants.INPUT_SOURCE_PREFIX)
+                )
             )
         if not column_config.system_tags and not column_config.all_info:
             drop_columns.extend(
@@ -3651,6 +3680,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         context_key = self._stored_data_context_key
         entries = self._pipeline_database.get_all_records(self._versioned_pipeline_path)
         if entries is not None:
+            self._check_pipeline_source_columns(
+                self._pipeline_database, self._versioned_pipeline_path, entries.schema
+            )
             entries = keep_rows_of_data_context(entries, context_key)
             if self._table_scope == "pipeline_hash":
                 own_hash = self.content_hash().to_prefixed_digest()
@@ -3738,6 +3770,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         if taginfo is None:
             return None
+
+        self._check_pipeline_source_columns(
+            self._pipeline_database, self._versioned_pipeline_path, taginfo.schema
+        )
 
         # Rows written under another data context are not this node's current
         # entries: they stay in the table untouched (ITL-944). Result rows are
@@ -3955,6 +3991,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 else (taginfo_schema, results_schema)
             ),
         )
+        # A fall-through data-tag uses its input token as its output token.
+        # Other input tokens keep their distinct names for the joined record view.
+        fall_through_tokens = {
+            constants.INPUT_SOURCE_PREFIX + name: constants.SOURCE_PREFIX + name
+            for name in data_tags
+        }
+        joined = joined.rename_columns(
+            [fall_through_tokens.get(name, name) for name in joined.column_names]
+        )
         # In memory, each row names its data context in the datagram context column.
         joined = joined.append_column(
             pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
@@ -3997,7 +4042,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         return {
             key: gone[key]
             if key in gone
-            else row.get(f"{constants.SOURCE_PREFIX}{key}")
+            else row.get(f"{constants.INPUT_SOURCE_PREFIX}{key}")
             for key in data_keys
         }
 
@@ -4052,7 +4097,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             c
             for c in fetched.taginfo_columns
             if not c.startswith(constants.META_PREFIX)
-            and not c.startswith(constants.SOURCE_PREFIX)
+            and not c.startswith(constants.INPUT_SOURCE_PREFIX)
             and not c.startswith(constants.SYSTEM_TAG_PREFIX)
             and c != RECORD_ID_COL
             and c != constants.NODE_CONTENT_HASH_COL
@@ -4106,7 +4151,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         drop_cols = [
             c
             for c in joined.column_names
-            if c.startswith(constants.META_PREFIX)
+            if c.startswith((constants.META_PREFIX, constants.INPUT_SOURCE_PREFIX))
             or c == constants.NODE_CONTENT_HASH_COL
         ]
         data_ids = [uuid.UUID(bytes=result_ids[row]) for row in chosen_row.values()]

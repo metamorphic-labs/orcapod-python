@@ -1020,6 +1020,7 @@ of its identity (GroupBy's `member_order`), never the input's column order.
 |--------|---------|---------|---------------|
 | `__` | System metadata | `__data_id`, `__pod_version` | `ColumnConfig(meta=True)` |
 | `_source_` | Source info provenance | `_source_age` | `ColumnConfig(source=True)` |
+| `_input_source_` | Source-info provenance of an input data column as stored by a function node | `_input_source_age` | `ColumnConfig(source=True)` |
 | `_tag::` | System tag | `_tag::source:abc123` | `ColumnConfig(system_tags=True)` |
 | `_context_key` | Data context | `_context_key` | `ColumnConfig(context=True)` |
 
@@ -1048,9 +1049,11 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
 - Every layout marker started at `v1` for the first release, 0.4.0 (developer, November 18,
   2026, ITL-1259; 0.3.0 was withdrawn). The pipeline, side-effect log and operator cache
   layouts moved to `v2` before that release, with the three row ids (developer, November 25,
-  2026, ITL-1471; below, "Row ids"). A change to the common
-  bookkeeping columns of a table kind moves its layout version, so the table gets a new path.
-  Never add, rename or retype a stored column without it.
+  2026, ITL-1471; below, "Row ids"). Before the first release, changes to stored
+  columns may keep the layout marker (decision D33, November 29, 2026). Function pipeline
+  tables keep `pdb_v2` when their input-token columns become `_input_source_<column>`
+  (ITL-1524). Once released, a change to the common bookkeeping columns moves the
+  layout version, so the table gets a new path.
 - A plain function's result table is at
   `<function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1`, three
   components with three owners (`docs/reference/data-function-types.md`):
@@ -1294,8 +1297,10 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
   metadata included); the first batch settles a token column's type only where the stream
   declares none for it. A token column may carry metadata on a list's item field,
   as its stream declares it.
-- The instance id reads a row's tokens through `DataProtocol.source_info_table()`: the typed
-  columns the row carries, every field nullable; a null token is a `large_string` null, for
+- The instance id and the pipeline table use the same `_input_source_<column>` fields from
+  `row_ids.input_source_info_table`. The helper takes the typed columns from
+  `DataProtocol.source_info_table()`. Result tables and streams use `_source_<column>`
+  (ITL-1524). Every field is nullable; a null token is a `large_string` null, for
   the id and for the stored column (developer decision of November 26, 2026). A stream's
   rows have a null token only in a `large_string` column (the token-shape rule); the
   rewrite of a null in a column declared otherwise matters only for a `Data` built by hand
