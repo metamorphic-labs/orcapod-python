@@ -726,8 +726,9 @@ def test_wrapped_batch_identity_does_not_build_rows(
 
     source = _source("wrapped", False)
     wrapped = rows_on_read(source, source)
+    # Keep the input cold. Runtime protocol checks on Python 3.11 evaluate
+    # stream properties that can materialize its rows.
     result = Batch(2)(wrapped)
-    assert isinstance(result, StreamProtocol)
 
     def unexpected_build(*args: object, **kwargs: object) -> None:
         pytest.fail("identity must not rebuild rows")
