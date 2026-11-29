@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import json
 import logging
+import sys
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -54,6 +55,10 @@ PRIVATE_OPTIONS = {
     "AZURE_STORAGE_SAS_KEY": "synthetic-sas",
     "GOOGLE_SERVICE_ACCOUNT_KEY": "synthetic-service-account",
 }
+
+_POSIX_LOCAL_NAME = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows cannot create these local path names"
+)
 
 
 def _dsn(password: str = PASSWORD) -> str:
@@ -570,11 +575,11 @@ def test_delta_saves_options_verbatim_as_on_main(tmp_path: Path, value: str) -> 
         "abfs://fixtures:example-password@fixture.dfs.core.windows.net/data",
         "abfs://fixtures@fixture.dfs.core.windows.net/data?route=a%20b",
         "az://fixtures/data?sig=example-signature",
-        "relative/logs@host:1?sig=weekly",
-        "file:///dir/x?sig=1",
-        "file://localhost/dir/x?sig=1",
-        r"C:\dir\x?sig=1",
-        "C://dir/x?sig=1",
+        pytest.param("relative/logs@host:1?sig=weekly", marks=_POSIX_LOCAL_NAME),
+        pytest.param("file:///dir/x?sig=1", marks=_POSIX_LOCAL_NAME),
+        pytest.param("file://localhost/dir/x?sig=1", marks=_POSIX_LOCAL_NAME),
+        pytest.param(r"C:\dir\x?sig=1", marks=_POSIX_LOCAL_NAME),
+        pytest.param("C://dir/x?sig=1", marks=_POSIX_LOCAL_NAME),
     ],
 )
 def test_delta_saves_roots_verbatim_as_on_main(
@@ -590,7 +595,12 @@ def test_delta_saves_roots_verbatim_as_on_main(
 
 
 @pytest.mark.parametrize(
-    "name", ["cache?sig=weekly", "cache?token=demo", "logs@host:1"]
+    "name",
+    [
+        pytest.param("cache?sig=weekly", marks=_POSIX_LOCAL_NAME),
+        pytest.param("cache?token=demo", marks=_POSIX_LOCAL_NAME),
+        pytest.param("logs@host:1", marks=_POSIX_LOCAL_NAME),
+    ],
 )
 def test_delta_preserves_local_directory_and_reads_saved_table(
     tmp_path: Path, name: str
