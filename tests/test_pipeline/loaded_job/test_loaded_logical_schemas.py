@@ -144,7 +144,7 @@ def test_registered_logical_output_keeps_join_available(
     [
         "extension<orcapod.path;7b2276657273696f6e223a3939397d>",
         "extension<orcapod.path;not-hex>",
-        "extension<orcapod.path;7b2276657273696f6e223a317d",
+        "extension<orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d",
         "extension<;7b2276657273696f6e223a317d>",
     ],
 )

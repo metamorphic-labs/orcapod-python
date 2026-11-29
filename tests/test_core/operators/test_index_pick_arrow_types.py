@@ -585,7 +585,9 @@ class _KeyedValueType(BaseLogicalType):
     python_type = _KeyedValue
     _arrow = typing.cast(
         Callable[[], pa.ExtensionType],
-        make_arrow_extension_type(logical_type_name, pa.int64()),
+        make_arrow_extension_type(
+            logical_type_name, pa.int64(), b'{"value_hash":"stored"}'
+        ),
     )()
     _polars = typing.cast(
         Callable[[], pl.BaseExtension],

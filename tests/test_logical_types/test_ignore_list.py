@@ -27,13 +27,14 @@ from orcapod.logical_types.ignore_list import (
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from tests.test_logical_types.ignore_list_toy import (
     EXTENSION_NAME,
+    LABELLED_HASH_LABEL,
     Labelled,
     LogicalLabelled,
 )
 
 TOY_MODULE = "tests.test_logical_types.ignore_list_toy"
-STRICT = b'{"ignore":[],"version":1}'
-LENIENT = b'{"ignore":["label"],"version":1}'
+STRICT = b'{"ignore":[],"value_hash":"labelled_v1","version":1}'
+LENIENT = b'{"ignore":["label"],"value_hash":"labelled_v1","version":1}'
 
 
 def _context(tmp_path: Path, ignore: Any) -> DataContext:
@@ -78,32 +79,42 @@ def _converter(context: DataContext) -> UniversalTypeConverter:
 
 def test_metadata_bytes_are_canonical_json_with_sorted_keys() -> None:
     """The metadata is exactly the documented bytes."""
-    assert ignore_metadata(1, []) == b'{"ignore":[],"version":1}'
     assert (
-        ignore_metadata(1, ["memory_order", "byte_order", "memory_order"])
-        == b'{"ignore":["byte_order","memory_order"],"version":1}'
+        ignore_metadata(1, [], LABELLED_HASH_LABEL)
+        == b'{"ignore":[],"value_hash":"labelled_v1","version":1}'
     )
-    assert ignore_metadata(2, ("a_1",)) == b'{"ignore":["a_1"],"version":2}'
+    assert (
+        ignore_metadata(
+            1, ["memory_order", "byte_order", "memory_order"], LABELLED_HASH_LABEL
+        )
+        == b'{"ignore":["byte_order","memory_order"],"value_hash":"labelled_v1","version":1}'
+    )
+    assert (
+        ignore_metadata(2, ("a_1",), LABELLED_HASH_LABEL)
+        == b'{"ignore":["a_1"],"value_hash":"labelled_v1","version":2}'
+    )
 
 
 @pytest.mark.parametrize("name", ["Memory", "1st", "a-b", "", "é", "a b"])
 def test_a_property_name_is_lower_case_snake_case(name: str) -> None:
     """A name outside ``[a-z][a-z0-9_]*`` cannot be written into metadata."""
     with pytest.raises(ValueError, match="snake case"):
-        ignore_metadata(1, [name])
+        ignore_metadata(1, [name], LABELLED_HASH_LABEL)
 
 
 @pytest.mark.parametrize("version", [0, -1, True, 1.0, "1"])
 def test_version_is_a_positive_integer(version: Any) -> None:
     """The version is a positive ``int``."""
     with pytest.raises(ValueError, match="positive integer"):
-        ignore_metadata(version, [])
+        ignore_metadata(version, [], LABELLED_HASH_LABEL)
 
 
 def test_parse_returns_what_was_written() -> None:
     """Parsing is the inverse of writing."""
-    assert parse_ignore_metadata(STRICT) == (1, ())
-    assert parse_ignore_metadata(ignore_metadata(3, ["b", "a"])) == (3, ("a", "b"))
+    assert parse_ignore_metadata(STRICT) == (1, (), LABELLED_HASH_LABEL)
+    assert parse_ignore_metadata(
+        ignore_metadata(3, ["b", "a"], LABELLED_HASH_LABEL)
+    ) == (3, ("a", "b"), LABELLED_HASH_LABEL)
 
 
 @pytest.mark.parametrize(
@@ -111,15 +122,16 @@ def test_parse_returns_what_was_written() -> None:
     [
         b"",
         b'{"version":1}',
+        b'{"ignore":[],"version":1}',
         b'{"version":1,"ignore":[]}',
         b'{"ignore": [], "version": 1}',
-        b'{"ignore":["b","a"],"version":1}',
-        b'{"ignore":["a","a"],"version":1}',
-        b'{"ignore":[],"version":1,"extra":0}',
+        b'{"ignore":["b","a"],"value_hash":"labelled_v1","version":1}',
+        b'{"ignore":["a","a"],"value_hash":"labelled_v1","version":1}',
+        b'{"ignore":[],"value_hash":"labelled_v1","version":1,"extra":0}',
         b'{"ignore":"a","version":1}',
-        b'{"ignore":[1],"version":1}',
+        b'{"ignore":[1],"value_hash":"labelled_v1","version":1}',
         b'{"ignore":[],"version":"1"}',
-        b'{"ignore":[],"version":0}',
+        b'{"ignore":[],"value_hash":"labelled_v1","version":0}',
         b"not json",
         b'{"ignore":' + b"[" * 100000 + b"]" * 100000 + b',"version":1}',
         b"\xff\xfe",
@@ -255,8 +267,9 @@ def test_arrow_refuses_metadata_that_is_not_a_valid_list() -> None:
     """Unknown option names, other versions and other bytes raise on deserialisation."""
     extension_class = type(LogicalLabelled().get_arrow_extension_type())
     for metadata in (
-        b'{"ignore":["colour"],"version":1}',
-        b'{"ignore":[],"version":2}',
+        b'{"ignore":["colour"],"value_hash":"labelled_v1","version":1}',
+        b'{"ignore":[],"value_hash":"labelled_v1","version":2}',
+        b'{"ignore":[],"value_hash":"other_v1","version":1}',
         b'{"version":1}',
         b"",
     ):
@@ -327,6 +340,7 @@ def test_concurrent_first_use_gives_one_type_per_list() -> None:
                 EXTENSION_NAME = f"orcapod.test.racy{trial}"
                 STORAGE_TYPE = pa.large_string()
                 VERSION = 1
+                VALUE_HASH = LABELLED_HASH_LABEL
                 OPTIONS = frozenset({"a"})
 
             barrier = threading.Barrier(8)
