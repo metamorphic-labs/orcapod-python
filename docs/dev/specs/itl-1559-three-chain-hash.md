@@ -36,23 +36,24 @@ the structural order is available without them.
 
 Each digest uses SHA-256 over the semantic hasher's canonical tuple, with nested
 hashes embedded with their labels. The labels are defined in `core/identity_chains.py`.
+Step 1b retains the `_v1` suffixes because the chain algorithms have no released
+or pinned values.
 
 | Digest | Label | Preimage |
 |---|---|---|
-| Name leaf | `slot_name_v1` | `("slot", name)` |
-| Multi-input source chain | `source_chain_v1` | Ordered upstream source chains |
-| Multi-input name chain | `name_chain_v1` | Ordered upstream name chains |
+| Source chain at each node | `source_chain_v1` | `(source_entry, [upstream source chains])` |
+| Name chain at each node | `name_chain_v1` | `(name_entry, [upstream name chains])` |
 | Content hash at the switch | `content_hash_v1` | `(pipeline_hash, source_chain)` |
 | Node hash | `node_hash_v1` | `(pipeline_hash, name_chain)` |
 
 ### 2.2 Leaves and node labels
 
-A slot contributes its declared Arrow schema to `pipeline_hash`, its bound source's
-identity to `source_chain`, and its slot name to `name_chain`. PR 633 uses the
-source's existing identity digest as the source-chain leaf. The declared slot schema
-and the source's own schema can differ, for example when a non-nullable source is bound
-to a nullable slot. A change in source schema or key columns can then distinguish two
-readings of one dataset.
+A slot contributes its declared Arrow schema to `pipeline_hash`,
+`("source", bound_source_identity)` to the source chain, and `("slot", slot_name)`
+to the name chain. The bound source identity is the existing digest used by PR 633.
+The declared slot schema and the source's own schema can differ, for example when a
+non-nullable source is bound to a nullable slot. A change in source schema or key
+columns can then distinguish two readings of one dataset.
 
 | Leaf | Pipeline structure | Source-chain contribution |
 |---|---|---|
@@ -67,10 +68,10 @@ readings of one dataset.
 | Unbound slot | Declared Arrow schema | Absent |
 
 **DQ2.** Outside a slot, the plain stream's name-chain leaf is the source's label.
-A follow-up issue will re-evaluate this rule. PR 633 currently uses `RootSource.source_name`
-for an uncaptured root source and an anonymous term for a raw Arrow stream. Its
+A follow-up issue will re-evaluate this rule. Use `("slot", source_name)` for an
+uncaptured root source and `("slot", None)` for a raw Arrow stream. The
 `slot_name_for()` helper also uses `source_name` for an implicit root slot.
-The slot's name, once assigned, is the slot's leaf.
+Once assigned, the slot's name is its contribution.
 
 A step's display label enters none of its chains. A step node has one label. Declaring the
 same computation again with a label replaces the earlier label. A declaration that
@@ -82,25 +83,41 @@ Slot names are separate from step labels.
 are numbered in `node_hash` order. Add a sentence documenting that rule.
 
 An unbound slot and its downstream nodes have a name chain and a node hash.
-`source_chain()` returns `None`. Asking for the combined content hash raises
-`UnboundSourceError` naming the unbound slots. A run leaves those branches out.
+Asking for the source chain or combined content hash raises `UnboundSourceError`.
+The error names the unbound slots where available. A run leaves those branches out.
 The saved file can represent the absent current content hash as `null`.
 
-### 2.3 One walk and input order
+### 2.3 One walk, typed entries, and input order
 
-Compute the chains together in one graph walk. At a single-input node, both upstream
-chains pass through unchanged. At a multi-input node, hash the upstream chains in the
-order fixed by the pipeline hash. Keep every occurrence, including repeats.
+**D34 (a1), closed.** Three trees mirror the pipeline. Each node contributes its
+computation role and schema to the structural chain, its sourcing information to the
+source chain, and its name information to the name chain. At every node, hash each
+auxiliary chain's entry with its own list of upstream chain values, including at a
+single-input node. A diamond unfolds as a tree with the same shared node value at
+each occurrence. Compute the chains in one graph walk, memoizing each node's chain
+values so the work scales with nodes and edges rather than paths. Combine the
+pipeline hash with an auxiliary chain only when computing the corresponding final
+hash. Step 1b uses the existing structural hash.
+
+**D36, closed.** An entry is typed. `None` encodes a semantic null when a node
+contributes nothing. A contribution uses a tagged pair. The leaf entries use
+`"slot"` and `"source"`. A node with an existing name contribution point uses
+`("name", name)` when given a name. A given name must be nonempty. The step 1
+implementation has no inner-node name contributions. A future tag can add a new
+entry kind without affecting existing hashes.
+
+Use the order fixed by the pipeline hash. Keep every occurrence, including repeats.
 
 | Producer | Input order |
 |---|---|
-| Unary operators, function pods and side-effect pods | Pass through their one input. A function pod over several streams has a separate join node before it |
+| Unary operators, function pods and side-effect pods | List containing the single input's chain value. A function pod over several streams has a separate join node before it |
 | Ordered operators, including `SemiJoin` and `MergeJoin` | Argument order |
 | Commutative operators, including `Join` and `Rejoin` | Canonical structural order. Within a group of equal pipeline hashes, sort the source chains by their own values and the name chains by theirs |
 
-For nested symmetry, each group uses the rule for its own kind. PR 633 obtains the
-grouping from `argument_symmetry` via `encode_input_symmetry()`, retains input
-positions, and sorts structural keys in `_pool_group()` by the canonical JSON of
+For nested symmetry, each group uses the rule for its own kind and hashes its list
+with a null entry. The walk obtains the grouping from `argument_symmetry` via
+`encode_input_symmetry()`, retains input positions, and sorts structural keys in
+`_pool_group()` by the canonical JSON of
 the nested pipeline hashes. Inside a structural tie the implementation sorts each
 chain by its labelled hash value. In step 1 the old pipeline hash remains in use,
 so a legacy set that collapses equal inputs makes the combined hashes undefined.
@@ -112,13 +129,10 @@ column causes both operators to refuse the pair. A shared data-tag acts as a joi
 `MergeJoin` uses the argument index in system-tag names. `Rejoin` retains the input
 system-tag names.
 
-A node may contribute its own term to either chain. No node does so today.
-`_identity_terms()` supplies those optional terms in PR 633. If supplied, the term
-is hashed with the pooled value, including for a single input. Anything that
-distinguishes nodes that can coexist in one graph must be represented in
-`pipeline_hash` or `name_chain`. A term only in `source_chain` must behave like
-a binding, with one value per node at a time and the freedom to change without re-keying
-the graph.
+Anything that distinguishes nodes that can coexist in one graph belongs in
+`pipeline_hash` or `name_chain`. An entry that contributes only to the source chain
+behaves like a binding. It has one value per node at a time and can change without
+re-keying the graph.
 
 ### 2.4 Step 1 limits in PR 633
 
@@ -133,9 +147,9 @@ the graph.
   its pipeline hash require the schema. Source-chain access reuses a warm source
   digest and refuses to call the polling implementation to obtain a missing one.
 - A loaded built-in operator with one input can use its saved pipeline hash and
-  pass through both chains even when the implementation is unavailable. An
-  unavailable operator with several inputs needs its input symmetry to reconstruct
-  the chains. The step 1 saved form does not carry that symmetry. Custom operators
+  hash each input chain with a null entry even when the implementation is
+  unavailable. An unavailable operator with several inputs needs its input symmetry
+  to reconstruct the chains. The step 1 saved form does not carry that symmetry. Custom operators
   also leave the new accessors undefined in step 1.
 - Transparent wrappers and row builds representing an existing stream delegate to
   the underlying stream for the chains. A plain stream and the job node compiled from
@@ -449,12 +463,15 @@ the baseline for the final comparison.
 |---|---|---|
 | spec | 632 | This document |
 | 1 | 633 | Compute `source_chain`, `name_chain` and `node_hash` alongside the old hashes. Graph and storage consumers continue to use the old values. Saved files are byte-identical |
+| 1b | 652 | Hash a typed source and name entry at every node and preserve upstream pairings, using the existing structural hash and saved-job format |
 | 2a | 634 | Give a context-taking function pod its own pipeline hash |
 | 2b | To be written, on PR 587's work | Compute a commutative operator's pipeline hash from the input list, retaining equal inputs. Fix the tied-join faults in D32 |
 | 3 | To be written | Key graph state, `job.nodes`, edges and restrictions by `node_hash`. Number steps with the same automatic name by node hash and document the rule |
 | 4 | To be written | Write the new hashes into saved job files. Reuse the PR 645 acceptance test |
 | 5, the switch | To be written, after PR 609 | Switch `content_hash` to `H(pipeline_hash, source_chain)` for storage and record ids, and refresh the content hash after binding. Requires approval of the exact list of golden entries that move |
 | 6 | To be written | Lift both two-slot refusals. Equal-content nodes write if missing |
+
+**D35, closed.** Land step 1b before step 3.
 
 The bind refresh follows the source chain at every depth, including in a loaded job
 (ITL-1427). Using stable graph keys also addresses the slot that becomes unreachable
@@ -471,10 +488,15 @@ one source (ITL-1554).
 - Through the public APIs, compare a plain stream, its invocation and its job node.
   Cover pipelines built before and inside capture, input column permutations, and
   the sync and async paths. Use the ITL-1470 test from PR 579 where appropriate.
-- Verify single-input pass-through and argument order for `SemiJoin` and
-  `MergeJoin`. Verify canonical structural order and repeat preservation in diamonds
-  and in two- and three-input commutative operators. Verify independent tie sorting
-  with the source and slot names ordered differently.
+- Verify that single-input nodes hash their own entries. Move a name from B to C
+  in A → B → C, and add a name to one of two C nodes that share B. In both cases
+  the C nodes and their D successors have distinct name chains and node hashes.
+- Verify argument order for `SemiJoin` and `MergeJoin`. Verify canonical structural
+  order and repeat preservation in two- and three-input commutative operators.
+  Verify independent tie sorting with the source and slot names ordered differently.
+  Swapping sources across two inner joins changes the outer source chain and content
+  hash. Swapping source bindings at one structural tie retains the content hash.
+  Count one source and one name hash computation per node through a diamond.
 - For two all-data-tag inputs of equal pipeline hash, verify identical pipeline
   hashes whether the two slots hold the same object, equal objects, or distinct
   sources. Permuting the same two bindings gives the same chains, table, and
@@ -484,7 +506,7 @@ one source (ITL-1554).
   pipeline hashes and graph keys. Verify the additional delivery after upgrading a
   live job with a prior store, followed by normal completion lookup (D29).
 - Verify that an unbound slot and its branch have node hashes, and that a request
-  for their live content hash names the unbound slots in its error.
+  for their source chain or live content hash names the unbound slots in its error.
 - Declare one computation with `r1`, then `r2`, then without a label. Verify a single
   node labelled `r2` in `job.nodes`, the run summary, and a saved and loaded job.
   Reverse the two labels and expect `r1`. Check that the hashes are independent of
@@ -519,10 +541,10 @@ one source (ITL-1554).
 - **Context-taking pods (D29).** Refusing two pods of the same URI in a graph or
   adding the context argument to both auxiliary chains would distinguish those
   operations. Step 2a puts the distinction in pipeline structure.
-- **Pooling.** A flat list of leaves grows to one item per root-to-node path.
-  Twenty consecutive diamonds would give over a million entries. Hashing the
-  upstream values keeps each pooled result fixed-size while the pipeline hash fixes
-  the input structure.
+- **Flat lists of leaves.** A flat list grows to one item per root-to-node path.
+  Twenty consecutive diamonds would give over a million entries. Hashing entries
+  and upstream values preserves each contribution's position and keeps each node's
+  value fixed-size.
 - **Leaf hashes and labels.** Alternatives included omitting schema from the source
   leaf and reusing the general `semantic_v1` label for the new hashes. Step 1
   reuses the source's identity preimage and gives the new digests distinct labels.
@@ -556,7 +578,7 @@ one source (ITL-1554).
 ### 12.1 Rebinding and source attribution
 
 A bind invalidates the source-chain and content-hash results downstream of the
-slot. The graph keeps the same node hashes and the pipeline and name terms stay
+slot. The graph keeps the same node hashes and the pipeline and name chains stay
 the same. At a commutative structural tie, the independently sorted chains cannot
 recover which slot held which source. Store that association per slot in saved jobs
 and any future membership table.
