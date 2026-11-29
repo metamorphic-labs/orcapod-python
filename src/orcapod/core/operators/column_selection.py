@@ -7,7 +7,7 @@ from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.data_tags import stream_data_tags, warn_materialized
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.system_constants import constants
@@ -106,7 +106,7 @@ class SelectTagColumns(UnaryOperator):
             [c for c in tags_to_drop if c not in data_tags]
         )
 
-        return ArrowTableStream(
+        return stream_from_derived_table(
             modified_table,
             tag_columns=new_tag_columns,
             data_tags=[c for c in data_tags if c in new_tag_columns],
@@ -249,7 +249,7 @@ class SelectDataColumns(UnaryOperator):
             + associated_source_fields
         )
 
-        return ArrowTableStream(
+        return stream_from_derived_table(
             modified_table,
             tag_columns=tag_columns,
             data_tags=[c for c in data_tags if c not in data_columns_to_drop],
@@ -404,7 +404,7 @@ class DropTagColumns(UnaryOperator):
             [c for c in columns_to_drop if c not in data_tags]
         )
 
-        return ArrowTableStream(
+        return stream_from_derived_table(
             modified_table,
             tag_columns=new_tag_columns,
             data_tags=[c for c in data_tags if c in new_tag_columns],
@@ -550,7 +550,7 @@ class DropDataColumns(UnaryOperator):
             + associated_source_columns
         )
 
-        return ArrowTableStream(
+        return stream_from_derived_table(
             modified_table,
             tag_columns=tag_columns,
             data_tags=[c for c in data_tags if c not in columns_to_drop],
@@ -787,7 +787,7 @@ class _TagAndDataColumnsOperator(UnaryOperator, ABC):
             *data_removed,
             *(f"{constants.SOURCE_PREFIX}{c}" for c in data_removed),
         }
-        return ArrowTableStream(
+        return stream_from_derived_table(
             table.drop_columns(
                 [
                     c

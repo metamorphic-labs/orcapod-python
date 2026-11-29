@@ -28,7 +28,10 @@ from orcapod.errors import (
     UnboundSourceError,
     UnstorableColumnError,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     typed_arrow_schemas,
     check_head_size,
@@ -1117,7 +1120,7 @@ class CachedSource(RootSource):
     def _stream_over(self, records: pa.Table) -> ArrowTableStream:
         """Present cached-source rows with the source's tag columns and context."""
         # Cached rows are this source's: give them its data context, not the default.
-        return ArrowTableStream(
+        return stream_from_derived_table(
             records,
             tag_columns=self._source.keys()[0],
             data_context=self.data_context,
