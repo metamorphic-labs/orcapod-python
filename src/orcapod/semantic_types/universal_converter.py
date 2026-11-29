@@ -544,7 +544,7 @@ class UniversalTypeConverter:
                 )
 
             # Factory dispatch via MRO walk
-            factory = self._find_factory_for_class(annotation)
+            factory = self.get_logical_type_factory_for_python_class(annotation)
             if factory is None:
                 raise TypeError(
                     f"No LogicalType or LogicalTypeFactory registered for {annotation!r}. "
@@ -638,14 +638,14 @@ class UniversalTypeConverter:
             existing = lt
         return existing.get_arrow_extension_type()
 
-    def _find_factory_for_class(
+    def get_logical_type_factory_for_python_class(
         self,
         python_type: type,
     ) -> "LogicalTypeFactoryProtocol | None":
-        """Find the most-specific registered factory for ``python_type``.
+        """Find the write-side factory for ``python_type`` without building its codec.
 
-        Walks ``python_type.__mro__`` and returns the first factory in
-        ``_python_class_factories`` whose ``supports_class(python_type)`` returns True.
+        Used when there is no registered logical type for the class. Walks the
+        class MRO and uses the first factory that supports the class.
         Falls back to an ``issubclass`` scan for ABC-registered factories.
 
         Args:
@@ -654,6 +654,8 @@ class UniversalTypeConverter:
         Returns:
             The matching ``LogicalTypeFactoryProtocol``, or ``None`` if none found.
         """
+        if self._logical_type_registry is None:
+            return None
         factories = self._logical_type_registry._python_class_factories
 
         # MRO walk — most-specific base first

@@ -12,6 +12,7 @@ from typing import (
     Union,
     get_args,
     get_origin,
+    runtime_checkable,
 )
 
 import numpy as np
@@ -21,7 +22,10 @@ from orcapod.semantic_types.nested_none import with_context
 from orcapod.types import SchemaLike
 
 if TYPE_CHECKING:
-    from orcapod.logical_types.protocols import LogicalTypeProtocol
+    from orcapod.logical_types.protocols import (
+        LogicalTypeFactoryProtocol,
+        LogicalTypeProtocol,
+    )
 
 NARROW_FLOAT_KEYS_NOT_SUPPORTED = (
     "float32 and float16 are not supported as a dict key type or a set element type"
@@ -37,9 +41,22 @@ class NarrowFloatKeyError(InputValidationError, ValueError):
 
 
 class _LogicalTypeLookup(Protocol):
-    """Read Python registrations without creating new ones."""
+    """Look up the logical type for a Python class."""
 
     def get_logical_type(self, python_type: type) -> LogicalTypeProtocol | None: ...
+
+    def get_logical_type_for_python_type(
+        self, annotation: type
+    ) -> LogicalTypeProtocol | None: ...
+
+
+@runtime_checkable
+class _FactoryLookup(Protocol):
+    """Select a factory without constructing the class codec."""
+
+    def get_logical_type_factory_for_python_class(
+        self, python_type: type
+    ) -> LogicalTypeFactoryProtocol | None: ...
 
 
 def _float_width(annotation: object) -> str | None:
@@ -67,12 +84,43 @@ def _class_fields(
 ) -> Iterable[tuple[str, object]]:
     """Read stored annotations of native user classes. Custom codecs own their types."""
     from orcapod.logical_types import user_class_identity
-    from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
+    from orcapod.logical_types.dataclass_logical_type_factory import (
+        DataclassLogicalType,
+        DataclassLogicalTypeFactory,
+    )
+    from orcapod.logical_types.pydantic_logical_type_factory import (
+        PydanticLogicalType,
+        PydanticLogicalTypeFactory,
+    )
+    from orcapod.logical_types.structural_logical_type_factory import (
+        StructuralLogicalType,
+        StructuralLogicalTypeFactory,
+    )
 
     if user_class_identity.class_kind(cls) is None:
         return
-    registered = converter.get_logical_type(cls)
-    if registered is not None and not isinstance(registered, UserClassLogicalType):
+    try:
+        owner: LogicalTypeProtocol | LogicalTypeFactoryProtocol | None = (
+            converter.get_logical_type(cls)
+        )
+        if owner is None:
+            if isinstance(converter, _FactoryLookup):
+                # A native factory may fail to build a codec for an unsupported
+                # field (such as float16). Dispatch still identifies its owner.
+                owner = converter.get_logical_type_factory_for_python_class(cls)
+            else:
+                owner = converter.get_logical_type_for_python_type(cls)
+    except (ImportError, TypeError, ValueError):
+        # Leave resolution errors to the converter at the point that needs the type.
+        return
+    if type(owner) not in (
+        DataclassLogicalType,
+        PydanticLogicalType,
+        StructuralLogicalType,
+        DataclassLogicalTypeFactory,
+        PydanticLogicalTypeFactory,
+        StructuralLogicalTypeFactory,
+    ):
         return
     try:
         hints = user_class_identity.type_hints(cls)

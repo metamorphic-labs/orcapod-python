@@ -15,9 +15,10 @@ dict key or set element. It checks function pod inputs and outputs, source and
 stream slot Python schemas, datagrams, and explicit schemas at public converter
 entry points. Row construction and conversion use the existing schema without
 running declaration validation. The check follows native container annotations
-and stored fields of native user classes, including nested classes. A registered
-custom logical type owns its storage. Plain narrow-float values, list elements and
-dict values remain supported.
+and stored fields of native user classes, including nested classes. It uses the
+converter's write-side factory selection to identify the storage owner before a
+codec is built. A custom registration owns its storage from its first declaration.
+Plain narrow-float values, list elements and dict values remain supported.
 
 **Known limitations:** Schema-free Python inference and Arrow input retain main's
 behavior. Arrow tables, declared Arrow schemas, raw streams, saved schemas and
