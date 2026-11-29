@@ -11,6 +11,7 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 
+from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types.narrow_float_keys import (
     require_schema_without_narrow_float_keys,
 )
@@ -117,48 +118,36 @@ def _pandas_arrow_fields(columns: Iterable[object]) -> Iterator[pa.Field[pa.Data
             yield pa.field(str(column.name), column.dtype.pyarrow_dtype)
 
 
-PolarsInputSchema = pa.Schema | Mapping[str, object] | None
+PolarsInputSchema = pa.Schema | pl.Schema | Mapping[str, object] | None
 
 
 def _mapping_arrow_fields(
-    columns: Mapping[str, object], inferred: Iterable[pa.Field[pa.DataType]]
-) -> Iterable[pa.Field[pa.DataType]]:
-    """Overlay Arrow declarations on the inferred fields of a column mapping."""
-    fields = {field.name: field for field in inferred}
+    columns: Mapping[str, object],
+) -> Iterator[pa.Field[pa.DataType]]:
+    """Read Arrow declarations carried by a column mapping, including nested columns."""
     for name, column in columns.items():
         name = str(name)
         if isinstance(column, (pa.Array, pa.ChunkedArray)):
-            fields[name] = pa.field(name, column.type)
+            yield pa.field(name, column.type)
         elif isinstance(column, (pd.Series, pd.Index)) and isinstance(
             column.dtype, pd.ArrowDtype
         ):
-            fields[name] = pa.field(name, column.dtype.pyarrow_dtype)
+            yield pa.field(name, column.dtype.pyarrow_dtype)
         elif isinstance(column, dict):
-            # Polars turns nested column mappings into structs. Keep original
-            # Arrow types at their leaves and inferred types for their siblings.
-            field = fields.get(name)
-            field_type = field.type if field is not None else None
-            if field_type is not None and not isinstance(field_type, pa.StructType):
-                continue
-            children = _mapping_arrow_fields(
-                column, () if field_type is None else field_type
-            )
+            children = list(_mapping_arrow_fields(column))
             if children:
-                struct = pa.struct(children)
-                fields[name] = (
-                    pa.field(name, struct) if field is None else field.with_type(struct)
-                )
-    return fields.values()
+                yield pa.field(name, pa.struct(children))
 
 
 def dataframe_with_input_schema(
     data: FrameInitTypes,
+    converter: TypeConverterProtocol,
 ) -> tuple[pl.DataFrame, PolarsInputSchema]:
     """Run the usual Polars constructor and retain any original Arrow declarations.
 
     Polars may discard a native list or set identifier while importing, so the
-    source uses the incoming Arrow fields to check the declaration. For inputs
-    without Arrow declarations it can check the Arrow types it inferred later.
+    source uses the incoming Arrow fields to check the declaration. For a
+    typed Polars input, retain the column types supplied by the caller.
     """
     schema: PolarsInputSchema = None
     observed = None
@@ -173,6 +162,10 @@ def dataframe_with_input_schema(
             for name, dtype in data.dtypes.items()
             if isinstance(dtype, pd.ArrowDtype)
         )
+    elif isinstance(data, pl.DataFrame):
+        schema = data.schema
+    elif isinstance(data, pl.Series):
+        schema = pl.Schema({data.name: data.dtype})
     elif isinstance(data, Mapping):
         schema = data
     elif isinstance(data, Sequence):
@@ -201,7 +194,7 @@ def dataframe_with_input_schema(
         # Polars can fail to import some types entirely (for example a union).
         # Prefer the known declaration error if a field has a prohibited key.
         if (declaration := original_schema()) is not None:
-            require_polars_input_types(pa.schema([]), declaration)
+            require_polars_input_types(pa.schema([]), declaration, converter)
         raise
     return frame, original_schema()
 
@@ -225,17 +218,23 @@ def _observe_pandas_iterator(
 
 
 def require_polars_input_types(
-    inferred: pa.Schema, original: PolarsInputSchema
+    converted: pa.Schema, original: PolarsInputSchema, converter: TypeConverterProtocol
 ) -> None:
-    """Check each input field once, using its original Arrow declaration if known."""
-    if isinstance(original, Mapping):
-        inferred = pa.schema(_mapping_arrow_fields(original, inferred))
-    elif original is not None:
-        known = set(original.names)
-        inferred = pa.schema(
+    """Validate the declared fields of the input to Polars."""
+    if original is None:
+        return
+    if isinstance(original, pa.Schema):
+        declaration = original
+    elif isinstance(original, pl.Schema):
+        declaration = pa.schema(
             [
-                *original,
-                *(field for field in inferred if field.name not in known),
+                field
+                for field in converted
+                if field.name in original and original[field.name] != pl.Object
             ]
         )
-    require_schema_without_narrow_float_keys(inferred, source_input=True)
+    else:
+        declaration = pa.schema(_mapping_arrow_fields(original))
+    require_schema_without_narrow_float_keys(
+        declaration, source_input=True, converter=converter
+    )

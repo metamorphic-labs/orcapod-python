@@ -89,7 +89,9 @@ class DictSource(RootSource):
         # Accept either a Python SchemaLike (Mapping[str, type]) or a
         # pa.Schema directly via data_schema; route to the converter accordingly.
         if isinstance(data_schema, pa.Schema):
-            require_schema_without_narrow_float_keys(data_schema)
+            require_schema_without_narrow_float_keys(
+                data_schema, converter=self.data_context.type_converter
+            )
             require_supported_nullable_types(data_schema)
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
                 rows,
@@ -121,6 +123,7 @@ class DictSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
+            input_types_checked=data_schema is None,
             system_tag_columns=system_tag_columns,
         )
 

@@ -10,7 +10,11 @@ from typing import Any, Union, get_args, get_origin, get_type_hints
 import pyarrow as pa
 
 from orcapod.errors import InputValidationError
-from orcapod.semantic_types.narrow_float_keys import NarrowFloatKeyError
+from orcapod.semantic_types.narrow_float_keys import (
+    NarrowFloatKeyError,
+    require_python_declaration_without_narrow_float_keys,
+)
+from orcapod.semantic_types.nested_none import with_context
 from orcapod.types import ContentHash, Schema, SchemaLike
 from orcapod.utils.output_containers import EXCLUDED_OUTPUT_CONTAINERS
 
@@ -654,6 +658,12 @@ def require_python_schema_without_narrow_float_keys(
     belong to the path that requires the converter to produce an Arrow type.
     """
     for name, python_type in schema.items():
+        try:
+            require_python_declaration_without_narrow_float_keys(python_type, converter)
+        except NarrowFloatKeyError as exc:
+            raise with_context(f"Column {name!r} ({python_type})", exc) from exc
+        except (NameError, TypeError, ValueError):
+            pass
         try:
             declared_arrow_schema({name: python_type}, converter)
         except NarrowFloatKeyError:

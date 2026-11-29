@@ -54,7 +54,6 @@ from orcapod.semantic_types.narrow_float_keys import (
     NARROW_FLOAT_KEYS_NOT_SUPPORTED,
     NarrowFloatKeyError,
     narrow_float_keys,
-    require_no_narrow_float_keys,
     require_schema_without_narrow_float_keys,
 )
 from orcapod.semantic_types.nested_storage import dict_entry_fields
@@ -344,15 +343,13 @@ def test_explicit_arrow_checks_declared_fields_of_user_classes(
     with pytest.raises(NarrowFloatKeyError, match=description):
         converter.register_python_class(annotation)
 
-    def allow_legacy_keys(
-        arrow_type: pa.DataType, *, is_set_element: bool = False
-    ) -> None:
+    def allow_legacy_keys(annotation: object, *, is_set: bool) -> None:
         pass
 
     with monkeypatch.context() as legacy:
         legacy.setattr(
             universal_converter,
-            "require_no_narrow_float_keys",
+            "require_supported_python_float_key",
             allow_legacy_keys,
         )
         arrow_type = converter.register_python_class(annotation)
@@ -633,7 +630,6 @@ class TestTheRule:
     ) -> None:
         column_type = build(part)
         assert narrow_float_keys(column_type) == []
-        require_no_narrow_float_keys(column_type)
         require_schema_without_narrow_float_keys(
             pa.schema([("id", pa.int64()), ("k", column_type)])
         )
@@ -1908,3 +1904,147 @@ def test_datagram_checks_new_arrow_declaration_before_materializing_existing_dat
     row = Data({"m": "invalid integer"}, python_schema={"m": int})
     with pytest.raises(NarrowFloatKeyError, match="column 'k'"):
         row.with_columns({"k": _dict_of(pa.float32())}, k={})
+
+
+@dataclasses.dataclass(frozen=True)
+class _CustomStringContainers:
+    pairs: _StringDict
+    items: _StringSet
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["dict", "arrow", "metadata"])
+async def test_nested_custom_string_containers_own_storage(route: str) -> None:
+    from orcapod.logical_types.canonical_form import storage_form_schema
+
+    context = contexts.create_registry().get_context("v1")
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(
+        _make_logical_type(
+            "test.narrow_keys.nested_string_dict",
+            _StringDict,
+            pa.struct([("values", _dict_of(pa.float32()))]),
+            lambda value: {
+                "values": [
+                    {"key": float(key), "value": item}
+                    for key, item in value.values.items()
+                ]
+            },
+            lambda stored: _StringDict(
+                {str(row["key"]): row["value"] for row in stored["values"]}
+            ),
+        )
+    )
+    converter.register_logical_type(
+        _make_logical_type(
+            "test.narrow_keys.nested_string_set",
+            _StringSet,
+            pa.struct([("values", pa.large_list(pa.float32()))]),
+            lambda value: {"values": [float(item) for item in value.values]},
+            lambda stored: _StringSet({str(item) for item in stored["values"]}),
+        )
+    )
+    item = _CustomStringContainers(_StringDict({"0.5": 1}), _StringSet({"0.5"}))
+    rows: list[dict[str, Any]] = [{"id": 1, "k": item}]
+    schema = {"id": int, "k": _CustomStringContainers}
+    if route == "dict":
+        source = DictSource(rows, "id", data_schema=schema, data_context=context)
+    else:
+        table = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
+        if route == "metadata":
+            table = table.cast(storage_form_schema(table.schema))
+        source = ArrowTableSource(table, "id", data_context=context)
+    stored = [
+        {
+            "pairs": {"values": [{"key": 0.5, "value": 1}]},
+            "items": {"values": [0.5]},
+        }
+    ]
+    assert source.as_table()["k"].to_pylist() == stored
+    assert [
+        data.as_table()["k"].to_pylist() async for _, data in source.async_iter_data()
+    ] == [stored]
+    assert [data.as_table()["k"].to_pylist() for _, data in source.iter_data()] == [
+        stored
+    ]
+
+    # The same boundary applies under bare Arrow containers and both native
+    # logical containers, no matter which form carries the identifiers.
+    nested = pa.schema(
+        [
+            (
+                "bare_list",
+                pa.list_(converter.register_python_class(_CustomStringContainers)),
+            ),
+            (
+                "bare_struct",
+                pa.struct(
+                    [("v", converter.register_python_class(_CustomStringContainers))]
+                ),
+            ),
+            (
+                "native_list",
+                converter.register_python_class(list[_CustomStringContainers]),
+            ),
+            (
+                "native_set",
+                converter.register_python_class(set[_CustomStringContainers]),
+            ),
+        ]
+    )
+    for arrow_schema in (nested, storage_form_schema(nested)):
+        require_schema_without_narrow_float_keys(arrow_schema, converter=converter)
+
+
+@dataclasses.dataclass
+class _HalfDictField:
+    values: list[dict[np.float16, int]]
+
+
+@dataclasses.dataclass
+class _HalfSetField:
+    values: set[np.float16]
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [_HalfDictField([{np.float16(0.5): 1}]), _HalfSetField({np.float16(0.5)})],
+)
+def test_datagram_refuses_declared_half_float_field(instance: Any) -> None:
+    with pytest.raises(NarrowFloatKeyError, match=r"Column 'k'.*values"):
+        Data({"k": instance}, python_schema={"k": type(instance)})
+
+
+@pytest.mark.parametrize(
+    ("value", "annotation"),
+    [
+        ({np.float32(0.5): 1}, dict[np.float32, int]),
+        ({np.float32(0.5)}, set[np.float32]),
+    ],
+)
+@pytest.mark.parametrize("route", ["data", "converter"])
+def test_undeclared_float32_dict_and_set_are_accepted(
+    value: Any, annotation: Any, route: str
+) -> None:
+    context = contexts.create_registry().get_context("v1")
+    converter = context.type_converter
+    rows = [{"k": value}]
+    if route == "data":
+        row = Data(rows[0], data_context=context)
+        table = row.as_table()
+    else:
+        table = converter.python_dicts_to_arrow_table(rows)
+    assert converter.arrow_table_to_python_dicts(table) == rows
+    with pytest.raises(NarrowFloatKeyError):
+        converter.python_dicts_to_arrow_table(rows, python_schema={"k": annotation})
+
+
+def test_polars_source_accepts_undeclared_python_object_dict() -> None:
+    columns = {
+        "id": [1],
+        "k": pl.Series("k", [{np.float32(0.5): 1}], dtype=pl.Object),
+    }
+    table = DataFrameSource(columns, "id").as_table()
+    assert table["k"].type == _dict_of(pa.float32())
+    assert table["k"].to_pylist() == [[{"key": 0.5, "value": 1}]]

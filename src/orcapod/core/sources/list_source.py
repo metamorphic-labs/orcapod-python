@@ -157,6 +157,7 @@ class ListSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
+            input_types_checked=data_schema is None,
         )
 
         self._stream = result.stream

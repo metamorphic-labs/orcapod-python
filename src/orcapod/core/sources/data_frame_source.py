@@ -81,7 +81,9 @@ class DataFrameSource(RootSource):
         super().__init__(source_id=source_id, **kwargs)
 
         if schema is not None:
-            require_schema_without_narrow_float_keys(schema)
+            require_schema_without_narrow_float_keys(
+                schema, converter=self.data_context.type_converter
+            )
 
         arrow_input_schema = None
         input_schema = None
@@ -105,7 +107,9 @@ class DataFrameSource(RootSource):
                 )
             arrow_input_schema = arrow_input.schema
             require_schema_without_narrow_float_keys(
-                arrow_input_schema, source_input=True
+                arrow_input_schema,
+                source_input=True,
+                converter=self.data_context.type_converter,
             )
             # Polars rechunks native tables but preserves chunks on exporter inputs.
             df = cast(
@@ -113,7 +117,9 @@ class DataFrameSource(RootSource):
                 pl.from_arrow(arrow_input, rechunk=isinstance(data, pa.Table)),
             )
         else:
-            df, input_schema = dataframe_with_input_schema(data)
+            df, input_schema = dataframe_with_input_schema(
+                data, self.data_context.type_converter
+            )
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
@@ -146,7 +152,9 @@ class DataFrameSource(RootSource):
 
         arrow_table = df.to_arrow()
         if arrow_input_schema is None:
-            require_polars_input_types(arrow_table.schema, input_schema)
+            require_polars_input_types(
+                arrow_table.schema, input_schema, self.data_context.type_converter
+            )
         if schema is not None:
             require_supported_nullable_types(schema)
             if arrow_input_schema is None:

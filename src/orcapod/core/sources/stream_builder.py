@@ -596,8 +596,8 @@ class SourceStreamBuilder:
                 reordering.
             inherited_types: The table retains already-built upstream types, as
                 when a derived source copies a tag into data.
-            input_types_checked: The source already checked the declarations using
-                the original Arrow types and metadata retained during import.
+            input_types_checked: The source handled validation of any declarations
+                before passing the table to the builder.
             record_id_columns: The key columns whose values identify a row, in key
                 order: the row identifier is their canonical JSON
                 (``key_row_identifier``), which follows the row regardless of its
@@ -674,7 +674,11 @@ class SourceStreamBuilder:
         # Nor is a dict keyed by, or a set of, float32 or float16 (ITL-1591): refused
         # here first, as the stream refuses it, before any key column or hash.
         if not inherited_types and not input_types_checked:
-            require_schema_without_narrow_float_keys(table.schema, source_input=True)
+            require_schema_without_narrow_float_keys(
+                table.schema,
+                source_input=True,
+                converter=self._data_context.type_converter,
+            )
 
         # 1. Drop system columns from raw input.
         table = arrow_utils.drop_system_columns(table)

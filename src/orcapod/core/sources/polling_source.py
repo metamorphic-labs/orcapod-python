@@ -341,7 +341,9 @@ class PollingSource(RootSource, Generic[T]):
         self._declared_arrow: pa.Schema | None = None
         unified_schema = self._impl.schema()
         if isinstance(unified_schema, pa.Schema):
-            require_schema_without_narrow_float_keys(unified_schema)
+            require_schema_without_narrow_float_keys(
+                unified_schema, converter=self.data_context.type_converter
+            )
             require_supported_nullable_types(unified_schema)
             # Logical types in one form first: a field declared with its identifier
             # in ARROW:extension:* metadata is that logical type (ITL-640).
@@ -912,7 +914,9 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
-        df, input_schema = dataframe_with_input_schema(data)
+        df, input_schema = dataframe_with_input_schema(
+            data, self.data_context.type_converter
+        )
         if len(df.columns) == 0:
             logger.debug(
                 "PollingSource %r: fetch returned data with no columns — skipping stream build",
@@ -940,7 +944,9 @@ class PollingSource(RootSource, Generic[T]):
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
         raw = df.to_arrow()
-        require_polars_input_types(raw.schema, input_schema)
+        require_polars_input_types(
+            raw.schema, input_schema, self.data_context.type_converter
+        )
         require_supported_nullable_types(raw.schema)
         arrow_table = arrow_utils.drop_system_columns(raw)
 

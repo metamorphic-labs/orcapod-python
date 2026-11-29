@@ -313,7 +313,9 @@ class CSVSource(RootSource):
         # working directory is then.
         self._access_path = os.path.abspath(file_path)
         if schema is not None:
-            require_schema_without_narrow_float_keys(schema)
+            require_schema_without_narrow_float_keys(
+                schema, converter=self.data_context.type_converter
+            )
         self._schema = schema
         self._tag_columns: Collection[str] = _normalize_column_list(tag_columns)
         self._system_tag_columns: Collection[str] = system_tag_columns

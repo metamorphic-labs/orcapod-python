@@ -26,8 +26,7 @@ converter checks explicit Arrow declarations before converting Python rows and c
 plain Python set element types, including when no logical type registry is configured.
 The Polars-backed sources keep the incoming Arrow declarations for the schema check
 when importing arrays or streams, including Arrow-backed pandas columns passed in
-column mappings at any depth, sequences and iterators. The check uses those declarations
-and inferred Arrow fields before building the stream. The input data follows its usual
+column mappings at any depth, sequences and iterators. The check uses those declarations before building the stream. The input data follows its usual
 conversion path.
 The saved-source resolver keeps input types when the rebuilt source matches its saved
 pipeline hash. A narrow key in a changed input schema raises a declaration error during
@@ -41,10 +40,12 @@ structs with exactly `key` and `value` fields is a dict regardless of intent.
 Custom logical types own their storage, including when the extension identifier is
 in field metadata. This includes a class that exposes `set[str]` or `dict[str, int]`
 over float32-backed storage. The check follows native list and set element types and
-declared user-class fields. Plain narrow-float columns, list elements, struct fields
+declared user-class fields, as Python annotations. A class registered as a custom
+logical type remains opaque inside another class. Plain narrow-float columns, list elements, struct fields
 and dict values remain accepted.
 
-Open points: an Arrow-held datagram can still narrow two keys to one when updated with
+Open points: an undeclared dict or set built from Python values can still infer a
+float32 key or element (ITL-1668, ITL-1667). An Arrow-held datagram can still narrow two keys to one when updated with
 Python floats. A raw `ArrowTableStream` still accepts the same Arrow type. Both APIs also
 carry already-built operator results. Under D28, a `Batch` result that collects a plain
 `key`/`value` struct column bypasses the declaration check, as do stored results and
