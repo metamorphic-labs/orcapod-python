@@ -550,7 +550,7 @@ def test_a_batch_with_a_column_twice_is_refused(declared: bool, kind: str) -> No
     stream = (
         source()
         if declared
-        else _UntypedStream(
+        else _UntypedStream._from_derived_table(
             table, tag_columns=["subject", "trial"], data_tags=["trial"]
         )
     )
