@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timezone
 
 # Handle generic types
-from typing import TYPE_CHECKING, Any, TypedDict, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypedDict, cast, get_args, get_origin
 
 import pyarrow as pa
 
@@ -30,6 +30,7 @@ from orcapod.errors import (
     InstantOutOfRangeError,
     NaiveDatetimeError,
     NotADatetimeError,
+    RepeatedDictKeyError,
     SubMicrosecondDatetimeError,
     UnsupportedValueError,
 )
@@ -1458,6 +1459,9 @@ class UniversalTypeConverter:
                         python_dict[field_name] = converters[field_name](value)
                     except NestedNoneNotRestorableError as exc:
                         raise with_context(f"Column {field_name!r}", exc) from exc
+                    except RepeatedDictKeyError as exc:
+                        # The dict's own conversion cannot say which column it was in.
+                        raise exc.in_column(field_name) from exc
                 else:
                     python_dict[field_name] = None
             python_dicts.append(python_dict)
@@ -1734,18 +1738,14 @@ class UniversalTypeConverter:
         ):
             element_type = arrow_type.value_type
 
-            # Check if this is a dict representation: list<struct<key, value>>
-            if pa.types.is_struct(element_type):
-                field_names = [field.name for field in element_type]
-                if set(field_names) == {"key", "value"}:
-                    # This is a dict
-                    key_field = next(f for f in element_type if f.name == "key")
-                    value_field = next(f for f in element_type if f.name == "value")
+            # A dict representation: list<struct<key, value>>
+            entry_fields = self.dict_entry_fields(arrow_type)
+            if entry_fields is not None:
+                key_field, value_field = entry_fields
+                key_python_type = self.arrow_type_to_python_type(key_field.type)
+                value_python_type = self.arrow_type_to_python_type(value_field.type)
 
-                    key_python_type = self.arrow_type_to_python_type(key_field.type)
-                    value_python_type = self.arrow_type_to_python_type(value_field.type)
-
-                    return dict[key_python_type, value_python_type]
+                return dict[key_python_type, value_python_type]
 
             # Regular list
             element_python_type = self.arrow_type_to_python_type(element_type)
@@ -2061,31 +2061,31 @@ class UniversalTypeConverter:
         ):
             element_type = arrow_type.value_type
 
-            # Check if this is a dict representation
-            if pa.types.is_struct(element_type):
-                field_names = [field.name for field in element_type]
-                if set(field_names) == {"key", "value"}:
-                    # Dict representation
-                    key_field = next(f for f in element_type if f.name == "key")
-                    value_field = next(f for f in element_type if f.name == "value")
+            # A dict representation
+            entry_fields = self.dict_entry_fields(arrow_type)
+            if entry_fields is not None:
+                key_field, value_field = entry_fields
+                key_converter = self.get_arrow_to_python_converter(key_field.type)
+                value_converter = self._nested_value_converter(value_field.type)
 
-                    key_converter = self.get_arrow_to_python_converter(key_field.type)
-                    value_converter = self._nested_value_converter(value_field.type)
+                def convert_entries(value: Any) -> dict[Any, Any]:
+                    if not value:
+                        return {}
+                    converted = {}
+                    for item in value:
+                        # A null entry is not a key/value pair: never drop it.
+                        if item is None:
+                            raise unrestorable_none_error(element_type)
+                        key = key_converter(item["key"])
+                        # A dict holds a key once: a stored repeat is never read as
+                        # a dict that lost an entry (ITL-907). The caller names the
+                        # column.
+                        if key in converted:
+                            raise RepeatedDictKeyError(key)
+                        converted[key] = value_converter(item["value"])
+                    return converted
 
-                    def convert_entries(value: Any) -> dict[Any, Any]:
-                        if not value:
-                            return {}
-                        converted = {}
-                        for item in value:
-                            # A null entry is not a key/value pair: never drop it.
-                            if item is None:
-                                raise unrestorable_none_error(element_type)
-                            converted[key_converter(item["key"])] = value_converter(
-                                item["value"]
-                            )
-                        return converted
-
-                    return convert_entries
+                return convert_entries
 
             # Regular list
             element_converter = self._nested_value_converter(element_type)
@@ -2140,6 +2140,80 @@ class UniversalTypeConverter:
         else:
             # Default passthrough
             return lambda value: value
+
+    @staticmethod
+    def dict_entry_fields(
+        arrow_type: pa.DataType,
+    ) -> tuple[pa.Field[Any], pa.Field[Any]] | None:
+        """Return the key and value fields of a dict type, or ``None`` for any other type.
+
+        A bare list, large list or fixed-size list whose element is a struct with
+        exactly the two fields ``key`` and ``value``, in either order, is the stored
+        form of a ``dict[K, V]`` (ITL-907). A logical type defines how its own
+        storage is read.
+
+        Args:
+            arrow_type: An Arrow type, not looked into: a type that only holds a dict
+                type (a list of dicts) gives ``None``.
+
+        Returns:
+            ``(key field, value field)`` for a dict type, else ``None``.
+        """
+        if not (
+            pa.types.is_list(arrow_type)
+            or pa.types.is_large_list(arrow_type)
+            or pa.types.is_fixed_size_list(arrow_type)
+        ):
+            return None
+        element_type = arrow_type.value_type
+        if not pa.types.is_struct(element_type):
+            return None
+        if {field.name for field in element_type} != {"key", "value"}:
+            return None
+        key_field = next(f for f in element_type if f.name == "key")
+        value_field = next(f for f in element_type if f.name == "value")
+        return key_field, value_field
+
+    def logical_storage_fields(
+        self, arrow_type: pa.BaseExtensionType
+    ) -> tuple[pa.Field[Any], ...]:
+        """Return the logical types of a native container's or user class's children.
+
+        Arrow storage omits the nested extensions. Recover them from the same
+        registered types the reader uses, keeping the stored Arrow types for bare
+        children. A logical type that decodes its own storage exposes no children.
+
+        Args:
+            arrow_type: The Arrow extension type of a column.
+
+        Returns:
+            Storage fields in Arrow order with their logical types restored, or the
+            empty tuple for an opaque or unregistered logical type.
+        """
+        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+        from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
+
+        logical_type = self.get_logical_type_by_arrow_extension_name(
+            arrow_type.extension_name
+        )
+        if isinstance(logical_type, ListLogicalType):
+            storage = cast("pa.LargeListType[Any]", arrow_type.storage_type)
+            field = storage.value_field
+            element = logical_type.element_logical_type
+            if element is not None:
+                field = field.with_type(element.get_arrow_extension_type())
+            return (field,)
+        if isinstance(logical_type, UserClassLogicalType):
+            annotations = dict(logical_type.field_annotations)
+            storage = cast("pa.StructType", arrow_type.storage_type)
+            fields = []
+            for field in storage:
+                declared = self.python_type_to_arrow_type(annotations[field.name])
+                if isinstance(declared, pa.BaseExtensionType):
+                    field = field.with_type(declared)
+                fields.append(field)
+            return tuple(fields)
+        return ()
 
     def _is_user_class_extension(self, extension_name: str) -> bool:
         """Whether *extension_name* is the logical type of a user class (ITL-1144).

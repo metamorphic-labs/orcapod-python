@@ -17,16 +17,13 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
+    source_stream,
     validate_source_table,
 )
 from orcapod.errors import (
     CachedSourceIdMismatchError,
     InputValidationError,
     UnstorableColumnError,
-)
-from orcapod.core.streams.arrow_table_stream import (
-    ArrowTableStream,
-    stream_from_derived_table,
 )
 from orcapod.core.streams.base import (
     typed_arrow_schemas,
@@ -63,7 +60,7 @@ from orcapod.utils import schema_utils
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
 
 if TYPE_CHECKING:
-    from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.database_protocols import DatabaseRegistryProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import ContentHash
@@ -706,8 +703,9 @@ class CachedSource(RootSource):
 
         tag_keys = self._source.keys()[0]
         # Cached rows are this source's: give them its data context, not the default.
-        return stream_from_derived_table(
+        return source_stream(
             all_records,
+            self.data_context.type_converter,
             tag_columns=tag_keys,
             data_context=self.data_context,
             data_tags=stream_data_tags(self._source),
