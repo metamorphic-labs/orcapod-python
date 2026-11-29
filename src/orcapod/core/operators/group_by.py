@@ -18,7 +18,7 @@ from orcapod.core.operators.arrow_keys import (
 )
 from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import StreamProtocol
@@ -568,7 +568,7 @@ class GroupBy(UnaryOperator):
         grouped_table = grouped_table.select(
             [*keys, *(c for c in grouped_table.column_names if c not in keys)]
         )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             grouped_table,
             tag_columns=keys,
             data_context=stream.data_context,

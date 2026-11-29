@@ -23,7 +23,7 @@ from orcapod.core.sources.source_ids import (
     parse_kind_part,
     require_source_name,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.errors import (
     InputValidationError,
     RepeatedDictKeyError,
@@ -37,6 +37,7 @@ from orcapod.utils.schema_utils import compute_schema_hash
 
 if TYPE_CHECKING:
     from orcapod.contexts import DataContext
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
     from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
@@ -843,7 +844,7 @@ def source_stream(
     """Validate and wrap a source's rows, including batches and stored records.
 
     Only columns whose type contains a dict need a value scan. Raw streams and
-    operator results use ArrowTableStream directly and check dicts on Python reads.
+    operator results check dicts on Python reads.
     """
     if table.num_rows:
         # Name the first offending column consistently across table layouts.
@@ -855,7 +856,7 @@ def source_stream(
                     dict_keys.refuse_repeated_dict_keys(table.column(index), converter)
                 except RepeatedDictKeyError as exc:
                     raise exc.in_column(field.name) from exc
-    return ArrowTableStream(
+    return stream_from_derived_table(
         table,
         tag_columns=tag_columns,
         system_tag_columns=system_tag_columns,
