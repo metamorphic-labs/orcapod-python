@@ -23,5 +23,6 @@ Plain narrow-float values, list elements and dict values remain supported.
 **Known limitations:** Schema-free Python inference and Arrow input retain main's
 behavior. Arrow tables, declared Arrow schemas, raw streams, saved schemas and
 stored results can still carry these types. For example,
-`Data({"id": 1}).with_columns({"k": pa.large_list(pa.struct([("key", pa.float32()), ("value", pa.int64())]))}, k={1e-50: 1, 2e-50: 2}).as_dict()["k"]`
-returns `{0.0: 2}`. ITL-1693 tracks the Arrow-input follow-up.
+`Data({"id": 1}).with_columns({"k": pa.large_list(pa.struct([("key", pa.float32()), ("value", pa.int64())]))}, k={1e-50: 1, 2e-50: 2})`
+stores two keys of `0.0` in Arrow. Reading that column with `as_dict()` raises
+`RepeatedDictKeyError` (ITL-907). ITL-1693 tracks the Arrow-input follow-up.
