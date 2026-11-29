@@ -21,4 +21,4 @@ dict values remain supported.
 behavior. Arrow tables, declared Arrow schemas, raw streams, saved schemas and
 stored results can still carry these types. For example,
 `Data({"id": 1}).with_columns({"k": pa.large_list(pa.struct([("key", pa.float32()), ("value", pa.int64())]))}, k={1e-50: 1, 2e-50: 2}).as_dict()["k"]`
-returns `{0.0: 2}`. Arrow input is a follow-up issue to be filed by the coordinator.
+returns `{0.0: 2}`. ITL-1693 tracks the Arrow-input follow-up.
