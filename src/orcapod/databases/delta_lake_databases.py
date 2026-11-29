@@ -1865,25 +1865,6 @@ def _primitive_id_value(scalar: pa.Scalar[Any]) -> Hashable:
         return _ArrowIdKey(scalar)
 
 
-def _delta_changes_id_keys(arrow_type: pa.DataType) -> bool:
-    """Whether Delta's native temporal conversions can change an ID key."""
-    if isinstance(arrow_type, pa.BaseExtensionType):
-        return _delta_changes_id_keys(arrow_type.storage_type)
-    if pa.types.is_dictionary(arrow_type):
-        return _delta_changes_id_keys(arrow_type.value_type)
-    if pa.types.is_timestamp(arrow_type):
-        # Even exact conversions can change the integer ticks used by nested keys.
-        return arrow_type.unit != "us" or arrow_type.tz not in (None, "UTC")
-    if pa.types.is_date64(arrow_type):
-        # Delta's Arrow schema maps native dates to day counts.
-        return True
-    # Struct fields, list items, and the key and value of a map's entries struct.
-    return any(
-        _delta_changes_id_keys(arrow_type.field(i).type)
-        for i in range(arrow_type.num_fields)
-    )
-
-
 def _composite_id_value(scalar: pa.Scalar[Any] | None) -> object:
     """Represent a nested Arrow value independently of its physical layout."""
     if scalar is None or not scalar.is_valid:
@@ -4256,7 +4237,7 @@ class DeltaTableDatabase:
         table_uri: str,
         abs_path_components: tuple[str, ...],
         original_table: pa.Table,
-    ) -> tuple[deltalake.DeltaTable | None, _CommittedSnapshot, set[Hashable] | None]:
+    ) -> tuple[deltalake.DeltaTable | None, _CommittedSnapshot, set[Hashable]]:
         """Commit ``original_table`` to the table as it is now, in one attempt.
 
         A table that does not exist is created, and the create fails if another
@@ -4274,8 +4255,7 @@ class DeltaTableDatabase:
         Returns:
             The table the rows were merged through (moved to the version it
             committed), or ``None`` for a table this attempt created; the snapshot
-            of the version the commit built on; and the non-null ids it inserted,
-            or ``None`` when they must be read from storage.
+            of the version the commit built on; and the non-null ids it inserted.
 
         Raises:
             _LostCommitRace: If another writer committed first; the caller loads
@@ -4306,14 +4286,6 @@ class DeltaTableDatabase:
             )
 
         if delta_table is None:
-            # Use the written layout: plain nanosecond timestamps and dates
-            # requiring a type record have already become integer ticks.
-            id_type = combined_table.schema.field(self.RECORD_ID_COLUMN).type
-            inserted_ids = (
-                None
-                if _delta_changes_id_keys(id_type)
-                else self._non_null_ids(combined_table)
-            )
             # Tells this create's table from one another writer creates again at the
             # path before it is reloaded (``_CommittedSnapshot.create_token``).
             create_token = uuid.uuid4().hex
@@ -4345,7 +4317,7 @@ class DeltaTableDatabase:
             return (
                 None,
                 _CommittedSnapshot(version=-1, ids=set(), create_token=create_token),
-                inserted_ids,
+                self._non_null_ids(combined_table),
             )
 
         # The add-time check, against the version just loaded: another writer may
@@ -4588,13 +4560,13 @@ class DeltaTableDatabase:
         self,
         base: _CommittedSnapshot,
         committed: deltalake.DeltaTable,
-        inserted_ids: set[Hashable] | None,
+        inserted_ids: set[Hashable],
     ) -> _CommittedSnapshot:
         """Return the snapshot of ``committed``, built from ``base`` plus this commit.
 
         When ``committed`` is the version right after ``base`` (no other writer
-        committed in between), its ids are ``base``'s plus any known inserted ids.
-        Its rows, if ``base`` has them, are ``base``'s plus the rows of the data
+        committed in between), its ids are ``base``'s plus the inserted ones, and
+        its rows, if ``base`` has them, are ``base``'s plus the rows of the data
         files the commit added, read as ``get_all_records`` reads them. Only those
         files are read, with the format and filesystem of the dataset ``base``'s
         rows came from (ITL-1173); a partitioned table, whose partition values are
@@ -4605,8 +4577,7 @@ class DeltaTableDatabase:
         Args:
             base: The snapshot of the version the commit built on.
             committed: The table reloaded after the commit.
-            inserted_ids: The non-null record ids the commit inserted, or ``None``
-                when the committed ids must be read from storage.
+            inserted_ids: The non-null record ids the commit inserted.
 
         Returns:
             The new snapshot.
@@ -4625,8 +4596,7 @@ class DeltaTableDatabase:
         if version != base.version + 1 or not same_table:
             return _CommittedSnapshot(version, table_id)
         assert base.ids is not None
-        ids = None if inserted_ids is None else base.ids | inserted_ids
-        snapshot = _CommittedSnapshot(version, table_id, ids=ids)
+        snapshot = _CommittedSnapshot(version, table_id, ids=base.ids | inserted_ids)
         if (
             base.rows is None
             or base.dataset_schema is None
