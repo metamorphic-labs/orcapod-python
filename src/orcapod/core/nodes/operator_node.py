@@ -208,23 +208,18 @@ def job_input_stream(
 
 
 def ordered_operator_inputs(node: Any, predecessors: Iterable[Any]) -> list[Any]:
-    """Order graph predecessors by operand position, retaining repeats for Join."""
-    from orcapod.core.operators.join import Join
-
+    """Resolve each declared operand position to its execution predecessor."""
     upstreams: tuple[StreamProtocol, ...] = node.upstreams
-    if not isinstance(getattr(node, "producer", None), Join):
-        positions = {id(upstream): i for i, upstream in enumerate(upstreams)}
-        return sorted(
-            predecessors, key=lambda predecessor: positions.get(id(predecessor), 0)
-        )
-
-    occurrences: dict[int, list[int]] = {}
+    # Graph adjacency merges equal nodes, including distinct slots bound to one
+    # source. Keep the declared slots for rebinding and serialization, and feed
+    # their shared graph predecessor once per operand position during execution.
+    occurrences: dict[StreamProtocol, list[int]] = {}
     for index, upstream in enumerate(upstreams):
-        occurrences.setdefault(id(upstream), []).append(index)
+        occurrences.setdefault(upstream, []).append(index)
     ranked = [
         (index, predecessor)
         for predecessor in predecessors
-        for index in occurrences.get(id(predecessor), [0])
+        for index in occurrences.get(predecessor, [0])
     ]
     ranked.sort(key=lambda pair: pair[0])
     return [predecessor for _, predecessor in ranked]
