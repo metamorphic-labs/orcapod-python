@@ -363,6 +363,16 @@ def _input_positions(group: InputSymmetry) -> tuple[int, ...]:
     return tuple(index for child in children for index in _input_positions(child))
 
 
+def _group_graph_keys(group: InputSymmetry, keys: tuple[str, ...]) -> object:
+    """Replace argument positions with graph keys, sorting only symmetric groups."""
+    if isinstance(group, int):
+        return keys[group]
+    if isinstance(group, _SymmetricInputs):
+        members = (_group_graph_keys(child, keys) for child in group.children)
+        return ("frozenset", tuple(sorted(members, key=repr)))
+    return tuple(_group_graph_keys(child, keys) for child in group)
+
+
 def _has_symmetric_group(group: InputSymmetry) -> bool:
     """Whether pooling needs structural keys anywhere in this grouping."""
     return isinstance(group, _SymmetricInputs) or (
@@ -450,14 +460,22 @@ class IdentityChainsMixin(ABC):
     _compiled_graph_key: str | None = None
 
     def _legacy_graph_identity(self, *, use_published: bool = True) -> str:
-        """Address a legacy node by structure, slot name and positioned inputs."""
-        inputs = tuple(
-            graph_key(stream, use_published=use_published)
-            for stream in self._identity_inputs()
+        """Address a legacy node by structure, slot name and declared symmetry."""
+        from orcapod.core.base import content_equality
+
+        inputs = self._identity_inputs()
+        keys = tuple(
+            graph_key(stream, use_published=use_published) for stream in inputs
         )
+        with content_equality():
+            group, _ = encode_input_symmetry(inputs, self._identity_symmetry)
         return _hash(
             _LEGACY_GRAPH_KEY_LABEL,
-            (self.pipeline_hash(), getattr(self, "name", None), inputs),
+            (
+                self.pipeline_hash(),
+                getattr(self, "name", None),
+                keys if group is None else _group_graph_keys(group, keys),
+            ),
         ).to_string()
 
     # Defaults cover loaded stubs constructed without __init__.

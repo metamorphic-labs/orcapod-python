@@ -8,9 +8,10 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Collection
 from dataclasses import asdict
 from datetime import datetime, timezone, tzinfo
-from itertools import count
+from itertools import count, product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,16 +24,18 @@ from deltalake import DeltaTable
 from typing_extensions import override
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
-from orcapod.core.operators import SelectDataColumns
+from orcapod.core.operators import Join, SelectDataColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import UnboundSourceError
 from orcapod.pipeline import StatusObserver
 from orcapod.pipeline.observer import NoOpObserver
+from orcapod.pipeline.serialization import OPERATOR_REGISTRY, register_operator
+from orcapod.protocols.core_protocols import ArgumentGroup, StreamProtocol
 from orcapod.sources import CSVSource, DictSource
 from orcapod.types import SchemaLike
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN = "db2ad26952ee1d2ef2303835d4b478cba40f2ada"
+MAIN = "2a3ddf7fdb6eb0ec7f81b8300c39bc426c42c9a5"
 CALLS: list[int] = []
 
 
@@ -144,6 +147,191 @@ def probe(package: Path, *args: str) -> dict[str, Any]:
 
 class CustomSelect(SelectDataColumns):
     """A plain custom operator without step 1 identity support."""
+
+
+class CustomJoin(Join):
+    """Inherit the library's commutative symmetry."""
+
+
+class ExplicitCommutativeJoin(CustomJoin):
+    @override
+    def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
+        return frozenset(streams)
+
+    @override
+    def identity_structure(self) -> Any:
+        return ("custom_join", 1)
+
+
+class OrderedJoin(CustomJoin):
+    @override
+    def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
+        return tuple(streams)
+
+
+class IdentifiedOrderedJoin(OrderedJoin):
+    @override
+    def identity_structure(self) -> Any:
+        return ("ordered_join", 1)
+
+
+class IdentifiedSelect(CustomSelect):
+    @override
+    def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
+        return tuple(streams)[0]
+
+    @override
+    def identity_structure(self) -> Any:
+        return ("custom_select_x", 1)
+
+
+CUSTOM_OPERATORS = (
+    CustomJoin,
+    ExplicitCommutativeJoin,
+    OrderedJoin,
+    IdentifiedOrderedJoin,
+    CustomSelect,
+    IdentifiedSelect,
+)
+
+
+@function_pod(output_keys="out")
+def adjust(x: int, y: int) -> int:
+    return x * 100 + y + 1
+
+
+def custom_operator_case(
+    directory: Path,
+    operator: str,
+    mode: str,
+    receiver: str,
+    order: str,
+    sources: str,
+) -> dict[str, Any]:
+    """Observe downstream rows, saved bytes and a fresh load of the same job."""
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def csv_source(name: str, column: str, value: int) -> CSVSource:
+        path = directory / f"{name}.csv"
+        _ = path.write_text(f"id,{column}\n1,{value}\n2,{value + 1}\n")
+        return CSVSource(
+            str(path), source_id=name, tag_columns=["id"], tag_only_columns=True
+        )
+
+    operator_class = next(cls for cls in CUSTOM_OPERATORS if cls.__name__ == operator)
+    database = InMemoryArrowDatabase()
+    graph = (
+        Pipeline("custom_operator")
+        if receiver == "pipeline"
+        else PipelineJob("custom_operator", database=database)
+    )
+    unary = issubclass(operator_class, CustomSelect)
+    original = (csv_source("a", "x", 2), csv_source("b", "x" if unary else "y", 5))
+    repeated = (
+        original
+        if sources == "shared"
+        else (csv_source("c", "x", 12), csv_source("d", "x" if unary else "y", 15))
+    )
+    second_inputs = repeated[::-1] if order == "reverse" else repeated
+    first_args = original[:1] if unary else original
+    second_args = second_inputs[:1] if unary else second_inputs
+    with graph:
+        if issubclass(operator_class, CustomSelect):
+            first_pod, second_pod = operator_class(["x"]), operator_class(["x"])
+        else:
+            first_pod, second_pod = operator_class(), operator_class()
+        _ = first_pod(*first_args, label="first")
+        second = second_pod(*second_args, label="second")
+        _ = (double if unary else adjust).pod(second, label="adjusted")
+    job = (
+        graph
+        if isinstance(graph, PipelineJob)
+        else PipelineJob.from_pipeline(
+            graph,
+            sources={
+                stream.source_name: stream for stream in (*first_args, *second_args)
+            },
+            database=database,
+        )
+    )
+
+    def observe(target: PipelineJob, *, load_only: bool = False) -> dict[str, Any]:
+        summary = (
+            asyncio.run(target.run_async(load_only=load_only))
+            if mode == "async"
+            else target.run(load_only=load_only)
+        )
+        node = target.function_pods["adjusted"]
+        return {
+            "ok": summary.ok,
+            "computed": summary.nodes["adjusted"].computed,
+            "rows": sorted(node.as_table()["out"].to_pylist()),
+        }
+
+    path = directory / "job.json"
+    with (
+        patch("orcapod.pipeline.job.uuid", SimpleNamespace(uuid4=lambda: UUID(int=1))),
+        patch("orcapod.__version__", "0.4.0"),
+        patch.dict(OPERATOR_REGISTRY),
+    ):
+        register_operator(operator, operator_class)
+        live = observe(job)
+        job.save(path)
+        saved = path.read_bytes().decode()
+        restored = PipelineJob.load(path, database=database)
+        loaded = observe(restored, load_only=True)
+        restored.save(path)
+    return {
+        "live": live,
+        "loaded": loaded,
+        "saved": saved,
+        "resaved": path.read_bytes().decode(),
+    }
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_r82_reversed_custom_join_keeps_downstream_rows(
+    tmp_path: Path, mode: str
+) -> None:
+    actual = custom_operator_case(
+        tmp_path, "CustomJoin", mode, "job", "reverse", "shared"
+    )
+    assert actual["live"] == {
+        "ok": True,
+        "computed": 2,
+        "rows": [206, 307],
+    }
+    assert actual["loaded"] == {**actual["live"], "computed": 0}
+
+
+def custom_operator_matrix(path: Path, operator: str) -> dict[str, Any]:
+    result = {}
+    for case in product(
+        ("sync", "async"),
+        ("job", "pipeline"),
+        ("forward", "reverse"),
+        ("shared", "distinct"),
+    ):
+        key = "-".join(case)
+        result[key] = custom_operator_case(path / key, operator, *case)
+    return result
+
+
+@pytest.mark.parametrize("operator", [cls.__name__ for cls in CUSTOM_OPERATORS])
+def test_custom_operator_execution_matrix(
+    tmp_path: Path, baseline: Path | None, operator: str
+) -> None:
+    if baseline is None:
+        pytest.skip("The frozen main revision is unavailable.")
+    args = ("operators", str(tmp_path), operator)
+    main = probe(baseline, *args)
+    branch = probe(ROOT / "src", *args)
+    assert branch.keys() == main.keys()
+    for key, outcome in branch.items():
+        assert outcome == main[key], key
+        for phase in ("live", "loaded"):
+            assert outcome[phase]["ok"], (key, phase)
+            assert len(outcome[phase]["rows"]) == 2, (key, phase)
 
 
 class NodeStarts(NoOpObserver):
@@ -336,5 +524,7 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args[0] == "public":
         print(json.dumps(public_lifecycle(Path(args[1]), args[2]), default=str))
+    elif args[0] == "operators":
+        print(json.dumps(custom_operator_matrix(Path(args[1]), args[2])))
     else:
         print(json.dumps(stored_run(Path(args[0]), args[1]), default=str))

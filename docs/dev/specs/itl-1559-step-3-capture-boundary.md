@@ -169,6 +169,11 @@ leaf is refused in either order, including across compilations. Rows 53–54 cov
 slot name and row 66 covers separate names. Separate explicit blueprint slots remain
 declarations and can be bound to distinct objects (row 6).
 
+Built-in and user-defined operators group upstream graph keys according to
+`argument_symmetry`. Tuple groups preserve order, and frozenset groups allow
+permutations of their members. This applies at every level of a nested group and
+also when a node uses a legacy graph key (row 82).
+
 **Names share one namespace.** The receiving graph checks root names, explicit
 and implicit slot names, and explicit, automatic and numbered step labels at
 capture. Reusing the object that holds a name leaves the existing entry in place.
@@ -345,6 +350,7 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 79 | Bind a source and a database that cannot store a pending step’s table | Before compile, the pending source name is refused | The incompatible database is refused before either binding is published | Pending source name | Prospective nodes, including any compiled branches | Nothing | **Validate before publication**. Keep sources, databases, execution context and capture registries intact. |
 | 80 | Use a compiled blueprint or directly captured job DAG as a vertex collection | Iteration, sizing, reversal, comparison, set algebra, disjointness and membership of held vertices work | Some operations raise through their own membership guard | — | Held vertices | = main | **Preserve** main’s collection results and own-vertex queries, including NetworkX membership checks. |
 | 81 | Insert a foreign compiled node or invocation stream through the public DAG, as a vertex or either edge endpoint | Insertion succeeds silently and the invocation stream can subsequently be captured as an implicit source | Insertion succeeds and later capture can raise a bare `KeyError` | — | Foreign | Nothing | **Refuse** topology edits through the public DAG before mutation. Direct capture gives the existing foreign-source diagnostic. |
+| 82 | Capture a user-defined commutative join on `(a, b)` as `first` and on `(b, a)` as `second`. Capture `adjusted` over the second call. | One join, two downstream rows | Before the fix, two join vertices and no visible downstream rows despite two successful computations | `a`, `b` | Declared symmetry groups both calls under `first` | Main's bytes | **Accept** both calls using one graph vertex. Apply the declared argument grouping to built-in and user-defined operators. |
 
 Section 7.2 records the public membership decision and adjacency results.
 
@@ -515,6 +521,7 @@ The follow-up examples use the same notation:
 | 79 | Bind a replacement source and an incompatible pipeline or result database while a function is still pending. Repeat after compiling an independent branch. | Failure preserves the job’s public state and registries. A subsequent valid binding compiles and runs. |
 | 80 | Use the public vertex collection with main’s `dict_keys` operations, and pass a held vertex to NetworkX’s singleton path check. | Main’s collection results and a successful path check. |
 | 81 | Insert a foreign compiled node or invocation stream with `dag.add_node` or `dag.add_edge`, then offer it to capture. | The edit raises `TypeError` before changing the topology. Capture raises the diagnostic from row 55 or 57. |
+| 82 | Subclass `Join` and capture it over `(a, b)` then `(b, a)` using the same roots. Read `adjusted` from the second call. | The run computes two rows, `adjusted` exposes `[206, 307]` in either mode, and a load-only run exposes the same rows. Main and step 3 save identical bytes. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -715,6 +722,7 @@ sync and async where the graph runs.
 | 79 | `test_r79_pending_bind_storage_refusal_is_atomic` | The proposed pipeline or result database is refused before sources, database views or job registries change. |
 | 80 | `test_r80_public_dag_vertex_operations_match_main` | The vertex collection matches main’s dictionary-key operations on held vertices. |
 | 81 | `test_r81_public_dag_rejects_foreign_insertions` | Both receivers reject foreign vertex and edge insertion before mutation and keep the capture diagnostic. |
+| 82 | `test_r82_reversed_custom_join_keeps_downstream_rows`, `test_custom_operator_execution_matrix` | Both run modes keep the second call's downstream rows, and job files match main. |
 
 Property tests:
 
@@ -751,9 +759,15 @@ Property tests:
   both orders, both graph kinds, and sync and async. It covers direct capture,
   instantiation from a blueprint, batch binding, and slot assignment. Accepted
   cases compare both downstream branches with main. Refused cases compare the
-  prospective operation's before and after state. The three matrices run 960 cases.
+  prospective operation's before and after state.
   Row 75 adds 16 cases spanning declarations from matching examples or schemas alone,
   both capture orders, immediate or later binding, and both run modes.
+- `test_custom_operator_execution_matrix` adds 96 cases for six user-defined
+  commutative, ordered, and unary operators, including symmetry and identity
+  overrides. It crosses both input orders, shared and distinct sources, direct
+  job capture and live blueprints, and sync and async. Each successful live and
+  load-only run exposes main's two downstream rows. Saved and re-saved jobs
+  compare byte for byte with main. The four matrices cover 1,056 cases.
 - Refused capture rows compare snapshots with `refused` or equivalent assertions,
   covering graph nodes and edges, capture registries, labels and bindings. Stacked tracker
   refusals compare both receivers and show that the declaration can be used afterward.
