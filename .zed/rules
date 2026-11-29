@@ -671,9 +671,13 @@ algorithm produced it.**
   identity needs a dedicated algorithm: external content (`File`, `Directory`) or a library
   value's canonical form (arrays, tensors, pandas, Polars, Arrow tables, Polars
   expressions). `frozenset` is its own type (`{"__type__": "frozenset", ...}`), never `set`.
-- Column value handlers: a logical type's column is hashed through a value handler only when
-  its stored form is not its identity. A handler that hashes bare values only declares
-  `COLUMN_VALUE_HANDLER = False` (`UUIDHandler`: a UUID column is hashed as stored).
+- Column value handlers: the column identifier's `value_hash` selects the algorithm.
+  `stored` hashes the stored representation, and native containers follow their innermost
+  element. A column handler exposes `HASH_LABEL` and returns a `ContentHash` with that label.
+  Configured handlers are checked when the context or deferred type loads, and runtime
+  registrations are checked when the column is hashed. A missing or mismatched handler,
+  a column handler registered for a `stored` type, or a labelled column in Arrow storage
+  form raises `ValueHashMismatchError`. The bare UUID handler has no column hash label.
 - Grammar restrictions the encodings rest on: no label contains `:`; the registry refuses `;`
   in an extension name; extension metadata enters the identifier text as hex
   (`tests/test_hashing/test_hash_grammar.py`).

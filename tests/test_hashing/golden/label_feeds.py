@@ -63,9 +63,6 @@ def rename_labels() -> None:
     from orcapod.hashing import arrow_hashers, directory_hashers, pandas_value_hash
     from orcapod.hashing.semantic_hashing import builtin_handlers, polars_expr
 
-    context = get_default_context()
-    context.semantic_hasher._hasher_id = RENAMED["semantic_v1"]  # pyright: ignore[reportAttributeAccessIssue]
-    context.arrow_hasher._hasher_id = RENAMED["arrow_v1"]  # pyright: ignore[reportAttributeAccessIssue]
     if hasattr(arrow_hashers, "ARROW_ORDERED_HASH_LABEL"):
         arrow_hashers.ARROW_ORDERED_HASH_LABEL = RENAMED["arrow_ordered_v1"]  # pyright: ignore[reportConstantRedefinition]
     if hasattr(arrow_hashers, "ARROW_STRICT_HASH_LABEL"):
@@ -80,11 +77,16 @@ def rename_labels() -> None:
     builtin_handlers.PolarsDataFrameHandler.HASH_LABEL = RENAMED["polars_dataframe_v1"]
     builtin_handlers.PolarsSeriesHandler.HASH_LABEL = RENAMED["polars_series_v1"]
     directory_hashers.DIRECTORY_HASH_LABEL = RENAMED["directory_v1"]  # pyright: ignore[reportConstantRedefinition]
+    builtin_handlers.DirectoryHandler.HASH_LABEL = RENAMED["directory_v1"]
     try:  # torch is optional: its label is renamed only where it is installed
         from orcapod.hashing.semantic_hashing.torch_handler import TorchTensorHandler
     except ImportError:
-        return
-    TorchTensorHandler.HASH_LABEL = RENAMED["torch_tensor_v1"]
+        pass
+    else:
+        TorchTensorHandler.HASH_LABEL = RENAMED["torch_tensor_v1"]
+    context = get_default_context()
+    context.semantic_hasher._hasher_id = RENAMED["semantic_v1"]  # pyright: ignore[reportAttributeAccessIssue]
+    context.arrow_hasher._hasher_id = RENAMED["arrow_v1"]  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def _tree_hashes(tree: Any, out: list[tuple[str, str]]) -> None:
@@ -237,6 +239,7 @@ def _rename_value_hash_declarations() -> None:
     import pyarrow as pa
 
     from orcapod.logical_types import directory_type
+    from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
     from orcapod.logical_types.identifier import version_metadata
     from orcapod.logical_types.numpy_type import LogicalNumpyArray
     from orcapod.logical_types.pandas_type import (
@@ -263,7 +266,7 @@ def _rename_value_hash_declarations() -> None:
 
     # Directory's extension classes are built at import time, before registration.
     cls = directory_type.LogicalDirectory
-    metadata = version_metadata(1, RENAMED[directory_type.DIRECTORY_HASH_LABEL])
+    metadata = version_metadata(1, RENAMED[DIRECTORY_HASH_LABEL])
     cls._arrow_ext_class = make_arrow_extension_type(  # pyright: ignore[reportPrivateUsage]
         cls.logical_type_name, pa.large_string(), metadata, also_reads=(b"",)
     )
