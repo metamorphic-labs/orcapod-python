@@ -42,7 +42,9 @@ labels). A label exists while a slot below is unbound, and a rebind does not cha
 nodes, edges and labels are held under the **graph key**, the node hash
 (`node_hash_v1:<hex>`). The key is an implementation matter. It is fixed at capture and
 never recomputed after a bind, a rebind or a recompile. It is never shown as a public
-answer: `job.nodes` is keyed by label, as on `main`.
+answer: `job.nodes` is keyed by label, as on `main`. The public `Pipeline.graph`
+and `PipelineJob.graph` use main's legacy vertex keys, edge endpoints and attributes.
+Argument positions belong to the internal graph.
 
 **(3) Identity: when two nodes are equivalent.**
 - A **blueprint** node (a `Pipeline` node) is identified by its **node hash**: the same
@@ -182,10 +184,13 @@ own input slot with the same name as its explicit or automatic label. BL16 order
 same-named unlabelled steps by node hash. An independent stream and an in-graph
 computation sharing a legacy execution identity are refused at capture and at bind
 (row 67). Two slots cannot share a legacy execution identity, even when they have
-different inferred names (row 74). One validation function checks the prospective graph
-records before capture or binding publishes changes. Schema-only declarations
-have their own identities until a job binds them. The same check then uses the
-proposed bindings and their downstream identities.
+different inferred names (row 74). Refusal requires a legacy execution key shared
+by two distinct slot records or by a slot and a recorded step. A schema-only slot and
+steps depending on it have no concrete execution identity. The stream used to declare
+the slot supplies schemas and supports leaf-object comparison. A collision that depends
+on bindings is decided using the proposed bindings and their downstream identities (row 75).
+Capture stages only new slot records and the retained step against an index of published
+execution roles. It publishes the index changes together with the graph (row 77).
 
 **R3. Keys are fixed at capture, and only this graph's keys are used.** A graph key published
 by another graph (a compiled key, another job's node hash) is never used as this graph's
@@ -337,6 +342,9 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 72 | An unrelated slot and step claim one name, or a new object claims a numbered label | Labels can be renumbered | Labels can be renumbered | Taken name | Distinct objects | Nothing | **Refuse** the second claim, with the row 39 and 65 numbering behavior |
 | 73 | Bind a standalone executable node over an independent stream | Function bindings keep metadata and load-only runs refuse side-effect delivery | Same | Receiving slot | Independent prebuilt stream | = main | Accept the binding and keep the existing run rules |
 | 74 | Capture equal-content prebuilt streams with different inferred names and branch from both | One legacy input and computation; the downstream output is `[70, 90]` in sync and async | The legacy projection can leave the downstream output empty | `first:<digest>` and `second:<digest>` | Two slots share one legacy execution identity | Nothing from the refused capture | **Refuse** the second capture, name both slots and preserve the first branch |
+| 75 | Capture a declaration made from a stream with the same digest as a recorded step. Also try a declaration made from schemas alone. Instantiate the blueprint unbound and supply distinct bindings. | Both branches run with outputs `[7, 9]` and `[17, 19]` | Same | Explicit `declared`, implicit `left` | Independent slots after bind | Main's wire keys | **Accept** either capture order and bind route |
+| 76 | Inspect `graph` before and after compile in a blueprint and a job | Legacy vertices, edges and attributes | Same | As on main | As on main | As on main | **Preserve** the public view |
+| 77 | Capture independent branches in one graph | Legacy capture checks | Each new slot and retained step visits the execution-role index once | Distinct | Distinct | As on main | **Check incrementally** |
 
 Rows 1–52 retain their earlier decisions. Rows 53–74 record additional capture and binding
 cases. Section 7.2 lists the three public membership and adjacency exceptions.
@@ -503,6 +511,9 @@ The follow-up examples use the same notation:
 | 72 | Clash a natural implicit slot name against a step label in both orders and try a numbered label. | Refuses the second object and preserves existing entries. |
 | 73 | Bind standalone function and side-effect nodes over independent streams. | Narrower reads keep metadata and load-only runs refuse delivery. |
 | 74 | Capture separately built `double` streams over one source, labelled `first` and `second`. Feed both into `plus` and feed the second result into `finish`. | The second capture raises with both inferred slot names. The first result remains `[7, 9]`. |
+| 75 | Use a matching schema example or schemas alone, capture in either order, and bind distinct inputs together or separately to an unbound instance. | Both branches return main's rows in sync and async. |
+| 76 | Inspect public graph vertices, edges and attributes before and after compile. | The raw graph exposes legacy content keys, node attributes and plain edges as on main. |
+| 77 | Count the slot and step records offered by successive captures. | One slot and one step per branch. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -694,6 +705,9 @@ sync and async where the graph runs.
 | 72 | `test_r72_slot_and_step_name_collision_refused`, `test_r72_generated_step_name_is_reserved` | Refused before changing the graph |
 | 73 | `test_meta_columns_of_a_narrower_stream_are_kept`, `test_a_load_only_run_refuses_a_source_slot_bound_to_a_side_effect_node` | Binding preserves metadata and load-only runs refuse delivery |
 | 74 | `test_r74_equal_prebuilt_streams_with_different_inferred_names`, `test_r74_invocation_import_validates_its_slots`, `test_r74_prepared_invocation_validates_current_records`, `test_execution_identity_matrix` | Both receivers refuse the alias before publication, including imported slots and delayed recording. The first branch keeps main's rows in both modes. |
+| 75 | `test_r75_schema_only_slot_binds_independently` | Main's rows with a matching example or schemas alone, both capture orders and both binding routes |
+| 76 | `test_r76_public_graph_preserves_capture_keys_and_attributes` | Main's public vertices, edges and attributes, before and after compile |
+| 77 | `test_r77_capture_reads_each_invocation_a_constant_number_of_times` | Linear execution-role record visits during capture |
 
 Property tests:
 
@@ -728,7 +742,9 @@ Property tests:
   both orders, both graph kinds, and sync and async. It covers direct capture,
   instantiation from a blueprint, batch binding, and slot assignment. Accepted
   cases compare both downstream branches with main. Refused cases compare the
-  prospective operation's before and after state. Together the matrices run 960 cases.
+  prospective operation's before and after state. The three matrices run 960 cases.
+  Row 75 adds 16 cases spanning declarations from matching examples or schemas alone,
+  both capture orders, immediate or later binding, and both run modes.
 - Refused capture rows compare snapshots with `refused` or equivalent assertions,
   covering graph nodes and edges, capture registries, labels and bindings. Stacked tracker
   refusals compare both receivers and show that the declaration can be used afterward.

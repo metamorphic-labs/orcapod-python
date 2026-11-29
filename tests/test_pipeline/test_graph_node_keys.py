@@ -53,24 +53,26 @@ def test_unbound_graph_keys_survive_bind_rebind_and_reload(
 
     db = InMemoryArrowDatabase()
     job = PipelineJob.from_pipeline(blueprint, database=db)
-    keys = set(job.graph.nodes)
+    keys = set(job._hash_graph.nodes)
     assert (
-        keys == set(job.graph.nodes) == {address(node) for node in job.nodes.values()}
+        keys
+        == set(job._hash_graph.nodes)
+        == {address(node) for node in job.nodes.values()}
     )
     assert {job.left.label, job.right.label} == set(job.unbound_sources)
     assert not job.is_runnable("result")
-    assert job.graph[address(job.left)][address(job.joined)]["positions"] == (0,)
-    assert job.graph[address(job.right)][address(job.joined)]["positions"] == (1,)
+    assert job._hash_graph[address(job.left)][address(job.joined)]["positions"] == (0,)
+    assert job._hash_graph[address(job.right)][address(job.joined)]["positions"] == (1,)
     result_input = address(job.result.upstreams[0])
-    assert job.graph[result_input][address(job.result)]["positions"] == (0,)
+    assert job._hash_graph[result_input][address(job.result)]["positions"] == (0,)
 
     job.bind(sources={"right": right, "left": left})
-    assert set(job.graph.nodes) == keys
+    assert set(job._hash_graph.nodes) == keys
     assert job.is_runnable("result")
     left = source("replacement", "x", 5)
     job.bind(sources={"left": left, "right": right})
     job.compile()
-    assert set(job.graph.nodes) == keys
+    assert set(job._hash_graph.nodes) == keys
     summary = job.run() if mode == "sync" else asyncio.run(job.run_async())
     assert summary.nodes["result"].rows == 2
 
@@ -79,7 +81,7 @@ def test_unbound_graph_keys_survive_bind_rebind_and_reload(
     saved = json.loads(path.read_text())["pipeline"]
     assert keys.isdisjoint(saved["nodes"])
     loaded = PipelineJob.load(path, database=db)
-    assert set(loaded.graph.nodes) == keys
+    assert set(loaded._hash_graph.nodes) == keys
     loaded.bind(sources={"left": left, "right": right})
     loaded.run(load_only=True)
     assert loaded.result.as_table().equals(job.result.as_table())
@@ -95,15 +97,18 @@ def test_diamond_and_repeated_input_positions() -> None:
         Join()(first, second, label="diamond")
         MergeJoin()(first, first, label="repeat")
     job = PipelineJob.from_pipeline(blueprint)
-    assert set(job.graph.successors(address(job.left))) == {
+    assert set(job._hash_graph.successors(address(job.left))) == {
         address(job.first),
         address(job.second),
     }
-    assert set(job.graph.predecessors(address(job.diamond))) == {
+    assert set(job._hash_graph.predecessors(address(job.diamond))) == {
         address(job.first),
         address(job.second),
     }
-    assert job.graph[address(job.first)][address(job.repeat)]["positions"] == (0, 1)
+    assert job._hash_graph[address(job.first)][address(job.repeat)]["positions"] == (
+        0,
+        1,
+    )
     assert not job.is_runnable("repeat")
 
 
@@ -217,7 +222,7 @@ def test_smallest_explicit_label_keeps_its_node_key() -> None:
         double.pod(left, label="r2")
         double.pod(left)
     assert job.nodes["r1"] is job.r1
-    assert job.graph.nodes[key]["label"] == "r1"
+    assert job._hash_graph.nodes[key]["label"] == "r1"
     assert set(job.function_pods) == {"r1"}
 
 
@@ -230,9 +235,11 @@ def test_legacy_graph_key_uses_a_disjoint_namespace() -> None:
     with job:
         CustomMerge()(left, left, label="custom")
     (legacy,) = (
-        key for key, attrs in job.graph.nodes.items() if attrs["label"] == "custom"
+        key
+        for key, attrs in job._hash_graph.nodes.items()
+        if attrs["label"] == "custom"
     )
     assert legacy != f"legacy:{job.custom.content_hash().to_string()}"
     assert legacy.startswith("legacy:")
     assert address(job.left).startswith("node_hash_v1:")
-    assert set(job.graph.nodes) == {legacy, address(job.left)}
+    assert set(job._hash_graph.nodes) == {legacy, address(job.left)}

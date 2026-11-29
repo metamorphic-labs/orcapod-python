@@ -761,6 +761,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                 )
 
         # Reconstruct on the wire keys first, then translate every graph reference.
+        wire_edges = sorted((up, down) for up, down in edges)
         file_to_graph = {
             key: graph_key(reconstructed.get(key), legacy_key=key) for key in edge_graph
         }
@@ -831,6 +832,14 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             ordered = pipeline._loaded_input_keys.get(down, [up])
             pipeline._hash_graph[up][down]["positions"] = tuple(
                 position for position, key in enumerate(ordered) if key == up
+            )
+
+        pipeline._public_keys = pipeline._saved_keys.copy()
+        pipeline._public_graph.add_edges_from(wire_edges)
+        for internal_key in reconstructed:
+            public_key = pipeline._public_keys[internal_key]
+            pipeline._public_graph.add_node(
+                public_key, **pipeline._hash_graph.nodes[internal_key]
             )
 
         # Restore _node_lut and _upstreams so PipelineJob can substitute bound

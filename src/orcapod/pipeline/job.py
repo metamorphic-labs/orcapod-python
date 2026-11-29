@@ -37,7 +37,8 @@ from orcapod.errors import (
 )
 from orcapod.pipeline.base import (
     AbstractPipelineBase,
-    _leaf_object,
+    _has_execution_binding,
+    _legacy_key,
     require_distinct_execution_roles,
 )
 from orcapod.pipeline.dag import (
@@ -405,11 +406,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 yield f"source {stream.label!r}", stream
         if extra is not None:
             yield from invocation_source_uses((extra,))
-
-    def _validate_leaf_bindings(self, leaves: dict[str, cp.StreamProtocol]) -> None:
-        require_distinct_slot_bindings(
-            (name, _leaf_object(leaf)) for name, leaf in leaves.items()
-        )
 
     def _source_node_from_recording(self, key: str) -> SourceJobNode:
         """Preserve an explicit binding when recompiling its slot."""
@@ -808,6 +804,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Use fresh copies for changed slots and affected steps. Inspecting the
         # proposal must not invalidate live caches or advance modification times.
         shadow: dict[int, cp.StreamProtocol] = {}
+        unbound: set[int] = set()
         for slot, source, form in prepared:
             candidate = SourceJobNode.from_stream(slot.as_node())
             candidate._apply_binding(source, form)  # pyright: ignore[reportPrivateUsage]  # only the temporary slot is changed
@@ -820,10 +817,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         )
         for node in nodes:
             if isinstance(node, SourceJobNode):
-                slots.append((node.name, shadow.get(id(node), node)))
+                slot = cast("SourceJobNode", shadow.get(id(node), node))
+                slots.append((slot.name, slot))
+                if not _has_execution_binding(slot):
+                    unbound.add(id(node))
                 continue
             candidate: ContentIdentifiableProtocol = node
             upstreams = node.upstreams
+            if any(id(up) in unbound for up in upstreams):
+                unbound.add(id(node))
+                continue
             if not self._loaded and any(id(up) in shadow for up in upstreams):
                 inputs = tuple(shadow.get(id(up), up) for up in upstreams)
                 if isinstance(node, SideEffectJobNode):
@@ -1136,6 +1139,25 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         pipeline = Pipeline(name=self._name, auto_compile=False)
         pipeline._from_compiled_job = True
         pipeline._hash_graph = bp_hash_graph
+        public_keys = {key: _legacy_key(node) for key, node in node_map.items()}
+        for key, public_key in public_keys.items():
+            if public_key is not None:
+                attrs = (
+                    dict(self._public_graph.nodes[self._public_keys[key]])
+                    if key in self._public_keys
+                    and self._public_keys[key] in self._public_graph
+                    else {}
+                )
+                pipeline._public_graph.add_node(public_key, **attrs)
+                pipeline._public_keys[old_to_new[key]] = public_key
+        pipeline._public_graph.add_edges_from(
+            sorted(
+                (public_up, public_down)
+                for up, down in self._graph_edges
+                if (public_up := public_keys.get(up)) is not None
+                and (public_down := public_keys.get(down)) is not None
+            )
+        )
         pipeline._graph_edges = new_graph_edges
         pipeline._persistent_node_map = new_node_map
         pipeline._upstreams = {
@@ -2506,6 +2528,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._node_lut = dict(pipeline._node_lut)
         job._graph_edges = list(pipeline._graph_edges)
         job._hash_graph = pipeline._hash_graph.copy()
+        job._public_graph = pipeline._public_graph.copy()
+        job._public_keys = pipeline._public_keys.copy()
 
         # Populate _persistent_node_map with job-node instances for ALL node types,
         # keyed by the same hash keys as pipeline._persistent_node_map.

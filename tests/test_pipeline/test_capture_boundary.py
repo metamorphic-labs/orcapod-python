@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -25,7 +25,7 @@ from orcapod.errors import (
     SourceSpecMismatchError,
 )
 from orcapod.pipeline.dag import OrcaDAG
-from orcapod.pipeline.base import InvocationGraph
+from orcapod.pipeline.base import ExecutionRoles, InvocationGraph
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.pipeline.pod_invocation import OperatorInvocation
 from orcapod.side_effects import SideEffectPod
@@ -510,7 +510,7 @@ def accepted(
     )
     assert set(graph.nodes) == labels
     assert {node.name for node in graph.source_pods.values()} == slots
-    assert set(graph.graph.nodes) == {
+    assert set(graph._hash_graph.nodes) == {
         node.node_hash().to_string() for node in graph.nodes.values()
     }
     assert len(graph.dag) == len(labels)
@@ -780,9 +780,9 @@ def test_r40_merge_join_repeated_input(tmp_path: Path, mode: str) -> None:
     with new_job() as job:
         MergeJoin()(source, source, label="joined")
     accepted("40", job, tmp_path, slots={"a"}, labels={"a", "joined"})
-    assert job.graph[job.a.node_hash().to_string()][job.joined.node_hash().to_string()][
-        "positions"
-    ] == (0, 1)
+    assert job._hash_graph[job.a.node_hash().to_string()][
+        job.joined.node_hash().to_string()
+    ]["positions"] == (0, 1)
 
     message = (
         "BinaryOperator requires exactly two input streams"
@@ -1164,9 +1164,9 @@ def test_graph_layer_uses_no_node_equality(
 def test_keys_fixed_at_capture(tmp_path: Path) -> None:
     with Pipeline("fixed", auto_compile=False) as graph:
         double.pod(src(), label="d")
-    keys = set(graph.graph.nodes)
+    keys = set(graph._hash_graph.nodes)
     graph.compile()
-    assert set(graph.graph.nodes) == keys
+    assert set(graph._hash_graph.nodes) == keys
     job = PipelineJob.from_pipeline(graph, database=InMemoryArrowDatabase())
     path = tmp_path / "keys.json"
     job.save(path)
@@ -1174,7 +1174,7 @@ def test_keys_fixed_at_capture(tmp_path: Path) -> None:
     for source in (src(), src("rebound", 8)):
         job.bind(sources={"a": source})
         job.compile()
-        assert set(job.graph.nodes) == keys
+        assert set(job._hash_graph.nodes) == keys
         job.save(path)
         assert set(json.loads(path.read_text())["pipeline"]["nodes"]) == wire_keys
 
@@ -1982,3 +1982,100 @@ def test_execution_identity_matrix(
             .to_pylist()
             == expected
         )
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("declaration_first", [False, True])
+@pytest.mark.parametrize("example_kind", ["matching_example", "schemas_only"])
+@pytest.mark.parametrize("bind_together", [False, True])
+def test_r75_schema_only_slot_binds_independently(
+    mode: str, declaration_first: bool, example_kind: str, bind_together: bool
+) -> None:
+    left, right = src("left"), src("right", 8)
+    example = SourceNode.from_stream(double.pod(left), name="declared")
+    declaration = (
+        example
+        if example_kind == "matching_example"
+        else SourceNode(
+            name="declared",
+            tag_schema=example.tag_schema,
+            data_schema=example.data_schema,
+        )
+    )
+
+    def capture_inside() -> None:
+        plus.pod(double.pod(left, label="inside"), label="after_inside")
+
+    def capture_declared() -> None:
+        plus.pod(declaration, label="after_declared")
+
+    with Pipeline("declared_example") as graph:
+        captures = (capture_inside, capture_declared)
+        for capture in reversed(captures) if declaration_first else captures:
+            capture()
+
+    bindings = {"left": left, "declared": double.pod(right)}
+    job = PipelineJob.from_pipeline(
+        graph,
+        database=InMemoryArrowDatabase(),
+        sources=bindings if bind_together else None,
+    )
+    if not bind_together:
+        assert not job.sources
+        job.bind(sources={"left": bindings["left"]})
+        job.bind(sources={"declared": bindings["declared"]})
+    assert (asyncio.run(job.run_async()) if mode == "async" else job.run()).ok
+    assert job.after_inside.as_table(columns={"sort_by_tags": True})[
+        "plus"
+    ].to_pylist() == [7, 9]
+    assert job.after_declared.as_table(columns={"sort_by_tags": True})[
+        "plus"
+    ].to_pylist() == [17, 19]
+
+
+@pytest.mark.parametrize("graph_type", [Pipeline, PipelineJob])
+def test_r76_public_graph_preserves_capture_keys_and_attributes(graph_type) -> None:
+    source = src()
+    graph = graph_type("public_graph", auto_compile=False)
+    with graph:
+        output = double.pod(source, label="output")
+    keys = (output.content_hash().to_string(), source.content_hash().to_string())
+    assert tuple(graph.graph.nodes(data=True)) == tuple((key, {}) for key in keys)
+    assert tuple(graph.graph.edges(data=True)) == ((keys[1], keys[0], {}),)
+    graph.compile()
+    assert tuple(graph.graph.nodes) == keys
+    assert tuple(graph.graph.edges(data=True)) == ((keys[1], keys[0], {}),)
+    for key, label in zip(keys, ("output", "a"), strict=True):
+        node = graph.nodes[label]
+        assert graph.graph.nodes[key] == {
+            "label": label,
+            "node_type": node.node_type,
+            "pipeline_hash": node.pipeline_hash().to_string(),
+        }
+
+
+@pytest.mark.parametrize("branches", [32, 64])
+def test_r77_capture_reads_each_invocation_a_constant_number_of_times(
+    monkeypatch: pytest.MonkeyPatch, branches: int
+) -> None:
+    slot_visits = step_visits = 0
+    prepare = ExecutionRoles.prepare
+
+    def count(
+        index: ExecutionRoles,
+        slots: Iterable[tuple[str, str | None]],
+        step_key: str | None = None,
+        step_role: str | None = None,
+    ) -> Callable[[], None]:
+        nonlocal slot_visits, step_visits
+        proposed = tuple(slots)
+        slot_visits += len(proposed)
+        step_visits += step_key is not None
+        return prepare(index, proposed, step_key, step_role)
+
+    monkeypatch.setattr(ExecutionRoles, "prepare", count)
+    with PipelineJob("visits", auto_compile=False) as graph:
+        for i in range(branches):
+            double.pod(src(f"source_{i}"), label=f"step_{i}")
+    assert len(graph.graph) == 2 * branches
+    assert (slot_visits, step_visits) == (branches, branches)

@@ -505,7 +505,7 @@ class TestHashGraph:
         pipeline = job.pipeline
         g = pipeline.graph
         assert len(g.edges) > 0
-        joiner_hash = job.pipeline.nodes["joiner"].node_hash().to_string()
+        joiner_hash = job.pipeline.nodes["joiner"].content_hash().to_string()
         assert joiner_hash in g.nodes
 
     def test_graph_multi_node_has_more_edges_than_single_node(self, pipeline_db):
@@ -535,7 +535,7 @@ class TestHashGraph:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
         g = pipeline.graph
-        joiner_hash = pipeline.joiner.node_hash().to_string()
+        joiner_hash = pipeline.joiner.content_hash().to_string()
         # Predecessors of joiner are source nodes
         for src_hash in g.predecessors(joiner_hash):
             assert g.nodes[src_hash].get("node_type") == "source"
@@ -547,7 +547,7 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        joiner_hash = pipeline.joiner.node_hash().to_string()
+        joiner_hash = pipeline.joiner.content_hash().to_string()
         assert pipeline.graph.nodes[joiner_hash].get("node_type") == "operator"
 
     def test_graph_node_type_function(self, pipeline_db):
@@ -560,7 +560,7 @@ class TestHashGraph:
             joined = Join()(src_a, src_b)
             pod(joined, label="adder")
         pipeline = job.pipeline
-        adder_hash = pipeline.adder.node_hash().to_string()
+        adder_hash = pipeline.adder.content_hash().to_string()
         assert pipeline.graph.nodes[adder_hash].get("node_type") == "function"
 
     def test_graph_label_attribute(self, pipeline_db):
@@ -570,7 +570,7 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="my_join")
         pipeline = job.pipeline
-        joiner_hash = pipeline.my_join.node_hash().to_string()
+        joiner_hash = pipeline.my_join.content_hash().to_string()
         assert pipeline.graph.nodes[joiner_hash].get("label") == "my_join"
 
     def test_graph_pipeline_hash_attribute(self, pipeline_db):
@@ -580,7 +580,7 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        joiner_hash = pipeline.joiner.node_hash().to_string()
+        joiner_hash = pipeline.joiner.content_hash().to_string()
         stored_ph = pipeline.graph.nodes[joiner_hash].get("pipeline_hash")
         assert stored_ph is not None
         assert stored_ph == pipeline.joiner.pipeline_hash().to_string()

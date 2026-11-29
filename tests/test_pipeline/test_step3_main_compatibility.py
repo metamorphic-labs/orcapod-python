@@ -173,7 +173,7 @@ def test_legacy_keys_and_observer_addresses_survive_binding(mode: str) -> None:
         slot = SourceNode.from_stream(dataset, name="a")
         double.pod(CustomSelect(["x"])(slot, label="step"), label="result")
     job = PipelineJob.from_pipeline(blueprint, database=InMemoryArrowDatabase())
-    keys = {attrs["label"]: key for key, attrs in job.graph.nodes.items()}
+    keys = {attrs["label"]: key for key, attrs in job._hash_graph.nodes.items()}
     assert keys["step"].startswith("legacy:")
     assert keys["result"].startswith("legacy:")
     for dataset in (dataset, source("replacement", 13)):
@@ -189,8 +189,10 @@ def test_legacy_keys_and_observer_addresses_survive_binding(mode: str) -> None:
         }
         assert set(summary.nodes) == {"result"}
         job.compile()
-        assert {attrs["label"]: key for key, attrs in job.graph.nodes.items()} == keys
-        assert set(job.graph.nodes) == set(keys.values())
+        assert {
+            attrs["label"]: key for key, attrs in job._hash_graph.nodes.items()
+        } == keys
+        assert set(job._hash_graph.nodes) == set(keys.values())
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
