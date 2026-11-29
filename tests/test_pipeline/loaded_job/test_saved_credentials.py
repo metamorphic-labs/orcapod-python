@@ -26,6 +26,10 @@ from orcapod.databases import (
     PostgreSQLConnector,
 )
 from orcapod.databases import postgresql_connector
+from orcapod.databases.delta_lake_databases import (
+    _SAVED_STORAGE_OPTION_VALUES,
+    _URL_STORAGE_OPTION_KEYS,
+)
 from orcapod.databases.storage_utils import parse_base_path
 from orcapod.errors import InconsistentSourceError
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
@@ -289,9 +293,35 @@ def test_delta_azure_round_trip_uses_environment_access_key(
         open_delta.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "uri", ["s3://fixtures/data", "az://fixtures/data", "gs://fixtures/data"]
+)
+@pytest.mark.parametrize(
+    "key", sorted(_SAVED_STORAGE_OPTION_VALUES - _URL_STORAGE_OPTION_KEYS)
+)
+def test_delta_non_url_options_preserve_text(
+    tmp_path: Path, uri: str, key: str
+) -> None:
+    value = "fixture-loader/1.0 (+https://example.test/project?sig=example; ops@example.test)"
+    public = {key: value}
+    path = tmp_path / "job.json"
+    bindings = _save(
+        path, _arrow_source(), DeltaTableDatabase(uri, public | PRIVATE_OPTIONS)
+    )
+    assert bindings["database"]["storage_options"] == public | dict.fromkeys(
+        PRIVATE_OPTIONS
+    )
+    assert SECRET not in path.read_text()
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:
+        assert not loaded.table_exists(("table",))
+        open_table.assert_called_once_with(f"{uri}/table", storage_options=public)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_delta_saved_urls_strip_credentials_and_keep_routing(
-    tmp_path: Path, reverse: bool
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, reverse: bool
 ) -> None:
     uri = "az://fixtures/data"
     public = {
@@ -329,6 +359,11 @@ def test_delta_saved_urls_strip_credentials_and_keep_routing(
     assert bindings["database"]["storage_options"] == public | {
         "azure_authority_host": None,
     }
+    assert (
+        "Omitted malformed Delta storage option URL for azure_authority_host"
+        in caplog.text
+    )
+    assert SECRET not in caplog.text
     loaded = PipelineJob.load(path).database
     assert isinstance(loaded, DeltaTableDatabase)
     with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:

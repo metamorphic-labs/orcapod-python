@@ -1824,16 +1824,51 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
     }
 )
 
+# URL-valued endpoints and proxies may embed credentials in their authority or query.
+_PROXY_URL_OPTION_KEYS = frozenset(
+    {prefix + "proxy_url" for prefix in ("", "aws_", "azure_", "google_")}
+)
+_RELATIVE_URL_OPTION_KEYS = frozenset(
+    {"container_credentials_relative_uri", "aws_container_credentials_relative_uri"}
+)
+_URL_STORAGE_OPTION_KEYS = (
+    _PROXY_URL_OPTION_KEYS
+    | _RELATIVE_URL_OPTION_KEYS
+    | {
+        prefix + key
+        for prefix in ("", "aws_")
+        for key in (
+            "container_credentials_full_uri",
+            "endpoint",
+            "endpoint_url",
+            "endpoint_url_sts",
+            "metadata_endpoint",
+        )
+    }
+    | {
+        "aws_endpoint_url_s3",
+        "azure_storage_endpoint",
+        "azure_endpoint",
+        "azure_storage_authority_host",
+        "azure_authority_host",
+        "authority_host",
+        "azure_msi_endpoint",
+        "azure_identity_endpoint",
+        "identity_endpoint",
+        "msi_endpoint",
+        "azure_fabric_token_service_url",
+        "fabric_token_service_url",
+        "google_base_url",
+        "base_url",
+    }
+)
+
 # Keep recognized identifiers, routing and behavior settings so the store can be reopened.
 # Spellings come from object_store 0.13.2's S3, Azure, GCS and HTTP client key parsers
 # and Delta Lake's storage configuration. Unknown keys have their values dropped.
 _SAVED_STORAGE_OPTION_VALUES = (
     frozenset(
         {
-            # S3 spellings with no simple prefixed/unprefixed pair.
-            "aws_endpoint_url",
-            "endpoint_url",
-            "aws_endpoint_url_s3",
             # Azure.
             "account_name",
             "azure_storage_account_name",
@@ -1846,17 +1881,8 @@ _SAVED_STORAGE_OPTION_VALUES = (
             "azure_authority_id",
             "tenant_id",
             "authority_id",
-            "azure_storage_authority_host",
-            "azure_authority_host",
-            "authority_host",
             "azure_storage_use_emulator",
             "use_emulator",
-            "azure_storage_endpoint",
-            "azure_endpoint",
-            "azure_msi_endpoint",
-            "azure_identity_endpoint",
-            "identity_endpoint",
-            "msi_endpoint",
             "azure_object_id",
             "object_id",
             "azure_msi_resource_id",
@@ -1869,8 +1895,6 @@ _SAVED_STORAGE_OPTION_VALUES = (
             "azure_container_name",
             "container_name",
             "azure_disable_tagging",
-            "azure_fabric_token_service_url",
-            "fabric_token_service_url",
             "azure_fabric_workload_host",
             "fabric_workload_host",
             "azure_fabric_cluster_identifier",
@@ -1878,8 +1902,6 @@ _SAVED_STORAGE_OPTION_VALUES = (
             # GCS.
             "google_bucket",
             "google_bucket_name",
-            "google_base_url",
-            "base_url",
             "google_skip_signature",
             # Delta Lake options outside the object_store key parsers.
             "aws_force_credential_load",
@@ -1911,15 +1933,10 @@ _SAVED_STORAGE_OPTION_VALUES = (
                 "bucket_name",
                 "checksum_algorithm",
                 "conditional_put",
-                "container_credentials_full_uri",
-                "container_credentials_relative_uri",
                 "copy_if_not_exists",
                 "default_region",
                 "disable_tagging",
-                "endpoint",
-                "endpoint_url_sts",
                 "imdsv1_fallback",
-                "metadata_endpoint",
                 "region",
                 "request_payer",
                 "role_arn",
@@ -1950,7 +1967,6 @@ _SAVED_STORAGE_OPTION_VALUES = (
                 "http2_max_frame_size",
                 "pool_idle_timeout",
                 "pool_max_idle_per_host",
-                "proxy_url",
                 "proxy_ca_certificate",
                 "proxy_excludes",
                 "randomize_addresses",
@@ -1959,14 +1975,8 @@ _SAVED_STORAGE_OPTION_VALUES = (
             )
         }
     )
-    - _CREDENTIAL_STORAGE_OPTION_KEYS
-)
-_PROXY_URL_OPTION_KEYS = frozenset(
-    {"proxy_url", "aws_proxy_url", "azure_proxy_url", "google_proxy_url"}
-)
-_RELATIVE_URL_OPTION_KEYS = frozenset(
-    {"container_credentials_relative_uri", "aws_container_credentials_relative_uri"}
-)
+    | _URL_STORAGE_OPTION_KEYS
+) - _CREDENTIAL_STORAGE_OPTION_KEYS
 _CREDENTIAL_URL_QUERY_KEYS = _CREDENTIAL_STORAGE_OPTION_KEYS | frozenset(
     {
         "access_token",
@@ -2000,22 +2010,23 @@ _CREDENTIAL_URL_QUERY_KEYS = _CREDENTIAL_STORAGE_OPTION_KEYS | frozenset(
 
 def _saved_storage_option_value(key: str, value: object) -> object:
     """Keep recognized settings and strip credentials from URL values."""
-    key = key.lower()
     if key not in _SAVED_STORAGE_OPTION_VALUES:
         return None
-    if not isinstance(value, str):
+    if key not in _URL_STORAGE_OPTION_KEYS or value is None:
         return value
+    if not isinstance(value, str):
+        return None
 
-    has_scheme = "://" in value or bool(
-        re.match(r"^(?:https?|socks[45][ah]?):", value, re.IGNORECASE)
+    has_scheme = bool(
+        re.match(
+            r"^(?:[a-z][a-z0-9+.-]*://|https?:|socks[45][ah]?:)", value, re.IGNORECASE
+        )
     )
     has_authority = value.startswith("//")
     proxy_without_scheme = (
         key in _PROXY_URL_OPTION_KEYS and not has_scheme and not has_authority
     )
-    expects_host = has_scheme or has_authority or proxy_without_scheme
-    if not expects_host and key not in _RELATIVE_URL_OPTION_KEYS:
-        return value
+    expects_host = has_scheme or has_authority or key not in _RELATIVE_URL_OPTION_KEYS
     try:
         url = urlsplit(f"//{value}" if proxy_without_scheme else value)
         # Accessing the port validates its syntax and range.
@@ -3797,8 +3808,13 @@ class DeltaTableDatabase:
         if isinstance(options, dict):
             options = cast("dict[str, object]", options)
             for name, value in options.items():
-                saved = _saved_storage_option_value(name, value)
+                key = name.lower()
+                saved = _saved_storage_option_value(key, value)
                 if saved is not value:
+                    if saved is None and key in _URL_STORAGE_OPTION_KEYS:
+                        logger.warning(
+                            "Omitted malformed Delta storage option URL for %s", name
+                        )
                     options[name] = saved
         else:
             config["storage_options"] = None
