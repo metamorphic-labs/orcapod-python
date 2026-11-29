@@ -485,6 +485,11 @@ The output schema follows three rules:
     `tag_only_columns`), declare it as data at the source, or derive a source that offers the
     tag as data with `DerivedSource(origin, tags_as_data={...})`.
 
+!!! warning "Provisional"
+    `tags_as_data` may change or be removed in a later version. When in doubt, start
+    with a data-tag at the source, or start with data and promote it to a data-tag
+    if needed. How to promote a plain tag to a data-tag is still being designed.
+
 ```python
 from orcapod.sources import DerivedSource
 

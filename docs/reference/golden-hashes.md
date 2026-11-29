@@ -39,6 +39,10 @@ wanted on purpose starts a new data context version. It never edits a released v
     pipeline only when it contains none of them. See [Provisional files](#provisional-files).
 
 !!! warning "Provisional"
+    The [`tags_as_data` argument](../concepts/sources.md#provisional-sources) may
+    change or be removed in a later version.
+
+!!! warning "Provisional"
     In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
     when it delivers, and the layout of its delivery log may change in a later version.
     Stored tables at the pod and downstream may move, and a delivery may be repeated once
