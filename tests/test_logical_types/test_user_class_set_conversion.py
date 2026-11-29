@@ -932,9 +932,9 @@ def test_a_cold_ipc_read_can_import_a_module_defining_a_set_output(
     tmp_path: Path,
 ) -> None:
     converter = get_default_context().type_converter
-    schema = converter.python_schema_to_arrow_schema(
-        Schema({"points": set[PlainPoint]})
-    )
+    declared = Schema({"points": set[PlainPoint]})
+    converter.ensure_types_registered_for_schemas(declared)
+    schema = converter.python_schema_to_arrow_schema(declared)
     table = pa.Table.from_pylist([{"points": [{"x": 1}]}], schema=schema)
     path = tmp_path / "legacy.arrow"
     with pa.ipc.new_file(str(path), schema) as writer:
