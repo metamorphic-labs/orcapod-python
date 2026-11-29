@@ -1004,7 +1004,7 @@ current data context are the current entries.
 
 | Table | Layout (last path component) | Constant |
 |---|---|---|
-| Function pipeline | `pdb_v3` | `PIPELINE_DB_SCHEMA_VERSION` |
+| Function pipeline | `pdb_v2` | `PIPELINE_DB_SCHEMA_VERSION` |
 | Function result | `rdb_v1` (after the type's revision, `rev1`) | `RESULT_DB_SCHEMA_VERSION` |
 | Side-effect log | `tdb_v2` | `TRACKING_DB_SCHEMA_VERSION` |
 | Operator cache | `odb_v3` | `OPERATOR_DB_SCHEMA_VERSION` |
@@ -1013,11 +1013,11 @@ current data context are the current entries.
 - Every layout marker started at `v1` for the first release, 0.4.0 (developer, November 18,
   2026, ITL-1259; 0.3.0 was withdrawn). The pipeline, side-effect log and operator cache
   layouts moved to `v2` before that release, with the three row ids (developer, November 25,
-  2026, ITL-1471; below, "Row ids"). The function pipeline layout moved to `pdb_v3`
-  when its stored input-token columns became `_input_source_<column>` (ITL-1524).
-  A change to the common
-  bookkeeping columns of a table kind moves its layout version, so the table gets a new path.
-  Never add, rename or retype a stored column without it.
+  2026, ITL-1471; below, "Row ids"). Before the first release, changes to stored
+  columns may keep the layout marker (decision D33, November 29, 2026). Function pipeline
+  tables keep `pdb_v2` when their input-token columns become `_input_source_<column>`
+  (ITL-1524). Once released, a change to the common bookkeeping columns moves the
+  layout version, so the table gets a new path.
 - A plain function's result table is at
   `<function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1`, three
   components with three owners (`docs/reference/data-function-types.md`):
@@ -1034,7 +1034,7 @@ current data context are the current entries.
     correct result for the same input? No: a new major. Yes: a new revision (the type's
     columns) or a new `rdb` version (the common columns). Components are delimited, never
     parsed out of one string; the major is not repeated.
-  - Pipeline tables carry no revision (`.../python.function.v1/schema:<pipeline hash>/pdb_v3`).
+  - Pipeline tables carry no revision (`.../python.function.v1/schema:<pipeline hash>/pdb_v2`).
     A saved job names the type and major only (`data_function_type_id`); the revision comes
     from the installed library's declaration (`declaration_for(type id)`).
 - Context-taking result tables start with `side_effect_function`. They group the

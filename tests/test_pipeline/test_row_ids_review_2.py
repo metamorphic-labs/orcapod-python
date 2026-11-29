@@ -159,7 +159,7 @@ def test_two_nodes_sharing_a_table_each_keep_their_row_of_a_shared_instance(
         assert stored is not None
         assert sorted(_values(stored, "total")) == TOTALS[session], session
 
-    (table_path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v3"]
+    (table_path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v2"]
     table = database.get_all_records(table_path, record_id_column=KEY)
     assert table is not None
     assert table.num_rows == 6
@@ -318,7 +318,7 @@ def test_a_trace_over_the_source_finds_the_record_of_the_rows_own_instance(
     assert stored is not None and stored.num_rows == 6
 
     # The stored instance id of every record id, read from the pipeline table.
-    (path,) = [p for p in database.list_sources() if p[-1] == "pdb_v3"]
+    (path,) = [p for p in database.list_sources() if p[-1] == "pdb_v2"]
     pipeline_rows = database.get_all_records(path)
     assert pipeline_rows is not None
     instance_of_record = {
@@ -570,7 +570,7 @@ def _token_stream(kind: str, session: str = "first") -> ArrowTableStream:
 
 def _pipeline_table(database: InMemoryArrowDatabase) -> pa.Table:
     database.flush()
-    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v3"]
+    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v2"]
     table = database.get_all_records(path)
     assert table is not None
     return table
@@ -888,7 +888,7 @@ def test_both_routes_record_one_instance_per_row_in_a_shared_store(
         (path,) = [
             p
             for p in database.list_sources()
-            if p[-1] == "pdb_v3" and p[0] == "doubled"
+            if p[-1] == "pdb_v2" and p[0] == "doubled"
         ]
         table = database.get_all_records(path)
         assert table is not None

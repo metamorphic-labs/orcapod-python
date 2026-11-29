@@ -3283,14 +3283,14 @@ def test_why_missing_reads_no_result_table(monkeypatch: pytest.MonkeyPatch) -> N
 
     Probe: the database's own ``refresh_table`` and ``get_all_records`` calls, by
     path (a result table's path ends in ``rdb_v1``, a pipeline table's in
-    ``pdb_v3``).
+    ``pdb_v2``).
     """
     job = _trials_job(InMemoryArrowDatabase())
     job.run()
     calls = _store_calls(monkeypatch, InMemoryArrowDatabase)
     answer = job.nodes["scores"].why_missing("trials", "row_0")
     assert not answer.missing and answer.entry_recorded is True
-    assert any(c[2][-1] == "pdb_v3" for c in calls)
+    assert any(c[2][-1] == "pdb_v2" for c in calls)
     assert not [c for c in calls if c[2][-1] == "rdb_v1"]
     calls.clear()
     job.nodes["scores"].trace({"animal": "a1", "trial": 1}, "score")

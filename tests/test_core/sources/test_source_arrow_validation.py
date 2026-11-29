@@ -282,7 +282,7 @@ def test_metadata_free_custom_system_tag_pins_its_row_ids() -> None:
         instance = instance_id(hasher, tag, data)
         record = record_id(hasher, source.content_hash(), instance, UUID(int=40))
         actual.append((entry.to_hex(), instance.to_hex(), record.to_hex()))
-    # The entry IDs predate pdb_v3. The instance and record IDs use its input fields.
+    # The instance and record IDs include the renamed input-token fields.
     assert actual == [
         (
             "00000266ff2e58dd5c1cb957ac9ff249ae13e17918a263847f8e2f65d756f746b3f561",

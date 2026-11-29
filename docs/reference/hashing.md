@@ -137,7 +137,7 @@ print(double.pod.uri)
 # ('double', 'ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be', 'v0', 'python.function.v1')
 pipeline_table = next(p for p in rule_store.list_sources() if "_result" not in p)
 print("/".join(pipeline_table))
-# my_pipeline/double/ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be/v0/python.function.v1/schema:c5017a4872a8f16b99ae544571d5f0459d59cb001451bde11021825f4c2c020f/pdb_v3
+# my_pipeline/double/ba1e0a0db33c4ca8ffd67ba2b02ce05a00f0fd5b9d16ab8153cc540fd67e55be/v0/python.function.v1/schema:c5017a4872a8f16b99ae544571d5f0459d59cb001451bde11021825f4c2c020f/pdb_v2
 
 # Stored columns hold labelled hashes; the system-tag column name holds a bare digest.
 stored = rule_store.get_all_records(pipeline_table)
@@ -2044,7 +2044,7 @@ Every row Orcapod stores names its data context in the column `__data_context`:
 
 | Table | Layout (last path component) |
 |---|---|
-| Function-node pipeline table | `pdb_v3` |
+| Function-node pipeline table | `pdb_v2` |
 | Function result table | `rdb_v1`, after the revision of the data function type's record (`.../python.function.v1/rev1/rdb_v1`; see [Data function types](data-function-types.md)) |
 | Operator-node cache table | `odb_v3` |
 | Cached-source table | `sdb_v2` |
@@ -2140,7 +2140,7 @@ context_job.run()
 for path in sorted(context_store.list_sources()):
     print(path[-1], stored_data_contexts(context_store, path))
 # rdb_v1 {'std:v1:default': 2}
-# pdb_v3 {'std:v1:default': 2}
+# pdb_v2 {'std:v1:default': 2}
 ```
 
 ```python

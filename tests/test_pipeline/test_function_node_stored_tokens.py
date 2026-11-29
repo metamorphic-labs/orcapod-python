@@ -11,12 +11,12 @@ from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.errors import StoredTableSchemaError
 from orcapod.types import NodeConfig
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import ArrowTableSource
 from orcapod.system_constants import (
     PIPELINE_DB_SCHEMA_VERSION,
-    RESULT_DB_SCHEMA_VERSION,
     constants,
 )
 
@@ -203,19 +203,17 @@ def test_a_downstream_node_reuses_its_original_instances_and_records(mode: str) 
     assert stored.select(columns).sort_by("subject").equals(original)
 
 
-def test_previous_pipeline_layout_is_reported_and_left_intact(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_pre_rename_pipeline_table_is_refused(mode: str) -> None:
     database = InMemoryArrowDatabase()
     first = _job(database)
-    _run(first, "sync")
+    _run(first, mode)
     [path] = [
         path
         for path in database.list_table_paths()
         if path[-1] == PIPELINE_DB_SCHEMA_VERSION
     ]
-    old_path = (*path[:-1], "pdb_v2")
-    assert old_path != path
+    assert path[-1] == "pdb_v2"
     records = database.get_all_records(path)
     assert records is not None
     previous = records.rename_columns(
@@ -226,32 +224,17 @@ def test_previous_pipeline_layout_is_reported_and_left_intact(
             for name in records.column_names
         ]
     )
-
     old_database = InMemoryArrowDatabase()
-    old_database.add_records(old_path, previous, record_id_column=RECORD_ID_COL)
-    [result_path] = [
-        path
-        for path in database.list_table_paths()
-        if path[-1] == RESULT_DB_SCHEMA_VERSION
-    ]
-    results = database.get_all_records(
-        result_path, record_id_column=constants.DATA_RECORD_ID
-    )
-    assert results is not None
-    old_database.add_records(
-        result_path, results, record_id_column=constants.DATA_RECORD_ID
-    )
-    seeded = old_database.get_all_records(old_path)
+    old_database.add_records(path, previous, record_id_column=RECORD_ID_COL)
+    seeded = old_database.get_all_records(path)
     assert seeded is not None
     fresh = _job(old_database)
-    _run(fresh, "sync", load_only=True)
-    assert _node(fresh, "collide").get_all_records() is None
-    assert "/".join(old_path) in caplog.text
-    assert "older table layout" in caplog.text
+    error = r"Incompatible input source-info columns.*pdb_v2.*_source_x.*Rebuild"
+    with pytest.raises(StoredTableSchemaError, match=error):
+        _ = _node(fresh, "collide").get_all_records(all_info=True)
+    for load_only in (True, False):
+        with pytest.raises(StoredTableSchemaError, match=error):
+            _run(fresh, mode, load_only=load_only)
 
-    _run(fresh, "sync")
-    current = old_database.get_all_records(path)
-    assert current is not None
-    assert current.column("__computed").to_pylist() == [False] * current.num_rows
-    old = old_database.get_all_records(old_path)
-    assert old is not None and old.equals(seeded)
+    untouched = old_database.get_all_records(path)
+    assert untouched is not None and untouched.equals(seeded)

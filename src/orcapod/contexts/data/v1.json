@@ -253,16 +253,16 @@
                 "date": "2026-11-27",
                 "release": null,
                 "added": {
-                    "pipeline-02.json": "294d3e0914e77c88435faad4ae3aa70ec3296311bc32b6aa02710c9faa8ef21e"
+                    "pipeline-02.json": "9cf1948aeebd6e2bb1a7b1a4ea93e256396dd72f3d6b0bc581d9abfd5ac41c7a"
                 },
                 "previous": "bee03a9ad12cd2b8fb44edcf3bd90bb8e3ba69dd506361a4506afbee72d4619d",
-                "digest": "7166568e256c18613f943af93679912853bd32e68347537b86bd3c56130ea0d8"
+                "digest": "a605c79a90d65ff7f7ec0f5e0e720abb76e8358b3bffebcde895de15eedb4fed"
             }
         ],
         "provisional": {
             "arrow.json": "a44e0f9b4312a2ac5edeedf9f3e35bda43a3ee012bd7c5a1e66f7269eaacd05e",
             "datagram.json": "7b5331ac948712ed3cebf79d3e6d33aafbe594f832386e1cdcc1b7e24e8ccc58",
-            "pipeline.json": "3331624d65870f8f21f83d651142a4eb61e856dca31b7a8a78296f438c1700d3",
+            "pipeline.json": "5b8b863e4aabaa612cdb89098b86631fd611b20385eada52839b76583232c6d1",
             "schema.json": "4177b86267f0384ce5b383b40372a0e7008ff3668e55d215adc137888672d1d6",
             "semantic.json": "03c079117e3c05f9e2532445defdc9d110d846e6c6e54a35cdc03b6ea2fa68c4",
             "torch.json": "f345e94fe42fd7493a77296b8fd894bf69e3d228d6a86f7bde4d9bc72ed4b803"

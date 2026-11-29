@@ -29,9 +29,7 @@ IS_EPHEMERAL_COL = "is_ephemeral"
 # 2026, ITL-1471). A function result table has one more
 # component before its layout: the revision of its data function type's own record
 # (``rev1``, declared by the type, ``core/data_function_types.py``).
-# The function pipeline moved to v3 when its input tokens got a dedicated prefix
-# in storage and in the instance-id preimage (ITL-1524).
-PIPELINE_DB_SCHEMA_VERSION = "pdb_v3"
+PIPELINE_DB_SCHEMA_VERSION = "pdb_v2"
 RESULT_DB_SCHEMA_VERSION = "rdb_v1"
 TRACKING_DB_SCHEMA_VERSION = "tdb_v2"
 OPERATOR_DB_SCHEMA_VERSION = "odb_v3"

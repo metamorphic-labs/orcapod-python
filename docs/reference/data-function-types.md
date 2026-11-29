@@ -48,7 +48,7 @@ columns): a new result table, and no hash moves.
 The function's pipeline table carries no revision:
 
 ```text
-<job>/<function>/<output schema hash>/v<function major>/python.function.v1/schema:<pipeline hash>/pdb_v3
+<job>/<function>/<output schema hash>/v<function major>/python.function.v1/schema:<pipeline hash>/pdb_v2
 ```
 
 A saved job names the type and its major only (`"data_function_type_id":
@@ -82,7 +82,7 @@ print(describe_pair.pod.uri[-1])
 for path in sorted(types_store.list_sources()):
     print(path[-4:])
 # ('v0', 'python.function.v1', 'rev1', 'rdb_v1')
-# ('v0', 'python.function.v1', 'schema:...', 'pdb_v3')
+# ('v0', 'python.function.v1', 'schema:...', 'pdb_v2')
 ```
 
 ## The Python function type, `python.function.v1`
@@ -186,7 +186,7 @@ print([name for name in stored.column_names if name.startswith("__pf_var_")])
 # ['__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash']
 ```
 
-## The pipeline columns, `pdb_v3`
+## The pipeline columns, `pdb_v2`
 
 A function node's pipeline table stores the input tags and source-info tokens,
 the input and output hashes, the referenced result record ID, and bookkeeping
@@ -244,7 +244,7 @@ ids: `__pipeline_instance_id` and `__pipeline_record_id` are columns of the
 pipeline table itself, read from the database by the table's path:
 
 ```python
-pipeline_path = next(p for p in types_store.list_sources() if p[-1] == "pdb_v3")
+pipeline_path = next(p for p in types_store.list_sources() if p[-1] == "pdb_v2")
 pipeline_rows = types_store.get_all_records(pipeline_path)
 print([name for name in pipeline_rows.column_names if name.startswith("__pipeline_")])
 # ['__pipeline_instance_id', '__pipeline_record_id', '__pipeline_run_id']
@@ -253,10 +253,10 @@ print([name for name in joined.column_names if name.startswith("__pipeline_")])
 # ['__pipeline_run_id']
 ```
 
-Orcapod reports and preserves earlier pipeline tables at `pdb_v1` or `pdb_v2`.
-Run the job to write its `pdb_v3` entries. Ordinary functions can reuse their
-`rdb_v1` results. A function that takes the invocation context refuses earlier
-pipeline tables rather than risk repeating an external action.
+Pipeline tables written by a release candidate before the three ids are at the
+layout `pdb_v1`. Orcapod reports and preserves them. A pre-release `pdb_v2`
+table with the older `_source_<column>` input-token names raises
+`StoredTableSchemaError` and must be rebuilt with the current version.
 
 ## Where it is declared, and how a released declaration is kept
 

@@ -145,7 +145,7 @@ def _pipeline_record_order(
 
 
 def _pipeline_meta_schema() -> pa.Schema:
-    """The bookkeeping columns of a function node's pipeline record (``pdb_v3``).
+    """The bookkeeping columns of a function node's pipeline record (``pdb_v2``).
 
     The record holds the tags, system tags and input source-info columns, then
     these. The instance id is the plain column a run looks a row up by, and the
@@ -1591,7 +1591,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         since the last run are found before anything is delivered (ITL-1408). Other
         nodes read their current tables the first time only.
 
-        A pipeline table at another layout than this version's (``pdb_v3``) was written
+        A pipeline table at another layout than this version's (``pdb_v2``) was written
         by another version of Orcapod: its rows are not read as results and are left
         unchanged, and their number is reported (ITL-944). Such tables are looked for
         at this node's own path and, because the hashes in a path can differ between
@@ -3384,6 +3384,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         path = self._versioned_pipeline_path
         existing = database.get_table_schema(path)
         if existing is not None:
+            self._check_pipeline_source_columns(database, path, existing)
             self._check_pipeline_write_schema(database, path, existing)
         # The type of each token column the table holds, for
         # ``_require_one_type_per_token_column``.
@@ -3393,6 +3394,25 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if field.name.startswith(constants.INPUT_SOURCE_PREFIX)
         }
         self._pipeline_preflight_checked = True
+
+    def _check_pipeline_source_columns(
+        self,
+        database: ArrowDatabaseProtocol,
+        path: tuple[str, ...],
+        schema: pa.Schema,
+    ) -> None:
+        """Refuse pre-rename input tokens stored at the same layout path."""
+        old_columns = [
+            name for name in schema.names if name.startswith(constants.SOURCE_PREFIX)
+        ]
+        if old_columns:
+            raise StoredTableSchemaError(
+                f"Incompatible input source-info columns in the "
+                f"{describe_database_table(database, path)}: {old_columns}. "
+                f"Expected {constants.INPUT_SOURCE_PREFIX}<column>. "
+                "Rebuild the pipeline table with the current version of Orcapod.",
+                node_label=self.label,
+            )
 
     def _check_pipeline_write_schema(
         self,
@@ -3605,6 +3625,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         context_key = self._stored_data_context_key
         entries = self._pipeline_database.get_all_records(self._versioned_pipeline_path)
         if entries is not None:
+            self._check_pipeline_source_columns(
+                self._pipeline_database, self._versioned_pipeline_path, entries.schema
+            )
             entries = keep_rows_of_data_context(entries, context_key)
             if self._table_scope == "pipeline_hash":
                 own_hash = self.content_hash().to_prefixed_digest()
@@ -3690,6 +3713,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         if taginfo is None:
             return None
+
+        self._check_pipeline_source_columns(
+            self._pipeline_database, self._versioned_pipeline_path, taginfo.schema
+        )
 
         # Rows written under another data context are not this node's current
         # entries: they stay in the table untouched (ITL-944). Result rows are
