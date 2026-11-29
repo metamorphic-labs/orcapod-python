@@ -16,6 +16,12 @@ directly:
 | [`PipelineJob`](pipeline.md) | A pipeline bound to sources and a database; the object you run |
 | [`side_effect_pod`, `sink_pod`, `tap_pod`](function-pods.md) | Decorators for functions run for their side effects |
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 The table lists the public modules alongside the top-level `orcapod` namespace.
 Other modules support Orcapod internally or are covered in the concept pages.
 
