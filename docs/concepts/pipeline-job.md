@@ -223,10 +223,13 @@ recreated at the same path that happens to have the same version number: a handl
 had loaded the old table keeps reading it (ITL-1413). Open a new database object after
 replacing a table.
 
-A function that takes the invocation context (`ctx_arg`) performs an external action, and
-its result table records which inputs it was performed for. Jobs that share a result
-database share that record too: a job performs the action only for inputs no job sharing
-the database has performed it for.
+A function that takes the invocation context (`ctx_arg`) can perform an external action.
+Rows with equal input data reuse a stored result even when their tags differ. In an async
+run, overlapping rows at one node give the first call time to store its result before
+checking for it again. Jobs that share a result database share stored results. A row can
+call the function again if the result was discarded or deleted. To perform an action for
+each row, use a
+[`SideEffectPod`](function-pods.md#side-effects-in-a-job-delivered-by-a-run-never-by-a-read).
 
 ### Result commit ordering
 
