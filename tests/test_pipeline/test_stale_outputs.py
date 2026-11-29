@@ -431,14 +431,42 @@ def test_cached_head_after_rebind_discards_warm_view(run_async: bool) -> None:
     cached = CachedSource(stored, InMemoryArrowDatabase())
     assert cached.as_table()["value"].to_pylist() == [12]
     assert cached.head().table["value"].to_pylist() == [12]
+    held = cached._cached_stream
+    bindings = cached._source_bindings
+    active_path = cached._active_cache_path
+    assert held is not None
+    assert active_path is not None
 
     job.bind(sources={"input": b})
     _run(job, run_async)
     _ = stored.last_modified
 
     assert cached.head().table["value"].to_pylist() == []
+    assert cached._cached_stream is held
+    assert cached._source_bindings is bindings
+    assert cached._active_cache_path == active_path
+    assert active_path not in cached._previous_cache_paths
     assert cached.as_table()["value"].to_pylist() == [112]
     assert cached.head().table["value"].to_pylist() == [112]
+
+
+def test_cold_cached_head_leaves_an_unused_fixed_path_available() -> None:
+    _, job, _, b, _, _ = _job(as_function=True)
+    job.run()
+    origin = job.nodes["step"]
+    assert isinstance(origin, FunctionJobNode)
+    database = InMemoryArrowDatabase()
+    cached = CachedSource(origin.as_source(), database, cache_path=("fixed",))
+
+    assert cached.head().table.num_rows == 0
+    assert not database.table_exists(cached.cache_path)
+
+    job.bind(sources={"input": b})
+    job.run()
+    assert cached.as_table()["value"].to_pylist() == [112]
+    stored = database.get_all_records(cached.cache_path)
+    assert stored is not None
+    assert stored["value"].to_pylist() == [112]
 
 
 @pytest.mark.parametrize("load_only", [False, True])

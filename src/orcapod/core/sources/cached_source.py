@@ -547,9 +547,9 @@ class CachedSource(RootSource):
         """Store an accepted delivery, or serve it live when the path is retired."""
         path = self._cache_path_for_io()
         if path is not None:
-            self._account_for_stale_tables()
             # Refuse the entire delivery before writing if it changes a held row (ITL-1396).
             self._require_no_changed_rows(live_with_hash)
+            self._account_for_stale_tables()
         # When the cache wrote these rows: one time for the whole write, appended
         # after the record hashes like the data context, so in no hash. A row the
         # cache already holds is skipped below and keeps its first time.
@@ -898,6 +898,7 @@ class CachedSource(RootSource):
         conflicts_only: bool = False,
         check_source_ids: bool = False,
         check_system_tags: bool = False,
+        preview: bool = False,
     ) -> pa.Table | None:
         """Read the latest cache snapshot and check the current context for conflicts.
 
@@ -906,10 +907,20 @@ class CachedSource(RootSource):
         the fields it validates, filtering by data context inside the read.
         A delivery also checks the stored schema and all system-tag fields.
         """
-        self._refresh_source_bindings()
-        path = self._cache_path_for_io()
-        if path is None:
-            return None
+        if preview:
+            # A preview does not claim the path for the current binding. In
+            # particular an empty fixed path must remain usable after a rebind.
+            path = self.cache_path
+            if path in self._previous_cache_paths or (
+                path == self._active_cache_path
+                and bindings_changed(self._source_bindings)
+            ):
+                return None
+        else:
+            self._refresh_source_bindings()
+            path = self._cache_path_for_io()
+            if path is None:
+                return None
         self._cache_database.refresh_table(path)
         if conflicts_only:
             schema = self._cache_database.get_table_schema(path)
@@ -1167,7 +1178,10 @@ class CachedSource(RootSource):
         Overrides ``StreamBase.is_stale`` because CachedSource is a RootSource
         (no upstreams/producer) yet still depends on the wrapped ``_source``.
         """
-        own_time = self.last_modified
+        return self._source_is_newer_than(self.last_modified)
+
+    def _source_is_newer_than(self, own_time: datetime | None) -> bool:
+        """Compare freshness against a captured cache modification time."""
         if own_time is None:
             return True
         src_time = self._source.last_modified
@@ -1176,18 +1190,21 @@ class CachedSource(RootSource):
     def _ensure_stream(self) -> ArrowTableStream:
         """Build the merged stream on first access, or rebuild if source is stale."""
         self._refresh_source_bindings()
-        if self._cached_stream is not None and self.is_stale:
-            self._cached_stream = None
-        if self._cached_stream is None:
-            if _CHECKING_CACHE_FRESHNESS.get():
-                # A consuming read can ingest and use the database's actual readback.
-                raise _CacheReadRequiresIngestion
-            bindings = self._source_bindings
-            stream = self._build_merged_stream()
-            require_current_bindings(bindings)
-            self._cached_stream = stream
-            self._update_modified_time()
-        return self._cached_stream
+        if (
+            self._cached_stream is not None
+            and not self.is_stale
+            and (stream := self._cached_stream) is not None
+        ):
+            return stream
+        if _CHECKING_CACHE_FRESHNESS.get():
+            # A consuming read can ingest and use the database's actual readback.
+            raise _CacheReadRequiresIngestion
+        bindings = self._source_bindings
+        stream = self._build_merged_stream()
+        require_current_bindings(bindings)
+        self._cached_stream = stream
+        self._update_modified_time()
+        return stream
 
     def clear_cache(self) -> None:
         """Discard in-memory cached stream (forces rebuild on next access)."""
@@ -1242,15 +1259,17 @@ class CachedSource(RootSource):
                 record id (ITL-1396).
         """
         check_head_size(n)
-        # is_stale can discard the cached stream while refreshing its binding.
+        # Check the producing binding without refreshing it or discarding held rows.
+        bindings = self._source_bindings
         if (
-            self._cached_stream is not None
-            and not self.is_stale
-            and (stream := self._cached_stream) is not None
+            (stream := self._cached_stream) is not None
+            and not bindings_changed(bindings)
+            and not self._source_is_newer_than(super().last_modified)
+            and not bindings_changed(bindings)
         ):
             return head_of(stream.head(n, columns=columns, all_info=all_info), self)
         # No row is read, but a cache that a full read refuses is refused here too.
-        _ = self._read_cache_table(conflicts_only=True)
+        _ = self._read_cache_table(conflicts_only=True, preview=True)
         wrapped = head_of(
             self._source.head(0, columns=columns, all_info=all_info), self
         )

@@ -18,6 +18,7 @@ import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
@@ -272,6 +273,99 @@ def test_a_changed_value_is_refused_in_the_job_that_cached_it(
     # It stays refused: a later read does not present the cache as if nothing changed.
     with pytest.raises(CachedSourceChangedRowError):
         _ = source.as_table()
+
+
+def test_unchanged_cache_io_matches_main_except_conflict_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "readings.csv"
+    _write(path, ROWS)
+    db = InMemoryArrowDatabase()
+    methods = (
+        "get_all_records",
+        "get_records_with_column_value",
+        "get_table_schema",
+        "refresh_table",
+        "add_records",
+        "flush",
+    )
+    spies = {name: Mock(wraps=getattr(db, name)) for name in methods}
+    for name, spy in spies.items():
+        monkeypatch.setattr(db, name, spy)
+
+    def assert_calls(
+        *,
+        full: int = 0,
+        projected: int = 0,
+        schema: int = 0,
+        refresh: int = 0,
+        writes: int = 0,
+    ) -> None:
+        assert tuple(spies[name].call_count for name in methods) == (
+            full,
+            projected,
+            schema,
+            refresh,
+            writes,
+            writes,
+        )
+        for spy in spies.values():
+            spy.reset_mock()
+
+    source = _cached(path, db)
+    assert _presented(source) == ROWS
+    # Main makes the same full reads and writes. Validation also checks schema
+    # and refreshes the handle, including before the first append.
+    assert_calls(full=2, schema=2, refresh=3, writes=1)
+    assert not source.check_for_new_data()
+    assert_calls()
+    assert _presented(source) == ROWS
+    assert_calls()
+
+    reopened = _cached(path, db)
+    assert reopened.head().table.num_rows == 0
+    # Main's preview skips storage. The projection checks for stored conflicts.
+    assert_calls(projected=1, schema=1, refresh=1)
+    assert not reopened.check_for_new_data()
+    # Conflict validation is projected here. Main makes one full read.
+    assert_calls(projected=1, schema=1, refresh=1)
+    assert _presented(reopened) == ROWS
+    # Main makes the same write and full readback. Validate before the append.
+    assert_calls(full=1, projected=1, schema=3, refresh=2, writes=1)
+
+
+def test_warm_refusal_preserves_the_held_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "readings.csv"
+    _write(path, ROWS)
+    db = InMemoryArrowDatabase()
+    wrapped = _csv(path)
+    source = CachedSource(wrapped, cache_database=db)
+    assert _presented(source) == ROWS
+    before = _stored_cache(source, db)
+    stream = source._cached_stream
+    bindings = source._source_bindings
+    modified = source.last_modified
+    seen = source._source_seen
+    assert stream is not None
+
+    _write(path, _changed(ROWS, ("s1", 1)))
+    assert wrapped.check_for_new_data()
+
+    def unexpected_write(*args: object, **kwargs: object) -> None:
+        pytest.fail("A changed-row refusal must occur before add_records or flush")
+
+    monkeypatch.setattr(type(db), "add_records", unexpected_write)
+    monkeypatch.setattr(type(db), "flush", unexpected_write)
+    with pytest.raises(CachedSourceChangedRowError, match='"session":1'):
+        _ = source.as_table()
+
+    assert _stored_cache(source, db).equals(before, check_metadata=True)
+    assert source._source_bindings is bindings
+    assert source.last_modified == modified
+    assert source._source_seen == seen
+    assert source._cached_stream is stream
 
 
 @pytest.mark.parametrize("arrangement", list(ARRANGEMENTS))
