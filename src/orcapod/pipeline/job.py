@@ -7,13 +7,12 @@ import enum
 import logging
 import sys
 import uuid
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
-from typing_extensions import override
 
 import orcapod
 from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
@@ -26,8 +25,8 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.databases._pending_commits import PendingCommit
-from orcapod.databases.utils import as_table_committing, sql_table_identifier
+from orcapod.databases._pending_commits import observe_queue
+from orcapod.databases.utils import as_table_committing
 from orcapod.errors import (
     InconsistentSourceError,
     OrcapodDatabaseError,
@@ -115,88 +114,11 @@ def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
     )
 
 
-class _QueueProbe(PendingCommit):
-    """Capture the queue that registers a dependency through a forwarding view."""
-
-    queue: PendingCommits | None = None
-
-    @override
-    def add_dependent(self, queue: PendingCommits, key: str, record_id: bytes) -> None:
-        """Identify the queue without retaining any dependent records."""
-        self.queue = queue
-
-
-def _shared_queue(database: WriteDatabase) -> object | None:
-    """Identify scoped views by their actual pending queue."""
-    backend = _backend(database)
-    queue = getattr(backend, "_pending_commits", None)
-    if queue is not None or not database.stores_records:
-        return queue
-
-    # A protocol wrapper can forward guards without exposing its backend. Use a
-    # fresh table and id with no insert, so exiting the guard removes it.
-    probe = _QueueProbe()
-    nonce = uuid.uuid4()
-    try:
-        with database.guard_record((f"queue_probe_{nonce.hex}",), nonce.bytes, probe):
-            return probe.queue
-    except (ValueError, OrcapodDatabaseError, NotImplementedError):
-        return None
-    except Exception:
-        # Queue identity is optional. A forwarding connector can raise a driver
-        # error while resolving the schema, even when this job needs no writes.
-        logger.debug("Could not identify the database's pending queue", exc_info=True)
-        return None
-
-
-def _record_store_schema(database: WriteDatabase, path: tuple[str, ...]) -> str | None:
-    """Capture the schema used by a connector's pending record key."""
-    backend = _backend(database)
-    if isinstance(backend, orcapod.databases.ConnectorArrowDatabase):
-        key = backend._get_record_key(path)  # pyright: ignore[reportPrivateUsage]
-        return backend._schema_from_record_key(key)  # pyright: ignore[reportPrivateUsage]
-    return None
-
-
-def _all_records_durable(
-    database: WriteDatabase,
-    path: tuple[str, ...],
-    ids: Collection[bytes],
-    schema: str | None,
-) -> bool:
-    """Check committed IDs separately from buffered retries and duplicate upserts."""
-    backend = _backend(database)
-    unique_ids = set(ids)
-    if isinstance(backend, orcapod.databases.DeltaTableDatabase):
-        return unique_ids.issubset(backend._stored_ids(path))  # pyright: ignore[reportPrivateUsage]
-    if isinstance(backend, orcapod.databases.InMemoryArrowDatabase):
-        key = backend._get_record_key(path)  # pyright: ignore[reportPrivateUsage]
-        return unique_ids.issubset(backend._committed_id_index(key))  # pyright: ignore[reportPrivateUsage]
-    if isinstance(backend, orcapod.databases.ConnectorArrowDatabase):
-        full_path = backend.base_path + path
-        name = backend._path_to_table_name(full_path)  # pyright: ignore[reportPrivateUsage]
-        table = backend._find_committed_table(  # pyright: ignore[reportPrivateUsage]
-            name, full_path, schema=schema
-        )
-        if table is None:
-            return False
-        schema, name = table
-        column = backend.RECORD_ID_COLUMN
-        connector = backend._connector  # pyright: ignore[reportPrivateUsage]
-        query = f'SELECT "{column}" FROM {sql_table_identifier(name, schema)}'
-        if isinstance(connector, orcapod.databases.PostgreSQLConnector):
-            batches = connector.iter_batches(
-                f'{query} WHERE "{column}" = ANY(%s)', (list(unique_ids),)
-            )
-        else:
-            # The generic connector protocol does not require SQL predicates.
-            batches = connector.iter_batches(query)
-        for batch in batches:
-            unique_ids.difference_update(cast("list[bytes]", batch[column].to_pylist()))
-            if not unique_ids:
-                return True
-        return False
-    return False
+def _shared_queue(database: WriteDatabase) -> PendingCommits | None:
+    """Identify an owned view's queue through its forwarded path property."""
+    with observe_queue() as queues:
+        _ = database.base_path
+    return queues[0] if len(queues) == 1 else None
 
 
 class _Unchanged(enum.Enum):
@@ -1737,10 +1659,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = plan_run(exec_dag, load_only=load_only)
         writes = DatabaseWrites(
-            (pipeline_db, result_db, *self._node_database_views, self._database),
+            (pipeline_db, result_db, *self._node_database_views, self._database)
+            if plan.to_run and not load_only
+            else (),
             shared_queue=_shared_queue,
-            all_durable=_all_records_durable,
-            store_schema=_record_store_schema,
             supports_enrollment=_supports_attachment_enrollment,
             retry_log_queues={
                 queue

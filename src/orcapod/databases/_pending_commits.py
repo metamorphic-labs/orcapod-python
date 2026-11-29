@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 import pyarrow as pa
 
@@ -62,6 +63,10 @@ class PendingCommits:
     def schema_check(self, key: str) -> Callable[[pa.Schema], None] | None:
         """Get the check for a batch being committed."""
         return self._schema_checks.get(key)
+
+    def has_pending(self, key: str, ids: set[bytes]) -> bool:
+        """Return whether any of the given IDs are still queued."""
+        return not ids.isdisjoint(self._ids.get(key, ()))
 
     def attempt(self, key: str) -> PendingCommit:
         """Get the attempt shared by all rows currently pending for a table."""
@@ -153,3 +158,60 @@ class PendingCommits:
             for record_id in batch[self._record_id_column].to_pylist()
         ]
         return batch.filter(pa.array(mask, type=pa.bool_()))
+
+
+_queue_lookup: ContextVar[list[PendingCommits] | None] = ContextVar(
+    "_queue_lookup", default=None
+)
+VerifyIDs = Callable[[set[bytes]], bool]
+RecordObserver = Callable[
+    [str, set[bytes], set[bytes], Set[bytes], VerifyIDs | None], None
+]
+
+_record_observer: ContextVar[RecordObserver | None] = ContextVar(
+    "_record_observer", default=None
+)
+
+
+@contextmanager
+def observe_queue() -> Iterator[list[PendingCommits]]:
+    """Identify a forwarding view's native queue during a path lookup."""
+    queues: list[PendingCommits] = []
+    token = _queue_lookup.set(queues)
+    try:
+        yield queues
+    finally:
+        _queue_lookup.reset(token)
+
+
+def report_queue(queue: PendingCommits) -> None:
+    """Report the native queue to a caller observing a view's path."""
+    queues = _queue_lookup.get()
+    if queues is not None:
+        queues.append(queue)
+
+
+@contextmanager
+def observe_records(
+    observer: RecordObserver,
+) -> Iterator[None]:
+    """Observe the IDs resolved by an existing write or completion lookup."""
+    token = _record_observer.set(observer)
+    try:
+        yield
+    finally:
+        _record_observer.reset(token)
+
+
+def report_records(
+    key: str,
+    *,
+    added: set[bytes],
+    duplicates: set[bytes],
+    durable: Set[bytes] = frozenset(),
+    verify: VerifyIDs | None = None,
+) -> None:
+    """Report accepted and duplicate IDs using the operation's resolved table key."""
+    observer = _record_observer.get()
+    if observer is not None:
+        observer(key, added, duplicates, durable, verify)

@@ -544,7 +544,6 @@ class ResultCache:
             with track_database_write(
                 self._result_database,
                 path,
-                (result_id,),
                 function=True,
             ):
                 self._result_database.add_record(

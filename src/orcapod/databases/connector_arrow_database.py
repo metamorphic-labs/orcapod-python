@@ -21,13 +21,19 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
+from functools import partial
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.databases._pending_commits import PendingCommit, PendingCommits
+from orcapod.databases._pending_commits import (
+    PendingCommit,
+    PendingCommits,
+    report_queue,
+    report_records,
+)
 from orcapod.databases._sql_store import (
     SQLStoreConnector,
     require_store_table_owner,
@@ -607,10 +613,13 @@ class ConnectorArrowDatabase:
 
         record_key = self._get_record_key(record_path)
         pending_owner_key: tuple[str, str] | None = None
+        committed_table = None
         if self._sql_store is not None:
             schema = self._schema_from_record_key(record_key)
             assert schema is not None
-            _ = self._find_committed_table(table_name, full_path, schema=schema)
+            committed_table = self._find_committed_table(
+                table_name, full_path, schema=schema
+            )
             pending_owner_key = (schema, table_name)
             queued = self._pending_table_owners.get(pending_owner_key)
             if queued is not None and queued[0] != record_key:
@@ -646,6 +655,9 @@ class ConnectorArrowDatabase:
                 )
                 records = records.filter(mask)
             if records.num_rows == 0:
+                self._report_stored_record_outcome(
+                    record_key, committed_table, added=set(), duplicates=input_ids
+                )
                 return
             # Mark this pending slot so flush() uses skip_existing=True.
             self._pending_skip_existing[record_key] = True
@@ -671,8 +683,13 @@ class ConnectorArrowDatabase:
             self._pending_batches[record_key] = pa.concat_tables(
                 [existing_pending, records]
             )
-        self._pending_record_ids[record_key].update(
-            cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
+        added = set(cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist()))
+        self._pending_record_ids[record_key].update(added)
+        self._report_stored_record_outcome(
+            record_key,
+            committed_table,
+            added=added,
+            duplicates=input_ids - added,
         )
 
         if flush:
@@ -806,6 +823,7 @@ class ConnectorArrowDatabase:
     @property
     def base_path(self) -> tuple[str, ...]:
         """The current relative root of this database view (always () for root instances)."""
+        report_queue(self._pending_commits)
         return self._path_prefix
 
     def at(self, *path_components: str) -> "ConnectorArrowDatabase":
@@ -1000,6 +1018,36 @@ class ConnectorArrowDatabase:
                 schema=schema,
             )
 
+    def _report_stored_record_outcome(
+        self,
+        record_key: str,
+        committed_table: tuple[str | None, str] | None,
+        *,
+        added: set[bytes],
+        duplicates: set[bytes],
+    ) -> None:
+        """Use the already verified relation for optional committed-ID checks."""
+        lookup = getattr(self._connector, "_read_record_ids", None)
+        if self._sql_store is None and lookup is not None:
+            # Connectors without an ID predicate must never scan for enrollment.
+            full_path = self._record_path_from_key(record_key)
+            committed_table = (None, self._path_to_table_name(full_path))
+        verify = (
+            partial(self._all_ids_committed, lookup, committed_table)
+            if lookup is not None and committed_table is not None
+            else None
+        )
+        report_records(record_key, added=added, duplicates=duplicates, verify=verify)
+
+    @staticmethod
+    def _all_ids_committed(
+        lookup: Callable[[tuple[str | None, str], set[bytes]], set[bytes]],
+        table: tuple[str | None, str],
+        ids: set[bytes],
+    ) -> bool:
+        """Require every ID while fetching at most one key per requested record."""
+        return ids <= lookup(table, ids)
+
     # ── Read methods ──────────────────────────────────────────────────────────
 
     def get_record_by_id(
@@ -1020,11 +1068,15 @@ class ConnectorArrowDatabase:
             pending = self._pending_batches[record_key]
             filtered = pending.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
             if filtered.num_rows > 0:
+                table = None
                 if self._sql_store is not None:
                     full_path = self._path_prefix + record_path
-                    _ = self._find_committed_table(
+                    table = self._find_committed_table(
                         self._path_to_table_name(full_path), full_path, schema=schema
                     )
+                self._report_stored_record_outcome(
+                    record_key, table, added=set(), duplicates={record_id}
+                )
                 return self._handle_record_id_column(filtered, record_id_column)
 
         # Check committed
@@ -1034,6 +1086,13 @@ class ConnectorArrowDatabase:
         filtered = committed.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
         if filtered.num_rows == 0:
             return None
+        # This lookup already read the row from committed storage.
+        report_records(
+            record_key,
+            added=set(),
+            duplicates={record_id},
+            durable={record_id},
+        )
         return self._handle_record_id_column(filtered, record_id_column)
 
     def get_all_records(

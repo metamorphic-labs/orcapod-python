@@ -466,6 +466,25 @@ class SQLiteConnector:
 
     # ── Read ──────────────────────────────────────────────────────────────────
 
+    def _read_record_ids(
+        self, table: tuple[str | None, str], ids: set[bytes]
+    ) -> set[bytes]:
+        """Read only the requested primary keys from a verified store table."""
+        schema, name = table
+        target = sql_table_identifier(name, schema)
+        keys = tuple(ids)
+        found: set[bytes] = set()
+        with self._lock:
+            conn = self._require_open()
+            if conn.in_transaction:
+                return found  # This connection could see an uncommitted row.
+            for index in range(0, len(keys), 500):
+                chunk = keys[index : index + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                query = f'SELECT "__record_id" FROM {target} WHERE "__record_id" IN ({placeholders})'
+                found.update(cast(bytes, row[0]) for row in conn.execute(query, chunk))
+        return found
+
     def iter_batches(
         self,
         query: str,

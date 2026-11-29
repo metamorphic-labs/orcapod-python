@@ -1574,7 +1574,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # it names the generation of hashing that produced them and is not hashed.
         path = self._stored_table_path
         try:
-            with track_database_write(pipeline_database, path, record_hashes):
+            with track_database_write(pipeline_database, path):
                 pipeline_database.add_records(
                     path,
                     with_data_context(

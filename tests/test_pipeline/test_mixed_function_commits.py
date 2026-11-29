@@ -64,6 +64,16 @@ class CommitConnector(MockDBConnector):
         super().upsert_records(table_name, records, id_column, skip_existing)
         self.upserts[table_name].append(records.num_rows)
 
+    def _read_record_ids(
+        self, table: tuple[str | None, str], ids: set[bytes]
+    ) -> set[bytes]:
+        """Find requested committed IDs in the connector test double."""
+        _, name = table
+        records = self._tables.get(name)
+        if records is None:
+            return set()
+        return ids.intersection(cast("list[bytes]", records["__record_id"].to_pylist()))
+
 
 def make_job(
     pipeline: ArrowDatabaseProtocol,

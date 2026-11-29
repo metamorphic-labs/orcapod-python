@@ -657,22 +657,17 @@ def test_postgresql_attachment_durability_probe(
     """Check only requested durable IDs, and tolerate a transient probe failure."""
     attached = ConnectorArrowDatabase(connector)
     job = _attachment_job(attached)
-    queries: list[str] = []
-    returned_ids: list[bytes] = []
-    read = connector.iter_batches
+    requested_ids: list[set[bytes]] = []
+    returned_ids: set[bytes] = set()
+    read = connector._read_record_ids  # pyright: ignore[reportPrivateUsage]
 
-    def observe_read(
-        query: str, params: Any = None, batch_size: int = 1000
-    ) -> Iterator[pa.RecordBatch]:
-        if not query.startswith('SELECT "__record_id"'):
-            yield from read(query, params, batch_size)
-            return
-        queries.append(query)
+    def observe_read(table: tuple[str | None, str], ids: set[bytes]) -> set[bytes]:
+        requested_ids.append(ids)
         if scenario == "read_error" and retries:
             raise psycopg.OperationalError("temporary connector read failure")
-        for batch in read(query, params, batch_size):
-            returned_ids.extend(cast("list[bytes]", batch[0].to_pylist()))
-            yield batch
+        found = read(table, ids)
+        returned_ids.update(found)
+        return found
 
     def fail_flush() -> None:
         raise OSError("temporary attachment flush failure")
@@ -682,7 +677,7 @@ def test_postgresql_attachment_durability_probe(
             raise RuntimeError("observer failed")
 
     retries = False
-    monkeypatch.setattr(connector, "iter_batches", observe_read)
+    monkeypatch.setattr(connector, "_read_record_ids", observe_read)
     with monkeypatch.context() as patch:
         patch.setattr(attached, "flush", fail_flush)
         with pytest.raises(OrcapodDatabaseWriteError) as first_error:
@@ -703,8 +698,8 @@ def test_postgresql_attachment_durability_probe(
     retries = True
     with pytest.raises(RuntimeError, match="observer failed"):
         _ = job.run(observer=FailRun())
-    assert queries and all(" WHERE " in query for query in queries)
-    assert returned_ids == ([receipt_id] if scenario == "durable" else [])
+    assert requested_ids == [{receipt_id}]
+    assert returned_ids == ({receipt_id} if scenario == "durable" else set())
     assert not other.table_exists(("pending",))
     committed = other.get_all_records(path)
     assert committed is not None and committed.num_rows == 2

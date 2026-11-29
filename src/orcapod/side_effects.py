@@ -39,7 +39,7 @@ from orcapod.core.streams.view import (
 )
 from orcapod.core.provisional_pods import warn_provisional_pod
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
-from orcapod.core.database_writes import note_completion_hit, track_database_write
+from orcapod.core.database_writes import track_completion_lookup, track_database_write
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -462,13 +462,13 @@ def _execute_side_effect_row(
         and table_path is not None
     ):
         try:
-            prior = pipeline_database.get_record_by_id(table_path, entry_id)
+            with track_completion_lookup(pipeline_database, table_path):
+                prior = pipeline_database.get_record_by_id(table_path, entry_id)
         except OrcapodDatabaseError as exc:
             # A failed lookup fails the run like a failed write: name pod and row.
             exc.add_context(node_label=pod_name, tag=tag.as_dict())
             raise
         if prior is not None:
-            note_completion_hit(pipeline_database, table_path, entry_id)
             return (tag, data)  # already completed — re-emit without re-delivery
 
     # 3. Build InvocationContext (invocation_hash derived lazily via format_id()).
@@ -566,9 +566,7 @@ def _write_invocation_row(
         schema=_invocation_log_schema(),
     )
     try:
-        with track_database_write(
-            pipeline_database, table_path, (entry_id,), receipt=True
-        ):
+        with track_database_write(pipeline_database, table_path, receipt=True):
             pipeline_database.add_record(
                 table_path,
                 entry_id,
