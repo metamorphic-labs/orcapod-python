@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 
 _NOOP_LOGGER = NoOpLogger()
 _ASYNC_ATTRIBUTION_NOTE = (
-    "Computed and from-store counts reflect this run. Equal inputs may arrive in a "
-    "different order or be computed concurrently."
+    "Computed and from-store counts reflect this run. Scheduling can affect which "
+    "node computes a shared result."
 )
 
 
@@ -75,9 +75,9 @@ class RunSummary:
     for a node with failed rows, the first error and how to see its full traceback. The job
     also keeps it as ``job.last_run``.
 
-    Counts attribute work to the nodes that actually did it. In an async run, whichever
-    equal inputs arrive before a result is available may compute it. Later inputs can
-    reuse it, so the attribution and counts can vary with scheduling.
+    Counts attribute work to the nodes that actually did it. Rows within one node
+    can reuse stored results for equal inputs. In an async run, scheduling can affect
+    which nodes compute or reuse a result from a shared result table.
 
     Attributes:
         job_name: The job's name.

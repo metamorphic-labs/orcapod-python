@@ -2181,8 +2181,8 @@ EXPECTED_MARKS = {
 
 def _run_after_a1(database: Any, mode: str) -> PipelineJob:
     """A first run stores a1's scores; the job over every trial then runs in ``mode``,
-    so a2 trial 1 (a1 trial 1's input) reuses a stored result on either orchestrator
-    (the async one runs equal inputs of one run concurrently: both compute)."""
+    so a2 trial 1 (a1 trial 1's input) reuses an earlier run's result on either
+    orchestrator."""
     _ = _trials_job(database, TRIALS[:2]).run()
     job = _trials_job(database)
     run(job, mode)
@@ -2198,9 +2198,8 @@ def test_marks_of_equal_inputs_in_one_async_run_follow_their_records() -> None:
     """In one async run, a1 trial 1 and a2 trial 1 have equal inputs. Which of them
     computes and which reuses follows arrival order (ITL-1437), so it is not asserted.
     What is guaranteed: each row's mark is what its own stored record says
-    (FunctionRun.computed_here), at least one of them computed (both may: async
-    execution can record the two copies separately, ITL-1433), and a trace of several
-    rows merges their marks per node."""
+    (FunctionRun.computed_here), one computed and the other reused, and a trace of
+    several rows merges their marks per node."""
     job = _trials_job(InMemoryArrowDatabase())
     run(job, "async")
     scores = job.nodes["scores"]
@@ -2226,7 +2225,7 @@ def test_marks_of_equal_inputs_in_one_async_run_follow_their_records() -> None:
         assert run_.computed_here is stored[(animal, 1)]
         assert dict(trace.highlight().marks) == {"scores": mark({stored[(animal, 1)]})}
         runs[animal] = run_
-    assert True in {runs["a1"].computed_here, runs["a2"].computed_here}
+    assert {runs["a1"].computed_here, runs["a2"].computed_here} == {True, False}
     # The union over both rows merges their marks.
     both = scores.trace({"trial": 1}, "score")
     assert both.matched == 2
