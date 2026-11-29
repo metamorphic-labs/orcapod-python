@@ -31,6 +31,7 @@ import warnings
 from typing import Any
 
 from orcapod.core import identity_chains
+from orcapod.core.row_ids import ENTRY_ID_COL
 
 RENAMED: dict[str, str] = {
     "semantic_v1": "renamedsemantic_v9",
@@ -54,7 +55,7 @@ digest function and is not renamed."""
 
 _PREFIXED = re.compile(rb"^([a-z][a-z0-9_]*):")
 _IDENTIFIER_METADATA = re.compile(r";([a-f0-9]{2,})")
-_HASH_COLUMNS = ("__input_data_hash", "__node_content_hash")
+_HASH_COLUMNS = ("__input_data_hash", "__node_content_hash", ENTRY_ID_COL)
 
 
 def rename_labels() -> None:
