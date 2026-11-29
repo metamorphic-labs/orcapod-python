@@ -17,7 +17,7 @@ from orcapod.core.sources.polling_source import PollingSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import CursorInvalidatedError
 from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
-from orcapod.types import Cursor, PollingConfig, Schema
+from orcapod.types import ContentHash, Cursor, PollingConfig, Schema
 
 
 # ===========================================================================
@@ -1821,3 +1821,288 @@ class TestPollingSourceTagOrder:
             self._source(tags, ["a", "b", "c"]).content_hash()
             != self._source(tags, ["c", "b", "a"]).content_hash()
         )
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_polling_chain_reads_do_not_call_user_code(
+    monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    """Source identity can reuse the legacy memo but cannot run the implementation."""
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.sources import CachedSource
+
+    impl = FakeDynamicSource(
+        batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
+    )
+    source = PollingSource(
+        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+    )
+    stream = CachedSource(source, InMemoryArrowDatabase()) if cached else source
+
+    def unexpected_callback(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a new identity read called the polling implementation")
+
+    with monkeypatch.context() as guard:
+        for method in ("identity", "schema", "poll", "fetch"):
+            guard.setattr(impl, method, unexpected_callback)
+        assert stream.name_chain() and stream.node_hash()
+        for accessor in (stream.source_chain, stream._chain_content_hash):
+            with pytest.raises(ValueError, match="undefined.*polling.*identity"):
+                _ = accessor()
+
+    expected = stream.content_hash()
+    with monkeypatch.context() as guard:
+        for method in ("identity", "schema", "poll", "fetch"):
+            guard.setattr(impl, method, unexpected_callback)
+        assert stream.source_chain() == expected
+        assert stream._chain_content_hash()
+
+
+def test_join_name_and_node_hashes_use_warm_polling_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cold Join refuses legacy symmetry, but job binding warms the digest."""
+    from orcapod import PipelineJob, SourceNode
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.operators import Join
+    from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.sources import DictSource
+
+    impl = FakeDynamicSource(
+        batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
+    )
+    source = PollingSource(
+        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+    )
+    left = DictSource(
+        [{"id": 1, "v": 10}], tag_columns="id", tag_only_columns=True, source_id="left"
+    )
+    right = DictSource(
+        [{"id": 1, "w": 20}], tag_columns="id", tag_only_columns=True, source_id="right"
+    )
+    direct = Join()(source, right)
+    assert isinstance(direct, StreamProtocol)
+    job = PipelineJob(name="polling_join", database=InMemoryArrowDatabase())
+    with job:
+        _ = Join()(
+            SourceNode.from_stream(left), SourceNode.from_stream(right), label="joined"
+        )
+
+    def unexpected_callback(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a new identity read called the polling implementation")
+
+    with monkeypatch.context() as guard:
+        for method in ("identity", "schema", "poll", "fetch"):
+            guard.setattr(impl, method, unexpected_callback)
+        for accessor in (direct.name_chain, direct.node_hash):
+            with pytest.raises(ValueError, match="undefined.*polling.*identity"):
+                _ = accessor()
+
+    job.bind(sources={"left": source})
+    for method in ("identity", "schema", "poll", "fetch"):
+        monkeypatch.setattr(impl, method, unexpected_callback)
+    assert direct.name_chain() and direct.node_hash()
+    joined = job.nodes["joined"]
+    assert joined.name_chain() and joined.node_hash()
+
+
+@pytest.mark.parametrize(
+    ("nested", "warm_inner"), [(False, False), (True, False), (True, True)]
+)
+def test_cached_polling_chains_reuse_warm_delegate_hash(
+    monkeypatch: pytest.MonkeyPatch, nested: bool, warm_inner: bool
+) -> None:
+    """A new cache can reuse the digest from any warm delegate."""
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.sources import CachedSource
+
+    impl = FakeDynamicSource(
+        batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
+    )
+    source = PollingSource(
+        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+    )
+    database = InMemoryArrowDatabase()
+    cached = CachedSource(source, database)
+    warm_delegate = cached if warm_inner else source
+    expected = warm_delegate.content_hash()
+    if nested:
+        cached = CachedSource(cached, database)
+
+    def unexpected_callback(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a new identity read called the polling implementation")
+
+    for method in ("identity", "schema", "poll", "fetch"):
+        monkeypatch.setattr(impl, method, unexpected_callback)
+    assert cached.source_chain() == expected
+    assert cached._chain_content_hash() == warm_delegate._chain_content_hash()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_derived_polling_chains_reuse_bound_source_digest(
+    monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    """A job slot and a derived source can read a warm polling binding after rebinding."""
+    from orcapod import PipelineJob
+    from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.sources import CachedSource, DerivedSource, DictSource
+
+    database = InMemoryArrowDatabase()
+    initial = DictSource(
+        [{"id": 1, "v": 10}], tag_columns="id", tag_only_columns=True, source_id="input"
+    )
+    job = PipelineJob(name="polling_origin", database=database)
+    with job:
+        _ = initial.select_data_columns(["v"], label="projection")
+    slot = job.nodes["input"]
+    origin = job.nodes["projection"]
+    assert isinstance(slot, SourceJobNode)
+    assert isinstance(origin, OperatorJobNode)
+    derived = origin.as_source(source_id="derived")
+    before = derived.source_chain()
+
+    impl = FakeDynamicSource(
+        batches=[_batch(1, 10)], schema_override=Schema({"id": int, "v": int})
+    )
+    polling = PollingSource(
+        impl, tag_columns="id", source_id="declared", record_id_columns="id"
+    )
+    bound = CachedSource(polling, database) if cached else polling
+    slot.bound_source = bound
+    tagged = DerivedSource(bound, source_id="tagged", tags_as_data={"id": "key_copy"})
+    accessors = (slot.source_chain, slot._chain_content_hash, derived.source_chain)
+
+    # Cache construction and binding can warm the source's content digest.
+    # Clear both memos to exercise the cold read and then the slot-only memo.
+    polling._invalidate_content_hash_cache()  # pyright: ignore[reportPrivateUsage]
+    bound._invalidate_content_hash_cache()  # pyright: ignore[reportPrivateUsage]
+
+    def unexpected_callback(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a new identity read called the polling implementation")
+
+    with monkeypatch.context() as guard:
+        for method in ("identity", "schema", "poll", "fetch"):
+            guard.setattr(impl, method, unexpected_callback)
+        for accessor in accessors:
+            with pytest.raises(ValueError, match="undefined.*polling.*identity"):
+                _ = accessor()
+        assert tagged.source_chain() == tagged.content_hash()
+        assert tagged._chain_content_hash()
+
+    expected_slot = slot.content_hash()
+    expected_derived = derived.content_hash()
+    assert expected_derived != before
+    for method in ("identity", "schema", "poll", "fetch"):
+        monkeypatch.setattr(impl, method, unexpected_callback)
+    assert slot.source_chain() == expected_slot
+    assert slot._chain_content_hash()
+    assert derived.content_hash() == expected_derived
+    assert derived.source_chain() == expected_derived
+    assert derived._chain_content_hash()
+
+
+def test_polling_leaf_chains_are_available_before_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither leaf chain needs a schema or a polling attempt."""
+    source = PollingSource(
+        NoArgSource(), tag_columns=["id"], source_id="pending", record_id_columns=["id"]
+    )
+
+    def unexpected_poll() -> None:
+        pytest.fail("pending identities must not poll for a schema")
+
+    expected = source.content_hash()
+    monkeypatch.setattr(source, "_sync_poll_and_commit", unexpected_poll)
+    assert source.source_chain() == expected
+    name_chain = source.name_chain()
+    node_hash = source.node_hash()
+    assert isinstance(node_hash, ContentHash)
+    source.label = "new label"
+    assert source.name_chain() == name_chain
+    assert source.node_hash() == node_hash
+    with pytest.raises(ValueError, match="requires a schema"):
+        source._chain_content_hash()
+
+
+def test_polling_leaf_chains_stay_stable_when_a_batch_supplies_schema() -> None:
+    """Learning the schema enables content identity while leaf chains stay stable."""
+    source = PollingSource(
+        FakeDynamicSource(batches=[_batch(1, 10)]),
+        tag_columns="id",
+        record_id_columns="id",
+    )
+    _ = source.content_hash()
+    before = source.source_chain(), source.name_chain()
+    pending_hash = source.node_hash()
+    assert isinstance(pending_hash, ContentHash)
+    assert list(source)
+    assert (source.source_chain(), source.name_chain()) == before
+    assert source.node_hash() != pending_hash
+    assert source._chain_content_hash()
+
+
+def test_cached_polling_source_has_node_hash_without_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cache preserves the pending structure term of a polling source."""
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.sources import CachedSource
+
+    source = PollingSource(
+        FakeDynamicSource(batches=[_batch(1, 10)]),
+        tag_columns="id",
+        source_id="pending",
+        record_id_columns="id",
+    )
+    cached = CachedSource(source, InMemoryArrowDatabase())
+    expected = cached.content_hash()
+    assert source.content_hash() == expected
+    with monkeypatch.context() as guard:
+
+        def unexpected_fetch() -> None:
+            pytest.fail("pending identities must not fetch for a schema")
+
+        guard.setattr(source, "_sync_poll_and_commit", unexpected_fetch)
+        assert cached.source_chain() == source.source_chain()
+        assert cached.name_chain() == source.name_chain()
+        pending = cached.node_hash()
+        assert pending == source.node_hash()
+        with pytest.raises(ValueError, match="requires a schema"):
+            _ = cached._chain_content_hash()
+    assert list(source)
+    assert cached.node_hash() == source.node_hash() != pending
+    assert cached._chain_content_hash() == source._chain_content_hash()
+
+
+def test_batch_identities_do_not_fetch_pending_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A downstream identity cannot infer a schema by polling its input."""
+    from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.operators import Batch
+
+    impl = FakeDynamicSource(batches=[_batch(1, 10)])
+    source = PollingSource(
+        impl, tag_columns="id", source_id="pending", record_id_columns="id"
+    )
+    result = Batch(2)(source)
+    assert isinstance(result, StreamProtocol)
+
+    def unexpected_fetch() -> None:
+        pytest.fail("pending identities must not fetch for a schema")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(source, "_sync_poll_and_commit", unexpected_fetch)
+        guard.setattr(impl, "identity", unexpected_fetch)
+        name = result.name_chain()
+    _ = source.content_hash()
+    with monkeypatch.context() as guard:
+        guard.setattr(source, "_sync_poll_and_commit", unexpected_fetch)
+        for accessor in (result.node_hash, result._chain_content_hash):
+            with pytest.raises(ValueError, match="undefined.*requires a schema"):
+                _ = accessor()
+    assert list(source)
+    assert result.name_chain() == name
+    assert result.node_hash() and result._chain_content_hash()

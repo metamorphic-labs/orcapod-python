@@ -1,3 +1,5 @@
+from typing import cast
+
 from .add_tags import AddTags
 from .batch import Batch
 from .column_selection import (
@@ -47,3 +49,10 @@ __all__ = [
     "TagBy",
     "PROVISIONAL_OPERATORS",
 ]
+
+# Snapshot the library's operator classes independently of the mutable save registry.
+BUILTIN_OPERATOR_TYPES = frozenset(
+    value
+    for name in __all__
+    if isinstance(value := cast(object, globals()[name]), type)
+)
