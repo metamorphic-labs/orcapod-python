@@ -1899,8 +1899,23 @@ class UniversalTypeConverter:
         self._created_type_names.add(base_name)
         return base_name
 
-    def _is_set_of_struct_user_class(self, element: type) -> bool:
-        """Check how a set's element would be stored without registering any types."""
+    def _is_set_of_struct_user_class(
+        self, element: type, set_type: pa.DataType | None
+    ) -> bool:
+        """Recognize a struct-stored user class from the resolved set storage."""
+        from orcapod.logical_types.user_class_identity import class_kind
+
+        if self._logical_type_registry is None or class_kind(element) is None:
+            return False
+
+        if isinstance(set_type, pa.ExtensionType):
+            set_type = set_type.storage_type
+        if isinstance(set_type, (pa.ListType, pa.LargeListType)):
+            return pa.types.is_struct(cast(pa.DataType, set_type.value_type))
+
+        # An explicit Arrow schema can send a wrapped annotation here even when
+        # the converter cannot derive its Arrow type. Keep the existing refusal
+        # for those annotations without resolving a type just for the diagnostic.
         from orcapod.logical_types.dataclass_logical_type_factory import (
             DataclassLogicalTypeFactory,
         )
@@ -1910,12 +1925,8 @@ class UniversalTypeConverter:
         from orcapod.logical_types.structural_logical_type_factory import (
             StructuralLogicalTypeFactory,
         )
-        from orcapod.logical_types.user_class_identity import class_kind
 
         registry = self._logical_type_registry
-        if registry is None or class_kind(element) is None:
-            return False
-
         logical_type = registry._by_python_type.get(element)
         if logical_type is None and not any(
             qualified_name(base) in registry._deferred_by_python_name
@@ -1934,14 +1945,31 @@ class UniversalTypeConverter:
             logical_type.get_arrow_extension_type().storage_type
         )
 
-    def _check_set_write(self, python_type: DataType) -> None:
-        """Refuse a set whose elements are user classes stored as structs."""
+    def _check_set_write(
+        self, python_type: DataType, logical_type: LogicalTypeProtocol | None
+    ) -> None:
+        """Resolve the set's existing storage path and check its element."""
+        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+
+        set_type = None
+        resolution_error = None
+        if isinstance(logical_type, ListLogicalType):
+            set_type = logical_type.get_arrow_extension_type()
+        elif logical_type is None:
+            # This is the type resolution the fallback converter already performs.
+            try:
+                set_type = self.python_type_to_arrow_type(python_type)
+            except ValueError as exc:
+                resolution_error = exc
+
         element = _unwrapped_set_element(python_type)
-        if element is not None and self._is_set_of_struct_user_class(element):
+        if element is not None and self._is_set_of_struct_user_class(element, set_type):
             raise UserClassSetNotStorableError(
                 f"a set of {qualified_name(element)} values cannot be stored in this "
                 f"version; use list[{element.__name__}]."
             )
+        if resolution_error is not None:
+            raise resolution_error
 
     def _create_python_to_arrow_converter(
         self, python_type: DataType
@@ -1949,31 +1977,33 @@ class UniversalTypeConverter:
         """Create a cached conversion function for Python → Arrow values."""
 
         origin = get_origin(python_type)
-        if origin is set:
-            self._check_set_write(python_type)
-
         # Check LogicalTypeRegistry first — extension-type identity takes priority.
         # GenericAlias instances like list[UUID] or set[UUID] may be registered as
         # ListLogicalType entries, so we must not guard this check with isinstance(python_type, type).
-        if self._logical_type_registry is not None:
-            lt = self._logical_type_registry.get_by_python_type(python_type)
-            if lt is not None:
-                _lt = lt
-                _self = self
+        registry = self._logical_type_registry
+        lt = (
+            registry.get_by_python_type(cast(type, python_type))
+            if registry is not None
+            else None
+        )
+        if origin is set:
+            self._check_set_write(python_type, lt)
+        if lt is not None:
+            _lt = lt
+            _self = self
 
-                def convert_logical(value: Any) -> Any:
-                    # A None at a position whose type does not admit one never reaches
-                    # the logical type's encoder, which would store a wrong value (a
-                    # Path stored the string 'None', a list[UUID] an empty list).
-                    if value is None:
-                        raise _none_not_admitted(python_type)
-                    return _lt.python_to_storage(value, _self)
+            def convert_logical(value: Any) -> Any:
+                # A None at a position whose type does not admit one never reaches
+                # the logical type's encoder, which would store a wrong value (a
+                # Path stored the string 'None', a list[UUID] an empty list).
+                if value is None:
+                    raise _none_not_admitted(python_type)
+                return _lt.python_to_storage(value, _self)
 
-                return convert_logical
+            return convert_logical
 
-        # Get the Arrow type for this Python type
-        # TODO: check if this step is necessary
-        _ = self.python_type_to_arrow_type(python_type)
+        if origin is not set:
+            _ = self.python_type_to_arrow_type(python_type)
 
         # Create conversion function based on type
 

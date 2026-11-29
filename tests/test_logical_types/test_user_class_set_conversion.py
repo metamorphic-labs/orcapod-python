@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import typing
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 from textwrap import dedent
 from types import UnionType
@@ -19,7 +21,7 @@ import pyarrow as pa
 import pytest
 from unittest.mock import patch
 
-from typing_extensions import TypeAliasType
+from typing_extensions import TypeAliasType, override
 
 import orcapod as op
 from orcapod.contexts import create_registry, get_default_context
@@ -28,9 +30,13 @@ from orcapod.core.datagrams import Data, Tag
 from orcapod.core.datagrams.datagram import Datagram
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import OutputTypeError, RowFailuresWarning
+from orcapod.logical_types.dataclass_logical_type_factory import (
+    DataclassLogicalTypeFactory,
+)
 from orcapod.logical_types.identifier import version_metadata
-from orcapod.logical_types.protocols import TypeConverterProtocol
+from orcapod.logical_types.protocols import LogicalTypeProtocol, TypeConverterProtocol
 from orcapod.logical_types.registry import (
+    LogicalTypeRegistry,
     make_arrow_extension_type,
     make_polars_extension_type,
 )
@@ -109,9 +115,13 @@ def guard_calls() -> Iterator[list[str]]:
     calls: list[str] = []
     check = UniversalTypeConverter._check_set_write
 
-    def record(converter: UniversalTypeConverter, python_type: DataType) -> None:
+    def record(
+        converter: UniversalTypeConverter,
+        python_type: DataType,
+        logical_type: LogicalTypeProtocol | None,
+    ) -> None:
         calls.append(sys._getframe(1).f_code.co_name)
-        check(converter, python_type)
+        check(converter, python_type, logical_type)
 
     with patch.object(UniversalTypeConverter, "_check_set_write", record):
         yield calls
@@ -175,11 +185,129 @@ def test_a_lazily_registered_scalar_dataclass_is_accepted() -> None:
     context = create_registry().get_context()
     converter = context.type_converter
     assert isinstance(converter, UniversalTypeConverter)
-    converter.register_logical_type_factory(WordFactory(), python_bases=[Word])
+    factory = WordFactory()
+    converter.register_logical_type_factory(factory, python_bases=[Word])
     assert converter.get_logical_type(Word) is None
     rows = [cast("dict[str, DataValue]", {"words": {Word("a"), Word("z")}})]
-    source = DictSource(rows, data_schema={"words": set[Word]}, data_context=context)
-    assert converter.arrow_table_to_python_dicts(source.as_table()) == rows
+    with patch.object(
+        factory, "create_for_python_type", wraps=factory.create_for_python_type
+    ) as create:
+        source = DictSource(
+            rows, data_schema={"words": set[Word]}, data_context=context
+        )
+        assert converter.arrow_table_to_python_dicts(source.as_table()) == rows
+        create.assert_called_once()
+
+
+@typing.final
+class LazyPointType(BaseLogicalType):
+    """A struct encoding supplied by a deferred registration."""
+
+    logical_type_name = "test.itl922.lazy_point"
+    python_type = PlainPoint
+    _storage = pa.struct([pa.field("x", pa.int64())])
+    _metadata = version_metadata(1, "stored")
+    _extension = make_arrow_extension_type(logical_type_name, _storage, _metadata)
+
+    @override
+    def get_arrow_extension_type(self) -> pa.ExtensionType:
+        return cast("Callable[[], pa.ExtensionType]", self._extension)()
+
+    def get_polars_extension_type(self) -> pl.BaseExtension:
+        factory = cast(
+            "Callable[[], pl.BaseExtension]",
+            make_polars_extension_type(
+                self.logical_type_name, self._storage, self._metadata.decode()
+            ),
+        )
+        return factory()
+
+    def python_to_storage(
+        self, value: PlainPoint, converter: TypeConverterProtocol | None = None
+    ) -> dict[str, int]:
+        return {"x": value.x}
+
+    def storage_to_python(
+        self,
+        storage_value: dict[str, int],
+        converter: TypeConverterProtocol | None = None,
+    ) -> PlainPoint:
+        return PlainPoint(storage_value["x"])
+
+
+@pytest.mark.parametrize("registration", ["deferred", "context", "warm"])
+def test_struct_set_write_uses_resolved_deferred_type(
+    registration: str, tmp_path: Path
+) -> None:
+    entry = {
+        "python_type": f"{PlainPoint.__module__}.{PlainPoint.__qualname__}",
+        "extension_name": LazyPointType.logical_type_name,
+        "logical_type": f"{LazyPointType.__module__}.{LazyPointType.__qualname__}",
+        "requires": "pyarrow",
+    }
+    if registration == "context":
+        config = json.loads(
+            files("orcapod.contexts").joinpath("logical_types.json").read_text()
+        )
+        config["logical_type_registry"]["_config"]["deferred_logical_types"].append(
+            entry
+        )
+        path = tmp_path / "logical_types.json"
+        _ = path.write_text(json.dumps(config))
+        converter = (
+            create_registry(logical_types_file=str(path)).get_context().type_converter
+        )
+    else:
+        converter = UniversalTypeConverter(
+            logical_type_registry=LogicalTypeRegistry(deferred_logical_types=[entry])
+        )
+    assert isinstance(converter, UniversalTypeConverter)
+
+    schema = Schema({"points": set[PlainPoint]})
+    schema_converter = UniversalTypeConverter(
+        logical_type_registry=LogicalTypeRegistry(logical_types=[LazyPointType()])
+    )
+    schema_converter.ensure_types_registered_for_schemas(schema)
+    arrow_schema = schema_converter.python_schema_to_arrow_schema(schema)
+
+    with patch.object(
+        LazyPointType, "__init__", autospec=True, return_value=None
+    ) as load:
+        if registration == "warm":
+            converter.ensure_types_registered_for_schemas(schema)
+            load.assert_called_once()
+        else:
+            load.assert_not_called()
+        with guard_calls() as calls:
+            for _ in range(2):
+                with pytest.raises(
+                    UserClassSetNotStorableError,
+                    match=r"Column 'points'.*use list\[PlainPoint\]",
+                ):
+                    _ = converter.python_dicts_to_arrow_table(
+                        [{"points": {PlainPoint(0)}}], schema, arrow_schema
+                    )
+        load.assert_called_once()
+    assert calls == ["_create_python_to_arrow_converter"]
+
+
+def test_a_cold_struct_factory_registered_by_python_base_is_refused() -> None:
+    context = create_registry().get_context()
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    factory = DataclassLogicalTypeFactory()
+    converter.register_logical_type_factory(factory, python_bases=[PlainPoint])
+    assert converter.get_logical_type(PlainPoint) is None
+    with patch.object(
+        factory, "create_for_python_type", wraps=factory.create_for_python_type
+    ) as create:
+        with pytest.raises(
+            UserClassSetNotStorableError, match=r"use list\[PlainPoint\]"
+        ):
+            _ = converter.python_dicts_to_arrow_table(
+                [{"points": {PlainPoint(0)}}], {"points": set[PlainPoint]}
+            )
+        create.assert_called_once()
 
 
 class ModelPoint(pydantic.BaseModel, frozen=True):

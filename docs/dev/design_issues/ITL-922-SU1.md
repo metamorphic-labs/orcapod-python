@@ -9,7 +9,7 @@ The stored order of a set of struct-stored user classes can follow the set's ite
 order, so equal sets can have different stored representations and row hashes.
 
 **Fix:** D47 places the temporary refusal where Orcapod builds the Python-to-Arrow value
-converter for the set. The check inspects the element type without changing its
-annotation or registering a type. The converter caches the decision for subsequent rows.
+converter for the set. The check uses the element storage resolved during the normal
+converter build. The converter caches the decision for subsequent rows.
 The conversion error directs writers to `list[T]`. ITL-1691 tracks the canonical
 storage order.
