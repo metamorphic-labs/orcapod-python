@@ -7,13 +7,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import polars as pl
 import pyarrow as pa
 
-from orcapod.core.sources.base import RootSource
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.stream_builder import SourceStreamBuilder
+from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
+    SourceStreamBuilder,
+    declare_native_custom_system_tags,
     normalize_record_id_columns,
     read_arrow_frame_input,
-    declare_native_custom_system_tags,
     require_custom_system_tags,
     require_custom_system_tags_values,
     require_live_logical_types,
@@ -70,12 +70,13 @@ class DataFrameSource(RootSource):
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
 
-        arrow_input_schema = None
+        input_schema = arrow_input_schema = None
         if (
-            arrow_input := read_arrow_frame_input(
+            arrow_frame := read_arrow_frame_input(
                 data, system_tag_columns=system_tag_columns
             )
         ) is not None:
+            arrow_input, input_schema = arrow_frame
             if schema is None:
                 require_custom_system_tags(arrow_input, system_tag_columns)
             else:
@@ -84,7 +85,6 @@ class DataFrameSource(RootSource):
                     arrow_input, system_tag_columns, schema=schema
                 )
             arrow_input_schema = arrow_input.schema
-            require_live_logical_types(arrow_input_schema)
             # Polars rechunks native tables but preserves chunks on exporter inputs.
             df = cast(
                 pl.DataFrame,
@@ -158,6 +158,7 @@ class DataFrameSource(RootSource):
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
             system_tag_columns=system_tag_columns,
+            input_schema=input_schema if schema is None else None,
         )
 
         self._stream = result.stream

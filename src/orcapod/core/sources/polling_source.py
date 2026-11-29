@@ -16,7 +16,7 @@ import logging
 import threading
 from collections.abc import Collection
 from math import floor
-from typing import Any, ClassVar, Generic, TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
 import polars as pl
 import pyarrow as pa
@@ -25,7 +25,6 @@ from typing_extensions import override
 from orcapod.core.identity_chains import refuse_identity_io
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import hash_source_name
-from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
@@ -34,13 +33,13 @@ from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
     validate_source_table,
 )
-from orcapod.core.streams.view import (
-    ViewStatus,
-    StreamView,
-)
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
+)
+from orcapod.core.streams.view import (
+    StreamView,
+    ViewStatus,
 )
 from orcapod.errors import (
     CursorInvalidatedError,
@@ -48,8 +47,9 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
+from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.system_constants import constants
-from orcapod.types import ContentHash, ColumnConfig, Cursor, PollingConfig, Schema
+from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.utils.schema_utils import (
@@ -59,11 +59,11 @@ from orcapod.utils.schema_utils import (
 )
 
 if TYPE_CHECKING:
-    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from polars._typing import FrameInitTypes
 
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import Schema
 
 T = TypeVar("T")
@@ -905,10 +905,8 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
-        arrow_input = read_arrow_frame_input(data)
-        if arrow_input is not None:
-            require_live_logical_types(arrow_input.schema)
-            data = arrow_input
+        if (arrow_frame := read_arrow_frame_input(data)) is not None:
+            data, _ = arrow_frame
         df = pl.DataFrame(data)
         if len(df.columns) == 0:
             logger.debug(

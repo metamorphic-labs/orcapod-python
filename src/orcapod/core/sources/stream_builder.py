@@ -88,24 +88,44 @@ def require_live_logical_types(
 
 def read_arrow_frame_input(
     data: FrameInitTypes, *, system_tag_columns: Collection[str] = ()
-) -> pa.Table | None:
-    """Read an Arrow frame input, preserving its schema for validation before Polars."""
+) -> tuple[pa.Table, pa.Schema] | None:
+    """Read Arrow frame inputs and validate annotations before Polars can drop them."""
     import pandas as pd
     import polars as pl
 
-    if isinstance(data, (pd.DataFrame, pl.DataFrame, pl.Series)):
+    if isinstance(data, pd.DataFrame):
+        # Arrow-backed dtypes retain nested field metadata. Check them before
+        # Polars reads the frame, while keeping its normal conversion for pandas.
+        require_live_logical_types(
+            pa.schema(
+                pa.field(str(name), dtype.pyarrow_dtype)
+                for name, dtype in data.dtypes.items()
+                if isinstance(dtype, pd.ArrowDtype)
+            )
+        )
         return None
+    if isinstance(data, (pl.DataFrame, pl.Series)):
+        return None
+    input_schema = None
     if isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
-        # The C import can rehydrate known extensions. Check the supplied schema
-        # first, then keep the existing import path and its field metadata handling.
-        require_live_logical_types(data.schema, exclude=system_tag_columns)
+        # C import can rehydrate stored fields or turn live extensions into storage.
+        # The original PyArrow field type is authoritative for native inputs.
+        input_schema = data.schema
+        require_live_logical_types(input_schema, exclude=system_tag_columns)
     # Like Polars, prefer the array export when both are available.
     if hasattr(data, "__arrow_c_array__"):
         batch = pa.record_batch(cast("ArrowArrayExportable", data))
-        return pa.Table.from_batches([batch])
-    if hasattr(data, "__arrow_c_stream__"):
-        return pa.table(cast("ArrowStreamExportable", data))
-    return None
+        table = pa.Table.from_batches([batch])
+    elif hasattr(data, "__arrow_c_stream__"):
+        table = pa.table(cast("ArrowStreamExportable", data))
+    else:
+        return None
+    if input_schema is None:
+        # C exporters describe live and stored extensions the same way. Validate
+        # the imported field types and any annotations that remain on storage.
+        input_schema = table.schema
+        require_live_logical_types(input_schema, exclude=system_tag_columns)
+    return table, input_schema
 
 
 def require_supported_nullable_types(schema: pa.Schema) -> None:
@@ -644,6 +664,7 @@ class SourceStreamBuilder:
         *,
         hash_in_key_order: bool = False,
         from_origin: bool = False,
+        input_schema: pa.Schema | None = None,
     ) -> SourceStreamResult:
         """Run the full enrichment pipeline.
 
@@ -684,6 +705,9 @@ class SourceStreamBuilder:
                 have chosen on purpose. Needs key columns and no ``source_id``.
             from_origin: The table came from an existing Orcapod source or job
                 node, after that origin's own validation and decoding.
+            input_schema: The original Arrow schema when frame conversion can
+                change the representation of a logical field. Used only to
+                determine whether the external input carried stored logical types.
 
         Returns:
             SourceStreamResult with enriched stream and metadata.
@@ -744,7 +768,9 @@ class SourceStreamBuilder:
         table = arrow_utils.drop_system_columns(table)
         require_custom_system_tags(table, system_tag_columns_tuple)
         if not from_origin:
-            require_live_logical_types(raw_schema)
+            require_live_logical_types(
+                raw_schema if input_schema is None else input_schema
+            )
 
         # 2. Validate tag_columns. A table with no columns at all (e.g. a
         # DictSource built from no rows and no schema) gets its own error, since

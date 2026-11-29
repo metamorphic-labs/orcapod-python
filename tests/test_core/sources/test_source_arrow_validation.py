@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import UUID
 
 import deltalake
@@ -17,19 +17,20 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.csv as pa_csv
 import pytest
+from arro3.core import Table as ArroTable
 
 from orcapod import PipelineJob, function_pod
 from orcapod.contexts import get_default_context
 from orcapod.contexts.stored import with_data_context
-from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.row_ids import entry_id, instance_id, record_id
 from orcapod.core.sources import (
     ArrowTableSource,
     CachedSource,
     CSVSource,
-    DBTableSource,
     DataFrameSource,
+    DBTableSource,
     DeltaTableSource,
     DictSource,
     ListSource,
@@ -56,6 +57,9 @@ from orcapod.utils.arrow_utils import (
 )
 from tests.test_core.sources.test_db_table_source import MockDBConnector
 from tests.test_databases import fake_spiral_sdk
+
+if TYPE_CHECKING:
+    from polars._typing import FrameInitTypes
 
 TAGS = ("g", "k")
 SOURCE_KINDS = (
@@ -630,9 +634,7 @@ def test_no_declared_type_for_python_none_still_infers_a_string() -> None:
 class _Poll:
     """Minimal impl for testing schema validation before the first fetch."""
 
-    def __init__(
-        self, schema: pa.Schema | None, batch: pl.DataFrame | pa.Table
-    ) -> None:
+    def __init__(self, schema: pa.Schema | None, batch: FrameInitTypes) -> None:
         self._schema = schema
         self._batch = batch
 
@@ -654,7 +656,7 @@ class _Poll:
 
     async def fetch(
         self, cursor: Cursor[int] | None = None
-    ) -> tuple[Cursor[int], pl.DataFrame | pa.Table]:
+    ) -> tuple[Cursor[int], FrameInitTypes]:
         """Return the prepared batch on the initial fetch."""
         return Cursor(value=0), self._batch
 
@@ -708,6 +710,104 @@ def test_polling_refuses_stored_logical_types(
         build()
     assert "'path'" in str(error.value) and "'other'" in str(error.value)
     assert "orcapod.path" in str(error.value)
+
+
+class _UnregisteredExtension(pa.ExtensionType):
+    """A live PyArrow extension that has never been registered."""
+
+    def __init__(self) -> None:
+        super().__init__(pa.large_string(), "test.source.live")
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b"{}"
+
+    @classmethod
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> _UnregisteredExtension:
+        return cls()
+
+
+def _frame_source(kind: str, data: FrameInitTypes) -> StreamProtocol:
+    """Read a frame through the source constructor or a public poll."""
+    if kind == "dataframe":
+        return DataFrameSource(data, tag_columns=["k"], tag_only_columns=True)
+    poll = PollingSource(
+        _Poll(None, data), ["k"], source_id="poll", record_id_columns="k"
+    )
+    poll.check_for_new_data()
+    return poll
+
+
+@pytest.mark.parametrize("kind", ["dataframe", "polling"])
+@pytest.mark.parametrize("container", ["table", "batch", "reader"])
+def test_frame_sources_accept_live_unregistered_extensions(
+    kind: str, container: str
+) -> None:
+    storage = pa.array(["a", "b"], type=pa.large_string())
+    plain = pa.table({"k": [1, 2], "value": storage})
+    live = plain.set_column(
+        1, "value", pa.ExtensionArray.from_storage(_UnregisteredExtension(), storage)
+    )
+    assert isinstance(live.schema.field("value").type, pa.BaseExtensionType)
+    if container == "table":
+        data = live
+    elif container == "batch":
+        data = live.to_batches()[0]
+    else:
+        data = live.to_reader()
+    actual = _frame_source(kind, data)
+    expected = _frame_source(kind, plain)
+    actual_table = actual.as_table()
+    assert actual_table.equals(expected.as_table())
+    assert actual_table.schema.field("value").metadata == (
+        {
+            b"ARROW:extension:name": b"test.source.live",
+            b"ARROW:extension:metadata": b"{}",
+        }
+        if kind == "dataframe"
+        else None
+    )
+    assert [row["value"] for _, row in actual.iter_data()] == ["a", "b"]
+
+
+@pytest.mark.parametrize("kind", ["dataframe", "polling"])
+def test_frame_sources_refuse_nested_stored_pandas_arrow_fields(kind: str) -> None:
+    child = pa.field(
+        "item",
+        pa.large_string(),
+        metadata={b"ARROW:extension:name": b"test.source.stored"},
+    )
+    nested = pa.array([{"item": "a"}, {"item": "b"}], type=pa.struct([child]))
+    table = pa.table({"k": [1, 2], "value": nested})
+    frame = table.to_pandas(types_mapper=pd.ArrowDtype)
+    with pytest.raises(
+        InputValidationError, match=r"'value'\.'item'.*test\.source\.stored"
+    ):
+        _frame_source(kind, frame)
+
+
+@pytest.mark.parametrize("kind", ["dataframe", "polling"])
+def test_frame_sources_validate_the_arrow_import_of_an_arro3_export(kind: str) -> None:
+    stored = _stored_paths().append_column("k", pa.array([1, 2]))
+    assert not isinstance(stored.schema.field("path").type, pa.BaseExtensionType)
+    exported = ArroTable.from_arrow(stored)
+    assert isinstance(
+        pa.table(exported).schema.field("path").type, pa.BaseExtensionType
+    )
+    assert [row["path"] for _, row in _frame_source(kind, exported).iter_data()] == [
+        Path("a"),
+        Path("c"),
+    ]
+
+    field = stored.schema.field("path").with_metadata(
+        {b"ARROW:extension:name": b"test.source.stored"}
+    )
+    exported = ArroTable.from_arrow(stored.set_column(0, field, stored.column("path")))
+    imported_field = pa.table(exported).schema.field("path")
+    assert imported_field.equals(field, check_metadata=True)
+    with pytest.raises(InputValidationError, match=r"'path'.*test\.source\.stored"):
+        _frame_source(kind, exported)
 
 
 def test_a_raw_arrow_table_stream_preserves_nested_null() -> None:
