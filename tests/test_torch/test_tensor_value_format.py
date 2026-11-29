@@ -67,7 +67,7 @@ def test_table_token_carries_identifier_and_digest() -> None:
     # Non-public helper: this test is about the token the hasher builds for a cell.
     processed = hasher._process_table_columns(table.select(["x"]))  # pyright: ignore[reportPrivateUsage]
     token = processed.column("x")[0].as_py()
-    metadata = b'{"ignore":[],"version":1}'
+    metadata = b'{"ignore":[],"value_hash":"torch_tensor_v1","version":1}'
     assert (
         token
         == b"orcapod.torch.tensor;"
@@ -289,10 +289,10 @@ class LogicalLabeledTensor(BaseLogicalType):
     """Toy logical type for ``LabeledTensor``: stores the raw float32 bytes."""
 
     _arrow_ext_class = make_arrow_extension_type(
-        "test.labeled_tensor", pa.large_binary()
+        "test.labeled_tensor", pa.large_binary(), b'{"value_hash":"stored"}'
     )
     _polars_ext_class = make_polars_extension_type(
-        "test.labeled_tensor", pa.large_binary()
+        "test.labeled_tensor", pa.large_binary(), '{"value_hash":"stored"}'
     )
     logical_type_name: str = "test.labeled_tensor"
     python_type: type = LabeledTensor

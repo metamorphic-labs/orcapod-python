@@ -224,9 +224,8 @@ class StarfixArrowHasher:
         ``ARROW:extension:metadata``) as field metadata, recursively inside lists,
         large lists, fixed-size lists, structs and maps
         (``logical_types.canonical_form.storage_form_schema``), and then hashed. There
-        is no value-handler rewrite and no registry lookup: the identifier pins how
-        the type's values are hashed, so the storage type plus the identifier is
-        enough. ``hash_table`` is a separate procedure (``arrow_v1``): there a
+        is no value-handler rewrite and no registry lookup. The storage type and
+        identifier include the declared value hash even for schemas without rows. ``hash_table`` is a separate procedure (``arrow_v1``): there a
         value-hashed type's cells become their value hashes in a ``large_binary``
         column that keeps the identifier, so ``hash_schema(table.schema)`` is not the
         schema inside ``hash_table(table)``, and nothing may rely on it.

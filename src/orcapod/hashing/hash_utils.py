@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 from upath import UPath
 
-from orcapod.logical_types.identifier import logical_type_identifier
 from orcapod.types import ContentHash, PathLike
 from orcapod.utils.canonical_type_names import stabilize_type_names
 
@@ -45,7 +44,7 @@ def canonical_annotation_str(
     Resolves a type that has a logical type in *type_converter* (e.g.
     ``orcapod.File``) to its logical type identifier text
     (``LogicalTypeIdentifier.text``: the Arrow extension name, ``;``, then the
-    extension metadata in hex, e.g. ``"orcapod.file;7b2276657273696f6e223a317d"``)
+    extension metadata in hex, e.g. ``"orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"``)
     via ``type_converter.get_logical_type_for_python_type()``, which registers a
     class a factory covers (a dataclass, an ``orcapod.dataclass``, a pydantic
     model) that nothing has registered yet. So an annotation gives the same string
@@ -81,6 +80,8 @@ def canonical_annotation_str(
     if type_converter is not None and isinstance(annotation, type):
         lt = type_converter.get_logical_type_for_python_type(annotation)
         if lt is not None:
+            from orcapod.logical_types.identifier import logical_type_identifier
+
             return logical_type_identifier(lt).text
 
     # Union types (PEP 604 X | Y and typing.Union): sort members for order-independence

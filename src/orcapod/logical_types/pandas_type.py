@@ -21,7 +21,9 @@ import pyarrow as pa
 import pyarrow.ipc
 
 from orcapod.hashing.pandas_value_hash import (
+    PANDAS_DATAFRAME_HASH_LABEL,
     PANDAS_DATAFRAME_OPTIONS,
+    PANDAS_SERIES_HASH_LABEL,
     PANDAS_SERIES_OPTIONS,
     PANDAS_UNNAMED_SERIES_COLUMN,
     pandas_attrs_as_stored,
@@ -38,9 +40,9 @@ _SERIES_UNNAMED_SENTINEL = PANDAS_UNNAMED_SERIES_COLUMN
 
 
 _LAYOUT_VERSION = 1
-"""Version of the stored layout and hashing of the types in this module.
+"""Version of the stored layout of the types in this module.
 
-The extension metadata is ``{"ignore":[...],"version":1}``: the version, and the property
+The extension metadata carries the layout version, value hash label and property
 names the data context configures the value hash to ignore (none by default).
 
 Before v0.3 these types were stored under the names ``pandas.dataframe`` and
@@ -101,6 +103,7 @@ class LogicalPandasDataFrame(IgnoreListLogicalType):
     EXTENSION_NAME = "orcapod.pandas.dataframe"
     STORAGE_TYPE = pa.large_binary()
     VERSION = _LAYOUT_VERSION
+    VALUE_HASH = PANDAS_DATAFRAME_HASH_LABEL
     OPTIONS = PANDAS_DATAFRAME_OPTIONS
     python_type: type = pd.DataFrame
 
@@ -172,6 +175,7 @@ class LogicalPandasSeries(IgnoreListLogicalType):
     EXTENSION_NAME = "orcapod.pandas.series"
     STORAGE_TYPE = pa.large_binary()
     VERSION = _LAYOUT_VERSION
+    VALUE_HASH = PANDAS_SERIES_HASH_LABEL
     OPTIONS = PANDAS_SERIES_OPTIONS
     python_type: type = pd.Series
 

@@ -341,7 +341,9 @@ class TestFunctionSignatureExtractorWithRegistry:
         def fn(f: op.File) -> str: ...
 
         info = extractor.extract_function_info(fn)
-        assert _annotations(info) == {"f": "orcapod.file;7b2276657273696f6e223a317d"}
+        assert _annotations(info) == {
+            "f": "orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
+        }
 
     def test_generic_param_annotation_canonical(self, extractor):
         """list[op.File] in a parameter is canonicalized."""
@@ -350,7 +352,7 @@ class TestFunctionSignatureExtractorWithRegistry:
 
         info = extractor.extract_function_info(fn)
         assert _annotations(info) == {
-            "files": "list[orcapod.file;7b2276657273696f6e223a317d]"
+            "files": "list[orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d]"
         }
 
     def test_union_return_annotation_is_raw_union(self, extractor):
@@ -439,7 +441,7 @@ class TestFunctionSignatureExtractorWithRegistry:
         info_return = extractor.extract_function_info(fn_return)
 
         assert _annotations(info_param) == {
-            "f": "orcapod.file;7b2276657273696f6e223a317d"
+            "f": "orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
         }
         assert info_return["returns"] is op.File
 
@@ -471,7 +473,9 @@ class TestFunctionSignatureExtractorWithRegistry:
         def fn(p: Path) -> str: ...
 
         info = extractor.extract_function_info(fn)
-        assert _annotations(info) == {"p": "orcapod.path;7b2276657273696f6e223a317d"}
+        assert _annotations(info) == {
+            "p": "orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d"
+        }
 
     def test_uuid_param_annotation_is_canonical_string(self, extractor):
         """uuid.UUID in a param annotation is canonicalized to 'orcapod.uuid'.
@@ -483,7 +487,9 @@ class TestFunctionSignatureExtractorWithRegistry:
         def fn(u: uuid.UUID) -> str: ...
 
         info = extractor.extract_function_info(fn)
-        assert _annotations(info) == {"u": "orcapod.uuid;7b2276657273696f6e223a317d"}
+        assert _annotations(info) == {
+            "u": "orcapod.uuid;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d"
+        }
 
     def test_union_with_path_canonical(self, extractor):
         """str | Path union param: Path is canonicalized to 'orcapod.path'.
@@ -498,7 +504,7 @@ class TestFunctionSignatureExtractorWithRegistry:
 
         info = extractor.extract_function_info(fn)
         assert _annotations(info) == {
-            "x": "orcapod.path;7b2276657273696f6e223a317d | str"
+            "x": "orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d | str"
         }
 
     def test_path_return_annotation_type_object_hashes_to_canonical(self, extractor):
@@ -527,6 +533,7 @@ class TestFunctionSignatureExtractorWithRegistry:
         handler = TypeObjectHandler(type_converter=tc)
         hasher = get_default_context().semantic_hasher
         serialized = handler.handle(info["returns"], hasher)
-        assert serialized == "type:orcapod.path;7b2276657273696f6e223a317d", (
-            f"Expected the identifier text of orcapod.path, got {serialized!r}"
-        )
+        assert (
+            serialized
+            == "type:orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d"
+        ), f"Expected the identifier text of orcapod.path, got {serialized!r}"

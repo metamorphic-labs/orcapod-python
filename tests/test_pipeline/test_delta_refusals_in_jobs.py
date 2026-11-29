@@ -119,7 +119,7 @@ def test_a_function_with_output_keys_differing_in_case_stops(
 def test_annotated_list_reaches_delta_operator_log(
     tmp_path: Path, use_async: bool, registered: bool
 ) -> None:
-    """A tagged Arrow source carries annotated storage to the logging operator."""
+    """A raw Arrow stream carries annotated storage to the logging operator."""
     from orcapod.contexts import get_default_context
 
     path_type: Any = get_default_context().type_converter.python_type_to_arrow_type(
@@ -138,17 +138,22 @@ def test_annotated_list_reaches_delta_operator_log(
         type=pa.large_list(item),
     )
     source = ArrowTableSource(
-        pa.table({"k": [1, 2], "x": [10, 20], "extra": extra}),
+        pa.table({"k": [1, 2], "x": [10, 20]}),
         tag_columns=["k"],
         tag_only_columns=True,
         record_id_columns=["k"],
         source_id="input",
         infer_nullable=True,
     )
+    table = source.as_table(columns={"source": True, "system_tags": True})
+    stream = ArrowTableStream(
+        table.append_column(pa.field("extra", extra.type, nullable=False), extra),
+        tag_columns=["k"],
+    )
     database = DeltaTableDatabase(tmp_path)
     job = PipelineJob(name="itl1372", database=database)
     with job:
-        source.map_data({"x": "z"}, label="renamed")
+        stream.map_data({"x": "z"}, label="renamed")
     job.nodes_by_label["renamed"].attach_databases(database, cache_mode=CacheMode.LOG)
     with pytest.raises(OrcapodDatabaseWriteError) as error:
         _run(job, use_async)
@@ -209,12 +214,14 @@ def test_delta_refuses_nested_logical_storage_in_function_output(
                 pa.large_string(),
                 metadata={
                     b"ARROW:extension:name": b"itl1372.nested-leaf",
-                    b"ARROW:extension:metadata": b"{}",
+                    b"ARROW:extension:metadata": b'{"value_hash":"stored"}',
                 },
             )
         ]
     )
-    arrow_extension: Any = make_arrow_extension_type(label, storage, b"{}")
+    arrow_extension: Any = make_arrow_extension_type(
+        label, storage, b'{"value_hash":"stored"}'
+    )
     polars_extension: Any = make_polars_extension_type(
         label, pa.struct([("leaf", pa.large_string())])
     )

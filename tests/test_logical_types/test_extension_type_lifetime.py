@@ -1470,7 +1470,7 @@ def test_a_type_outlives_every_python_reference(kind: str) -> None:
     else:
         # The family is made apart from the process-wide one, so it can be dropped.
         family = _ExtensionFamily(
-            "test.lifetime.family", pa.large_string(), 1, frozenset({"label"})
+            "test.lifetime.family", pa.large_string(), 1, frozenset({"label"}), "stored"
         )
         extension = family.arrow_type(("label",))
         del family

@@ -466,7 +466,9 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
             # A value type with an ignore list (ITL-981): the cell is hashed under
             # the list of its own column, read from the column's extension
             # metadata, never under the list the data context configures.
-            _, ignore = parse_ignore_metadata(extension_type.__arrow_ext_serialize__())
+            _, ignore, _ = parse_ignore_metadata(
+                extension_type.__arrow_ext_serialize__()
+            )
             content_hash = handler.hash_ignoring(python_obj, ignore)
         else:
             content_hash = self._python_hasher.hash_object(python_obj)

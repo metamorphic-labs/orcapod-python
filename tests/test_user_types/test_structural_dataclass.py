@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
 from pathlib import Path
 from typing import Any
 
@@ -215,6 +216,14 @@ class OrdinaryPair:
 def test_default_name_is_the_class_name() -> None:
     """Without ``name=`` the type is named by the class name, not the module path."""
     assert _extension_name(_source(Plain(1))).split("@")[0] == "Plain"
+
+
+def test_structural_type_declares_stored_value_hash() -> None:
+    """A structural class declares stored alongside its identity record."""
+    extension = _source(Plain(1)).as_table().schema.field("p").type
+    metadata = json.loads(extension.__arrow_ext_serialize__())
+    assert set(metadata) == {"category", "identity", "value_hash"}
+    assert metadata["value_hash"] == "stored"
 
 
 def test_same_name_and_fields_is_one_type() -> None:

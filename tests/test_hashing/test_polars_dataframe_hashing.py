@@ -663,7 +663,8 @@ class TestIgnorableProperties:
         lenient_type = lenient.type_converter.python_type_to_arrow_type(pl.DataFrame)
         assert isinstance(lenient_type, pa.ExtensionType)
         assert arrow_type_identifier(lenient_type) == LogicalTypeIdentifier(
-            name, b'{"ignore":["column_order"],"version":1}'
+            name,
+            b'{"ignore":["column_order"],"value_hash":"polars_dataframe_v1","version":1}',
         )
 
 
@@ -671,19 +672,19 @@ class TestLogicalTypeIdentifier:
     """The identifier is the extension name plus the ignore list and version (ITL-981)."""
 
     @pytest.mark.parametrize(
-        ("python_type", "name"),
+        ("python_type", "name", "label"),
         [
-            (pl.DataFrame, "orcapod.polars.dataframe"),
-            (pl.Series, "orcapod.polars.series"),
+            (pl.DataFrame, "orcapod.polars.dataframe", "polars_dataframe_v1"),
+            (pl.Series, "orcapod.polars.series", "polars_series_v1"),
         ],
     )
-    def test_identifier(self, python_type: type, name: str) -> None:
+    def test_identifier(self, python_type: type, name: str, label: str) -> None:
         """Each Polars Arrow type is identified by its name, ignore list and version."""
         converter = get_default_context().type_converter
         arrow_type = converter.python_type_to_arrow_type(python_type)
         assert isinstance(arrow_type, pa.ExtensionType)
         assert arrow_type_identifier(arrow_type) == LogicalTypeIdentifier(
-            name, b'{"ignore":[],"version":1}'
+            name, b'{"ignore":[],"value_hash":"%s","version":1}' % label.encode()
         )
 
     @pytest.mark.parametrize(
@@ -694,7 +695,12 @@ class TestLogicalTypeIdentifier:
     ) -> None:
         """The Polars extension type carries the ignore list and version as metadata."""
         polars_ext = logical_type.get_polars_extension_type()
-        assert polars_ext.ext_metadata() == '{"ignore":[],"version":1}'
+        assert (
+            polars_ext.ext_metadata()
+            == logical_type.get_arrow_extension_type()
+            .__arrow_ext_serialize__()
+            .decode()
+        )
 
     @pytest.mark.parametrize("rows", [0, 2], ids=["zero_rows", "all_null"])
     def test_column_without_values_hashes_as_its_type(self, rows: int) -> None:
