@@ -50,6 +50,7 @@ ROWS: list[Row] = [("s1", 1, 1.0, 10), ("s1", 2, 2.0, 20), ("s2", 1, 3.0, 30)]
 
 
 def test_cached_source_freshness_refuses_a_circular_proxy() -> None:
+    """Cache reads and freshness refuse cycles and recover after rebinding."""
     # Bound the whole probe so an infinite freshness traversal fails the test.
     script = textwrap.dedent("""\
         import pyarrow as pa
@@ -114,10 +115,12 @@ def summarize(value: float, count: int) -> tuple[float, int]:
 
 @pytest.fixture(autouse=True)
 def _reset() -> None:
+    """Clear the recorded pod calls before each test."""
     CALLS.clear()
 
 
 def _write(path: Path, rows: list[Row], arrangement: str = "as_declared") -> None:
+    """Write the CSV in the chosen field order and advance its modification time."""
     previous = path.stat() if path.exists() else None
     names = ARRANGEMENTS[arrangement]["file"]
     lines = [",".join(names)]
@@ -294,22 +297,32 @@ def test_several_changed_keys_are_named_up_to_five_with_their_count(
     assert _cache_rows(second, cache) == before
 
 
-@pytest.mark.parametrize("column", ["site", "count"], ids=["plain-tag", "data"])
-def test_a_changed_tag_only_or_data_only_cell_is_a_changed_row(column: str) -> None:
-    """Changing a plain non-key tag or a data cell preserves the key and is refused."""
+@pytest.mark.parametrize(
+    ("column", "tag_only_columns"),
+    [("site", True), ("count", True), ("site", False)],
+    ids=["plain-tag", "data", "data-tag"],
+)
+def test_a_changed_non_key_cell_is_a_changed_row(
+    column: str, tag_only_columns: bool
+) -> None:
+    """Changing a non-key tag, data cell or data tag is refused before writing."""
     cache = InMemoryArrowDatabase()
 
     def cached(site: str, count: int) -> CachedSource:
+        """Build a delivery with the same generated record key."""
         return ArrowTableSource(
             pa.table({"id": [1], "site": [site], "value": [2.0], "count": [count]}),
             record_id_columns="id",
             tag_columns="site",
-            tag_only_columns=True,
+            tag_only_columns=tag_only_columns,
             source_id="readings",
         ).cached(cache)
 
     first = cached("west", 20)
     assert first.as_table().num_rows == 1
+    tags, data = first.keys()
+    assert "site" in tags
+    assert ("site" in data) is not tag_only_columns
     before = _stored_cache(first, cache)
     changed = cached("east", 20) if column == "site" else cached("west", 21)
     with pytest.raises(CachedSourceChangedRowError):
@@ -694,9 +707,11 @@ def test_a_source_adapter_can_cache_custom_provenance_without_a_generated_id(
 
     class CustomProvenanceSource:
         def __getattr__(self, name: str) -> Any:
+            """Delegate source attributes to the wrapped source."""
             return getattr(source, name)
 
         def as_table(self, **kwargs: Any) -> pa.Table:
+            """Return the source table with just the custom provenance pair."""
             rows = source.as_table(**kwargs)
             return rows.drop(
                 [
@@ -750,9 +765,11 @@ def test_a_transparent_adapter_preserves_the_generated_cache_id(
 
     class TransparentSource:
         def __init__(self, delegate: ArrowTableSource) -> None:
+            """Wrap the source for public-interface delegation."""
             self.delegate = delegate
 
         def __getattr__(self, name: str) -> Any:
+            """Delegate only public source attributes."""
             if name.startswith("_"):
                 raise AttributeError(name)
             return getattr(self.delegate, name)
@@ -980,11 +997,13 @@ def test_a_refused_keyed_derivation_leaves_its_origin_cache_unchanged() -> None:
 
 @function_pod(output_keys=("total", "extra"))
 def _with_extra(value: int | None) -> tuple[int, int | None]:
+    """Return the total with an additional nullable output column."""
     return value or 0, 42
 
 
 @function_pod(output_keys="total")
 def _without_extra(value: int | None) -> int:
+    """Return just the total."""
     return value or 0
 
 

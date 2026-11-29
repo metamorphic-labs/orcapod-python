@@ -46,14 +46,33 @@ from orcapod.databases import ConnectorArrowDatabase
 # ---------------------------------------------------------------------------
 
 
-def test_append_preview_accepts_connector_readback_nullability() -> None:
-    """A connector can read a stored column back as non-nullable."""
+def test_append_preview_refuses_extra_connector_columns() -> None:
+    """A connector preview refuses extra columns just like a real append."""
     database = ConnectorArrowDatabase(MockDBConnector())
-    incoming = pa.table({"value": [2]})
+    path = ("records",)
+    database.add_record(path, b"first", pa.table({"value": [1]}))
+    database.flush()
+    stored = database.get_all_records(path)
+    assert stored is not None
+    incoming = pa.table({"value": [2], "extra": [3]})
+    with pytest.raises(ValueError, match="Schema"):
+        database.add_record(path, b"second", incoming)
+        database.flush()
+    with pytest.raises(ValueError, match="Schema"):
+        _ = database.preview_appended_rows(stored, incoming)
+
+
+def test_append_preview_accepts_connector_readback_nullability() -> None:
+    """A preview aligns columns by name and accepts connector nullability."""
+    database = ConnectorArrowDatabase(MockDBConnector())
+    incoming = pa.table({"other": [4], "value": [2]})
     stored = pa.table(
-        {"value": [1]}, schema=pa.schema([pa.field("value", pa.int64(), False)])
+        {"value": [1], "other": [3]},
+        schema=pa.schema(
+            [pa.field("value", pa.int64(), False), pa.field("other", pa.int64())]
+        ),
     )
-    expected = pa.table({"value": [1, 2]})
+    expected = pa.table({"value": [1, 2], "other": [3, 4]})
     assert database.preview_appended_rows(stored, incoming).equals(expected)
 
 

@@ -582,11 +582,21 @@ def test_a_warm_delta_reader_refuses_conflicts_committed_by_another_handle(
 
 
 @pytest.mark.parametrize(
-    "operation", ["head", "notebook", "cold-freshness", "warm-freshness"]
+    "operation",
+    [
+        "head",
+        "notebook",
+        "cold-freshness",
+        "warm-freshness",
+        "redelivery",
+        "append",
+        "refusal",
+    ],
 )
 def test_delta_cache_validation_skips_payload_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
+    """Conflict checks avoid reading payloads needed only for full cache reads."""
     from orcapod.databases import delta_lake_databases
 
     db = DeltaTableDatabase(tmp_path)
@@ -617,6 +627,19 @@ def test_delta_cache_validation_skips_payload_columns(
     if operation == "warm-freshness":
         assert not source.check_for_new_data()
         assert scans == []
+        return
+    if operation in ("redelivery", "append", "refusal"):
+        if operation == "refusal":
+            source = CachedSource(_source(_changed(ROWS, ("s1", 2))), cache_database=db)
+            with pytest.raises(CachedSourceChangedRowError):
+                _ = source.as_table()
+            full_reads = 1
+        else:
+            delivery = [*ROWS, ("s3", 1, 4.0, 40)] if operation == "append" else ROWS
+            source = CachedSource(_source(delivery), cache_database=db)
+            assert source.as_table().num_rows == len(delivery)
+            full_reads = 2
+        assert sum("value" in scan for scan in scans) == full_reads
         return
     if operation == "cold-freshness":
         assert not source.check_for_new_data()

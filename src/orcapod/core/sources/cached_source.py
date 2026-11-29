@@ -626,10 +626,9 @@ class CachedSource(RootSource):
             InputValidationError: If a delivered custom tag reuses the cache's
                 generated record-id column.
         """
-        records = self._read_cache_table()
+        records = self._read_cache_table(conflicts_only=True, check_system_tags=True)
         if records is None:
             return
-        records = keep_rows_of_data_context(records, self.data_context_key)
         id_column = getattr(self._source, "_generated_record_id_column", None)
         if id_column is not None and id_column not in live_with_hash.column_names:
             return
@@ -886,13 +885,18 @@ class CachedSource(RootSource):
         return True
 
     def _read_cache_table(
-        self, *, conflicts_only: bool = False, check_source_ids: bool = False
+        self,
+        *,
+        conflicts_only: bool = False,
+        check_source_ids: bool = False,
+        check_system_tags: bool = False,
     ) -> pa.Table | None:
         """Read the latest cache snapshot and check the current context for conflicts.
 
         The full read returns physical rows so callers can also account for other
-        data contexts. A head or a freshness check projects only the fields it
-        validates, filtering by data context inside the read.
+        data contexts. A head, freshness check or delivery check projects only
+        the fields it validates, filtering by data context inside the read.
+        A delivery also checks the stored schema and all system-tag fields.
         """
         self._cache_database.refresh_table(self.cache_path)
         if conflicts_only:
@@ -902,7 +906,14 @@ class CachedSource(RootSource):
             self._require_recorded_at(schema)
             id_column = self._stored_record_id_column(schema)
             columns = [id_column] if id_column is not None else []
-            if check_source_ids:
+            if check_system_tags:
+                require_supported_nullable_types(schema)
+                columns = [
+                    name
+                    for name in schema.names
+                    if name.startswith(constants.SYSTEM_TAG_PREFIX)
+                ]
+            elif check_source_ids:
                 columns.extend(
                     name
                     for name in schema.names

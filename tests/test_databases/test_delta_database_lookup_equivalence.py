@@ -155,6 +155,31 @@ def test_projected_lookup_matches_full_schema_with_pending_rows(
     _assert_same(actual, expected.select([selected, "rid"]))
 
 
+@pytest.mark.parametrize("columns", [("maybe", "score"), ("score", "maybe")])
+@pytest.mark.parametrize(
+    "predicates",
+    [(("key", b"key-3"), ("group", "match")), (("group", "match"), ("key", b"key-3"))],
+)
+def test_projected_lookup_preserves_column_order_and_matches_both_predicates(
+    tmp_path: Path, columns: tuple[str, str], predicates: tuple[tuple[str, Any], ...]
+) -> None:
+    """Both predicate orders match the same committed and pending rows."""
+    db = DeltaTableDatabase(tmp_path)
+    db.add_record(PATH, b"committed", _row(3, "match", 10))
+    db.add_record(PATH, b"wrong-group", _row(3, "other", 11))
+    db.flush()
+    db.add_record(PATH, b"pending", _row(10, "match", 20))
+    db.add_record(PATH, b"wrong-key", _row(4, "match", 21))
+
+    expected = _expected(db, dict(predicates))
+    assert expected is not None
+    assert set(expected["rid"].to_pylist()) == {b"committed", b"pending"}
+    actual = db.get_records_with_column_value(
+        PATH, predicates, record_id_column="rid", columns=columns
+    )
+    _assert_same(actual, expected.select([*columns, "rid"]))
+
+
 @pytest.mark.parametrize("kind", ["scalar", "list", "struct", "extension"])
 def test_projected_pending_only_match_has_the_flushed_schema(
     tmp_path: Path, kind: str

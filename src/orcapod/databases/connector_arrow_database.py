@@ -161,7 +161,15 @@ class ConnectorArrowDatabase:
 
         This store keeps a table's columns as they are: ``incoming`` holds every
         stored column, taken by name.
+
+        Raises:
+            ValueError: If the incoming column names differ from the stored names.
         """
+        if set(incoming.column_names) != set(stored.column_names):
+            raise ValueError(
+                "Schema mismatch in connector append preview. "
+                "Schema evolution is not supported."
+            )
         return pa.concat_tables(_alike([stored, incoming.select(stored.column_names)]))
 
     def __init__(
