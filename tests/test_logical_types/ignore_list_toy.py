@@ -18,6 +18,7 @@ from orcapod.logical_types.ignore_list import IgnoreListHandler, IgnoreListLogic
 from orcapod.logical_types.protocols import TypeConverterProtocol
 
 EXTENSION_NAME = "orcapod.test.labelled"
+LABELLED_HASH_LABEL = "labelled_v1"
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class LogicalLabelled(IgnoreListLogicalType):
     EXTENSION_NAME = EXTENSION_NAME
     STORAGE_TYPE = pa.large_string()
     VERSION = 1
+    VALUE_HASH = LABELLED_HASH_LABEL
     OPTIONS = frozenset({"label"})
     python_type: type = Labelled
 
@@ -55,7 +57,7 @@ class LabelledHandler(IgnoreListHandler):
     """Hashes the amount and the label; an ignored label is written as empty."""
 
     OPTIONS = frozenset({"label"})
-    HASH_LABEL = "labelled_v1"
+    HASH_LABEL = LABELLED_HASH_LABEL
 
     def digest(self, obj: Any, ignore: frozenset[str]) -> bytes:
         """Return SHA-256 of the amount and the label field."""

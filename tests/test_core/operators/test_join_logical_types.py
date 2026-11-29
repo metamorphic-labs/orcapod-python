@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -54,7 +55,7 @@ class PeriodType(pa.ExtensionType):
     @override
     def __arrow_ext_serialize__(self) -> bytes:
         """Return the frequency bytes."""
-        return self.frequency
+        return b'{"frequency":"%s","value_hash":"stored"}' % self.frequency
 
     @classmethod
     @override
@@ -62,7 +63,7 @@ class PeriodType(pa.ExtensionType):
         cls, storage_type: pa.DataType, serialized: bytes
     ) -> PeriodType:
         """Reconstruct the period with its stored frequency."""
-        return cls(serialized)
+        return cls(json.loads(serialized)["frequency"].encode("ascii"))
 
 
 class Period(int):
@@ -84,7 +85,11 @@ class LogicalPeriod(BaseLogicalType):
         """Return the equivalent Polars type."""
         polars_type = cast(
             "Callable[[], pl.BaseExtension]",
-            make_polars_extension_type(self.logical_type_name, pa.int64(), "D"),
+            make_polars_extension_type(
+                self.logical_type_name,
+                pa.int64(),
+                PeriodType(b"D").__arrow_ext_serialize__().decode("ascii"),
+            ),
         )
         return polars_type()
 

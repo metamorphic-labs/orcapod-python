@@ -139,7 +139,7 @@ class TestCanonicalAnnotationStrings:
         tc = get_default_context().type_converter
         assert (
             canonical_annotation_str(P.Path, tc)
-            == "orcapod.path;7b2276657273696f6e223a317d"
+            == "orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d"
         )
         assert canonical_annotation_str(P.PurePath, tc) == "pathlib.PurePath"
 
@@ -248,7 +248,7 @@ class TestTypeHandlers:
             ),
             (
                 P.Path,
-                "semantic_v1:7f0da67eaf9d048c9d1791fbe223333cfcc8018c66878647c8b7ae8571c72bd3",
+                "semantic_v1:7af1605238083b69c6bd4d18a09cab59a15b43a0ef5830281943cf0d3baff3cf",
             ),
         ],
     )
@@ -305,7 +305,7 @@ class TestFunctionSignatureGolden:
     def test_function_object_hash(self):
         hasher = get_default_context().semantic_hasher
         assert hasher.hash_object(golden_fn).to_string() == (
-            "semantic_v1:a6d4ca792c9f488285974f11622ccd32a725b499deec28650a3300bb352d0f16"
+            "semantic_v1:019dcdaddfd13b04a64556bd15d810c0e428e309fffcc904506805d2230a1715"
         )
 
 
@@ -323,7 +323,7 @@ class TestFunctionPodGolden:
             "function_signature_hash"
         ] == f"{FUNCTION_SIGNATURE_HASH_LABEL}:".encode() + (
             bytes.fromhex(
-                "17505601cf72363bc26298fa318af1aa9af33c73e6936693f6583bc02ceb8cb8"
+                "affbe371b2e20d2798049ba4a8ac6f859bd1506b4723684f63c32319048fa1e6"
             )
         )
 
@@ -341,7 +341,7 @@ class TestFunctionPodGolden:
     def test_uri(self, data_function: PythonDataFunction):
         assert data_function.uri == (
             "golden_pod_fn",
-            "809b59f28984f4c35967225612597bffca25adeda8356c148e45e99a46d3345a",
+            "f8b4773aee53b9e768093352538b897ecf7074ae881cf9ba9122016d013b7b02",
             "v0",
             "python.function.v1",
         )

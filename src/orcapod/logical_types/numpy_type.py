@@ -68,6 +68,7 @@ from numpy.lib import format as npy_format
 
 from orcapod.errors import UnsupportedValueError
 from orcapod.logical_types.array_format import (
+    NDARRAY_HASH_LABEL,
     NDARRAY_EXTENSION_NAME,
     NDARRAY_OPTIONS,
     array_digest_v1,
@@ -650,6 +651,7 @@ class LogicalNumpyArray(IgnoreListLogicalType):
     EXTENSION_NAME = NDARRAY_EXTENSION_NAME
     STORAGE_TYPE = pa.large_binary()
     VERSION = 1
+    VALUE_HASH = NDARRAY_HASH_LABEL
     OPTIONS = NDARRAY_OPTIONS
     python_type: type = np.ndarray
 

@@ -64,6 +64,7 @@ from orcapod.core.sources.provisional import warn_provisional_tags_as_data
 from orcapod.core.sources.stream_builder import (
     require_custom_system_tags,
     require_supported_nullable_types,
+    require_live_logical_types,
     SourceStreamBuilder,
     key_column_type_allowed,
     normalize_record_id_columns,
@@ -946,6 +947,7 @@ class SpiralDBTableSource(RootSource):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
                 require_supported_nullable_types(raw.schema)
+                require_live_logical_types(raw.schema)
                 rows = arrow_utils.drop_system_columns(raw)
                 # Metadata too: field metadata is how a column's logical type is
                 # recorded, and the schema hash was computed at construction.

@@ -17,6 +17,9 @@ from orcapod.logical_types.registry import (
 # ---------------------------------------------------------------------------
 
 
+_STORED_METADATA = b'{"value_hash":"stored"}'
+
+
 def _unique_name() -> str:
     return f"test.apply.{uuid.uuid4().hex[:8]}"
 
@@ -28,7 +31,7 @@ def _make_registry_with_type(
     """Return a registry with one registered extension type and the type instance."""
     import polars as pl
 
-    ExtCls = make_arrow_extension_type(arrow_name, storage)
+    ExtCls = make_arrow_extension_type(arrow_name, storage, _STORED_METADATA)
     ext_type = ExtCls()
     pl_storage = pl.from_arrow(pa.array([], type=storage)).dtype
 
@@ -84,7 +87,7 @@ def _degraded_table_with_metadata(
     field = pa.field("col", storage).with_metadata(
         {
             b"ARROW:extension:name": arrow_name.encode(),
-            b"ARROW:extension:metadata": b"",
+            b"ARROW:extension:metadata": _STORED_METADATA,
         }
     )
     schema = pa.schema([field])
@@ -149,7 +152,7 @@ def test_zero_copy_multiple_chunks():
     field = pa.field("col", pa.large_utf8()).with_metadata(
         {
             b"ARROW:extension:name": name.encode(),
-            b"ARROW:extension:metadata": b"",
+            b"ARROW:extension:metadata": _STORED_METADATA,
         }
     )
     schema = pa.schema([field])
@@ -207,7 +210,7 @@ def test_nested_struct_extension_type():
     inner_field = pa.field("inner", pa.large_utf8()).with_metadata(
         {
             b"ARROW:extension:name": name.encode(),
-            b"ARROW:extension:metadata": b"",
+            b"ARROW:extension:metadata": _STORED_METADATA,
         }
     )
     struct_type = pa.struct([inner_field])
@@ -235,7 +238,7 @@ def test_mixed_columns_only_ext_columns_changed():
     ext_field = pa.field("ext_col", pa.large_utf8()).with_metadata(
         {
             b"ARROW:extension:name": name.encode(),
-            b"ARROW:extension:metadata": b"",
+            b"ARROW:extension:metadata": _STORED_METADATA,
         }
     )
     plain_field = pa.field("plain_col", pa.int32())
@@ -265,7 +268,7 @@ def test_schema_level_metadata_preserved():
     ext_field = pa.field("col", pa.large_utf8()).with_metadata(
         {
             b"ARROW:extension:name": name.encode(),
-            b"ARROW:extension:metadata": b"",
+            b"ARROW:extension:metadata": _STORED_METADATA,
         }
     )
     schema_meta = {b"pandas": b'{"some": "pandas_metadata"}', b"custom": b"value"}
@@ -307,7 +310,7 @@ def test_struct_null_bitmap_preserved():
     inner_field = pa.field("inner", pa.large_utf8()).with_metadata(
         {
             b"ARROW:extension:name": name.encode(),
-            b"ARROW:extension:metadata": b"",
+            b"ARROW:extension:metadata": _STORED_METADATA,
         }
     )
     struct_type = pa.struct([inner_field])
