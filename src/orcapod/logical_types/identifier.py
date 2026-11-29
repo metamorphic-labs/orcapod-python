@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pyarrow as pa
 
     from orcapod.logical_types.protocols import LogicalTypeProtocol
@@ -209,6 +211,20 @@ def require_value_hash_handler(
     else:
         found = f"a column handler with label {label!r}"
     raise ValueHashMismatchError(identifier, declared, found)
+
+
+def require_value_hash_result(
+    identifier: LogicalTypeIdentifier | Callable[[], LogicalTypeIdentifier],
+    declared: str,
+    method: str,
+) -> None:
+    """Check a returned hash label and resolve its diagnostic identifier on failure."""
+    if str.__eq__(declared, method) is not True:
+        raise ValueHashMismatchError(
+            identifier() if callable(identifier) else identifier,
+            declared,
+            f"a handler returning label {method!r}",
+        )
 
 
 def version_metadata(version: int, value_hash: str) -> bytes:

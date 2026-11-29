@@ -10,21 +10,30 @@ from typing import Any
 
 import polars as pl
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 
 import orcapod.contexts as contexts
-from orcapod import File, function_pod
+from orcapod import Directory, File, function_pod
 from orcapod.contexts.core import DataContext
 from orcapod.core.sources import ArrowTableSource, DictSource
 from orcapod.core.sources.stream_builder import SourceStreamBuilder
+from orcapod.core.streams import ArrowTableStream
+from orcapod.hashing.arrow_hashers import ARROW_STRICT_HASH_LABEL
+from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
+from orcapod.hashing.hash_utils import SHA256_ALGORITHM
 from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod.hashing.semantic_hashing.type_handler_registry import (
     PythonTypeHandlerRegistry,
 )
 from orcapod.logical_types import ValueHashMismatchError
 from orcapod.logical_types.base_logical_type import BaseLogicalType
-from orcapod.logical_types.identifier import arrow_type_identifier, version_metadata
+from orcapod.logical_types.identifier import (
+    arrow_type_identifier,
+    declared_value_hash,
+    version_metadata,
+)
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
@@ -40,6 +49,26 @@ from tests.test_logical_types.ignore_list_toy import (
 )
 
 OTHER_LABEL = "other_v1"
+UNEXPECTED_LABEL = "unexpected_v1"
+
+
+class WrongLabelHandler:
+    """Return the correct digest with the wrong label on each handler interface."""
+
+    algorithm = hash_algorithm = SHA256_ALGORITHM
+
+    def __init__(self, correct: ContentHash) -> None:
+        self.HASH_LABEL = correct.method
+        self.result = ContentHash(UNEXPECTED_LABEL, correct.digest)
+
+    def handle(self, obj: object, hasher: object) -> ContentHash:
+        return self.result
+
+    def hash_file(self, path: object) -> ContentHash:
+        return self.result
+
+    def hash_directory(self, path: object, ignore: object = None) -> ContentHash:
+        return self.result
 
 
 @dataclass(frozen=True)
@@ -161,6 +190,139 @@ def _assert_mismatch(
     assert error.declared == declared
     assert found in error.found
     assert error.stored.text in str(error)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["bad-first", "bad-last"])
+@pytest.mark.parametrize("route", ["stream", "async-stream", "pod", "async-pod"])
+@pytest.mark.asyncio
+async def test_file_wrong_returned_label_on_public_rows(
+    context: DataContext, tmp_path: Path, reverse: bool, route: str
+) -> None:
+    path = tmp_path / "sample"
+    path.write_text("sample")
+    value = File(path)
+    hasher = context.semantic_hasher
+    hasher.type_handler_registry.register(
+        File, WrongLabelHandler(hasher.hash_object(value))
+    )
+
+    fields = {"bad": value, "good": 2, "tag": 1}
+    table = context.type_converter.python_dicts_to_arrow_table(
+        [dict(reversed(fields.items())) if reverse else fields]
+    )
+    identifier = table.schema.field("bad").type
+    assert isinstance(identifier, pa.ExtensionType)
+    stream = ArrowTableStream(table, tag_columns=["tag"], data_context=context)
+    source = DictSource(
+        [{"tag": 1, "x": 2}],
+        tag_columns=["tag"],
+        tag_only_columns=True,
+        data_context=context,
+    )
+
+    def bad_first(x: int) -> tuple[File, int]:
+        return value, x
+
+    def bad_last(x: int) -> tuple[int, File]:
+        return x, value
+
+    output = bad_last if reverse else bad_first
+    keys = ("good", "bad") if reverse else ("bad", "good")
+    pod = function_pod(output_keys=keys, data_context=context)(output).pod
+    with pytest.raises(ValueHashMismatchError) as raised:
+        if route == "stream":
+            next(stream.iter_data())[1].content_hash()
+        elif route == "async-stream":
+            async for _, row in stream.async_iter_data():
+                row.content_hash()
+        elif route == "pod":
+            next(pod(source).iter_data())[1].content_hash()
+        else:
+            tag, data = next(source.iter_data())
+            _, row = await pod.async_process_data(tag, data)
+            assert row is not None
+            row.content_hash()
+    _assert_mismatch(
+        raised.value, "bad", identifier, SHA256_ALGORITHM, UNEXPECTED_LABEL
+    )
+
+
+@pytest.fixture(
+    params=[
+        "ndarray",
+        "tensor",
+        "pandas-frame",
+        "pandas-series",
+        "polars-frame",
+        "polars-series",
+        "arrow-table",
+        "arrow-batch",
+        "file",
+        "directory",
+    ]
+)
+def library_value(request: pytest.FixtureRequest, tmp_path: Path) -> Any:
+    """Produce one representative value for each built-in value hash."""
+    kind = request.param
+    if kind == "tensor":
+        return pytest.importorskip("torch").arange(3)
+    if kind in ("file", "directory"):
+        path = tmp_path / "sample"
+        path.write_text("sample")
+        return File(path) if kind == "file" else Directory(tmp_path)
+    return {
+        "ndarray": lambda: np.arange(3),
+        "pandas-frame": lambda: pd.DataFrame({"x": [1]}),
+        "pandas-series": lambda: pd.Series([1], name="x"),
+        "polars-frame": lambda: pl.DataFrame({"x": [1]}),
+        "polars-series": lambda: pl.Series("x", [1]),
+        "arrow-table": lambda: pa.table({"x": [1]}),
+        "arrow-batch": lambda: pa.record_batch({"x": [1]}),
+    }[kind]()
+
+
+@pytest.mark.parametrize("route", ["bare", "table", "semantic-table"])
+def test_library_values_refuse_wrong_returned_label(
+    context: DataContext, library_value: Any, route: str
+) -> None:
+    hasher = context.semantic_hasher
+    correct = hasher.hash_object(library_value)
+    table = None
+    identifier = None
+    if isinstance(library_value, (pa.Table, pa.RecordBatch)):
+        if route != "bare":
+            pytest.skip(
+                "Arrow tables and batches are semantic values without a column type"
+            )
+        assert correct.method == ARROW_STRICT_HASH_LABEL
+    else:
+        table = context.type_converter.python_dicts_to_arrow_table(
+            [{"bad": library_value}]
+        )
+        extension = table.schema.field("bad").type
+        assert isinstance(extension, pa.ExtensionType)
+        identifier = arrow_type_identifier(extension)
+        assert correct.method == declared_value_hash(identifier)
+    if isinstance(library_value, Directory):
+        assert correct.method == DIRECTORY_HASH_LABEL
+
+    hasher.type_handler_registry.register(
+        type(library_value), WrongLabelHandler(correct)
+    )
+    with pytest.raises(ValueHashMismatchError) as raised:
+        if route == "bare":
+            hasher.hash_object(library_value)
+        else:
+            assert table is not None
+            if route == "table":
+                context.arrow_hasher.hash_table(table)
+            else:
+                hasher.hash_object(OrcapodTable(table))
+    assert raised.value.declared == correct.method
+    assert raised.value.found == f"a handler returning label {UNEXPECTED_LABEL!r}"
+    if identifier is not None:
+        assert raised.value.stored == identifier
+    assert raised.value.column == (None if route == "bare" else "bad")
 
 
 @pytest.mark.parametrize("case", ["missing", "declared", "returned", "stored"])

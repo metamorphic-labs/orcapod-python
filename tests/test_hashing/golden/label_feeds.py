@@ -239,6 +239,7 @@ def _rename_value_hash_declarations() -> None:
     import pyarrow as pa
 
     from orcapod.logical_types import directory_type
+    from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
     from orcapod.logical_types.identifier import version_metadata
     from orcapod.logical_types.numpy_type import LogicalNumpyArray
     from orcapod.logical_types.pandas_type import (
@@ -265,7 +266,7 @@ def _rename_value_hash_declarations() -> None:
 
     # Directory's extension classes are built at import time, before registration.
     cls = directory_type.LogicalDirectory
-    metadata = version_metadata(1, RENAMED[directory_type.DIRECTORY_HASH_LABEL])
+    metadata = version_metadata(1, RENAMED[DIRECTORY_HASH_LABEL])
     cls._arrow_ext_class = make_arrow_extension_type(  # pyright: ignore[reportPrivateUsage]
         cls.logical_type_name, pa.large_string(), metadata, also_reads=(b"",)
     )

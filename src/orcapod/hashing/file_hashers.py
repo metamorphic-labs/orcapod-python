@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from upath import UPath
 
@@ -13,6 +14,9 @@ from orcapod.protocols.hashing_protocols import (
     FileContentHasherProtocol,
 )
 from orcapod.types import ContentHash, PathLike
+
+if TYPE_CHECKING:
+    from orcapod.logical_types.identifier import LogicalTypeIdentifier
 
 FILE_HASH_CACHE_SCHEMA_VERSION = 2
 
@@ -50,13 +54,21 @@ def stored_hash_format(label: str) -> tuple[bytes, int] | None:
     return SHA256_ALGORITHM.encode("ascii") + b":", SHA256_DIGEST_SIZE
 
 
+def _file_hash_identifier() -> "LogicalTypeIdentifier":
+    """Resolve the File identifier without an import cycle with File storage."""
+    from orcapod.logical_types.file_type import LogicalFile
+    from orcapod.logical_types.identifier import logical_type_identifier
+
+    return logical_type_identifier(LogicalFile())
+
+
 def _validated_file_digest(
     value: ContentHash, stored_label: str = SHA256_ALGORITHM
 ) -> bytes:
     """Snapshot the raw digest after checking the hash's label and digest size."""
-    method = value.method
-    if str.__eq__(stored_label, method) is not True:
-        raise ValueError(f"File hash has label {method!r}, expected {stored_label!r}")
+    from orcapod.logical_types.identifier import require_value_hash_result
+
+    require_value_hash_result(_file_hash_identifier, stored_label, value.method)
     require_file_hash_algorithm(stored_label)
     # Validate the same bytes that will be returned, even for a custom hash.
     raw_digest = value.digest

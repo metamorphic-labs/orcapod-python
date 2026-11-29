@@ -20,6 +20,7 @@ from orcapod.logical_types.identifier import (
     declared_value_hash,
     require_readable,
     require_value_hash_handler,
+    require_value_hash_result,
 )
 from orcapod.types import ContentHash
 from orcapod.logical_types.ignore_list import IgnoreListHandler, parse_ignore_metadata
@@ -466,7 +467,12 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         python_obj = self._type_converter.storage_to_python(storage_value, python_type)
         if isinstance(python_obj, (File, Directory)):
             # Keep the semantic hasher's verification of custom path hashers.
-            content_hash = self._python_hasher.hash_object(python_obj)
+            try:
+                content_hash = self._python_hasher.hash_object(python_obj)
+            except ValueHashMismatchError as exc:
+                if exc.stored.name == identifier.name and exc.stored != identifier:
+                    raise exc.at_location(identifier=identifier) from exc
+                raise
         elif isinstance(handler, IgnoreListHandler):
             # The column's own ignore list is part of its identifier (ITL-981).
             _, ignore, _ = parse_ignore_metadata(identifier.metadata)
@@ -477,12 +483,7 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
             raise ValueHashMismatchError(
                 identifier, declaration, "a handler that did not return a ContentHash"
             )
-        if content_hash.method != declaration:
-            raise ValueHashMismatchError(
-                identifier,
-                declaration,
-                f"a handler returning label {content_hash.method!r}",
-            )
+        require_value_hash_result(identifier, declaration, content_hash.method)
         return pa.large_binary(), prefix + content_hash.to_prefixed_digest()
 
     def visit_struct(

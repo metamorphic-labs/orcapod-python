@@ -2089,14 +2089,16 @@ list field keeps its name, nullability and metadata. A column therefore hashes u
 whether it has data, only nulls or no rows (ITL-942: before v0.3 the type was rebuilt from the
 first non-null value, which dropped nested nullability for a column with data).
 
-**Hash declaration errors.** A missing or mismatched column handler, a column handler for
-a type declaring `stored`, or a labelled column supplied in Arrow storage form raises
+**Hash declaration errors.** A missing or mismatched column handler, a handler returning
+a hash with a different label than the type declares, a column handler for a type declaring
+`stored`, or a labelled column supplied in Arrow storage form raises
 `ValueHashMismatchError`. The error names the column identifier, the failing element's
 path and identifier, the declaration and what the context found. A path such as
 `samples[*][*]` identifies the elements of a nested native container. Configured handlers
 are validated at context construction or when a
 deferred logical type first loads. Runtime registrations are checked when a column is
-hashed. An Arrow storage-form field declaring `stored` has the same hash as the live type.
+hashed. Bare value hashing also checks the returned label. An Arrow storage-form field
+declaring `stored` has the same hash as the live type.
 A missing optional package raises `MissingOptionalDependencyError`.
 
 **What cannot be hashed.** starfix raises `ValueError`, naming the column path and type, for:

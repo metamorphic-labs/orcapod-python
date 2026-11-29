@@ -435,12 +435,18 @@ class TestRenamingALabelMovesEveryHashItFeeds:
         ids=["dataframe", "series"],
     )
     def test_pandas_value_moves_with_the_ordered_arrow_label(
-        self, value: Any, request: pytest.FixtureRequest
+        self, value: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A pandas value hash takes the ordered Arrow digest with its label (D1)."""
+        from orcapod.hashing import arrow_hashers
+
         hasher = get_default_context().semantic_hasher
         before = hasher.hash_object(value)
-        _ = request.getfixturevalue("renamed_labels")
+        monkeypatch.setattr(
+            arrow_hashers,
+            "ARROW_ORDERED_HASH_LABEL",
+            label_feeds.RENAMED["arrow_ordered_v1"],
+        )
         assert hasher.hash_object(value).digest != before.digest
 
     def test_plain_table_keeps_its_digest(self, request: pytest.FixtureRequest) -> None:
