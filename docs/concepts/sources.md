@@ -122,12 +122,19 @@ same rows read by another kind, or by another version of one kind, are another s
 record id names a row within its source and never holds the source id. A job names an input
 slot by the source's name (`job.bind(sources={"units": ...})`).
 
+A source id names one dataset. You are responsible for keeping that association across jobs,
+sessions and stores, where Orcapod cannot check it. If you give two different datasets the
+same id, Orcapod can read the stored results of one as results of the other. Choose a
+distinct id for each dataset.
+
 Each source content hash is registered to one Python object per pipeline or job.
 Build the source once and reuse that object wherever you read it. For sources
 whose hash includes their `source_id`, each source can instead have its own ID.
-Two distinct objects with the same content hash raise
-`InconsistentSourceError` even when their rows agree, including sources that read
-rows later. Capture, binding, loading and execution all check for conflicts.
+Two distinct objects with the same content hash raise `InconsistentSourceError`.
+This rule is deliberately strict for the first release and applies even to two
+objects built over the same file. A later version may let each source kind define
+when distinct objects are equivalent (ITL-1553).
+Capture, binding, loading and execution all check for conflicts.
 Rebinding replaces a slot's source. On load, slots with identical saved source
 configurations share one reconstructed object.
 
@@ -178,9 +185,6 @@ The same rule applies to wrappers. Each of these pairs raises
 | Two calls to `node.as_source()` on one node | Call `as_source()` once and reuse the result. |
 | Two `DerivedSource(tags_as_data=...)` objects with the same hash | Build one derived source and reuse it. |
 | A source or its cache paired with a `SourceProxy` restored for it | Choose one source object and reuse it. |
-
-ITL-1553 tracks accepting distinct objects that represent the same source.
-ITL-1531 tracks sources that read their rows later.
 
 ```python
 from orcapod import Pipeline, function_pod
