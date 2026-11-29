@@ -132,7 +132,7 @@ def test_d38_bare_key_value_struct_lists_are_dicts(width: pa.DataType) -> None:
         result["pairs"],
         pa.array([[pair]], type=pa.list_(pair_type, 1)),
     ):
-        table = pa.table({"id": [1], "pairs": pairs})
+        table = pa.Table.from_arrays([pa.array([1]), pairs], names=["id", "pairs"])
         with pytest.raises(NarrowFloatKeyError, match="column 'pairs'.*dict key type"):
             ArrowTableSource(table, tag_columns="id", tag_only_columns=True)
 
