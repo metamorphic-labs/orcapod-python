@@ -42,6 +42,7 @@ from orcapod.errors import (
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.protocols.core_protocols import SourceProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import ArrowTableSource, CachedSource, CSVSource, DerivedSource
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 
@@ -653,10 +654,10 @@ def test_memory_refusal_does_not_append_or_flush(
     original = _stored_cache(seed, seed_db)
 
     memory = InMemoryArrowDatabase()
+    converter = resolve_context(None).type_converter
+    assert isinstance(converter, UniversalTypeConverter)
     database: ArrowDatabaseProtocol = (
-        ExtensionAwareDatabase(memory, resolve_context(None).type_converter)
-        if extension_aware
-        else memory
+        ExtensionAwareDatabase(memory, converter) if extension_aware else memory
     )
     database.add_records(
         seed.cache_path,

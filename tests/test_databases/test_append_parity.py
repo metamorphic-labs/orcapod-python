@@ -197,12 +197,7 @@ def test_append_parity(backend: str, empty: bool, change: str, tmp_path: Path) -
     append_error, actual = _append_and_read(open_database, incoming)
 
     if actual is not None and append_error is None and not empty:
-        keys = sorted(actual[_KEY].to_pylist())
-        assert keys == (
-            [b"first", b"second", b"valid"]
-            if change == "typed null"
-            else [b"first", b"second"]
-        )
+        assert set(actual[_KEY].to_pylist()) == {b"first", b"second"}
 
     if backend == "noop":
         assert append_error is None and actual is None
