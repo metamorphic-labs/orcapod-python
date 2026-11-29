@@ -18,7 +18,7 @@ import decimal
 import itertools
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -64,6 +64,7 @@ from orcapod.core.operators import (
 )
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
 from orcapod.core.operators.streaming_joins import TRANSPORT_COLUMNS, StreamingJoin
+from orcapod.core.record_batch_channels import OutputChannel
 from orcapod.core.row_ids import ENTRY_ID_COL, entry_id
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.streams import ArrowTableStream
@@ -75,10 +76,15 @@ from orcapod.protocols.core_protocols import (
     StreamProtocol,
     TagProtocol,
 )
+from orcapod.protocols.core_protocols.streams import RecordBatchInput
 from orcapod.types import CacheMode, Condition, col
 from orcapod.utils import arrow_utils
 
-from .several_items import CUSTOM_ID_TAG_CASES, tied_join_custom_id_sources
+from .several_items import (
+    CUSTOM_ID_TAG_CASES,
+    TIED_JOIN_PROJECTIONS,
+    tied_join_custom_id_sources,
+)
 
 # The ``semijoin_shared_data_column`` case shares a data column name on purpose; SemiJoin
 # warns that it is not a match key (ITL-1088), which is tested in test_semijoin_tag_keys.
@@ -366,14 +372,18 @@ def sync_rows(op: StaticOutputOperatorPod, *sources: StreamProtocol) -> list[Row
 
 
 async def _run_async(
-    op: StaticOutputOperatorPod, sources: Sequence[StreamProtocol]
+    op: StaticOutputOperatorPod,
+    sources: Sequence[StreamProtocol],
+    *,
+    read_rows: Callable[[StreamProtocol], Awaitable[list[Row]]] | None = None,
 ) -> list[Row]:
     if isinstance(op, SemiJoin):
         op.validate_inputs(*sources)
     channels: list[Channel[Row]] = [Channel(buffer_size=64) for _ in sources]
     output: Channel[Row] = Channel(buffer_size=64)
     for stream, channel in zip(sources, channels):
-        for row in stream.iter_data():
+        rows = stream.iter_data() if read_rows is None else await read_rows(stream)
+        for row in rows:
             await channel.writer.send(row)
         await channel.writer.close()
     await op.async_execute(
@@ -1194,8 +1204,38 @@ def _tied_join_inputs(
     return inputs
 
 
+async def _projection_rows(stream: StreamProtocol) -> list[Row]:
+    """Run the projection tree over row channels before feeding the Join."""
+    if not stream.upstreams:
+        return list(stream.iter_data())
+    op = stream.producer
+    assert isinstance(op, StaticOutputOperatorPod)
+    return await _run_async(op, stream.upstreams, read_rows=_projection_rows)
+
+
+async def _projection_batch_input(stream: StreamProtocol) -> RecordBatchInput:
+    """Run the projection tree over batch channels before feeding the Join."""
+    if not stream.upstreams:
+        return stream.open_channel()
+    op = stream.producer
+    assert isinstance(op, StaticOutputOperatorPod)
+    output = OutputChannel(stream)
+    inputs = [await _projection_batch_input(upstream) for upstream in stream.upstreams]
+    await op.async_execute_batches(inputs, output)
+    return output.open_reader()
+
+
+async def _projection_batches(stream: StreamProtocol) -> list[pa.RecordBatch]:
+    """Read the batches emitted by the projection tree."""
+    return await (await _projection_batch_input(stream)).collect()
+
+
 def _tied_join_outputs(
-    mode: str, join: Join, inputs: Sequence[StreamProtocol]
+    mode: str,
+    join: Join,
+    inputs: Sequence[StreamProtocol],
+    *,
+    projected: bool = False,
 ) -> tuple[pa.Table, list[Row]]:
     """Return the system-tag view and rows for a tied Join.
 
@@ -1204,7 +1244,11 @@ def _tied_join_outputs(
     """
     columns = {"system_tags": True}
     if mode == "rows":
-        rows = async_rows(join, *inputs)
+        rows = (
+            asyncio.run(_run_async(join, inputs, read_rows=_projection_rows))
+            if projected
+            else async_rows(join, *inputs)
+        )
         return (
             pa.concat_tables([tag.as_table(columns=columns) for tag, _ in rows])
             if rows
@@ -1217,7 +1261,11 @@ def _tied_join_outputs(
     batches = [
         result
         for i, operand in enumerate(inputs)
-        for packet in operand.as_table(columns=TRANSPORT_COLUMNS).to_batches()
+        for packet in (
+            asyncio.run(_projection_batches(operand))
+            if projected
+            else operand.as_table(columns=TRANSPORT_COLUMNS).to_batches()
+        )
         for result in kernel.push(i, packet)
     ]
     batches.extend(result for i in range(len(inputs)) for result in kernel.close(i))
@@ -1226,9 +1274,11 @@ def _tied_join_outputs(
     table = pa.Table.from_batches(batches)
     # The kernel returns Arrow batches. Use Join's row reader to calculate the
     # entry IDs corresponding to those tables, and check the emitted fields as-is.
-    tag_names = inputs[0].keys()[0]
+    tag_schema, data_schema = join.output_schema(*inputs)
     stream = stream_from_derived_table(
-        table, tag_columns=tag_names, data_tags=tag_names
+        table,
+        tag_columns=tuple(tag_schema),
+        data_tags=tuple(tag_schema.keys() & data_schema.keys()),
     )
     layout = stream.as_table(columns=columns).column_names
     return table.select(layout), list(stream.iter_data())
@@ -1255,6 +1305,46 @@ def test_tied_join_orders_custom_id_tags_after_provenance(
     assert sorted(entry_id(hasher, tag, data).to_hex() for tag, data in rows) == sorted(
         entry_id(hasher, tag, data).to_hex() for tag, data in sync_rows
     )
+
+
+@pytest.mark.parametrize(("custom_names", "same_source"), CUSTOM_ID_TAG_CASES)
+@pytest.mark.parametrize("projection", TIED_JOIN_PROJECTIONS)
+@pytest.mark.parametrize("project_both", [False, True])
+def test_projected_join_entries_agree_across_modes(
+    custom_names: tuple[str, ...],
+    same_source: bool,
+    projection: str,
+    project_both: bool,
+) -> None:
+    """The same operands keep their provenance, declarations and IDs in all modes."""
+    inputs, expected = tied_join_custom_id_sources(
+        custom_names,
+        same_source=same_source,
+        projection=projection,
+        project_both=project_both,
+    )
+    join = Join()
+    _, baseline_rows = _tied_join_outputs("sync", join, inputs)
+    hasher = get_default_arrow_hasher()
+    expected_ids = sorted(
+        entry_id(hasher, tag, data).to_hex() for tag, data in baseline_rows
+    )
+    for order in itertools.permutations(inputs):
+        for mode in ("sync", "rows", "batches"):
+            table, rows = _tied_join_outputs(mode, join, order, projected=True)
+            assert table.select(list(expected[0])).sort_by("k").to_pylist() == expected
+            for (tag, data), (sync_tag, sync_data) in _paired(baseline_rows, rows):
+                columns = {"system_tags": True, "source": True}
+                for item, reference in ((tag, sync_tag), (data, sync_data)):
+                    actual = item.as_table(columns=columns)
+                    wanted = reference.as_table(columns=columns)
+                    assert actual.select(sorted(actual.column_names)).equals(
+                        wanted.select(sorted(wanted.column_names)), check_metadata=True
+                    )
+            assert (
+                sorted(entry_id(hasher, tag, data).to_hex() for tag, data in rows)
+                == expected_ids
+            )
 
 
 def _symmetric_tie_snapshot(arity: int, mode: str) -> tuple[str, ...]:

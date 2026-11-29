@@ -9,7 +9,7 @@ from typing import Any, TYPE_CHECKING, cast
 import pyarrow as pa
 
 from orcapod.errors import InputValidationError
-from orcapod.system_constants import constants
+from orcapod.system_constants import constants, system_tag_id_role
 from orcapod.types import ColumnConfig, SourceInfoValue
 
 if TYPE_CHECKING:
@@ -1586,13 +1586,23 @@ def add_system_tag_columns(
     return table
 
 
+def suffixed_system_tag_name(name: str, suffix: str) -> str:
+    """Append an operator suffix without turning a bare custom tag into an ID."""
+    renamed = f"{name}{constants.BLOCK_SEPARATOR}{suffix}"
+    if system_tag_id_role(name) is None and system_tag_id_role(renamed) is not None:
+        # A bare source_id or record_id followed by an aggregation hash would
+        # look like a source's ID. Keep the bare alias out of that namespace.
+        return f"{renamed}{constants.FIELD_SEPARATOR}aggregate"
+    return renamed
+
+
 def append_to_system_tags(table: "pa.Table", value: str) -> "pa.Table":
     """Append a value to the system tags column in an Arrow table."""
     if not table.column_names:
         raise ValueError("Table is empty")
 
     column_name_map = {
-        c: f"{c}{constants.BLOCK_SEPARATOR}{value}"
+        c: suffixed_system_tag_name(c, value)
         if c.startswith(constants.SYSTEM_TAG_PREFIX)
         else c
         for c in table.column_names
@@ -1761,43 +1771,9 @@ def aggregated_list_array(
     return pa.LargeListArray.from_arrays(offsets, values, type=list_type)
 
 
-def custom_system_tag_names(operand: object) -> frozenset[str]:
-    """Return the explicit custom-tag names when the operand carries them."""
-    return getattr(operand, "custom_system_tag_names", frozenset())
-
-
-def renamed_custom_system_tags(
-    inputs: Sequence[object], suffixes: Sequence[str]
-) -> frozenset[str]:
-    """Extend the nominated custom names carried by each input."""
-    return frozenset(
-        f"{name}{constants.BLOCK_SEPARATOR}{suffix}"
-        for operand, suffix in zip(inputs, suffixes, strict=True)
-        for name in custom_system_tag_names(operand)
-    )
-
-
-def _provenance_id_roles(names: set[str]) -> dict[str, int]:
-    """Recover the ID roles from a table's built-in names and paired ID paths."""
-    source = constants.SYSTEM_TAG_SOURCE_ID_PREFIX
-    record = constants.SYSTEM_TAG_RECORD_ID_PREFIX
-    roles = {name: role for role, name in enumerate((source, record)) if name in names}
-    for name in names:
-        root, separator, path = name.partition(constants.BLOCK_SEPARATOR)
-        if (
-            root == source
-            and separator
-            and (partner := f"{record}{separator}{path}") in names
-        ):
-            roles[name] = 0
-            roles[partner] = 1
-    return roles
-
-
 def tied_system_tag_columns(
     names: Collection[str],
     suffixes: Collection[str] = (),
-    custom_names: Collection[str] = (),
 ) -> Iterator[tuple[list[dict[str, str]], dict[str, int]]]:
     """Group whole operand bundles by their outermost pipeline hash.
 
@@ -1825,21 +1801,26 @@ def tied_system_tag_columns(
         def joined_name(base: str, position: int) -> str:
             return f"{base}{constants.BLOCK_SEPARATOR}{digest}{constants.FIELD_SEPARATOR}{position}"
 
-        roles: dict[str, int] = {}
-        id_columns: dict[str, int] = {}
-        for position, present in positions.items():
-            for base, role in _provenance_id_roles(
-                {
-                    base
-                    for base in present
-                    if joined_name(base, position) not in custom_names
-                }
-            ).items():
-                roles[base] = role
-                id_columns[joined_name(base, position)] = role
+        roles = {
+            base: role
+            for present in positions.values()
+            for base in present
+            if (role := system_tag_id_role(base)) is not None
+        }
+        id_columns = {
+            joined_name(base, position): roles[base]
+            for position, present in positions.items()
+            for base in present & roles.keys()
+        }
+        # Raw streams can carry the old bare tag names. Keep their historical
+        # order among custom fields when the bundle has no built-in provenance.
+        priority = roles or {
+            constants.SYSTEM_TAG_SOURCE_ID_PREFIX: 0,
+            constants.SYSTEM_TAG_RECORD_ID_PREFIX: 1,
+        }
         bases = sorted(
             set().union(*positions.values()),
-            key=lambda base: (roles.get(base, 2), base),
+            key=lambda base: (priority.get(base, 2), base),
         )
         yield (
             [
@@ -1871,7 +1852,6 @@ def require_tied_system_tag_type(
 def sort_system_tag_values(
     table: "pa.Table",
     suffixes: Collection[str] = (),
-    custom_names: Collection[str] = (),
 ) -> "pa.Table":
     """Sort a tied Join row by source and record ID, moving each operand intact.
 
@@ -1879,20 +1859,18 @@ def sort_system_tag_values(
     destination can receive every declaration of its field, including a null
     from an input that omitted it.
     """
-    for bundles, id_columns in tied_system_tag_columns(
-        table.column_names, suffixes, custom_names
-    ):
+    for bundles, id_columns in tied_system_tag_columns(table.column_names, suffixes):
         if not bundles[0]:
             continue
         names = list(bundles[0])
-        extras = sorted(
+        extras = [
             base
             for base in names
             if any(
                 bundle[base] in table.column_names and bundle[base] not in id_columns
                 for bundle in bundles
             )
-        )
+        ]
         values: list[dict[str, list[Any]]] = [
             {
                 base: table[name].to_pylist()

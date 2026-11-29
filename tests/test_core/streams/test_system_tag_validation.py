@@ -12,7 +12,7 @@ from orcapod.core.operators import Join
 from orcapod.core.streams import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.sources import ArrowTableSource, DataFrameSource, DictSource
-from orcapod.system_constants import constants
+from orcapod.system_constants import constants, system_tag_id_role
 from orcapod.utils.arrow_utils import add_system_tag_columns, system_tag_column_names
 
 SOURCE_ID, RECORD_ID = system_tag_column_names("origin")
@@ -102,6 +102,24 @@ async def test_source_preserves_nominated_custom_id_tag(
         )
 
 
+@pytest.mark.parametrize("source_type", [ArrowTableStream, ArrowTableSource])
+def test_cannot_nominate_a_custom_tag_in_the_provenance_namespace(
+    source_type: type[ArrowTableStream] | type[ArrowTableSource],
+) -> None:
+    """Even a complete nominated pair cannot claim the built-in ID namespace."""
+    digest = "a" * 64
+    names = (f"source_id::{digest}", f"record_id::{digest}")
+    table = pa.table({"k": [1], "value": [2]})
+    for name in names:
+        table = table.append_column(
+            pa.field(name, pa.large_string(), nullable=False),
+            pa.array(["custom"], type=pa.large_string()),
+        )
+
+    with pytest.raises(InputValidationError, match="reserved for provenance"):
+        source_type(table, tag_columns=["k"], system_tag_columns=names)
+
+
 def test_join_extends_complete_pairs_and_custom_system_tags() -> None:
     """Joined output can carry multiple valid pairs and preserve custom tags."""
     left_table = add_system_tag_columns(pa.table({"x": [1]}), "left", "l", ["row"])
@@ -181,6 +199,7 @@ async def test_extended_custom_id_tags_survive_operator_log(
         or name.startswith(prefix + suffix + constants.FIELD_SEPARATOR)
         and constants.BLOCK_SEPARATOR not in name[len(prefix) :]
     ]
+    assert system_tag_id_role(extended_name) is None
     assert expected[extended_name].null_count == 0
     projected = SelectDataColumns(["x"])(operator(*inputs)).as_table(columns=config)
     assert projected[extended_name].equals(expected[extended_name])

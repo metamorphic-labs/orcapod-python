@@ -1707,8 +1707,8 @@ class TestSortSystemTagValues:
         from orcapod.system_constants import constants
         from orcapod.utils.arrow_utils import sort_system_tag_values
 
-        sid_0, rid_0 = self._make_paired_cols(constants, "abc::ph123", "0")
-        sid_1, rid_1 = self._make_paired_cols(constants, "abc::ph123", "1")
+        sid_0, rid_0 = self._make_paired_cols(constants, "abcd::fa1234", "0")
+        sid_1, rid_1 = self._make_paired_cols(constants, "abcd::fa1234", "1")
 
         table = pa.table(
             {
@@ -1741,8 +1741,8 @@ class TestSortSystemTagValues:
         from orcapod.utils.arrow_utils import sort_system_tag_values
 
         # Two different provenance paths (different pipeline hashes)
-        sid_a, rid_a = self._make_paired_cols(constants, "abc::ph_AAA", "0")
-        sid_b, rid_b = self._make_paired_cols(constants, "abc::ph_BBB", "0")
+        sid_a, rid_a = self._make_paired_cols(constants, "abcd::aaaa", "0")
+        sid_b, rid_b = self._make_paired_cols(constants, "abcd::bbbb", "0")
 
         table = pa.table(
             {
@@ -1765,7 +1765,7 @@ class TestSortSystemTagValues:
         from orcapod.system_constants import constants
         from orcapod.utils.arrow_utils import sort_system_tag_values
 
-        sid, rid = self._make_paired_cols(constants, "abc::ph123", "0")
+        sid, rid = self._make_paired_cols(constants, "abcd::fa1234", "0")
 
         table = pa.table(
             {
@@ -1784,8 +1784,8 @@ class TestSortSystemTagValues:
         from orcapod.system_constants import constants
         from orcapod.utils.arrow_utils import sort_system_tag_values
 
-        sid_0, rid_0 = self._make_paired_cols(constants, "abc::ph123", "0")
-        sid_1, rid_1 = self._make_paired_cols(constants, "abc::ph123", "1")
+        sid_0, rid_0 = self._make_paired_cols(constants, "abcd::fa1234", "0")
+        sid_1, rid_1 = self._make_paired_cols(constants, "abcd::fa1234", "1")
 
         table = pa.table(
             {
@@ -1807,9 +1807,9 @@ class TestSortSystemTagValues:
         from orcapod.system_constants import constants
         from orcapod.utils.arrow_utils import sort_system_tag_values
 
-        sid_0, rid_0 = self._make_paired_cols(constants, "abc::ph123", "0")
-        sid_1, rid_1 = self._make_paired_cols(constants, "abc::ph123", "1")
-        sid_2, rid_2 = self._make_paired_cols(constants, "abc::ph123", "2")
+        sid_0, rid_0 = self._make_paired_cols(constants, "abcd::fa1234", "0")
+        sid_1, rid_1 = self._make_paired_cols(constants, "abcd::fa1234", "1")
+        sid_2, rid_2 = self._make_paired_cols(constants, "abcd::fa1234", "2")
 
         table = pa.table(
             {

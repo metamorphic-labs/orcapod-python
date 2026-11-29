@@ -236,9 +236,9 @@ class Batch(UnaryOperator):
         batched_tag_types: dict[str, Any] = {}
         for name, col_type in tag_types.items():
             if name.startswith(constants.SYSTEM_TAG_PREFIX):
-                batched_tag_types[f"{name}{constants.BLOCK_SEPARATOR}{suffix}"] = (
-                    col_type
-                )
+                batched_tag_types[
+                    arrow_utils.suffixed_system_tag_name(name, suffix)
+                ] = col_type
             else:
                 batched_tag_types[name] = list[col_type]
 

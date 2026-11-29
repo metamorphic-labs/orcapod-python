@@ -26,7 +26,7 @@ column order, which follows the input as for every operator and enters no hash.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
@@ -36,6 +36,7 @@ from orcapod.channels import Channel
 from orcapod.core.operators import SemiJoin
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
 from orcapod.core.sources import ArrowTableSource
+from orcapod.core.streams.base import StreamBase
 from orcapod.protocols.core_protocols import (
     DataProtocol,
     StreamProtocol,
@@ -53,14 +54,66 @@ CUSTOM_ID_TAG_CASES = (
 )
 
 
+TIED_JOIN_PROJECTIONS: dict[str, Callable[[StreamBase], StreamBase]] = {
+    "reviewer_select_data": lambda source: source.select_data_columns(["k", "l"]),
+    "select_data_columns": lambda source: source.select_data_columns(["k", "l"]),
+    "select_tag_columns": lambda source: source.select_tag_columns(["k", "l"]),
+    "select_columns": lambda source: source.select_columns(["k", "l"]),
+    "drop_data_columns": lambda source: source.drop_data_columns(["d1", "d2"]),
+    "drop_tag_columns": lambda source: source.drop_tag_columns(["t1", "t2"]),
+    "drop_columns": lambda source: source.drop_columns(["t1", "t2", "d1", "d2"]),
+    "map_tags": lambda source: source.map_tags({"t1": "x1", "t2": "x2"}),
+    "map_data": lambda source: source.map_data({"d1": "e1", "d2": "e2"}).tag_by(
+        "e1", "e2"
+    ),
+    "map_columns": lambda source: source.map_columns({"t1": "x1", "t2": "x2"}).tag_by(
+        "d1", "d2"
+    ),
+}
+
+
 def tied_join_custom_id_sources(
-    custom_names: tuple[str, ...], *, same_source: bool
-) -> tuple[list[ArrowTableSource], list[dict[str, str | int]]]:
-    """Build tied operands whose custom values conflict with provenance ID order."""
+    custom_names: tuple[str, ...],
+    *,
+    same_source: bool,
+    projection: str | None = None,
+    project_both: bool = True,
+) -> tuple[list[StreamProtocol], list[dict[str, str | int]]]:
+    """Build operands whose custom values conflict with provenance ID order.
+
+    Expected rows include just the join keys and system tags. A projection on
+    one input gives it a distinct pipeline hash, hence a fixed position.
+    """
+    tags = ["k", "l"]
+    plain_tags = (
+        ["t1", "t2"]
+        if projection
+        in (
+            "select_tag_columns",
+            "drop_tag_columns",
+            "drop_columns",
+            "map_tags",
+            "map_columns",
+        )
+        else []
+    )
+    data = (
+        ["d1", "d2"]
+        if projection
+        in (
+            "select_data_columns",
+            "drop_data_columns",
+            "select_columns",
+            "drop_columns",
+            "map_data",
+            "map_columns",
+        )
+        else []
+    )
+    extra = plain_tags + data
     schema = pa.schema(
         [
-            pa.field("k", pa.int64(), nullable=False),
-            pa.field("l", pa.int64(), nullable=False),
+            *(pa.field(name, pa.int64(), nullable=False) for name in [*tags, *extra]),
             *(
                 pa.field(name, pa.large_string(), nullable=False)
                 for name in custom_names
@@ -71,12 +124,18 @@ def tied_join_custom_id_sources(
         ArrowTableSource(
             pa.Table.from_pylist(
                 [
-                    {"k": key, "l": key + 2, **dict.fromkeys(custom_names, value)}
+                    {
+                        "k": key,
+                        "l": key + 2,
+                        **dict.fromkeys(extra, key),
+                        **dict.fromkeys(custom_names, value),
+                    }
                     for key in keys
                 ],
                 schema,
             ),
-            tag_columns=["k", "l"],
+            tag_columns=[*tags, *plain_tags],
+            tag_only_columns=True if projection == "map_columns" else plain_tags,
             system_tag_columns=custom_names,
             source_id=source_id,
         )
@@ -85,28 +144,39 @@ def tied_join_custom_id_sources(
             ("a" if same_source else "z", "custom-a", (2, 1)),
         )
     ]
-    (digest,) = {source.pipeline_hash().to_hex() for source in sources}
+    inputs: list[StreamProtocol] = list(sources)
+    if projection is not None:
+        operation = TIED_JOIN_PROJECTIONS[projection]
+        inputs[0] = operation(sources[0])
+        if project_both:
+            inputs[1] = operation(sources[1])
+        elif projection == "map_columns":
+            # MapColumns requires plain tags. Give its data the tag role on
+            # both sides before Join so their shared data columns can join.
+            inputs[1] = sources[1].tag_by("d1", "d2")
+    digests = [operand.pipeline_hash().to_hex() for operand in inputs]
+    assert (digests[0] == digests[1]) == (projection is None or project_both)
     custom_fields = [f"{constants.SYSTEM_TAG_PREFIX}{name}" for name in custom_names]
     provenance = set(sources[0].keys(columns={"system_tags": True})[0]) - {
-        "k",
-        "l",
+        *tags,
+        *plain_tags,
         *custom_fields,
     }
     source_id, record_id = sorted(provenance, reverse=True)
     fields = [source_id, record_id, *custom_fields]
     expected: list[dict[str, str | int]] = []
     for key in (1, 2):
-        ordered = [
-            (sources[0].source_id, f"row_{key - 1}", "custom-z"),
-            (sources[1].source_id, f"row_{2 - key}", "custom-a"),
+        operands = [
+            (digests[0], sources[0].source_id, f"row_{key - 1}", "custom-z"),
+            (digests[1], sources[1].source_id, f"row_{2 - key}", "custom-a"),
         ]
         row: dict[str, str | int] = {"k": key, "l": key + 2}
-        for position, (owner, record, custom) in enumerate(sorted(ordered)):
+        for position, (digest, owner, record, custom) in enumerate(sorted(operands)):
             values = (owner, record, *((custom,) * len(custom_names)))
             for name, value in zip(fields, values, strict=True):
                 row[f"{name}::{digest}:{position}"] = value
         expected.append(row)
-    return sources, expected
+    return inputs, expected
 
 
 # Roles of a source's tags.

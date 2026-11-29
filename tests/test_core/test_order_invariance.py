@@ -142,6 +142,7 @@ from .operators.several_items import (
     Arrangement,
     P,
     Q,
+    TIED_JOIN_PROJECTIONS,
     Spec,
     _layout,
     make_source,
@@ -733,6 +734,27 @@ def test_tied_join_permutations_use_provenance_ids(
         stream = Join()(*order)
         table = stream.as_table(columns={"system_tags": True})
         assert table.sort_by("k").to_pylist() == expected
+        results[str(permutation)] = with_async(stream)
+    assert_all_equal(results)
+
+
+@pytest.mark.parametrize("projection", TIED_JOIN_PROJECTIONS)
+@pytest.mark.parametrize("project_both", [False, True])
+def test_projected_join_permutations_keep_provenance(
+    projection: str, project_both: bool
+) -> None:
+    """Join preserves operand identity through public projections and permutations."""
+    inputs, expected = tied_join_custom_id_sources(
+        ("source_id",),
+        same_source=False,
+        projection=projection,
+        project_both=project_both,
+    )
+    results = {}
+    for permutation, order in enumerate(itertools.permutations(inputs)):
+        stream = Join()(*order)
+        table = stream.as_table(columns={"system_tags": True})
+        assert table.select(list(expected[0])).sort_by("k").to_pylist() == expected
         results[str(permutation)] = with_async(stream)
     assert_all_equal(results)
 

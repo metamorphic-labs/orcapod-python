@@ -1,3 +1,6 @@
+import re
+
+
 # Constants used for source info keys
 SYSTEM_COLUMN_PREFIX = "__"
 DATAGRAM_PREFIX = "_"
@@ -135,3 +138,25 @@ class SystemConstant:
 
 
 constants = SystemConstant()
+
+
+_HEX_DIGEST = r"(?:[0-9a-f]{2})+"
+_PROVENANCE_PATH = re.compile(
+    rf"{_HEX_DIGEST}(?:{re.escape(BLOCK_SEPARATOR)}{_HEX_DIGEST}"
+    rf"(?:{re.escape(FIELD_SEPARATOR)}[0-9]+)?)*"
+)
+_PROVENANCE_ROLES = {
+    constants.SYSTEM_TAG_SOURCE_ID_PREFIX: 0,
+    constants.SYSTEM_TAG_RECORD_ID_PREFIX: 1,
+}
+
+
+def system_tag_id_role(name: str) -> int | None:
+    """Return 0 for a source ID or 1 for a record ID in the reserved namespace.
+
+    A path starts with the source schema digest. Aggregation appends a
+    pipeline digest, and a join appends a pipeline digest and operand position.
+    """
+    root, _, path = name.partition(BLOCK_SEPARATOR)
+    role = _PROVENANCE_ROLES.get(root)
+    return role if role is not None and _PROVENANCE_PATH.fullmatch(path) else None
