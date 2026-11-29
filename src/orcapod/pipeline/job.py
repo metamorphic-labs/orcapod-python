@@ -1397,14 +1397,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             _warn_run_completion(summary)
         return summary
 
-    def _legacy_run_uri(self, exec_dag: OrcaDAG) -> str:
+    def _legacy_run_uri(self, exec_dag: OrcaDAG[JobNode]) -> str:
         """Compute the stored run URI using the former execution graph identity."""
         import hashlib
 
         # A run URI is a stored name. Keep main's content-based node equality
         # for this snapshot until the developer decides what it should hash
         # with the content-hash switch.
-        content_dag: OrcaDAG = OrcaDAG()
+        content_dag: OrcaDAG[JobNode] = OrcaDAG()
         for node in exec_dag.nodes():
             content_dag.add_node(node)
         for upstream, downstream in exec_dag.edges():
@@ -1583,7 +1583,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     )
 
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
-        exec_dag: OrcaDAG = OrcaDAG(key=self.dag.key_for)
+        exec_dag: OrcaDAG[JobNode] = OrcaDAG(key=self.dag.key_for)
         for node_hash, node in self._persistent_node_map.items():
             if node_hash not in excluded_hashes:
                 exec_dag.add_node(node)
