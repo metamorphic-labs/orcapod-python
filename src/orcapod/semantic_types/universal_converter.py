@@ -47,6 +47,7 @@ from orcapod.semantic_types.nested_none import (
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
     require_storable_in_struct_field,
+    require_supported_sets,
 )
 from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
 from orcapod.types import DataType, Schema, SchemaLike
@@ -334,6 +335,7 @@ class UniversalTypeConverter:
         for schema in schemas:
             for name, annotation in schema.items():
                 try:
+                    require_supported_sets(annotation, self.get_logical_type)
                     self._register_annotation(annotation)
                 except (
                     NestedNoneNotRestorableError,

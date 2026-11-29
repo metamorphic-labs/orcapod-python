@@ -20,6 +20,7 @@ Read path (``reconstruct_from_arrow``):
 from __future__ import annotations
 
 import logging
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -34,7 +35,10 @@ from orcapod.semantic_types.nested_none import (
     require_restorable_none,
     with_context,
 )
-from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
+from orcapod.semantic_types.nested_storage import (
+    NestedTypeNotStorableError,
+    require_supported_sets,
+)
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
@@ -45,6 +49,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_reconstructing_user_class: ContextVar[bool] = ContextVar(
+    "_reconstructing_user_class", default=False
+)
 
 # Extension type classes per (identity string, storage type, metadata). Two class objects
 # with one identity (a class defined again, two structural classes of one type) must
@@ -282,6 +289,8 @@ class UserClassLogicalTypeFactory:
             TypeError: If the class refers back to itself (directly or through other
                 classes), naming the field path, or a field type cannot be stored.
         """
+        if not _reconstructing_user_class.get():
+            require_supported_sets(python_type, converter.get_logical_type)
         record = uci.class_record(python_type, converter)
         storage_type, field_annotations = self._storage(python_type, converter)
         identity = uci.identity_string(record)
@@ -398,7 +407,13 @@ class UserClassLogicalTypeFactory:
             raise
         except (TypeError, ValueError) as exc:
             raise TypeIdentityError(str(exc)) from exc
-        _ = converter.register_python_class(cls)
+        # Rebuilding an existing logical type uses the same factory registration
+        # as a new declaration, including registration of any nested classes.
+        token = _reconstructing_user_class.set(True)
+        try:
+            _ = converter.register_python_class(cls)
+        finally:
+            _reconstructing_user_class.reset(token)
         lt = converter.get_logical_type_for_python_type(cls)
         if not isinstance(lt, UserClassLogicalType):
             raise TypeIdentityError(

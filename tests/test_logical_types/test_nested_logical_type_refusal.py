@@ -29,8 +29,12 @@ import pydantic
 import pytest
 
 import orcapod as op
+from orcapod.contexts import get_default_context
+from orcapod.core.datagrams import Data
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.logical_types.protocols import TypeConverterProtocol
 from orcapod.operators import MapData
+from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
 from orcapod.sources import DictSource
 
 # A declared type whose value would not read back as declared -> one value of it.
@@ -165,12 +169,82 @@ def test_the_refusal_says_how_to_keep_the_value() -> None:
     assert "dict[str, list[int]]" in message
 
 
+@dataclasses.dataclass(frozen=True)
+class SetPoint:
+    x: int
+
+
+@op.dataclass(frozen=True)
+class StructuralSetPoint:
+    x: int
+
+
+class ModelSetPoint(pydantic.BaseModel, frozen=True):
+    x: int
+
+
+@dataclasses.dataclass
+class HoldsPointSet:
+    points: set[SetPoint]
+
+
+@pytest.mark.parametrize("point_type", [SetPoint, StructuralSetPoint, ModelSetPoint])
+def test_a_source_rejects_sets_of_user_classes(point_type: type) -> None:
+    with pytest.raises(
+        NestedTypeNotStorableError,
+        match=rf"'points'.*Use list\[{point_type.__name__}\]",
+    ):
+        _ = DictSource(
+            [{"points": set()}],
+            data_schema={"points": set[point_type]},
+            source_id="user_class_set",
+        )
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        list[set[SetPoint]],
+        set[SetPoint] | None,
+        dict[str, set[SetPoint]],
+        HoldsPointSet,
+    ],
+)
+def test_data_rejects_nested_sets_in_the_declared_schema(declared: Any) -> None:
+    with pytest.raises(
+        NestedTypeNotStorableError, match=r"'points'.*Use list\[SetPoint\]"
+    ):
+        _ = Data({"points": None}, python_schema={"points": declared})
+
+
+def test_registering_a_class_rejects_a_set_field() -> None:
+    converter = get_default_context().type_converter
+    assert isinstance(converter, TypeConverterProtocol)
+    with pytest.raises(
+        NestedTypeNotStorableError, match=r"HoldsPointSet\.points.*Use list\[SetPoint\]"
+    ):
+        _ = converter.register_python_class(HoldsPointSet)
+
+
+def test_a_pod_rejects_a_set_of_user_classes_at_definition() -> None:
+    with pytest.raises(
+        NestedTypeNotStorableError, match=r"'got'.*Use list\[SetPoint\]"
+    ):
+        _consumer(set[SetPoint])
+    with pytest.raises(
+        NestedTypeNotStorableError, match=r"'out'.*Use list\[SetPoint\]"
+    ):
+        _producer(set[SetPoint], set())
+
+
 # ---------------------------------------------------------------------------
 # Accepted: the positions that keep the declared type
 # ---------------------------------------------------------------------------
 
 ACCEPTED: dict[str, tuple[Any, Any]] = {
     "set_int": (set[int], {3, 1, 2}),
+    "set_path": (set[Path], {Path("/a"), Path("/b")}),
+    "list_of_user_classes": (list[SetPoint], [SetPoint(2), SetPoint(1)]),
     "list_of_sets": (list[set[int]], [{2, 1}, {3}]),
     "list_of_paths": (list[Path], [Path("/a"), Path("/b")]),
     "dict_of_lists": (dict[str, list[int]], {"a": [2, 1]}),

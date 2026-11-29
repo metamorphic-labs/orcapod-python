@@ -288,6 +288,9 @@ fields is not covered: a struct whose fields are in another order is another typ
 | `user class, exact (dataclass)` | kept | kept | refused | refused |
 | `user class, structural (orcapod.dataclass)` | kept | kept | refused | refused |
 
+Orcapod 0.4.0 refuses declarations of sets of struct-stored user classes before storage.
+Use `list[T]` for those classes.
+
 ## Library value type
 
 | Type | in-memory | Delta | SQLite | PostgreSQL |

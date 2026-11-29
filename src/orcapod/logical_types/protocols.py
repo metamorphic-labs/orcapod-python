@@ -26,6 +26,10 @@ class TypeConverterProtocol(Protocol):
     ``UniversalTypeConverter`` is the canonical implementation.
     """
 
+    def get_logical_type(self, python_type: type) -> "LogicalTypeProtocol | None":
+        """Look up an existing logical type without synthesizing one."""
+        ...
+
     def register_python_class(self, annotation: Any) -> "pa.DataType":
         """Ensure a ``LogicalType`` is registered for ``annotation`` and return the Arrow column data type.
 

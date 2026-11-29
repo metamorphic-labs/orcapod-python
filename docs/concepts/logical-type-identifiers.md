@@ -150,6 +150,10 @@ that the element is a plain Arrow type, which a reader takes from the storage
 (`large_list<large_string>`). A stored column whose storage is not a list of the element its
 name names is refused with `LogicalTypeIdentifierError`.
 
+Orcapod 0.4.0 refuses `set[T]` of a user class stored as a struct when the type is declared,
+including declarations nested inside other types. Use `list[T]` for these classes.
+Sets of primitives and scalar-stored logical types such as `Path` and `UUID` are supported.
+
 ```python
 from orcapod.sources import DictSource
 

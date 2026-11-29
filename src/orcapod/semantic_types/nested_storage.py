@@ -12,16 +12,111 @@ declared type.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+import typing
+from types import UnionType
+from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
+    from orcapod.logical_types.protocols import LogicalTypeProtocol
+    from orcapod.types import SchemaLike
 
 _FOLLOW_UP = "ITL-1150"
 
 
 class NestedTypeNotStorableError(ValueError):
-    """A logical type is declared where storage cannot keep it (ITL-1150)."""
+    """A nested type is declared where storage cannot represent it faithfully."""
+
+
+def require_supported_sets(
+    annotation: object,
+    get_logical_type: Callable[[type], LogicalTypeProtocol | None],
+) -> None:
+    """Refuse declared sets of struct-stored user classes (ITL-922).
+
+    Args:
+        annotation: A declared Python type, possibly a nested container or union.
+        get_logical_type: Look up existing logical types without registering new ones.
+
+    Raises:
+        NestedTypeNotStorableError: If a set has a struct-stored user class element.
+    """
+    from orcapod.logical_types import user_class_identity as uci
+    from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
+    from orcapod.semantic_types.nested_none import with_context
+
+    seen: set[type] = set()
+
+    def visit(declared: object) -> None:
+        """Check a generic's arguments or the stored fields of a user class."""
+        origin: object = get_origin(declared)
+        args: tuple[object, ...] = get_args(declared)
+        if origin is set and args:
+            element = args[0]
+            if get_origin(element) in (typing.Union, UnionType):
+                members = tuple(
+                    arg for arg in get_args(element) if arg is not type(None)
+                )
+                if len(members) == 1:
+                    element = members[0]
+            if isinstance(element, type) and uci.class_kind(element) is not None:
+                import pyarrow as pa
+
+                logical_type = get_logical_type(element)
+                if logical_type is None or pa.types.is_struct(
+                    logical_type.get_arrow_extension_type().storage_type
+                ):
+                    raise NestedTypeNotStorableError(
+                        "Sets of user classes are not supported in this version. "
+                        f"Use list[{element.__qualname__}] instead (ITL-922)."
+                    )
+        if origin in (list, set, dict, tuple, typing.Union, UnionType):
+            for arg in args:
+                visit(arg)
+            return
+        if (
+            not isinstance(declared, type)
+            or declared in seen
+            or uci.class_kind(declared) is None
+        ):
+            return
+        seen.add(declared)
+        logical_type = get_logical_type(declared)
+        if logical_type is not None and not isinstance(
+            logical_type, UserClassLogicalType
+        ):
+            return
+        try:
+            hints = uci.type_hints(declared)
+        except ValueError:
+            # Class registration reports unresolved hints when it builds the type.
+            return
+        for name in uci.stored_field_names(declared):
+            field: object = hints.get(name, Any)
+            try:
+                visit(field)
+            except NestedTypeNotStorableError as exc:
+                raise with_context(
+                    f"{declared.__qualname__}.{name} ({field})", exc
+                ) from exc
+
+    visit(annotation)
+
+
+def require_supported_schema_sets(
+    schema: SchemaLike,
+    get_logical_type: Callable[[type], LogicalTypeProtocol | None],
+) -> None:
+    """Check set declarations in a Python schema, naming the affected column."""
+    from orcapod.semantic_types.nested_none import with_context
+
+    for name, annotation in schema.items():
+        try:
+            require_supported_sets(annotation, get_logical_type)
+        except NestedTypeNotStorableError as exc:
+            raise with_context(f"Column {name!r} ({annotation})", exc) from exc
 
 
 def require_storable_in_struct_field(arrow_type: pa.DataType) -> None:

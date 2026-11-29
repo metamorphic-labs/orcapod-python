@@ -37,6 +37,7 @@ from orcapod.errors import CanonicalOrderError
 from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.semantic_types.canonical_order import canonical_python_value
+from orcapod.semantic_types.nested_storage import require_supported_schema_sets
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, DataType, DataValue, Schema, SchemaLike
 from orcapod.utils import arrow_utils
@@ -172,6 +173,10 @@ class Datagram(ContentIdentifiableBase):
                 data_columns[k] = v
 
         super().__init__(data_context=data_context or extracted_context)
+        if python_schema is not None:
+            require_supported_schema_sets(
+                python_schema, self.data_context.type_converter.get_logical_type
+            )
         self._datagram_uuid = record_uuid
 
         self._data_dict: dict[str, DataValue] | None = data_columns

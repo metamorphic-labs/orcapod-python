@@ -484,6 +484,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         data_schema=data_schema,
                         data_context=saved_context,
                         arrow_schemas=arrow_schemas,
+                        _from_saved=True,
                     )
                     # The saved hashes, and the saved type text of a column whose
                     # class this process has not registered yet (ITL-1138).

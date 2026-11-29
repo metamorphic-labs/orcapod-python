@@ -59,6 +59,7 @@ from orcapod.core.streams.base import (
 from orcapod.errors import SourceSpecMismatchError, UnboundSourceError
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.logical_types.user_class_identity import equivalent_hints
+from orcapod.semantic_types.nested_storage import require_supported_schema_sets
 from orcapod.system_constants import constants
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.types import ColumnConfig, ContentHash, Schema
@@ -554,6 +555,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         label: str | None = None,
         config: OrcapodConfig | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
+        *,
+        _from_saved: bool = False,
     ) -> None:
         super().__init__(label=label, data_context=data_context, config=config)
         if isinstance(tag_schema, pa.Schema) or isinstance(data_schema, pa.Schema):
@@ -594,9 +597,11 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         # together (ITL-640).
         self._saved_arrow_texts: dict[str, Any] | None = None
         if arrow_schemas is None:
-            missing = _columns_without_arrow_type(
-                tag_schema, data_schema, self.data_context.type_converter
-            )
+            converter = self.data_context.type_converter
+            if not _from_saved:
+                require_supported_schema_sets(tag_schema, converter.get_logical_type)
+                require_supported_schema_sets(data_schema, converter.get_logical_type)
+            missing = _columns_without_arrow_type(tag_schema, data_schema, converter)
             if missing:
                 raise _no_arrow_type_error(name, missing)
 
@@ -1603,6 +1608,8 @@ class SourceNode(SourceNodeBase):
                 if isinstance(stream, SourceNodeBase)
                 else typed_arrow_schemas(stream)
             ),
+            _from_saved=isinstance(stream, SourceNodeBase)
+            and stream._saved_arrow_texts is not None,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
         )
         if isinstance(stream, SourceNodeBase):
             # A loaded job's slot keeps all its saved state (ITL-1138, ITL-640),
@@ -1656,6 +1663,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         bound_source: StreamProtocol | None = None,
         data_context: str | contexts.DataContext | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
+        *,
+        _from_saved: bool = False,
     ) -> None:
         from orcapod.pipeline.source_consistency import (
             binding_dependency_error,
@@ -1678,6 +1687,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 # source's types (CodeRabbit on PR 454).
                 source_tag, source_data = typed_arrow_schemas(bound_source)
                 converter = contexts.resolve_context(data_context).type_converter
+                if tag_schema is not None:
+                    require_supported_schema_sets(
+                        tag_schema, converter.get_logical_type
+                    )
+                if data_schema is not None:
+                    require_supported_schema_sets(
+                        data_schema, converter.get_logical_type
+                    )
                 arrow_schemas = (
                     source_tag
                     if tag_schema is None
@@ -1696,6 +1713,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             data_schema=data_schema,
             data_context=data_context,
             arrow_schemas=arrow_schemas,
+            _from_saved=_from_saved,
         )
         self._bound_source: StreamProtocol | None = None
         self._declared_form: _DeclaredForm | None = None
@@ -2323,6 +2341,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     tag_schema=stream.tag_schema,
                     data_schema=stream.data_schema,
                     arrow_schemas=stream._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
+                    _from_saved=stream._saved_arrow_texts is not None,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                     bound_source=stream.bound_source,
                 )
                 node._take_saved_state_of(stream)
@@ -2334,6 +2353,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     tag_schema=stream.tag_schema,
                     data_schema=stream.data_schema,
                     arrow_schemas=stream._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
+                    _from_saved=stream._saved_arrow_texts is not None,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                     bound_source=None,
                 )
                 node._take_saved_state_of(stream)
@@ -2385,6 +2405,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             tag_schema=slot.tag_schema,
             data_schema=slot.data_schema,
             arrow_schemas=slot._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
+            _from_saved=slot._saved_arrow_texts is not None,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
         )
         node._take_saved_state_of(slot)
         if bound_source is not None:
@@ -2402,6 +2423,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             tag_schema=self._tag_schema,
             data_schema=self._data_schema,
             arrow_schemas=self._given_arrow_schemas,
+            _from_saved=self._saved_arrow_texts is not None,
         )
         node._take_saved_state_of(self)
         return node

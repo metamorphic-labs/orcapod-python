@@ -46,6 +46,7 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
+from orcapod.semantic_types.nested_storage import require_supported_schema_sets
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash, ColumnConfig, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
@@ -368,6 +369,9 @@ class PollingSource(RootSource, Generic[T]):
                 {k: v for k, v in unified_schema.items() if k not in tag_cols_set}
             )
             if self._declared_arrow is None:
+                require_supported_schema_sets(
+                    unified_schema, self.data_context.type_converter.get_logical_type
+                )
                 self._declared_arrow = declared_arrow_schema(
                     unified_schema, self.data_context.type_converter
                 )
