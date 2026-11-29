@@ -12,6 +12,7 @@ from typing_extensions import override
 from orcapod import contexts
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.output_bindings import (
+    binding_checked_rows,
     bindings_changed,
     capture_output_bindings,
     identity_lock,
@@ -839,7 +840,9 @@ class CachedSource(RootSource):
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         self._ensure_stream()
         assert self._cached_stream is not None
-        return self._cached_stream.iter_data()
+        return binding_checked_rows(
+            self._cached_stream.iter_data(), self._source_bindings
+        )
 
     def as_table(
         self,
@@ -879,10 +882,13 @@ class CachedSource(RootSource):
         wrapped source's own reason when it has none to give).
         """
         check_head_size(n)
-        if self._cached_stream is not None and not self.is_stale:
-            return head_of(
-                self._cached_stream.head(n, columns=columns, all_info=all_info), self
-            )
+        # is_stale can discard the cached stream while refreshing its binding.
+        if (
+            self._cached_stream is not None
+            and not self.is_stale
+            and (stream := self._cached_stream) is not None
+        ):
+            return head_of(stream.head(n, columns=columns, all_info=all_info), self)
         wrapped = head_of(
             self._source.head(0, columns=columns, all_info=all_info), self
         )

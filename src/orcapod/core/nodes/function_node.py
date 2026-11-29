@@ -2689,7 +2689,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         from orcapod.pipeline.observer import NoOpObserver
 
-        bindings = capture_output_bindings(self, input_stream)
+        try:
+            bindings = capture_output_bindings(self, input_stream)
+        except BaseException:
+            self.clear_cache()
+            raise
         if load_only:
             return self._output_stream(
                 self._execute_load_only(input_stream, observer), bindings

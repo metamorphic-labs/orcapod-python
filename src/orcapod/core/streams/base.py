@@ -24,7 +24,12 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 
-from orcapod.core.output_bindings import require_current_outputs
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    capture_output_bindings,
+    require_current_bindings,
+    require_current_outputs,
+)
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
 from orcapod.core.identity_chains import (
@@ -501,6 +506,7 @@ class CompleteStreamFeed:
         """
         self._stream = stream
         self._batches: deque[pa.RecordBatch] | None = None
+        self._bindings: OutputBindings | None = None
         self._failure: BaseException | None = None
 
     async def next(self) -> pa.RecordBatch | None:
@@ -509,23 +515,28 @@ class CompleteStreamFeed:
         The stream's table is read on the first call, not when the channel is opened;
         batches with no rows are skipped.
         """
-        require_current_outputs(self._stream)
+        if self._bindings is None:
+            self._bindings = capture_output_bindings(self._stream)
+        else:
+            require_current_bindings(self._bindings)
         if self._failure is not None:
             # The stream was read once and preparing its batches failed: the same
             # error again, never a second read of the stream.
             raise self._failure
         if self._batches is None:
             try:
-                self._batches = deque(
+                batches = deque(
                     batch
                     for batch in self._row_built_table().to_batches(
                         max_chunksize=SOURCE_BATCH_ROWS
                     )
                     if batch.num_rows
                 )
+                require_current_bindings(self._bindings)
             except BaseException as failure:
                 self._failure = failure
                 raise
+            self._batches = batches
         return self._batches.popleft() if self._batches else None
 
     def _row_built_table(self) -> pa.Table:

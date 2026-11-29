@@ -1265,26 +1265,21 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
 
         # The checker cannot match the side-effect node's mixin against the protocol.
         node = cast("StreamProtocol", cast(object, self))
-        bindings = capture_output_bindings(node, input_stream)
         self._held_rows = None
-        if load_only:
-            try:
-                rows = list(input_stream.iter_data())
-            except BaseException:
-                # A run that raised defines no rows, as on the async path (ITL-1121).
-                self.clear_cache()
-                raise
-            self._hold(rows, load_only=True)
-            return rows_as_output_stream(rows, node, bindings=bindings)
         try:
-            results = self._deliver_rows(input_stream, run_id=run_id)
+            bindings = capture_output_bindings(node, input_stream)
+            results = (
+                list(input_stream.iter_data())
+                if load_only
+                else self._deliver_rows(input_stream, run_id=run_id)
+            )
+            self._hold(results, load_only=load_only)
+            return rows_as_output_stream(results, node, bindings=bindings)
         except BaseException:
             # A run that raised defines no rows: the node is stale, and so is every
             # node below it (ITL-1095).
             self.clear_cache()
             raise
-        self._hold(results)
-        return rows_as_output_stream(results, node, bindings=bindings)
 
     def _deliver_rows(
         self, input_stream: StreamProtocol, *, run_id: str | None

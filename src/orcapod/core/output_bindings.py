@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from threading import RLock
-from typing import Protocol, TypeAlias, cast
+from typing import Protocol, TypeAlias, TypeVar, cast
 
 from orcapod.errors import StaleOutputError
 
@@ -35,6 +35,7 @@ class _BindingSlot(_UpstreamElement, Protocol):
 
 
 OutputBindings: TypeAlias = tuple[tuple[_BindingSlot, int], ...]
+_Row = TypeVar("_Row")
 
 
 class MaterializedOutput:
@@ -54,6 +55,22 @@ def require_current_bindings(bindings: OutputBindings) -> None:
                 f"This output was computed before slot {slot.name!r} was rebound. "
                 "Please read the node again."
             )
+
+
+def binding_checked_rows(
+    rows: Iterator[_Row], bindings: OutputBindings
+) -> Iterator[_Row]:
+    """Keep a row iterator tied to the bindings that produced its snapshot."""
+    if not bindings:
+        return rows
+    return _iter_bound_rows(rows, bindings)
+
+
+def _iter_bound_rows(rows: Iterator[_Row], bindings: OutputBindings) -> Iterator[_Row]:
+    for row in rows:
+        require_current_bindings(bindings)
+        yield row
+    require_current_bindings(bindings)
 
 
 def _binding_slot(stream: _UpstreamElement) -> _BindingSlot | None:
@@ -80,6 +97,11 @@ _EMPTY = _FixedLineage()
 _topology_version = 0
 _MEMO_KEY = "_output_binding_lineage"
 _CAPTURE_KEY = "_output_binding_capture"
+
+
+def output_lineage_version() -> int:
+    """Return the version of the upstream graph used to capture bindings."""
+    return _topology_version
 
 
 def invalidate_output_lineage() -> None:

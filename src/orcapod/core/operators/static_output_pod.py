@@ -47,6 +47,7 @@ from orcapod.utils.provisional import note_provisional_use, provisional_class_na
 from orcapod.core.output_bindings import (
     MaterializedOutput,
     OutputBindings,
+    binding_checked_rows,
     bindings_changed,
     capture_output_bindings,
     require_current_bindings,
@@ -1496,6 +1497,7 @@ class RowsOnRead(MaterializedOutput):
         for row in self._rows:
             self._require_current_output()
             yield row
+        self._require_current_output()
 
     def __iter__(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         return self.iter_data()
@@ -2032,7 +2034,9 @@ class DynamicPodStream(StreamBase):
         assert self._cached_stream is not None, (
             "StreamProtocol has not been updated or is empty."
         )
-        return self._cached_stream.iter_data()
+        return binding_checked_rows(
+            self._cached_stream.iter_data(), self._kept_bindings
+        )
 
     def produced_stream(self) -> StreamProtocol:
         """The stream the operator returned for the current inputs (computed if stale).
