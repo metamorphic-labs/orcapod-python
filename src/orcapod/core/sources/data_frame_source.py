@@ -4,18 +4,19 @@ import logging
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-import pandas as pd
 import polars as pl
 import pyarrow as pa
 
-from orcapod.core.sources.base import RootSource
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.stream_builder import SourceStreamBuilder
+from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
-    normalize_record_id_columns,
+    SourceStreamBuilder,
     declare_native_custom_system_tags,
+    normalize_record_id_columns,
+    read_arrow_frame_input,
     require_custom_system_tags,
     require_custom_system_tags_values,
+    require_live_logical_types,
     require_supported_nullable_types,
 )
 from orcapod.errors import InputValidationError
@@ -25,11 +26,7 @@ from orcapod.utils.schema_utils import _normalize_column_list
 from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 if TYPE_CHECKING:
-    from polars._typing import (
-        ArrowArrayExportable,
-        ArrowStreamExportable,
-        FrameInitTypes,
-    )
+    from polars._typing import FrameInitTypes
 
 logger = logging.getLogger(__name__)
 
@@ -75,18 +72,13 @@ class DataFrameSource(RootSource):
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
 
-        arrow_input_schema = None
-        # Keep pandas and Polars on their native paths even if they export Arrow.
-        # For Arrow inputs, materialize once before Polars drops field metadata.
-        if not isinstance(data, (pd.DataFrame, pl.DataFrame, pl.Series)) and (
-            hasattr(data, "__arrow_c_stream__") or hasattr(data, "__arrow_c_array__")
-        ):
-            # Like Polars, prefer the array export when both are available.
-            if hasattr(data, "__arrow_c_array__"):
-                batch = pa.record_batch(cast("ArrowArrayExportable", data))
-                arrow_input = pa.Table.from_batches([batch])
-            else:
-                arrow_input = pa.table(cast("ArrowStreamExportable", data))
+        input_schema = arrow_input_schema = None
+        if (
+            arrow_frame := read_arrow_frame_input(
+                data, system_tag_columns=system_tag_columns
+            )
+        ) is not None:
+            arrow_input, input_schema = arrow_frame
             if schema is None:
                 require_custom_system_tags(arrow_input, system_tag_columns)
             else:
@@ -123,9 +115,10 @@ class DataFrameSource(RootSource):
 
         tag_columns = _normalize_column_list(tag_columns)
 
-        require_supported_nullable_types(
-            polars_data_utils.get_system_columns(df).to_arrow().schema
-        )
+        system_schema = polars_data_utils.get_system_columns(df).to_arrow().schema
+        require_supported_nullable_types(system_schema)
+        if input_schema is None:
+            require_live_logical_types(system_schema)
         df = polars_data_utils.drop_system_columns(df)
 
         missing = set(tag_columns) - set(df.columns)
@@ -133,6 +126,8 @@ class DataFrameSource(RootSource):
             raise ValueError(f"TagProtocol column(s) not found in data: {missing}")
 
         arrow_table = df.to_arrow()
+        if input_schema is None:
+            require_live_logical_types(arrow_table.schema, exclude=system_tag_columns)
         if schema is not None:
             require_supported_nullable_types(schema)
             if arrow_input_schema is None:
@@ -140,6 +135,7 @@ class DataFrameSource(RootSource):
                 require_custom_system_tags(
                     arrow_table, system_tag_columns, schema=schema
                 )
+            require_live_logical_types(schema)
             arrow_table = arrow_table.cast(schema)
         elif arrow_input_schema is not None:
             arrow_table = arrow_utils.restore_schema_nullability(
@@ -167,6 +163,7 @@ class DataFrameSource(RootSource):
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
             system_tag_columns=system_tag_columns,
+            input_schema=input_schema if schema is None else schema,
         )
 
         self._stream = result.stream

@@ -23,6 +23,7 @@ class Payload:
 
 
 _STORAGE = pa.large_list(pa.struct([("key", pa.float64()), ("value", pa.int64())]))
+_METADATA = b'{"value_hash":"stored"}'
 
 
 class PayloadCodec(BaseLogicalType):
@@ -31,11 +32,13 @@ class PayloadCodec(BaseLogicalType):
 
     @override
     def get_arrow_extension_type(self) -> pa.ExtensionType:
-        factory = make_arrow_extension_type(self.logical_type_name, _STORAGE)
+        factory = make_arrow_extension_type(self.logical_type_name, _STORAGE, _METADATA)
         return cast("Callable[[], pa.ExtensionType]", factory)()
 
     def get_polars_extension_type(self) -> Any:
-        factory = make_polars_extension_type(self.logical_type_name, _STORAGE)
+        factory = make_polars_extension_type(
+            self.logical_type_name, _STORAGE, _METADATA.decode("ascii")
+        )
         return cast("Callable[[], Any]", factory)()
 
     def python_to_storage(

@@ -16,6 +16,7 @@ from orcapod.core.sources.stream_builder import (
     normalize_record_id_columns,
     declare_native_custom_system_tags,
     require_supported_nullable_types,
+    require_live_logical_types,
 )
 from orcapod.types import DataValue, SchemaLike
 from orcapod.utils import arrow_utils
@@ -96,6 +97,7 @@ class DictSource(RootSource):
         # pa.Schema directly via data_schema; route to the converter accordingly.
         if isinstance(data_schema, pa.Schema):
             require_supported_nullable_types(data_schema)
+            require_live_logical_types(data_schema, exclude=system_tag_columns)
             arrow_table = arrow_table_for_rows(
                 self.data_context.type_converter,
                 rows,

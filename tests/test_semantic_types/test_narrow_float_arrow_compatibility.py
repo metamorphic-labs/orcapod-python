@@ -56,6 +56,7 @@ class _NativeWrapper:
 
 _INT_STORAGE = pa.struct([("value", pa.int64())])
 _CUSTOM_NAME = "test.itl1591.custom-integer"
+_CUSTOM_METADATA = b'{"value_hash":"stored"}'
 
 
 @final
@@ -65,11 +66,15 @@ class _CustomIntegerCodec(BaseLogicalType):
 
     @override
     def get_arrow_extension_type(self) -> pa.ExtensionType:
-        factory = make_arrow_extension_type(_CUSTOM_NAME, _INT_STORAGE)
+        factory = make_arrow_extension_type(
+            _CUSTOM_NAME, _INT_STORAGE, _CUSTOM_METADATA
+        )
         return cast("Callable[[], pa.ExtensionType]", factory)()
 
     def get_polars_extension_type(self) -> Any:
-        factory = make_polars_extension_type(_CUSTOM_NAME, _INT_STORAGE)
+        factory = make_polars_extension_type(
+            _CUSTOM_NAME, _INT_STORAGE, _CUSTOM_METADATA.decode("ascii")
+        )
         return cast("Callable[[], Any]", factory)()
 
     def python_to_storage(
@@ -262,7 +267,7 @@ def _source_result(case: str, kind: str, asynchronous: bool) -> dict[str, Any]:
 
 @pytest.fixture(scope="module")
 def main_results() -> dict[str, Any]:
-    """Rows, hashes and pre-existing map errors recorded on main at 14def388."""
+    """Rows, hashes and source diagnostics recorded on main at 2b4d30dc."""
     return json.loads(
         Path(__file__).with_name("narrow_float_arrow_main.json").read_text()
     )

@@ -34,10 +34,10 @@ class LogicalLabeled(BaseLogicalType):
     """Toy logical type for ``Labeled``; storage is irrelevant to the lookup."""
 
     _arrow_ext_class = make_arrow_extension_type(
-        "test.labeled_ndarray", pa.large_binary()
+        "test.labeled_ndarray", pa.large_binary(), b'{"value_hash":"stored"}'
     )
     _polars_ext_class = make_polars_extension_type(
-        "test.labeled_ndarray", pa.large_binary()
+        "test.labeled_ndarray", pa.large_binary(), '{"value_hash":"stored"}'
     )
     logical_type_name: str = "test.labeled_ndarray"
     python_type: type = Labeled

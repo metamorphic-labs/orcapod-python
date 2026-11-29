@@ -40,7 +40,7 @@ class LogicalThing(BaseLogicalType):
 
     instances: ClassVar[int] = 0
     _arrow_ext_class = make_arrow_extension_type(
-        THING_EXTENSION_NAME, pa.large_string()
+        THING_EXTENSION_NAME, pa.large_string(), b'{"value_hash":"stored"}'
     )
     _polars_ext_class = make_polars_extension_type(
         THING_EXTENSION_NAME, pa.large_string()
@@ -93,7 +93,9 @@ class SlowThing:
 class LogicalSlowThing(LogicalThing):
     """Logical type for ``SlowThing``; its constructor sleeps."""
 
-    _arrow_ext_class = make_arrow_extension_type(SLOW_EXTENSION_NAME, pa.large_string())
+    _arrow_ext_class = make_arrow_extension_type(
+        SLOW_EXTENSION_NAME, pa.large_string(), b'{"value_hash":"stored"}'
+    )
     _polars_ext_class = make_polars_extension_type(
         SLOW_EXTENSION_NAME, pa.large_string()
     )
@@ -114,7 +116,9 @@ SUB_EXTENSION_NAME = "orcapod_test.deferred_sub_thing"
 class LogicalSubThing(LogicalThing):
     """Logical type for ``SubThing``, deferred while ``Thing``'s is registered."""
 
-    _arrow_ext_class = make_arrow_extension_type(SUB_EXTENSION_NAME, pa.large_string())
+    _arrow_ext_class = make_arrow_extension_type(
+        SUB_EXTENSION_NAME, pa.large_string(), b'{"value_hash":"stored"}'
+    )
     _polars_ext_class = make_polars_extension_type(
         SUB_EXTENSION_NAME, pa.large_string()
     )
@@ -137,7 +141,7 @@ class LogicalExactThing(LogicalThing):
     """Deferred logical type for ``ExactThing`` only."""
 
     _arrow_ext_class = make_arrow_extension_type(
-        EXACT_EXTENSION_NAME, pa.large_string()
+        EXACT_EXTENSION_NAME, pa.large_string(), b'{"value_hash":"stored"}'
     )
     _polars_ext_class = make_polars_extension_type(
         EXACT_EXTENSION_NAME, pa.large_string()
