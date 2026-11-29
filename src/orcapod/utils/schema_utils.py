@@ -634,7 +634,7 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
         try:
             converted = converter.python_schema_to_arrow_schema(single)
         except (TypeError, ValueError):
-            converter.ensure_types_registered_for_schemas(single)
+            converter.resolve_schema_types(single)
             converted = converter.python_schema_to_arrow_schema(single)
         fields.append(converted.field(name))
     return pa.schema(fields)

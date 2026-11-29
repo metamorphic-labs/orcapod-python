@@ -71,11 +71,11 @@ from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.system_constants import constants
-from orcapod.semantic_types.nested_storage import (
+from orcapod.semantic_types.declarations import (
     build_from_existing,
     checking_declarations,
-    require_supported_sets,
 )
+from orcapod.semantic_types.nested_storage import require_supported_sets
 from orcapod.types import (
     ColumnConfig,
     PipelineConfig,
@@ -169,7 +169,7 @@ class _FunctionPodBase(TraceableBase):
                 data_function.output_data_schema,
             )
         # Register types for schema validation, excluding ctx (not a data column).
-        self.data_context.type_converter.ensure_types_registered_for_schemas(
+        self.data_context.type_converter.resolve_schema_types(
             self.input_data_schema,
             data_function.output_data_schema,
         )

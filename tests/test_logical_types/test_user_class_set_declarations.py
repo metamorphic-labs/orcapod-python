@@ -25,6 +25,7 @@ from orcapod.databases import InMemoryArrowDatabase
 from orcapod.logical_types.dataclass_logical_type_factory import (
     DataclassLogicalTypeFactory,
 )
+from orcapod.logical_types.list_logical_type_factory import ListLogicalTypeFactory
 from orcapod.logical_types.protocols import TypeConverterProtocol
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
@@ -46,6 +47,11 @@ class Point:
 @dataclass
 class PointSet:
     points: set[Point]
+
+
+@dataclass(frozen=True)
+class PlainPoint:
+    x: int
 
 
 class LegacyPoll:
@@ -134,6 +140,7 @@ def test_each_definition_calls_the_guard_once() -> None:
         lambda: DataclassLogicalTypeFactory().create_for_python_type(
             PointSet, converter
         ),
+        lambda: ListLogicalTypeFactory().create_for_python_type(set[Point], converter),
     ):
         with (
             guard_calls() as calls,
@@ -141,6 +148,79 @@ def test_each_definition_calls_the_guard_once() -> None:
         ):
             _ = define()
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize("row_type", [Datagram, Data, Tag])
+@pytest.mark.parametrize("arrow_backed", [False, True])
+def test_with_columns_checks_only_new_python_declarations(
+    row_type: type[Datagram], arrow_backed: bool
+) -> None:
+    legacy = cast("dict[str, DataValue]", {"id": 1, "points": {Point(1)}})
+    row = row_type(_legacy_table() if arrow_backed else legacy)
+    value = cast("dict[str, DataValue]", {"new": {Point(2)}})
+    with (
+        guard_calls() as calls,
+        pytest.raises(
+            NestedTypeNotStorableError, match=r"Column 'new'.*Use list\[Point\]"
+        ),
+    ):
+        row.with_columns({"new": set[Point]}, **value)
+    assert len(calls) == 1
+
+    with guard_calls() as calls:
+        expanded = row.with_columns(
+            {"new": int, "unused": set[Point], "arrow": pa.int64()},
+            new=2,
+            arrow=3,
+            **cast("dict[str, DataValue]", {"inferred": {Point(3)}}),
+        )
+        assert expanded.as_dict()["inferred"] == {Point(3)}
+    assert len(calls) == 1
+
+    with guard_calls() as calls:
+        updated = row.with_columns({"new": pa.int64()}, new=2)
+        assert updated.as_dict()["new"] == 2
+    assert not calls
+
+
+def test_public_schema_registration_checks_the_batch_once() -> None:
+    converter = create_registry().get_context().type_converter
+    with guard_calls() as calls:
+        converter.ensure_types_registered_for_schemas(
+            Schema({"ids": set[int]}), Schema({"names": list[str]})
+        )
+    assert len(calls) == 1
+
+    with (
+        guard_calls() as calls,
+        pytest.raises(
+            NestedTypeNotStorableError, match=r"Column 'points'.*Use list\[Point\]"
+        ),
+    ):
+        converter.ensure_types_registered_for_schemas(
+            Schema({"ids": set[int]}), Schema({"points": set[Point]})
+        )
+    assert len(calls) == 1
+
+
+def test_dataclass_factory_uses_public_converter_protocol() -> None:
+    converter = create_registry().get_context().type_converter
+    members = {
+        name: staticmethod(getattr(converter, name))
+        for name, method in vars(TypeConverterProtocol).items()
+        if not name.startswith("_") and callable(method)
+    }
+    adapter = type("PublicConverterAdapter", (), members)()
+    # The adapter exposes only the public factory protocol, with no fallback.
+    with guard_calls() as calls:
+        logical_type = DataclassLogicalTypeFactory().create_for_python_type(
+            PlainPoint, cast(TypeConverterProtocol, cast(object, adapter))
+        )
+    assert isinstance(adapter, TypeConverterProtocol)
+    assert logical_type.get_arrow_extension_type().storage_type == pa.struct(
+        [pa.field("x", pa.int64())]
+    )
+    assert len(calls) == 1
 
 
 def test_rows_and_inference_never_call_the_guard() -> None:

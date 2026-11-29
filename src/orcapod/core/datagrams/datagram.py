@@ -37,10 +37,8 @@ from orcapod.errors import CanonicalOrderError
 from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.semantic_types.canonical_order import canonical_python_value
-from orcapod.semantic_types.nested_storage import (
-    checking_declarations,
-    require_supported_sets,
-)
+from orcapod.semantic_types.declarations import checking_declarations
+from orcapod.semantic_types.nested_storage import require_supported_sets
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, DataType, DataValue, Schema, SchemaLike
 from orcapod.utils import arrow_utils
@@ -158,7 +156,7 @@ class Datagram(ContentIdentifiableBase):
             self._check_declared_schema(python_schema)
 
     def _check_declared_schema(self, python_schema: SchemaLike) -> None:
-        """Validate a Python schema passed to a public constructor."""
+        """Validate a new Python column declaration."""
         require_supported_sets(
             self.data_context.type_converter.get_logical_type_for_python_type,
             python_schema,
@@ -1162,6 +1160,8 @@ class Datagram(ContentIdentifiableBase):
         Raises:
             ValueError: If any named column already exists, or a column
                 declared by a non-nullable ``pa.Field`` has the value ``None``.
+            NestedTypeNotStorableError: If a new Python column type declares a set
+                of struct-stored user classes.
         """
         if not updates:
             return self
@@ -1177,6 +1177,14 @@ class Datagram(ContentIdentifiableBase):
                 f"Columns already exist: {sorted(existing_overlaps)}. "
                 f"Use update() to modify existing columns."
             )
+
+        declared_python = {
+            name: annotation
+            for name, annotation in (column_types or {}).items()
+            if name in updates and not isinstance(annotation, (pa.DataType, pa.Field))
+        }
+        if declared_python and checking_declarations():
+            self._check_declared_schema(declared_python)
 
         has_arrow_types = column_types is not None and any(
             isinstance(t, (pa.DataType, pa.Field)) for t in column_types.values()
@@ -1199,16 +1207,7 @@ class Datagram(ContentIdentifiableBase):
         else:
             assert self._data_dict is not None
             new_data = {**self._data_dict, **updates}
-            schema = dict(self._ensure_python_schema())
-            if column_types:
-                # No Arrow types reach this branch (they take the Arrow path).
-                schema.update(
-                    {
-                        k: t
-                        for k, t in column_types.items()
-                        if not isinstance(t, (pa.DataType, pa.Field))
-                    }
-                )
+            schema = {**self._ensure_python_schema(), **declared_python}
             inferred = infer_python_schema_from_pylist_data([new_data])
             new_schema = Schema(
                 {k: schema.get(k, inferred.get(k, str)) for k in new_data}

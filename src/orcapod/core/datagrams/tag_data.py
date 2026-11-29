@@ -27,7 +27,7 @@ from orcapod import contexts
 from orcapod.core.datagrams.datagram import Datagram, context_key_field
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.system_constants import constants
-from orcapod.semantic_types.nested_storage import checking_declarations
+from orcapod.semantic_types.declarations import checking_declarations
 from orcapod.types import (
     ColumnConfig,
     ContentHash,

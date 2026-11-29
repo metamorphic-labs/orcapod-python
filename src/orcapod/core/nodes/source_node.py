@@ -62,11 +62,11 @@ from orcapod.core.streams.base import (
 from orcapod.errors import SourceSpecMismatchError, UnboundSourceError
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.logical_types.user_class_identity import equivalent_hints
-from orcapod.semantic_types.nested_storage import (
+from orcapod.semantic_types.declarations import (
     build_from_existing,
     checking_declarations,
-    require_supported_sets,
 )
+from orcapod.semantic_types.nested_storage import require_supported_sets
 from orcapod.system_constants import constants
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.types import ColumnConfig, ContentHash, Schema

@@ -44,9 +44,9 @@ from orcapod.semantic_types.nested_none import (
     unrestorable_none_error,
     with_context,
 )
+from orcapod.semantic_types.declarations import checking_declarations
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
-    checking_declarations,
     require_storable_in_struct_field,
     require_supported_sets,
 )
@@ -321,8 +321,15 @@ class UniversalTypeConverter:
                 tuples and raises a plain ``ValueError`` (``Unsupported
                 annotation``). The tuple-field refusal applies where a tuple is
                 converted to Arrow, in ``python_type_to_arrow_type`` and
-                ``python_schema_to_arrow_schema``.
+                ``python_schema_to_arrow_schema``. Also raised for sets of
+                struct-stored user classes (ITL-922).
         """
+        if checking_declarations():
+            require_supported_sets(self.get_logical_type_for_python_type, *schemas)
+        self.resolve_schema_types(*schemas)
+
+    def resolve_schema_types(self, *schemas: SchemaLike) -> None:
+        """Register types for conversion, restoration or already-checked schemas."""
         if self._logical_type_registry is None:
             return
         for schema in schemas:
@@ -1214,7 +1221,7 @@ class UniversalTypeConverter:
         through the intermediate Arrow type representation.
 
         Fast path: if the type is already in the registry, returns immediately.
-        Slow path: calls ``register_python_class`` to synthesise via factory, then
+        Slow path: resolves the type internally to synthesise via its factory, then
         returns the result of a fresh registry lookup.
 
         Args:
@@ -1385,10 +1392,10 @@ class UniversalTypeConverter:
             # factory in the semantic-type system (e.g. Pydantic BaseModel subclasses,
             # @dataclass classes, or any custom factory). This means DictSource users
             # do not need to pre-register types via a function pod.
-            # ensure_types_registered_for_schemas is idempotent and thread-safe; it is
+            # resolve_schema_types is idempotent and thread-safe; it is
             # a no-op for primitives and already-registered types.
             assert python_schema is not None, "Python schema should not be None here"
-            self.ensure_types_registered_for_schemas(python_schema)
+            self.resolve_schema_types(python_schema)
             arrow_schema = self.python_schema_to_arrow_schema(python_schema)
 
         if python_schema is None:

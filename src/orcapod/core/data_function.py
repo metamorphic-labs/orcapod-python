@@ -52,11 +52,11 @@ from orcapod.semantic_types.output_conformance import (
     check_conformance,
     normalize_output_numbers,
 )
-from orcapod.semantic_types.nested_storage import (
+from orcapod.semantic_types.declarations import (
     build_from_existing,
     checking_declarations,
-    require_supported_sets,
 )
+from orcapod.semantic_types.nested_storage import require_supported_sets
 from orcapod.types import ContentHash, DataValue, Schema, SchemaLike
 from orcapod.utils import schema_utils
 from orcapod.utils.canonical_type_names import stabilize_type_names

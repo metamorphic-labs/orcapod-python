@@ -9,10 +9,8 @@ from orcapod.core.sources._float_narrowing import (
     float32_column_names,
     warn_first_python_float,
 )
-from orcapod.semantic_types.nested_storage import (
-    checking_declarations,
-    require_supported_sets,
-)
+from orcapod.semantic_types.declarations import checking_declarations
+from orcapod.semantic_types.nested_storage import require_supported_sets
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,

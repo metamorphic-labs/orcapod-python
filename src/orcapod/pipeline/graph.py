@@ -345,7 +345,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         )
         from orcapod.core.nodes import FunctionNode, OperatorNode
         from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
-        from orcapod.semantic_types.nested_storage import build_from_existing
+        from orcapod.semantic_types.declarations import build_from_existing
         from orcapod.types import Schema
 
         path = Path(path)

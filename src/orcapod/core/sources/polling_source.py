@@ -47,11 +47,11 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
-from orcapod.semantic_types.nested_storage import (
+from orcapod.semantic_types.declarations import (
     build_from_existing,
     checking_declarations,
-    require_supported_sets,
 )
+from orcapod.semantic_types.nested_storage import require_supported_sets
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash, ColumnConfig, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils

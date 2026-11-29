@@ -58,10 +58,6 @@ class TypeConverterProtocol(Protocol):
         """
         ...
 
-    def _register_python_class(self, annotation: Any) -> "pa.DataType":
-        """Resolve a Python type for conversion or restoration."""
-        ...
-
     def register_storage_type(self, arrow_type: "pa.DataType") -> "pa.DataType":
         """Traverse an Arrow type bottom-up, registering extension types, and return a
         storage-safe type.

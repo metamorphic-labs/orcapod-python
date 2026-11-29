@@ -35,9 +35,12 @@ from orcapod.semantic_types.nested_none import (
     require_restorable_none,
     with_context,
 )
+from orcapod.semantic_types.declarations import (
+    build_from_existing,
+    checking_declarations,
+)
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
-    checking_declarations,
     require_supported_sets,
 )
 from orcapod.logical_types.registry import (
@@ -292,6 +295,15 @@ class UserClassLogicalTypeFactory:
             require_supported_sets(
                 converter.get_logical_type_for_python_type, annotation=python_type
             )
+            return build_from_existing(
+                self._create_logical_type, python_type, converter
+            )
+        return self._create_logical_type(python_type, converter)
+
+    def _create_logical_type(
+        self, python_type: type, converter: TypeConverterProtocol
+    ) -> UserClassLogicalType:
+        """Build the logical type after its declaration or during type resolution."""
         record = uci.class_record(python_type, converter)
         storage_type, field_annotations = self._storage(python_type, converter)
         identity = uci.identity_string(record)
@@ -330,7 +342,7 @@ class UserClassLogicalTypeFactory:
         for field_name in uci.stored_field_names(python_type):
             annotation = hints.get(field_name, Any)
             try:
-                arrow_type = converter._register_python_class(annotation)
+                arrow_type = converter.register_python_class(annotation)
                 # A field is a nested position: its None must be readable (ITL-1144).
                 require_restorable_none(
                     annotation,
@@ -408,7 +420,7 @@ class UserClassLogicalTypeFactory:
             raise
         except (TypeError, ValueError) as exc:
             raise TypeIdentityError(str(exc)) from exc
-        _ = converter._register_python_class(cls)
+        _ = build_from_existing(converter.register_python_class, cls)
         lt = converter.get_logical_type_for_python_type(cls)
         if not isinstance(lt, UserClassLogicalType):
             raise TypeIdentityError(
