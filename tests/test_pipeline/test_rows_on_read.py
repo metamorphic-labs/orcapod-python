@@ -1368,8 +1368,8 @@ def test_held_rows_with_nested_tokens_reach_the_successor(asynchronous: bool) ->
         ("end", "after"),
     ]
     assert stored.num_rows == 2
-    assert stored.schema.field("_source_x").type == _UNCONVERTIBLE
-    assert stored.column("_source_x").to_pylist() == [[[], [[]]], [[], [[]]]]
+    assert stored.schema.field("_input_source_x").type == _UNCONVERTIBLE
+    assert stored.column("_input_source_x").to_pylist() == [[[], [[]]], [[], [[]]]]
 
 
 def test_held_rows_with_nested_tokens_are_stored_alike_on_both_routes() -> None:
@@ -1389,7 +1389,7 @@ def test_held_rows_with_nested_tokens_are_stored_alike_on_both_routes() -> None:
     assert sorted(kept) == sorted(
         name for name in asynchronous.column_names if name not in random
     )
-    assert "__pipeline_instance_id" in kept and "_source_x" in kept
+    assert "__pipeline_instance_id" in kept and "_input_source_x" in kept
     left = sync.select(kept).sort_by("k")
     right = asynchronous.select(kept).sort_by("k")
     assert left.schema.equals(right.schema)
@@ -1449,8 +1449,8 @@ def test_held_rows_that_break_the_token_shape_rule_differ_by_route_itl_1534() ->
     # (a null token is stored as a ``large_string`` null).
     stored = _stored_by_after(run(True))
     assert stored.num_rows == 2
-    assert stored.column("_source_x").to_pylist() == [None, None]
-    assert stored.schema.field("_source_x").type == pa.large_string()
+    assert stored.column("_input_source_x").to_pylist() == [None, None]
+    assert stored.schema.field("_input_source_x").type == pa.large_string()
 
 
 def test_held_rows_run_independent_nodes_first() -> None:

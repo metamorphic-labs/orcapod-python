@@ -609,7 +609,7 @@ def test_sessions_with_null_and_with_string_tokens_share_a_table(
         assert sorted(_values(stored, "total")) == TOTALS[session]
     table = _pipeline_table(database)
     assert table.num_rows == 6
-    assert table.schema.field("_source_a").type == pa.large_string()
+    assert table.schema.field("_input_source_a").type == pa.large_string()
 
 
 @pytest.mark.parametrize("kind", list(NULL_LIST_TOKENS))
@@ -641,8 +641,8 @@ def test_a_null_string_tokens_preimage_is_a_string_null() -> None:
         preimage = row_ids.instance_id_preimage(
             row_ids.entry_id(HASHER, tag, data), data
         )
-        assert preimage.schema.field("_source_a").type == pa.large_string()
-        assert preimage.column("_source_a").to_pylist() == [None]
+        assert preimage.schema.field("_input_source_a").type == pa.large_string()
+        assert preimage.column("_input_source_a").to_pylist() == [None]
     assert len(set(ids)) == 3
 
 
@@ -691,7 +691,7 @@ def test_sessions_whose_tokens_differ_in_type_are_refused_naming_the_column(
     with pytest.raises((OrcapodDatabaseWriteError, ExceptionGroup)) as raised:
         _run_node(later, second, path)
     message = _refusal(raised.value)
-    assert "_source_a" in message
+    assert "_input_source_a" in message
     assert "large_string" in message and "large_list<" in message
     assert _pipeline_table(database).equals(before)
 
@@ -901,8 +901,8 @@ def test_both_routes_record_one_instance_per_row_in_a_shared_store(
         table = database.get_all_records(path)
         assert table is not None
         assert table.num_rows == 3, (index, route)
-        assert table.schema.field("_source_d").type == _FIXED
-        assert table.column("_source_e").null_count == 1
+        assert table.schema.field("_input_source_d").type == _FIXED
+        assert table.column("_input_source_e").null_count == 1
         stored.append(
             tuple(
                 sorted(

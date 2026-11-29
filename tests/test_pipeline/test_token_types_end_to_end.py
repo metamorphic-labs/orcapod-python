@@ -184,7 +184,7 @@ def _instance_ids(stored: pa.Table) -> list[bytes]:
 def _token_columns(table: pa.Table) -> list[str]:
     """The names of ``table``'s source-info columns, sorted."""
     return sorted(
-        n for n in table.column_names if n.startswith(constants.SOURCE_PREFIX)
+        n for n in table.column_names if n.startswith(constants.INPUT_SOURCE_PREFIX)
     )
 
 
@@ -197,7 +197,7 @@ def _by_instance(stored: pa.Table) -> dict[bytes, dict[str, Any]]:
     kept = [
         name
         for name in stored.column_names
-        if name in COLUMNS or name.startswith(constants.SOURCE_PREFIX)
+        if name in COLUMNS or name.startswith(constants.INPUT_SOURCE_PREFIX)
     ]
     return {
         cast("bytes", row["__pipeline_instance_id"]): {name: row[name] for name in kept}
@@ -339,7 +339,7 @@ def test_aggregated_tokens_are_stored_alike_on_both_routes(
 
     seen = _run_both(build, function.pod.label or function.__name__, "given")
     _assert_same_on_both_routes(seen, rows)
-    assert seen["sync"]["types"] == {"_source_w": kind, "_source_x": kind}
+    assert seen["sync"]["types"] == {"_input_source_w": kind, "_input_source_x": kind}
     assert calls[function.__name__] == 2 * rows
 
 
@@ -439,14 +439,17 @@ def test_nested_tokens_no_value_can_type_are_stored_alike_on_both_routes(
         "given",
     )
     _assert_same_on_both_routes(seen, 4)
-    expected = {"_source_w": pa.large_string(), "_source_x": pa.large_string()}
-    expected |= {f"_source_{name}": kind for name, (_, kind) in replaced.items()}
+    expected = {
+        "_input_source_w": pa.large_string(),
+        "_input_source_x": pa.large_string(),
+    }
+    expected |= {f"_input_source_{name}": kind for name, (_, kind) in replaced.items()}
     assert seen["sync"]["types"] == expected
     stored = seen["sync"]["stored"].sort_by(
         [("subject", "ascending"), ("session", "ascending")]
     )
     for column, (values, _) in replaced.items():
-        assert stored.column(f"_source_{column}").to_pylist() == values
+        assert stored.column(f"_input_source_{column}").to_pylist() == values
     assert calls[name] == 8
 
 
@@ -548,8 +551,11 @@ def test_an_aggregation_over_null_tokens_is_stored_alike_on_both_routes(
         "given",
     )
     _assert_same_on_both_routes(seen, rows)
-    assert seen["sync"]["types"] == {"_source_w": STRINGS, "_source_x": STRINGS}
-    tokens = seen["sync"]["stored"].column("_source_x").to_pylist()
+    assert seen["sync"]["types"] == {
+        "_input_source_w": STRINGS,
+        "_input_source_x": STRINGS,
+    }
+    tokens = seen["sync"]["stored"].column("_input_source_x").to_pylist()
     assert all(token is not None for token in tokens)
     assert any(None in token for token in tokens)
     assert calls["count_members"] == 2 * rows
@@ -578,8 +584,8 @@ def test_held_rows_of_such_an_aggregation_reach_the_function_again(
     again = _stored(database, "count_members")
     assert again.num_rows == first.num_rows == rows
     assert _instance_ids(again) == _instance_ids(first)
-    assert again.schema.field("_source_x").type == STRINGS
-    assert again.schema.field("_source_w").type == STRINGS
+    assert again.schema.field("_input_source_x").type == STRINGS
+    assert again.schema.field("_input_source_w").type == STRINGS
     assert len(list(job.nodes["f"].iter_data())) == rows
     assert calls["count_members"] == rows
 
@@ -680,14 +686,14 @@ def test_data_tags_fall_through_two_functions_with_their_tokens_unchanged(
     for route in seen.values():
         assert route["stored"].num_rows == 4
         stored = {
-            _pair(row): {name: row[f"_source_{name}"] for name in DATA_TAG_TOKENS}
+            _pair(row): {name: row[f"_input_source_{name}"] for name in DATA_TAG_TOKENS}
             for row in route["stored"].to_pylist()
         }
         assert stored == expected
     assert seen["sync"]["types"] == {
-        "_source_pair": FIXED,
-        "_source_path": NESTED,
-        "_source_total": pa.large_string(),
+        "_input_source_pair": FIXED,
+        "_input_source_path": NESTED,
+        "_input_source_total": pa.large_string(),
     }
     for orchestrator in ORCHESTRATORS.values():
         job = _data_tag_job(InMemoryArrowDatabase(), tags)
@@ -722,8 +728,8 @@ def test_data_tags_have_one_instance_per_row_whichever_route_ran_first(
         _ = job.run(orchestrator=ORCHESTRATORS[route]())
         table = _stored(database, "twice")
         assert table.num_rows == 4, (index, route)
-        assert table.schema.field("_source_pair").type == FIXED
-        assert table.schema.field("_source_path").type == NESTED
+        assert table.schema.field("_input_source_pair").type == FIXED
+        assert table.schema.field("_input_source_path").type == NESTED
         stored.append(_instance_ids(table))
     assert all(ids == stored[0] for ids in stored) and len(set(stored[0])) == 4
     assert calls["add"] == 4 and calls["twice"] == 4

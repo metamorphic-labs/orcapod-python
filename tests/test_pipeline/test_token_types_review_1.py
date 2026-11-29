@@ -258,13 +258,13 @@ def test_a_join_keeps_the_declared_type_of_a_merged_data_tag_token(
         job = _join_job(database, TAG_ORDERS[tags], inputs)
         _ = job.run(orchestrator=orchestrator())
         stored = _by_k(_stored(database, function))
-        field = stored.schema.field("_source_k")
+        field = stored.schema.field("_input_source_k")
         assert field.type.equals(FIXED, check_metadata=True), (name, field.type)
-        merged = cast("list[list[str]]", stored.column("_source_k").to_pylist())
+        merged = cast("list[list[str]]", stored.column("_input_source_k").to_pylist())
         assert [len(token) for token in merged] == [2, 2]
         assert all(part.startswith("join_v1:") for token in merged for part in token)
         assert len({part for token in merged for part in token}) == 4
-        assert stored.schema.field("_source_g").type == TOKEN
+        assert stored.schema.field("_input_source_g").type == TOKEN
         seen[name] = (merged, _instance_ids(stored))
     assert seen["sync"] == seen["async"]
 

@@ -1066,6 +1066,13 @@ class SpiralDBConnector:
         self._require_open()
         raise SpiralDBWriteNotSupportedError(_NO_WRITES)
 
+    def existing_record_ids(
+        self, table_name: str, id_column: str, ids: set[bytes]
+    ) -> set[bytes]:
+        """Refuse a duplicate check for writes, which SpiralDB does not support."""
+        self._require_open()
+        raise SpiralDBWriteNotSupportedError(_NO_WRITES)
+
     def upsert_records(
         self,
         table_name: str,
