@@ -23,6 +23,7 @@ import orcapod
 from orcapod import contexts
 from orcapod.contexts.core import ContextValidationError
 from orcapod.contexts.registry import JSONDataContextRegistry
+from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
 from orcapod.hashing.semantic_hashing.type_handler_registry import (
     PythonTypeHandlerRegistry,
 )
@@ -485,6 +486,8 @@ def test_context_refuses_an_md5_setting_with_a_sha256_declaration(
 
 class RawDirectoryHandler(CustomDirectoryHasher):
     """A directory backend that also implements the generic handler interface."""
+
+    HASH_LABEL = DIRECTORY_HASH_LABEL
 
     def handle(self, obj: orcapod.Directory, hasher: object) -> ContentHash:
         return self.hash_directory(obj)

@@ -945,6 +945,7 @@ class SourceStreamBuilder:
             system_tag_columns=system_tag_columns,
             data_tags=data_tags,
             generated_record_id_column=record_id_column,
+            data_context=self._data_context,
         )
 
 
