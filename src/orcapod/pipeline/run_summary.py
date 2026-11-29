@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from orcapod.core.result_cache import ResultCache
-from orcapod.pipeline.dag import node_key_in
+from orcapod.pipeline.dag import node_key_in, predecessors_of
 from orcapod.pipeline.observer import NoOpLogger
 from orcapod.pipeline.observer_losses import ascii_loss_text
 from orcapod.pipeline.restrictions import restriction_text
@@ -655,7 +655,7 @@ def run_node_summaries(
     summaries: list[NodeRunSummary] = []
     for node in order:
         above: set[Hashable] = set()
-        for upstream in dag.predecessors(node):
+        for upstream in predecessors_of(dag, node):
             above |= skipping_above.get(node_key_in(dag, upstream), set())
             if getattr(upstream, "last_run_not_stored", 0):
                 above.add(node_key_in(dag, upstream))

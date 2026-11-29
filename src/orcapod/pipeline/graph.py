@@ -16,9 +16,9 @@ from orcapod.core.nodes import (
 )
 from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.core.identity_chains import graph_key
+from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.pipeline.base import AbstractPipelineBase
-from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.dag import OrcaDAG, indexed_dag
 from orcapod.protocols import core_protocols as cp
 from orcapod.utils.lazy_module import LazyModule
 
@@ -684,11 +684,9 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     nodes_by_label[node.label] = node
         pipeline._nodes = nodes_by_label
 
-        keys_by_object = {id(node): key for key, node in reconstructed.items()}
-        node_dag: OrcaDAG[GraphNode] = OrcaDAG(
-            key=lambda node: keys_by_object[id(node)]
-        )
-        for node in reconstructed.values():
+        node_dag: OrcaDAG[GraphNode] = indexed_dag(reconstructed)
+        for key, node in reconstructed.items():
+            assign_graph_key(node, key)
             node_dag.add_node(node)
         for up_hash, down_hash in edges:
             up_node = reconstructed.get(up_hash)

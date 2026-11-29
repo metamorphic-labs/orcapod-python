@@ -11,7 +11,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, Literal
 
 from orcapod.errors import OrcapodDatabaseError, TypeIdentityError
-from orcapod.pipeline.dag import NodeMap, node_key_in
+from orcapod.pipeline.dag import NodeMap, node_key_in, predecessors_of, successors_of
 from orcapod.pipeline.result import OrchestratorResult
 from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
@@ -101,8 +101,8 @@ class SyncPipelineOrchestrator:
             neighbours = (
                 {
                     node_key_in(graph, n): (
-                        list(graph.predecessors(n)),
-                        list(graph.successors(n)),
+                        list(predecessors_of(graph, n)),
+                        list(successors_of(graph, n)),
                     )
                     for n in topo_order
                 }
@@ -183,7 +183,7 @@ class SyncPipelineOrchestrator:
         outputs: MutableMapping[Any, StreamProtocol],
     ) -> StreamProtocol:
         """The output stream of a node's one predecessor (function and side-effect nodes)."""
-        predecessors = list(graph.predecessors(node))
+        predecessors = list(predecessors_of(graph, node))
         if len(predecessors) != 1:
             raise ValueError(
                 f"FunctionNode expects exactly 1 upstream, got {len(predecessors)}"
@@ -199,7 +199,7 @@ class SyncPipelineOrchestrator:
         outputs: MutableMapping[Any, StreamProtocol],
     ) -> list[StreamProtocol]:
         """The output streams of an operator node's predecessors, in ``node.upstreams`` order."""
-        predecessors = list(graph.predecessors(node))
+        predecessors = list(predecessors_of(graph, node))
         upstream_order = {id(upstream): i for i, upstream in enumerate(node.upstreams)}
         sorted_preds = sorted(
             predecessors,
@@ -248,11 +248,12 @@ class SyncPipelineOrchestrator:
         processed: set[Hashable],
     ) -> None:
         """Drop output streams no unprocessed successor still needs."""
-        for pred in graph.predecessors(current_node):
+        for pred in predecessors_of(graph, current_node):
             if pred not in outputs:
                 continue
             all_successors_done = all(
-                node_key_in(graph, succ) in processed for succ in graph.successors(pred)
+                node_key_in(graph, succ) in processed
+                for succ in successors_of(graph, pred)
             )
             if all_successors_done:
                 del outputs[pred]

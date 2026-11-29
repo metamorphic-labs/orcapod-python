@@ -341,12 +341,12 @@ def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> N
     loaded = PipelineJob.load(path, database=db)
     assert set(loaded.nodes) == set(job.nodes)
     loaded.run(load_only=True)
+    # The live run schedules one representative. Both loaded stubs can
+    # replay those shared rows from the same stored content identity.
+    result = job.total_a.as_table()
+    assert result.num_rows > 0
     for name in ("total_a", "total_b"):
-        assert (
-            loaded.nodes_by_label[name]
-            .as_table()
-            .equals(job.nodes_by_label[name].as_table())
-        )
+        assert loaded.nodes_by_label[name].as_table().equals(result)
 
 
 @pytest.mark.parametrize("kind", ["equal", "different", "csv"])

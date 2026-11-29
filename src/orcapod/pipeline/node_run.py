@@ -33,6 +33,7 @@ from orcapod.pipeline.result import StreamsOnRead
 from orcapod.utils.database_errors import flush_best_effort
 
 if TYPE_CHECKING:
+    from orcapod.pipeline.dag import NodeT, OrcaDAG
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 
@@ -308,7 +309,13 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.nodes.staleness import RunHoldingNode
-    from orcapod.pipeline.dag import NodeMap, OrcaDAG, node_key_in
+    from orcapod.pipeline.dag import (
+        NodeMap,
+        keyed_dag,
+        node_key_in,
+        predecessors_of,
+        successors_of,
+    )
 
     order = list(graph.topological_sort())
 
@@ -343,15 +350,16 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
     included: list[Any] = []
     for node in order:
         feeds_a_run = any(
-            any(successor is r for r in to_run) for successor in graph.successors(node)
+            any(successor is r for r in to_run)
+            for successor in successors_of(graph, node)
         )
         if any(node is r for r in to_run) or feeds_a_run:
             included.append(node)
-    dag: OrcaDAG[Any] = OrcaDAG(key=lambda node: node_key_in(graph, node))
+    dag = keyed_dag(lambda node: node_key_in(graph, node))
     for node in included:
         dag.add_node(node)
     for node in to_run:
-        for upstream in graph.predecessors(node):
+        for upstream in predecessors_of(graph, node):
             dag.add_edge(upstream, node)
     # A held node's output stream: what the sync orchestrator built from its rows for
     # the nodes after it, exactly (ITL-1347, stage 2).
@@ -397,6 +405,26 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
             raise
 
 
+def legacy_execution_dag(graph: OrcaDAG[NodeT]) -> OrcaDAG[NodeT]:
+    """Schedule the first representative of each legacy content identity."""
+    from orcapod.pipeline.dag import keyed_dag, node_key_in, nodes_of
+
+    representatives: dict[NodeT, NodeT] = {}
+    aliases = {}
+    for node in nodes_of(graph):
+        representative = representatives.setdefault(node, node)
+        aliases[node_key_in(graph, node)] = node_key_in(graph, representative)
+    if len(representatives) == len(aliases):
+        return graph
+
+    projected = keyed_dag(lambda node: aliases[node_key_in(graph, node)])
+    for node in representatives.values():
+        projected.add_node(node)
+    for upstream, downstream in graph.edges():
+        projected.add_edge(representatives[upstream], representatives[downstream])
+    return projected
+
+
 def run_with_dependencies(
     target: Any, *, load_only: bool, unchecked_sources: Sequence[str] = ()
 ) -> RunSummary:
@@ -426,13 +454,13 @@ def run_with_dependencies(
             computes or delivers when read (``refuse_unloadable_inputs``); nothing has run then.
     """
     from orcapod.core.nodes.source_node import SourceJobNode
-    from orcapod.pipeline.dag import OrcaDAG
+    from orcapod.pipeline.dag import keyed_dag, nodes_of
     from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 
     from orcapod.core.identity_chains import graph_key
 
     keys: dict[int, str] = {}
-    graph: OrcaDAG[Any] = OrcaDAG(key=lambda node: keys[id(node)])
+    graph: OrcaDAG[Any] = keyed_dag(lambda node: keys[id(node)])
     active: set[int] = set()
     seen: set[int] = set()
     outside: list[Any] = []
@@ -459,6 +487,11 @@ def run_with_dependencies(
         active.remove(key)
 
     visit(target)
+    try:
+        graph = legacy_execution_dag(graph)
+    except NotImplementedError:
+        # Saved stubs can lack the equality structure used by the projection.
+        pass
     plan = plan_run(graph, load_only=load_only, outside=outside)
     databases = _databases(plan.to_run)
     counter = RunCountingObserver()
@@ -484,5 +517,5 @@ def run_with_dependencies(
         target=target.label,
         unchecked_sources=unchecked_sources,
         ran_nothing=not plan.to_run,
-        restricted_sources=restrictions_in_force(graph.nodes()),
+        restricted_sources=restrictions_in_force(nodes_of(graph)),
     )

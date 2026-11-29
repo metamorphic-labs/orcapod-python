@@ -43,6 +43,8 @@ from orcapod.core.sources.display_names import class_dicts, node_display_names
 from orcapod.types.provenance import Highlight
 from orcapod.utils.in_development import warn_in_development
 
+from orcapod.pipeline.dag import nodes_of
+
 if TYPE_CHECKING:
     from orcapod.pipeline.dag import OrcaDAG
     from orcapod.pipeline.run_summary import NodeRunSummary
@@ -1426,7 +1428,7 @@ class PipelineDiagram:
             "development: its interface and appearance may change in any release.",
         )
         if highlight is not None:
-            labels = {node.label for node in pipeline.dag.nodes()}
+            labels = {node.label for node in nodes_of(pipeline.dag)}
             unknown = sorted(
                 {
                     *highlight.nodes,

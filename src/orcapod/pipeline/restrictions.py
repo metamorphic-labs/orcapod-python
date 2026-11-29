@@ -484,19 +484,23 @@ def warn_restricted_aggregation(dag: OrcaDAG[_StreamT]) -> None:
     """
     import sys
 
+    from orcapod.pipeline.dag import ancestors_of, node_key_in, nodes_of
     from orcapod.core.operators import Batch, GroupBy, MergeJoin
     from orcapod.core.sources.display_names import node_display_names
     from orcapod.errors import RestrictedAggregationWarning
     from orcapod.utils.warning_utils import outside_orcapod_stacklevel, warn_at_frame
 
-    position = {dag.key_for(node): index for index, node in enumerate(dag.nodes())}
+    position = {
+        node_key_in(dag, node): index for index, node in enumerate(nodes_of(dag))
+    }
     pairs: list[tuple[str, str, str]] = []
-    for node in dag.nodes():
+    for node in nodes_of(dag):
         step = node.producer
         if not isinstance(step, (GroupBy, Batch, MergeJoin)):
             continue
         ancestors = sorted(
-            dag.ancestors(node), key=lambda upstream: position[dag.key_for(upstream)]
+            ancestors_of(dag, node),
+            key=lambda upstream: position[node_key_in(dag, upstream)],
         )
         pairs.extend(
             (slot, node.label, type(step).__name__)
@@ -505,7 +509,7 @@ def warn_restricted_aggregation(dag: OrcaDAG[_StreamT]) -> None:
     if not pairs:
         return
     # A source is named by its assigned label; its id is then given once, at the end.
-    shown = node_display_names(dag.nodes())
+    shown = node_display_names(nodes_of(dag))
     texts = {slot: shown[slot][0] for slot, _, _ in pairs if slot in shown}
     legend = "".join(
         f" {text!r} is {shown[slot][1]}." for slot, text in sorted(texts.items())

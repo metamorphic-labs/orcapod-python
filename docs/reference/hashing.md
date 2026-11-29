@@ -95,6 +95,7 @@ Hash labels:
 | `name_chain_v1` | SHA-256 of the canonical tuple `(entry, [upstream name chains])` | `NAME_CHAIN_HASH_LABEL`, `core/identity_chains.py` |
 | `content_hash_v1` | SHA-256 of the canonical tuple of the pipeline hash and source chain | `CONTENT_HASH_LABEL`, `core/identity_chains.py` |
 | `node_hash_v1` | SHA-256 of the canonical tuple of the pipeline hash and name chain | `NODE_HASH_LABEL`, `core/identity_chains.py` |
+| `legacy_graph_key_v1` | SHA-256 of the canonical tuple of the pipeline hash, slot name if any, and positioned upstream addresses | `_LEGACY_GRAPH_KEY_LABEL`, `core/identity_chains.py` |
 | `sha256` | the file content hash: SHA-256 of the file's bytes | `SHA256_ALGORITHM`, `hashing/hash_utils.py` |
 
 Where a hash appears, and in which form:
@@ -382,7 +383,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | value handlers with an ignore list | wrap the value digests above | the type's label | top level, nested, Arrow cell | `logical_types/ignore_list.py:IgnoreListHandler.handle`, `logical_types/ignore_list.py:IgnoreListHandler.hash_ignoring` |
 | parse a stored hash | `"<label>:<hex>"` or `b"<label>:" + digest` | the stored label | saved jobs and pipelines, proxies, a node's saved run hash, a cached output hash | `types/__init__.py:ContentHash.from_string`, `types/__init__.py:ContentHash.from_prefixed_digest` |
 | folds of `Batch` / `GroupBy` | the canonical JSON list of a group's member values, for each system tag | SHA-256 hex after the operation's label: `batch_v1` (`batch.py`), `group_v1` (`group_by.py`); one helper | folded source id and record id | `utils/arrow_utils.py:fold_system_tag_values` |
-| run snapshot | sorted labelled sink hashes from the content-keyed projection | SHA-256 hex, 16 digits | the run URI `<job>@<snapshot>` (a name) | `pipeline/job.py:PipelineJob._legacy_run_uri`, `pipeline/job.py:PipelineJob._legacy_run_uri.<locals>.<genexpr>` |
+| run snapshot | sorted sink content hashes from the legacy execution projection | SHA-256 hex, 16 digits | the run URI `<job>@<snapshot>` (a name) | `pipeline/job.py:PipelineJob._project_run`, `pipeline/job.py:PipelineJob._project_run.<locals>.<genexpr>` |
 | user-class identity | a class's identity record | SHA-256 hex prefix | extension name `name@<fingerprint>` (a name) | `logical_types/user_class_identity.py:identity_string` |
 | database registry key | a database config, canonical JSON | SHA-256 hex, 8 digits | `db_<hex>` key in a saved job (a name) | `pipeline/serialization.py:DatabaseRegistry._make_key` |
 | SpiralDB schema table digest | the scope and the rows of a dataset's schema table, canonical JSON with the stored schema bytes | SHA-256 hex | completion marker of the schema table (a checksum of stored rows) | `databases/spiraldb_schema_table.py:rows_digest` |
@@ -404,7 +405,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | record-id preimage | the recording node's content hash, the row's instance id | the pipeline record id | `b"<label>:" + digest` | `core/row_ids.py:record_id_preimage` |
 | operator-cache row | the node content hash | `_record_hash` | `b"<label>:" + digest` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream` |
 | raw-stream tie-break | the Arrow hash (`arrow_v1`) of each row of a tie group | the canonical row order of a raw stream's identity table (compared as bytes, then the table is hashed whole) | `b"<label>:" + digest` | `utils/arrow_utils.py:canonical_identity_row_order` |
-| run snapshot | sink nodes' content hashes | the snapshot | `"<label>:<hex>"` | `pipeline/job.py:PipelineJob._legacy_run_uri`, `pipeline/job.py:PipelineJob._legacy_run_uri.<locals>.<genexpr>` |
+| run snapshot | sink nodes' content hashes | the snapshot | labelled content digests | `pipeline/job.py:PipelineJob._project_run`, `pipeline/job.py:PipelineJob._project_run.<locals>.<genexpr>` |
 | pandas value hash | the ordered Arrow digest | the pandas value hash | `b"arrow_ordered_v1:" + digest` | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash` |
 | directory entry | a file's hash | the directory hash | `b"<label>:" + digest` | `hashing/directory_hashers.py:_hash_dir` |
 | ignore-list value handlers | the pandas digest the handler wraps under its own label | the handler's `ContentHash` | its own procedure's digest | `hashing/semantic_hashing/builtin_handlers.py:PandasDataFrameHandler.digest`, `hashing/semantic_hashing/builtin_handlers.py:PandasSeriesHandler.digest` |
@@ -453,7 +454,7 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 |---|---|
 | observer events (`node_hash`) | `core/nodes/function_node.py:FunctionJobNode.execute`, `core/nodes/function_node.py:FunctionJobNode.async_execute`, `core/nodes/function_node.py:FunctionJobNode._execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_cache_only`, `core/nodes/operator_node.py:OperatorJobNode.execute`, `core/nodes/operator_node.py:OperatorJobNode.async_execute`, `core/nodes/source_node.py:SourceNodeBase.execute`, `core/nodes/source_node.py:SourceNodeBase.async_execute` |
 | hooks (`pod_hash`) | `core/function_pod.py:_FunctionPodBase._build_post_run_payload` |
-| in-memory graph keys | `core/identity_chains.py:graph_key` (node hash, with a namespaced legacy key when the identity is undefined) |
+| in-memory graph keys | `core/identity_chains.py:graph_key`, `core/identity_chains.py:IdentityChainsMixin._legacy_graph_identity` (node hash or a namespaced key derived from structure and positioned upstream addresses) |
 | pipeline hash attached to an in-memory graph vertex | `pipeline/base.py:AbstractPipelineBase.compile` |
 | in-memory concrete-source checks | `pipeline/source_consistency.py:require_consistent_sources`, `pipeline/restrictions.py:sources_read`, `pipeline/base.py:AbstractPipelineBase._validate_invocation` |
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |

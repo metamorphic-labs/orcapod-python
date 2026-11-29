@@ -13,7 +13,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
-from orcapod.core.identity_chains import graph_key
+from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -31,11 +31,18 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
 )
 from orcapod.pipeline.base import AbstractPipelineBase
-from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.dag import (
+    OrcaDAG,
+    indexed_dag,
+    node_key_in,
+    nodes_of,
+    successors_of,
+)
 from orcapod.pipeline.node_run import (
     RunPlan,
     check_sources,
     clear_run_rows,
+    legacy_execution_dag,
     plan_run,
 )
 from orcapod.pipeline.observer_losses import RunLosses
@@ -74,7 +81,7 @@ if TYPE_CHECKING:
 
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
-    from orcapod.pipeline.graph import Pipeline
+    from orcapod.pipeline.graph import GraphNode, Pipeline
     from orcapod.pipeline.observer_losses import LostObserverEvents
     from orcapod.pipeline.pod_invocation import PodInvocation
     from orcapod.pipeline.restrictions import Rebinding
@@ -1012,10 +1019,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             else:
                 node_map[node_hash] = job_node.as_node()
 
-        # The blueprint shares the job's name-based identity. Legacy nodes
-        # can still acquire the blueprint's schema-based content identity.
+        # The blueprint shares the job's structure and declared slot names.
         old_to_new = {h: graph_key(bp_node) for h, bp_node in node_map.items()}
-        new_node_map: dict[str, object] = {
+        new_node_map: dict[str, GraphNode] = {
             new_h: node_map[h] for h, new_h in old_to_new.items()
         }
 
@@ -1059,9 +1065,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         # Build _node_graph (OrcaDAG with node objects as vertices).
         # node_map here contains GraphNode objects (blueprint nodes).
-        keys_by_object = {id(node): key for key, node in new_node_map.items()}
-        bp_dag: OrcaDAG = OrcaDAG(key=lambda node: keys_by_object[id(node)])
-        for node in pipeline._persistent_node_map.values():
+        bp_dag = indexed_dag(new_node_map)
+        for key, node in new_node_map.items():
+            assign_graph_key(node, key)
             bp_dag.add_node(node)
         for up_h, down_h in new_graph_edges:
             bp_dag.add_edge(new_node_map[up_h], new_node_map[down_h])
@@ -1397,37 +1403,33 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             _warn_run_completion(summary)
         return summary
 
-    def _legacy_run_uri(self, exec_dag: OrcaDAG[JobNode]) -> str:
-        """Compute the stored run URI using the former execution graph identity."""
+    def _project_run(self, exec_dag: OrcaDAG[JobNode]) -> tuple[OrcaDAG[JobNode], str]:
+        """Use main's content equality for both scheduling and the stored run URI."""
         import hashlib
 
-        # A run URI is a stored name. Keep main's content-based node equality
-        # for this snapshot until the developer decides what it should hash
-        # with the content-hash switch.
-        content_dag: OrcaDAG[JobNode] = OrcaDAG()
         try:
-            for node in exec_dag.nodes():
-                content_dag.add_node(node)
-            for upstream, downstream in exec_dag.edges():
-                content_dag.add_edge(upstream, downstream)
+            exec_dag = legacy_execution_dag(exec_dag)
         except NotImplementedError:
-            # A saved stub can supply its digest without an equality structure.
+            # Keep positioned replay when an old saved stub has a digest but
+            # no equality structure to select a representative.
             hashes = {
-                exec_dag.key_for(node): node.content_hash().to_string()
-                for node in exec_dag.nodes()
+                node_key_in(exec_dag, node): node.content_hash().to_string()
+                for node in nodes_of(exec_dag)
             }
             upstream_hashes = {
-                hashes[exec_dag.key_for(upstream)] for upstream, _ in exec_dag.edges()
+                hashes[node_key_in(exec_dag, upstream)]
+                for upstream, _ in exec_dag.edges()
             }
             leaf_hashes = sorted(set(hashes.values()) - upstream_hashes)
         else:
             leaf_hashes = sorted(
                 node.content_hash().to_string()
-                for node in content_dag.nodes()
-                if not content_dag.successors(node)
+                for node in nodes_of(exec_dag)
+                if not successors_of(exec_dag, node)
             )
+
         snapshot_hash = hashlib.sha256("\n".join(leaf_hashes).encode()).hexdigest()[:16]
-        return "/".join(self._name) + "@" + snapshot_hash
+        return exec_dag, "/".join(self._name) + "@" + snapshot_hash
 
     def _prepare_run(
         self, commit_every_rows: int, *, load_only: bool = False
@@ -1595,7 +1597,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     )
 
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
-        exec_dag: OrcaDAG[JobNode] = OrcaDAG(key=self.dag.key_for)
+        exec_dag: OrcaDAG[JobNode] = indexed_dag(self._persistent_node_map)
         for node_hash, node in self._persistent_node_map.items():
             if node_hash not in excluded_hashes:
                 exec_dag.add_node(node)
@@ -1613,7 +1615,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         run_id = uuid.uuid4().hex[:16]
 
-        pipeline_uri = self._legacy_run_uri(exec_dag)
+        exec_dag, pipeline_uri = self._project_run(exec_dag)
 
         pipeline_db, result_db = self._database_views(
             self._database, self._result_database
@@ -1622,10 +1624,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # A source read under two restrictions, or a caching operator over a restricted
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
-        refuse_restriction_conflicts(exec_dag.nodes())
+        refuse_restriction_conflicts(nodes_of(exec_dag))
         # Every source first takes in any new data, moving its modified time, before
         # the state rule judges any node (ITL-1102).
-        unchecked = check_sources(exec_dag.nodes())
+        unchecked = check_sources(nodes_of(exec_dag))
         # A restricted source under an aggregation is allowed, and said (ITL-1218).
         warn_restricted_aggregation(exec_dag)
         # The state rule (ITL-1095): a node that holds a current run is not run again.
@@ -1803,7 +1805,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             load_only=load_only,
             unchecked_sources=unchecked_sources,
             ran_nothing=not plan.to_run,
-            restricted_sources=restrictions_in_force(prepared.exec_dag.nodes()),
+            restricted_sources=restrictions_in_force(nodes_of(prepared.exec_dag)),
             asynchronous=asynchronous,
             lost_observer_events=lost_observer_events,
         )
@@ -2439,11 +2441,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # node map.  This makes job.dag consistent with the compiled-job path
         # (where compile() builds _node_graph from job nodes).
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
-        keys_by_object = {
-            id(node): key for key, node in job._persistent_node_map.items()
-        }
-        job_dag: OrcaDAG = OrcaDAG(key=lambda node: keys_by_object[id(node)])
-        for node in job._persistent_node_map.values():
+        job_dag = indexed_dag(job._persistent_node_map)
+        for key, node in job._persistent_node_map.items():
+            assign_graph_key(node, key)
             if isinstance(node, RunHoldingNode):
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
             job_dag.add_node(node)

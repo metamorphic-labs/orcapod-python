@@ -30,6 +30,7 @@ SOURCE_CHAIN_HASH_LABEL = "source_chain_v1"
 NAME_CHAIN_HASH_LABEL = "name_chain_v1"
 CONTENT_HASH_LABEL = "content_hash_v1"
 NODE_HASH_LABEL = "node_hash_v1"
+_LEGACY_GRAPH_KEY_LABEL = "legacy_graph_key_v1"
 
 
 class UndefinedIdentityError(ValueError):
@@ -38,21 +39,36 @@ class UndefinedIdentityError(ValueError):
 
 class _GraphIdentity(Protocol):
     def node_hash(self) -> ContentHash: ...
-    def content_hash(self) -> ContentHash: ...
+    def pipeline_hash(self) -> ContentHash: ...
 
 
 def graph_key(element: _GraphIdentity | None, *, legacy_key: str | None = None) -> str:
     """Use the node hash or retain a separately namespaced legacy graph key."""
     if element is not None:
+        if (
+            isinstance(element, IdentityChainsMixin)
+            and element._compiled_graph_key is not None
+        ):
+            return element._compiled_graph_key
         try:
             return element.node_hash().to_string()
         except UndefinedIdentityError:
             if legacy_key is None:
-                legacy_key = element.content_hash().to_string()
+                legacy_key = (
+                    element._legacy_graph_identity()
+                    if isinstance(element, IdentityChainsMixin)
+                    else element.pipeline_hash().to_string()
+                )
     if legacy_key is None:
         raise ValueError("A graph entry without a node must have a saved key.")
     # The node hash method is always node_hash_v1, a disjoint namespace.
     return f"legacy:{legacy_key}"
+
+
+def assign_graph_key(element: object, key: str) -> None:
+    """Publish a compiled node's address for observer events and graph lookups."""
+    if isinstance(element, IdentityChainsMixin):
+        element._compiled_graph_key = key
 
 
 _reading_chains: ContextVar[bool] = ContextVar("reading_identity_chains", default=False)
@@ -335,6 +351,16 @@ class IdentityChainsMixin(ABC):
     # A walk spans arbitrary slots and wrappers, including bindings between jobs.
     # Guard its reverse edges and memo publication with the same lock as binding.
     _identity_lock: ClassVar[AbstractContextManager[object]] = RLock()
+
+    _compiled_graph_key: str | None = None
+
+    def _legacy_graph_identity(self) -> str:
+        """Address a legacy node by structure, slot name and positioned inputs."""
+        inputs = tuple(graph_key(stream) for stream in self._identity_inputs())
+        return _hash(
+            _LEGACY_GRAPH_KEY_LABEL,
+            (self.pipeline_hash(), getattr(self, "name", None), inputs),
+        ).to_string()
 
     # Defaults cover loaded stubs constructed without __init__.
     _identity_cache: dict[tuple[str, bool], IdentityChains] | None = None

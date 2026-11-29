@@ -10,10 +10,10 @@ from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
-from orcapod.core.identity_chains import graph_key
+from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.core.nodes.function_node import FunctionNodeBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.dag import OrcaDAG, indexed_dag
 from orcapod.pipeline.pod_invocation import (
     FunctionInvocation,
     OperatorInvocation,
@@ -679,7 +679,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 )
 
         # Raw streams that were promoted to slots can acquire a new node hash.
-        compiled_keys = {key: graph_key(node) for key, node in node_map.items()}
+        compiled_keys = {
+            key: self._compiled_keys[key]
+            if key in self._compiled_keys
+            else graph_key(node)
+            for key, node in node_map.items()
+        }
+        for key, node in node_map.items():
+            assign_graph_key(node, compiled_keys[key])
         self._compiled_keys = compiled_keys
         self._capture_keys = {key: captured for captured, key in compiled_keys.items()}
         self._hash_graph = _nx.relabel_nodes(self._capture_graph, compiled_keys)
@@ -714,8 +721,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 5. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
-        keys_by_object = {id(node): key for key, node in node_map.items()}
-        node_dag: OrcaDAG[NodeT] = OrcaDAG(key=lambda node: keys_by_object[id(node)])
+        node_dag: OrcaDAG[NodeT] = indexed_dag(node_map)
         for node in node_map.values():
             node_dag.add_node(node)
         for up_hash, down_hash in graph_edges:

@@ -23,7 +23,7 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     TypeIdentityError,
 )
-from orcapod.pipeline.dag import NodeMap, node_key_in
+from orcapod.pipeline.dag import NodeMap, node_key_in, nodes_of
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
 from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
@@ -594,7 +594,7 @@ def _async_function_labels(graph: GraphProtocol[Any]) -> frozenset[str]:
         The labels.
     """
     labels: set[str] = set()
-    for node in graph.nodes():
+    for node in nodes_of(graph):
         label: str = node.label
         if not (is_function_node(node) or is_side_effect_function_node(node)):
             continue

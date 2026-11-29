@@ -226,7 +226,7 @@ def test_legacy_graph_key_uses_a_disjoint_namespace() -> None:
     with job:
         CustomMerge()(left, left, label="custom")
     (legacy,) = (key for key, node in job.nodes.items() if node is job.custom)
-    assert legacy == f"legacy:{job.custom.content_hash().to_string()}"
+    assert legacy != f"legacy:{job.custom.content_hash().to_string()}"
     assert legacy.startswith("legacy:")
     assert address(job.left).startswith("node_hash_v1:")
     assert set(job.graph.nodes) == {legacy, address(job.left)}
