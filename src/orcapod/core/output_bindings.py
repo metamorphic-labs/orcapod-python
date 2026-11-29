@@ -86,11 +86,13 @@ def _lineage(*streams: _UpstreamElement) -> Iterator[_UpstreamElement]:
                 )
                 pending.extend(reversed(inputs or ()))
         else:
-            # A loaded node can have a missing input.
+            # A loaded node can have a missing input, and a table feed may
+            # be backed by a reader that supplies only the table and its keys.
+            inputs = cast(
+                "tuple[_UpstreamElement | None, ...]", getattr(stream, "upstreams", ())
+            )
             pending.extend(
-                upstream
-                for upstream in reversed(stream.upstreams)
-                if upstream is not None
+                upstream for upstream in reversed(inputs) if upstream is not None
             )
 
 
