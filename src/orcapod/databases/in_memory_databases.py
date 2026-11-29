@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any, cast
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.databases._pending_commits import PendingCommit, PendingCommits
+from orcapod.databases._pending_commits import (
+    PendingCommit,
+    PendingCommits,
+    report_queue,
+    report_records,
+)
 from orcapod.databases._row_index import KeyIndex, compact_tail, matching_rows
 from orcapod.databases.utils import (
     coerce_record_id,
@@ -194,23 +199,23 @@ class InMemoryArrowDatabase:
 
     def _filter_existing_records(
         self, record_key: str, table: "pa.Table"
-    ) -> "pa.Table":
+    ) -> tuple[pa.Table, set[bytes]]:
         """Filter out records whose IDs are already in pending or committed database."""
-        input_ids = set(table[self.RECORD_ID_COLUMN].to_pylist())
+        input_ids = set(cast(list[bytes], table[self.RECORD_ID_COLUMN].to_pylist()))
         pending_ids = self._pending_record_ids[record_key]
         committed_ids = self._committed_id_index(record_key)
-        all_existing = {
+        durable = {
             record_id
             for record_id in input_ids
-            if record_id in pending_ids
-            or (record_id is not None and record_id in committed_ids)
+            if record_id is not None and record_id in committed_ids
         }
+        all_existing = (input_ids & pending_ids) | durable
         if not all_existing:
-            return table
+            return table, durable
         mask = pc.invert(
             pc.is_in(table[self.RECORD_ID_COLUMN], pa.array(list(all_existing)))
         )
-        return table.filter(mask)
+        return table.filter(mask), durable
 
     # ------------------------------------------------------------------
     # Write methods
@@ -312,13 +317,17 @@ class InMemoryArrowDatabase:
         # Deduplicate within the incoming batch (keep last)
         records = self._deduplicate_within_table(records)
 
+        durable: set[bytes] = set()
         if skip_duplicates:
-            records = self._filter_existing_records(record_key, records)
+            records, durable = self._filter_existing_records(record_key, records)
             if records.num_rows == 0:
+                report_records(record_key, added=set(), durable=durable)
                 return
         else:
             # Check for conflicts in the pending batch only
-            input_ids = set(records[self.RECORD_ID_COLUMN].to_pylist())
+            input_ids = set(
+                cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
+            )
             pending_conflicts = input_ids & self._pending_record_ids[record_key]
             if pending_conflicts:
                 raise ValueError(
@@ -335,7 +344,10 @@ class InMemoryArrowDatabase:
                 [existing_pending, records]
             )
         pending_ids = cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
-        self._pending_record_ids[record_key].update(pending_ids)
+        added = set(pending_ids)
+        self._pending_record_ids[record_key].update(added)
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(record_key, added=added, durable=durable)
 
         if flush:
             self.flush()
@@ -424,13 +436,11 @@ class InMemoryArrowDatabase:
         try:
             self._promote(record_key, pending)
         except BaseException:
-            # A refused in-memory batch leaves the queue, as it did before guards.
-            self._pending_commits.finish(record_key, committed=False)
+            self._pending_commits.fail_batch(record_key, pending, ids)
             raise
         else:
-            self._pending_commits.finish(record_key, committed=True)
-        finally:
             self._pending_commits.forget(record_key, ids)
+            self._pending_commits.finish(record_key, committed=True)
 
     def _promote(self, record_key: str, pending: "pa.Table") -> None:
         """Append the ready rows and update the committed indexes."""
@@ -471,6 +481,7 @@ class InMemoryArrowDatabase:
     @property
     def base_path(self) -> tuple[str, ...]:
         """The current relative root of this database view (always () for root instances)."""
+        report_queue(self._pending_commits)
         return self._path_prefix
 
     def at(self, *path_components: str) -> "InMemoryArrowDatabase":
@@ -618,6 +629,7 @@ class InMemoryArrowDatabase:
         filtered = committed.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
         if filtered.num_rows == 0:
             return None
+        report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(filtered, record_id_column)
 
     def get_all_records(
