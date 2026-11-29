@@ -3524,16 +3524,23 @@ class DeltaTableDatabase:
                     if name not in fields and name not in pending_schema.names:
                         raise KeyError(f"Column {name!r} does not exist in the table")
                 scan_columns = [name for name in required if name in fields]
-                # Use the same conversion as a full Delta read, including registered
-                # extensions, but convert only the fields the scan needs.
-                delta_schema = deltalake.Schema([fields[name] for name in scan_columns])
-                scan_schema = pa.schema(delta_schema.to_arrow(as_large_types=True))  # pyright: ignore[reportArgumentType]  # Arrow C data interface
+                # Delta uses the dataset schema to decode partition values even
+                # when their columns are absent from the scan.
+                dataset_columns = dict.fromkeys(
+                    [*scan_columns, *delta_table.metadata().partition_columns]
+                )
+                delta_schema = deltalake.Schema(
+                    [fields[name] for name in dataset_columns]
+                )
+                dataset_schema = pa.schema(delta_schema.to_arrow(as_large_types=True))  # pyright: ignore[reportArgumentType]  # Arrow C data interface
                 restored = from_delta_layout(
-                    pa.Table.from_batches([], schema=scan_schema)
+                    dataset_schema.empty_table().select(scan_columns)
                 )
                 stored_schema = restored.schema
                 if predicate_columns <= set(scan_columns):
-                    dataset = delta_to_pyarrow_dataset(delta_table, schema=scan_schema)
+                    dataset = delta_to_pyarrow_dataset(
+                        delta_table, schema=dataset_schema
+                    )
                     # Evaluate the predicate on restored types, batchwise to avoid
                     # comparing string_view in Parquet statistics (ENG-601).
                     batches = (

@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
+import deltalake
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -72,6 +73,31 @@ def _assert_same(actual: pa.Table | None, expected: pa.Table | None) -> None:
     assert actual is not None
     assert actual.schema == expected.schema
     assert _sorted(actual) == _sorted(expected)
+
+
+def test_projected_lookup_omits_unqueried_partition_columns(tmp_path: Path) -> None:
+    """The file partition still has a type when the projection omits it."""
+    deltalake.write_deltalake(
+        tmp_path.joinpath(*PATH),
+        pa.table(
+            {
+                "__record_id": [b"a", b"b", b"c"],
+                "key": [1, 1, 2],
+                "value": ["a", "b", "c"],
+                "region": ["west", None, "east"],
+                "year": [2025, 2026, 2026],
+            }
+        ),
+        partition_by=["region", "year"],
+    )
+    db = DeltaTableDatabase(tmp_path)
+    predicate = {"key": 1}
+    expected = _expected(db, predicate)
+    assert expected is not None and expected.num_rows == 2
+    actual = db.get_records_with_column_value(
+        PATH, predicate, record_id_column="rid", columns=["value"]
+    )
+    _assert_same(actual, expected.select(["value", "rid"]))
 
 
 @pytest.mark.parametrize(

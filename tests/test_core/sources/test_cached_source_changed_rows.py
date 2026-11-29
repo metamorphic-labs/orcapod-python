@@ -10,6 +10,7 @@ column no read presents and no hash covers.
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import sys
 import textwrap
@@ -36,6 +37,7 @@ from orcapod.errors import (
     UnstorableColumnError,
 )
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.protocols.core_protocols import SourceProtocol
 from orcapod.sources import ArrowTableSource, CachedSource, CSVSource, DerivedSource
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 
@@ -116,12 +118,16 @@ def _reset() -> None:
 
 
 def _write(path: Path, rows: list[Row], arrangement: str = "as_declared") -> None:
+    previous = path.stat() if path.exists() else None
     names = ARRANGEMENTS[arrangement]["file"]
     lines = [",".join(names)]
     for subject, session, value, count in rows:
         cells = {"subject": subject, "session": session, "value": value, "count": count}
         lines.append(",".join(str(cells[name]) for name in names))
     path.write_text("\n".join(lines) + "\n")
+    if previous is not None:
+        # CSV freshness uses mtime and size. Same-size rewrites must be observable.
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000_000))
 
 
 def _csv(path: Path, arrangement: str = "as_declared", *, keyed: bool = True) -> Any:
@@ -288,15 +294,27 @@ def test_several_changed_keys_are_named_up_to_five_with_their_count(
     assert _cache_rows(second, cache) == before
 
 
-def test_a_changed_tag_only_or_data_only_cell_is_a_changed_row(tmp_path: Path) -> None:
-    """Every stored column counts: a second data column, not only the first."""
-    path = tmp_path / "readings.csv"
+@pytest.mark.parametrize("column", ["site", "count"], ids=["plain-tag", "data"])
+def test_a_changed_tag_only_or_data_only_cell_is_a_changed_row(column: str) -> None:
+    """Changing a plain non-key tag or a data cell preserves the key and is refused."""
     cache = InMemoryArrowDatabase()
-    _write(path, ROWS)
-    assert len(_presented(_cached(path, cache))) == 3
-    _write(path, [("s1", 1, 1.0, 10), ("s1", 2, 2.0, 21), ("s2", 1, 3.0, 30)])
-    with pytest.raises(CachedSourceChangedRowError, match='"session":2'):
-        _ = _cached(path, cache).as_table()
+
+    def cached(site: str, count: int) -> CachedSource:
+        return ArrowTableSource(
+            pa.table({"id": [1], "site": [site], "value": [2.0], "count": [count]}),
+            record_id_columns="id",
+            tag_columns="site",
+            tag_only_columns=True,
+            source_id="readings",
+        ).cached(cache)
+
+    first = cached("west", 20)
+    assert first.as_table().num_rows == 1
+    before = _stored_cache(first, cache)
+    changed = cached("east", 20) if column == "site" else cached("west", 21)
+    with pytest.raises(CachedSourceChangedRowError):
+        _ = changed.as_table()
+    assert _stored_cache(first, cache).equals(before)
 
 
 @pytest.mark.parametrize("explicit_path", [False, True], ids=["automatic", "explicit"])
@@ -648,6 +666,63 @@ def test_a_clean_cache_accepts_a_sorted_first_delivery(custom_tags: bool) -> Non
     rows = reopened.get_all_records()
     assert rows is not None
     assert rows.select(["id", "value"]).equals(source.as_table())
+
+
+@pytest.mark.parametrize("store", ["memory", "delta"])
+def test_a_source_adapter_can_cache_custom_provenance_without_a_generated_id(
+    tmp_path: Path, store: str
+) -> None:
+    """A custom provenance token can describe more than one distinct row."""
+    provenance = ["source_id::custom", "record_id::custom"]
+    table = pa.table({"id": [1, 2], "value": [10, 20]})
+    for name, value in zip(
+        provenance, ["arrow_table_v1:readings", "shared"], strict=True
+    ):
+        table = table.append_column(
+            pa.field(name, pa.large_string(), nullable=False),
+            pa.array([value, value], pa.large_string()),
+        )
+    source = ArrowTableSource(
+        table,
+        record_id_columns="id",
+        source_id="readings",
+        system_tag_columns=provenance,
+    )
+
+    class CustomProvenanceSource:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(source, name)
+
+        def as_table(self, **kwargs: Any) -> pa.Table:
+            rows = source.as_table(**kwargs)
+            return rows.drop(
+                [
+                    name
+                    for name in rows.column_names
+                    if name.startswith(constants.SYSTEM_TAG_PREFIX)
+                    and name.removeprefix(constants.SYSTEM_TAG_PREFIX) not in provenance
+                ]
+            )
+
+    adapter = cast(SourceProtocol, cast(object, CustomProvenanceSource()))
+    database = (
+        InMemoryArrowDatabase() if store == "memory" else DeltaTableDatabase(tmp_path)
+    )
+    path = ("custom_provenance",)
+    live = CachedSource(adapter, database, cache_path=path)
+    assert live.as_table().sort_by("id").equals(source.as_table())
+    assert CachedSource(adapter, database, cache_path=path).as_table().num_rows == 2
+    proxy = SourceProxy(
+        source.source_id,
+        source.content_hash().to_string(),
+        source.pipeline_hash().to_string(),
+        *source.output_schema(),
+    )
+    offline = CachedSource(proxy, database, cache_path=path)
+    assert offline.head().table.num_rows == 0
+    held = offline.get_all_records()
+    assert held is not None and held.num_rows == 2
+    assert not any(name.startswith(constants.META_PREFIX) for name in held.column_names)
 
 
 @pytest.mark.parametrize("reordered", ["stored", "delivered", "both"])
@@ -1064,8 +1139,9 @@ def test_sqlite_refuses_the_source_cache_timestamp_at_construction(
 
 
 @pytest.mark.parametrize("ingest", [False, True], ids=["read", "ingest"])
+@pytest.mark.parametrize("committed", [False, True], ids=["pending", "committed"])
 def test_a_prerelease_source_cache_without_recorded_at_requires_rebuild(
-    tmp_path: Path, ingest: bool
+    tmp_path: Path, ingest: bool, committed: bool
 ) -> None:
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
@@ -1078,7 +1154,10 @@ def test_a_prerelease_source_cache_without_recorded_at_requires_rebuild(
     old_db = InMemoryArrowDatabase()
     old = _cached(path, old_db)
     old_db.add_records(
-        old.cache_path, prerelease, record_id_column=CachedSource.HASH_COLUMN_NAME
+        old.cache_path,
+        prerelease,
+        record_id_column=CachedSource.HASH_COLUMN_NAME,
+        flush=committed,
     )
     with pytest.raises(
         InputValidationError, match=r"sdb_v2.*__recorded_at.*[Rr]ebuild"
