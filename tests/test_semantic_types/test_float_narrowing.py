@@ -28,6 +28,16 @@ class _CopyingConverter:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.delegate, name)
 
+    def dict_entry_fields(
+        self, arrow_type: pa.DataType
+    ) -> tuple[pa.Field[Any], pa.Field[Any]] | None:
+        return self.delegate.dict_entry_fields(arrow_type)
+
+    def logical_storage_fields(
+        self, arrow_type: pa.BaseExtensionType
+    ) -> tuple[pa.Field[Any], ...]:
+        return self.delegate.logical_storage_fields(arrow_type)
+
     def python_dicts_to_arrow_table(
         self,
         python_dicts: list[dict[str, Any]],
