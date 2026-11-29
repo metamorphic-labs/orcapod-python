@@ -35,17 +35,24 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from typing_extensions import override
 
 from pydantic import BaseModel
 
 from orcapod import PipelineJob, errors, function_pod
+from orcapod.contexts import create_registry
 from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.datagrams import Data
 from orcapod.core.function_pod import FunctionPod
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.logical_types.registry import LogicalTypeRegistry
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline.observer import NoOpObserver
+from orcapod.protocols.core_protocols import DataFunctionProtocol, DataProtocol
+from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import DictSource
+from orcapod.types import SchemaLike
 
 
 @dataclass
@@ -1413,3 +1420,67 @@ def test_wrapped_function_set_refuses_duplicate_storage_eagerly() -> None:
     stream = make_pod(list[WrappedOutputSet], [value]).pod(make_source())
     with pytest.raises(errors.CanonicalOrderError, match=r"Column 'y': .*duplicate"):
         next(stream.iter_data())
+
+
+def test_function_table_keeps_rows_without_source_info() -> None:
+    """A row without tokens contributes a null beside rows that carry tokens."""
+
+    class OptionalTokens(PythonDataFunction):
+        @override
+        def call(self, data: DataProtocol, **kwargs: Any) -> Data:
+            value = cast(int, data["x"])
+            tokens = {"y": "present"} if value == 1 else None
+            return Data({"y": value}, source_info=tokens)
+
+    def identity(x: int) -> int:
+        return x
+
+    data_function = cast(
+        DataFunctionProtocol, cast(object, OptionalTokens(identity, output_keys="y"))
+    )
+    stream = FunctionPod(data_function)(make_source((0, 1)))
+    table = stream.as_table(columns={"source": True})
+    assert table.select(["y", "_source_y"]).to_pylist() == [
+        {"y": 0, "_source_y": None},
+        {"y": 1, "_source_y": "present"},
+    ]
+
+
+def test_function_set_output_uses_custom_writer_validation() -> None:
+    """A context's writer can enforce a storage policy for its logical sets."""
+
+    class PositivePointsConverter(UniversalTypeConverter):
+        @override
+        def python_dicts_to_arrow_table(
+            self,
+            python_dicts: list[dict[str, Any]],
+            python_schema: SchemaLike | None = None,
+            arrow_schema: pa.Schema | None = None,
+        ) -> pa.Table:
+            if any(
+                point.value < 0
+                for row in python_dicts
+                for point in row.get("y", ())
+                if isinstance(point, SetOutputFloat)
+            ):
+                raise ValueError("Points must be nonnegative")
+            return super().python_dicts_to_arrow_table(
+                python_dicts, python_schema, arrow_schema
+            )
+
+    context = create_registry().get_context()
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    logical_type = converter.get_logical_type_for_python_type(SetOutputFloat)
+    assert logical_type is not None
+    custom_writer = PositivePointsConverter(
+        logical_type_registry=LogicalTypeRegistry(logical_types=[logical_type])
+    )
+    context.type_converter = cast(TypeConverterProtocol, cast(object, custom_writer))
+
+    @function_pod(output_keys="y", data_context=context)
+    def negative_point(x: int) -> set[SetOutputFloat]:
+        return {SetOutputFloat(-float(x))}
+
+    with pytest.raises(errors.OutputTypeError, match=r"output 'y'"):
+        _ = next(negative_point.pod(make_source()).iter_data())

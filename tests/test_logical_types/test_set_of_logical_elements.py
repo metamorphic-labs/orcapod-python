@@ -33,6 +33,7 @@ from upath import UPath
 import orcapod as op
 from orcapod.contexts import create_registry, get_default_context
 from orcapod.errors import CanonicalOrderError, RowFailuresWarning
+from orcapod.logical_types import ListLogicalType
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.identifier import version_metadata
 from orcapod.logical_types.protocols import TypeConverterProtocol
@@ -142,6 +143,85 @@ def registered_types(monkeypatch: pytest.MonkeyPatch) -> None:
     converter.register_logical_type(LogicalReading())
     converter.register_logical_type(LogicalWord())
     monkeypatch.setattr(get_default_context(), "type_converter", converter)
+
+
+def test_unregistered_set_codec_checks_duplicate_scalar_storage() -> None:
+    """A directly constructed codec validates its set without a registry binding."""
+    word_type = LogicalWord()
+
+    class ElementConverter:
+        def get_logical_type_for_python_type(
+            self, annotation: Any
+        ) -> LogicalWord | None:
+            return word_type if annotation is Word else None
+
+        def python_to_storage(self, value: Any, annotation: Any) -> Any:
+            if annotation is Word:
+                return word_type.python_to_storage(value)
+            return sorted(word_type.python_to_storage(item) for item in value)
+
+    converter = cast(TypeConverterProtocol, cast(object, ElementConverter()))
+    codec = ListLogicalType(word_type, is_set=True)
+    values = codec.python_to_storage({Word("Z"), Word("a")}, converter)
+    assert isinstance(values, pa.Array)
+    assert values.to_pylist() == ["a", "z"]
+    with pytest.raises(CanonicalOrderError, match="duplicate"):
+        codec.python_to_storage({Word("A"), Word("a")}, converter)
+
+
+@dataclasses.dataclass(frozen=True)
+class WithMap:
+    word: Word
+
+
+def test_function_set_with_map_storage_validates_and_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager validation accepts the same map storage as the table writer."""
+
+    class LogicalMap(LogicalWord):
+        logical_type_name = "example.itl922.map"
+
+        @override
+        def get_arrow_extension_type(self) -> pa.ExtensionType:
+            extension = make_arrow_extension_type(
+                self.logical_type_name, pa.map_(pa.string(), pa.int64())
+            )
+            return extension()  # pyright: ignore[reportCallIssue]  # generated constructor
+
+        @override
+        def get_polars_extension_type(self) -> pl.BaseExtension:
+            extension = make_polars_extension_type(
+                self.logical_type_name,
+                pa.list_(pa.struct([("key", pa.string()), ("value", pa.int64())])),
+            )
+            return cast("Callable[[], pl.BaseExtension]", extension)()
+
+        @override
+        def python_to_storage(
+            self, value: Word, converter: TypeConverterProtocol | None = None
+        ) -> Any:
+            return [(value.text, 1)]
+
+        @override
+        def storage_to_python(
+            self, storage_value: Any, converter: TypeConverterProtocol | None = None
+        ) -> Word:
+            return Word(storage_value[0][0])
+
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(LogicalMap())
+    monkeypatch.setattr(get_default_context(), "type_converter", converter)
+
+    def emit(x: int) -> set[WithMap]:
+        return {WithMap(Word("b")), WithMap(Word("a"))}
+
+    stream = op.function_pod(output_keys="y")(emit).pod(DictSource([{"x": 1}]))
+    assert len(list(stream.iter_data())) == 1
+    assert stream.as_table()["y"].to_pylist() == [
+        [{"word": [("a", 1)]}, {"word": [("b", 1)]}]
+    ]
 
 
 # ── sources with several tag and data columns, in two arrangements ───────────
@@ -663,6 +743,9 @@ def test_builtin_scalar_sets_skip_generic_ordering(
     monkeypatch.setattr(
         "orcapod.semantic_types.canonical_order.sort_set_elements", unexpected
     )
+    monkeypatch.setattr(
+        "orcapod.semantic_types.universal_converter.sort_set_elements", unexpected
+    )
     for name in ("b", "a"):
         (tmp_path / name).write_text(name)
         (tmp_path / f"{name}-dir").mkdir()
@@ -918,12 +1001,13 @@ def test_small_logical_sets_share_one_sort(
         return sort_indices(table, *args, **kwargs)
 
     monkeypatch.setattr(pc, "sort_indices", record_size)
-    small = ExactPoint(2, "x")
-    large = ExactPoint(10, "y")
     converter = get_default_context().type_converter
     assert isinstance(converter, UniversalTypeConverter)
     schema: dict[str, Any] = {"s": set[ExactPoint]}
-    rows = [{"s": {small, large}} for _ in range(32)]
+    rows = [
+        {"s": {ExactPoint(100 * i + 2, "x"), ExactPoint(100 * i + 10, "y")}}
+        for i in range(32)
+    ]
     converter.ensure_types_registered_for_schemas(Schema(schema))
     if precomputed:
         writer = SemanticSchemaConverter(converter, python_schema=schema)
@@ -931,7 +1015,9 @@ def test_small_logical_sets_share_one_sort(
     else:
         table = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
     assert sizes == [64]
-    assert table["s"].to_pylist() == [[{"a": 2, "b": "x"}, {"a": 10, "b": "y"}]] * 32
+    assert table["s"].to_pylist() == [
+        [{"a": 100 * i + 2, "b": "x"}, {"a": 100 * i + 10, "b": "y"}] for i in range(32)
+    ]
 
 
 def test_fixed_width_integer_list_keys_rank_columns(

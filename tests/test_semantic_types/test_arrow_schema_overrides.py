@@ -28,6 +28,36 @@ class OverrideValue:
     value: Any = field(hash=False)
 
 
+@pytest.mark.parametrize("precomputed", [False, True])
+@pytest.mark.parametrize("list_view", [pa.list_view, pa.large_list_view])
+def test_reordered_set_list_view_preserves_nanosecond_storage(
+    precomputed: bool, list_view: Callable[[pa.DataType], pa.DataType]
+) -> None:
+    """A list-view override retains Arrow values finer than Python can represent."""
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    python_schema: dict[str, Any] = {"data": set[OverrideValue] | None}
+    converter.ensure_types_registered_for_schemas(Schema(python_schema))
+    element_type = pa.struct([("value", pa.time64("ns")), ("order", pa.int64())])
+    target = pa.schema([("data", list_view(element_type))])
+    rows = [
+        {"data": {OverrideValue(2, 123), OverrideValue(1, 456)}},
+        {"data": None},
+        {"data": set()},
+    ]
+    if precomputed:
+        writer = SemanticSchemaConverter(converter, python_schema)
+        table = writer.python_dicts_to_arrow_table(rows, target)
+    else:
+        table = converter.python_dicts_to_arrow_table(rows, python_schema, target)
+    column = table["data"].combine_chunks()
+    assert isinstance(column, (pa.ListViewArray, pa.LargeListViewArray))
+    assert column.is_valid().to_pylist() == [True, False, True]
+    values = column.values
+    assert isinstance(values, pa.StructArray)
+    assert values.field("value").cast(pa.int64()).to_pylist() == [456, 123]
+
+
 @dataclass(frozen=True)
 class Reading:
     """The time component can survive an explicit timestamp override."""

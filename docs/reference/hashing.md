@@ -1061,7 +1061,9 @@ canonical JSON text (ITL-942); that order is never stored and never seen. The tw
 different on purpose (JSON text puts `10` before `2`; storage order is numeric) and neither
 is defined in terms of the other: changing the hasher's order would move semantic hashes
 of affected inputs, and changing storage order would move row hashes and what a pod reads back.
-`ListLogicalType` applies the same storage rule to `set[T]` of a logical type.
+`ListLogicalType` applies the canonical storage rule to sets of struct-stored logical
+types. Sets of scalar-stored logical types keep their native sort, which can produce a
+different stored order and row hash from canonical ordering.
 
 **The set's identity is part of the row hash** (ITL-611). A set of a primitive is stored
 under its native container type, and the Arrow hasher hashes an extension column's

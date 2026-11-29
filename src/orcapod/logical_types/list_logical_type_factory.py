@@ -480,7 +480,9 @@ class _ValidatedSetLogicalType(ListLogicalType):
         if value is None:
             return []
         if isinstance(converter, UniversalTypeConverter):
-            plan = converter._set_storage_plan(self.python_type, self._storage_type)
+            plan = converter._set_storage_plan(
+                self.python_type, self._storage_type, set_codec=self
+            )
         elif converter is not None:
             plan = storage_plan(
                 self.python_type,
@@ -489,6 +491,7 @@ class _ValidatedSetLogicalType(ListLogicalType):
                 lambda annotation: partial(
                     converter.python_to_storage, annotation=annotation
                 ),
+                set_codec=self,
             )
         elif self._orders_stored_sets:
             return ordered_set_storage(list(value), self._storage_type.value_type)

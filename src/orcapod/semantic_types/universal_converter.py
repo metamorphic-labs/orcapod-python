@@ -24,6 +24,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, get_args, get_origin
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from orcapod.contexts import DataContext, resolve_context
 from orcapod.errors import (
@@ -136,6 +137,35 @@ def _override_plan_type(declared: pa.DataType, target: pa.DataType) -> pa.DataTy
                 )
         return pa.struct(fields)
     return target
+
+
+def _cast_set_storage(storage: pa.Array[Any], target: pa.DataType) -> pa.Array[Any]:
+    """Apply a storage override while retaining the Arrow values where possible."""
+    try:
+        if not isinstance(storage, pa.LargeListArray) or not isinstance(
+            target, (pa.ListViewType, pa.LargeListViewType)
+        ):
+            return storage.cast(target)
+
+        # Arrow has no cast from a list to a list view. Reuse the values and
+        # derive each view's size from the list offsets.
+        values = storage.values.cast(target.value_type)
+        offsets = storage.offsets.slice(0, len(storage))
+        sizes = pc.subtract(storage.offsets.slice(1), offsets)
+        if isinstance(target, pa.ListViewType):
+            return pa.ListViewArray.from_arrays(  # pyright: ignore[reportCallIssue]  # stubs omit sizes
+                offsets.cast(pa.int32()),
+                sizes.cast(pa.int32()),
+                values,
+                type=target,
+                mask=storage.is_null(),
+            )
+        return pa.LargeListViewArray.from_arrays(  # pyright: ignore[reportCallIssue]  # stubs omit sizes
+            offsets, sizes, values, type=target, mask=storage.is_null()
+        )
+    except pa.ArrowException:
+        # Some builders accept shapes Arrow has no cast kernel for.
+        return pa.array(typing.cast("pa.Array[Any]", storage).to_pylist(), type=target)
 
 
 def _get_python_to_arrow_map() -> dict:
@@ -332,7 +362,9 @@ class UniversalTypeConverter:
         self._arrow_to_python_converters: dict[pa.DataType, Callable] = {}
         self._explicit_value_converters: dict[DataType, Callable[[Any], Any]] = {}
 
-        self._set_storage_plans: dict[tuple[DataType, pa.DataType], _StoragePlan] = {}
+        self._set_storage_plans: dict[
+            tuple[DataType, pa.DataType, LogicalTypeProtocol | None], _StoragePlan
+        ] = {}
         self._checked_set_storage: dict[DataType, pa.DataType] = {}
         self._inferred_table_schema = lru_cache(maxsize=128)(
             self._prepare_inferred_table_schema
@@ -1579,16 +1611,24 @@ class UniversalTypeConverter:
         return checked_columns
 
     def _set_storage_plan(
-        self, annotation: DataType, storage_type: pa.DataType
+        self,
+        annotation: DataType,
+        storage_type: pa.DataType,
+        *,
+        set_codec: LogicalTypeProtocol | None = None,
     ) -> _StoragePlan:
         """Resolve and cache the converters for a logical-set column."""
-        key = (annotation, storage_type)
+        key = (annotation, storage_type, set_codec)
         plan = self._set_storage_plans.get(key)
         if plan is None:
             from orcapod.semantic_types.logical_set_storage import storage_plan
 
             plan = storage_plan(
-                annotation, storage_type, self, self.get_python_to_arrow_converter
+                annotation,
+                storage_type,
+                self,
+                self.get_python_to_arrow_converter,
+                set_codec=set_codec,
             )
             self._set_storage_plans[key] = plan
         return plan
@@ -1754,11 +1794,7 @@ class UniversalTypeConverter:
                 raise UnsupportedValueError(f"Column {name!r}: {exc}") from exc
             field_type = field.type
             if override_type is not None:
-                try:
-                    storage = storage.cast(override_type)
-                except pa.ArrowException:
-                    # Some builders accept shapes Arrow has no cast kernel for.
-                    storage = pa.array(storage.to_pylist(), type=override_type)
+                storage = _cast_set_storage(storage, override_type)
             encoded_columns[index] = (
                 pa.ExtensionArray.from_storage(field_type, storage)
                 if isinstance(field_type, pa.ExtensionType)

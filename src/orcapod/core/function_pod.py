@@ -1208,10 +1208,11 @@ def _token_rows(rows: "Sequence[pa.Table]") -> pa.Table:
             tables.append(row)
             continue
         columns = dict(zip(row.column_names, row.columns, strict=True))
+        # A tokenless table can have zero rows, but still represents one output.
         tables.append(
             pa.Table.from_arrays(
                 [
-                    columns[name] if name in columns else pa.nulls(row.num_rows, kind)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes any type; the stubs say an extension type
+                    columns[name] if name in columns else pa.nulls(1, kind)  # pyright: ignore[reportCallIssue, reportArgumentType]  # pyarrow takes any type; the stubs say an extension type
                     for name, kind in types.items()
                 ],
                 schema=schema,

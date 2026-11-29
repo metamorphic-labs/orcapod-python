@@ -1154,12 +1154,22 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
     def _resolve_output_table_converter(
         self, converter: TypeConverterProtocol
     ) -> _OutputTableConverter:
-        """Keep native output conversion unless the schema has a struct set."""
-        if isinstance(converter, UniversalTypeConverter):
+        """Use eager set validation when the standard writer owns the storage policy."""
+        writer = converter.python_dicts_to_arrow_table
+        if (
+            isinstance(converter, UniversalTypeConverter)
+            and getattr(writer, "__func__", None)
+            is UniversalTypeConverter.python_dicts_to_arrow_table
+        ):
             validate = converter._eager_set_output_validator(self.output_data_schema)
             if validate is not None:
                 return validate
-        return converter.python_dicts_to_arrow_table
+            return writer
+
+        def write(rows: list[dict[str, Any]], schema: SchemaLike) -> pa.Table:
+            return writer(rows, python_schema=schema)
+
+        return write
 
     def _convert_outputs(
         self, output_data: dict[str, DataValue], output_schema: Schema
