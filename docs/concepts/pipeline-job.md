@@ -368,6 +368,17 @@ it with `job.bind(sources=...)`. See
 [Running again: what a run runs](function-pods.md#running-again-what-a-run-runs) and
 [What a source does at a run](sources.md#what-a-source-does-at-a-run).
 
+After committing its own databases, the job flushes each supported attachment that
+received a new row from a node during the run. A successful side-effect delivery can
+enroll its receipt attachment even when completion tracking is disabled and the same
+receipt already exists. The flush publishes anything else pending in that database
+object. Scoped views sharing pending writes share one flush. A transaction
+failure leaves a tracked delivery receipt in the queue, so the next run can
+retry its commit without performing the delivery again.
+Automatic attachment flushing covers the built-in Delta, connector, and in-memory
+databases and their library-provided views. With a separate opaque third-party
+attachment, flush any remaining buffered writes explicitly.
+
 ## `Pipeline`: a blueprint without data
 
 A `Pipeline` records steps the same way, but has no database and never runs. It is a
@@ -545,16 +556,38 @@ the **Nodes** table below the picture for each node's columns and status.
 
 ## Saving and loading
 
-`job.save(path)` writes the job to a JSON file: the graph, the database's location (and the
-result database's, when one was given) and how each source was configured. `PipelineJob.load(path)` reads it back, for example in a later
-Python session. An `InMemoryArrowDatabase` has no location to record, so here the database
-is passed again; `PipelineJob.load(path, database=...)` is also how you point a loaded job
-at a database that has moved, and `PipelineJob.load(path, result_database=...)` at a result
-database. A connector database (SQLite, PostgreSQL, SpiralDB) is never rebuilt from the
-file: pass it, built over your connector, or the load raises an error that names what to
-pass. Saving a loaded job writes the database actually bound, the one you passed, in place of
-the recorded one. The recorded one is kept only while nothing is bound in its slot, which
-happens when a database of another kind could not be rebuilt and none was passed. The file records each node's own Arrow types, so saving types
+`job.save(path)` writes the graph, database locations and source settings to a JSON file.
+For an access-key pair, Delta saves the access-key ID and omits the secret access key.
+It also omits the other secret values listed in
+[Delta storage options omitted on save](#delta-storage-options-omitted-on-save).
+It saves all other values verbatim, including account names, client and tenant IDs,
+usernames, credential-file paths, role ARNs, and AWS external IDs.
+For PostgreSQL, when psycopg parses the connection string and finds `password`,
+`sslpassword`, or `oauth_client_secret`, it serializes the remaining settings. This
+includes omitting a URI password that psycopg returns as the `password` keyword.
+If psycopg is unavailable, cannot parse the string, or finds no secret keywords,
+the connection string is saved as given. A user-written `PollingSource` implementer
+is responsible for keeping credentials out of its `to_config()` return value.
+
+**Known limitation (ITL-1708).** A credential embedded in a URL or path value is saved
+as given. Pass credentials through the dedicated options or the environment.
+Save a job backed by `DeltaTableDatabase("az://fixtures/data?sig=example")` to see
+`?sig=example` in the saved `root_uri`.
+
+`PipelineJob.load(path)` reads the job back, for example in a later Python session.
+Supply omitted credentials again through the backend's environment or its usual
+credential provider, such as a PostgreSQL password file. Supply a
+database explicitly with `PipelineJob.load(path, database=...)` or
+`PipelineJob.load(path, result_database=...)` when it needs explicit credentials or has
+moved. When a reloaded S3 Delta database has a saved access-key ID and no matching secret
+in its storage options, `list_table_paths()` raises `TableListingNotSupportedError` with
+a missing-secret cause, so pass a database configured with both credential options to
+`PipelineJob.load()`. For a connector database (SQLite, PostgreSQL, SpiralDB), always
+pass the database built over your connector. If a source cannot be rebuilt, bind it after loading with
+`job.bind(sources={...})`. Saving a loaded job writes the bound database's settings when
+available and otherwise keeps the recorded settings.
+
+The file records each node's own Arrow types, so saving types
 every node from its inputs' types, as previewing an empty job does, and costs what that
 preview costs: a pipeline whose joins keep many system-tag columns saves as slowly as it
 previews.
@@ -606,6 +639,22 @@ comes first, so loading it raises `ValueError` when it holds an operator over tw
 inputs that is not known to be commutative (`MergeJoin`, `SemiJoin`, or an operator that
 cannot be rebuilt in this process); build the job from its code and save it again. A file
 whose multi-input operators are all commutative (`Join`, `Rejoin`) loads as before.
+
+### Delta storage options omitted on save
+
+Delta matches these option names case-insensitively.
+
+| Options | Names omitted |
+| --- | --- |
+| AWS | `aws_secret_access_key`, `aws_secret_access_key_dynamodb`, `aws_session_token`, `aws_session_token_dynamodb`, `aws_sse_customer_key_base64`, `aws_token` |
+| Azure | `azure_client_secret`, `azure_fabric_session_token`, `azure_storage_access_key`, `azure_storage_account_key`, `azure_storage_client_secret`, `azure_storage_master_key`, `azure_storage_sas_key`, `azure_storage_sas_token`, `azure_storage_token` |
+| Google Cloud | `google_bearer_token`, `google_service_account_key` |
+| Databricks and Unity Catalog | `databricks_access_token`, `databricks_client_secret`, `databricks_token`, `unity_access_token`, `unity_client_secret` |
+| Unprefixed names | `access_key`, `access_token`, `account_key`, `bearer_token`, `certificate_password`, `client_secret`, `fabric_session_token`, `master_key`, `sas_key`, `sas_token`, `secret_access_key`, `service_account_key`, `session_token`, `sse_customer_key_base64`, `token` |
+| OpenDAL AWS and S3 options | `opendal.aws_secret_access_key`, `opendal.aws_session_token`, `opendal.aws_sse_customer_key_base64`, `opendal.aws_token`, `opendal.server_side_encryption_customer_key` |
+| OpenDAL Azure options | `opendal.azure_storage_access_key`, `opendal.azure_storage_account_key`, `opendal.azure_storage_master_key`, `opendal.azure_storage_sas_key`, `opendal.azure_storage_sas_token` |
+| OpenDAL Google Cloud and TOS options | `opendal.google_service_account_key`, `opendal.tos_secret_access_key`, `opendal.tos_security_token`, `opendal.volcengine_secret_access_key`, `opendal.volcengine_session_token` |
+| Other OpenDAL names | `opendal.access_key`, `opendal.access_key_secret`, `opendal.account_key`, `opendal.application_key`, `opendal.client_secret`, `opendal.credential`, `opendal.delegation`, `opendal.encryption_key`, `opendal.master_key`, `opendal.password`, `opendal.sas_key`, `opendal.sas_token`, `opendal.secret_access_key`, `opendal.secret_key`, `opendal.security_token`, `opendal.service_account_key`, `opendal.session_token`, `opendal.temp_url_key`, `opendal.token` |
 
 ## How it connects to other concepts
 

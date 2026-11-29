@@ -331,6 +331,7 @@ shortcut) to control which column groups are included.
 | `meta` | System metadata columns, when the stream has any | `__` |
 | `system_tags` | System tag columns (provenance tracking) | `_tag_source_id::`, `_tag_record_id::` |
 | `source` | Source-info columns (per-data provenance tokens) | `_source_` |
+| `source` | Stored input data provenance in a function node's joined records, for example `_input_source_age` | `_input_source_` |
 | `context` | Data context column | `_context_key` |
 | `content_hash` | Content hash column | `_content_hash` |
 | `sort_by_tags` | Sort rows by tag columns | (ordering only) |

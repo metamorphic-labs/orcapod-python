@@ -29,6 +29,7 @@ from orcapod.core.sources.stream_builder import (
     require_source_column_names,
     require_custom_system_tags,
     require_supported_nullable_types,
+    require_live_logical_types,
     normalize_record_id_columns,
     SourceStreamBuilder,
     SourceStreamResult,
@@ -237,6 +238,7 @@ class DBTableSource(RootSource):
         if not batches:
             raise ValueError(f"Table {self._table_name!r} is empty.")
         table: pa.Table = pa.Table.from_batches(batches)
+        require_live_logical_types(table.schema, exclude=self._system_tag_columns)
         # Read database-defined nullability after the scan, as the schema can
         # change between the preflight name check and the scan.
         col_infos = connector.get_column_info(self._table_name)
@@ -338,6 +340,13 @@ class DBTableSource(RootSource):
             **self._source_id_config(),
             **self._identity_config(),
         }
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the save policy of the retained connector."""
+        from orcapod.pipeline.serialization import connector_owner_config_for_resave
+
+        return connector_owner_config_for_resave(config)
 
     @classmethod
     def from_config(cls, config: dict[str, Any], db_registry=None) -> DBTableSource:

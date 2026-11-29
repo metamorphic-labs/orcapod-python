@@ -22,7 +22,6 @@ from orcapod.core import row_ids
 from orcapod.core.data_function import output_source_info
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.datagrams.tag_data import EmptyData
-from orcapod.core.streams import ArrowTableStream
 from orcapod.system_constants import constants
 from orcapod.types import SourceInfoValue
 from orcapod.utils import arrow_utils
@@ -76,16 +75,16 @@ def test_with_source_info_uses_the_later_alias_in_every_view(scalar_last: bool) 
 
     assert updated.source_info() == {"x": expected, "y": "kept"}
     entry = row_ids.entry_id(HASHER, _tag(), updated)
-    for table in (
-        updated.as_table(columns={"source": True}),
-        updated.source_info_table(),
-        row_ids.instance_id_preimage(entry, updated),
+    for table, prefix in (
+        (updated.as_table(columns={"source": True}), constants.SOURCE_PREFIX),
+        (updated.source_info_table(), constants.SOURCE_PREFIX),
+        (row_ids.instance_id_preimage(entry, updated), constants.INPUT_SOURCE_PREFIX),
     ):
-        assert table.column("_source_x").to_pylist() == [expected]
-        assert table.schema.field("_source_x").type.equals(
+        assert table.column(prefix + "x").to_pylist() == [expected]
+        assert table.schema.field(prefix + "x").type.equals(
             expected_type, check_metadata=True
         )
-        assert table.column("_source_y").to_pylist() == ["kept"]
+        assert table.column(prefix + "y").to_pylist() == ["kept"]
 
 
 def test_with_source_info_keeps_a_scalar_type_its_value_cannot_show() -> None:
@@ -99,44 +98,38 @@ def test_with_source_info_keeps_a_scalar_type_its_value_cannot_show() -> None:
 
     assert updated.source_info() == {"x": token, "y": "kept"}
     entry = row_ids.entry_id(HASHER, _tag(), updated)
-    for table in (
-        updated.as_table(columns={"source": True}),
-        updated.source_info_table(),
-        row_ids.instance_id_preimage(entry, updated),
+    for table, prefix in (
+        (updated.as_table(columns={"source": True}), constants.SOURCE_PREFIX),
+        (updated.source_info_table(), constants.SOURCE_PREFIX),
+        (row_ids.instance_id_preimage(entry, updated), constants.INPUT_SOURCE_PREFIX),
     ):
-        assert table.column("_source_x").to_pylist() == [token]
-        assert table.schema.field("_source_x").type.equals(
+        assert table.column(prefix + "x").to_pylist() == [token]
+        assert table.schema.field(prefix + "x").type.equals(
             token_type, check_metadata=True
         )
-        assert table.column("_source_y").to_pylist() == ["kept"]
+        assert table.column(prefix + "y").to_pylist() == ["kept"]
 
 
 @pytest.mark.parametrize(
     ("arrow_type", "values"),
     [(pa.null(), [None, None]), (pa.large_list(pa.null()), [[None], [None, None]])],
 )
-def test_entry_id_explains_how_to_replace_a_raw_null_system_tag(
+def test_entry_id_explains_an_unsupported_system_tag_type_on_a_tag(
     arrow_type: pa.DataType,
     values: list[Any],
 ) -> None:
     name = "_tag_record_id::seed"
-    stream = ArrowTableStream(
-        pa.table(
-            {
-                "subject": pa.array(["m1", "m2"], pa.large_string()),
-                "session": [1, 2],
-                "_tag_source_id::seed": pa.array(
-                    ["source", "source"], pa.large_string()
-                ),
-                name: pa.array(values, type=arrow_type),
-                "weight": [25, 30],
-            }
-        ),
-        tag_columns=["subject", "session"],
+    tags = pa.table(
+        {
+            "subject": pa.array(["m1", "m2"], pa.large_string()),
+            "session": [1, 2],
+            "_tag_source_id::seed": pa.array(["source", "source"], pa.large_string()),
+            name: pa.array(values, type=arrow_type),
+        }
     )
-    for tag, data in stream.iter_data():
+    for row in tags.to_batches(max_chunksize=1):
         with pytest.raises(ValueError, match=rf"{name}.*supported nullable type"):
-            row_ids.entry_id(HASHER, tag, data)
+            row_ids.entry_id(HASHER, Tag(row), _data())
 
 
 class TestEntryId:
@@ -208,17 +201,17 @@ class TestInstanceId:
         preimage = row_ids.instance_id_preimage(entry, data)
         assert preimage.column_names == [
             "__pipeline_entry_id",
-            "_source_length",
-            "_source_note",
-            "_source_weight",
+            "_input_source_length",
+            "_input_source_note",
+            "_input_source_weight",
         ]
         assert preimage.schema.field("__pipeline_entry_id").type == pa.large_binary()
         assert preimage.to_pylist() == [
             {
                 "__pipeline_entry_id": entry.to_prefixed_digest(),
-                "_source_length": TOKENS["length"],
-                "_source_note": TOKENS["note"],
-                "_source_weight": TOKENS["weight"],
+                "_input_source_length": TOKENS["length"],
+                "_input_source_note": TOKENS["note"],
+                "_input_source_weight": TOKENS["weight"],
             }
         ]
 
@@ -229,7 +222,7 @@ class TestInstanceId:
             {
                 "__pipeline_entry_id": _binary(entry.to_prefixed_digest()),
                 **{
-                    f"_source_{name}": pa.array([TOKENS[name]], pa.large_string())
+                    f"_input_source_{name}": pa.array([TOKENS[name]], pa.large_string())
                     for name in sorted(TOKENS)
                 },
             }
@@ -279,7 +272,7 @@ class TestInstanceId:
         root = Path(__file__).resolve().parents[2]
         for guide in ("CLAUDE.md", ".zed/rules"):
             text = (root / guide).read_text()
-            guidance = text.split("- The instance id reads a row's tokens", 1)[1].split(
+            guidance = text.split("For the same entry and token values", 1)[1].split(
                 "\n- A trace resolves", 1
             )[0]
             assert "fixed-size list" in guidance, guide
@@ -398,10 +391,10 @@ class TestPlaceholder:
         by_hand = pa.table(
             {
                 "__pipeline_entry_id": _binary(entry.to_prefixed_digest()),
-                "_source_y": pa.array(
+                "_input_source_y": pa.array(
                     [f"{source}::EPHEMERAL_RESULT_GONE::y"], pa.large_string()
                 ),
-                "_source_z": pa.array(
+                "_input_source_z": pa.array(
                     [f"{source}::EPHEMERAL_RESULT_GONE::z"], pa.large_string()
                 ),
             }
@@ -551,9 +544,12 @@ class TestTokensAreReadAsTheRowCarriesThem:
             by_hand = pa.table(
                 {"__pipeline_entry_id": _binary(entry.to_prefixed_digest())}
             )
-            for name in ("_source_a", "_source_b"):
+            for name in ("a", "b"):
+                stream_name = constants.SOURCE_PREFIX + name
+                stored_name = constants.INPUT_SOURCE_PREFIX + name
                 by_hand = by_hand.append_column(
-                    own.schema.field(name), own.column(name)
+                    own.schema.field(stream_name).with_name(stored_name),
+                    own.column(stream_name),
                 )
             assert row_ids.instance_id(HASHER, tag, data) == HASHER.hash_table(by_hand)
             ids.add(row_ids.instance_id(HASHER, tag, data))
@@ -573,10 +569,10 @@ class TestTokensAreReadAsTheRowCarriesThem:
             )
             assert preimage.column_names == [
                 "__pipeline_entry_id",
-                "_source_a",
-                "_source_b",
+                "_input_source_a",
+                "_input_source_b",
             ]
-            assert preimage.schema.field("_source_a").type == self.NESTED
+            assert preimage.schema.field("_input_source_a").type == self.NESTED
             ids.add(row_ids.instance_id(HASHER, tag, data))
             # The row's table gives the same typed column, never one typed again
             # from the token's value, which fails for the first two rows (ITL-1491).
@@ -830,7 +826,7 @@ class TestARenameMovesTheToken:
                 row_ids.entry_id(HASHER, _tag(), renamed), renamed
             )
             for name, token in expected.items():
-                assert preimage.column(f"_source_{name}").to_pylist() == [token]
+                assert preimage.column(f"_input_source_{name}").to_pylist() == [token]
             ids.add(row_ids.instance_id(HASHER, _tag(), renamed))
             # Renaming back gives the first row's tokens again.
             back = renamed.rename({new: old for old, new in mapping.items()})

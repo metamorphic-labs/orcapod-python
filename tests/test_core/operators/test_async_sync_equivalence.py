@@ -514,10 +514,7 @@ def _float_tag_branch(values: Sequence[float], data: str) -> ArrowTableStream:
 
 CASES = [
     # Rejoin leaves out rows of one origin row that differ in a shared column; equal
-    # floats of different bits match (ITL-1355). A null system tag is not here: rows
-    # holding one cannot be rebuilt into a table by the barrier of any operator (their
-    # system-tag field is nullable, the other rows' is not), before Rejoin sees them;
-    # the sync path is tested in test_rejoin.
+    # floats of different bits match (ITL-1355).
     Case(
         "rejoin_differing_tag",
         Rejoin,
@@ -1034,6 +1031,56 @@ def test_async_rows_equal_sync_rows(case: Case) -> None:
     )
 
 
+@pytest.mark.parametrize("operator", ["pick", "index"])
+@pytest.mark.parametrize("reverse_columns", [False, True])
+def test_projection_miss_has_the_same_policy_on_both_paths(
+    operator: str, reverse_columns: bool
+) -> None:
+    """A miss raises by default, and explicit dropping preserves the other rows."""
+    columns = {
+        "k": pa.array([1, 2, 3], pa.int16()),
+        "ta": pa.array([5, 5, 6], pa.int8()),
+        "d": pa.array(
+            [
+                [{"key": "q", "value": 10}, {"key": "r", "value": 11}],
+                [{"key": "r", "value": 20}],
+                [{"key": "r", "value": 31}, {"key": "q", "value": 30}],
+            ],
+            _dict_type(pa.int16()),
+        ),
+        "l8": pa.array([[1, 10], [2], [3, 30]], pa.list_(pa.int8())),
+    }
+    tags = ("k", "ta")
+    if reverse_columns:
+        columns = dict(reversed(columns.items()))
+        tags = tags[::-1]
+    source = _source(columns, tags, "projection-miss")
+    if operator == "pick":
+        default = Pick("d", "q")
+        drop = Pick("d", "q", fail_on_miss=False)
+        target = "d"
+        message = "Pick: key 'q' not found in column 'd'"
+    else:
+        default = Index("l8", 1)
+        drop = Index("l8", 1, fail_on_miss=False)
+        target = "l8"
+        message = "Index: index 1 out of bounds for column 'l8'"
+
+    with pytest.raises(InputValidationError, match=message) as sync_error:
+        _ = sync_rows(default, source)
+    with pytest.raises(InputValidationError, match=message) as async_error:
+        _ = async_rows(default, source)
+    assert str(sync_error.value) == str(async_error.value)
+
+    expected = sync_rows(drop, source)
+    assert [(tag["k"], data[target]) for tag, data in expected] == [(1, 10), (3, 30)]
+    assert_equivalent(expected, async_rows(drop, source))
+
+    empty = no_rows(source)
+    for op in (default, drop):
+        assert sync_rows(op, empty) == async_rows(op, empty) == []
+
+
 @pytest.mark.parametrize("reverse_columns", [False, True])
 @pytest.mark.parametrize("metadata", ["none", "same", "different"])
 def test_tied_join_table_keeps_declared_identifier_fields(
@@ -1053,7 +1100,7 @@ def test_tied_join_table_keeps_declared_identifier_fields(
     )
     inputs = []
     empty_inputs = []
-    for source, records in (("a", [None, "q"]), ("b", ["r", "t"]), ("c", ["s", "u"])):
+    for source, records in (("a", ["p", "q"]), ("b", ["r", "t"]), ("c", ["s", "u"])):
         field_metadata: dict[bytes | str, bytes | str] | None = (
             None
             if metadata == "none"
@@ -1207,6 +1254,31 @@ def _symmetric_tie_snapshot(arity: int, mode: str) -> tuple[str, ...]:
     return tuple(snapshot)
 
 
+@pytest.mark.parametrize("peer_is_join", [False, True])
+def test_nested_self_join_system_tags_match_in_all_modes(peer_is_join: bool) -> None:
+    """Raw row channels and batches use the same structural suffixes as tables."""
+    table = pa.table({"k": [1, 2], "m": [3, 4]})
+    a = ArrowTableSource(table, tag_columns=("k", "m"), source_id="a")
+    b = ArrowTableSource(table, tag_columns=("k", "m"), source_id="b")
+    repeated = Join()(a, a)
+    peer = Join()(a, b) if peer_is_join else b
+    _, expected = _tied_join_outputs("sync", Join(), (repeated, peer))
+    assert expected
+    hasher = get_default_arrow_hasher()
+    expected_ids = sorted(
+        entry_id(hasher, tag, data).to_hex() for tag, data in expected
+    )
+
+    for inputs in ((repeated, peer), (peer, repeated)):
+        for mode in ("sync", "rows", "batches"):
+            _, actual = _tied_join_outputs(mode, Join(), inputs)
+            assert_equivalent(expected, actual)
+            assert (
+                sorted(entry_id(hasher, tag, data).to_hex() for tag, data in actual)
+                == expected_ids
+            )
+
+
 # Captured from origin/main at 37f78431, where all permutations and modes agree.
 @pytest.mark.parametrize(
     ("arity", "table_digest", "expected_entry_id"),
@@ -1335,6 +1407,30 @@ def _ipc_bytes(table: pa.Table) -> bytes:
     return output.getvalue().to_pybytes()
 
 
+@pytest.mark.parametrize("arity", [2, 3, 4])
+def test_commutative_hash_counts_content_equal_inputs(arity: int) -> None:
+    """Source equality changes neither the flat nor the nested structure."""
+    distinct = _tied_declaration_inputs(arity, "same")
+    equal = _tied_declaration_inputs(arity, "same")[0]
+    first = distinct[0]
+    assert first is not equal and first == equal
+
+    variants = (distinct, [first] * arity, [first, equal, *distinct[2:]])
+    direct = [Join()(*inputs) for inputs in variants]
+    assert len({stream.pipeline_hash() for stream in direct}) == 1
+    assert len({Join()(stream, first).pipeline_hash() for stream in direct}) == 1
+    assert direct[1].pipeline_hash() != Join()(*([first] * (arity + 1))).pipeline_hash()
+
+    for inputs, stream in zip(variants, direct, strict=True):
+        sync = list(stream.iter_data())
+        async_ = async_rows(Join(), *inputs)
+        assert len(sync) == len(async_) == 2
+        hasher = get_default_arrow_hasher()
+        assert sorted(
+            entry_id(hasher, tag, data).to_string() for tag, data in sync
+        ) == (sorted(entry_id(hasher, tag, data).to_string() for tag, data in async_))
+
+
 def _tied_declaration_snapshot(arity: int, variant: str, mode: str) -> str:
     """Digest all tables, row declarations, and entry IDs in permutation order."""
     hasher = get_default_arrow_hasher()
@@ -1445,20 +1541,21 @@ def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
 def test_tied_join_with_asymmetric_empty_input_matches_main(
     arity: int, mode: str
 ) -> None:
-    """Keep main's zero-row layout when a tied input omits a record ID."""
+    """Keep the zero-row layout when a tied input omits its identifier pair."""
     inputs = _tied_join_inputs(arity)
     columns = {"system_tags": True}
     empty_table = (
-        inputs[-1].as_table(columns=columns).drop(["_tag_record_id"]).slice(0, 0)
+        inputs[-1]
+        .as_table(columns=columns)
+        .drop(["_tag_source_id", "_tag_record_id"])
+        .slice(0, 0)
     )
     inputs[-1] = ArrowTableStream(empty_table, tag_columns=["k"], data_tags=["k"])
     for order in itertools.permutations(inputs):
         join = Join()
         tags, _ = join.output_schema(*order, columns=columns)
-        assert (
-            len([name for name in tags if name.startswith("_tag_record_id")])
-            == arity - 1
-        )
+        for prefix in ("_tag_source_id", "_tag_record_id"):
+            assert sum(name.startswith(prefix) for name in tags) == arity - 1
         table, rows = _tied_join_outputs(mode, join, order)
         assert not rows and not table.num_rows
         if mode != "rows":
@@ -1521,7 +1618,7 @@ def test_join_suffixes_distinguish_hashes_with_the_same_prefix(reverse: bool) ->
 
 
 @pytest.mark.parametrize("reverse_columns", [False, True])
-def test_raw_stream_rows_keep_system_tag_width_flags_and_metadata(
+def test_raw_stream_rows_keep_system_tag_flags_and_metadata(
     reverse_columns: bool,
 ) -> None:
     """Keep both system tags and their Arrow fields through a cache-free copy."""
@@ -1531,14 +1628,16 @@ def test_raw_stream_rows_keep_system_tag_width_flags_and_metadata(
             pa.field("g", pa.large_string(), False),
             pa.field("x", pa.int16(), False),
             pa.field("y", pa.large_string(), True),
-            pa.field("_tag_rank", pa.int8(), False, metadata={b"purpose": b"rank"}),
+            pa.field(
+                "_tag_rank", pa.large_string(), False, metadata={b"purpose": b"rank"}
+            ),
             pa.field("_tag_label", pa.large_string(), True),
         ]
     )
     table = pa.Table.from_pylist(
         [
-            {"k": 1, "g": "a", "x": 4, "y": "x", "_tag_rank": 7, "_tag_label": "a"},
-            {"k": 2, "g": "b", "x": 5, "y": None, "_tag_rank": 8, "_tag_label": None},
+            {"k": 1, "g": "a", "x": 4, "y": "x", "_tag_rank": "7", "_tag_label": "a"},
+            {"k": 2, "g": "b", "x": 5, "y": None, "_tag_rank": "8", "_tag_label": "b"},
         ],
         schema=schema,
     )
@@ -2130,7 +2229,7 @@ PINNED_ROW_HASHES = {
 # Moved once for ITL-1425 (source ids gained their kind part; the class name left the
 # source identity); the pipeline hash did not move.
 PINNED_STREAM_CONTENT_HASH = (
-    "semantic_v1:b4523fe14f07e020689bd56f149c34e8ad1184e47d67425d47880472c1336862"
+    "content_hash_v1:fdd5edc80e644dde105ebf519e015e8901478edb1fca145bb86a33b3408f4308"
 )
 PINNED_STREAM_PIPELINE_HASH = (
     "semantic_v1:6d8e7c5123d673755b71714a7159774d4c76bad30a6291dc8d3e6051a71dcd39"

@@ -25,14 +25,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from typing_extensions import override
 
-from orcapod.hashing.directory_hashers import verified_directory_hash
+from orcapod.hashing.directory_hashers import (
+    DIRECTORY_HASH_LABEL,
+    verified_directory_hash,
+)
 from orcapod.hashing.file_hashers import verified_file_hash
-from orcapod.hashing.hash_utils import require_file_hash_algorithm
+from orcapod.hashing.hash_utils import SHA256_ALGORITHM, require_file_hash_algorithm
 from orcapod.hashing.pandas_value_hash import (
     PANDAS_DATAFRAME_HASH_LABEL,
     PANDAS_DATAFRAME_OPTIONS,
@@ -41,7 +44,11 @@ from orcapod.hashing.pandas_value_hash import (
 )
 from orcapod.hashing.semantic_hashing.encoded import Encoded
 from orcapod.hashing.semantic_hashing.function_info_extractors import ParameterDefault
-from orcapod.logical_types.array_format import NDARRAY_EXTENSION_NAME, NDARRAY_OPTIONS
+from orcapod.logical_types.array_format import (
+    NDARRAY_EXTENSION_NAME,
+    NDARRAY_HASH_LABEL,
+    NDARRAY_OPTIONS,
+)
 from orcapod.logical_types.identifier import logical_type_identifier
 from orcapod.logical_types.ignore_list import IgnoreListHandler
 from orcapod.logical_types.pandas_type import (
@@ -50,7 +57,9 @@ from orcapod.logical_types.pandas_type import (
 )
 from orcapod.logical_types.polars_type import (
     POLARS_DATAFRAME_EXTENSION_NAME,
+    POLARS_DATAFRAME_HASH_LABEL,
     POLARS_SERIES_EXTENSION_NAME,
+    POLARS_SERIES_HASH_LABEL,
 )
 from orcapod.types import ContentHash, Schema
 from orcapod.utils.canonical_type_names import canonical_type_name
@@ -74,13 +83,8 @@ class UUIDHandler:
     A value handler describes its value as tagged data (ITL-1154, rule 2), so a UUID
     never shares a hash with its 16 bytes or with the text of its hex digits.
 
-    A UUID column is not hashed through this handler (``COLUMN_VALUE_HANDLER``): its
-    stored 16 bytes are its identity, so the Arrow hasher hashes the column as stored
-    (rule 3).
+    The logical UUID type declares stored for its columns.
     """
-
-    COLUMN_VALUE_HANDLER: ClassVar[bool] = False
-    """A column of ``orcapod.uuid`` is hashed as stored, never through this handler."""
 
     def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> Encoded:
         """Encode ``obj`` as its 32 lowercase hex digits under the tag ``uuid``.
@@ -243,8 +247,8 @@ class TypeObjectHandler:
     Resolves a type to its logical type in the ``LogicalTypeRegistry`` exposed by
     *type_converter* and hashes its logical type identifier, the Arrow extension
     name and extension metadata, written as ``LogicalTypeIdentifier.text``
-    (``"type:orcapod.file;7b2276657273696f6e223a317d"`` for ``op.File``:
-    the name, ``;``, then the metadata ``{"version":1}`` in hex). A change of
+    (``"type:orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"`` for ``op.File``:
+    the name, ``;``, then the metadata ``{"value_hash":"sha256","version":1}`` in hex). A change of
     either part of the identifier therefore changes every type, schema,
     function and pipeline hash the type takes part in.
 
@@ -367,6 +371,11 @@ class ArrowTableHandler:
     def __init__(self, arrow_hasher: "ArrowHasherProtocol | None" = None) -> None:
         self._arrow_hasher = arrow_hasher
 
+    def bind_arrow_hasher(self, arrow_hasher: ArrowHasherProtocol) -> None:
+        """Use the owning data context's Arrow hasher when none was supplied."""
+        if self._arrow_hasher is None:
+            self._arrow_hasher = arrow_hasher
+
     def _get_arrow_hasher(self) -> "ArrowHasherProtocol":
         if self._arrow_hasher is not None:
             return self._arrow_hasher
@@ -400,6 +409,11 @@ class OrcapodTableHandler:
 
     def __init__(self, arrow_hasher: "ArrowHasherProtocol | None" = None) -> None:
         self._arrow_hasher = arrow_hasher
+
+    def bind_arrow_hasher(self, arrow_hasher: ArrowHasherProtocol) -> None:
+        """Use the owning data context's Arrow hasher when none was supplied."""
+        if self._arrow_hasher is None:
+            self._arrow_hasher = arrow_hasher
 
     def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> ContentHash:
         from orcapod.hashing.orcapod_table import OrcapodTable
@@ -501,6 +515,8 @@ class FileHandler:
         file_hasher: File content hasher reporting the ``sha256`` algorithm.
     """
 
+    HASH_LABEL = SHA256_ALGORITHM
+
     def __init__(self, file_hasher: "FileContentHasherProtocol") -> None:
         require_file_hash_algorithm(file_hasher.hash_algorithm)
         self.file_hasher = file_hasher
@@ -530,6 +546,8 @@ class DirectoryHandler:
         directory_hasher: Directory tree hasher reporting the ``sha256`` algorithm
             and returning a ``directory_v1`` digest.
     """
+
+    HASH_LABEL: str = DIRECTORY_HASH_LABEL
 
     def __init__(self, directory_hasher: "DirectoryHasherProtocol") -> None:
         self.directory_hasher = directory_hasher
@@ -568,7 +586,7 @@ class NumpyArrayHandler(IgnoreListHandler):
 
     EXTENSION_NAME = NDARRAY_EXTENSION_NAME
     OPTIONS = NDARRAY_OPTIONS
-    HASH_LABEL = "ndarray_v1"
+    HASH_LABEL = NDARRAY_HASH_LABEL
     """``ContentHash.method`` of an ndarray hash."""
 
     def digest(self, obj: Any, ignore: frozenset[str]) -> bytes:
@@ -778,7 +796,7 @@ class PolarsDataFrameHandler(IgnoreListHandler):
 
     EXTENSION_NAME = POLARS_DATAFRAME_EXTENSION_NAME
     OPTIONS = frozenset({"column_order", "struct_field_order"})
-    HASH_LABEL = "polars_dataframe_v1"
+    HASH_LABEL = POLARS_DATAFRAME_HASH_LABEL
     """``ContentHash.method`` of a ``pl.DataFrame`` hash."""
 
     def digest(self, obj: Any, ignore: frozenset[str]) -> bytes:
@@ -820,7 +838,7 @@ class PolarsSeriesHandler(IgnoreListHandler):
 
     EXTENSION_NAME = POLARS_SERIES_EXTENSION_NAME
     OPTIONS = frozenset({"series_name", "struct_field_order"})
-    HASH_LABEL = "polars_series_v1"
+    HASH_LABEL = POLARS_SERIES_HASH_LABEL
     """``ContentHash.method`` of a ``pl.Series`` hash."""
 
     def digest(self, obj: Any, ignore: frozenset[str]) -> bytes:

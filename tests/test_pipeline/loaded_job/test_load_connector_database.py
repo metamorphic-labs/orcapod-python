@@ -151,6 +151,25 @@ def test_load_without_the_database_names_the_slot_and_what_to_pass(
     assert MARKER not in message
 
 
+def test_legacy_connector_dsn_is_ignored_when_the_database_is_supplied(
+    databases: Databases, tmp_path: Path
+) -> None:
+    path = tmp_path / "job.json"
+    _save_over(path, databases, "postgresql")
+    data = json.loads(path.read_text())
+    # Older files held the full DSN. Check the original error path with that value.
+    data["bindings"]["database"]["connector"]["dsn"] = f"postgresql://u:{MARKER}@h/a"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="pass database=") as refused:
+        PipelineJob.load(path)
+    assert MARKER not in str(refused.value)
+    supplied = databases.make("postgresql", "a")
+    loaded = PipelineJob.load(path, database=supplied)
+    assert loaded.database is supplied
+    loaded.save(path)
+    assert MARKER not in path.read_text()
+
+
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("result_kind", KINDS)
 def test_every_missing_slot_is_named(

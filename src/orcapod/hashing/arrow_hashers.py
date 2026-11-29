@@ -75,11 +75,9 @@ class StarfixArrowHasher:
     Pipeline
     --------
     1. **Semantic pre-processing** — the ``SemanticHashingVisitor`` traverses
-       every column. Extension-typed columns whose Python type has a registered
-       semantic hasher are replaced with ``pa.large_binary()`` hash tokens
-       (e.g. ``Path`` columns are replaced by their file-content hash).
-       Extension-typed columns without a registered hasher pass through with
-       their full extension metadata intact.
+       every column. A column declaring a value hash label is replaced with
+       ``pa.large_binary()`` hash tokens. A column declaring ``stored`` passes
+       through with its stored values and extension metadata intact.
     2. **Starfix hashing** — ``ArrowDigester.hash_table`` produces a 35-byte
        digest: the starfix hash format number ``00 00 02`` (hash format 2,
        starfix 0.5 and later) followed by a SHA-256 digest. starfix 0.6 computes
@@ -135,13 +133,9 @@ class StarfixArrowHasher:
     def _process_table_columns(self, table: "pa.Table | pa.RecordBatch") -> "pa.Table":
         """Replace semantic-typed columns with content-hash bytes; normalize extension columns.
 
-        For columns whose Python type has a registered semantic handler (e.g. ``Path``),
-        the extension-typed column is replaced by a ``pa.large_binary()`` column of
-        content-hash tokens.  For all other extension-typed columns (visitor passthrough),
-        the column is normalized to IPC storage representation via
-        ``normalize_extension_columns`` — storage type for the data, extension identity
-        in field metadata — so that ``ArrowDigester`` can hash them without encountering
-        a live ``pa.ExtensionType``, which is unhashable.
+        A labelled logical type becomes a binary column of hash tokens. For
+        other extension columns, keep the stored values and put their identifier
+        on the field for starfix.
         """
         new_columns: list[pa.Array | pa.ChunkedArray] = []
         new_fields: list[pa.Field] = []
@@ -150,19 +144,21 @@ class StarfixArrowHasher:
             # Short-circuit: columns that cannot contain semantic types skip
             # the costly Python round-trip. Extension types must pass through
             # so visit_extension can process them.
-            if not (
+            process_values = (
                 isinstance(field.type, pa.ExtensionType)
                 or pa.types.is_struct(field.type)
                 or pa.types.is_list(field.type)
                 or pa.types.is_large_list(field.type)
                 or pa.types.is_fixed_size_list(field.type)
                 or pa.types.is_map(field.type)
+            )
+            if not process_values and b"ARROW:extension:name" not in (
+                field.metadata or {}
             ):
                 new_columns.append(table.column(i))
                 new_fields.append(field)
                 continue
 
-            column_data = table.column(i).to_pylist()
             visitor = SemanticHashingVisitor(
                 self._type_converter, self._semantic_hasher
             )
@@ -176,10 +172,15 @@ class StarfixArrowHasher:
                 # it is part of the hash also when the column holds no value
                 # (ITL-967).
                 new_field = visitor.hashed_field(field)
-                processed_data = [
-                    visitor.visit(field.type, value)[1] for value in column_data
-                ]
-                new_columns.append(pa.array(processed_data, type=new_field.type))
+                column = table.column(i)
+                if process_values:
+                    processed_data = [
+                        visitor.visit(field.type, value)[1]
+                        for value in column.to_pylist()
+                    ]
+                    new_columns.append(pa.array(processed_data, type=new_field.type))
+                else:
+                    new_columns.append(column)
                 new_fields.append(new_field)
 
             except MissingOptionalDependencyError:
@@ -190,6 +191,8 @@ class StarfixArrowHasher:
             except LogicalTypeIdentifierError as exc:
                 # An identifier this installation cannot read: raised as itself,
                 # naming the column (met here first, as above).
+                if exc.column is not None:
+                    raise
                 raise exc.for_column(field.name) from exc
             except Exception as exc:
                 raise RuntimeError(
@@ -202,8 +205,7 @@ class StarfixArrowHasher:
         )
         # Normalize any remaining extension-typed columns to their IPC storage
         # representation (storage type + ARROW:extension:* field metadata).
-        # This handles the visitor passthrough case — extension types with no
-        # registered semantic handler — so that ArrowDigester never receives a
+        # This handles the visitor passthrough case so ArrowDigester never receives a
         # live pa.ExtensionType, which is unhashable and would crash starfix.
         return normalize_extension_columns(intermediate)
 
@@ -224,9 +226,8 @@ class StarfixArrowHasher:
         ``ARROW:extension:metadata``) as field metadata, recursively inside lists,
         large lists, fixed-size lists, structs and maps
         (``logical_types.canonical_form.storage_form_schema``), and then hashed. There
-        is no value-handler rewrite and no registry lookup: the identifier pins how
-        the type's values are hashed, so the storage type plus the identifier is
-        enough. ``hash_table`` is a separate procedure (``arrow_v1``): there a
+        is no value-handler rewrite and no registry lookup. The storage type and
+        identifier include the declared value hash even for schemas without rows. ``hash_table`` is a separate procedure (``arrow_v1``): there a
         value-hashed type's cells become their value hashes in a ``large_binary``
         column that keeps the identifier, so ``hash_schema(table.schema)`` is not the
         schema inside ``hash_table(table)``, and nothing may rely on it.

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -104,6 +105,15 @@ def test_the_documentation_builds(tmp_path: Path):
     api = (out / "api" / "operators.md").read_text(encoding="utf-8")
     assert '<a id="orcapod.core.operators.Join"></a>' in api
     assert "\n::: " not in api
+
+    for page, count in {"sources": 2, "nodes": 2, "operators": 1, "errors": 1}.items():
+        api = (out / "api" / f"{page}.md").read_text(encoding="utf-8")
+        notices = re.findall(r":::caution\[[^\n]*\]\n(.*?)\n *:::", api, re.DOTALL)
+        notices = [notice for notice in notices if "tags_as_data" in notice]
+        assert len(notices) == count, page
+        for notice in notices:
+            assert "may change or be removed" in " ".join(notice.split()), page
+            assert "data-tag" in notice, page
 
 
 def test_the_build_is_deterministic(tmp_path: Path):

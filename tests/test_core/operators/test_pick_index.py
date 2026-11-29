@@ -200,7 +200,7 @@ def test_pick_dict_missing_key_skip():
 
 
 def test_pick_dict_missing_key_fail():
-    """fail_on_miss=True raises RuntimeError when key is absent."""
+    """The stream method raises on a missing key by default."""
     from orcapod.contexts import get_default_type_converter
 
     converter = get_default_type_converter()
@@ -213,8 +213,11 @@ def test_pick_dict_missing_key_fail():
     )
     stream = ArrowTableStream(table, tag_columns=["id"])
 
-    with pytest.raises(RuntimeError, match="fail_on_miss=True"):
-        list(Pick("data", "x", fail_on_miss=True)(stream).iter_data())
+    with pytest.raises(
+        InputValidationError, match="Pick: key 'x' not found in column 'data'"
+    ):
+        _ = list(stream.pick("data", "x").iter_data())
+    assert len(list(stream.pick("data", "x", fail_on_miss=False).iter_data())) == 1
 
 
 def test_pick_extension_type_not_implemented():
@@ -355,15 +358,18 @@ def test_index_oob_skip():
 
 
 def test_index_oob_fail():
-    """fail_on_miss=True raises RuntimeError on out-of-bounds."""
+    """The stream method raises on an out-of-bounds index by default."""
     stream = _make_list_stream(
         [
             {"id": 1, "items": [10, 20, 30]},
             {"id": 2, "items": [40]},
         ]
     )
-    with pytest.raises(RuntimeError, match="fail_on_miss=True"):
-        list(Index("items", 2, fail_on_miss=True)(stream).iter_data())
+    with pytest.raises(
+        InputValidationError, match="Index: index 2 out of bounds for column 'items'"
+    ):
+        _ = list(stream.index("items", 2).iter_data())
+    assert len(list(stream.index("items", 2, fail_on_miss=False).iter_data())) == 1
 
 
 # ── integration tests ──────────────────────────────────────────────────────────

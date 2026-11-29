@@ -383,6 +383,43 @@ def _field_has_metadata(field: pa.Field) -> bool:
     return False
 
 
+def _parse_dsn(dsn: str) -> list[psycopg.pq.ConninfoOption]:
+    """Parse a libpq DSN without echoing invalid input in an error."""
+    from psycopg import OperationalError, ProgrammingError, pq
+
+    try:
+        return pq.Conninfo.parse(dsn.encode())
+    except (OperationalError, UnicodeError):
+        pass
+    raise ProgrammingError("Invalid PostgreSQL connection string.")
+
+
+_DSN_SECRET_KEYS = frozenset({"password", "sslpassword", "oauth_client_secret"})
+
+
+def _dsn_for_save(dsn: str) -> str:
+    """Omit secret parameters when psycopg can parse the full string."""
+    # libpq stops at a NUL, so parsing it would lose the rest of the string.
+    if "\0" in dsn:
+        return dsn
+    try:
+        from psycopg import Error
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    except ImportError:
+        return dsn
+
+    try:
+        options = conninfo_to_dict(dsn)
+    except (Error, UnicodeError):
+        return dsn
+    if _DSN_SECRET_KEYS.isdisjoint(options):
+        return dsn
+    return make_conninfo(
+        "",
+        **{key: value for key, value in options.items() if key not in _DSN_SECRET_KEYS},
+    )
+
+
 def _psycopg_server(dsn: str) -> tuple[str, str]:
     """Return the ``host`` and ``hostaddr`` psycopg reads for ``dsn``, now.
 
@@ -390,9 +427,11 @@ def _psycopg_server(dsn: str) -> tuple[str, str]:
     libpq's, and psycopg does not read it), ``""`` when neither gives one. psycopg
     decides from these whether it resolves the host itself.
     """
-    from psycopg.conninfo import conninfo_to_dict
-
-    given = conninfo_to_dict(dsn)
+    given = {
+        option.keyword.decode(): option.val.decode()
+        for option in _parse_dsn(dsn)
+        if option.val is not None
+    }
 
     def supplied(key: str, envvar: str) -> str:
         return str((given[key] if key in given else os.environ.get(envvar)) or "")
@@ -438,6 +477,35 @@ class PostgreSQLConnector:
         if self._conn is None:
             raise RuntimeError("PostgreSQLConnector is closed")
         return self._conn
+
+    def _receipt_store_identity(self) -> tuple[str, int, str]:
+        """Group connections that report the same endpoint and database name."""
+        with self._lock:
+            conn = cast("psycopg.Connection[tuple[object, ...]]", self._require_open())
+            info = conn.info
+            return info.hostaddr or info.host, info.port, info.dbname
+
+    def _has_committed_record(
+        self, table: tuple[str | None, str], id_column: str, record_id: bytes
+    ) -> bool:
+        """Confirm a peer's commit on this writer's session using the record ID."""
+        from psycopg import sql as pg_sql
+
+        schema, name = table
+        assert schema is not None
+        query = pg_sql.SQL("SELECT 1 FROM {} WHERE {} = %s LIMIT 1").format(
+            pg_sql.Identifier(schema.replace("%", "%%"), name.replace("%", "%%")),
+            pg_sql.Identifier(id_column.replace("%", "%%")),
+        )
+        with self._lock:
+            conn = cast("psycopg.Connection[tuple[object, ...]]", self._require_open())
+            try:
+                with conn.transaction(force_rollback=True), conn.cursor() as cur:
+                    _ = cur.execute(query, (record_id,))
+                    return cur.fetchone() is not None
+            except psycopg.Error:
+                # Without confirmation the job can still retry its ordinary flush.
+                return False
 
     @staticmethod
     def _validate_table_name(table_name: str) -> None:
@@ -541,6 +609,42 @@ class PostgreSQLConnector:
             schema = cast(str, row[0])
             _require_persistent_store_schema(schema, row[1])
             return schema
+
+    def existing_record_ids(
+        self,
+        table_name: str,
+        id_column: str,
+        ids: set[bytes],
+        *,
+        schema: str | None = None,
+    ) -> set[bytes]:
+        """Look up existing record IDs using the table's primary key."""
+        from psycopg import sql
+
+        relation = (table_name,) if schema is None else (schema, table_name)
+        table = sql.Identifier(*(part.replace("%", "%%") for part in relation))
+        column = sql.Identifier(id_column.replace("%", "%%"))
+        conn = cast("psycopg.Connection[tuple[object, ...]]", self._require_open())
+        with self._lock, conn.transaction(force_rollback=True), conn.cursor() as cur:
+            _ = cur.execute(
+                sql.SQL(
+                    "SELECT {id} FROM {table} WHERE {id} = ANY(%s::bytea[])"
+                ).format(id=column, table=table),
+                (list(ids),),
+            )
+            return {cast(bytes, row[0]) for row in cur}
+
+    def insert_store_records(
+        self,
+        table_name: str,
+        records: pa.Table,
+        id_column: str,
+        *,
+        skip_duplicates: bool,
+        schema: str,
+    ) -> None:
+        """Insert rows, skipping only ID conflicts at commit in either mode."""
+        self.upsert_records(table_name, records, id_column, True, schema=schema)
 
     @contextmanager
     def store_table_transaction(
@@ -1037,11 +1141,24 @@ class PostgreSQLConnector:
     # ── Serialization ─────────────────────────────────────────────────────────
 
     def to_config(self) -> dict[str, Any]:
-        """Serialize connection configuration to a JSON-compatible dict."""
-        return {
-            "connector_type": "postgresql",
-            "dsn": self._dsn,
-        }
+        """Serialize libpq connection settings.
+
+        When psycopg parses the full DSN and finds a top-level `password`,
+        `sslpassword`, or `oauth_client_secret`, serialize the remaining settings.
+        Save the original DSN verbatim if psycopg is unavailable, the full DSN
+        cannot be parsed, or none of those parameters is present.
+        """
+        return self.config_for_resave(
+            {"connector_type": "postgresql", "dsn": self._dsn}
+        )
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the connection string save policy to a retained config."""
+        dsn: object = config.get("dsn")
+        if not isinstance(dsn, str):
+            return config
+        return {**config, "dsn": _dsn_for_save(dsn)}
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> PostgreSQLConnector:

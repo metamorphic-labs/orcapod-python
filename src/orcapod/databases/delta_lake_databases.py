@@ -7,18 +7,32 @@ import re
 import sys
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import (
+    Callable,
+    Collection,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
+from weakref import ReferenceType, ref
 
 import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.databases._pending_commits import PendingCommit, PendingCommits
+from orcapod.databases._pending_commits import (
+    PendingCommit,
+    PendingCommits,
+    report_queue,
+    report_records,
+)
 from orcapod.databases._row_index import (
     KeyIndex,
     compact_tail,
@@ -964,7 +978,9 @@ def _evolution_change(
     return None
 
 
-def _column_change(held: "pa.Field[Any]", field: "pa.Field[Any]") -> str | None:
+def _column_change(
+    held: "pa.Field[Any]", field: "pa.Field[Any]", *, from_delta_log: bool = False
+) -> str | None:
     """Say why rows of column ``field`` cannot be appended where ``held`` is held.
 
     The column's own field metadata and its nested field tree must be the held ones
@@ -979,18 +995,29 @@ def _column_change(held: "pa.Field[Any]", field: "pa.Field[Any]") -> str | None:
         held: The column as the table holds it (its record, else its stored type,
             with its field metadata; or a pending batch's column).
         field: The column of the rows to append.
+        from_delta_log: Whether the held column came from the Delta log.
 
     Returns:
         The reason, naming the path, or ``None``.
     """
-    if _is_logical(field) or _is_logical(held):
-        if _metadata(held.metadata) == _metadata(field.metadata):
-            return None
-        return f"{field.name} has other field metadata than the stored column"
-    return appended_field_change(
-        held.with_metadata(cast(Any, _metadata(held.metadata))),
+    held_metadata = metadata_bytes(held.metadata)
+    logical = _is_logical(field) or _is_logical(held)
+    partial_extension_metadata = logical and (
+        not isinstance(field.type, pa.BaseExtensionType)
+        or (
+            not isinstance(held.type, pa.BaseExtensionType)
+            and (not from_delta_log or _EXTENSION_KEYS[1] not in held_metadata)
+        )
+    )
+    changed = appended_field_change(
+        held.with_metadata(cast(Any, _metadata(held_metadata))),
         field.with_metadata(cast(Any, _metadata(field.metadata))),
-    ) or _evolution_change(
+        delta_log_storage=from_delta_log and ARROW_TYPE_KEY not in held_metadata,
+        partial_extension_metadata=partial_extension_metadata,
+    )
+    if changed is not None or logical:
+        return changed
+    return _evolution_change(
         arrow_utils.normalize_to_large_types(held.type, keep_null=True),
         arrow_utils.normalize_to_large_types(field.type, keep_null=True),
         field.name,
@@ -1000,7 +1027,7 @@ def _column_change(held: "pa.Field[Any]", field: "pa.Field[Any]") -> str | None:
 def _held_columns(delta_table: deltalake.DeltaTable) -> dict[str, "pa.Field[Any]"]:
     """Each stored column as the table holds it: its recorded type, else its stored
     type, with its field metadata as stored. Read from the log; no data is read."""
-    stored = _stored_arrow_schema(delta_table)
+    stored = _stored_arrow_schema(delta_table, keep_nested_metadata=True)
     fields: dict[str, pa.Field[Any]] = {}
     for delta_field in delta_table.schema().fields:
         record = recorded_type(delta_field.metadata)
@@ -1261,7 +1288,7 @@ def _append_refusal(
         held_folded.setdefault(name.lower(), name)
     for field in rows.schema:
         if field.name in held:
-            change = _column_change(held[field.name], field)
+            change = _column_change(held[field.name], field, from_delta_log=True)
             if change is not None:
                 return field.name, change
         elif schema_evolution:
@@ -1633,40 +1660,66 @@ def _merge_source_in_stored_layout(
     return batch
 
 
-def _without_field_metadata(delta_type: Any) -> Any:
-    """Return a Delta type with the metadata of every nested field dropped.
+def _plain_delta_type(delta_type: Any, *, keep_user_metadata: bool) -> Any:
+    """Return a Delta type with extension markers stripped at every depth.
 
     Args:
         delta_type: A ``deltalake.schema`` type.
+        keep_user_metadata: Preserve user metadata on nested fields.
 
     Returns:
-        The same type with no field metadata at any depth.
+        The same storage type with the requested metadata.
     """
     from deltalake.schema import ArrayType, Field, MapType, StructType
 
     if isinstance(delta_type, StructType):
         return StructType(
             [
-                Field(f.name, _without_field_metadata(f.type), nullable=f.nullable)
+                Field(
+                    f.name,
+                    _plain_delta_type(f.type, keep_user_metadata=keep_user_metadata),
+                    nullable=f.nullable,
+                    metadata=(
+                        {
+                            k: v
+                            for k, v in f.metadata.items()
+                            if k.encode() != _EXTENSION_KEYS[0]
+                            and (
+                                k.encode() != _EXTENSION_KEYS[1]
+                                or _EXTENSION_KEYS[0].decode() not in f.metadata
+                            )
+                        }
+                        if keep_user_metadata
+                        else None
+                    ),
+                )
                 for f in delta_type.fields
             ]
         )
     if isinstance(delta_type, ArrayType):
         return ArrayType(
-            _without_field_metadata(delta_type.element_type),
+            _plain_delta_type(
+                delta_type.element_type, keep_user_metadata=keep_user_metadata
+            ),
             contains_null=delta_type.contains_null,
         )
     if isinstance(delta_type, MapType):
         return MapType(
-            _without_field_metadata(delta_type.key_type),
-            _without_field_metadata(delta_type.value_type),
+            _plain_delta_type(
+                delta_type.key_type, keep_user_metadata=keep_user_metadata
+            ),
+            _plain_delta_type(
+                delta_type.value_type, keep_user_metadata=keep_user_metadata
+            ),
             value_contains_null=delta_type.value_contains_null,
         )
     return delta_type
 
 
-def _stored_arrow_schema(delta_table: deltalake.DeltaTable) -> pa.Schema:
-    """Return the Arrow schema of the table's stored Delta schema, without metadata.
+def _stored_arrow_schema(
+    delta_table: deltalake.DeltaTable, *, keep_nested_metadata: bool = False
+) -> pa.Schema:
+    """Return the Arrow schema of the table's stored Delta schema, stripped of markers.
 
     Delta keeps the Arrow field metadata it was written with, including the
     extension type name of a logical type. Reading that back into pyarrow would
@@ -1676,6 +1729,8 @@ def _stored_arrow_schema(delta_table: deltalake.DeltaTable) -> pa.Schema:
 
     Args:
         delta_table: The loaded stored table.
+        keep_nested_metadata: Keep user metadata on stored struct fields for the
+            append attribute check, while stripping extension markers.
 
     Returns:
         The stored schema as plain Arrow types.
@@ -1685,7 +1740,11 @@ def _stored_arrow_schema(delta_table: deltalake.DeltaTable) -> pa.Schema:
     stored = delta_table.schema()
     plain = Schema(
         [
-            Field(f.name, _without_field_metadata(f.type), nullable=f.nullable)
+            Field(
+                f.name,
+                _plain_delta_type(f.type, keep_user_metadata=keep_nested_metadata),
+                nullable=f.nullable,
+            )
             for f in stored.fields
         ]
     )
@@ -1781,6 +1840,85 @@ def _table_id(delta_table: deltalake.DeltaTable) -> str:
     return str(delta_table.metadata().id)
 
 
+@dataclass(frozen=True)
+class _CompositeIdKey:
+    """An in-memory comparison key distinct from a binary record ID."""
+
+    value: bytes
+
+    def __repr__(self) -> str:
+        """Show the storage value when reporting a duplicate."""
+        return self.value.decode("utf-8")
+
+
+@dataclass(frozen=True)
+class _ArrowIdKey:
+    """A primitive storage value outside its Python counterpart's domain."""
+
+    scalar: pa.Scalar[Any]
+
+    def __repr__(self) -> str:
+        """Describe the ID without converting it to an out-of-range value."""
+        return f"<{self.scalar.type} storage value>"
+
+
+def _primitive_id_value(scalar: pa.Scalar[Any]) -> Hashable:
+    """Preserve Arrow values that cannot be represented as Python objects."""
+    try:
+        return scalar.as_py()
+    except (OverflowError, ValueError):
+        return _ArrowIdKey(scalar)
+
+
+def _composite_id_value(scalar: pa.Scalar[Any] | None) -> object:
+    """Represent a nested Arrow value independently of its physical layout."""
+    if scalar is None or not scalar.is_valid:
+        return None
+    if isinstance(scalar, (pa.ExtensionScalar, pa.DictionaryScalar)):
+        return _composite_id_value(scalar.value)
+    if isinstance(scalar, pa.StructScalar):
+        return {
+            name: _composite_id_value(scalar[name]) for name in sorted(scalar.keys())
+        }
+    if isinstance(
+        scalar,
+        (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar, pa.MapScalar),
+    ):
+        values = cast("pa.Array[Any] | None", scalar.values)
+        assert values is not None
+        return [_composite_id_value(item) for item in values]
+    if isinstance(scalar, pa.Date32Scalar):
+        return scalar.cast(pa.int32()).as_py()
+    if isinstance(scalar, pa.TimestampScalar):
+        # Delta rescales native timestamps to microseconds. Use nanosecond
+        # ticks on both sides of the lookup, preserving sub-microsecond values
+        # and matching the integer layout of a plain timestamp[ns] leaf.
+        tick = scalar.value
+        assert tick is not None
+        nanoseconds_per_tick = {
+            "s": 1_000_000_000,
+            "ms": 1_000_000,
+            "us": 1_000,
+            "ns": 1,
+        }
+        return tick * nanoseconds_per_tick[scalar.type.unit]
+    if isinstance(
+        scalar,
+        (
+            pa.Date64Scalar,
+            pa.Time32Scalar,
+            pa.Time64Scalar,
+            pa.DurationScalar,
+        ),
+    ):
+        # Python's date and time objects can lose the low bits of the value.
+        return scalar.value
+    value: object = scalar.as_py()
+    if isinstance(value, float) and value == 0.0:
+        return 0.0
+    return value
+
+
 @dataclass
 class _CommittedSnapshot:
     """What one version of a stored Delta table holds, kept in memory (ITL-919).
@@ -1812,12 +1950,98 @@ class _CommittedSnapshot:
     version: int
     table_id: str = ""
     create_token: str = ""
-    ids: set[bytes] | None = None
+    ids: set[Hashable] | None = None
     rows: KeyIndex | None = None
     files: frozenset[str] = frozenset()
     dataset_schema: "pa.Schema | None" = None
     dataset_format: "pa_ds.FileFormat | None" = None
     dataset_filesystem: "pa_fs.FileSystem | None" = None
+
+
+# Credential keys and their exact aliases. Native spellings come from object_store
+# 0.13.2's aws/azure/gcp builder FromStr tables and deltalake 1.6.6's AWS option
+# constants and UnityCatalogConfigKey parser. For OpenDAL, deltalake's
+# crates/opendal/src/config.rs strips "opendal." and forwards the remainder to the
+# services enabled in python/Cargo.toml. Their OpenDAL 0.56.0 config.rs fields and
+# serde aliases supply the prefixed spellings below. Include a key only when
+# its value carries secret material, such as the signing half of an access-key
+# pair or an inline service-account key. Preserve identifiers such as access-key
+# IDs and role ARNs, file locators, and other non-secret values verbatim.
+_CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
+    {
+        "access_key",
+        "access_token",
+        "account_key",
+        "aws_secret_access_key",
+        "aws_secret_access_key_dynamodb",
+        "aws_session_token",
+        "aws_session_token_dynamodb",
+        "aws_sse_customer_key_base64",
+        "aws_token",
+        "azure_client_secret",
+        "azure_fabric_session_token",
+        "azure_storage_access_key",
+        "azure_storage_account_key",
+        "azure_storage_client_secret",
+        "azure_storage_master_key",
+        "azure_storage_sas_key",
+        "azure_storage_sas_token",
+        "azure_storage_token",
+        "bearer_token",
+        "certificate_password",
+        "client_secret",
+        "databricks_access_token",
+        "databricks_client_secret",
+        "databricks_token",
+        "fabric_session_token",
+        "google_bearer_token",
+        "google_service_account_key",
+        "master_key",
+        "opendal.access_key",
+        "opendal.access_key_secret",
+        "opendal.account_key",
+        "opendal.application_key",
+        "opendal.aws_secret_access_key",
+        "opendal.aws_session_token",
+        "opendal.aws_sse_customer_key_base64",
+        "opendal.aws_token",
+        "opendal.azure_storage_access_key",
+        "opendal.azure_storage_account_key",
+        "opendal.azure_storage_master_key",
+        "opendal.azure_storage_sas_key",
+        "opendal.azure_storage_sas_token",
+        "opendal.client_secret",
+        "opendal.credential",
+        "opendal.delegation",
+        "opendal.encryption_key",
+        "opendal.google_service_account_key",
+        "opendal.master_key",
+        "opendal.password",
+        "opendal.sas_key",
+        "opendal.sas_token",
+        "opendal.secret_access_key",
+        "opendal.secret_key",
+        "opendal.security_token",
+        "opendal.server_side_encryption_customer_key",
+        "opendal.service_account_key",
+        "opendal.session_token",
+        "opendal.temp_url_key",
+        "opendal.token",
+        "opendal.tos_secret_access_key",
+        "opendal.tos_security_token",
+        "opendal.volcengine_secret_access_key",
+        "opendal.volcengine_session_token",
+        "sas_key",
+        "sas_token",
+        "secret_access_key",
+        "service_account_key",
+        "session_token",
+        "sse_customer_key_base64",
+        "token",
+        "unity_access_token",
+        "unity_client_secret",
+    }
+)
 
 
 class DeltaTableDatabase:
@@ -1851,7 +2075,7 @@ class DeltaTableDatabase:
         _root: "DeltaTableDatabase | None" = None,
         _scoped_path: tuple[str, ...] = (),
         _shared_pending_batches: "dict[str, pa.Table] | None" = None,
-        _shared_pending_record_ids: "defaultdict[str, set[bytes]] | None" = None,
+        _shared_pending_record_ids: "defaultdict[str, set[Hashable]] | None" = None,
         _shared_delta_table_cache: "dict[str, deltalake.DeltaTable] | None" = None,
         _shared_snapshots: "dict[str, _CommittedSnapshot] | None" = None,
         _shared_pending_indexes: "dict[str, KeyIndex] | None" = None,
@@ -1890,6 +2114,11 @@ class DeltaTableDatabase:
         self._delta_table_cache: dict[str, deltalake.DeltaTable] = (
             _shared_delta_table_cache if _shared_delta_table_cache is not None else {}
         )
+        # A local directory stamp can show that a loaded log has not changed
+        # without asking Delta to list its commits again for every strict add.
+        self._local_log_stamps: dict[
+            str, tuple[ReferenceType[deltalake.DeltaTable], os.stat_result]
+        ] = _root._local_log_stamps if _root is not None else {}
         if _shared_pending_batches is not None:
             self._pending_batches = _shared_pending_batches
         else:
@@ -1897,7 +2126,7 @@ class DeltaTableDatabase:
         if _shared_pending_record_ids is not None:
             self._pending_record_ids = _shared_pending_record_ids
         else:
-            self._pending_record_ids: dict[str, set[bytes]] = defaultdict(set)
+            self._pending_record_ids: dict[str, set[Hashable]] = defaultdict(set)
         # The committed rows of each loaded table version (ITL-919), shared like the
         # loaded tables: a snapshot describes the cached table's version only.
         self._snapshots: dict[str, _CommittedSnapshot] = (
@@ -1913,7 +2142,9 @@ class DeltaTableDatabase:
             else PendingCommits(
                 self.RECORD_ID_COLUMN,
                 self._pending_batches,
-                self._pending_record_ids,
+                # Commit dependencies guard byte IDs. Other keys only travel
+                # through the queue's take/restore operations.
+                cast("dict[str, set[bytes]]", self._pending_record_ids),
                 on_empty=self._discard_pending_index,
             )
         )
@@ -2033,9 +2264,7 @@ class DeltaTableDatabase:
             return None
 
         try:
-            delta_table = deltalake.DeltaTable(
-                table_uri, storage_options=self._storage_options or None
-            )
+            delta_table = self._open_delta_table(table_uri)
             self._delta_table_cache[record_key] = delta_table
             logger.debug(f"Loaded existing Delta table for {record_key}")
             return delta_table
@@ -2065,16 +2294,15 @@ class DeltaTableDatabase:
         """
         from deltalake.exceptions import TableNotFoundError
 
-        options = self._storage_options or None
         try:
-            return deltalake.DeltaTable(table_uri, storage_options=options)
+            return self._open_delta_table(table_uri)
         except TableNotFoundError as missing_log:
             if self._is_cloud or not self._has_orphaned_delta_data_files(table_uri):
                 return None
             for delay in _MISSING_LOG_RETRY_DELAYS:
                 sleep(delay)
                 try:
-                    return deltalake.DeltaTable(table_uri, storage_options=options)
+                    return self._open_delta_table(table_uri)
                 except TableNotFoundError:
                     continue
             raise FileNotFoundError(
@@ -2113,6 +2341,72 @@ class DeltaTableDatabase:
         return OrcapodDatabaseReadError(
             self._get_table_uri(record_path), self._path_prefix + record_path
         )
+
+    def _local_log_stamp(self, table_uri: str) -> os.stat_result | None:
+        """Observe the local log directory, or return None if it is unavailable."""
+        if self._is_cloud:
+            return None
+        try:
+            return (Path(table_uri) / "_delta_log").stat()
+        except OSError:
+            return None
+
+    def _open_delta_table(self, table_uri: str) -> deltalake.DeltaTable:
+        """Load a table and remember the local log stamp from before the load."""
+        stamp = self._local_log_stamp(table_uri)
+        table = deltalake.DeltaTable(
+            table_uri, storage_options=self._storage_options or None
+        )
+        if stamp is not None:
+            self._local_log_stamps[table_uri] = (ref(table), stamp)
+        return table
+
+    def _refresh_before_strict_add(self, record_path: tuple[str, ...]) -> None:
+        """Bring a cached table up to date without reopening it on each add."""
+        record_key = self._get_record_key(record_path)
+        table_uri = self._get_table_uri(record_path)
+        stamp = self._local_log_stamp(table_uri)
+        cached = self._delta_table_cache.get(record_key)
+        if cached is not None:
+            if not self._is_cloud:
+                loaded = self._local_log_stamps.get(table_uri)
+                if (
+                    stamp is None
+                    or loaded is None
+                    or loaded[0]() is not cached
+                    or not os.path.samestat(stamp, loaded[1])
+                ):
+                    # An incremental update cannot detect a different table
+                    # recreated at the same path and version.
+                    self._delta_table_cache.pop(record_key, None)
+                    return
+                if (stamp.st_mtime_ns, stamp.st_ctime_ns) == (
+                    loaded[1].st_mtime_ns,
+                    loaded[1].st_ctime_ns,
+                ):
+                    return
+            try:
+                cached.update_incremental()
+            except Exception:  # noqa: BLE001  # the commit reload reports the failure
+                # Keep the readable snapshot for lookups during the rest of the
+                # batch. The failed refresh must be retried on the next strict add.
+                return
+            if stamp is not None:
+                self._local_log_stamps[table_uri] = (ref(cached), stamp)
+            return
+        if record_key in self._absent_tables:
+            try:
+                appeared = (
+                    deltalake.DeltaTable.is_deltatable(
+                        table_uri, storage_options=self._storage_options or None
+                    )
+                    if self._is_cloud
+                    else stamp is not None
+                )
+            except Exception:  # noqa: BLE001  # let the next load report any read failure
+                appeared = True
+            if appeared:
+                self._absent_tables.discard(record_key)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the Delta tables stored under ``prefix``.
@@ -2338,7 +2632,7 @@ class DeltaTableDatabase:
         return snapshot
 
     @classmethod
-    def _scan_ids(cls, delta_table: deltalake.DeltaTable) -> set[bytes]:
+    def _scan_ids(cls, delta_table: deltalake.DeltaTable) -> set[Hashable]:
         """Read the record ids stored in ``delta_table`` (nulls left out).
 
         Args:
@@ -2361,8 +2655,7 @@ class DeltaTableDatabase:
             [id_field.with_type(arrow_utils.normalize_to_large_types(id_field.type))]
         )
         dataset = delta_to_pyarrow_dataset(delta_table, schema=id_schema)
-        ids = dataset.to_table()[cls.RECORD_ID_COLUMN]
-        return {record_id for record_id in ids.to_pylist() if record_id is not None}
+        return cls._non_null_ids(dataset.to_table())
 
     @staticmethod
     def _scan_rows(
@@ -2400,7 +2693,7 @@ class DeltaTableDatabase:
         snapshot.dataset_format = dataset.format
         snapshot.dataset_filesystem = dataset.filesystem
 
-    def _stored_ids(self, record_path: tuple[str, ...]) -> set[bytes]:
+    def _stored_ids(self, record_path: tuple[str, ...]) -> set[Hashable]:
         """Return the record ids stored at ``record_path`` (in the loaded version).
 
         Raises:
@@ -2825,9 +3118,9 @@ class DeltaTableDatabase:
             delta_table = self._get_delta_table(record_path)
         except OrcapodDatabaseReadError:
             delta_table = None
-        held: list[dict[str, pa.Field[Any]]] = []
+        held: list[tuple[dict[str, pa.Field[Any]], bool]] = []
         if pending is not None:
-            held.append({f.name: f for f in pending.schema})
+            held.append(({f.name: f for f in pending.schema}, False))
         if delta_table is not None:
             # The identity rule on this very table, from its log, before its recorded
             # types are decoded: the table loaded here may not be the one
@@ -2839,12 +3132,14 @@ class DeltaTableDatabase:
                     f"{self._get_table_uri(record_path)!r}: column {found[0]!r}: "
                     f"{found[1]}. The stored rows are unchanged and nothing was written."
                 )
-            held.append(_held_columns(delta_table))
-        for given in held:
+            held.append((_held_columns(delta_table), True))
+        for given, from_delta_log in held:
             for field in schema:
                 if field.name not in given:
                     continue
-                change = _column_change(given[field.name], field)
+                change = _column_change(
+                    given[field.name], field, from_delta_log=from_delta_log
+                )
                 if change is not None:
                     raise InputValidationError(
                         f"Cannot append to the stored table "
@@ -2916,17 +3211,21 @@ class DeltaTableDatabase:
         flush: bool = False,
         schema_handling: Literal["merge", "error", "coerce"] = "error",
     ) -> None:
-        """
-        Insert new records. By default, never overwrites existing records.
+        """Insert new records, keeping the first commit for each record ID.
 
         Args:
-            schema_handling: How to handle schema differences
-            skip_duplicates: If True, skip records with IDs that already exist.
-                           If False, raise error on duplicates.
-            flush: Whether to flush immediately after the insert
+            record_path: Path to the record table, relative to this database.
+            records: Rows to add.
+            record_id_column: Name of the ID column. Defaults to the first column.
+            skip_duplicates: Skip pending or stored IDs when True, raise when
+                False. A key another writer commits after the add-time check is
+                skipped at commit in either mode.
+            flush: Whether to flush immediately after the insert.
+            schema_handling: How to handle schema differences.
 
         Raises:
-            ValueError: If any record IDs already exist and skip_duplicates=False
+            ValueError: If the ID column is absent or when a strict add encounters
+                a pending or stored ID.
         """
         self._validate_record_path(record_path)
 
@@ -2962,6 +3261,8 @@ class DeltaTableDatabase:
 
         # A column Delta cannot hold is refused before anything is buffered (ITL-1334).
         self.require_storable(records.schema)
+        if not skip_duplicates:
+            self._refresh_before_strict_add(record_path)
         self._refuse_untyped_null_columns(record_path, records.schema)
         # A logical type identifier known to differ from the held one is refused
         # first (ITL-1371), whatever skip_duplicates: found from the Delta log, before
@@ -2972,38 +3273,35 @@ class DeltaTableDatabase:
         if identity is not None:
             raise InputValidationError(identity)
 
+        id_type = records.schema.field(self.RECORD_ID_COLUMN).type
+        storage_type = self._id_storage_type(id_type)
+        # Main also refuses cross-schema plain nested IDs in write-if-missing mode.
+        if pa.types.is_nested(storage_type) and (
+            not skip_duplicates or pa.types.is_nested(id_type)
+        ):
+            self._require_matching_nested_id_type(record_path, storage_type)
+
         # Step 2: Deduplicate within input table (keep last occurrence)
         deduplicated_table = self._deduplicate_within_table(records)
 
+        durable: set[bytes] = set()
         # Step 3: Handle conflicts based on skip_duplicates setting
         if skip_duplicates:
             # A read failure here propagates as it is: it fails the run whatever
             # the error policy.
-            filtered_table = self._filter_existing_records(
+            filtered_table, durable = self._filter_existing_records(
                 record_path, deduplicated_table
             )
             if filtered_table.num_rows == 0:
+                report_records(
+                    self._get_record_key(record_path),
+                    added=set(),
+                    durable=durable,
+                )
                 logger.debug("All records were duplicates, nothing to insert")
                 return None
         else:
-            # An id already queued would be committed twice: the commit inserts the
-            # ids the stored table does not hold, and both queued rows are such ids.
-            # Refused as the in-memory database refuses it (review of PR 511).
-            queued = self._pending_record_ids.get(self._get_record_key(record_path))
-            if queued:
-                again = {
-                    rid
-                    for rid in cast(
-                        list[bytes],
-                        deduplicated_table[self.RECORD_ID_COLUMN].to_pylist(),
-                    )
-                    if rid in queued
-                }
-                if again:
-                    raise ValueError(
-                        f"Records with IDs {again} already exist in the pending "
-                        "batch. Use skip_duplicates=True to skip them."
-                    )
+            self._check_all_conflicts(record_path, deduplicated_table)
             filtered_table = deduplicated_table
 
         # Against the rows queued, on the rows that remain once duplicates are
@@ -3041,7 +3339,14 @@ class DeltaTableDatabase:
             self._pending_batches[self._get_record_key(record_path)] = staged_pending
 
         # Step 7: Add to pending batch (no overwrite logic needed)
-        self._add_to_pending_batch(record_path, schema_compatible_table)
+        added = self._add_to_pending_batch(record_path, schema_compatible_table)
+        record_key = self._get_record_key(record_path)
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(
+            record_key,
+            added=added,
+            durable=durable,
+        )
 
         # Step 8: Flush if asked to; otherwise commit this table alone once its
         # pending batch reaches batch_size. Only the full table: committing every
@@ -3081,9 +3386,11 @@ class DeltaTableDatabase:
 
     def _filter_existing_records(
         self, record_path: tuple[str, ...], table: pa.Table
-    ) -> pa.Table:
+    ) -> tuple[pa.Table, set[bytes]]:
         """Filter out records that already exist (for skip_duplicates=True)."""
-        input_ids = set(table[self.RECORD_ID_COLUMN].to_pylist())
+        ids = self._id_storage(table)
+        id_keys = self._id_keys(ids)
+        input_ids = set(id_keys)
         record_key = self._get_record_key(record_path)
 
         # Get IDs that already exist in pending batch or Delta table
@@ -3100,41 +3407,165 @@ class DeltaTableDatabase:
             # too. An add with no stored id costs no reload.
             self._delta_table_cache.pop(record_key, None)
             existing_in_delta = input_ids.intersection(self._stored_ids(record_path))
+            if (
+                existing_in_delta
+                and pa.types.is_nested(ids.type)
+                and isinstance(
+                    table.schema.field(self.RECORD_ID_COLUMN).type, pa.BaseExtensionType
+                )
+            ):
+                self._require_compatible_stored_extension_id(record_path, ids.type)
         all_existing = existing_in_pending.union(existing_in_delta)
+        # Pipeline receipts use bytes IDs; the duplicate index also holds other keys.
+        durable = cast("set[bytes]", existing_in_delta)
 
         if not all_existing:
-            return table  # No duplicates found
+            return table, durable  # No duplicates found
 
         # Filter out existing records
-        mask = pc.invert(
-            pc.is_in(table[self.RECORD_ID_COLUMN], pa.array(list(all_existing)))
-        )
+        if pa.types.is_nested(ids.type):
+            mask = pa.array(
+                [key not in all_existing for key in id_keys], type=pa.bool_()
+            )
+        elif isinstance(
+            table.schema.field(self.RECORD_ID_COLUMN).type, pa.BaseExtensionType
+        ) or any(isinstance(key, _ArrowIdKey) for key in all_existing):
+            pending = self._pending_batches.get(record_key)
+            pending_ids = (
+                self._id_storage(pending)
+                if pending is not None and existing_in_pending
+                else None
+            )
+            matches = self._match_primitive_ids(
+                ids,
+                pending_ids,
+                existing_in_delta if pending_ids is not None else all_existing,
+            )
+            if matches is None:
+                matches = pc.is_in(
+                    table[self.RECORD_ID_COLUMN],
+                    pa.array(cast("list[Any]", list(all_existing))),
+                )
+            mask = pc.invert(matches)
+        else:
+            values = cast("list[Any]", list(all_existing))
+            mask = pc.invert(pc.is_in(ids, pa.array(values)))
         filtered = table.filter(mask)
 
         logger.debug(f"Skipped {len(all_existing)} duplicate records")
-        return filtered
+        return filtered, durable
+
+    def _require_compatible_stored_extension_id(
+        self, record_path: tuple[str, ...], incoming_type: pa.DataType
+    ) -> None:
+        """Check storage types before a matching nested extension ID is dropped."""
+        delta_table = self._get_delta_table(record_path)
+        assert delta_table is not None  # The duplicate scan just loaded this table.
+        column = self.RECORD_ID_COLUMN
+        stored_type = _stored_arrow_schema(delta_table).field(column).type
+        # Delta can normalize an extension's storage when writing it, for example
+        # changing timestamps to microseconds. Compare in that same layout.
+        written = _as_delta_writer_stores(pa.schema([pa.field(column, incoming_type)]))
+        if _types_conflict(
+            _comparable_storage_type(stored_type),
+            _comparable_storage_type(written.field(column).type),
+        ):
+            raise InputValidationError(
+                f"Record ID storage type {incoming_type} differs from the "
+                f"stored table's record ID storage type {stored_type}."
+            )
+
+    def _require_matching_nested_id_type(
+        self, record_path: tuple[str, ...], incoming_type: pa.DataType
+    ) -> None:
+        """Refuse nested IDs that schema handling could change after lookup."""
+        pending = self._pending_batches.get(self._get_record_key(record_path))
+        if pending is not None:
+            pending_type = self._id_storage_type(
+                pending.schema.field(self.RECORD_ID_COLUMN).type
+            )
+            if not incoming_type.equals(pending_type):
+                raise InputValidationError(
+                    f"Record ID storage type {incoming_type} differs from the "
+                    f"pending batch's record ID storage type {pending_type}."
+                )
+
+        try:
+            delta_table = self._get_delta_table(record_path)
+        except OrcapodDatabaseReadError:
+            # The duplicate scan and flush already handle a failed table read.
+            return
+        if delta_table is None:
+            return
+        for field in delta_table.schema().fields:
+            if field.name != self.RECORD_ID_COLUMN:
+                continue
+            recorded = _recorded_field(field.name, field.metadata)
+            if recorded is not None:
+                stored_type = self._id_storage_type(recorded.type)
+                matches = incoming_type.equals(stored_type)
+            else:
+                stored_type = _stored_arrow_schema(delta_table).field(field.name).type
+                # The Delta log alone does not preserve Arrow offset widths.
+                normalize = arrow_utils.normalize_to_large_types
+                matches = normalize(incoming_type, keep_null=True).equals(
+                    normalize(stored_type, keep_null=True)
+                )
+            if not matches:
+                raise InputValidationError(
+                    f"Record ID storage type {incoming_type} differs from the "
+                    f"stored table's record ID storage type {stored_type}."
+                )
+            return
 
     def _check_all_conflicts(
         self, record_path: tuple[str, ...], table: pa.Table
     ) -> None:
         """Check for conflicts with both pending batch and Delta table."""
-        input_ids = set(table[self.RECORD_ID_COLUMN].to_pylist())
+        input_ids = set(self._id_keys(self._id_storage(table)))
         record_key = self._get_record_key(record_path)
-        # Check conflicts with pending batch
-        pending_conflicts = input_ids.intersection(self._pending_record_ids[record_key])
+        pending_conflicts = input_ids.intersection(
+            self._pending_record_ids.get(record_key, ())
+        )
+        if pending_conflicts and self._has_primitive_extension_id(table):
+            pending_ids = self._id_storage(self._pending_batches[record_key])
+            matches = self._match_primitive_ids(
+                self._id_storage(table), pending_ids, set()
+            )
+            if matches is not None and not pc.any(matches).as_py():
+                pending_conflicts.clear()
         if pending_conflicts:
             raise ValueError(
-                f"Cannot insert records with IDs that already exist in pending batch: {pending_conflicts}. "
-                f"Use skip_duplicates=True to skip existing records or update() method to overwrite."
+                f"Records with IDs {pending_conflicts} already exist in the pending "
+                "batch. Use skip_duplicates=True to skip them."
             )
 
-        # Check conflicts with Delta table
-        existing_ids = self._stored_ids(record_path)
-        delta_conflicts = input_ids.intersection(existing_ids)
+        try:
+            stored_ids = self._stored_ids(record_path)
+        except OrcapodDatabaseReadError:
+            # As with schema preflight, flush checks the store again and reports
+            # the read error if it still cannot read this table.
+            return
+        if not stored_ids:
+            return
+        field = table.schema.field(self.RECORD_ID_COLUMN)
+        if not field.type.equals(written_field(field).type):
+            # The ID cache holds the values in the physical Delta layout, e.g.
+            # integer ticks for a nanosecond timestamp.
+            input_ids = self._non_null_ids(
+                to_delta_layout(table.select([self.RECORD_ID_COLUMN]))
+            )
+        delta_conflicts = input_ids.intersection(stored_ids)
+        if delta_conflicts and self._has_primitive_extension_id(table):
+            matches = self._match_primitive_ids(
+                self._id_storage(table), None, delta_conflicts
+            )
+            if matches is not None and not pc.any(matches).as_py():
+                delta_conflicts.clear()
         if delta_conflicts:
             raise ValueError(
-                f"Cannot insert records with IDs that already exist in Delta table: {delta_conflicts}. "
-                f"Use skip_duplicates=True to skip existing records or update() method to overwrite."
+                f"Records with IDs {delta_conflicts} already exist in the stored "
+                "table. Use skip_duplicates=True to skip them."
             )
 
     def _handle_schema_compatibility(
@@ -3224,7 +3655,9 @@ class DeltaTableDatabase:
         else:
             raise ValueError(f"Unknown schema handling: {schema_handling}")
 
-    def _add_to_pending_batch(self, record_path: tuple[str, ...], table: pa.Table):
+    def _add_to_pending_batch(
+        self, record_path: tuple[str, ...], table: pa.Table
+    ) -> set[bytes]:
         """Add table to pending batch."""
         # Add row index column for internal tracking
         record_key = self._get_record_key(record_path)
@@ -3240,8 +3673,9 @@ class DeltaTableDatabase:
             if index is not None and index.table is pending_batch:
                 index.append(table, grown)
 
-        pending_ids = cast(list[bytes], table[self.RECORD_ID_COLUMN].to_pylist())
+        pending_ids = set(self._id_keys(self._id_storage(table)))
         self._pending_record_ids[record_key].update(pending_ids)
+        return cast("set[bytes]", pending_ids)
 
     def _should_auto_flush(self, record_path: tuple[str, ...]) -> bool:
         """Check if auto-flush should be triggered."""
@@ -3294,7 +3728,7 @@ class DeltaTableDatabase:
             # is kept.
             keep = [
                 record_id is None or record_id not in stored_ids
-                for record_id in pending[self.RECORD_ID_COLUMN].to_pylist()
+                for record_id in self._id_keys(self._id_storage(pending))
             ]
             if not all(keep):
                 pending = pending.filter(pa.array(keep, type=pa.bool_()))
@@ -3526,6 +3960,7 @@ class DeltaTableDatabase:
             return None
 
         # Handle (remove/rename) the record id column before returning
+        report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(result, record_id_column)
 
     def get_records_by_ids(
@@ -3583,7 +4018,13 @@ class DeltaTableDatabase:
         )
 
     def to_config(self, db_registry: Any = None) -> dict[str, Any]:
-        """Serialize database configuration to a JSON-compatible dict."""
+        """Serialize the database with listed secret storage options omitted.
+
+        Option names are matched case-insensitively against the table in
+        `docs/concepts/pipeline-job.md` (Delta storage options omitted on save).
+        The root URI and all other option values are saved verbatim, including
+        any credentials embedded in URL or path values.
+        """
         config: dict[str, Any] = {
             "type": "delta_table",
             "root_uri": self._root_uri,  # renamed from "base_path"
@@ -3594,6 +4035,21 @@ class DeltaTableDatabase:
         }
         if self._storage_options:
             config["storage_options"] = self._storage_options
+        return self.config_for_resave(config)
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Omit dedicated credential options from live and retained configurations."""
+        options: object = config.get("storage_options")
+        if isinstance(options, dict):
+            config = {
+                **config,
+                "storage_options": {
+                    name: value
+                    for name, value in cast("dict[str, object]", options).items()
+                    if name.lower() not in _CREDENTIAL_STORAGE_OPTION_KEYS
+                },
+            }
         return config
 
     @classmethod
@@ -3615,9 +4071,12 @@ class DeltaTableDatabase:
             # Legacy format (pre-ENG-341): "base_path" was the root URI string
             root_uri = config["base_path"]
             _path_prefix = ()
+        options: dict[str, str | None] = config.get("storage_options") or {}
         return cls(
             base_path=root_uri,
-            storage_options=config.get("storage_options"),
+            storage_options={
+                name: value for name, value in options.items() if value is not None
+            },
             create_base_path=True,
             batch_size=config.get("batch_size", 1000),
             max_hierarchy_depth=config.get("max_hierarchy_depth", 10),
@@ -3766,10 +4225,11 @@ class DeltaTableDatabase:
         cached = self._delta_table_cache.get(record_key)
         if cached is None:
             return
+        table_uri = self._get_table_uri(record_path)
+        stamp = self._local_log_stamp(table_uri)
         try:
             latest = deltalake.DeltaTable(
-                self._get_table_uri(record_path),
-                storage_options=self._storage_options or None,
+                table_uri, storage_options=self._storage_options or None
             )
         except Exception:
             # The next read loads the table again and reports a failure itself.
@@ -3778,6 +4238,8 @@ class DeltaTableDatabase:
             return
         if latest.version() != cached.version():
             self._delta_table_cache[record_key] = latest
+            if stamp is not None:
+                self._local_log_stamps[table_uri] = (ref(latest), stamp)
             self._snapshots.pop(record_key, None)
 
     def _flush_by_key(self, record_key: str) -> None:
@@ -3843,6 +4305,12 @@ class DeltaTableDatabase:
                     attempt += 1
 
         except (InputValidationError, StoredTableSchemaError) as e:
+            if self._pending_commits.has_receipts(record_key, pending_ids):
+                # The callback already ran. Keep its receipt until storage is repaired.
+                self._delta_table_cache.pop(record_key, None)
+                self._snapshots.pop(record_key, None)
+                self._pending_commits.fail_batch(record_key, pending_batch, pending_ids)
+                raise
             # The stored table refuses these rows (``_append_refusal``,
             # ``_conformed_to_stored``): they would be refused by every later flush
             # too, so they leave the queue, as rows refused when added never enter
@@ -3872,7 +4340,10 @@ class DeltaTableDatabase:
         except BaseException as e:
             permanent = isinstance(e, Exception) and _permanent_commit_failure(e)
             reported = _write_refused_for_duplicate_name(e)
-            if permanent and reported is None:
+            retain_receipts = self._pending_commits.has_receipts(
+                record_key, pending_ids
+            )
+            if permanent and reported is None and not retain_receipts:
                 # Refused by Delta for the rows themselves: every later flush would be
                 # refused the same way, so the batch leaves the queue, and nothing of
                 # it was written (ITL-1403). The flush is the point of truth. Records
@@ -3890,7 +4361,7 @@ class DeltaTableDatabase:
                 self._pending_commits.finish(record_key, committed=False)
                 logger.error(f"Refused batch for {record_key}: {refused}")
                 raise refused from e
-            if reported is not None:
+            if reported is not None and not retain_receipts:
                 # The batch's own name, not the message's: a name may hold a quote.
                 duplicate, arrow_type = _reported_field(e, pending_batch.schema)
                 # delta-rs folds case with Rust's ``to_lowercase``, which agrees with
@@ -3931,9 +4402,7 @@ class DeltaTableDatabase:
             committed = (
                 delta_table
                 if delta_table is not None
-                else deltalake.DeltaTable(
-                    table_uri, storage_options=self._storage_options or None
-                )
+                else self._open_delta_table(table_uri)
             )
             self._delta_table_cache[record_key] = committed
             self._snapshots[record_key] = self._extend_snapshot(
@@ -3951,7 +4420,7 @@ class DeltaTableDatabase:
         table_uri: str,
         abs_path_components: tuple[str, ...],
         original_table: pa.Table,
-    ) -> tuple[deltalake.DeltaTable | None, _CommittedSnapshot, set[bytes]]:
+    ) -> tuple[deltalake.DeltaTable | None, _CommittedSnapshot, set[Hashable]]:
         """Commit ``original_table`` to the table as it is now, in one attempt.
 
         A table that does not exist is created, and the create fails if another
@@ -4077,13 +4546,12 @@ class DeltaTableDatabase:
                 source_alias="source",
                 target_alias="target",
                 merge_schema=self.allow_schema_evolution,
-                # The pending rows are in memory already. Not streaming them lets
-                # delta-rs read their id range first and plan the join with it: a
-                # one-row commit to a 10M-row table took 270 ms instead of 400 ms
-                # (ITL-1377). The id column has no file statistics (delta-rs keeps
-                # none for binary columns), so no file is skipped, and a concurrent
-                # commit of any id still makes this commit fail.
-                streamed_exec=False,
+                # A non-streamed MERGE translates the source's ID range to SQL.
+                # Delta cannot express nested ID literals there, but can still
+                # compare those IDs in the join. For primitive IDs, keep range
+                # planning (ITL-1377). New tables exclude IDs from file statistics
+                # (ITL-1444), so the commit still checks for concurrent writes.
+                streamed_exec=pa.types.is_nested(self._id_storage(combined_table).type),
             ).when_not_matched_insert_all().execute()
         except CommitFailedError as conflict:
             raise _LostCommitRace(conflict) from conflict
@@ -4133,11 +4601,100 @@ class DeltaTableDatabase:
         return rows_at(rows.table, sorted(positions))
 
     @classmethod
-    def _non_null_ids(cls, table: pa.Table) -> set[bytes]:
+    def _id_storage(cls, table: pa.Table) -> pa.ChunkedArray[Any]:
+        """Return the ID column as storage values for duplicate checks.
+
+        A Delta scan reads storage values. A buffered or just-committed Arrow
+        column may still be wrapped in an extension or dictionary encoding.
+        """
+        ids = table[cls.RECORD_ID_COLUMN]
+        while True:
+            id_type = ids.type
+            if isinstance(id_type, pa.BaseExtensionType):
+                # The stubs cannot infer the storage type from the extension.
+                storage_type: Any = id_type.storage_type
+                ids = pa.chunked_array(
+                    [
+                        cast("pa.ExtensionArray[Any]", chunk).storage
+                        for chunk in ids.chunks
+                    ],
+                    type=storage_type,
+                )
+            elif isinstance(id_type, pa.DictionaryType):
+                ids = ids.cast(id_type.value_type)
+            else:
+                return ids
+
+    @staticmethod
+    def _id_storage_type(arrow_type: pa.DataType) -> pa.DataType:
+        """Return the type read by the duplicate index after decoding the ID."""
+        while isinstance(arrow_type, (pa.BaseExtensionType, pa.DictionaryType)):
+            if isinstance(arrow_type, pa.BaseExtensionType):
+                arrow_type = arrow_type.storage_type
+            else:
+                arrow_type = arrow_type.value_type
+        return arrow_type
+
+    @staticmethod
+    def _id_keys(ids: pa.ChunkedArray[Any]) -> Sequence[Hashable]:
+        """Build row-aligned comparison keys from the unwrapped ID column."""
+        if not pa.types.is_nested(ids.type):
+            try:
+                return ids.to_pylist()
+            except (OverflowError, ValueError):
+                return [
+                    _primitive_id_value(scalar)
+                    for scalar in cast("Iterator[pa.Scalar[Any]]", iter(ids))
+                ]
+        # List/struct set lookup has no Arrow kernel, and the hash of a ListScalar
+        # only distinguishes its length. Encode the value tree (ordered lists and
+        # structs in name order) as bytes for the in-memory duplicate indexes.
+        scalars = cast("Iterator[pa.Scalar[Any]]", iter(ids))
+        return [
+            _CompositeIdKey(repr(_composite_id_value(scalar)).encode("utf-8"))
+            if scalar.is_valid
+            else None
+            for scalar in scalars
+        ]
+
+    @classmethod
+    def _has_primitive_extension_id(cls, table: pa.Table) -> bool:
+        """Return whether Arrow can compare this ID after unwrapping it."""
+        return isinstance(
+            table.schema.field(cls.RECORD_ID_COLUMN).type, pa.BaseExtensionType
+        ) and not pa.types.is_nested(cls._id_storage(table).type)
+
+    @staticmethod
+    def _match_primitive_ids(
+        ids: pa.ChunkedArray[Any],
+        pending: pa.ChunkedArray[Any] | None,
+        stored: set[Hashable],
+    ) -> pa.Array[Any] | None:
+        """Compare primitive IDs in Arrow, preserving the storage type."""
+        if pending is not None and not pending.type.equals(ids.type):
+            return None
+        candidates = pa.array(
+            [
+                key.scalar
+                if isinstance(key, _ArrowIdKey)
+                else pa.scalar(key, type=ids.type)
+                for key in stored
+            ],
+            type=ids.type,
+        )
+        if pending is not None:
+            candidates = pa.concat_arrays([pending.combine_chunks(), candidates])
+        try:
+            return pc.is_in(ids, candidates)
+        except pa.ArrowNotImplementedError:
+            return None
+
+    @classmethod
+    def _non_null_ids(cls, table: pa.Table) -> set[Hashable]:
         """Return the record ids of ``table``'s rows, nulls left out."""
         return {
             record_id
-            for record_id in table[cls.RECORD_ID_COLUMN].to_pylist()
+            for record_id in cls._id_keys(cls._id_storage(table))
             if record_id is not None
         }
 
@@ -4186,7 +4743,7 @@ class DeltaTableDatabase:
         self,
         base: _CommittedSnapshot,
         committed: deltalake.DeltaTable,
-        inserted_ids: set[bytes],
+        inserted_ids: set[Hashable],
     ) -> _CommittedSnapshot:
         """Return the snapshot of ``committed``, built from ``base`` plus this commit.
 
@@ -4424,6 +4981,7 @@ class DeltaTableDatabase:
     @property
     def base_path(self) -> tuple[str, ...]:
         """The current relative root of this database view (always () for root instances)."""
+        report_queue(self._pending_commits)
         return self._path_prefix
 
     def at(self, *path_components: str) -> "DeltaTableDatabase":

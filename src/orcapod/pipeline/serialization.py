@@ -568,6 +568,71 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
+def _warn_unknown_resave_block(block: str) -> None:
+    """Name the retained block without logging its type or values."""
+    logger.warning("Saving unknown %s block unchanged. It may hold credentials.", block)
+
+
+def _owned_config_for_resave(
+    config: dict[str, Any], owner: type | None, block: str
+) -> dict[str, Any]:
+    """Apply the owning class's policy or warn when no owner is available."""
+    if owner is None:
+        _warn_unknown_resave_block(block)
+        return config
+    redact = getattr(owner, "config_for_resave", None)
+    return config if redact is None else redact(config)
+
+
+def connector_owner_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+    """Apply the connector's save policy to the block embedded by a wrapper."""
+    from orcapod.databases.postgresql_connector import PostgreSQLConnector
+
+    connector = config.get("connector")
+    if not isinstance(connector, dict):
+        return config
+    connector = cast("dict[str, Any]", connector)
+    kind = connector.get("connector_type")
+    if kind == "postgresql":
+        return {**config, "connector": PostgreSQLConnector.config_for_resave(connector)}
+    if kind not in _CONNECTOR_KINDS:
+        _warn_unknown_resave_block("connector")
+    return config
+
+
+def database_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
+    """Apply the database's save policy to a retained legacy config."""
+    from orcapod.databases.connector_arrow_database import (
+        CONNECTOR_DATABASE_TYPE,
+        ConnectorArrowDatabase,
+    )
+
+    kind = config.get("type")
+    if kind == "scoped":
+        return config  # A registry reference and path, with no storage settings.
+    owner = DATABASE_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if owner is None and kind == CONNECTOR_DATABASE_TYPE:
+        # The connector is supplied by the caller rather than reconstructed.
+        owner = ConnectorArrowDatabase
+    return _owned_config_for_resave(config, owner, block)
+
+
+def source_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
+    """Apply the source's save policy to a retained legacy config."""
+    from orcapod.core.sources.db_table_source import DBTableSource
+    from orcapod.core.sources.polling_source import PollingSource
+
+    kind = config.get("source_type")
+    owner = SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if owner is None:
+        # These built-in source classes can save but cannot be rebuilt.
+        if kind == DBTableSource.SOURCE_KIND:
+            owner = DBTableSource
+        elif kind == PollingSource.SOURCE_KIND:
+            owner = PollingSource
+    return _owned_config_for_resave(config, owner, block)
+
+
 def resolve_operator_from_config(config: dict[str, Any]) -> Any:
     """Reconstruct an operator instance from a config dict.
 
@@ -906,7 +971,7 @@ def register_data_function(type_id: str, cls: type) -> None:
 
 
 class SavedSchemaVersionError(ValueError):
-    """A saved schema predates complete logical type identifiers."""
+    """A saved schema uses an obsolete logical type identifier format."""
 
 
 def _serialize_field_type(field: Any) -> str:
@@ -1158,7 +1223,9 @@ def deserialize_schema(
             )
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
-        except (SavedSchemaVersionError, Warning):
+        except SavedSchemaVersionError as exc:
+            raise SavedSchemaVersionError(f"Column {name!r}: {exc}") from exc
+        except Warning:
             # A warning turned into an error (a provisional library value type under an
             # error filter) propagates (ITL-1331).
             raise
@@ -1313,6 +1380,8 @@ def arrow_schema_from_texts(
             arrow_type = parse_arrow_type_string(type_str, type_converter)
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
+        except SavedSchemaVersionError as exc:
+            raise SavedSchemaVersionError(f"Column {name!r}: {exc}") from exc
         fields.append(
             pa.field(
                 name, arrow_type, nullable=nullable is not None and name in nullable
@@ -1734,11 +1803,16 @@ def _native_container_storage(
     """
     import pyarrow as pa
 
+    from orcapod.logical_types.dataclass_logical_type_factory import DATACLASS_CATEGORY
     from orcapod.logical_types.list_logical_type_factory import (
         ARROW_ELEMENT_KIND,
         ELEMENT_KIND_KEY,
         LIST_CATEGORY,
         SET_CATEGORY,
+    )
+    from orcapod.logical_types.pydantic_logical_type_factory import PYDANTIC_CATEGORY
+    from orcapod.logical_types.structural_logical_type_factory import (
+        STRUCTURAL_CATEGORY,
     )
 
     try:
@@ -1748,7 +1822,21 @@ def _native_container_storage(
     if not isinstance(description, dict):
         return None
     fields = cast("dict[str, object]", description)
-    if fields.get("category") not in (LIST_CATEGORY, SET_CATEGORY):
+    category = fields.get("category")
+    if (
+        category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY, STRUCTURAL_CATEGORY)
+        and "identity" in fields
+        and "value_hash" not in fields
+    ):
+        # A user class with a logical field can have a different extension name
+        # now, so lookup by name alone cannot distinguish it from an unknown class.
+        raise SavedSchemaVersionError(
+            f"Saved logical type {name!r} predates the value_hash declaration. "
+            "Open the original file with the Orcapod version that wrote it. "
+            "To migrate, rebuild the job or schema from the original pipeline "
+            "under the current version and save it again."
+        )
+    if category not in (LIST_CATEGORY, SET_CATEGORY):
         return None
     if fields.get(ELEMENT_KIND_KEY) == ARROW_ELEMENT_KIND:
         prefix = f"{SET_CATEGORY}["
@@ -2133,6 +2221,28 @@ def saved_fall_through_tags(descriptor: dict[str, Any]) -> tuple[str, ...]:
 # The fields of a source config that hold a nested source config: a cached source's
 # inner source and a derived source's origin.
 NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
+
+
+def warn_saved_tags_as_data(config: dict[str, Any]) -> None:
+    """Warn from saved source configs, including any source that cannot be rebuilt."""
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.core.sources.provisional import warn_provisional_tags_as_data
+    from orcapod.core.sources.spiraldb_table_source import SpiralDBTableSource
+
+    if config.get("tags_as_data"):
+        kind = config.get("source_type")
+        if kind == DerivedSource.SOURCE_KIND:
+            # A node-backed config has no embedded origin and does not distinguish
+            # as_source() from an explicit DerivedSource over the same node.
+            warn_provisional_tags_as_data(
+                "node.as_source()" if config.get("origin") is None else "DerivedSource"
+            )
+        elif kind == SpiralDBTableSource.SOURCE_KIND:
+            warn_provisional_tags_as_data("SpiralDBTableSource")
+    for key in NESTED_SOURCE_CONFIG_KEYS:
+        nested = config.get(key)
+        if isinstance(nested, dict):
+            warn_saved_tags_as_data(cast("dict[str, Any]", nested))
 
 
 def check_saved_source_config(config: dict[str, Any]) -> None:

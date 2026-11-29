@@ -24,16 +24,19 @@ import pyarrow as pa
 from orcapod import contexts
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
-from orcapod.core.base import TraceableBase
+from orcapod.core.base import ContentIdentifiableBase, TraceableBase
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
-    reading_identity_chains,
+    graph_hash,
     track_binding_dependency,
 )
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
 from orcapod.core.sources.base import RootSource, table_is_rows
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     CompleteStreamFeed,
@@ -587,7 +590,6 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         # A slot rebuilt from a saved job keeps the saved hashes (ITL-1138); see
         # ``_keep_saved``.
         self._saved_pipeline_hash: ContentHash | None = None
-        self._saved_content_hash: ContentHash | None = None
         # The saved Arrow type texts of an unresolved loaded slot (a column's class not
         # registered yet): while set, the one source of truth for the slot's column
         # types, from which ``_resolve`` derives the Arrow pair and the Python types
@@ -608,15 +610,13 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         self,
         *,
         pipeline_hash: str | None,
-        content_hash: str | None,
         saved_types: Mapping[str, Mapping[str, str]],
         nullable: Mapping[str, Collection[str]],
     ) -> None:
         """Keep what a saved job recorded for this slot (ITL-1138, ITL-640).
 
-        The slot returns the saved pipeline hash, and the saved content hash while no
-        source is bound, as loaded function and operator nodes return theirs, so its
-        stored address does not depend on what the loading process had registered.
+        The slot returns the saved pipeline hash so its structure does not depend on
+        what the loading process had registered.
 
         A slot whose saved types the load could not read whole (a user class nothing
         in this process has registered yet) is unresolved: its saved Arrow type texts
@@ -625,14 +625,11 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
 
         Args:
             pipeline_hash: The saved pipeline hash text, or ``None`` if not saved.
-            content_hash: The saved content hash text, or ``None`` if not saved.
             saved_types: The saved type texts, ``{"tag": {...}, "data": {...}}``.
             nullable: The saved nullable column names per role.
         """
         if pipeline_hash is not None:
             self._saved_pipeline_hash = ContentHash.from_string(pipeline_hash)
-        if content_hash is not None:
-            self._saved_content_hash = ContentHash.from_string(content_hash)
         if self._given_arrow_schemas is None or self._pending_columns():
             # One state: the texts hold the types, and the Arrow pair and the Python
             # types are both derived from them by ``_resolve``, together.
@@ -650,14 +647,12 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         ``from_slot``, ``as_node``, ...), so no copy drops a piece: the given Arrow
         schemas, the saved Arrow type texts of an unresolved slot (ITL-640) and the
         saved pipeline hash, which does not depend on the slot's name, are always
-        kept. The label and saved content hash are kept when this slot has *other*'s
-        name.
+        kept. The label is kept when this slot has *other*'s name.
         """
         self._saved_pipeline_hash = other._saved_pipeline_hash
         self._given_arrow_schemas = other._given_arrow_schemas
         if self._name == other._name:
             self._label = other._label
-            self._saved_content_hash = other._saved_content_hash
         self._saved_arrow_texts = other._saved_arrow_texts
 
     def _pending_columns(self) -> dict[str, str]:
@@ -771,9 +766,9 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             return self.name, None
         if isinstance(bound, RootSource):
             return self.name, walk.binding_hash(bound)
-        sources = walk.visit(bound).sources
-        if sources is None or isinstance(bound, SourceNodeBase):
-            return self.name, sources
+        chains = walk.visit(bound)
+        if chains.sources is None or isinstance(bound, SourceNodeBase):
+            return self.name, chains.leaf_source
         return self.name, walk.binding_hash(bound)
 
     def _bound_stream(self) -> "StreamProtocol | None":
@@ -781,14 +776,15 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         return None
 
     def content_hash(self, hasher=None) -> ContentHash:
-        """Return the content hash; a slot rebuilt from a saved job returns the saved one.
+        """Return the identity of the declared schema with the slot's live binding."""
+        return IdentityChainsMixin.content_hash(self, hasher)
 
-        The saved value stands while no source is bound (ITL-1138); a bound source gives
-        its own identity, as for any slot.
-        """
-        if self._bound_stream() is None and self._saved_content_hash is not None:
-            return self._saved_content_hash
-        return super().content_hash(hasher)
+    def _object_hash(self) -> ContentHash:
+        """Preserve the Python key identity shared by a bound slot and its stream."""
+        bound = self._bound_stream()
+        if isinstance(bound, ContentIdentifiableBase):
+            return bound._object_hash()
+        return ContentIdentifiableBase.content_hash(self)
 
     def pipeline_hash(self, hasher=None) -> ContentHash:
         """Return the pipeline hash; a slot rebuilt from a saved job returns the saved one.
@@ -1411,14 +1407,16 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        from orcapod.core.output_bindings import capture_output_bindings
         from orcapod.core.operators.static_output_pod import (
             RowBuiltFormUnavailable,
             StaticOutputOperatorPod,
             rows_on_read,
         )
 
+        bindings = capture_output_bindings(self)
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_hash(self).to_string()
         if observer is not None:
             observer.on_node_start(node_label, node_hash)
         # The table and keys of this node's rows, when F of the table is provably the
@@ -1426,14 +1424,16 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         rows_table = self._rows_table()
         result: StreamProtocol
         if rows_table is None:
-            result = rows_on_read(self.iter_data(), self)
+            result = rows_on_read(self.iter_data(), self, bindings=bindings)
         else:
             table, keys = rows_table
             try:
-                result = StaticOutputOperatorPod._output_stream(table, keys, self)
+                result = StaticOutputOperatorPod._output_stream(
+                    table, keys, self, bindings=bindings
+                )
             except RowBuiltFormUnavailable:
                 # The rows decide (read once, here), built when read, as on main.
-                result = rows_on_read(self.iter_data(), self)
+                result = rows_on_read(self.iter_data(), self, bindings=bindings)
         if observer is not None:
             observer.on_node_end(node_label, node_hash)
         return result
@@ -1458,8 +1458,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             UnboundSourceError: When no concrete data is available.
         """
         node_label = self.label
-        node_hash = self.content_hash().to_string()
         try:
+            node_hash = graph_hash(self).to_string()
             if observer is not None:
                 observer.on_node_start(node_label, node_hash)
             async for tag, data in self.async_iter_data():
@@ -1505,7 +1505,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
 def slot_name_for(stream: StreamProtocol, content: ContentHash | None = None) -> str:
     """Return the current implicit slot name of a stream.
 
-    Root sources use their source name. Other streams use their label and content
+    Root sources use their source name. Other streams use their label and graph
     digest, as when captured on their own.
     """
     from orcapod.core.sources.base import RootSource
@@ -1513,7 +1513,7 @@ def slot_name_for(stream: StreamProtocol, content: ContentHash | None = None) ->
     if isinstance(stream, RootSource):
         return stream.source_name
     if content is None:
-        content = stream.content_hash()
+        content = graph_hash(stream)
     return f"{stream.label}:{content.to_hex()}"
 
 
@@ -1698,6 +1698,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             arrow_schemas=arrow_schemas,
         )
         self._bound_source: StreamProtocol | None = None
+        self._binding_generation = 0
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
         if bound_source is not None:
@@ -1779,6 +1780,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         else:
             owner._replace_source_binding(self, value)  # pyright: ignore[reportPrivateUsage]  # the setter uses the job's binding transaction
 
+    @property
+    def binding_generation(self) -> int:
+        """In-memory revision of this slot's binding, independent of identity."""
+        return self._binding_generation
+
     def _set_binding_owner(self, owner: PipelineJob | None) -> None:
         """Route changes to a job while this is one of its active slots."""
         self._binding_owner = weakref.ref(owner) if owner is not None else None
@@ -1820,6 +1826,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         with self._identity_lock:
             self._invalidate_identity_chains()
             self._bound_source = value
+            self._binding_generation += 1
             self._declared_form = form
             self._invalidate_content_hash_cache()
             self._invalidate_pipeline_hash_cache()
@@ -1935,7 +1942,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         *table* must hold the system-tag, source-info and context columns, so the
         stream selects, sorts and hashes the declared rows as any stream does.
         """
-        return ArrowTableStream(
+        return stream_from_derived_table(
             form.apply(table),
             tag_columns=tuple(self._tag_schema.keys()),
             data_context=source.data_context,  # pyright: ignore[reportAttributeAccessIssue]  # StreamProtocol omits data_context, which every concrete stream provides (ITL-844)
@@ -1972,33 +1979,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             bound, hasher, self._content_hash_cache.get(hasher.hasher_id)
         )
 
-    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
-        """Reuse the polling preimage digest when resolving a live chain."""
-        bound = self._bound_source
-        if (
-            type(self) is SourceJobNode
-            and reading_identity_chains()
-            and isinstance(bound, RootSource)
-        ):
-            if hasher is None:
-                hasher = self.data_context.semantic_hasher
-            cached = self._memoized_polling_content_hash(bound, hasher)
-            if cached is not None:
-                track_binding_dependency(self)
-                return cached
-        return super().content_hash(hasher)
-
     def identity_structure(self) -> Any:
-        """Delegate to ``bound_source.identity_structure()`` when bound.
-
-        This is the correct extension point: content_hash() flows from
-        identity_structure(), so overriding here avoids bypassing the
-        caching and resolver logic in ContentIdentifiableBase.content_hash().
-
-        Returns:
-            Bound source's identity structure when bound; schema-based
-            identity (inherited from SourceNodeBase) when unbound.
-        """
+        """Use the bound source's equality preimage, or the declaration's if unbound."""
         track_binding_dependency(self)
         source = self._bound_stream()
         if source is not None:
@@ -2287,11 +2269,10 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
            bound source).
         2. *stream* is a ``SourceNode`` (schema-only, no data) — create an
            **unbound** ``SourceJobNode`` with the same name and schemas. The
-           resulting SJN has ``bound_source=None`` and the same
-           ``content_hash()`` as *stream* (schema-based).
+           resulting SJN has ``bound_source=None`` and the same node hash as *stream*.
         3. Any other concrete stream (``ArrowTableSource``, etc.) — create a
-           **bound** ``SourceJobNode`` whose ``content_hash()`` delegates to
-           the concrete stream.
+           **bound** ``SourceJobNode`` whose source chain includes the concrete
+           stream's identity.
 
         Used by ``Pipeline.compile`` for each leaf of the pipeline. The stream is
         bound as any source is, so a leaf without exactly one source-id and one

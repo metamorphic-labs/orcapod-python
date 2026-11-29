@@ -3,7 +3,7 @@
 Implements the full ArrowDatabaseProtocol on top of any DBConnectorProtocol,
 owning all record-management logic: record_path → table name mapping,
 ``__record_id`` column convention, in-memory pending-batch management,
-deduplication, upsert, and flush.
+deduplication and flush.
 
 Connector implementations (SQLiteConnector, PostgreSQLConnector, SpiralDBConnector)
 need only satisfy DBConnectorProtocol; they do not implement ArrowDatabaseProtocol.
@@ -22,17 +22,26 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, nullcontext
+from threading import Lock
 from typing import Any, cast
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.databases._pending_commits import PendingCommit, PendingCommits
+from orcapod.databases._pending_commits import (
+    PendingCommit,
+    PendingCommits,
+    observing_records,
+    report_queue,
+    report_records,
+)
 from orcapod.databases._sql_store import (
     SQLStoreConnector,
     require_store_table_owner,
     stored_path,
 )
+from orcapod.databases.postgresql_connector import PostgreSQLConnector
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
     store_table_name,
@@ -67,6 +76,27 @@ CONNECTOR_DATABASE_TYPE = "connector_arrow_database"
 # suffix use the rest of the 63-byte PostgreSQL identifier budget.
 _SQL_HINT_LENGTH = 27
 _SQL_DIGEST_LENGTH = 32
+
+# A shared endpoint identifies candidates for peer evidence. The queued table
+# key also carries the schema. Nothing records receipt history.
+_ReceiptPeers = WeakKeyDictionary[PendingCommits, PostgreSQLConnector]
+_receipt_queues: WeakValueDictionary[tuple[str, int, str], _ReceiptPeers] = (
+    WeakValueDictionary()
+)
+_receipt_queue_lock = Lock()
+
+
+def _connect_receipt_queue(
+    connector: PostgreSQLConnector, pending: PendingCommits
+) -> _ReceiptPeers:
+    """Register a pending queue for commits by another local PostgreSQL handle."""
+    identity = connector._receipt_store_identity()  # pyright: ignore[reportPrivateUsage]  # private store tracking
+    with _receipt_queue_lock:
+        queues = _receipt_queues.get(identity)
+        if queues is None:
+            queues = _receipt_queues[identity] = WeakKeyDictionary()
+        queues[pending] = connector
+    return queues
 
 
 def _arrow_schema_to_column_infos(schema: pa.Schema) -> list[ColumnInfo]:
@@ -159,9 +189,8 @@ class ConnectorArrowDatabase:
         # The schema each stored table was read with, for the append check
         # (``_refuse_changed_columns``).
         self._stored_schemas: dict[tuple[str | None, str], pa.Schema] = {}
-        # Per-batch flag: True when the batch was added with skip_duplicates=True,
-        # so flush() can pass skip_existing=True to the connector and let it use
-        # native INSERT-OR-IGNORE semantics rather than Python-side prefiltering.
+        # Keep the SQL store's existing write-if-missing policy for a batch that
+        # includes those writes. Strict-only batches skip ID conflicts at commit.
         self._pending_skip_existing: dict[str, bool] = (
             _shared_pending_skip_existing
             if _shared_pending_skip_existing is not None
@@ -185,11 +214,18 @@ class ConnectorArrowDatabase:
                 self.RECORD_ID_COLUMN,
                 self._pending_batches,
                 self._pending_record_ids,
-                on_empty=self._discard_pending_duplicate_policy,
+                on_empty=self._discard_pending_state,
             )
         )
+        self._receipt_peers: _ReceiptPeers | None = None
+        if _root is not None:
+            self._receipt_peers = _root._receipt_peers
+        elif isinstance(connector, PostgreSQLConnector):
+            self._receipt_peers = _connect_receipt_queue(
+                connector, self._pending_commits
+            )
 
-    def _discard_pending_duplicate_policy(self, key: str) -> None:
+    def _discard_pending_state(self, key: str) -> None:
         """Forget indexes when an entire queued batch is discarded."""
         self._pending_skip_existing.pop(key, None)
         owner_key = self._pending_owner_keys.pop(key, None)
@@ -349,6 +385,19 @@ class ConnectorArrowDatabase:
         if not batches:
             return None
         return pa.Table.from_batches(batches)
+
+    def _stored_conflicts(
+        self, table: tuple[str | None, str], input_ids: set[bytes]
+    ) -> set[bytes]:
+        """Return input IDs found in the committed table."""
+        schema, name = table
+        column = self.RECORD_ID_COLUMN
+        if self._sql_store is not None:
+            assert schema is not None
+            return self._sql_store.existing_record_ids(
+                name, column, input_ids, schema=schema
+            )
+        return self._connector.existing_record_ids(name, column, input_ids)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
@@ -606,11 +655,14 @@ class ConnectorArrowDatabase:
         self._connector.validate_records(records)
 
         record_key = self._get_record_key(record_path)
+        committed_table = None
         pending_owner_key: tuple[str, str] | None = None
         if self._sql_store is not None:
             schema = self._schema_from_record_key(record_key)
             assert schema is not None
-            _ = self._find_committed_table(table_name, full_path, schema=schema)
+            committed_table = self._find_committed_table(
+                table_name, full_path, schema=schema
+            )
             pending_owner_key = (schema, table_name)
             queued = self._pending_table_owners.get(pending_owner_key)
             if queued is not None and queued[0] != record_key:
@@ -647,15 +699,31 @@ class ConnectorArrowDatabase:
                 records = records.filter(mask)
             if records.num_rows == 0:
                 return
-            # Mark this pending slot so flush() uses skip_existing=True.
-            self._pending_skip_existing[record_key] = True
         else:
-            conflicts = input_ids & self._pending_record_ids[record_key]
+            conflicts = input_ids.intersection(
+                self._pending_record_ids.get(record_key, ())
+            )
             if conflicts:
                 raise ValueError(
                     f"Records with IDs {conflicts} already exist in the pending batch. "
                     "Use skip_duplicates=True to skip them."
                 )
+            if self._sql_store is None:
+                committed_table = self._find_committed_table(
+                    table_name, full_path, schema=None
+                )
+            if committed_table is not None:
+                try:
+                    conflicts = self._stored_conflicts(committed_table, input_ids)
+                except OrcapodDatabaseError:
+                    raise
+                except Exception as exc:
+                    raise OrcapodDatabaseReadError(table_name, full_path) from exc
+                if conflicts:
+                    raise ValueError(
+                        f"Records with IDs {conflicts} already exist in the stored "
+                        "table. Use skip_duplicates=True to skip them."
+                    )
 
         # Buffer in pending batch
         existing_pending = self._pending_batches.get(record_key)
@@ -671,9 +739,12 @@ class ConnectorArrowDatabase:
             self._pending_batches[record_key] = pa.concat_tables(
                 [existing_pending, records]
             )
-        self._pending_record_ids[record_key].update(
-            cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
-        )
+        added = set(cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist()))
+        self._pending_record_ids[record_key].update(added)
+        if skip_duplicates:
+            self._pending_skip_existing[record_key] = True
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(record_key, added=added)
 
         if flush:
             self.flush()
@@ -806,6 +877,7 @@ class ConnectorArrowDatabase:
     @property
     def base_path(self) -> tuple[str, ...]:
         """The current relative root of this database view (always () for root instances)."""
+        report_queue(self._pending_commits)
         return self._path_prefix
 
     def at(self, *path_components: str) -> "ConnectorArrowDatabase":
@@ -874,7 +946,7 @@ class ConnectorArrowDatabase:
         )
 
     def flush(self) -> None:
-        """Commit all pending batches to the connector via upsert."""
+        """Insert all ready batches into the connector."""
         for record_key in list(self._pending_batches):
             self._flush_by_key(record_key)
 
@@ -906,13 +978,10 @@ class ConnectorArrowDatabase:
         if ready is None:
             return
         pending, ids = ready
-        skip_existing = self._pending_skip_existing.get(record_key, False)
-        if record_key not in self._pending_batches:
-            self._discard_pending_duplicate_policy(record_key)
-        record_path = self._record_path_from_key(record_key)
-        table_name = self._path_to_table_name(record_path)
-
+        skip_duplicates = self._pending_skip_existing.get(record_key, False)
         try:
+            record_path = self._record_path_from_key(record_key)
+            table_name = self._path_to_table_name(record_path)
             self._require_table_name(table_name)
             if self._sql_store is None:
                 transaction = nullcontext(
@@ -927,22 +996,39 @@ class ConnectorArrowDatabase:
                 )
             with transaction as (schema, table_exists):
                 self._write_ready_batch(
-                    record_key, table_name, pending, skip_existing, table_exists, schema
+                    record_key,
+                    table_name,
+                    pending,
+                    skip_duplicates,
+                    table_exists,
+                    schema,
                 )
         except BaseException:
-            self._pending_commits.finish(record_key, committed=False)
+            self._pending_commits.fail_batch(record_key, pending, ids)
             raise
         else:
-            self._pending_commits.finish(record_key, committed=True)
-        finally:
             self._pending_commits.forget(record_key, ids)
+            self._pending_commits.finish(record_key, committed=True)
+            if self._receipt_peers is not None:
+                with _receipt_queue_lock:
+                    peers = tuple(self._receipt_peers.items())
+                for peer, connector in peers:
+                    if peer is not self._pending_commits:
+                        peer.note_peer_receipts(
+                            record_key,
+                            ids,
+                            same_connection=connector is self._connector,
+                        )
+        finally:
+            if record_key not in self._pending_batches:
+                self._discard_pending_state(record_key)
 
     def _write_ready_batch(
         self,
         record_key: str,
         table_name: str,
         pending: pa.Table,
-        skip_existing: bool,
+        skip_duplicates: bool,
         table_exists: bool,
         schema: str | None,
     ) -> None:
@@ -954,6 +1040,14 @@ class ConnectorArrowDatabase:
         if check is not None:
             check(pending.schema if existing is None else pa.schema(existing))
         if existing is not None:
+            if self.keeps_field_metadata:
+                # A different handle may have created the table after this batch
+                # was queued. The connector's ColumnInfo omits field metadata.
+                held = self._read_stored_schema(table_name, schema)
+                if held is not None:
+                    self._refuse_changed_columns(
+                        self._record_path_from_key(record_key), pending, [held]
+                    )
             # A connector reads text and binary back in their large variants,
             # which are the same types (ITL-1162).
             existing_cols = {f.name: cast(pa.DataType, f.type) for f in existing}
@@ -978,6 +1072,8 @@ class ConnectorArrowDatabase:
                 )
             pending = in_held_column_order(pending, existing)
 
+        # Another writer can commit an ID after it was checked at add time.
+        # Use the connector's atomic insert-if-missing for both modes.
         if self._sql_store is None:
             self._connector.create_table_if_not_exists(
                 table_name, columns, pk_column=self.RECORD_ID_COLUMN
@@ -986,19 +1082,30 @@ class ConnectorArrowDatabase:
                 table_name,
                 pending,
                 id_column=self.RECORD_ID_COLUMN,
-                skip_existing=skip_existing,
+                skip_existing=True,
             )
         else:
+            assert schema is not None
             self._sql_store.create_table_if_not_exists(
                 table_name, columns, pk_column=self.RECORD_ID_COLUMN, schema=schema
             )
-            self._sql_store.upsert_records(
-                table_name,
-                pending,
-                id_column=self.RECORD_ID_COLUMN,
-                skip_existing=skip_existing,
-                schema=schema,
-            )
+            if table_exists:
+                self._sql_store.insert_store_records(
+                    table_name,
+                    pending,
+                    id_column=self.RECORD_ID_COLUMN,
+                    skip_duplicates=skip_duplicates,
+                    schema=schema,
+                )
+            else:
+                # The store transaction serializes creation with other store writers.
+                self._sql_store.upsert_records(
+                    table_name,
+                    pending,
+                    id_column=self.RECORD_ID_COLUMN,
+                    skip_existing=skip_duplicates,
+                    schema=schema,
+                )
 
     # ── Read methods ──────────────────────────────────────────────────────────
 
@@ -1020,11 +1127,24 @@ class ConnectorArrowDatabase:
             pending = self._pending_batches[record_key]
             filtered = pending.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
             if filtered.num_rows > 0:
+                table = None
                 if self._sql_store is not None:
                     full_path = self._path_prefix + record_path
-                    _ = self._find_committed_table(
+                    table = self._find_committed_table(
                         self._path_to_table_name(full_path), full_path, schema=schema
                     )
+                if table is not None and observing_records():
+                    evidence = self._pending_commits.receipt_peer_evidence(
+                        record_key, record_id
+                    )
+                    if evidence is True or (
+                        evidence is False
+                        and isinstance(self._connector, PostgreSQLConnector)
+                        and self._connector._has_committed_record(  # pyright: ignore[reportPrivateUsage]  # confirm peer evidence on the writer session
+                            table, self.RECORD_ID_COLUMN, record_id
+                        )
+                    ):
+                        report_records(record_key, added=set(), durable={record_id})
                 return self._handle_record_id_column(filtered, record_id_column)
 
         # Check committed
@@ -1034,6 +1154,8 @@ class ConnectorArrowDatabase:
         filtered = committed.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
         if filtered.num_rows == 0:
             return None
+        # This lookup already read the row from committed storage.
+        report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(filtered, record_id_column)
 
     def get_all_records(
@@ -1131,6 +1253,13 @@ class ConnectorArrowDatabase:
             "base_path": list(self._path_prefix),
             "max_hierarchy_depth": self.max_hierarchy_depth,
         }
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the save policy of the retained connector."""
+        from orcapod.pipeline.serialization import connector_owner_config_for_resave
+
+        return connector_owner_config_for_resave(config)
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> ConnectorArrowDatabase:

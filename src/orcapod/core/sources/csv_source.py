@@ -22,6 +22,7 @@ from orcapod.core.sources.stream_builder import (
     require_custom_system_tags,
     require_source_column_names,
     require_supported_nullable_types,
+    require_live_logical_types,
 )
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list
@@ -412,6 +413,7 @@ class CSVSource(RootSource):
             return table.cast(arrow_utils.infer_schema_nullable(table))
         require_source_column_names(self._schema.names, self._system_tag_columns)
         require_supported_nullable_types(self._schema)
+        require_live_logical_types(self._schema, exclude=self._system_tag_columns)
         try:
             return _read_declared(
                 self._access_path, self._schema, self._system_tag_columns

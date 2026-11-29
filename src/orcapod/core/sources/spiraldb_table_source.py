@@ -60,16 +60,21 @@ from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.source_ids import joined_location, location_source_name
 from orcapod.core.sources.derived_source import validate_tags_as_data
+from orcapod.core.sources.provisional import warn_provisional_tags_as_data
 from orcapod.core.sources.stream_builder import (
     require_custom_system_tags,
     require_source_column_names,
     require_supported_nullable_types,
+    require_live_logical_types,
     SourceStreamBuilder,
     key_column_type_allowed,
     normalize_record_id_columns,
     row_identifiers,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import check_head_size
 from orcapod.core.streams.view import ViewStatus, StreamView
 from orcapod.databases.spiraldb_connector import (
@@ -277,6 +282,12 @@ class SpiralDBTableSource(RootSource):
             name of a data column that receives a copy of it, as in
             ``DerivedSource``. ``None`` (default) or an empty mapping copies nothing.
 
+            :::caution[Provisional]
+            `tags_as_data` may change or be removed in a later version. Start
+            with a data-tag at the source, or start with data and promote it
+            to a data-tag if needed.
+            :::
+
     Raises:
         ValueError: If the table is not found, has no key schema, a tag column or a
             ``where`` column is not in the table, a ``where`` value is ``None``, or
@@ -366,6 +377,8 @@ class SpiralDBTableSource(RootSource):
         self._batch_rows = batch_rows
         self._given_asof = asof
         self._tags_as_data: dict[str, str] = dict(tags_as_data) if tags_as_data else {}
+        if self._tags_as_data:
+            warn_provisional_tags_as_data("SpiralDBTableSource")
         location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
 
         try:
@@ -943,6 +956,7 @@ class SpiralDBTableSource(RootSource):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
                 require_source_column_names(raw.column_names, self._system_tag_columns)
                 require_supported_nullable_types(raw.schema)
+                require_live_logical_types(raw.schema)
                 rows = arrow_utils.drop_system_columns(raw)
                 # Metadata too: field metadata is how a column's logical type is
                 # recorded, and the schema hash was computed at construction.
@@ -1039,7 +1053,7 @@ class SpiralDBTableSource(RootSource):
         tables = [stream.as_table(columns=enriched) for stream in streams]
         if not tables:
             return self._stream.as_table(columns=columns, all_info=all_info)
-        whole = ArrowTableStream(
+        whole = stream_from_derived_table(
             table=pa.concat_tables(tables),
             tag_columns=self._tag_columns,
             system_tag_columns=self._system_tag_columns,

@@ -16,7 +16,7 @@ import logging
 import threading
 from collections.abc import Collection
 from math import floor
-from typing import Any, ClassVar, Generic, TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
 import polars as pl
 import pyarrow as pa
@@ -26,21 +26,23 @@ from orcapod.core.identity_chains import refuse_identity_io
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.data_frame_source import source_dataframe
 from orcapod.core.sources.source_ids import hash_source_name
-from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
     require_source_column_names,
+    read_arrow_frame_input,
+    require_live_logical_types,
     require_supported_nullable_types,
     validate_source_table,
 )
-from orcapod.core.streams.view import (
-    ViewStatus,
-    StreamView,
-)
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
+)
+from orcapod.core.streams.view import (
+    StreamView,
+    ViewStatus,
 )
 from orcapod.errors import (
     CursorInvalidatedError,
@@ -48,8 +50,9 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
+from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.system_constants import constants
-from orcapod.types import ContentHash, ColumnConfig, Cursor, PollingConfig, Schema
+from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.utils.schema_utils import (
@@ -59,11 +62,11 @@ from orcapod.utils.schema_utils import (
 )
 
 if TYPE_CHECKING:
-    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from polars._typing import FrameInitTypes
 
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import Schema
 
 T = TypeVar("T")
@@ -337,8 +340,8 @@ class PollingSource(RootSource, Generic[T]):
         if isinstance(unified_schema, pa.Schema):
             require_source_column_names(unified_schema.names)
             require_supported_nullable_types(unified_schema)
-            # Logical types in one form first: a field declared with its identifier
-            # in ARROW:extension:* metadata is that logical type (ITL-640).
+            require_live_logical_types(unified_schema)
+            # Canonicalize the declaration for comparison to batch schemas (ITL-640).
             self._declared_arrow = declaration_form_schema(
                 pa.schema(
                     [
@@ -580,8 +583,6 @@ class PollingSource(RootSource, Generic[T]):
         knows only the Python schema ``impl.schema()`` declares, which cannot say an
         Arrow type such as ``int8`` (a known limitation, ITL-912).
         """
-        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
-
         batches = list(self._batches)  # snapshot, as in ``_get_combined_stream``
         if not batches:
             return None
@@ -592,7 +593,7 @@ class PollingSource(RootSource, Generic[T]):
             table = typed_zero_row_table(batch)
             if table is None:
                 return None
-            zero_rows = ArrowTableStream(
+            zero_rows = stream_from_derived_table(
                 table=validate_source_table(table), tag_columns=self._tag_columns
             )
             result = zero_rows if result is None else self._combine(result, zero_rows)
@@ -907,6 +908,10 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
+        arrow_frame = read_arrow_frame_input(data)
+        input_schema = None
+        if arrow_frame is not None:
+            data, input_schema = arrow_frame
         df = source_dataframe(data)
         if len(df.columns) == 0:
             logger.debug(
@@ -914,9 +919,11 @@ class PollingSource(RootSource, Generic[T]):
                 self.source_id,
             )
             return None
-        return self._build_stream_from_df(df)
+        return self._build_stream_from_df(df, input_schema=input_schema)
 
-    def _build_stream_from_df(self, df: pl.DataFrame) -> ArrowTableStream | None:
+    def _build_stream_from_df(
+        self, df: pl.DataFrame, *, input_schema: pa.Schema | None
+    ) -> ArrowTableStream | None:
         """Build an ``ArrowTableStream`` from a Polars DataFrame.
 
         Returns ``None`` on the infer-once path when the batch has zero rows and
@@ -936,6 +943,11 @@ class PollingSource(RootSource, Generic[T]):
 
         arrow_table = df.to_arrow()
         require_supported_nullable_types(arrow_table.schema)
+        # An Arrow input has already been checked against its authoritative schema.
+        # Polars conversion can export a live, unregistered extension as storage.
+        if input_schema is None:
+            input_schema = arrow_table.schema
+            require_live_logical_types(input_schema)
 
         # Establish canonical schema on first call; apply it on every call.
         if self._canonical_arrow_schema is None:
@@ -984,6 +996,7 @@ class PollingSource(RootSource, Generic[T]):
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns,
+            input_schema=input_schema,
         )
         return result.stream
 
@@ -1107,8 +1120,6 @@ class PollingSource(RootSource, Generic[T]):
             SchemaInconsistencyError: If the schemas are incompatible (see
                 ``_validate_combining_schemas``).
         """
-        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
-
         self._validate_combining_schemas(existing, new_stream)
 
         combined = pa.concat_tables(
@@ -1118,7 +1129,7 @@ class PollingSource(RootSource, Generic[T]):
             ],
             promote_options="default",
         )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             table=validate_source_table(combined), tag_columns=self._tag_columns
         )
 

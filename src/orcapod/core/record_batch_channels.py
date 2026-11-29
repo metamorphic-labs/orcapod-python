@@ -21,6 +21,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from orcapod.channels import ChannelClosed
+from orcapod.core.output_bindings import (
+    capture_output_bindings,
+    require_current_bindings,
+)
 from orcapod.core.operators.static_output_pod import (
     declared_token_types,
     settle_token_types,
@@ -69,6 +73,7 @@ class _OutputFeed:
         while self.open:
             if output._error is not None:  # pyright: ignore[reportPrivateUsage]
                 raise output._upstream_failed()  # pyright: ignore[reportPrivateUsage]
+            require_current_bindings(output._bindings)  # pyright: ignore[reportPrivateUsage]
             if output._retain:  # pyright: ignore[reportPrivateUsage]
                 if self.position < len(output._batches):  # pyright: ignore[reportPrivateUsage]
                     self.position += 1
@@ -136,6 +141,7 @@ class OutputChannel:
         if buffer_size < 1:
             raise ValueError(f"buffer_size must be at least 1, got {buffer_size}")
         self._stream = stream
+        self._bindings = capture_output_bindings(stream)
         self._retain = retain
         self._buffer_size = buffer_size
         self._batches: list[pa.RecordBatch] = []
@@ -187,6 +193,7 @@ class OutputChannel:
             raise self._upstream_failed()
         if self._closed:
             raise ChannelClosed("Cannot send to a closed channel")
+        require_current_bindings(self._bindings)
 
     def _check_schema(self, batch: pa.RecordBatch) -> pa.RecordBatch:
         """Check ``batch`` against the channel's description; return it in the
@@ -393,10 +400,13 @@ class OutputChannel:
                 f"The output of {_named(self._stream)} is not closed yet; its result "
                 + "is a stream only once it is complete."
             )
+        require_current_bindings(self._bindings)
         if self._result is None:
-            self._result = stream_from_batches(
+            result = stream_from_batches(
                 self._stream, self._batches, declared_schema=self._schema
             )
+            require_current_bindings(self._bindings)
+            self._result = result
         return self._result
 
 

@@ -23,8 +23,8 @@ import pyarrow as pa
 from upath import UPath
 from upath.extensions import ProxyUPath
 
+from orcapod.hashing.directory_hashers import directory_hash_identifier
 from orcapod.logical_types.base_logical_type import BaseLogicalType
-from orcapod.logical_types.identifier import version_metadata
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
@@ -34,8 +34,7 @@ if TYPE_CHECKING:
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
 
-_IDENTIFIER_METADATA = version_metadata(1)
-"""Extension metadata of the types in this module: version 1 of their stored layout."""
+_IDENTIFIER = directory_hash_identifier()
 
 _LEGACY_METADATA = (b"",)
 """Metadata written before identifiers existed (ITL-935). The layout was already
@@ -214,18 +213,18 @@ class LogicalDirectory(BaseLogicalType):
     """
 
     _arrow_ext_class = make_arrow_extension_type(
-        "orcapod.directory",
+        _IDENTIFIER.name,
         pa.large_string(),
-        _IDENTIFIER_METADATA,
+        _IDENTIFIER.metadata,
         also_reads=_LEGACY_METADATA,
     )
     _arrow_ext: pa.ExtensionType | None = None
     _polars_ext_class = make_polars_extension_type(
-        "orcapod.directory", pa.large_string(), _IDENTIFIER_METADATA.decode()
+        _IDENTIFIER.name, pa.large_string(), _IDENTIFIER.metadata.decode()
     )
     _polars_ext: pl.BaseExtension | None = None
 
-    logical_type_name: str = "orcapod.directory"
+    logical_type_name: str = _IDENTIFIER.name
     python_type: type = Directory
 
     def get_arrow_extension_type(self) -> pa.ExtensionType:

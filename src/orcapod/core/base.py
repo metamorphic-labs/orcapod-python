@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, ClassVar
 
 import orcapod.contexts as contexts
 from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
@@ -17,6 +17,17 @@ logger = logging.getLogger(__name__)
 _live_content_hashes: ContextVar[
     dict[int, tuple[object, dict[str, ContentHash]]] | None
 ] = ContextVar("live_content_hashes", default=None)
+_pipeline_hash_probe: ContextVar[object] = ContextVar(
+    "pipeline_hash_probe", default=None
+)
+
+
+class _UncachedPipelineHash(Exception):
+    """Suspend a structural hash until its resolver's upstream is hashed."""
+
+    def __init__(self, element: PipelineElementBase) -> None:
+        super().__init__()
+        self.element = element
 
 
 @contextmanager
@@ -131,6 +142,18 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
     Two content-identifiable objects are considered equal if their `identity_structure` returns the same value.
     """
 
+    _content_hash_generation: ClassVar[object] = object()
+
+    @staticmethod
+    def content_hash_generation() -> object:
+        """Return the generation of state used in capture identities."""
+        return ContentIdentifiableBase._content_hash_generation
+
+    @staticmethod
+    def _invalidate_capture_keys() -> None:
+        """Invalidate recorded-stream key memos after a lineage or hash change."""
+        ContentIdentifiableBase._content_hash_generation = object()
+
     def __init__(
         self,
         data_context: str | contexts.DataContext | None = None,
@@ -210,8 +233,11 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         Returns:
             int: A hash value based on either content or identity
         """
-        # Get the identity structure
-        return self.content_hash().to_int()
+        return self._object_hash().to_int()
+
+    def _object_hash(self) -> ContentHash:
+        """Return the hash used when this object is a dictionary or set key."""
+        return self.content_hash()
 
     def __eq__(self, other: object) -> bool:
         """
@@ -237,6 +263,7 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         accessing ``_content_hash_cache`` directly.
         """
         self._content_hash_cache.clear()
+        self._invalidate_capture_keys()
         self._cached_int_hash = None
 
 
@@ -284,7 +311,7 @@ class PipelineElementBase(DataContextMixin, ABC):
         Return the pipeline-level hash of this element, computed from
         pipeline_identity_structure() and cached by hasher_id.
 
-        The hasher is used for the entire recursive computation — all nested
+        The hasher is used for the entire computation — all nested
         objects are resolved using the same hasher, ensuring one consistent
         context per hash computation.
 
@@ -295,17 +322,42 @@ class PipelineElementBase(DataContextMixin, ABC):
         if hasher is None:
             hasher = self.data_context.semantic_hasher
         cache_key = hasher.hasher_id
-        if cache_key not in self._pipeline_hash_cache:
-            from orcapod.protocols.hashing_protocols import PipelineElementProtocol
+        cached = self._pipeline_hash_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if _pipeline_hash_probe.get() is hasher:
+            raise _UncachedPipelineHash(self)
 
-            def pipeline_resolver(obj: Any) -> ContentHash:
-                if isinstance(obj, PipelineElementProtocol):
+        from orcapod.protocols.hashing_protocols import PipelineElementProtocol
+
+        def pipeline_resolver(obj: Any) -> ContentHash:
+            if isinstance(obj, PipelineElementProtocol):
+                token = _pipeline_hash_probe.set(hasher)
+                try:
                     return obj.pipeline_hash(hasher)
-                return obj.content_hash(hasher)
+                finally:
+                    _pipeline_hash_probe.reset(token)
+            return obj.content_hash(hasher)
 
-            self._pipeline_hash_cache[cache_key] = hasher.hash_object(
-                self.pipeline_identity_structure(), resolver=pipeline_resolver
-            )
+        pending: list[tuple[PipelineElementBase, Any]] = [
+            (self, self.pipeline_identity_structure())
+        ]
+        active = {id(self)}
+        while pending:
+            element, structure = pending[-1]
+            try:
+                digest = hasher.hash_object(structure, resolver=pipeline_resolver)
+            except _UncachedPipelineHash as request:
+                upstream = request.element
+                identity = id(upstream)
+                if identity in active:
+                    raise ValueError("Cycle in pipeline hash dependencies") from None
+                pending.append((upstream, upstream.pipeline_identity_structure()))
+                active.add(identity)
+            else:
+                element._pipeline_hash_cache[cache_key] = digest
+                active.remove(id(element))
+                pending.pop()
         return self._pipeline_hash_cache[cache_key]
 
     def _invalidate_pipeline_hash_cache(self) -> None:

@@ -434,20 +434,19 @@ def test_a_loaded_read_only_node_keeps_its_inputs(
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("operator", [MergeJoin, SemiJoin])
-def test_one_stream_given_twice_fails_to_run_in_a_job(
-    operator: type, mode: str, tmp_path: Path
+def test_one_stream_given_twice_runs_in_both_argument_positions(
+    operator: type[MergeJoin | SemiJoin], mode: str, tmp_path: Path
 ) -> None:
-    """Finding 5 (pre-existing on main, pinned; ITL-1419): a job's
-    graph has one edge for two argument slots of one stream, so ``MergeJoin()(a, a)``
-    and ``SemiJoin()(a, a)`` fail when the job runs, though they run as plain
-    streams. A fix makes this test fail; it is then changed to the fixed behaviour."""
+    """A job gives both operands the same stream through one graph edge."""
     a = _inputs(tmp_path)["a"]
-    assert operator()(a, a).as_table().num_rows == 3
+    columns = {"system_tags": True}
+    expected = operator()(a, a).as_table(columns=columns)
+    assert expected.num_rows == 3
     job = PipelineJob(name="repeat", database=DeltaTableDatabase(tmp_path / "db"))
     with job:
-        operator()(a, a, label="repeat")
-    with pytest.raises((ValueError, IndexError)):
-        _run(job, mode)
+        _ = operator()(a, a, label="repeat")
+    _run(job, mode)
+    assert _rows(job.repeat.as_table(columns=columns)) == _rows(expected)
 
 
 @pytest.mark.parametrize("operator", [MergeJoin, SemiJoin])

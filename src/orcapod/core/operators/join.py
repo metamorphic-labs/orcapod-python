@@ -38,7 +38,10 @@ from orcapod.core.operators.key_nullability import (
     reconcile_key_nullability,
 )
 from orcapod.core.datagrams import Tag
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
@@ -48,6 +51,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, DataType, Schema
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.utils import arrow_utils, schema_utils
 
 # The row-number columns of the frames Polars joins (``_inner_join``); a tag, so a
@@ -374,13 +378,17 @@ class Join(NonZeroInputOperator):
             raise InputValidationError(f"Input streams are not compatible: {e}") from e
 
     def order_input_streams(self, *streams: StreamProtocol) -> list[StreamProtocol]:
-        # Canonically order by pipeline_hash for deterministic operation.
-        # pipeline_hash is structure-only, so streams with the same schema+topology
-        # get the same ordering regardless of data content.
+        # Canonically order by structure, retaining input order within ties.
         return sorted(streams, key=lambda s: s.pipeline_hash().to_hex())
 
     def argument_symmetry(self, streams: Collection) -> ArgumentGroup:
         return frozenset(streams)
+
+    def structural_argument_symmetry(
+        self, streams: tuple[StreamProtocol, ...]
+    ) -> ArgumentGroup:
+        """Declare every interchangeable occurrence without comparing the streams."""
+        return SymmetricGroup(streams)
 
     def output_schema(
         self,
@@ -798,7 +806,7 @@ class Join(NonZeroInputOperator):
                 data_tags=data_tags,
                 inferred_system_tags=inferred,
             )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             result_table, tag_columns=tag_columns, data_tags=data_tags
         )
 
@@ -963,8 +971,8 @@ class Join(NonZeroInputOperator):
             output: Writable channel for downstream.
             input_pipeline_hashes: Pipeline hash for each input,
                 positionally matching ``inputs``. With 2+ inputs, each input's
-                system-tag columns are renamed after its hash, as on the sync
-                path.
+                system-tag columns are renamed after its hash and canonical
+                position, as on the sync path. Include every input occurrence.
 
         Raises:
             ValueError: If ``input_pipeline_hashes`` does not have one hash per input.
@@ -1860,7 +1868,12 @@ class _TiedJoinStream(ArrowTableStream):
         data_tags: Collection[str],
         inferred_system_tags: frozenset[str],
     ) -> None:
-        super().__init__(table, tag_columns=tag_columns, data_tags=data_tags)
+        super().__init__(
+            table,
+            tag_columns=tag_columns,
+            data_tags=data_tags,
+            _system_tags_are_derived=True,
+        )
         self._inferred_system_tags = inferred_system_tags
 
     def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:

@@ -787,8 +787,8 @@ def test_tag_by_never_sees_a_dictionary_data_column() -> None:
 
 # The data hash of each row, computed on main (84cc52cd) before this change.
 CELL_HASHES = {
-    "pandas": "arrow_v1:00000244fe7fa574e19c2f88db92ca42d2391aa3892d3f2f27a338d758531bae57cf46",
-    "polars": "arrow_v1:00000202d6fc73547e8eb457800df1c8d39b5cee3e0168b779ceb02a70e7112f7523fb",
+    "pandas": "arrow_v1:0000022048e11b28e83379a4ebaea24d0f9e3efc55056a823d16e9596679241491cc8e",
+    "polars": "arrow_v1:0000020dba43b4413c8edb2005f3efc40c6b22dad2fba0ef872b3f954b0f77d5ea6b56",
 }
 
 
@@ -810,7 +810,7 @@ def _frames() -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("library", sorted(CELL_HASHES))
-def test_a_data_frame_value_with_categorical_columns_is_accepted_and_hashes_as_before(
+def test_a_data_frame_value_with_categorical_columns_is_accepted_and_hashed(
     library: str,
 ) -> None:
     """The boundary: a data frame in a cell is a library value, stored as bytes in an

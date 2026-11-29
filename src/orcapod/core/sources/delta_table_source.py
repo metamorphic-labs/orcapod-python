@@ -17,6 +17,7 @@ from orcapod.core.sources.stream_builder import (
     normalize_record_id_columns,
     require_source_column_names,
     SourceStreamBuilder,
+    require_live_logical_types,
     SourceStreamResult,
 )
 from orcapod.databases.storage_utils import delta_to_pyarrow_dataset
@@ -153,6 +154,7 @@ class DeltaTableSource(RootSource):
             return False
         table = self._read_table()
         if not table.schema.equals(self._table.schema, check_metadata=True):
+            require_live_logical_types(table.schema)
             raise ValueError(
                 f"Delta table {str(self._delta_table_path)!r} changed its columns at "
                 f"version {version}: the source was built with {self._table.schema}, "

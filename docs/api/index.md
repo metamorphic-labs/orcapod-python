@@ -3,6 +3,15 @@
 This section contains the full API reference for Orcapod, auto-generated from
 source code docstrings.
 
+## Public interface
+
+Orcapod's public interface consists of exactly the objects, methods, properties and
+arguments shown in this API reference. A name absent from the reference is internal,
+even if it has no leading underscore, and may change or disappear in any release.
+Features marked provisional in the documentation are public and may change in a later
+release, as described for [provisional operators](../concepts/operators.md#provisional-operators)
+and [provisional sources](../concepts/sources.md#provisional-sources).
+
 ## Package structure
 
 The top-level `orcapod` namespace exposes the most commonly used entry points

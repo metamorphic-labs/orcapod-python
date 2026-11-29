@@ -18,6 +18,59 @@ class RowIdentifierError(InputValidationError, ValueError):
     """
 
 
+class RepeatedDictKeyError(InputValidationError, ValueError):
+    """A stored dict holds one key more than once (ITL-907).
+
+    To Orcapod a bare list of key/value structs is a ``dict[K, V]``, and a dict holds each
+    key once. A table built outside Orcapod can hold a cell with a repeated key;
+    reading it as a Python ``dict`` would silently drop an entry. A source refuses
+    such a column when it is built, and the read of such a cell as a ``dict`` raises.
+    Two keys are repeated when the Python ``dict`` would keep only one of them
+    (``0.0`` and ``-0.0``, two nulls; two NaN keys are two keys).
+
+    Attributes:
+        key: The repeated key, as the Python value it is read as.
+        column: The column holding the dict, when the raiser knows it.
+    """
+
+    key: Any
+    column: str | None
+
+    def __init__(self, key: Any, column: str | None = None) -> None:
+        """Build the error.
+
+        Args:
+            key: The repeated key, as the Python value it is read as.
+            column: The column holding the dict, or ``None`` when not known.
+        """
+        self.key = key
+        self.column = column
+        where = "" if column is None else f"Column {column!r}: "
+        super().__init__(
+            f"{where}a stored dict holds the key {key!r} more than once. To Orcapod "
+            f"a bare list of key/value structs is a dict (dict[K, V]) and a dict holds "
+            f"each key once: read as a dict it would lose an entry. Remove the "
+            f"repeated entries before the table is given to Orcapod, or, if the "
+            f"column is meant as a list of pairs, rename the struct's fields "
+            f"(anything but exactly 'key' and 'value')."
+        )
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the key and column when sent across processes."""
+        return (type(self), (self.key, self.column), self.__dict__)
+
+    def in_column(self, column: str) -> "RepeatedDictKeyError":
+        """Return the same refusal naming the column the dict is in.
+
+        Args:
+            column: The column the caller knows the dict was read from.
+
+        Returns:
+            A new error with the same key and ``column``.
+        """
+        return type(self)(self.key, column)
+
+
 class SchemaInconsistencyError(InputValidationError):
     """Raised when a data batch has a schema that is incompatible with the expected schema.
 
@@ -608,6 +661,10 @@ class UnboundSourceError(RuntimeError):
     """
 
 
+class StaleOutputError(InputValidationError):
+    """A materialized output was produced under an earlier source-slot binding."""
+
+
 class SourceSpecMismatchError(InputValidationError, ValueError):
     """Raised for an incompatible source binding or a cycle in live inputs.
 
@@ -890,7 +947,7 @@ class OrcapodDatabaseContentWarning(UserWarning):
 
 
 class ProvisionalHashWarning(UserWarning):
-    """A feature was used whose identity is provisional.
+    """A provisional identity or feature was used.
 
     The library value types (``numpy.ndarray``, ``torch.Tensor``, pandas and polars
     ``DataFrame`` and ``Series``) are hashed and stored with formats that may still
@@ -907,8 +964,8 @@ class ProvisionalHashWarning(UserWarning):
     downstream of it, which are then computed again. The warning is issued once per
     operator per process, when the operator is constructed.
 
-    A provisional source (``orcapod.sources.PROVISIONAL_SOURCES``, ITL-1314; today
-    ``PollingSource``) has a default source id and a content hash that are not frozen
+    A provisional source (``orcapod.sources.PROVISIONAL_SOURCES``, ITL-1314)
+    has a default source id and a content hash that are not frozen
     with data context v1. The warning is issued once per source kind per process, when
     the source is constructed (also from a saved config).
 
@@ -923,6 +980,11 @@ class ProvisionalHashWarning(UserWarning):
     category=ProvisionalHashWarning)`` after importing Orcapod. Python's ``-W`` option
     and ``PYTHONWARNINGS`` cannot name this class: they are read before installed
     packages can be imported.
+
+    Warning:
+        ``tags_as_data`` may change or be removed in a later version (ITL-1020).
+        A non-empty mapping warns once per route per process. Prefer a data-tag
+        at the source, or start with data and promote it to a data-tag if needed.
     """
 
 

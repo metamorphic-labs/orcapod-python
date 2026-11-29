@@ -40,6 +40,8 @@ These exceptions and warnings report problems identifying, binding, or reading s
 
 ::: orcapod.errors.RowIdentifierError
 
+::: orcapod.errors.RepeatedDictKeyError
+
 ::: orcapod.errors.SourceTooLargeError
 
 ::: orcapod.errors.UnboundSourceError
@@ -87,6 +89,8 @@ These exceptions and warnings report problems running pipelines, processing rows
 ::: orcapod.errors.PolarsFilterWarning
 
 ::: orcapod.errors.UpstreamFailedError
+
+::: orcapod.errors.StaleOutputError
 
 ::: orcapod.errors.EmptyDataAccessError
 

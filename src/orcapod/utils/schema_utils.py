@@ -1084,6 +1084,8 @@ def _column_role(
         return "tag"
     if name in system_tag_columns or name.startswith(constants.SYSTEM_TAG_PREFIX):
         return "system-tag"
+    if name.startswith(constants.INPUT_SOURCE_PREFIX):
+        return "input source-info"
     if name.startswith(constants.SOURCE_PREFIX):
         return "source-info"
     if name == constants.CONTEXT_KEY:

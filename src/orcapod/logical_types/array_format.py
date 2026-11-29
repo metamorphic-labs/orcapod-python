@@ -34,6 +34,9 @@ NDARRAY_EXTENSION_NAME = "orcapod.numpy.ndarray"
 It is also the leading type text of the ndarray value hash.
 """
 
+NDARRAY_HASH_LABEL = "ndarray_v1"
+"""The label of the ndarray value hash built on this element digest."""
+
 NDARRAY_OPTIONS = frozenset({"byte_order", "memory_order", "struct_layout"})
 """The property names the ndarray value hash can ignore (see ``numpy_type``)."""
 

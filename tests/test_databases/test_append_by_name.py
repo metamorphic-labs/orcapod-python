@@ -39,6 +39,7 @@ from orcapod.errors import (
     InputValidationError,
     UnstorableColumnError,
 )
+from orcapod.logical_types.identifier import arrow_type_identifier
 from tests.test_databases.type_matrix import open_database
 
 PATH = ("t",)
@@ -536,9 +537,13 @@ def test_a_reordered_append_is_stored_once_across_writers(
         PATH, _race_rows(1, 10, ("rid", "a", "b")), record_id_column="rid", flush=True
     )
     snapshot = stale._snapshot_for_commit
+    winner_committed: list[bool] = []
 
     def interleave(*args: Any) -> Any:
         taken = snapshot(*args)
+        if winner_committed:
+            return taken
+        winner_committed.append(True)
         other.add_records(
             PATH,
             _race_rows(2, 20, other_order),
@@ -804,12 +809,15 @@ def test_a_refused_reordered_append_leaves_the_next_batch_committed(
         db.add_records(PATH, bad, **kwargs)
     if race:
         snapshot = db._snapshot_for_commit
+        winner_committed: list[bool] = []
 
         def interleave(*args: Any) -> Any:
             taken = snapshot(*args)
-            DeltaTableDatabase(tmp_path).add_records(
-                PATH, _abc(3), flush=True, **kwargs
-            )
+            if not winner_committed:
+                winner_committed.append(True)
+                DeltaTableDatabase(tmp_path).add_records(
+                    PATH, _abc(3), flush=True, **kwargs
+                )
             return taken
 
         with patch.object(db, "_snapshot_for_commit", side_effect=interleave):
@@ -863,8 +871,8 @@ def test_two_logical_types_over_one_storage_type_are_not_reordered(
     permuted = rows(2, two, ["text", "b", "rid", "a"])
     with pytest.raises(InputValidationError) as refused:
         second.add_records(PATH, permuted, record_id_column="rid")
-    assert "'test.itl1367.other;'" in str(refused.value)
-    assert "'test.itl1367.held;'" in str(refused.value)
+    assert repr(arrow_type_identifier(two[1]).text) in str(refused.value)
+    assert repr(arrow_type_identifier(one[1]).text) in str(refused.value)
     inner.flush()
     stored_rows = inner.get_all_records(PATH, record_id_column="rid")
     assert stored_rows is not None
@@ -934,12 +942,15 @@ def test_a_delta_table_created_again_in_another_order_takes_the_batch(
     write_deltalake(tmp_path / "t", rows(1), mode="overwrite")
     db.add_records(PATH, rows(2), record_id_column="__record_id")
     snapshot = db._snapshot_for_commit
+    winner_committed: list[bool] = []
 
     def interleave(*args: Any) -> Any:
         taken = snapshot(*args)
-        DeltaTableDatabase(tmp_path).add_records(
-            PATH, rows(3), flush=True, record_id_column="__record_id"
-        )
+        if not winner_committed:
+            winner_committed.append(True)
+            DeltaTableDatabase(tmp_path).add_records(
+                PATH, rows(3), flush=True, record_id_column="__record_id"
+            )
         return taken
 
     with patch.object(db, "_snapshot_for_commit", side_effect=interleave):

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 
 from orcapod.core.data_function_types import StoredColumn
+from orcapod.core.database_writes import track_database_write
 from orcapod.errors import (
     InputValidationError,
     OrcapodDatabaseReadError,
@@ -525,8 +526,8 @@ class ResultCache:
             output_data: The computed output data to store.
             variation_datagram: Function variation metadata as a Datagram.
             execution_datagram: Execution environment metadata as a Datagram.
-            skip_duplicates: If True, silently skip if a record with the
-                same ID already exists.
+            skip_duplicates: If True, skip a record with the same output UUID
+                already pending or stored.
             data_context_key: Key of the caller's data context, stored on the row.
 
         Raises:
@@ -534,6 +535,8 @@ class ResultCache:
                 is not a ``large_string`` (``RESULT_TOKEN_COLUMN``) or names no
                 output of ``output_data``; nothing is written. An output with no
                 token column is stored with a null token.
+            OrcapodDatabaseWriteError: If the database refuses the write, including
+                when the output UUID already exists and ``skip_duplicates=False``.
         """
         require_same_data_context(input_data.data_context_key, data_context_key)
         require_same_data_context(output_data.data_context_key, data_context_key)
@@ -585,18 +588,25 @@ class ResultCache:
         )
         data_table = with_data_context(data_table, data_context_key)
 
+        path = self._versioned_record_path
+        result_id = output_data.datagram_uuid.bytes
         try:
-            self._result_database.add_record(
-                self._versioned_record_path,
-                output_data.datagram_uuid.bytes,
-                data_table,
-                skip_duplicates=skip_duplicates,
-            )
+            with track_database_write(
+                self._result_database,
+                path,
+                function=True,
+            ):
+                self._result_database.add_record(
+                    path,
+                    result_id,
+                    data_table,
+                    skip_duplicates=skip_duplicates,
+                )
         except OrcapodDatabaseReadError:
             # The stored table could not be read: report the read failure itself.
             raise
         except Exception as exc:
-            raise OrcapodDatabaseWriteError(self._versioned_record_path) from exc
+            raise OrcapodDatabaseWriteError(path) from exc
         if self._auto_flush:
             try:
                 self._result_database.flush()

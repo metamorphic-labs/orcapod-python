@@ -285,6 +285,11 @@ output (ITL-1150). The same types are faithful as a column, inside a list, and a
 dataclass, an `orcapod.dataclass` or a pydantic model: hold such a value in a dataclass
 field, or declare the plain type (`dict[str, list[int]]`).
 
+A pod definition can declare a set of user classes stored as structs. When the first
+returned value is converted to native set storage, Orcapod 0.4.0 reports an
+`OutputTypeError` for that output. Use `list[T]` to return these values, including inside
+other types.
+
 Outputs are validated against the declared storage schema immediately, and accepted numeric
 exceptions are normalized so downstream pods, hashes and stored rows see the same value.
 Eager validation never replaces a compatible user-class object; stored reads keep their

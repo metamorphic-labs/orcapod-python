@@ -30,6 +30,13 @@ from orcapod.core.data_tags import (
     data_tag_names,
     stream_data_tags,
 )
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    bindings_changed,
+    capture_output_bindings,
+    require_current_bindings,
+    require_current_outputs,
+)
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -688,6 +695,7 @@ class _FunctionPodBase(TraceableBase):
             *streams: Input streams to handle.
         """
         # handle multiple input streams
+        require_current_outputs(*streams)
         if len(streams) == 0:
             raise ValueError("At least one input stream is required")
         elif len(streams) > 1:
@@ -964,6 +972,7 @@ class FunctionPod(_FunctionPodBase):
         version: str = "v0.0",
         pod_config: PodConfig | None = None,
         label: str | None = None,
+        data_context: str | contexts.DataContext | None = None,
         **kwargs: Any,
     ) -> "FunctionPod":
         """Construct a ``FunctionPod`` directly from a callable.
@@ -983,6 +992,7 @@ class FunctionPod(_FunctionPodBase):
             version: Version string (default ``"v0.0"``, as for every entry point).
             pod_config: Optional per-pod config.
             label: Optional display label.
+            data_context: Context for both the pod and its data function.
             **kwargs: Forwarded to ``_FunctionPodBase.__init__``.
 
         Returns:
@@ -994,12 +1004,14 @@ class FunctionPod(_FunctionPodBase):
             function_name=name or getattr(fn, "__name__", "unknown"),
             version=version,
             label=label,
+            data_context=data_context,
         )
         return cls(
             data_function=data_function,
             pod_config=pod_config,
             ctx_arg_name=ctx_arg_name,
             label=label,
+            data_context=data_context,
             **kwargs,
         )
 
@@ -1277,6 +1289,7 @@ class FunctionPodStream(StreamBase):
         # arrived is compared at the end.
         self._reset_generation = 0
         self._input_state: tuple[object, ...] | None = None
+        self._input_bindings: OutputBindings = ()
 
     @property
     def producer(self) -> PodProtocol:
@@ -1297,6 +1310,7 @@ class FunctionPodStream(StreamBase):
         return (self._input_stream,)
 
     def identity_structure(self) -> Any:
+        require_current_outputs(self._input_stream)
         return (
             self._function_pod,
             self._function_pod.argument_symmetry((self._input_stream,)),
@@ -1340,6 +1354,7 @@ class FunctionPodStream(StreamBase):
         is not a change of this stream's content, so its modified time stays.
         """
         if self._needs_iterator:
+            self._input_bindings = capture_output_bindings(self._input_stream)
             self._cached_input_iterator = enumerate(self._input_stream.iter_data())
             self._needs_iterator = False
         elif self._input_interrupted:
@@ -1360,8 +1375,9 @@ class FunctionPodStream(StreamBase):
         may mix two states of its input. A stream reading this one then sees an unknown
         time and is stale as well, however far down the chain it is.
         """
+        require_current_outputs(self._input_stream)
         own_time = self._modified_time
-        if own_time is None:
+        if own_time is None or bindings_changed(self._input_bindings):
             return None
         for upstream_time in (
             self._input_stream.last_modified,
@@ -1420,6 +1436,8 @@ class FunctionPodStream(StreamBase):
         stale when it, an upstream or its pod has no modified time or an upstream or its
         pod is newer (``StreamBase.is_stale``).
         """
+        if bindings_changed(self._input_bindings):
+            return True
         if self._input_state is None:
             return super().is_stale
         current = self._current_input_state()
@@ -1435,6 +1453,7 @@ class FunctionPodStream(StreamBase):
     def clear_cache(self) -> None:
         """Discard all in-memory cached state."""
         self._reset_generation += 1
+        self._input_bindings = ()
         self._input_state = None
         self._cached_input_iterator = None
         self._needs_iterator = True
@@ -1448,9 +1467,22 @@ class FunctionPodStream(StreamBase):
         return self.iter_data()
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        require_current_outputs(self._input_stream)
         if self.is_stale:
             self.clear_cache()
         self._ensure_iterator()
+        bindings = self._input_bindings
+        rows = self._iter_cached_and_pending()
+        if not bindings:
+            yield from rows
+            return
+        for row in rows:
+            require_current_bindings(bindings)
+            yield row
+        require_current_bindings(bindings)
+
+    def _iter_cached_and_pending(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        """Compute any pending input or read the complete cache."""
         if self._cached_input_iterator is not None:
             if _executor_supports_concurrent(self._function_pod.data_function):
                 yield from self._iter_data_concurrent()
@@ -1719,6 +1751,7 @@ class FunctionPodStream(StreamBase):
         columns: ColumnConfig | dict[str, Any] | None = None,
         all_info: bool = False,
     ) -> pa.Table:
+        require_current_outputs(self._input_stream)
         # A stale cache is cleared before any of it is used: the table and the content
         # hashes are then built from the same rows, and they are the current ones
         # (ITL-1045). ``iter_data`` clears a stale cache too, but only after the
@@ -1766,6 +1799,7 @@ class FunctionPodStream(StreamBase):
         tag order ("the rows it has", not the first ``n`` of the whole result in tag
         order). See ``StreamBase.head``.
         """
+        require_current_outputs(self._input_stream)
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         # Sorting needs every row held, not only the first n: read them all (in memory).

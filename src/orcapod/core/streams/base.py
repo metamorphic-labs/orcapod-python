@@ -24,10 +24,19 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    capture_output_bindings,
+    require_current_bindings,
+    require_current_outputs,
+)
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
 from orcapod.core.identity_chains import (
+    pipeline_argument_group,
+    structural_argument_symmetry,
     IdentityChainsMixin,
+    graph_hash,
     reading_identity_chains,
     require_builtin_operator_identity,
 )
@@ -499,6 +508,7 @@ class CompleteStreamFeed:
         """
         self._stream = stream
         self._batches: deque[pa.RecordBatch] | None = None
+        self._bindings: OutputBindings | None = None
         self._failure: BaseException | None = None
 
     async def next(self) -> pa.RecordBatch | None:
@@ -507,22 +517,28 @@ class CompleteStreamFeed:
         The stream's table is read on the first call, not when the channel is opened;
         batches with no rows are skipped.
         """
+        if self._bindings is None:
+            self._bindings = capture_output_bindings(self._stream)
+        else:
+            require_current_bindings(self._bindings)
         if self._failure is not None:
             # The stream was read once and preparing its batches failed: the same
             # error again, never a second read of the stream.
             raise self._failure
         if self._batches is None:
             try:
-                self._batches = deque(
+                batches = deque(
                     batch
                     for batch in self._row_built_table().to_batches(
                         max_chunksize=SOURCE_BATCH_ROWS
                     )
                     if batch.num_rows
                 )
+                require_current_bindings(self._bindings)
             except BaseException as failure:
                 self._failure = failure
                 raise
+            self._batches = batches
         return self._batches.popleft() if self._batches else None
 
     def _row_built_table(self) -> pa.Table:
@@ -715,6 +731,21 @@ def _rename_map(
 class StreamBase(TraceableBase, IdentityChainsMixin):
     _recording_trackers: tuple[ReferenceType[TrackerProtocol], ...] = ()
 
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Return the pipeline's identity with its current sources."""
+        return IdentityChainsMixin.content_hash(self, hasher)
+
+    def pipeline_hash(
+        self, hasher: SemanticHasherProtocol | None = None
+    ) -> ContentHash:
+        """Return the structure hash after checking for stale materialized inputs."""
+        require_current_outputs(self)
+        return super().pipeline_hash(hasher)
+
+    def _object_hash(self) -> ContentHash:
+        """Keep unbound stream declarations usable in graph sets and dictionaries."""
+        return graph_hash(self)
+
     def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
         """Remember recording provenance where a tracker supports weak references."""
         recordings: list[ReferenceType[TrackerProtocol]] = []
@@ -744,7 +775,11 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
         """Respect the producer's symmetry, or the input order with no producer."""
         producer = self.producer
-        return inputs if producer is None else producer.argument_symmetry(inputs)
+        return (
+            inputs
+            if producer is None
+            else structural_argument_symmetry(producer, inputs)
+        )
 
     def _identity_leaf(
         self, walk: IdentityWalkProtocol
@@ -781,21 +816,29 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def upstreams(self) -> tuple[StreamProtocol, ...]: ...
 
     def identity_structure(self) -> Any:
+        producer = self._identity_producer()
+        if producer is None:
+            raise NotImplementedError("StreamBase.identity_structure")
+        return producer, producer.argument_symmetry(self.upstreams)
+
+    def _identity_producer(self) -> PodProtocol | None:
+        """Return the producer when its identity is available."""
+        require_current_outputs(self)
         producer = self.producer
-        if producer is not None:
-            if reading_identity_chains():
-                from orcapod.core.operators.static_output_pod import (
-                    StaticOutputOperatorPod,
-                )
+        if producer is not None and reading_identity_chains():
+            from orcapod.core.operators.static_output_pod import (
+                StaticOutputOperatorPod,
+            )
 
-                if isinstance(producer, StaticOutputOperatorPod):
-                    require_builtin_operator_identity(producer)
-            return (producer, producer.argument_symmetry(self.upstreams))
-
-        raise NotImplementedError("StreamBase.identity_structure")
+            if isinstance(producer, StaticOutputOperatorPod):
+                require_builtin_operator_identity(producer)
+        return producer
 
     def pipeline_identity_structure(self) -> Any:
-        return self.identity_structure()
+        producer = self._identity_producer()
+        if producer is None:
+            return self.identity_structure()
+        return producer, pipeline_argument_group(producer, self.upstreams)
 
     @property
     def is_stale(self) -> bool:
@@ -1361,21 +1404,20 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         column: str,
         key: str,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         label: str | None = None,
     ) -> StreamBase:
         """Extract a value from a struct- or dict-typed data column by key.
 
-        For ``dict[K, V]`` columns the lookup is per-packet; if the key is absent
-        the packet is skipped (or an error is raised when ``fail_on_miss=True``).
+        For ``dict[K, V]`` columns the lookup is per row.
 
         Args:
             column: Name of the data column to project into.
             key: Dict key or struct field name to extract.
             out: Output column name. ``None`` (default) replaces ``column``
                 in-place; a string adds a new column alongside the original.
-            fail_on_miss: If ``True``, raise ``RuntimeError`` when the key is
-                absent in a packet instead of skipping.
+            fail_on_miss: Raise ``InputValidationError`` on a missing key (default).
+                ``False`` drops the row.
             label: Optional label for the operator node.
 
         Returns:
@@ -1390,22 +1432,20 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         column: str,
         i: int,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         label: str | None = None,
     ) -> StreamBase:
         """Extract an element from a list-typed data column by position.
 
-        Out-of-bounds access causes the packet to be skipped (or an error
-        when ``fail_on_miss=True``). Negative indices follow Python semantics
-        (``-1`` is the last element).
+        Negative indices follow Python semantics (``-1`` is the last element).
 
         Args:
             column: Name of the data column to project into.
             i: Position to extract. Negative indices follow Python semantics.
             out: Output column name. ``None`` (default) replaces ``column``
                 in-place; a string adds a new column alongside the original.
-            fail_on_miss: If ``True``, raise ``RuntimeError`` on out-of-bounds
-                instead of skipping.
+            fail_on_miss: Raise ``InputValidationError`` on an out-of-bounds index
+                (default). ``False`` drops the row.
             label: Optional label for the operator node.
 
         Returns:
@@ -1516,6 +1556,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             The input channel.
         """
+        require_current_outputs(self)
         return InputChannel(self, CompleteStreamFeed(self))
 
     async def async_iter_data(
@@ -1784,12 +1825,12 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             The table, or ``None`` when the stream cannot type it without rows.
         """
         from orcapod.core.data_tags import stream_data_tags
-        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+        from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 
         typed = typed_zero_row_table(self)
         if typed is None:
             return None
-        return ArrowTableStream(
+        return stream_from_derived_table(
             typed,
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),

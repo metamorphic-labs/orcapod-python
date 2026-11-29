@@ -56,7 +56,6 @@
   "join_pod.join.row[{\"subject\":\"s2\"}].data_hash": "arrow_v1:0000026b8369e60be10e43dd72a0be4e8d93a992f827cd6baab33909331dcdaeea8b64",
   "join_pod.pod.row[{\"subject\":\"s1\"}].data_hash": "arrow_v1:000002df3a95f3b9eddaf078096dee1388e410637a1a4ce3dd8028296b1a274c1292f2",
   "join_pod.pod.row[{\"subject\":\"s2\"}].data_hash": "arrow_v1:0000023565098d1a88ecd75dbc8ddc4900dc8304e066dc0c889114a2a41e2fe495fc30",
-  "list_tag_producerless_stream.reversed": "semantic_v1:ad76e4cf890d6cf18777dfc3e1998d322a2e7079a9f5824abe1f34f42f3265da",
   "map_data.row[{\"subject\":\"s1\"}].data_hash": "arrow_v1:0000022ad1363967c26697bb148943f0b193f748f21da43e4ba5f3763197a04bf53289",
   "map_data.row[{\"subject\":\"s2\"}].data_hash": "arrow_v1:000002a61fcaac02c3fd261c22c4fab3c89182aef1912fb4a19ae1c01af9cf69b4b6b6",
   "map_data.row[{\"subject\":\"s3\"}].data_hash": "arrow_v1:000002ef21c37efbb54c93fff65d16c5222fed1364ebf8ab9a49758b064f3edd83f3a1",
@@ -81,7 +80,5 @@
   "tag_and_data_columns.select.row[{\"subject\":\"s3\"}].data_hash": "arrow_v1:0000025f33a2f5bf3e956edfb7ca628b6871f52b7bbf788d5a3774ddffe300d7d4aff5",
   "tag_and_data_columns.select_tag_and_data.row[{\"subject\":\"s1\"}].data_hash": "arrow_v1:00000281f4d4a4e7742a2cae9d733cb30453503892bf97d5d5695d5b491df60c9af327",
   "tag_and_data_columns.select_tag_and_data.row[{\"subject\":\"s2\"}].data_hash": "arrow_v1:0000022420dc43cfa6c4d3682f044a90a1a222554a5d2fd5bc7ebf015f830d3e18869f",
-  "tag_and_data_columns.select_tag_and_data.row[{\"subject\":\"s3\"}].data_hash": "arrow_v1:000002805d579510905b591a2d3748d388531edbef8cec4da1cef5f18abe1a77b21238",
-  "tagless_producerless_stream.as_given": "semantic_v1:922e04e1f73efaa6f0ba0711627b1ae3a05d691952a252fd3daa7b769f4f4584",
-  "tagless_producerless_stream.reordered": "semantic_v1:922e04e1f73efaa6f0ba0711627b1ae3a05d691952a252fd3daa7b769f4f4584"
+  "tag_and_data_columns.select_tag_and_data.row[{\"subject\":\"s3\"}].data_hash": "arrow_v1:000002805d579510905b591a2d3748d388531edbef8cec4da1cef5f18abe1a77b21238"
 }

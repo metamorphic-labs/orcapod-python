@@ -43,7 +43,6 @@ KNOWN_LABELS = {
     "torch_tensor_v1",
     "group_v1",
     "batch_v1",
-    "slot_name_v1",
     "source_chain_v1",
     "name_chain_v1",
     "content_hash_v1",
@@ -108,7 +107,11 @@ def test_the_registry_refuses_a_semicolon_in_an_extension_name() -> None:
 
 @pytest.mark.parametrize(
     ("name", "metadata"),
-    [("orcapod.path", b'{"version":1}'), ("x.y", b""), ("a::b", b"::;")],
+    [
+        ("orcapod.path", b'{"value_hash":"stored","version":1}'),
+        ("x.y", b""),
+        ("a::b", b"::;"),
+    ],
 )
 def test_identifier_text_has_one_semicolon_and_hex_metadata(
     name: str, metadata: bytes

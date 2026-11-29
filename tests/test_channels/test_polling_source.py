@@ -11,11 +11,13 @@ import pyarrow as pa
 import pytest
 
 from orcapod.channels import Channel
+from orcapod.core.identity_chains import SOURCE_CHAIN_HASH_LABEL
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.sources.polling_source import PollingSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import CursorInvalidatedError
+from orcapod.hashing.semantic_hashing.semantic_hasher import SemanticAwarePythonHasher
 from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
 from orcapod.types import ContentHash, Cursor, PollingConfig, Schema
 
@@ -1823,6 +1825,13 @@ class TestPollingSourceTagOrder:
         )
 
 
+def _source_leaf(identity: ContentHash) -> ContentHash:
+    """Compute a leaf's chain from its legacy polling or derived identity."""
+    return SemanticAwarePythonHasher(hasher_id=SOURCE_CHAIN_HASH_LABEL).hash_object(
+        (("source", identity), [])
+    )
+
+
 @pytest.mark.parametrize("cached", [False, True])
 def test_polling_chain_reads_do_not_call_user_code(
     monkeypatch: pytest.MonkeyPatch, cached: bool
@@ -1846,22 +1855,21 @@ def test_polling_chain_reads_do_not_call_user_code(
         for method in ("identity", "schema", "poll", "fetch"):
             guard.setattr(impl, method, unexpected_callback)
         assert stream.name_chain() and stream.node_hash()
-        for accessor in (stream.source_chain, stream._chain_content_hash):
-            with pytest.raises(ValueError, match="undefined.*polling.*identity"):
-                _ = accessor()
+        with pytest.raises(ValueError, match="undefined.*polling.*identity"):
+            stream.source_chain()
 
     expected = stream.content_hash()
     with monkeypatch.context() as guard:
         for method in ("identity", "schema", "poll", "fetch"):
             guard.setattr(impl, method, unexpected_callback)
-        assert stream.source_chain() == expected
-        assert stream._chain_content_hash()
+        assert stream.source_chain() == _source_leaf(expected)
+        assert stream.content_hash()
 
 
-def test_join_name_and_node_hashes_use_warm_polling_digest(
+def test_join_name_and_node_hashes_do_not_need_polling_digest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A cold Join refuses legacy symmetry, but job binding warms the digest."""
+    """A cold Join uses only the polling stream's declared structure."""
     from orcapod import PipelineJob, SourceNode
     from orcapod.databases import InMemoryArrowDatabase
     from orcapod.operators import Join
@@ -1894,9 +1902,8 @@ def test_join_name_and_node_hashes_use_warm_polling_digest(
     with monkeypatch.context() as guard:
         for method in ("identity", "schema", "poll", "fetch"):
             guard.setattr(impl, method, unexpected_callback)
-        for accessor in (direct.name_chain, direct.node_hash):
-            with pytest.raises(ValueError, match="undefined.*polling.*identity"):
-                _ = accessor()
+        assert direct.name_chain()
+        assert direct.node_hash()
 
     job.bind(sources={"left": source})
     for method in ("identity", "schema", "poll", "fetch"):
@@ -1934,8 +1941,8 @@ def test_cached_polling_chains_reuse_warm_delegate_hash(
 
     for method in ("identity", "schema", "poll", "fetch"):
         monkeypatch.setattr(impl, method, unexpected_callback)
-    assert cached.source_chain() == expected
-    assert cached._chain_content_hash() == warm_delegate._chain_content_hash()
+    assert cached.source_chain() == _source_leaf(expected)
+    assert cached.content_hash() == warm_delegate.content_hash()
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -1971,7 +1978,7 @@ def test_derived_polling_chains_reuse_bound_source_digest(
     bound = CachedSource(polling, database) if cached else polling
     slot.bound_source = bound
     tagged = DerivedSource(bound, source_id="tagged", tags_as_data={"id": "key_copy"})
-    accessors = (slot.source_chain, slot._chain_content_hash, derived.source_chain)
+    accessors = (slot.source_chain, derived.source_chain)
 
     # Cache construction and binding can warm the source's content digest.
     # Clear both memos to exercise the cold read and then the slot-only memo.
@@ -1987,19 +1994,19 @@ def test_derived_polling_chains_reuse_bound_source_digest(
         for accessor in accessors:
             with pytest.raises(ValueError, match="undefined.*polling.*identity"):
                 _ = accessor()
-        assert tagged.source_chain() == tagged.content_hash()
-        assert tagged._chain_content_hash()
+        assert tagged.source_chain() == _source_leaf(tagged.content_hash())
+        assert tagged.content_hash()
 
-    expected_slot = slot.content_hash()
+    expected_binding = bound.content_hash()
     expected_derived = derived.content_hash()
-    assert expected_derived != before
+    assert _source_leaf(expected_derived) != before
     for method in ("identity", "schema", "poll", "fetch"):
         monkeypatch.setattr(impl, method, unexpected_callback)
-    assert slot.source_chain() == expected_slot
-    assert slot._chain_content_hash()
+    assert slot.source_chain() == _source_leaf(expected_binding)
+    assert slot.content_hash()
     assert derived.content_hash() == expected_derived
-    assert derived.source_chain() == expected_derived
-    assert derived._chain_content_hash()
+    assert derived.source_chain() == _source_leaf(expected_derived)
+    assert derived.content_hash()
 
 
 def test_polling_leaf_chains_are_available_before_schema(
@@ -2015,15 +2022,14 @@ def test_polling_leaf_chains_are_available_before_schema(
 
     expected = source.content_hash()
     monkeypatch.setattr(source, "_sync_poll_and_commit", unexpected_poll)
-    assert source.source_chain() == expected
+    assert source.source_chain() == _source_leaf(expected)
     name_chain = source.name_chain()
     node_hash = source.node_hash()
     assert isinstance(node_hash, ContentHash)
     source.label = "new label"
     assert source.name_chain() == name_chain
     assert source.node_hash() == node_hash
-    with pytest.raises(ValueError, match="requires a schema"):
-        source._chain_content_hash()
+    assert source.content_hash() == expected
 
 
 def test_polling_leaf_chains_stay_stable_when_a_batch_supplies_schema() -> None:
@@ -2040,7 +2046,7 @@ def test_polling_leaf_chains_stay_stable_when_a_batch_supplies_schema() -> None:
     assert list(source)
     assert (source.source_chain(), source.name_chain()) == before
     assert source.node_hash() != pending_hash
-    assert source._chain_content_hash()
+    assert source.content_hash()
 
 
 def test_cached_polling_source_has_node_hash_without_fetch(
@@ -2069,17 +2075,16 @@ def test_cached_polling_source_has_node_hash_without_fetch(
         assert cached.name_chain() == source.name_chain()
         pending = cached.node_hash()
         assert pending == source.node_hash()
-        with pytest.raises(ValueError, match="requires a schema"):
-            _ = cached._chain_content_hash()
+        assert cached.content_hash() == expected
     assert list(source)
     assert cached.node_hash() == source.node_hash() != pending
-    assert cached._chain_content_hash() == source._chain_content_hash()
+    assert cached.content_hash() == source.content_hash()
 
 
-def test_batch_identities_do_not_fetch_pending_schema(
+def test_batch_name_and_node_identity_do_not_fetch_pending_schema(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A downstream identity cannot infer a schema by polling its input."""
+    """Standalone name and node identity do not fetch a pending schema."""
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.operators import Batch
 
@@ -2100,9 +2105,36 @@ def test_batch_identities_do_not_fetch_pending_schema(
     _ = source.content_hash()
     with monkeypatch.context() as guard:
         guard.setattr(source, "_sync_poll_and_commit", unexpected_fetch)
-        for accessor in (result.node_hash, result._chain_content_hash):
-            with pytest.raises(ValueError, match="undefined.*requires a schema"):
-                _ = accessor()
+        with pytest.raises(ValueError, match="undefined.*requires a schema"):
+            _ = result.node_hash()
     assert list(source)
     assert result.name_chain() == name
-    assert result.node_hash() and result._chain_content_hash()
+    assert result.node_hash() and result.content_hash()
+
+
+@pytest.mark.parametrize("warm_address", [False, True])
+def test_cold_polling_batch_can_compute_content_hash_and_capture(
+    warm_address: bool,
+) -> None:
+    """Live Batch identity can resolve the schema from the first batch."""
+    from orcapod import PipelineJob
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.operators import Batch
+
+    def pending() -> PollingSource[Any]:
+        return PollingSource(
+            FakeDynamicSource(batches=[_batch(1, 10)]),
+            tag_columns="id",
+            source_id="pending",
+            record_id_columns="id",
+        )
+
+    source = pending()
+    if warm_address:
+        source.content_hash()
+    assert Batch(2)(source).content_hash()
+
+    job = PipelineJob(name="cold_batch", database=InMemoryArrowDatabase())
+    with job:
+        Batch(2)(pending(), label="batched")
+    assert tuple(job.nodes) == ("pending", "batched")

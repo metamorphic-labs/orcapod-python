@@ -45,6 +45,16 @@ can return. For example, a returned object with `None` in an `int` field raises
 values deliberately. Pydantic's own validation still applies whenever it
 constructs a model.
 
+Orcapod 0.4.0 accepts annotations such as `set[T]` for user classes stored as Arrow
+structs. The error occurs when Orcapod first converts a Python set to native set storage.
+This applies to ordinary dataclasses, `op.dataclass` classes and pydantic models,
+including sets nested in another type. Use `list[T]` and supply the items in the order
+you want stored. Existing Arrow data can still be read. ITL-1691 tracks canonical
+ordering for these sets. A registered logical type for the entire set defines its own
+storage. A custom source's `from_config` follows the same rule when it
+builds a source from fresh Python rows. If that conversion fails during a saved-job load,
+the job logs a warning and leaves the source unbound.
+
 ## `op.dataclass` in a notebook
 
 `op.dataclass` is used like `dataclasses.dataclass` and returns a real dataclass. Define
@@ -163,7 +173,11 @@ hashing always cover all stored fields, so that every class of a type compares a
 field with `field(compare=False)` or `field(hash=...)` is refused with `TypeError`.
 
 You can see a type on any column that holds it. The part before `@` is the name; the
-rest is a hash of the name, the kind and the fields:
+rest is a hash of the name, the kind and the fields. The extension metadata carries
+that identity record and a top-level `value_hash` of `stored`. Orcapod hashes a user
+class column as its stored struct. Registering a column value handler for that identifier
+raises `ValueHashMismatchError` when the column is hashed. A logical type used as a field
+contributes its whole identifier to the class's identity record.
 
 ```python
 source = DictSource(data=[{"k": "a", "p": LabelledPoint(1.0, 2.0)}], tag_columns=["k"])

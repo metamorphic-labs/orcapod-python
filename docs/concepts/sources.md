@@ -101,6 +101,25 @@ original bindings are restored. InconsistentSourceError names the changed
 slots. Restore the original bindings or build a new job. A job can compile
 and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
 
+An output stream returned by a run uses the slot bindings that were in effect when
+its rows were produced. Binding any slot that feeds it makes that output stale,
+even if you bind A to B and then back to A, or never hashed the output before
+rebinding. A stale output raises `StaleOutputError` when you read its rows, request
+its identity, or call `head()`. The notebook preview shows the error message.
+Read the node again to get an output for the current binding.
+
+Standalone lazy operators and function pods over a job node discard their
+cached rows after a contributing slot is rebound. The next read uses the
+node's current rows. Run the job again to produce rows for the new binding.
+
+A source created with `node.as_source()` reads the stored results for the
+origin's current binding, including when wrapped in a `CachedSource`. The
+rebind makes any job that uses this source stale so it recomputes on the next
+run. If the origin has no stored results for its current binding, the source
+returns an empty table with the origin's columns. A cache whose path was
+used for an earlier binding reads the origin directly when that path would
+otherwise mix bindings.
+
 As a stopgap pending ITL-1559, a job refuses bindable source slots
 (`SourceJobNode`) from another job or created standalone, including through a
 stream built from one. Pass the source itself, or use `node.as_source()` to read
@@ -226,6 +245,50 @@ For example, `pa.large_list(pa.field("item", pa.int64(), nullable=False))` decla
 required items. That field has a different Arrow schema identity from the default
 nullable item. Use matching nested flags when joining sources or binding a slot.
 
+The inner field's `nullable` flag is part of a list column's type. Orcapod preserves the
+inner field's name and metadata in the source's Arrow schema. When hashing the schema,
+Orcapod ignores the item name and ordinary metadata. An Arrow extension identifier
+contributes to the schema hash. If a plain storage field carries that identifier only in
+`ARROW:extension:*` metadata, the source refuses it, including on a list item.
+
+Streaming joins compare the types of incoming user columns without considering list item
+names or metadata. They check source-info columns more strictly. When validating a
+materialized operator result against its declared schema before caching it, Orcapod also
+checks the item names and metadata of the fields it validates.
+
+This example compares pipeline hashes for ordinary list item changes and shows what happens
+when a stored logical type reaches the source.
+
+```python
+import pyarrow as pa
+
+from orcapod.errors import InputValidationError
+from orcapod.sources import ArrowTableSource
+
+
+def list_source(field_name="item", *, nullable=True, metadata=None):
+    item = pa.field(field_name, pa.binary(16), nullable=nullable, metadata=metadata)
+    values = pa.array([[bytes(16)]], type=pa.large_list(item))
+    return ArrowTableSource(pa.table({"values": values}))
+
+
+original = list_source().pipeline_hash()
+print("Renamed item:", original == list_source("element").pipeline_hash())
+# Renamed item: True
+with_note = list_source(metadata={"note": "example"}).pipeline_hash()
+print("Ordinary metadata:", original == with_note)
+# Ordinary metadata: True
+print("Required item:", original == list_source(nullable=False).pipeline_hash())
+# Required item: False
+
+uuid_metadata = {"ARROW:extension:name": "arrow.uuid", "ARROW:extension:metadata": ""}
+try:
+    list_source(metadata=uuid_metadata)
+except InputValidationError as exc:
+    print(exc)
+# Source column(s) 'values'.'item' ('arrow.uuid' (b'')) carry logical types in stored form. Pass each column as its logical Arrow extension type, or drop the annotation if the column is meant as plain data.
+```
+
 When `DictSource` or `ListSource` builds a source from Python values, it checks the
 first row for a Python `float` in a top-level column declared `numpy.float32` or
 `numpy.float32 | None` in the Python schema. If it finds one, Orcapod issues a
@@ -327,6 +390,62 @@ column and preserves its value. For batches mixing model or dataclass classes, a
 value-loss error identifies the affected column. Use a common type that can represent
 all values in that column exactly. Mapping rows use Polars' type inference, which
 can round values when a column mixes integers and floats.
+
+### A bare list of key/value structs is a dict
+
+A `dict[K, V]` column is stored as a list of structs with the two fields `key` and `value`,
+and Orcapod reads a bare Arrow list of that shape (a list, large list or fixed-size list of
+`struct<key, value>`, the fields in either order) as a `dict[K, V]`. Native lists and
+sets of dataclasses follow their element's declared type, including classes with fields
+named `key` and `value`. A dict holds each key once. An Arrow table built
+outside Orcapod can hold a cell with one key twice; read as a Python `dict` it would lose an
+entry. A source refuses such a column before presenting its rows, with
+`RepeatedDictKeyError` (an `InputValidationError`) naming the column and key. It checks
+dicts nested in lists, sets, dict values, structs and user-class fields. Polling and SpiralDB sources
+check each batch. Cached and derived sources also check the stored rows they present.
+
+Two keys are repeated when a Python `dict` would keep one of them. For example, `0.0`
+and `-0.0` are one key, two `date64` values of the same day read as one `date`, and
+two NaN keys stay distinct. A raw `ArrowTableStream` retains the original rows in
+`as_table()`. Reading a repeated key as a `dict` with `as_dict()` or a function pod raises
+the same error. Remove the repeated entries first, or, if the column is meant as a list of
+pairs, give the struct's fields other names.
+
+```python
+import pyarrow as pa
+
+from orcapod.errors import RepeatedDictKeyError
+from orcapod.sources import ArrowTableSource
+
+counts_type = pa.large_list(
+    pa.struct([("key", pa.large_string()), ("value", pa.int64())])
+)
+counts = pa.table(
+    {
+        "session": ["s1", "s2"],
+        "counts": pa.array(
+            [
+                [{"key": "left", "value": 3}, {"key": "right", "value": 5}],
+                [{"key": "left", "value": 1}, {"key": "left", "value": 4}],
+            ],
+            counts_type,
+        ),
+    }
+)
+try:
+    ArrowTableSource(counts, tag_columns=["session"], tag_only_columns=True)
+except RepeatedDictKeyError as exc:
+    print(exc.column, exc.key)
+# counts left
+
+source = ArrowTableSource(
+    counts.slice(0, 1), tag_columns=["session"], tag_only_columns=True
+)
+print(source.output_schema()[1])
+# Schema({'counts': dict[str, int] | None})
+print([data.as_dict() for _, data in source.iter_data()])
+# [{'counts': {'left': 3, 'right': 5}}]
+```
 
 ### A CSV file's types: `schema=`
 
@@ -818,6 +937,11 @@ columns, copied as each batch is read (so the source still reads no rows when bu
 name; you name the copy, which comes after the table's data columns, with the key column's
 type, never null:
 
+!!! warning "Provisional"
+    `tags_as_data` may change or be removed in a later version. When in doubt, start
+    with a data-tag at the source, or start with data and promote it to a data-tag
+    if needed. How to promote a plain tag to a data-tag is still being designed.
+
 <!-- docs-test: skip -->
 ```python
 spikes = SpiralDBTableSource(
@@ -920,7 +1044,8 @@ reads it through its data role, under the same name (see
 never receives it. When a plain tag's value is also needed as data (a session's start time
 identifies the session, and it is also what you subtract to get an elapsed time), or you want
 the value as a data column under another name, pass `tags_as_data` to get a source that keeps
-the tag and also offers its value as a data column under a name you choose:
+the tag and also offers its value as a data column under a name you choose.
+See the [provisional status of `tags_as_data`](#provisional-sources).
 
 ```python
 from datetime import datetime, timezone
@@ -1033,6 +1158,18 @@ Building one, directly, through `node.as_source()` on a function or operator nod
 saved config or by loading a saved job, issues `orcapod.errors.ProvisionalHashWarning` once
 per source kind per process; filter its class to silence it, as for
 [provisional operators](operators.md#provisional-operators).
+
+!!! warning "Provisional"
+    `tags_as_data` may change or be removed in a later version. When in doubt, start
+    with a data-tag at the source, or start with data and promote it to a data-tag
+    if needed. How to promote a plain tag to a data-tag is still being designed.
+
+    A non-empty mapping warns on first use per process for each of
+    `DerivedSource`, `node.as_source()` (shared by function and operator nodes),
+    and `SpiralDBTableSource`. Loading a job with such a mapping also warns for
+    that route, even if the source stays unbound. Saved node-backed sources use
+    the `node.as_source()` route. The warning about `DerivedSource` identity is
+    still issued separately.
 
 ## What a source does at a run
 

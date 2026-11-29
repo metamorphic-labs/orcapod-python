@@ -6,6 +6,7 @@ import contextlib
 import enum
 import logging
 import sys
+import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -13,6 +14,8 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
+from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
+from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -21,13 +24,15 @@ from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
-from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
+from orcapod.databases._pending_commits import observe_queue
+from orcapod.databases.utils import as_table_committing
 from orcapod.errors import (
     InconsistentSourceError,
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
+    UnboundSourceError,
 )
 from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import OrcaDAG
@@ -60,17 +65,23 @@ from orcapod.pipeline.source_consistency import (
     require_live_source_bindings,
 )
 from orcapod.protocols import core_protocols as cp
-from orcapod.databases.utils import as_table_committing
+from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.types import NodeConfig
-from orcapod.utils.database_errors import database_write_path, flush_best_effort
+from orcapod.utils.database_errors import (
+    commit_best_effort,
+    database_write_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
     from types import FrameType
 
-    from orcapod.core.nodes.source_node import _DeclaredForm  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
-
+    from orcapod.core.database_writes import LogTable, WriteDatabase
+    from orcapod.core.nodes.source_node import (
+        _DeclaredForm,  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
+    )
+    from orcapod.databases._pending_commits import PendingCommits
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import Pipeline
@@ -80,9 +91,36 @@ if TYPE_CHECKING:
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+    from orcapod.protocols.hashing_protocols import IdentityChainProtocol
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 logger = logging.getLogger(__name__)
+
+
+def _backend(database: WriteDatabase) -> WriteDatabase:
+    """Unwrap library views that forward operations to a backend."""
+    while isinstance(database, orcapod.databases.ExtensionAwareDatabase):
+        database = database._db  # pyright: ignore[reportPrivateUsage]
+    return database
+
+
+def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
+    """Recognize stores whose durable rows we can distinguish from pending ones."""
+    return isinstance(
+        _backend(database),
+        (
+            orcapod.databases.DeltaTableDatabase,
+            orcapod.databases.InMemoryArrowDatabase,
+            orcapod.databases.ConnectorArrowDatabase,
+        ),
+    )
+
+
+def _shared_queue(database: WriteDatabase) -> PendingCommits | None:
+    """Identify an owned view's queue through its forwarded path property."""
+    with observe_queue() as queues:
+        _ = database.base_path
+    return queues[0] if len(queues) == 1 else None
 
 
 class _Unchanged(enum.Enum):
@@ -112,6 +150,7 @@ class _PreparedRun:
         pipeline_uri: ``<job name>@<snapshot hash>``, passed to the observer.
         pipeline_db: The job's view of the database.
         result_db: The job's function-result view of the database.
+        writes: The additional databases written by the job's nodes.
         plan: What the run runs and holds (``plan_run``, ITL-1095).
         unchecked_sources: The sources the start-of-run check could not check
             (``check_sources``, ITL-1102).
@@ -124,6 +163,15 @@ class _PreparedRun:
     result_db: "ArrowDatabaseProtocol"
     plan: "RunPlan"
     unchecked_sources: tuple[str, ...]
+    writes: DatabaseWrites
+
+
+@dataclass(frozen=True)
+class _AttachmentRetry:
+    """A failed whole flush, with any pending logs that could make it redundant."""
+
+    database: ArrowDatabaseProtocol
+    logs: dict[LogTable, set[bytes]]
 
 
 def _with_counter(
@@ -234,6 +282,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         super().__init__(name=name, tracker_manager=tracker_manager)
         self._database = database
         self._result_database: "ArrowDatabaseProtocol | None" = result_database
+        self._node_database_views: "tuple[ArrowDatabaseProtocol, ...]" = ()
+        self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
         # that saved configuration. Its function nodes get no database rather than the
@@ -279,6 +329,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         )
         if exc_type is None and self._auto_compile:
             self.compile()
+
+    def _input_graph_key(self, upstream: cp.StreamProtocol) -> str:
+        """Reuse an active slot's recorded key when capturing from that slot."""
+        if isinstance(upstream, SourceJobNode):
+            for key, slot in self._persistent_node_map.items():
+                if slot is upstream:
+                    return key
+        return super()._input_graph_key(upstream)
 
     def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
         """Require original bindings and refuse captures that can detach a slot."""
@@ -859,6 +917,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node.attach_databases(
                     pipeline_database=pipeline_db,
                 )
+        self._node_database_views = (pipeline_db, result_db)
 
     # ------------------------------------------------------------------
     # _iter_function_job_nodes() / apply_node_config()
@@ -931,6 +990,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If this job has not been compiled.
         """
         import networkx as _nx
+
         from orcapod.core.nodes.function_node import FunctionNode
         from orcapod.core.nodes.operator_node import OperatorNode
         from orcapod.pipeline.graph import Pipeline
@@ -956,7 +1016,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             id(job_node): bp_hash for bp_hash, job_node in persistent.items()
         }
 
-        node_map: dict[str, object] = {}
+        node_map: dict[str, IdentityChainProtocol] = {}
 
         for node_hash, job_node in persistent.items():
             if isinstance(job_node, SourceJobNode):
@@ -1004,13 +1064,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             else:
                 node_map[node_hash] = job_node.as_node()
 
-        # Translate old (concrete) hash keys → new (schema-based) node content hashes.
-        # Blueprint nodes use schema-based content_hash() (SourceNode is schema-only,
-        # so FunctionNode/OperatorNode upstreaming SourceNodes are also schema-based).
+        # Remap captured keys to the corresponding blueprint declarations' hashes.
         old_to_new: dict[str, str] = {
-            h: bp_node.content_hash().to_string() for h, bp_node in node_map.items()
+            h: graph_hash(bp_node).to_string() for h, bp_node in node_map.items()
         }
-        # Re-key node_map with schema-based hashes.
+        # Re-key node_map with declaration hashes.
         new_node_map: dict[str, object] = {
             new_h: node_map[h] for h, new_h in old_to_new.items()
         }
@@ -1416,7 +1474,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             OrcapodDatabaseError: If writes still pending from before the run cannot be committed.
         """
         import hashlib
-        import uuid
 
         if (
             isinstance(commit_every_rows, bool)
@@ -1609,6 +1666,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         warn_restricted_aggregation(exec_dag)
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = plan_run(exec_dag, load_only=load_only)
+        writes = DatabaseWrites(
+            (pipeline_db, result_db, *self._node_database_views, self._database)
+            if plan.to_run and not load_only
+            else (),
+            shared_queue=_shared_queue,
+            supports_enrollment=_supports_attachment_enrollment,
+            retry_log_queues={
+                queue
+                for queue, retry in self._retry_attachment_flushes.items()
+                if retry.logs
+            },
+        )
         # A database that commits a table by itself at batch_size: commit what it already
         # holds pending (writes made without a flush, or a failed run's batches) before
         # this run writes. Those rows would otherwise count towards a table's
@@ -1625,7 +1694,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
             for pending_db in pending_dbs:
                 try:
-                    pending_db.flush()
+                    self._flush_owned(pending_db, writes)
                 except OrcapodDatabaseError as exc:
                     exc.add_note(_PENDING_BEFORE_RUN_NOTE)
                     raise
@@ -1644,6 +1713,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             result_db=result_db,
             plan=plan,
             unchecked_sources=unchecked,
+            writes=writes,
         )
 
     @contextlib.contextmanager
@@ -1668,7 +1738,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             load_only: As for ``run``.
         """
         try:
-            with contextlib.ExitStack() as batched:
+            with (
+                collect_database_writes(prepared.writes),
+                contextlib.ExitStack() as batched,
+            ):
                 # Function nodes commit every commit_every_rows rows (ITL-919).
                 for node in plan.to_run:
                     if isinstance(node, FunctionJobNode):
@@ -1680,9 +1753,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             # Retry remaining writes. Function records with failed results have
             # been withdrawn, and pending results still gate their dependent records.
             # A cancelled or interrupted run clears its nodes without flushing here.
-            if isinstance(run_error, Exception) and not load_only:
-                flush_best_effort(
-                    run_error,
+            best_effort = isinstance(run_error, Exception) and not load_only
+            if best_effort:
+                owned = (
                     prepared.pipeline_db,
                     prepared.result_db,
                     # Records a separate result database's flush released (ITL-1408).
@@ -1692,8 +1765,107 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         else ()
                     ),
                 )
-            clear_run_rows(plan.to_run)
+                try:
+                    for database in owned:
+                        commit_best_effort(
+                            run_error,
+                            lambda: self._flush_owned(database, prepared.writes),
+                        )
+                except BaseException:
+                    self._retain_run_attachments(prepared.writes)
+                    raise
+            elif not load_only:
+                self._retain_run_attachments(prepared.writes)
+            # Once the owned sequence returns, clear the failed run even if an
+            # attachment interrupts cleanup. Keep the attachments it prevented
+            # us from attempting, in addition to the one that interrupted us.
+            additional: dict[int, ArrowDatabaseProtocol] = {}
+            try:
+                if best_effort:
+                    additional = self._additional_flushes(prepared)
+                    for queue in tuple(additional):
+                        database = additional.pop(queue)
+                        commit_best_effort(
+                            run_error,
+                            lambda: self._flush_attachment(
+                                queue, database, prepared.writes
+                            ),
+                        )
+            finally:
+                clear_run_rows(plan.to_run)
+                for queue, attachment in additional.items():
+                    self._retain_attachment_flush(queue, attachment, prepared.writes)
             raise
+
+    def _retain_run_attachments(self, writes: DatabaseWrites) -> None:
+        """Retain new attachment writes when cleanup cannot attempt their flush."""
+        for queue, database in writes.databases().items():
+            self._retain_attachment_flush(
+                queue, cast("ArrowDatabaseProtocol", database), writes
+            )
+
+    def _additional_flushes(
+        self, prepared: _PreparedRun
+    ) -> "dict[int, ArrowDatabaseProtocol]":
+        """Include unfinished attachment flushes outside the current owned sequence."""
+        # Job nodes supply the full database protocol at all the tracked write sites.
+        current = cast("dict[int, ArrowDatabaseProtocol]", prepared.writes.databases())
+        function = cast(
+            "dict[int, ArrowDatabaseProtocol]", prepared.writes.function_databases()
+        )
+        retries: dict[int, ArrowDatabaseProtocol] = {}
+        for queue, retry in list(self._retry_attachment_flushes.items()):
+            if queue not in current and prepared.writes.replayed_durable_logs(
+                queue, retry.logs
+            ):
+                # A second handle already published the logs. A duplicate-only
+                # replay leaves this attachment's other pending writes alone.
+                del self._retry_attachment_flushes[queue]
+            else:
+                retries[queue] = retry.database
+        for queue, database in function.items():
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(database, {})
+        return {
+            queue: database
+            for queue, database in (retries | current).items()
+            if not prepared.writes.covers(queue)
+        }
+
+    def _flush_owned(
+        self, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Use the existing owned flush and retire any retry it now covers."""
+        database.flush()
+        _ = self._retry_attachment_flushes.pop(writes.queue_id(database), None)
+
+    def _flush_attachment(
+        self, queue: int, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Keep a failed whole flush eligible across source or database bindings."""
+        try:
+            database.flush()
+        except BaseException:
+            self._retain_attachment_flush(queue, database, writes)
+            raise
+        _ = self._retry_attachment_flushes.pop(queue, None)
+
+    def _retain_attachment_flush(
+        self, queue: int, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Remember an attachment that the run could not finish flushing."""
+        previous = self._retry_attachment_flushes.get(queue)
+        if previous is not None and not previous.logs:
+            return
+        logs = writes.logs_to_replay(queue)
+        if previous is None:
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(
+                database, logs or {}
+            )
+        elif logs is not None:
+            if logs:
+                for path, ids in previous.logs.items():
+                    logs.setdefault(path, set()).update(ids)
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(database, logs)
 
     def _finish_run(
         self,
@@ -1738,6 +1910,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             + "have been stored."
         )
         database = pipeline_db
+        additional: dict[int, ArrowDatabaseProtocol] = {}
         try:
             if not load_only and plan.to_run:
                 # A load-only run writes nothing and commits nothing, and a run that
@@ -1745,32 +1918,35 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Pending results gate the pipeline records that name them (ITL-1412),
                 # across databases too, so no order of these flushes publishes a record
                 # before its result.
-                database.flush()
+                additional = self._additional_flushes(prepared)
+                self._flush_owned(database, prepared.writes)
                 database = result_db
-                database.flush()
+                self._flush_owned(database, prepared.writes)
                 if self._result_database is not None:
                     # A separate result database (ITL-1408): records the result flush
                     # just released are still queued in the pipeline database.
                     database = pipeline_db
-                    database.flush()
-        except OrcapodDatabaseReadError as exc:
-            # A stored table could not be read: report the read failure itself.
-            exc.add_note(pending_note)
-            # A run whose commit failed did not complete: no node holds its rows.
+                    self._flush_owned(database, prepared.writes)
+                # Node writes can target their own database objects (ITL-1383).
+                for queue in tuple(additional):
+                    database = additional.pop(queue)
+                    self._flush_attachment(queue, database, prepared.writes)
+        except BaseException as exc:
+            for queue, attachment in additional.items():
+                self._retain_attachment_flush(queue, attachment, prepared.writes)
             clear_run_rows(plan.to_run)
-            raise
-        except Exception as exc:
+            if not isinstance(exc, Exception):
+                # Propagate an interruption with the unfinished flushes retained.
+                raise
+            if isinstance(exc, OrcapodDatabaseReadError):
+                # A stored table could not be read: report the read failure itself.
+                exc.add_note(pending_note)
+                raise
             flush_error = OrcapodDatabaseWriteError(
                 database_write_path(database), flush=True
             )
             flush_error.add_note(pending_note)
-            clear_run_rows(plan.to_run)
             raise flush_error from exc
-        except BaseException:
-            # An interruption (KeyboardInterrupt, cancellation) leaves the commit's
-            # outcome unknown: no node holds the run's rows. Re-raised unchanged.
-            clear_run_rows(plan.to_run)
-            raise
 
         # Mutate self in place.
         self._has_run = True
@@ -1823,7 +1999,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         from orcapod.pipeline.serialization import (
             PIPELINE_JOB_FORMAT_VERSION,
+            database_config_for_resave,
             saved_source_identifiers,
+            source_config_for_resave,
         )
 
         # Allow save when either compile() was called or _compiled_pipeline is
@@ -1874,21 +2052,26 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             }
             for name, config in self._unresolved_sources.items():
                 if live_identities.isdisjoint(saved_source_identifiers(config)):
-                    sources_block[name] = config
+                    sources_block[name] = source_config_for_resave(
+                        config, block=f"bindings.sources[{name!r}]"
+                    )
             sources_block = dict(sorted(sources_block.items()))
 
-        # Database config (best-effort). A loaded job's database that could not be
-        # rebuilt is written back as it was saved (ITL-1391).
-        database_block = self._unresolved_database
+        # Keep unresolved bindings, applying the same storage policies at save time.
+        database_block = None
         if self._database is not None and hasattr(self._database, "to_config"):
             database_block = self._database.to_config()
-        # A separate result database (ITL-1408), saved by the same rule; ``None`` when
-        # the results are in the job's own database (``<name>/_result``).
-        # A loaded job's binding that was not available is written back as it was, so
-        # the next load refuses it again rather than reading ``_result``.
-        result_database_block = self._unresolved_result_database
+        elif self._unresolved_database is not None:
+            database_block = database_config_for_resave(
+                self._unresolved_database, block="bindings.database"
+            )
+        result_database_block = None
         if self._result_database is not None:
             result_database_block = self._result_database.to_config()
+        elif self._unresolved_result_database is not None:
+            result_database_block = database_config_for_resave(
+                self._unresolved_result_database, block="bindings.result_database"
+            )
 
         output: dict[str, Any] = {
             "orcapod_pipeline_job_version": PIPELINE_JOB_FORMAT_VERSION,
@@ -1928,29 +2111,25 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # content).  Saving these ensures that PipelineJob.load() can reconstruct
         # stubs whose content_hash() matches the _node_content_hash column in the
         # DB — required for _filter_by_content_hash() in get_all_records().
-        node_job_content_hashes: dict[str, str] = {}
+        node_job_content_hashes: dict[str, str | None] = {}
         # Advisory only (ITL-1043): how many rows the database holds under each node's
         # run key, written only when certain (the last run finished and committed, or
         # a loaded node's own record). A loaded node compares it with its database and
         # warns on a difference; the database stays the source of truth.
         expected_rows: dict[str, int] = {}
         for node in (self._persistent_node_map or {}).values():
-            if isinstance(node, (FunctionJobNode, OperatorJobNode)):
-                count = node._expected_row_count_to_save(self._last_run_finished)
-                if count is not None:
-                    expected_rows[node.label] = count
-            if isinstance(node, FunctionJobNode):
-                node_job_content_hashes[node.label] = node.content_hash().to_string()
-            elif isinstance(node, OperatorJobNode):
-                # An operator node's stored rows carry its run's content hash too
-                # (ITL-1043); a loaded node has the one its file records.
-                node_job_content_hashes[node.label] = (
-                    node._run_content_hash().to_string()
-                )
-            elif isinstance(node, SideEffectJobNode):
-                # Its descriptor holds the blueprint's hash; a loaded side-effect node
-                # takes the job's from here, as a function node does (ITL-1094).
-                node_job_content_hashes[node.label] = node.content_hash().to_string()
+            if isinstance(node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode)):
+                try:
+                    node_job_content_hashes[node.label] = (
+                        node.content_hash().to_string()
+                    )
+                except UnboundSourceError:
+                    node_job_content_hashes[node.label] = None
+                    continue
+                if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+                    count = node._expected_row_count_to_save(self._last_run_finished)
+                    if count is not None:
+                        expected_rows[node.label] = count
 
         return {
             "run_id": self._run_id,
@@ -2042,6 +2221,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_connector_kind,
             saved_database_kind,
             saved_source_kind,
+            warn_saved_tags_as_data,
         )
 
         path = _Path(path)
@@ -2124,8 +2304,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
             failure: Exception | None = None
+            source: cp.StreamProtocol | None = None
             try:
-                # Slots written with the same complete config share one rebuild.
+                # Slots with equal saved configs share a rebuild. Storage credentials
+                # are outside source identity: two live objects that differ only in
+                # credentials already need distinct source IDs to be saved together.
                 config_key = _json.dumps(src_config, sort_keys=True)
                 if config_key not in sources_by_config:
                     # Reconstruction can pass the config to a custom source factory.
@@ -2134,9 +2317,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         deepcopy(src_config)
                     )
                 source = sources_by_config[config_key]
+            except Warning:
+                # A warning treated as an error propagates (ITL-1331).
+                raise
             except Exception as exc:
                 failure = exc
-            else:
+            # A failed rebuild can leave a source or a nested source unbound.
+            # Check what the saved config uses regardless of what was rebuilt.
+            warn_saved_tags_as_data(src_config)
+            if failure is None:
                 if source is None:
                     unresolved_sources[spec_name] = src_config
                     continue
@@ -2167,9 +2356,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     spec_name,
                 )
             elif isinstance(failure, Warning):
-                # A warning turned into an error (a ProvisionalHashWarning under an
-                # error filter) is the caller's request: it propagates, never read as a
-                # source that could not be rebuilt (ITL-1331).
                 raise failure
             elif failure is not None:
                 logger.warning(
@@ -2307,7 +2493,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # content_hash() matches the _node_content_hash column in the DB.
         run_block = data.get("run", {})
         job._saved_run = run_block
-        node_job_content_hashes: dict[str, str] = run_block.get(
+        node_job_content_hashes: dict[str, str | None] = run_block.get(
             "node_job_content_hashes", {}
         )
         # Every function, operator and side-effect node records its run's content hash
@@ -2315,13 +2501,30 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # file cannot give it. A file without one is malformed and refused, never
         # loaded with a guessed hash (developer, 2026-11-21: no backward compatibility
         # for saved files).
-        # An entry that is not a hash text (null, a number) is no record either
-        # (CodeRabbit on PR 454).
+        # A branch recorded as unbound has an explicit null in place of a hash.
+        from networkx import descendants
+
+        unbound_slots = set(run_block.get("unbound_sources", ()))
+        unbound_nodes = {
+            pipeline._persistent_node_map[downstream].label
+            for key, slot in pipeline._persistent_node_map.items()
+            if isinstance(slot, SourceNodeBase) and slot.name in unbound_slots
+            for downstream in descendants(pipeline._hash_graph, key)
+        }
         unrecorded = sorted(
             bp_node.label
             for bp_node in pipeline._persistent_node_map.values()
             if isinstance(bp_node, (_FunctionNode, _OperatorNode, SideEffectNode))
-            and not isinstance(node_job_content_hashes.get(bp_node.label), str)
+            and (
+                bp_node.label not in node_job_content_hashes
+                or (
+                    not isinstance(node_job_content_hashes[bp_node.label], str)
+                    and (
+                        bp_node.label not in unbound_nodes
+                        or node_job_content_hashes[bp_node.label] is not None
+                    )
+                )
+            )
         )
         if unrecorded:
             raise ValueError(
