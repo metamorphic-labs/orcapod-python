@@ -237,7 +237,7 @@ class TestLoadConfig:
         from orcapod.config import DEFAULT_CONFIG, load_config
 
         project_cfg = tmp_path / "orcapod_config.toml"
-        project_cfg.write_text('[datetime]\ntimezone_policy = "coerce_utc"\n')
+        _ = project_cfg.write_text('[datetime]\ntimezone_policy = "coerce_utc"\n')
         cfg = load_config(project_cfg, tmp_path / "missing.toml")
         assert cfg == DEFAULT_CONFIG
         assert f"Unknown config section 'datetime' in {project_cfg}" in caplog.text
