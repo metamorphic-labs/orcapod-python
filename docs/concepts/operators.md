@@ -107,7 +107,7 @@ When inputs have the same pipeline hash, Join sorts their system-tag bundles by
 source and record IDs and moves each bundle together. Each shared custom system
 tag must have the same Arrow type across those inputs, after normalizing layouts
 such as `string` to `large_string`. Join raises `InputValidationError` if their
-types differ. A tag that some inputs omit becomes nullable at every tied position.
+types differ (a refusal for now; ITL-1690 revisits it). A tag that some inputs omit becomes nullable at every tied position.
 
 A job or pipeline cannot yet hold two Joins that differ only in how many times an
 input is repeated, such as `Join()(a, b)` and `Join()(a, b, b)`: capturing the
