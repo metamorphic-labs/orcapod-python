@@ -924,7 +924,8 @@ def test_a_cached_source_refuses_a_stored_row_with_a_repeated_key() -> None:
 
 def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> None:
     stream = ArrowTableStream(_one_row(["dup", "dup"]), tag_columns=["a", "b"])
-    database = InMemoryArrowDatabase()
+    tables: dict[str, pa.Table] = {}
+    database = InMemoryArrowDatabase(_shared_tables=tables)
     node = OperatorJobNode(
         operator=SelectDataColumns(["d"]),
         input_streams=[stream],
@@ -941,17 +942,12 @@ def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> No
     with pytest.raises(RepeatedDictKeyError):
         list(derived.iter_data())
 
-    # Correct the logged record. The same source should retry the read.
-    (path,) = database.list_table_paths()
-    stored = database.get_all_records(path, record_id_column=node.HASH_COLUMN_NAME)
-    assert stored is not None
-    corrected = stored.set_column(
+    # Repair the stored fixture in place so the same source can retry the read.
+    ((key, stored),) = tables.items()
+    tables[key] = stored.set_column(
         stored.schema.get_field_index("d"),
         stored.schema.field("d"),
         _one_row(["ok"])["d"],
-    )
-    database.add_records(
-        path, corrected, record_id_column=node.HASH_COLUMN_NAME, flush=True
     )
     assert derived.as_table()["d"].to_pylist() == [_entries("ok")]
 
