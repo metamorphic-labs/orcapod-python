@@ -26,30 +26,6 @@ class ArrowDatabaseProtocol(Protocol):
         """Return whether this store keeps records. Explicit discards return False."""
         ...
 
-    def preview_appended_rows(
-        self,
-        record_path: tuple[str, ...],
-        incoming: pa.Table,
-        *,
-        record_id_column: str,
-    ) -> pa.Table | None:
-        """Return the rows a read gives after ``incoming`` is appended, writing nothing.
-
-        A cached source uses this to let enclosing caches check a delivery before
-        writing (ITL-1396). A store that previews rows reuses its own append
-        validation and readback code. Other stores defer to the actual append.
-
-        Args:
-            record_path: The destination table.
-            incoming: The new rows, already deduplicated against the destination.
-            record_id_column: The name of the record ID in the incoming and returned rows.
-
-        Returns:
-            The combined rows, or ``None`` to defer presentation to the real append.
-            Nothing is queued or written.
-        """
-        ...
-
     def pending_result(
         self, record_path: tuple[str, ...], record_id: bytes
     ) -> PendingCommit | None:

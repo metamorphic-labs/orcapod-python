@@ -1544,13 +1544,9 @@ data. The rules:
   itself stays open (both can still write). Resolving the case by
   time or another tie-breaker instead of refusing is ITL-1592; never add it here. Tests
   build the state with `tests/test_core/sources/cache_versions.write_outside_the_rule`.
-  `ArrowDatabaseProtocol.preview_appended_rows` reuses in-memory append validation
-  and readback. The extension-aware wrapper applies the same logical-type conversion
-  as on reads. Delta and connector stores defer to the real append and readback. A
-  freshness check leaves that append for the next consuming read.
-  Nested caches that can preview validate before writing through source proxies and
-  keyed derivations. An origin that defers to an append or feeds a positional derivation
-  may commit before an enclosing cache refuses a changed row (open, `ITL-1396-CS1`).
+  Each cache validates its delivery before calling the database's append. Nested
+  caches use actual database readback. An inner cache can commit its own accepted
+  delivery before an enclosing cache refuses a changed row (ITL-1396-CS1).
   The same applies to sibling cached sources: one may write before another refuses.
   A row built by `Data` still gives an untyped null the `large_string` type.
   PolarsFilter is the one operator that still round-trips its columns through Polars; it

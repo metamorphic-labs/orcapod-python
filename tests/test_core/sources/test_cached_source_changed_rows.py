@@ -22,12 +22,15 @@ from typing import Any, cast
 import pyarrow as pa
 import pytest
 
+from orcapod.contexts import resolve_context
+
 from orcapod import PipelineJob, function_pod
 from orcapod.core.sources import cached_source
 from orcapod.core.sources.cached_source import SOURCE_RECORDED_AT_COL
 from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
+from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.sqlite_connector import SQLiteConnector
 from orcapod.errors import (
     CachedSourceChangedRowError,
@@ -38,6 +41,7 @@ from orcapod.errors import (
 )
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.protocols.core_protocols import SourceProtocol
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.sources import ArrowTableSource, CachedSource, CSVSource, DerivedSource
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 
@@ -632,6 +636,54 @@ def test_an_in_memory_source_is_held_to_the_same_rule() -> None:
     assert '{"session":2,"subject":"s1"}' in str(refused.value)
 
 
+@pytest.mark.parametrize("extension_aware", [False, True], ids=["raw", "extension"])
+@pytest.mark.parametrize("committed", [False, True], ids=["queued", "committed"])
+def test_memory_refusal_does_not_append_or_flush(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extension_aware: bool,
+    committed: bool,
+) -> None:
+    """Mixed changed and new keys leave existing cache rows and their queue intact."""
+    path = tmp_path / "readings.csv"
+    _write(path, ROWS[:2])
+    seed_db = InMemoryArrowDatabase()
+    seed = _cached(path, seed_db)
+    assert _presented(seed) == ROWS[:2]
+    original = _stored_cache(seed, seed_db)
+
+    memory = InMemoryArrowDatabase()
+    database: ArrowDatabaseProtocol = (
+        ExtensionAwareDatabase(memory, resolve_context(None).type_converter)
+        if extension_aware
+        else memory
+    )
+    database.add_records(
+        seed.cache_path,
+        original,
+        record_id_column=CachedSource.HASH_COLUMN_NAME,
+        flush=committed,
+    )
+    _write(path, _changed(ROWS, ("s1", 1)))
+    refusing = _cached(path, database.at())
+    assert refusing.cache_path == seed.cache_path
+
+    def unexpected_write(*args: object, **kwargs: object) -> None:
+        pytest.fail("A changed-row refusal must occur before add_records or flush")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(memory), "add_records", unexpected_write)
+        patch.setattr(type(memory), "flush", unexpected_write)
+        with pytest.raises(CachedSourceChangedRowError, match='"session":1'):
+            _ = refusing.as_table()
+
+    after = _stored_cache(refusing, database.at())
+    assert after.num_rows == original.num_rows
+    assert after.equals(original, check_metadata=True)
+    database.flush()
+    assert _stored_cache(refusing, database.at()).equals(original, check_metadata=True)
+
+
 class _ReorderedReadDatabase(InMemoryArrowDatabase):
     """Return the same stored columns in a different order."""
 
@@ -837,7 +889,7 @@ def test_a_changed_row_is_refused_with_reordered_fields(reordered: str) -> None:
 
 
 @pytest.mark.parametrize("entry", ["table", "rows", "proxy"])
-def test_a_refused_read_leaves_every_nested_cache_unchanged(
+def test_a_refused_read_leaves_the_refusing_nested_cache_unchanged(
     tmp_path: Path, entry: str
 ) -> None:
     path = tmp_path / "readings.csv"
@@ -865,7 +917,6 @@ def test_a_refused_read_leaves_every_nested_cache_unchanged(
     _write(path, [new])
     seed_middle = _cached(path, middle_db)
     assert _presented(seed_middle) == [new]
-    middle_before = _stored_cache(seed_middle, middle_db)
 
     changed = _changed(ROWS, ("s1", 1))
     _write(path, changed)
@@ -873,28 +924,25 @@ def test_a_refused_read_leaves_every_nested_cache_unchanged(
     middle = inner.cached(middle_db)
     wrapped = outer_source(middle)
     outer = wrapped.cached(outer_db)
-    # Only the outer cache holds a conflicting row. The middle cache may accept
-    # this delivery, but must wait for the outer check before adding any new keys.
+    # The inner and middle caches accept the delivery before the outer cache checks it.
     with pytest.raises(CachedSourceChangedRowError):
         if entry == "rows":
             _ = list(outer.iter_data())
         else:
             _ = outer.as_table()
     assert _stored_cache(outer, outer_db).equals(before)
-    assert _stored_cache(middle, middle_db).equals(middle_before)
-    assert list(inner_db.list_table_paths(())) == []
-
-    accepted = wrapped.cached(InMemoryArrowDatabase())
-    assert _presented(accepted) == sorted([*changed, new])
     assert _stored_cache(middle, middle_db).num_rows == 4
     assert _stored_cache(inner, inner_db).num_rows == 3
 
+    accepted = wrapped.cached(InMemoryArrowDatabase())
+    assert _presented(accepted) == sorted([*changed, new])
 
-@pytest.mark.parametrize("backend", ["memory", "deferred-memory", "delta"])
+
+@pytest.mark.parametrize("backend", ["memory", "delta"])
 def test_checking_for_new_data_leaves_a_nested_delivery_for_the_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+    tmp_path: Path, backend: str
 ) -> None:
-    """Freshness leaves publication to the read even when preview is unavailable."""
+    """Freshness leaves a nested append to the consuming read."""
     path = tmp_path / "readings.csv"
     inner_db = (
         DeltaTableDatabase(tmp_path / "inner")
@@ -913,20 +961,13 @@ def test_checking_for_new_data_leaves_a_nested_delivery_for_the_read(
     assert _presented(inner) == ROWS[1:]
     inner_before = _stored_cache(inner, inner_db)
     outer = inner.cached(outer_db)
-    if backend == "deferred-memory":
-        monkeypatch.setattr(
-            inner_db, "preview_appended_rows", lambda *_args, **_kwargs: None
-        )
 
     _write(path, _changed(ROWS, ("s1", 1)))
     assert outer.check_for_new_data()
     assert _stored_cache(inner, inner_db).equals(inner_before)
     with pytest.raises(CachedSourceChangedRowError):
         _ = outer.as_table()
-    if backend != "memory":
-        assert _stored_cache(inner, inner_db).num_rows == len(ROWS)
-    else:
-        assert _stored_cache(inner, inner_db).equals(inner_before)
+    assert _stored_cache(inner, inner_db).num_rows == len(ROWS)
     assert _stored_cache(outer, outer_db).equals(outer_before)
 
 
@@ -974,7 +1015,7 @@ def test_a_nested_conflict_refuses_every_job_rerun(
     assert CALLS == []
 
 
-def test_a_refused_keyed_derivation_leaves_its_origin_cache_unchanged() -> None:
+def test_a_refused_keyed_derivation_uses_the_origin_caches_readback() -> None:
     inner_db, outer_db = InMemoryArrowDatabase(), InMemoryArrowDatabase()
 
     def nested(value: int, database: InMemoryArrowDatabase) -> DerivedSource:
@@ -1002,11 +1043,10 @@ def test_a_refused_keyed_derivation_leaves_its_origin_cache_unchanged() -> None:
         with pytest.raises(CachedSourceChangedRowError, match='"id":1'):
             _ = outer.as_table()
         assert _stored_cache(outer, outer_db).equals(before)
-        assert list(inner_db.list_table_paths(())) == []
+        assert len(list(inner_db.list_table_paths(()))) == 1
 
     accepted = incoming.cached(InMemoryArrowDatabase())
     assert accepted.as_table()["value"].to_pylist() == [20]
-    assert len(list(inner_db.list_table_paths(()))) == 1
 
 
 @function_pod(output_keys=("total", "extra"))
@@ -1129,12 +1169,7 @@ def test_a_nested_cache_over_a_wrapped_delta_store_preserves_schema_evolution(
     assert inner.as_table().sort_by("id").equals(result)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="A positional DerivedSource reads the actual Delta order after its origin writes.",
-)
-def test_a_refused_positional_derivation_leaves_its_delta_origin_unchanged(
+def test_a_refused_positional_derivation_uses_the_delta_caches_readback(
     tmp_path: Path,
 ) -> None:
     inner_db = DeltaTableDatabase(tmp_path / "inner")
@@ -1155,13 +1190,13 @@ def test_a_refused_positional_derivation_leaves_its_delta_origin_unchanged(
 
     initial_inner, initial_outer = nested([1])
     _ = initial_outer.as_table()
-    before = _stored_cache(initial_inner, inner_db)
+    assert _stored_cache(initial_inner, inner_db).num_rows == 1
 
     # Delta reads the appended row first, so the derivation now gives row_0 to ID 2.
     updated_inner, updated_outer = nested([1, 2])
     with pytest.raises(CachedSourceChangedRowError, match="row_0"):
         _ = updated_outer.as_table()
-    assert _stored_cache(updated_inner, inner_db).equals(before)
+    assert _stored_cache(updated_inner, inner_db).num_rows == 2
 
 
 @pytest.mark.parametrize(

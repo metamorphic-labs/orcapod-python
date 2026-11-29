@@ -54,36 +54,6 @@ class InMemoryArrowDatabase:
 
     RECORD_ID_COLUMN = "__record_id"
 
-    def preview_appended_rows(
-        self,
-        record_path: tuple[str, ...],
-        incoming: pa.Table,
-        *,
-        record_id_column: str,
-    ) -> pa.Table | None:
-        """Run append validation and read the combined rows in their stored form."""
-        self._validate_record_path(record_path)
-        if incoming.num_rows:
-            incoming = self._prepare_append(record_path, incoming, record_id_column)
-        return self._read_all_records(record_path, record_id_column, incoming=incoming)
-
-    @staticmethod
-    def _validate_append_schema(held: list[pa.Schema], records: pa.Table) -> pa.Table:
-        """Validate field identities and align the incoming columns to the held order."""
-        # Check raw logical identifiers before comparing types, which may invoke
-        # an extension's serializer (ITL-1371).
-        identity = first_logical_identity_change(held, records)
-        if identity is not None:
-            raise InputValidationError(f"column {identity[0]!r}: {identity[1]}")
-        # The pending schema comes last and takes precedence over the stored one
-        # for column order (ITL-1367).
-        records = in_held_column_order(records, list(held[-1]) if held else None)
-        # A field's metadata and nested attributes must survive the append (ITL-1334).
-        changed = first_changed_column(held, records.schema)
-        if changed is not None:
-            raise InputValidationError(f"column {changed[0]!r}: {changed[1]}")
-        return records
-
     def __init__(
         self,
         max_hierarchy_depth: int = 10,
@@ -281,54 +251,6 @@ class InMemoryArrowDatabase:
         if records.num_rows == 0:
             return
 
-        records = self._prepare_append(record_path, records, record_id_column)
-        record_key = self._get_record_key(record_path)
-
-        # Deduplicate within the incoming batch (keep last)
-        records = self._deduplicate_within_table(records)
-
-        durable: set[bytes] = set()
-        if skip_duplicates:
-            records, durable = self._filter_existing_records(record_key, records)
-            if records.num_rows == 0:
-                report_records(record_key, added=set(), durable=durable)
-                return
-        else:
-            # Check for conflicts in the pending batch only
-            input_ids = set(
-                cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
-            )
-            pending_conflicts = input_ids & self._pending_record_ids[record_key]
-            if pending_conflicts:
-                raise ValueError(
-                    f"Records with IDs {pending_conflicts} already exist in the "
-                    f"pending batch. Use skip_duplicates=True to skip them."
-                )
-
-        # Add to pending batch
-        existing_pending = self._pending_batches.get(record_key)
-        self._pending_batches[record_key] = self._append_rows(existing_pending, records)
-        pending_ids = cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
-        added = set(pending_ids)
-        self._pending_record_ids[record_key].update(added)
-        self._pending_commits.record_receipts(record_key, added)
-        report_records(record_key, added=added, durable=durable)
-
-        if flush:
-            self.flush()
-
-    @staticmethod
-    def _append_rows(held: pa.Table | None, incoming: pa.Table) -> pa.Table:
-        """Append rows using Arrow's schema compatibility check."""
-        return incoming if held is None else pa.concat_tables([held, incoming])
-
-    def _prepare_append(
-        self,
-        record_path: tuple[str, ...],
-        records: pa.Table,
-        record_id_column: str | None,
-    ) -> pa.Table:
-        """Normalize the record ID and validate the existing table's schema."""
         if record_id_column is None:
             record_id_column = records.column_names[0]
 
@@ -363,14 +285,72 @@ class InMemoryArrowDatabase:
             )
             if table is not None
         ]
-        try:
-            records = self._validate_append_schema(held, records)
-        except InputValidationError as exc:
+        # A column of another logical type would read back as the held one
+        # (ITL-1371): refused first, on the raw identifier bytes, before the
+        # reorder below compares types (which may call an extension's serializer),
+        # whatever skip_duplicates (as in every database).
+        identity = first_logical_identity_change(held, records)
+        if identity is not None:
             raise InputValidationError(
-                f"Cannot append to the table at {record_path!r}: {exc}. Nothing was written."
-            ) from exc
+                f"Cannot append to the table at {record_path!r}: column "
+                f"{identity[0]!r}: {identity[1]}. Nothing was written."
+            )
+        # Columns match by name: rows with the held columns in another order are
+        # put in the held order, the pending batch's, else the stored table's
+        # (ITL-1367).
+        held_table = self._pending_batches.get(record_key)
+        if held_table is None:
+            held_table = self._tables.get(record_key)
+        records = in_held_column_order(
+            records,
+            None if held_table is None else list(held_table.schema),
+        )
+        # The table holds one type per column: rows whose field metadata or nested
+        # field attributes differ would read back with the held ones (ITL-1334).
+        changed = first_changed_column(held, records.schema)
+        if changed is not None:
+            raise InputValidationError(
+                f"Cannot append to the table at {record_path!r}: column "
+                f"{changed[0]!r}: {changed[1]}. Nothing was written."
+            )
 
-        return records
+        # Deduplicate within the incoming batch (keep last)
+        records = self._deduplicate_within_table(records)
+
+        durable: set[bytes] = set()
+        if skip_duplicates:
+            records, durable = self._filter_existing_records(record_key, records)
+            if records.num_rows == 0:
+                report_records(record_key, added=set(), durable=durable)
+                return
+        else:
+            # Check for conflicts in the pending batch only
+            input_ids = set(
+                cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
+            )
+            pending_conflicts = input_ids & self._pending_record_ids[record_key]
+            if pending_conflicts:
+                raise ValueError(
+                    f"Records with IDs {pending_conflicts} already exist in the "
+                    f"pending batch. Use skip_duplicates=True to skip them."
+                )
+
+        # Add to pending batch
+        existing_pending = self._pending_batches.get(record_key)
+        if existing_pending is None:
+            self._pending_batches[record_key] = records
+        else:
+            self._pending_batches[record_key] = pa.concat_tables(
+                [existing_pending, records]
+            )
+        pending_ids = cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
+        added = set(pending_ids)
+        self._pending_record_ids[record_key].update(added)
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(record_key, added=added, durable=durable)
+
+        if flush:
+            self.flush()
 
     # ------------------------------------------------------------------
     # Flush
@@ -481,12 +461,14 @@ class InMemoryArrowDatabase:
                 pc.is_in(committed[self.RECORD_ID_COLUMN], pa.array(list(new_ids)))
             )
             kept = committed.filter(mask)
-            self._tables[record_key] = self._append_rows(kept, pending).combine_chunks()
+            self._tables[record_key] = pa.concat_tables(
+                [kept, pending]
+            ).combine_chunks()
             # Rows moved: the indexes are rebuilt on the next lookup.
             self._indexes.pop(record_key, None)
             return
 
-        appended = compact_tail(self._append_rows(committed, pending))
+        appended = compact_tail(pa.concat_tables([committed, pending]))
         self._tables[record_key] = appended
         key_index = self._indexes.get(record_key)
         if key_index is not None and key_index.table is committed:
@@ -603,19 +585,18 @@ class InMemoryArrowDatabase:
             table = self._pending_batches.get(key)
         return None if table is None else table.schema
 
-    def _combined_table(
-        self, record_key: str, incoming: pa.Table | None = None
-    ) -> pa.Table | None:
-        """Read the committed rows followed by the queue, including a previewed batch."""
+    def _combined_table(self, record_key: str) -> "pa.Table | None":
+        """Return pending + committed data for a key, or None if nothing exists."""
+        parts = []
         committed = self._tables.get(record_key)
-        if committed is not None and not committed.num_rows:
-            committed = None
+        if committed is not None and committed.num_rows > 0:
+            parts.append(committed)
         pending = self._pending_batches.get(record_key)
-        if incoming is not None and incoming.num_rows:
-            pending = self._append_rows(pending, incoming)
-        if pending is None or not pending.num_rows:
-            return committed
-        return self._append_rows(committed, pending)
+        if pending is not None and pending.num_rows > 0:
+            parts.append(pending)
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else pa.concat_tables(parts)
 
     # ------------------------------------------------------------------
     # Read methods
@@ -656,18 +637,8 @@ class InMemoryArrowDatabase:
         record_path: tuple[str, ...],
         record_id_column: str | None = None,
     ) -> "pa.Table | None":
-        return self._read_all_records(record_path, record_id_column)
-
-    def _read_all_records(
-        self,
-        record_path: tuple[str, ...],
-        record_id_column: str | None,
-        *,
-        incoming: pa.Table | None = None,
-    ) -> pa.Table | None:
-        """Present all rows with the requested name for their record IDs."""
         record_key = self._get_record_key(record_path)
-        table = self._combined_table(record_key, incoming)
+        table = self._combined_table(record_key)
         if table is None:
             return None
         return self._handle_record_id_column(table, record_id_column)

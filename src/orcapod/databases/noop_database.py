@@ -30,16 +30,6 @@ class NoOpArrowDatabase:
 
     stores_records = False
 
-    def preview_appended_rows(
-        self,
-        record_path: tuple[str, ...],
-        incoming: pa.Table,
-        *,
-        record_id_column: str,
-    ) -> None:
-        """Defer to the empty readback of this discard-only store."""
-        return None
-
     def __init__(
         self,
         _path_prefix: tuple[str, ...] = (),

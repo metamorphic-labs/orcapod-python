@@ -535,17 +535,6 @@ class ProtocolDatabase(DatabaseWithoutCommitGuards):
     def stores_records(self) -> bool:
         return self._inner.stores_records
 
-    def preview_appended_rows(
-        self,
-        record_path: tuple[str, ...],
-        incoming: pa.Table,
-        *,
-        record_id_column: str,
-    ) -> pa.Table | None:
-        return self._inner.preview_appended_rows(
-            record_path, incoming, record_id_column=record_id_column
-        )
-
     def pending_result(
         self, record_path: tuple[str, ...], record_id: bytes
     ) -> PendingCommit | None:

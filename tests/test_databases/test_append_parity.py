@@ -1,4 +1,4 @@
-"""Compare nested-cache previews to actual appends on each storing backend."""
+"""Exercise database append compatibility and verify reopened rows."""
 
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ _BACKENDS = [
     "connector",
     "noop",
 ]
-_PREVIEWS = {"memory", "extension-memory"}
+_MEMORY_BACKENDS = {"memory", "extension-memory"}
 
 
 def _converter() -> UniversalTypeConverter:
@@ -108,7 +108,7 @@ def _converter() -> UniversalTypeConverter:
 
 def _open_database(backend: str, path: Path) -> Callable[[], ArrowDatabaseProtocol]:
     """Open a fresh reader or a fresh view of the same in-memory store."""
-    if backend in _PREVIEWS:
+    if backend in _MEMORY_BACKENDS:
         memory = InMemoryArrowDatabase()
         if backend == "memory":
             return memory.at
@@ -147,39 +147,16 @@ def _append_error(
     return None
 
 
-def _assert_preview_matches_append(
-    backend: str, open_database: Callable[[], ArrowDatabaseProtocol], incoming: pa.Table
+def _append_and_read(
+    open_database: Callable[[], ArrowDatabaseProtocol], incoming: pa.Table
 ) -> tuple[type[Exception] | None, pa.Table | None]:
-    """Check preview parity or explicit deferral against a reopened reader."""
+    """Check append results and require a refusal to leave the table unchanged."""
     database = open_database()
     stored = database.get_all_records(_PATH, record_id_column=_KEY)
-    preview = None
-    preview_error = None
-    try:
-        preview = database.preview_appended_rows(_PATH, incoming, record_id_column=_KEY)
-    except Exception as exc:  # noqa: BLE001  # compare the exact public exception class
-        preview_error = type(exc)
-
-    _assert_same_rows(
-        stored, open_database().get_all_records(_PATH, record_id_column=_KEY)
-    )
-    # Append on the same handle too, so a preview that queued rows cannot pass as read-only.
-    _assert_same_rows(stored, database.get_all_records(_PATH, record_id_column=_KEY))
     append_error = _append_error(database, incoming)
     actual = open_database().get_all_records(_PATH, record_id_column=_KEY)
-
-    if backend in _PREVIEWS:
-        assert preview_error is append_error
-        if append_error is None:
-            assert preview is not None
-            _assert_same_rows(preview, actual)
-    else:
-        assert preview is None and preview_error is None
-
+    _assert_same_rows(actual, database.get_all_records(_PATH, record_id_column=_KEY))
     if append_error is not None:
-        _assert_same_rows(
-            stored, database.get_all_records(_PATH, record_id_column=_KEY)
-        )
         _assert_same_rows(stored, actual)
     return append_error, actual
 
@@ -203,9 +180,7 @@ def _assert_preview_matches_append(
         "string_view",
     ],
 )
-def test_append_preview_parity(
-    backend: str, empty: bool, change: str, tmp_path: Path
-) -> None:
+def test_append_parity(backend: str, empty: bool, change: str, tmp_path: Path) -> None:
     """Check compatibility of layouts, types, metadata and empty appends."""
     open_database = _open_database(backend, tmp_path)
     seed, incoming = _batches(change)
@@ -219,9 +194,15 @@ def test_append_preview_parity(
         incoming = pa.concat_tables([valid, incoming])
 
     assert _append_error(open_database(), seed) is None
-    append_error, actual = _assert_preview_matches_append(
-        backend, open_database, incoming
-    )
+    append_error, actual = _append_and_read(open_database, incoming)
+
+    if actual is not None and append_error is None and not empty:
+        keys = sorted(actual[_KEY].to_pylist())
+        assert keys == (
+            [b"first", b"second", b"valid"]
+            if change == "typed null"
+            else [b"first", b"second"]
+        )
 
     if backend == "noop":
         assert append_error is None and actual is None
@@ -234,7 +215,22 @@ def test_append_preview_parity(
             assert append_error is ValueError
         else:
             assert append_error is None and actual is not None and actual.num_rows == 2
-    elif backend not in _PREVIEWS:
+    elif backend in _MEMORY_BACKENDS:
+        if change in {"metadata", "logical identifier"}:
+            assert append_error is InputValidationError
+        elif change in {
+            "extra",
+            "missing",
+            "type",
+            "nullability",
+            "typed null",
+            "large_string",
+            "string_view",
+        }:
+            assert append_error is pa.ArrowInvalid
+        else:
+            assert append_error is None and actual is not None and actual.num_rows == 2
+    else:
         if change in {"type", "typed null", "metadata"}:
             assert append_error is InputValidationError
         else:
@@ -249,20 +245,22 @@ def test_append_preview_parity(
                 )
 
 
-def test_extension_preview_defers_a_read_error() -> None:
-    """Logical-type restoration may fail on readback after a valid raw append."""
-    _, incoming = _batches("logical identifier")
-    memory = InMemoryArrowDatabase()
-    database = ExtensionAwareDatabase(memory, _converter())
-    assert (
-        database.preview_appended_rows(_PATH, incoming, record_id_column=_KEY) is None
+@pytest.mark.parametrize("backend", sorted(_MEMORY_BACKENDS))
+def test_append_promotes_a_queued_replacement(backend: str, tmp_path: Path) -> None:
+    """Read only the replacement after an append flushes the existing queue."""
+    open_database = _open_database(backend, tmp_path)
+    database = open_database()
+    seed, incoming = _batches("same")
+    assert _append_error(database, seed) is None
+    replacement = seed.set_column(1, seed.schema.field("value"), pa.array([3]))
+    database.add_records(_PATH, replacement, record_id_column=_KEY)
+    database.add_records(
+        _PATH, incoming, record_id_column=_KEY, skip_duplicates=True, flush=True
     )
-    assert memory.get_all_records(_PATH, record_id_column=_KEY) is None
-
-    assert _append_error(database, incoming) is None
-    _assert_same_rows(incoming, memory.get_all_records(_PATH, record_id_column=_KEY))
-    with pytest.raises(ValueError, match="metadata has no"):
-        _ = database.get_all_records(_PATH, record_id_column=_KEY)
+    _assert_same_rows(
+        pa.concat_tables([replacement, incoming]),
+        open_database().get_all_records(_PATH, record_id_column=_KEY),
+    )
 
 
 @dataclass
@@ -291,7 +289,7 @@ def logical_batches(
         {"key": bytes, "value": annotation},
     )
     assert isinstance(live.schema.field("value").type, pa.ExtensionType)
-    paths = tmp_path_factory.mktemp("append-preview")
+    paths = tmp_path_factory.mktemp("append-parity")
     files = [paths / "first.parquet", paths / "second.parquet"]
     live_batches = (live.slice(0, 1), live.slice(1, 1))
     for table, file in zip(live_batches, files, strict=True):
@@ -329,7 +327,7 @@ def _with_nullability(table: pa.Table, nullable: bool) -> pa.Table:
 @pytest.mark.parametrize(
     "incoming_nullable", [False, True], ids=["incoming-required", "incoming-nullable"]
 )
-def test_logical_append_preview_parity(
+def test_logical_append_parity(
     backend: str,
     parquet: bool,
     held_nullable: bool,
@@ -347,19 +345,17 @@ def test_logical_append_preview_parity(
     if backend == "connector":
         # SQLite does not persist the logical fields in this matrix.
         assert _append_error(database, seed) is not None
-        assert (
-            database.preview_appended_rows(_PATH, incoming, record_id_column=_KEY)
-            is None
-        )
         assert open_database().get_all_records(_PATH, record_id_column=_KEY) is None
         return
     assert _append_error(database, seed) is None
-    append_error, actual = _assert_preview_matches_append(
-        backend, open_database, incoming
-    )
+    append_error, actual = _append_and_read(open_database, incoming)
     if backend == "noop":
         assert append_error is None and actual is None
     elif held_nullable == incoming_nullable:
         assert append_error is None and actual is not None and actual.num_rows == 2
         if backend.startswith("extension"):
             assert isinstance(actual.schema.field("value").type, pa.ExtensionType)
+    elif backend in _MEMORY_BACKENDS:
+        assert append_error is pa.ArrowInvalid
+    else:
+        assert append_error is None and actual is not None and actual.num_rows == 2

@@ -254,24 +254,6 @@ class ExtensionAwareDatabase:
         """Return whether the wrapped database retains records."""
         return self._db.stores_records
 
-    def preview_appended_rows(
-        self,
-        record_path: tuple[str, ...],
-        incoming: pa.Table,
-        *,
-        record_id_column: str,
-    ) -> pa.Table | None:
-        """Apply the same logical-type restoration used for the wrapped store's reads."""
-        preview = self._db.preview_appended_rows(
-            record_path, incoming, record_id_column=record_id_column
-        )
-        try:
-            return self._process(preview)
-        except Exception:  # noqa: BLE001  # Read errors belong to actual readback.
-            # Only the backing append may refuse during preview. A read error
-            # belongs to the actual readback.
-            return None
-
     @property
     def storage_location(self) -> str:
         """The wrapped database's storage location, if it names one."""
