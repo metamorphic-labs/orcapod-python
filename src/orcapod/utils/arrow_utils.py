@@ -1761,24 +1761,50 @@ def aggregated_list_array(
     return pa.LargeListArray.from_arrays(offsets, values, type=list_type)
 
 
-def _system_tag_field_order(name: str) -> tuple[int, str]:
-    """Put source IDs first, then record IDs, then other system tags by name."""
-    kind = name.split(constants.BLOCK_SEPARATOR, 1)[0]
-    priority = {
-        constants.SYSTEM_TAG_SOURCE_ID_PREFIX: 0,
-        constants.SYSTEM_TAG_RECORD_ID_PREFIX: 1,
-    }
-    return priority.get(kind, 2), name
+def custom_system_tag_names(operand: object) -> frozenset[str]:
+    """Return the explicit custom-tag names when the operand carries them."""
+    return getattr(operand, "custom_system_tag_names", frozenset())
+
+
+def renamed_custom_system_tags(
+    inputs: Sequence[object], suffixes: Sequence[str]
+) -> frozenset[str]:
+    """Extend the nominated custom names carried by each input."""
+    return frozenset(
+        f"{name}{constants.BLOCK_SEPARATOR}{suffix}"
+        for operand, suffix in zip(inputs, suffixes, strict=True)
+        for name in custom_system_tag_names(operand)
+    )
+
+
+def _provenance_id_roles(names: set[str]) -> dict[str, int]:
+    """Recover the ID roles from a table's built-in names and paired ID paths."""
+    source = constants.SYSTEM_TAG_SOURCE_ID_PREFIX
+    record = constants.SYSTEM_TAG_RECORD_ID_PREFIX
+    roles = {name: role for role, name in enumerate((source, record)) if name in names}
+    for name in names:
+        root, separator, path = name.partition(constants.BLOCK_SEPARATOR)
+        if (
+            root == source
+            and separator
+            and (partner := f"{record}{separator}{path}") in names
+        ):
+            roles[name] = 0
+            roles[partner] = 1
+    return roles
 
 
 def tied_system_tag_columns(
-    names: Collection[str], suffixes: Collection[str] = ()
-) -> Iterator[list[dict[str, str]]]:
+    names: Collection[str],
+    suffixes: Collection[str] = (),
+    custom_names: Collection[str] = (),
+) -> Iterator[tuple[list[dict[str, str]], dict[str, int]]]:
     """Group whole operand bundles by their outermost pipeline hash.
 
     Each element maps an input's original field name (including any inner
     provenance path) to its joined column name. Explicit suffixes also describe
     inputs with no system tags, so a missing field can move with its input.
+    The second item maps joined ID columns to their role, source or record.
     """
     groups: dict[str, dict[int, set[str]]] = {}
     for suffix in suffixes:
@@ -1795,15 +1821,33 @@ def tied_system_tag_columns(
     for digest, positions in groups.items():
         if len(positions) < 2:
             continue
-        bases = sorted(set().union(*positions.values()), key=_system_tag_field_order)
-        yield [
-            {
-                base: f"{base}{constants.BLOCK_SEPARATOR}{digest}"
-                f"{constants.FIELD_SEPARATOR}{position}"
-                for base in bases
-            }
-            for position in sorted(positions)
-        ]
+
+        def joined_name(base: str, position: int) -> str:
+            return f"{base}{constants.BLOCK_SEPARATOR}{digest}{constants.FIELD_SEPARATOR}{position}"
+
+        roles: dict[str, int] = {}
+        id_columns: dict[str, int] = {}
+        for position, present in positions.items():
+            for base, role in _provenance_id_roles(
+                {
+                    base
+                    for base in present
+                    if joined_name(base, position) not in custom_names
+                }
+            ).items():
+                roles[base] = role
+                id_columns[joined_name(base, position)] = role
+        bases = sorted(
+            set().union(*positions.values()),
+            key=lambda base: (roles.get(base, 2), base),
+        )
+        yield (
+            [
+                {base: joined_name(base, position) for base in bases}
+                for position in sorted(positions)
+            ],
+            id_columns,
+        )
 
 
 class TiedSystemTagTypeError(InputValidationError):
@@ -1825,7 +1869,9 @@ def require_tied_system_tag_type(
 
 
 def sort_system_tag_values(
-    table: "pa.Table", suffixes: Collection[str] = ()
+    table: "pa.Table",
+    suffixes: Collection[str] = (),
+    custom_names: Collection[str] = (),
 ) -> "pa.Table":
     """Sort a tied Join row by source and record ID, moving each operand intact.
 
@@ -1833,12 +1879,20 @@ def sort_system_tag_values(
     destination can receive every declaration of its field, including a null
     from an input that omitted it.
     """
-    for bundles in tied_system_tag_columns(table.column_names, suffixes):
+    for bundles, id_columns in tied_system_tag_columns(
+        table.column_names, suffixes, custom_names
+    ):
         if not bundles[0]:
             continue
         names = list(bundles[0])
-        id_names = [name for name in names if _system_tag_field_order(name)[0] < 2]
-        extras = names[len(id_names) :]
+        extras = sorted(
+            base
+            for base in names
+            if any(
+                bundle[base] in table.column_names and bundle[base] not in id_columns
+                for bundle in bundles
+            )
+        )
         values: list[dict[str, list[Any]]] = [
             {
                 base: table[name].to_pylist()
@@ -1847,16 +1901,42 @@ def sort_system_tag_values(
             }
             for bundle in bundles
         ]
+        ids = [
+            (
+                [
+                    values[index][base]
+                    for base, name in bundle.items()
+                    if id_columns.get(name) == 0
+                ],
+                [
+                    values[index][base]
+                    for base, name in bundle.items()
+                    if id_columns.get(name) == 1
+                ],
+            )
+            for index, bundle in enumerate(bundles)
+        ]
         null_values = [None] * table.num_rows
         selection: list[list[int]] = [[] for _ in bundles]
         for row in range(table.num_rows):
 
             def key(index: int) -> tuple[object, ...]:
                 bundle = values[index]
-                ids = [bundle.get(name, null_values)[row] for name in id_names]
+                columns = bundles[index]
+                source_ids, record_ids = ids[index]
                 return (
-                    *((value is not None, value) for value in ids),
-                    *(repr(bundle.get(name, null_values)[row]) for name in extras),
+                    tuple(
+                        (column[row] is not None, column[row]) for column in source_ids
+                    ),
+                    tuple(
+                        (column[row] is not None, column[row]) for column in record_ids
+                    ),
+                    *(
+                        repr(bundle.get(name, null_values)[row])
+                        if columns[name] not in id_columns
+                        else "None"
+                        for name in extras
+                    ),
                 )
 
             for target, source in enumerate(sorted(range(len(bundles)), key=key)):

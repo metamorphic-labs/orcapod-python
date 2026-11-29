@@ -78,6 +78,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Schema
+from orcapod.utils.arrow_utils import custom_system_tag_names
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +340,14 @@ class StaticOutputOperatorPod(TraceableBase):
         )
         return output_stream._mark_recorded(self.tracker_manager)
 
+    def output_custom_system_tag_names(
+        self, inputs: Sequence[StreamProtocol]
+    ) -> frozenset[str]:
+        """Describe the explicit custom-tag names kept by the operator."""
+        if self.OUTPUT_SCHEMA_IS_INPUT_SCHEMA and len(inputs) == 1:
+            return custom_system_tag_names(inputs[0])
+        return frozenset()
+
     def to_config(self) -> dict[str, Any]:
         """Serialize this operator to a JSON-compatible config dict.
 
@@ -483,6 +492,7 @@ class StaticOutputOperatorPod(TraceableBase):
             tag_columns=tag_keys,
             data_tags=stream_data_tags(result),
             data_context=result.data_context_key,
+            custom_system_tag_names=custom_system_tag_names(result),
         )
 
     @staticmethod
@@ -506,6 +516,7 @@ class StaticOutputOperatorPod(TraceableBase):
             tag_columns=tag_keys,
             data_tags=stream_data_tags(result),
             data_context=result.data_context_key,
+            custom_system_tag_names=custom_system_tag_names(result),
         )
 
     @staticmethod
@@ -705,6 +716,7 @@ class StaticOutputOperatorPod(TraceableBase):
                 tag_columns=only.keys()[0],
                 data_tags=stream_data_tags(only),
                 data_context=only.data_context_key,
+                custom_system_tag_names=custom_system_tag_names(only),
             )
         return self.static_process(*inputs)
 
@@ -848,6 +860,7 @@ class StaticOutputOperatorPod(TraceableBase):
             pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
             pa.array([context.context_key] * table.num_rows, pa.large_string()),
         )
+        custom_names = custom_system_tag_names(upstream)
         if upstream.producer is None:
             # A node with no pod (a loaded function node, a restored side-effect
             # node, ITL-1094) cannot give the stream a producer to hash, so the
@@ -862,6 +875,7 @@ class StaticOutputOperatorPod(TraceableBase):
                 data_tags=data_tags,
                 upstreams=upstream.upstreams,
                 data_context=context,
+                custom_system_tag_names=custom_names,
             )
         else:
             # No ``source_info`` argument: the table's own ``_source_*`` columns
@@ -873,6 +887,7 @@ class StaticOutputOperatorPod(TraceableBase):
                 producer=upstream.producer,
                 upstreams=upstream.upstreams,
                 data_context=context,
+                custom_system_tag_names=custom_names,
             )
         stream._identity_origin = upstream  # pyright: ignore[reportPrivateUsage]  # This stream is a row representation.
         # Every complete node output in the row-built form ends here (the rows'
@@ -1643,6 +1658,7 @@ class _RowsOfStream(ArrowTableStream):
         data_tags: Collection[str] = (),
         upstreams: tuple[StreamProtocol, ...] = (),
         data_context: DataContext | None = None,
+        custom_system_tag_names: Collection[str] = (),
     ) -> None:
         super().__init__(
             table,
@@ -1652,6 +1668,7 @@ class _RowsOfStream(ArrowTableStream):
             data_context=data_context,
             _system_tags_are_derived=True,
             _allow_sparse_join_tags=True,
+            _custom_system_tag_names=custom_system_tag_names,
         )
         self._input_pipeline_hash: ContentHash = pipeline_hash
 
@@ -1714,6 +1731,7 @@ class DynamicPodStream(StreamBase):
     ) -> None:
         self._pod = pod
         self._upstreams = upstreams
+        self.custom_system_tag_names = pod.output_custom_system_tag_names(upstreams)
 
         super().__init__(label=label, data_context=data_context, config=config)
         self._set_modified_time(None)
@@ -1818,6 +1836,7 @@ class DynamicPodStream(StreamBase):
                     data_tags=stream_data_tags(upstream),
                     upstreams=upstream.upstreams,
                     data_context=context,
+                    custom_system_tag_names=custom_system_tag_names(upstream),
                 )
                 rows._identity_origin = upstream  # pyright: ignore[reportPrivateUsage]  # This stream is a row representation.
                 inputs.append(rows)
@@ -1830,6 +1849,7 @@ class DynamicPodStream(StreamBase):
                     producer=upstream.producer,
                     upstreams=upstream.upstreams,
                     data_context=context,
+                    custom_system_tag_names=custom_system_tag_names(upstream),
                 )
             )
         pod = cast(StaticOutputOperatorPod, self._pod)

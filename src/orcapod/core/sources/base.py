@@ -24,6 +24,7 @@ from orcapod.core.sources.source_ids import (
     warn_if_name_looks_like_an_id,
 )
 from orcapod.core.sources.provisional import warn_provisional_source
+from orcapod.utils import arrow_utils
 from orcapod.utils.provisional import note_provisional_use, provisional_class_name
 from orcapod.utils.schema_utils import arrow_schema_identity
 
@@ -544,6 +545,11 @@ class RootSource(StreamBase):
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Delegate to the underlying stream's keys."""
         return self._stream.keys(columns=columns, all_info=all_info)
+
+    @property
+    def custom_system_tag_names(self) -> frozenset[str]:
+        """Return the underlying stream's nominated system-tag names."""
+        return arrow_utils.custom_system_tag_names(getattr(self, "_stream", None))
 
     def iter_data(self):
         """Delegate to the underlying stream's iter_data."""

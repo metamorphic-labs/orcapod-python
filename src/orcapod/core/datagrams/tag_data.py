@@ -82,10 +82,13 @@ class Tag(Datagram):
         python_schema: "SchemaLike | None" = None,
         data_context: "str | contexts.DataContext | None" = None,
         record_uuid: "uuid.UUID | None" = None,
+        *,
+        custom_system_tag_names: frozenset[str] = frozenset(),
         **kwargs,
     ) -> None:
         import pyarrow as _pa
 
+        self.custom_system_tag_names = custom_system_tag_names
         if isinstance(data, _pa.RecordBatch):
             data = _pa.Table.from_batches([data])
 
@@ -197,6 +200,8 @@ class Tag(Datagram):
         cls,
         table: "pa.Table",
         data_context: "str | contexts.DataContext | None" = None,
+        *,
+        custom_system_tag_names: frozenset[str] = frozenset(),
     ) -> Iterator[Self]:
         """Yield the tag of each row of ``table``, in row order.
 
@@ -211,6 +216,7 @@ class Tag(Datagram):
             table: The rows: user-tag and system-tag columns.
             data_context: The data context of every tag; ``None`` reads each row's own
                 from the table's data-context column, or takes the default.
+            custom_system_tag_names: System tags nominated by the caller.
 
         Yields:
             One tag per row.
@@ -222,6 +228,7 @@ class Tag(Datagram):
             table, data_context, apart_prefix=constants.SYSTEM_TAG_PREFIX
         )
         for tag, system_tag_row, _ in rows:
+            tag.custom_system_tag_names = custom_system_tag_names
             if system_tag_row is None:
                 tag._set_system_tags({})
             else:

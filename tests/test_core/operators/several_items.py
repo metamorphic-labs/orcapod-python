@@ -41,8 +41,73 @@ from orcapod.protocols.core_protocols import (
     StreamProtocol,
     TagProtocol,
 )
+from orcapod.system_constants import constants
 
 Row: TypeAlias = tuple[TagProtocol, DataProtocol]
+
+CUSTOM_ID_TAG_CASES = (
+    (("source_id",), False),
+    (("record_id",), True),
+    (("source_id::alias", "record_id::alias"), False),
+    (("tag_source_id",), False),
+)
+
+
+def tied_join_custom_id_sources(
+    custom_names: tuple[str, ...], *, same_source: bool
+) -> tuple[list[ArrowTableSource], list[dict[str, str | int]]]:
+    """Build tied operands whose custom values conflict with provenance ID order."""
+    schema = pa.schema(
+        [
+            pa.field("k", pa.int64(), nullable=False),
+            pa.field("l", pa.int64(), nullable=False),
+            *(
+                pa.field(name, pa.large_string(), nullable=False)
+                for name in custom_names
+            ),
+        ]
+    )
+    sources = [
+        ArrowTableSource(
+            pa.Table.from_pylist(
+                [
+                    {"k": key, "l": key + 2, **dict.fromkeys(custom_names, value)}
+                    for key in keys
+                ],
+                schema,
+            ),
+            tag_columns=["k", "l"],
+            system_tag_columns=custom_names,
+            source_id=source_id,
+        )
+        for source_id, value, keys in (
+            ("a", "custom-z", (1, 2)),
+            ("a" if same_source else "z", "custom-a", (2, 1)),
+        )
+    ]
+    (digest,) = {source.pipeline_hash().to_hex() for source in sources}
+    custom_fields = [f"{constants.SYSTEM_TAG_PREFIX}{name}" for name in custom_names]
+    provenance = set(sources[0].keys(columns={"system_tags": True})[0]) - {
+        "k",
+        "l",
+        *custom_fields,
+    }
+    source_id, record_id = sorted(provenance, reverse=True)
+    fields = [source_id, record_id, *custom_fields]
+    expected: list[dict[str, str | int]] = []
+    for key in (1, 2):
+        ordered = [
+            (sources[0].source_id, f"row_{key - 1}", "custom-z"),
+            (sources[1].source_id, f"row_{2 - key}", "custom-a"),
+        ]
+        row: dict[str, str | int] = {"k": key, "l": key + 2}
+        for position, (owner, record, custom) in enumerate(sorted(ordered)):
+            values = (owner, record, *((custom,) * len(custom_names)))
+            for name, value in zip(fields, values, strict=True):
+                row[f"{name}::{digest}:{position}"] = value
+        expected.append(row)
+    return sources, expected
+
 
 # Roles of a source's tags.
 PLAIN = "plain"

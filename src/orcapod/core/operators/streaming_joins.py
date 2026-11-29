@@ -670,6 +670,9 @@ class StreamingJoin(StreamingJoinKernel):
     def __init__(self, operator: Join, inputs: Sequence[StreamProtocol]) -> None:
         hashes = [stream.pipeline_hash() for stream in inputs]
         self._suffixes = operator._compute_system_tag_suffixes(hashes)  # pyright: ignore[reportPrivateUsage]  # Join's naming rule
+        self._custom_tag_names = arrow_utils.renamed_custom_system_tags(
+            inputs, self._suffixes
+        )
         super().__init__(operator, inputs)
         self._join = operator
         order = pipeline_order(hashes)
@@ -739,7 +742,9 @@ class StreamingJoin(StreamingJoinKernel):
                 return table
             for name in sorted(self._merged_source):
                 table = Join._fold_source_column(table, name)  # pyright: ignore[reportPrivateUsage]  # Join's one rule
-            return arrow_utils.sort_system_tag_values(table, self._suffixes)
+            return arrow_utils.sort_system_tag_values(
+                table, self._suffixes, self._custom_tag_names
+            )
 
         return finish
 

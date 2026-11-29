@@ -363,6 +363,19 @@ class Join(NonZeroInputOperator):
             for index in pipeline_order([s.pipeline_hash() for s in streams])
         ]
 
+    def output_custom_system_tag_names(
+        self, inputs: Sequence[StreamProtocol]
+    ) -> frozenset[str]:
+        """Carry each input's nominated custom tags through Join's renaming."""
+        if len(inputs) == 1:
+            return arrow_utils.custom_system_tag_names(inputs[0])
+        if not any(arrow_utils.custom_system_tag_names(stream) for stream in inputs):
+            return frozenset()
+        suffixes = self._compute_system_tag_suffixes(
+            [stream.pipeline_hash() for stream in inputs]
+        )
+        return arrow_utils.renamed_custom_system_tags(inputs, suffixes)
+
     def argument_symmetry(self, streams: Collection) -> ArgumentGroup:
         return SymmetricGroup(tuple(streams))
 
@@ -585,6 +598,7 @@ class Join(NonZeroInputOperator):
         if ties_only and len(hashes) == len(counts):
             return Schema({})
         suffixes = self._compute_system_tag_suffixes(hashes)
+        custom_names = arrow_utils.renamed_custom_system_tags(streams, suffixes)
         system_tags: dict[str, DataType] = {}
         owners: dict[str, int] = {}
         for index in pipeline_order(hashes):
@@ -598,7 +612,9 @@ class Join(NonZeroInputOperator):
                     owners[renamed] = index
 
         arrow_schemas: dict[int, pa.Schema] = {}
-        for bundles in arrow_utils.tied_system_tag_columns(system_tags, suffixes):
+        for bundles, id_columns in arrow_utils.tied_system_tag_columns(
+            system_tags, suffixes, custom_names
+        ):
             if not bundles[0]:
                 continue
             kinds: dict[str, DataType] = {}
@@ -606,11 +622,7 @@ class Join(NonZeroInputOperator):
                 present = [
                     bundle[base] for bundle in bundles if bundle[base] in system_tags
                 ]
-                root = base.split(constants.BLOCK_SEPARATOR, 1)[0]
-                if len(present) > 1 and root not in (
-                    constants.SYSTEM_TAG_SOURCE_ID_PREFIX,
-                    constants.SYSTEM_TAG_RECORD_ID_PREFIX,
-                ):
+                if len(present) > 1 and any(name not in id_columns for name in present):
                     # Python schemas can describe different Arrow widths by the same
                     # Python type. Ask for physical fields only for shared custom tags.
                     with shared_zero_row_memo():
@@ -770,7 +782,8 @@ class Join(NonZeroInputOperator):
             table = self._fold_source_column(table, name)
 
         # Sort system tag values for same-pipeline-hash streams to ensure commutativity
-        table = arrow_utils.sort_system_tag_values(table, suffixes)
+        custom_names = arrow_utils.renamed_custom_system_tags(streams, suffixes)
+        table = arrow_utils.sort_system_tag_values(table, suffixes, custom_names)
 
         # Lay the columns out in the order ``output_schema`` defines (see
         # ``_joined_user_schemas``): tags, then data, then the hidden columns.
@@ -790,6 +803,7 @@ class Join(NonZeroInputOperator):
             result_table,
             tag_columns=tuple(tag_order),
             data_tags=data_tag_names(tag_schema, data_schema),
+            custom_system_tag_names=custom_names,
         )
 
     @staticmethod
@@ -1349,6 +1363,9 @@ class Join(NonZeroInputOperator):
                         Join._merge_tag_tables(tag, None),
                         arrow_utils.append_to_system_tags(system_tags, suffix),
                         tag.data_context_key,
+                        custom_names=arrow_utils.renamed_custom_system_tags(
+                            (tag,), (suffix,)
+                        ),
                     )
                 await ch_out.send((tag, pkt))
         finally:
@@ -1451,6 +1468,8 @@ class Join(NonZeroInputOperator):
         system_tags: "pa.Table | None",
         data_context_key: str,
         suffixes: Sequence[str] = (),
+        *,
+        custom_names: frozenset[str] = frozenset(),
     ) -> TagProtocol:
         """Build a tag, sorting by value for tied system-tag paths."""
         if system_tags is None:
@@ -1459,10 +1478,16 @@ class Join(NonZeroInputOperator):
             )
 
         if suffixes:
-            system_tags = arrow_utils.sort_system_tag_values(system_tags, suffixes)
+            system_tags = arrow_utils.sort_system_tag_values(
+                system_tags, suffixes, custom_names
+            )
         if table is not None:
             system_tags = arrow_utils.hstack_tables(table, system_tags)
-        return Tag(system_tags, data_context=data_context_key)
+        return Tag(
+            system_tags,
+            data_context=data_context_key,
+            custom_system_tag_names=custom_names,
+        )
 
     @staticmethod
     def _merge_data(
@@ -1723,6 +1748,9 @@ class Join(NonZeroInputOperator):
             merged_sys,
             left_tag.data_context_key,
             suffixes,
+            custom_names=arrow_utils.renamed_custom_system_tags(
+                (left_tag, right_tag), suffixes
+            ),
         )
         return merged_tag, Join._merge_data(left_tag, left_pkt, right_tag, right_pkt)
 
@@ -1756,6 +1784,8 @@ class Join(NonZeroInputOperator):
             merged_sys,
             left_tag.data_context_key,
             suffixes,
+            custom_names=arrow_utils.custom_system_tag_names(left_tag)
+            | arrow_utils.custom_system_tag_names(right_tag),
         )
         return merged_tag, Join._merge_data(
             left_tag,

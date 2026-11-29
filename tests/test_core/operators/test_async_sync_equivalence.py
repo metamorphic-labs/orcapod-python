@@ -78,6 +78,8 @@ from orcapod.protocols.core_protocols import (
 from orcapod.types import CacheMode, Condition, col
 from orcapod.utils import arrow_utils
 
+from .several_items import CUSTOM_ID_TAG_CASES, tied_join_custom_id_sources
+
 # The ``semijoin_shared_data_column`` case shares a data column name on purpose; SemiJoin
 # warns that it is not a match key (ITL-1088), which is tested in test_semijoin_tag_keys.
 # The ``rejoin_differing_*`` cases change a shared tag in one branch on purpose; Rejoin
@@ -1230,6 +1232,29 @@ def _tied_join_outputs(
     )
     layout = stream.as_table(columns=columns).column_names
     return table.select(layout), list(stream.iter_data())
+
+
+@pytest.mark.parametrize(("custom_names", "same_source"), CUSTOM_ID_TAG_CASES)
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tied_join_orders_custom_id_tags_after_provenance(
+    custom_names: tuple[str, ...], same_source: bool, mode: str, reverse: bool
+) -> None:
+    """All routes keep custom values with the IDs that determine their position."""
+    inputs, expected = tied_join_custom_id_sources(
+        custom_names, same_source=same_source
+    )
+    join = Join()
+    sync_table, sync_rows = _tied_join_outputs("sync", join, inputs)
+    table, rows = _tied_join_outputs(mode, join, inputs[::-1] if reverse else inputs)
+    assert table.sort_by("k").to_pylist() == expected
+    assert table.schema.equals(sync_table.schema, check_metadata=True)
+    assert_equivalent(sync_rows, rows)
+    assert_same_provenance(sync_rows, rows)
+    hasher = get_default_context().arrow_hasher
+    assert sorted(entry_id(hasher, tag, data).to_hex() for tag, data in rows) == sorted(
+        entry_id(hasher, tag, data).to_hex() for tag, data in sync_rows
+    )
 
 
 def _symmetric_tie_snapshot(arity: int, mode: str) -> tuple[str, ...]:

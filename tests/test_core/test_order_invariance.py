@@ -130,6 +130,7 @@ from orcapod.sources import (
 from orcapod.types import CacheMode, Cursor
 
 from .operators.several_items import (
+    CUSTOM_ID_TAG_CASES,
     DATA_FIRST_REVERSED,
     DATA_TAGS,
     INTERLEAVED,
@@ -144,6 +145,7 @@ from .operators.several_items import (
     Spec,
     _layout,
     make_source,
+    tied_join_custom_id_sources,
 )
 from .order_rules import KNOWN_VIOLATIONS, ORDER_EXCEPTIONS
 from .sources.test_source_arrow_validation import _Connector
@@ -715,6 +717,23 @@ def test_tied_join_permutations_keep_optional_revision_with_its_ids(arity: int) 
             assert system_tags[f"_tag_record_id{suffix}"] == f"record-{source_id}"
             assert system_tags[f"_tag_revision{suffix}"] == expected[source_id]
         results[repr(permutation)] = with_async(stream)
+    assert_all_equal(results)
+
+
+@pytest.mark.parametrize(("custom_names", "same_source"), CUSTOM_ID_TAG_CASES)
+def test_tied_join_permutations_use_provenance_ids(
+    custom_names: tuple[str, ...], same_source: bool
+) -> None:
+    """A custom tag with an ID-like name follows its actual provenance IDs."""
+    inputs, expected = tied_join_custom_id_sources(
+        custom_names, same_source=same_source
+    )
+    results = {}
+    for permutation, order in enumerate(itertools.permutations(inputs)):
+        stream = Join()(*order)
+        table = stream.as_table(columns={"system_tags": True})
+        assert table.sort_by("k").to_pylist() == expected
+        results[str(permutation)] = with_async(stream)
     assert_all_equal(results)
 
 

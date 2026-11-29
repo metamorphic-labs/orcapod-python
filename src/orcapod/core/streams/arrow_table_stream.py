@@ -71,6 +71,7 @@ class ArrowTableStream(StreamBase):
         *,
         _system_tags_are_derived: bool = False,
         _allow_sparse_join_tags: bool = False,
+        _custom_system_tag_names: Collection[str] = (),
         **kwargs: Any,
     ) -> None:
         """Wrap ``table`` as a stream.
@@ -90,6 +91,7 @@ class ArrowTableStream(StreamBase):
                 from provenance IDs.
             _allow_sparse_join_tags: A derived result can carry the missing values
                 declared by a tied Join.
+            _custom_system_tag_names: Already-renamed tags nominated as custom.
             **kwargs: Passed to ``StreamBase``.
 
         Raises:
@@ -127,6 +129,9 @@ class ArrowTableStream(StreamBase):
         system_tag_renames = {
             name: f"{constants.SYSTEM_TAG_PREFIX}{name}" for name in system_tag_columns
         }
+        self.custom_system_tag_names = frozenset(_custom_system_tag_names).union(
+            system_tag_renames.values()
+        )
         # Check validity before a large-variant cast can reject a null under a
         # non-nullable field with an Arrow error that omits the column name.
         self._require_valid_system_tags(
@@ -576,7 +581,11 @@ class ArrowTableStream(StreamBase):
 
     def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:
         """Build this stream's tags in table order."""
-        return Tag.rows_of(table, self.data_context)
+        return Tag.rows_of(
+            table,
+            self.data_context,
+            custom_system_tag_names=self.custom_system_tag_names,
+        )
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, Data]]:
         """Iterates over the rows of the stream as ``(Tag, Data)`` pairs.
@@ -640,6 +649,7 @@ def stream_from_derived_table(
     upstreams: tuple[StreamProtocol, ...] = (),
     data_context: str | contexts.DataContext | None = None,
     allow_sparse_join_tags: bool = True,
+    custom_system_tag_names: Collection[str] = (),
 ) -> ArrowTableStream:
     """Wrap a source, operator, row transport or store table built by the library.
 
@@ -660,4 +670,5 @@ def stream_from_derived_table(
         data_context=data_context,
         _system_tags_are_derived=True,
         _allow_sparse_join_tags=allow_sparse_join_tags,
+        _custom_system_tag_names=custom_system_tag_names,
     )
