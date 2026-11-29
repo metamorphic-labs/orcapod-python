@@ -39,10 +39,11 @@ structs with exactly `key` and `value` fields is a dict regardless of intent.
 `nested_storage.dict_entry_fields` defines the shape. An Arrow map is also a dict.
 Custom logical types own their storage, including when the extension identifier is
 in field metadata. This includes a class that exposes `set[str]` or `dict[str, int]`
-over float32-backed storage. The check follows native list and set element types and
-declared user-class fields, as Python annotations. A class registered as a custom
-logical type remains opaque inside another class. Plain narrow-float columns, list elements, struct fields
-and dict values remain accepted.
+over float32-backed storage. The check follows native list and set element types.
+For Arrow inputs, it follows user-class field type tokens in the extension's identity
+record, including nested records. For Python declarations, it follows the class's
+field annotations. Plain narrow-float columns, list elements, struct fields and dict
+values remain accepted.
 
 Open points: an undeclared dict or set built from Python values can still infer a
 float32 key or element (ITL-1668, ITL-1667). An Arrow-held datagram can still narrow two keys to one when updated with

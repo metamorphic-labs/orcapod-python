@@ -479,7 +479,7 @@ def test_index_preserves_empty_logical_set_column(storage_type: pa.DataType) -> 
     )
     stream = ArrowTableStream(table, tag_columns=["id"], data_context=context)
 
-    result = Index("x", 1).static_process(stream).as_table()
+    result = Index("x", 1, fail_on_miss=False).static_process(stream).as_table()
     assert result.num_rows == 0
     result_type = result.schema.field("x").type
     assert isinstance(result_type, pa.ExtensionType)
@@ -2048,3 +2048,191 @@ def test_polars_source_accepts_undeclared_python_object_dict() -> None:
     table = DataFrameSource(columns, "id").as_table()
     assert table["k"].type == _dict_of(pa.float32())
     assert table["k"].to_pylist() == [[{"key": 0.5, "value": 1}]]
+
+
+_USER_CLASS_IPC_WRITER = """
+import sys
+from dataclasses import make_dataclass
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+from pydantic import ConfigDict, create_model
+
+from orcapod import contexts, dataclass
+from orcapod.semantic_types.narrow_float_keys import converting_existing_types
+
+
+def make_class(kind, name, field, annotation):
+    if kind == "pydantic":
+        cls = create_model(
+            name,
+            __config__=ConfigDict(arbitrary_types_allowed=True),
+            __module__=__name__,
+            **{field: (annotation, ...)},
+        )
+    elif kind == "structural":
+        cls = dataclass(name=f"test.ipc.{name}")(
+            type(name, (), {"__module__": __name__, "__annotations__": {field: annotation}})
+        )
+    else:
+        cls = make_dataclass(
+            name, [(field, annotation)], namespace={"__module__": __name__}
+        )
+    globals()[name] = cls
+    return cls
+
+
+def write(name, item):
+    with converting_existing_types():
+        table = converter.python_dicts_to_arrow_table(
+            [{"id": 1, "k": item}], python_schema={"id": int, "k": type(item)}
+        )
+    with pa.ipc.new_file(Path(sys.argv[1]) / f"{name}.arrow", table.schema) as writer:
+        writer.write_table(table)
+
+
+converter = contexts.resolve_context(None).type_converter
+wide = make_class("dataclass", "Wide", "entries", dict[str, int])
+write("wide", wide(entries={"string": 4}))
+for inner_kind, outer_kind in [
+    ("dataclass", "dataclass"),
+    ("dataclass", "pydantic"),
+    ("pydantic", "dataclass"),
+    ("pydantic", "pydantic"),
+    ("structural", "dataclass"),
+    ("structural", "pydantic"),
+    ("structural", "structural"),
+]:
+    for container, annotation, value in [
+        ("dict", dict[np.float32, int], {np.float32(0.5): 4}),
+        ("set", set[np.float32], {np.float32(0.5)}),
+    ]:
+        inner = make_class(inner_kind, f"{inner_kind.title()}{container}Inner",
+                           "entries", annotation)
+        outer = make_class(outer_kind, f"{outer_kind.title()}{container}Outer",
+                           "nested", inner)
+        write(f"{inner_kind}-{outer_kind}-{container}", outer(nested=inner(entries=value)))
+"""
+
+_USER_CLASS_IPC_READER = """
+import asyncio
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+
+from orcapod.semantic_types.narrow_float_keys import NarrowFloatKeyError
+from orcapod.sources import ArrowTableSource, DataFrameSource, PollingSource
+from orcapod.types import Cursor, PollingConfig
+
+
+@dataclass
+class Wide:
+    entries: dict[np.float32, int]
+
+
+class Poll:
+    def schema(self):
+        return None
+
+    async def fetch(self, cursor=None):
+        return Cursor(value=1), table
+
+    async def poll(self, cursor=None):
+        return cursor is None
+
+    async def close(self):
+        pass
+
+    def identity(self):
+        return ("user-class-ipc",)
+
+
+async def read_async(source):
+    rows = source.async_iter_data()
+    try:
+        _, data = await asyncio.wait_for(anext(rows), timeout=5)
+        return data.as_table()["k"].to_pylist()
+    finally:
+        await rows.aclose()
+
+
+def read(route):
+    if route in ("arrow", "dataframe"):
+        cls = ArrowTableSource if route == "arrow" else DataFrameSource
+        return cls(table, "id", source_id=route).as_table()["k"].to_pylist()
+    source = PollingSource(
+        Poll(), "id", source_id=route, record_id_columns="id",
+        polling_config=PollingConfig(interval=0.01, duration=0.5),
+    )
+    if route == "polling-async":
+        return asyncio.run(read_async(source))
+    source.check_for_new_data()
+    return source.as_table()["k"].to_pylist()
+
+
+route, directory, container = sys.argv[1:]
+directory = Path(directory)
+paths = [directory / "wide.arrow"] if container == "wide" else sorted(
+    directory.glob(f"*-{container}.arrow")
+)
+assert len(paths) == (1 if container == "wide" else 7)
+for path in paths:
+    table = pa.ipc.open_file(path).read_all()
+    if container == "wide":
+        assert read(route) == [{"entries": [{"key": "string", "value": 4}]}]
+    else:
+        try:
+            read(route)
+        except NarrowFloatKeyError as exc:
+            expected = "dict key type float" if container == "dict" else "set element type float"
+            assert expected in str(exc), str(exc)
+            assert ".nested:" in str(exc) and ".entries:" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"{route} accepted {path.name}")
+"""
+
+
+@pytest.fixture(scope="module")
+def user_class_ipc(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("user-class-ipc")
+    subprocess.run(
+        [sys.executable, "-c", _USER_CLASS_IPC_WRITER, str(path)], check=True
+    )
+    return path
+
+
+@pytest.mark.parametrize("route", ["arrow", "dataframe", "polling", "polling-async"])
+def test_arrow_user_class_uses_stored_fields(user_class_ipc: Path, route: str) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _USER_CLASS_IPC_READER,
+            route,
+            str(user_class_ipc),
+            "wide",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize("route", ["arrow", "dataframe", "polling", "polling-async"])
+@pytest.mark.parametrize("container", ["dict", "set"])
+def test_arrow_nested_user_class_uses_stored_fields(
+    user_class_ipc: Path, route: str, container: str
+) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _USER_CLASS_IPC_READER,
+            route,
+            str(user_class_ipc),
+            container,
+        ],
+        check=True,
+    )

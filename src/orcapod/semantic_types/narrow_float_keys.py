@@ -19,8 +19,9 @@ What counts, at the top of a type and inside its declared containers and fields:
   ``ARROW:extension:*`` field metadata.
 
 Custom logical types own their storage, in both live and field-metadata forms. Native
-containers declare an element type, and user-class types declare fields in their identity
-record. Only declared entry points use this rule (D28).
+containers declare an element type. An Arrow user-class type declares its fields in
+its identity record, while a Python class declares fields in its annotations. Only
+declared entry points use this rule (D28).
 
 A ``float32`` or ``float16`` plain column, list element, struct field or dict VALUE is
 accepted, and so is a ``float64`` key or element.
@@ -186,10 +187,57 @@ def _python_class_fields(
                 yield name, hints.get(name, Any)
 
 
-def _logical_children(
-    storage: pa.DataType, name: bytes, raw: bytes, converter: _LogicalTypeLookup
-) -> tuple[str | None, list[object]]:
-    """Resolve the declarations of a native extension from its Arrow identifier."""
+def _token_float_width(token: object) -> str | None:
+    """Read a narrow float's Arrow type name from its canonical type token."""
+    if isinstance(token, dict) and isinstance(members := token.get("union"), list):
+        non_none = [member for member in members if member != "None"]
+        if len(non_none) == 1:
+            return _token_float_width(non_none[0])
+    if token == "numpy.float32":
+        return "float"
+    if token == "numpy.float16":
+        return "halffloat"
+    return None
+
+
+def _walk_type_token(token: object) -> Iterator[str]:
+    """Walk the declaration in an identity token without resolving Python types."""
+    if not isinstance(token, dict):
+        return
+    if isinstance(record := token.get("class"), dict):
+        yield from _walk_identity_record(record)
+    elif isinstance(members := token.get("union"), list):
+        for member in members:
+            yield from _walk_type_token(member)
+    elif (origin := token.get("generic")) in ("list", "set", "dict", "tuple"):
+        args = token.get("args")
+        if not isinstance(args, list):
+            return
+        if (
+            origin in ("dict", "set")
+            and args
+            and (width := _token_float_width(args[0]))
+        ):
+            label = "dict key" if origin == "dict" else "set element"
+            yield f"{label} type {width}"
+        for arg in args:
+            yield from _walk_type_token(arg)
+
+
+def _walk_identity_record(record: dict[str, Any]) -> Iterator[str]:
+    """Walk the stored field declarations of a user class."""
+    class_name, fields = record.get("name"), record.get("fields")
+    if not isinstance(class_name, str) or not isinstance(fields, list):
+        return
+    for field in fields:
+        if isinstance(field, list) and len(field) == 2:
+            name, token = field
+            for part in _walk_type_token(token):
+                yield f"{class_name}.{name}: {part}"
+
+
+def _walk_logical(storage: pa.DataType, name: bytes, raw: bytes) -> Iterator[str]:
+    """Walk the declarations carried by a native Arrow extension identifier."""
     import pyarrow as pa
 
     from orcapod.logical_types import user_class_identity as uci
@@ -197,19 +245,15 @@ def _logical_children(
         LIST_CATEGORY,
         SET_CATEGORY,
     )
-    from orcapod.logical_types.protocols import (
-        TypeConverterProtocol as LogicalTypeConverter,
-    )
-    from orcapod.logical_types.structural_class import annotation_from_token
 
     if not raw:
-        return None, []
+        return
     try:
         decoded: object = json.loads(raw)
     except ValueError:
-        return None, []
+        return
     if not isinstance(decoded, dict):
-        return None, []
+        return
 
     metadata = cast("dict[str, object]", decoded)
     category = metadata.get("category")
@@ -222,7 +266,7 @@ def _logical_children(
         element_name = metadata.get("element_ext_name")
         if isinstance(element_name, str):
             if name != f"{category}[{element_name}]".encode():
-                return None, []
+                return
             element_raw = metadata.get("element_ext_metadata")
             item = item.with_metadata(
                 {
@@ -237,50 +281,29 @@ def _logical_children(
             and _EXTENSION_NAME_KEY not in (item.metadata or {})
             and _is_narrow_float(item.type)
         ):
-            return f"set element type {item.type}", []
-        return None, [item]
+            yield f"set element type {item.type}"
+        else:
+            yield from _walk(item)
+        return
 
     identity = metadata.get("identity")
     if not isinstance(identity, dict):
-        return None, []
+        return
     record = cast("dict[str, Any]", identity)
     kind, class_name = record.get("kind"), record.get("name")
     if (
         kind not in (uci.KIND_DATACLASS, uci.KIND_PYDANTIC, uci.KIND_STRUCTURAL)
         or category != f"orcapod.{kind}"
         or not isinstance(class_name, str)
-        or not isinstance(record.get("fields"), list)
         or name != uci.identity_string(record).encode()
     ):
-        return None, []
-
-    if kind == uci.KIND_STRUCTURAL:
-        for cls in uci.structural_classes(class_name):
-            if uci.known_record(cls) == record:
-                return None, [cls]
-    else:
-        exact_class: object = uci.find_exact_class(class_name)
-        if isinstance(exact_class, type) and uci.class_kind(exact_class) == kind:
-            return None, [exact_class]
-
-    # A portable class can have no definition in the current process. Its
-    # identity records each declared Python field type.
-    if not isinstance(converter, LogicalTypeConverter):
-        return None, []
-    annotations: list[object] = []
-    for _, token in record["fields"]:
-        try:
-            annotation: object = annotation_from_token(token, converter)
-            annotations.append(annotation)
-        except (ImportError, TypeError, ValueError):
-            # The reader reports unresolved identities independently of this rule.
-            continue
-    return None, annotations
+        return
+    yield from _walk_identity_record(record)
 
 
 def _walk(
     declaration: object,
-    converter: _LogicalTypeLookup,
+    converter: _LogicalTypeLookup | None = None,
     ancestors: tuple[type, ...] = (),
     *,
     field_metadata: Mapping[bytes, bytes] | None = None,
@@ -293,33 +316,26 @@ def _walk(
         metadata = declaration.metadata or {}
         declaration = declaration.type
     if isinstance(declaration, pa.DataType):
-        part = None
-        children: list[object] = []
         if isinstance(declaration, pa.ExtensionType):
-            part, children = _logical_children(
+            yield from _walk_logical(
                 declaration.storage_type,
                 declaration.extension_name.encode(),
                 declaration.__arrow_ext_serialize__(),
-                converter,
             )
         elif isinstance(declaration, pa.BaseExtensionType):
             return
         elif name := metadata.get(_EXTENSION_NAME_KEY):
-            part, children = _logical_children(
-                declaration, name, metadata.get(_EXTENSION_METADATA_KEY, b""), converter
+            yield from _walk_logical(
+                declaration, name, metadata.get(_EXTENSION_METADATA_KEY, b"")
             )
         else:
-            part = _dict_key(declaration)
+            if part := _dict_key(declaration):
+                yield part
             if pa.types.is_dictionary(declaration):
-                children = [declaration.value_type]
+                yield from _walk(declaration.value_type)
             else:
-                children = [
-                    declaration.field(index) for index in range(declaration.num_fields)
-                ]
-        if part:
-            yield part
-        for child in children:
-            yield from _walk(child, converter, ancestors)
+                for index in range(declaration.num_fields):
+                    yield from _walk(declaration.field(index))
         return
 
     origin = get_origin(declaration)
@@ -330,7 +346,11 @@ def _walk(
     if origin in (list, set, dict, tuple, Union, UnionType):
         for arg in args:
             yield from _walk(arg, converter, ancestors)
-    elif isinstance(declaration, type) and declaration not in ancestors:
+    elif (
+        converter is not None
+        and isinstance(declaration, type)
+        and declaration not in ancestors
+    ):
         for name, annotation in _python_class_fields(declaration, converter):
             for part in _walk(annotation, converter, (*ancestors, declaration)):
                 yield f"{declaration.__qualname__}.{name}: {part}"
@@ -353,10 +373,6 @@ def narrow_float_keys(
     converter: _LogicalTypeLookup | None = None,
 ) -> list[str]:
     """Return the refused keys and elements of a declared Arrow type."""
-    if converter is None:
-        from orcapod.contexts import resolve_context
-
-        converter = resolve_context(None).type_converter
     return sorted(set(_walk(arrow_type, converter, field_metadata=field_metadata)))
 
 
@@ -377,7 +393,8 @@ def require_schema_without_narrow_float_keys(
 
     Args:
         arrow_schema: The Arrow schema of the table.
-        converter: The data context that owns the declared logical types.
+        converter: The data context of the caller. Arrow validation reads the
+            declarations carried by the schema itself.
         source_input: The schema came from the source's input data. During saved
             source reconstruction its diagnostic can wait for the identity check.
 
@@ -387,10 +404,6 @@ def require_schema_without_narrow_float_keys(
             such column, in name order, with its type and each such part, and the
             remedy.
     """
-    if converter is None:
-        from orcapod.contexts import resolve_context
-
-        converter = resolve_context(None).type_converter
     lines = [
         f"  - column {field.name!r} has type {field.type} ({', '.join(found)})"
         for field in sorted(arrow_schema, key=lambda field: field.name)
