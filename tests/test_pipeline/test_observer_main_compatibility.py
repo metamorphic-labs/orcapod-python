@@ -1,4 +1,4 @@
-"""Compare existing run behavior with the main source used to review ITL-1556."""
+"""Compare existing run behavior against the merged main for ITL-1556."""
 
 from __future__ import annotations
 
@@ -56,8 +56,8 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(orcapod.__file__).resolve().parent
-# Compare against the merged main used to review the observer losses.
-BASE = "146fcbfabcec0905cf44475096f1e08c03165b61"
+# Pin the merged main so the comparison includes #649's async attribution.
+BASE = "bf2582d4e6ab892ed329aeb3ebbe64714e9d0f55"
 PATHS = ("sync", "async", "run_async")
 SCENARIOS = (
     "success",
