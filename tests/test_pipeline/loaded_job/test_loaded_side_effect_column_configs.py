@@ -224,7 +224,7 @@ def test_as_pipeline_of_a_loaded_job_keeps_its_restored_side_effect_node(
     blueprint = PipelineJob.load(tmp_path / "job.json").as_pipeline()
     live_blueprint = job.as_pipeline()
     node = blueprint.nodes["delivered"]
-    assert node.content_hash() == live_blueprint.nodes["delivered"].content_hash()
+    assert node.node_hash() == live_blueprint.nodes["delivered"].node_hash()
     assert node.pipeline_hash() == live_blueprint.nodes["delivered"].pipeline_hash()
     assert node.output_schema() == live_blueprint.nodes["delivered"].output_schema()
     with pytest.raises(RuntimeError, match="cannot deliver"):

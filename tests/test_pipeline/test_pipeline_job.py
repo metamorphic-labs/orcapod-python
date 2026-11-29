@@ -64,6 +64,47 @@ def store():
 
 
 class TestPipelineJobRecording:
+    def test_implicit_stream_slot_uses_content_hash(self, tmp_path: Path) -> None:
+        """Saved implicit slots use the new digest and reject the old binding key."""
+        source = ArrowTableSource(
+            pa.table({"k": [1], "x": [2], "y": [3]}),
+            tag_columns=["k"],
+            tag_only_columns=True,
+            source_id="implicit-slot-input",
+        )
+        stream = source.select_data_columns(["x"], label="reading")
+        # This fixture's content hash before the content-hash switch (D43).
+        old_key = (
+            "reading:c31bd01f4a935db022981500397523649c7de94b77924dc3bba5614a5cde9339"
+        )
+        content = stream.content_hash()
+        assert content.to_string().startswith("content_hash_v1:")
+        key = f"reading:{content.to_hex()}"
+
+        job = PipelineJob()
+        with job:
+            _ = stream.select_data_columns(["x"], label="selected")
+
+        path = tmp_path / "implicit-slot.json"
+        job.save(path)
+        saved = json.loads(path.read_text())
+        (slot,) = (
+            node
+            for node in saved["pipeline"]["nodes"].values()
+            if node["node_type"] == "source"
+        )
+        assert (
+            slot["label"] == slot["node_uri"][1] == slot["source_config"]["name"] == key
+        )
+        assert saved["bindings"]["sources"].keys() == {key}
+
+        loaded = PipelineJob.load(path)
+        with pytest.raises(ValueError, match="no matching source slot") as exc:
+            loaded.bind(sources={old_key: stream})
+        assert old_key in str(exc.value)
+        loaded.bind(sources={key: stream})
+        assert loaded.sources[key] is stream
+
     def test_with_concrete_sources_auto_creates_specs(self, store):
         """Concrete sources in with-block become SourceNodes in job.pipeline."""
         src_a, src_b = _make_two_sources()

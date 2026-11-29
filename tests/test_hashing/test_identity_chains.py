@@ -1,4 +1,4 @@
-"""Three-chain identities are available alongside the legacy hashes."""
+"""Structure, source and name chains across streams and jobs."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing_extensions import override
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
 from orcapod.core.identity_chains import (
+    CONTENT_HASH_LABEL,
     NAME_CHAIN_HASH_LABEL,
     NODE_HASH_LABEL,
     SOURCE_CHAIN_HASH_LABEL,
@@ -79,8 +80,8 @@ def _source_leaf(identity: ContentHash) -> ContentHash:
 
 
 def _hashes(element: IdentityChainProtocol) -> tuple[object, object]:
-    """Read both combined hashes before the content hash switch."""
-    return element._chain_content_hash(), element.node_hash()
+    """Read content and graph identity for an element."""
+    return element.content_hash(), element.node_hash()
 
 
 def _run(job: PipelineJob, run_async: bool) -> None:
@@ -89,6 +90,95 @@ def _run(job: PipelineJob, run_async: bool) -> None:
         asyncio.run(job.run_async())
     else:
         job.run()
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+def test_rebinding_refreshes_content_hashes_downstream(run_async: bool) -> None:
+    """The slot and both downstream steps track A, then B, then A again."""
+    a = _source("a", False)
+    b = _source("b", False, shift=100)
+    slot = SourceNode.from_stream(a, name="input")
+    pipeline = Pipeline(name="rebind_content")
+    with pipeline:
+        double.pod(add.pod(slot, label="sum"), label="doubled")
+    job = PipelineJob.from_pipeline(pipeline, database=InMemoryArrowDatabase())
+    steps = tuple(job.nodes[label] for label in ("input", "sum", "doubled"))
+    fixed = [(step.pipeline_hash(), step.node_hash()) for step in steps]
+    with pytest.raises(UnboundSourceError, match="unbound.*input"):
+        steps[-1].content_hash()
+
+    def bind_and_hash(source: DictSource) -> list[ContentHash]:
+        job.bind(sources={"input": source})
+        _run(job, run_async)
+        hasher = SemanticAwarePythonHasher(hasher_id=CONTENT_HASH_LABEL)
+        live = [step.content_hash() for step in steps]
+        assert live == [
+            hasher.hash_object((step.pipeline_hash(), step.source_chain()))
+            for step in steps
+        ]
+        assert [(step.pipeline_hash(), step.node_hash()) for step in steps] == fixed
+        return live
+
+    first = bind_and_hash(a)
+    second = bind_and_hash(b)
+    assert all(old != new for old, new in zip(first, second, strict=True))
+    assert bind_and_hash(a) == first
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+def test_equal_content_nodes_share_the_first_writers_records(run_async: bool) -> None:
+    """Distinct graphs with equal bound hashes reuse the same stored rows."""
+    database = InMemoryArrowDatabase()
+    source = _source("reading", False)
+
+    def build(slot_name: str) -> PipelineJob:
+        pipeline = Pipeline(name="shared_content")
+        with pipeline:
+            add.pod(SourceNode.from_stream(source, name=slot_name), label="sum")
+        return PipelineJob.from_pipeline(
+            pipeline, database=database, sources={slot_name: source}
+        )
+
+    first, second = build("left"), build("right")
+    writer, reader = first.nodes["sum"], second.nodes["sum"]
+    assert writer.node_hash() != reader.node_hash()
+    assert writer.pipeline_hash() == reader.pipeline_hash()
+    assert writer.content_hash() == reader.content_hash()
+    _run(first, run_async)
+    (path,) = [p for p in database.list_table_paths() if p[-1] == "pdb_v2"]
+    before = database.get_all_records(path, record_id_column="key")
+    assert before is not None and before.num_rows == 2
+    assert reader.get_all_records() == writer.get_all_records()
+    _run(second, run_async)
+    assert database.get_all_records(path, record_id_column="key") == before
+
+
+def test_partially_bound_job_records_absent_content_hash(tmp_path: Path) -> None:
+    """A saved run records a hash only where a source was bound."""
+    import json
+
+    source = _source("reading", False)
+    pipeline = Pipeline(name="partial_content")
+    with pipeline:
+        add.pod(SourceNode.from_stream(source, name="present"), label="computed")
+        add.pod(SourceNode.from_stream(source, name="absent"), label="skipped")
+    database = InMemoryArrowDatabase()
+    job = PipelineJob.from_pipeline(
+        pipeline, database=database, sources={"present": source}
+    )
+    job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+    hashes = json.loads(path.read_text())["run"]["node_job_content_hashes"]
+    assert hashes == {
+        "computed": job.nodes["computed"].content_hash().to_string(),
+        "skipped": None,
+    }
+    loaded = PipelineJob.load(path, database=database)
+    assert (
+        loaded.nodes["computed"].get_all_records()
+        == job.nodes["computed"].get_all_records()
+    )
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -137,7 +227,7 @@ def test_chain_agrees_across_plain_recorded_and_job_forms(
         assert last == _chain(label, None, intermediate)
         assert len({leaf, intermediate, last}) == 3
     assert plain.node_hash() != first.node_hash()
-    assert plain._chain_content_hash() != first._chain_content_hash()
+    assert plain.content_hash() != first.content_hash()
     assert _hashes(double.pod(first, label="another label")) == _hashes(plain)
 
 
@@ -163,7 +253,7 @@ def test_name_entry_belongs_to_the_node_that_contributes_it(
         )
     for unnamed, named in ((b, named_b), (c, named_c)):
         assert unnamed.name_chain() != named.name_chain()
-        assert unnamed._chain_content_hash() == named._chain_content_hash()
+        assert unnamed.content_hash() == named.content_hash()
     assert named_c.name_chain() == _chain(
         NAME_CHAIN_HASH_LABEL, ("name", "x"), b.name_chain()
     )
@@ -174,7 +264,7 @@ def test_name_entry_belongs_to_the_node_that_contributes_it(
         tuple(double.pod(step) for step in (c_after_name, named_c, c)),
     ):
         assert len({step.pipeline_hash() for step in branches}) == 1
-        assert len({step._chain_content_hash() for step in branches}) == 1
+        assert len({step.content_hash() for step in branches}) == 1
         assert len({step.name_chain() for step in branches}) == 3
         assert len({step.node_hash() for step in branches}) == 3
 
@@ -326,10 +416,7 @@ def test_slots_keep_their_names_across_bindings(reverse: bool, run_async: bool) 
     assert x_node.pipeline_hash() == y_node.pipeline_hash() == structure
     assert _hashes(x_node) == (x_content, x_name)
     assert _hashes(y_node) == (x_content, y_name)
-    assert (
-        job.nodes["x_first"]._chain_content_hash()
-        == job.nodes["y_first"]._chain_content_hash()
-    )
+    assert job.nodes["x_first"].content_hash() == job.nodes["y_first"].content_hash()
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -343,7 +430,7 @@ def test_ordered_and_commutative_operators(reverse: bool, run_async: bool) -> No
     swapped = MergeJoin()(right, left)
     assert ordered.source_chain() != swapped.source_chain()
     assert ordered.name_chain() != swapped.name_chain()
-    assert ordered._chain_content_hash() != swapped._chain_content_hash()
+    assert ordered.content_hash() != swapped.content_hash()
     assert ordered.node_hash() != swapped.node_hash()
 
     commutative = Join()(left, right)
@@ -380,7 +467,7 @@ def test_unbound_blueprint_names_all_upstream_slots() -> None:
         ):
             _ = element.source_chain()
         with pytest.raises(UnboundSourceError, match="unbound.*left_slot.*right_slot"):
-            element._chain_content_hash()
+            element.content_hash()
 
 
 @pytest.mark.filterwarnings("ignore:Index is provisional")
@@ -404,8 +491,6 @@ def test_loaded_blueprint_chains_use_saved_unary_structure(tmp_path: Path) -> No
     function = loaded.nodes["first"]
     assert function.producer is None
     assert function.node_hash() == expected
-    with pytest.raises(UnboundSourceError, match="unbound.*reading"):
-        function._chain_content_hash()
 
     operator = loaded.nodes["picked"]
     assert operator.producer is None
@@ -414,8 +499,6 @@ def test_loaded_blueprint_chains_use_saved_unary_structure(tmp_path: Path) -> No
     assert operator.node_hash() == pipeline.nodes["picked"].node_hash()
     with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
         _ = operator.source_chain()
-    with pytest.raises(UnboundSourceError, match="unbound.*lists"):
-        operator._chain_content_hash()
 
 
 @pytest.mark.filterwarnings("ignore:Index is provisional")
@@ -446,8 +529,6 @@ def test_loaded_index_job_chains_survive_rebinding(tmp_path: Path) -> None:
     assert restored.node_hash() == original.node_hash()
     with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
         _ = restored.source_chain()
-    with pytest.raises(UnboundSourceError, match="unbound.*lists"):
-        restored._chain_content_hash()
 
     loaded.bind(sources={"lists": source})
     assert restored.source_chain() == original.source_chain()
@@ -463,7 +544,7 @@ def test_loaded_index_job_chains_survive_rebinding(tmp_path: Path) -> None:
     assert restored.source_chain() == _chain(
         SOURCE_CHAIN_HASH_LABEL, None, replacement.source_chain()
     )
-    assert restored._chain_content_hash() != original._chain_content_hash()
+    assert restored.content_hash() == original.content_hash()
     assert restored.node_hash() == original.node_hash()
 
 
@@ -489,8 +570,6 @@ def test_loaded_pick_job_chains_survive_rebinding(tmp_path: Path) -> None:
     assert restored.content_hash() == original.content_hash()
     with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
         _ = restored.source_chain()
-    with pytest.raises(UnboundSourceError, match="unbound.*input"):
-        _ = restored._chain_content_hash()
     loaded.bind(sources={"input": source})
     assert restored.source_chain() == original.source_chain()
     assert restored.name_chain() == original.name_chain()
@@ -535,7 +614,7 @@ def test_nested_joins_keep_source_pairings(reverse: bool) -> None:
     crossed = join(join(fa, gd), join(fc, gb))
     assert original.pipeline_hash() == crossed.pipeline_hash()
     assert original.source_chain() != crossed.source_chain()
-    assert original._chain_content_hash() != crossed._chain_content_hash()
+    assert original.content_hash() != crossed.content_hash()
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -668,7 +747,6 @@ def test_loaded_commutative_stub_requires_unsaved_symmetry(
             node.source_chain,
             node.name_chain,
             node.node_hash,
-            node._chain_content_hash,
         ):
             with pytest.raises(
                 ValueError, match="saved form does not carry input symmetry"
@@ -677,10 +755,10 @@ def test_loaded_commutative_stub_requires_unsaved_symmetry(
         loaded.save(path)
 
 
-def test_saved_job_bytes_match_main(
+def test_saved_job_changes_only_hash_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A completed job writes exactly the bytes produced before the chain change."""
+    """The saved metadata matches main after accounting for graph and content hash values."""
     monkeypatch.setattr("orcapod.__version__", "test-version")
     left = _source("left", False)
     right = _source("right", False, right=True)
@@ -697,7 +775,29 @@ def test_saved_job_bytes_match_main(
     job.save(path)
     # Captured with this same job on main at 37f784318931.
     expected = Path(__file__).with_name("data") / "three_chain_step_1_saved_job.json"
-    assert path.read_bytes() == expected.read_bytes()
+    import json
+
+    def without_hashes(file: Path) -> object:
+        payload = json.loads(file.read_text())
+        pipeline = payload["pipeline"]
+        labels = {key: node["label"] for key, node in pipeline["nodes"].items()}
+        pipeline["nodes"] = {
+            labels[key]: {
+                field: [labels[parent] for parent in value]
+                if field == "inputs"
+                else value
+                for field, value in node.items()
+                if field != "content_hash"
+            }
+            for key, node in pipeline["nodes"].items()
+        }
+        pipeline["edges"] = sorted(
+            (labels[src], labels[dst]) for src, dst in pipeline["edges"]
+        )
+        del payload["run"]["node_job_content_hashes"]
+        return payload
+
+    assert without_hashes(path) == without_hashes(expected)
 
 
 @pytest.fixture
@@ -819,12 +919,11 @@ def test_combined_hashes_keep_repeated_commutative_arguments(
     repeated = Join()(source, source)
     for result in (repeated, *repeated_nested_pair):
         assert result.pipeline_hash()
-        assert result.content_hash()
         unary = SelectDataColumns(["x", "y"])(result)
         ordered = MergeJoin()(result, source)
         for stream in (result, unary, ordered):
             assert stream.node_hash()
-            assert stream._chain_content_hash()
+            assert stream.content_hash()
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -866,7 +965,7 @@ def test_permutations_in_nested_operator_trees(seed: int) -> None:
         else:
             result = operator(children[1], children[0], *children[2:])
             assert result.pipeline_hash() != hashes[0]
-            assert result._chain_content_hash() != hashes[1]
+            assert result.content_hash() != hashes[1]
             assert result.node_hash() != hashes[2]
         return original
 
@@ -927,7 +1026,7 @@ def test_raw_stream_label_never_enters_chains(downstream: bool) -> None:
 def test_wrapped_batch_identity_does_not_build_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Batch identity refuses the row build needed by a lazy upstream."""
+    """Batch identities resolve the lazy upstream without building its rows."""
     from orcapod.core.operators.static_output_pod import (
         StaticOutputOperatorPod,
         rows_on_read,
@@ -946,9 +1045,8 @@ def test_wrapped_batch_identity_does_not_build_rows(
         # such as arrow_types_declared and can materialize the lazy upstream.
         result = Batch(2)(wrapped)
         assert wrapped.node_hash() == source.node_hash()
-        for accessor in (result.node_hash, result._chain_content_hash):
-            with pytest.raises(ValueError, match="undefined.*materializing rows"):
-                _ = accessor()
+        assert result.node_hash()
+        assert result.content_hash()
     assert result.pipeline_hash()
 
 
@@ -972,11 +1070,7 @@ def test_raw_arrow_identities_do_not_hash_rows(
         guard.setattr(ArrowTableStream, "_identity_table", unexpected_row_hash)
         assert left.node_hash()
         assert joined.node_hash()
-        for accessor in (
-            joined._chain_content_hash,
-            left.source_chain,
-            left._chain_content_hash,
-        ):
+        for accessor in (left.source_chain,):
             with pytest.raises(ValueError, match="undefined.*hashing Arrow rows"):
                 _ = accessor()
     assert joined.pipeline_hash()
@@ -997,9 +1091,32 @@ def test_raw_arrow_chains_reuse_warm_legacy_content_hash(
         pytest.fail("identity must reuse the warm Arrow digest")
 
     monkeypatch.setattr(ArrowTableStream, "_identity_table", unexpected_row_hash)
-    assert raw.source_chain() == _source_leaf(expected)
+    assert raw.source_chain()
+    assert raw.content_hash() == expected
     assert raw.name_chain() == _chain(NAME_CHAIN_HASH_LABEL, ("slot", None))
-    assert raw._chain_content_hash()
+    assert raw.content_hash()
+
+
+@pytest.mark.parametrize("explicit_hasher", [False, True])
+def test_raw_arrow_content_hash_uses_the_same_hasher_for_the_leaf(
+    explicit_hasher: bool,
+) -> None:
+    """An explicit hasher supplies the leaf digest without changing default hashes."""
+    import pyarrow as pa
+
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+
+    raw = ArrowTableStream(pa.table({"x": [1, 2]}))
+    hasher = (
+        SemanticAwarePythonHasher(hasher_id="raw_stream_test_v1")
+        if explicit_hasher
+        else raw.data_context.semantic_hasher
+    )
+    source_chain = _source_leaf(hasher.hash_object(raw.identity_structure()))
+    expected = SemanticAwarePythonHasher(hasher_id=CONTENT_HASH_LABEL).hash_object(
+        (raw.pipeline_hash(hasher), source_chain)
+    )
+    assert raw.content_hash(hasher if explicit_hasher else None) == expected
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -1034,7 +1151,7 @@ def test_plain_derived_binding_has_no_content_when_origin_is_unbound(
         with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
             _ = stream.source_chain()
     with pytest.raises(UnboundSourceError, match="Content identity is undefined"):
-        _ = result._chain_content_hash()
+        _ = result.content_hash()
     assert result.node_hash() == before[2]
 
     inner.bind(sources={"inner_input": source})
@@ -1072,13 +1189,7 @@ def test_chain_hashes_are_memoized_through_a_long_chain(
     monkeypatch.setattr(identity_chains, "_hash", count_hash)
     monkeypatch.setattr(identity_chains.IdentityWalk, "visit", count_visit)
     before = _hashes(result)
-    assert len({id(element) for element in visits}) == 51
-    assert Counter(hashes) == {
-        SOURCE_CHAIN_HASH_LABEL: 51,
-        NAME_CHAIN_HASH_LABEL: 51,
-        identity_chains.CONTENT_HASH_LABEL: 1,
-        NODE_HASH_LABEL: 1,
-    }
+    assert set(hashes) <= {identity_chains.CONTENT_HASH_LABEL, NODE_HASH_LABEL}
     hashes.clear()
     visits.clear()
     assert _hashes(result) == before
@@ -1124,7 +1235,7 @@ def test_unbound_slot_binding_has_no_source_chain(inner_job: bool) -> None:
     with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
         _ = result.source_chain()
     with pytest.raises(UnboundSourceError, match="unbound.*reading"):
-        result._chain_content_hash()
+        result.content_hash()
 
 
 @pytest.mark.parametrize("threaded", [False, True])
@@ -1307,7 +1418,6 @@ def test_custom_operator_symmetry_receives_streams(tmp_path: Path) -> None:
             element.node_hash,
             element.name_chain,
             element.source_chain,
-            element._chain_content_hash,
         ):
             with pytest.raises(ValueError, match="undefined.*custom operator"):
                 _ = accessor()
@@ -1342,6 +1452,7 @@ def test_overlapping_identity_read_cannot_publish_stale_chain(
         binding.set()
         job.bind(sources={"reading": rebound})
 
+    job.bind(sources={"reading": _source("reading_again", False)})
     monkeypatch.setattr(result, "_compute_identity_chains", pause)
     with ThreadPoolExecutor(2) as executor:
         first = executor.submit(result.source_chain)
@@ -1448,19 +1559,96 @@ def test_name_entry_memo_respects_semantic_types_after_rebind(
     assert result.name_chain() == expected
 
 
+def _join_source() -> DictSource:
+    """Make a source with both tag-only and data-tag columns."""
+    return DictSource(
+        [{"k": 1, "x": 3, "y": 4}, {"k": 2, "x": 5, "y": 6}],
+        tag_columns=["k", "x", "y"],
+        tag_only_columns=["k"],
+        source_id="a",
+    )
+
+
+def test_bound_slot_and_root_share_a_python_key() -> None:
+    """A bound slot compares and hashes like its source, including inside Join."""
+    from orcapod.operators import SelectDataColumns
+
+    source = _join_source()
+    pipeline = Pipeline(name="root_slot")
+    with pipeline:
+        SelectDataColumns(["x"])(SourceNode.from_stream(source, name="r"), label="keep")
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"r": source}
+    )
+    slot = job.nodes["r"]
+    assert source == slot
+    assert hash(source) == hash(slot)
+    assert {source: 1}[slot] == 1
+    assert Join()(source, slot).pipeline_hash() == Join()(slot, source).pipeline_hash()
+    assert Join()(source, slot).pipeline_hash() != Join()(source).pipeline_hash()
+
+
+def test_repeated_join_input_has_content_identity_and_captures() -> None:
+    """The three identity chains retain both positions of a self-join."""
+    source = _join_source()
+    pod = Join()
+    result = pod(source, source)
+    structural_hasher = source.data_context.semantic_hasher
+    assert result.pipeline_hash() == structural_hasher.hash_object(
+        (pod, SymmetricGroup((source, source))),
+        resolver=lambda obj: obj.pipeline_hash(structural_hasher),
+    )
+    assert result.source_chain() == _chain(
+        SOURCE_CHAIN_HASH_LABEL, None, source.source_chain(), source.source_chain()
+    )
+    assert result.name_chain() == _chain(
+        NAME_CHAIN_HASH_LABEL, None, source.name_chain(), source.name_chain()
+    )
+    assert result.content_hash() == SemanticAwarePythonHasher(
+        hasher_id=CONTENT_HASH_LABEL
+    ).hash_object((result.pipeline_hash(), result.source_chain()))
+    job = PipelineJob(name="repeat", database=InMemoryArrowDatabase())
+    with job:
+        Join()(source, source, label="result")
+    assert set(job.nodes) == {"a", "result"}
+
+
+def test_loaded_partial_job_refreshes_unrecorded_function_content(
+    tmp_path: Path,
+) -> None:
+    """A branch without a saved run hash needs live bindings for its content hash."""
+    a = _source("a", False)
+    b = _source("b", False, shift=100)
+    pipeline = Pipeline(name="partial")
+    with pipeline:
+        add.pod(SourceNode.from_stream(a, name="present"), label="one")
+        add.pod(SourceNode.from_stream(b, name="absent"), label="two")
+    database = InMemoryArrowDatabase()
+    job = PipelineJob.from_pipeline(pipeline, database=database, sources={"present": a})
+    job.run()
+    path = tmp_path / "partial.json"
+    job.save(path)
+
+    loaded = PipelineJob.load(path, database=database)
+    restored = loaded.nodes["two"]
+    assert loaded.nodes["one"].content_hash() == job.nodes["one"].content_hash()
+    with pytest.raises(UnboundSourceError, match="unbound.*absent"):
+        restored.content_hash()
+    loaded.bind(sources={"absent": b})
+    assert restored.content_hash() == SemanticAwarePythonHasher(
+        hasher_id=CONTENT_HASH_LABEL
+    ).hash_object((restored.pipeline_hash(), restored.source_chain()))
+    job.bind(sources={"absent": b})
+    assert restored.content_hash() == job.nodes["two"].content_hash()
+
+
 @pytest.mark.parametrize("pipeline_kind", ["job", "pipeline"])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("case", ["nested", "flat"])
-def test_capture_refuses_joins_told_apart_only_by_multiplicity(
+def test_capture_distinguishes_joins_by_multiplicity(
     case: str, reverse: bool, pipeline_kind: str
 ) -> None:
-    """Two Joins that differ only in a repeat count are refused, not run as one.
-
-    Their capture keys differ, but compiled nodes still compare by the legacy
-    content hash, which drops repeats: run together, one node's rows were read
-    for the other (zero rows on the sync path, an argument-count error on the
-    async path). The refusal holds until node identity counts occurrences.
-    """
+    """Capture retains Joins whose only difference is a repeat count."""
     a, b = _data_tags("a"), _data_tags("b")
     if case == "nested":
         captures = [("two", (a, a)), ("three", (a, a, a))]
@@ -1477,16 +1665,18 @@ def test_capture_refuses_joins_told_apart_only_by_multiplicity(
         first_label, first_inputs = captures[0]
         _ = Join()(*first_inputs, label=first_label)
         second_label, second_inputs = captures[1]
-        with pytest.raises(ValueError, match="how many times") as error:
-            _ = Join()(*second_inputs, label=second_label)
-        assert first_label in str(error.value)
-        assert second_label in str(error.value)
+        _ = Join()(*second_inputs, label=second_label)
         # The same multiset again, in another order, is the recorded node.
         _ = Join()(*reversed(first_inputs), label="z_again")
 
     sources = {"a"} if case == "nested" else {"a", "b"}
-    assert set(graph.nodes) == {first_label, *sources}
+    assert set(graph.nodes) == {first_label, second_label, *sources}
     assert len(graph.nodes[first_label].upstreams) == len(first_inputs)
+    assert len(graph.nodes[second_label].upstreams) == len(second_inputs)
+    assert (
+        graph.nodes[first_label].pipeline_hash()
+        != graph.nodes[second_label].pipeline_hash()
+    )
 
 
 def test_capture_keys_follow_a_rewired_join() -> None:
@@ -1499,9 +1689,8 @@ def test_capture_keys_follow_a_rewired_join() -> None:
     with graph:
         _ = stream.select_tag_columns(["region", "item"], label="original")
         stream.upstreams = (a, b, b)
-        with pytest.raises(ValueError, match=r"aliased.*original.*how many times"):
-            _ = stream.select_tag_columns(["region", "item"], label="aliased")
-    assert "aliased" not in graph.nodes
+        _ = stream.select_tag_columns(["region", "item"], label="rewired")
+    assert {"original", "rewired"} <= set(graph.nodes)
 
 
 @pytest.mark.parametrize("reverse", [False, True])

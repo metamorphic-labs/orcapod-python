@@ -10,10 +10,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import groupby
-from threading import RLock
 from typing import TYPE_CHECKING, ClassVar, TypeVar, final
 from weakref import WeakValueDictionary
 
+from orcapod.core.output_bindings import identity_lock, require_current_outputs
 from orcapod.errors import UnboundSourceError
 from orcapod.protocols.hashing_protocols import IdentityChains
 from orcapod.types import ContentHash
@@ -135,6 +135,14 @@ class IdentityWalk:
         """Reuse the node's cached chains, recording dependencies through wrappers."""
         if not isinstance(element, IdentityChainsMixin):
             return element._identity_chains(self)  # pyright: ignore[reportPrivateUsage]  # Transparent stream wrapper.
+
+        if self._consumer is None:
+            from orcapod.core.streams.base import StreamBase
+
+            if isinstance(element, StreamBase):
+                require_current_outputs(element)
+            else:
+                require_current_outputs(*element._identity_inputs())
 
         self.depend_on(element)
         consumer = self._consumer
@@ -336,10 +344,10 @@ class IdentityChainsMixin(ABC):
 
     # A walk spans arbitrary slots and wrappers, including bindings between jobs.
     # Guard its reverse edges and memo publication with the same lock as binding.
-    _identity_lock: ClassVar[AbstractContextManager[object]] = RLock()
+    _identity_lock: ClassVar[AbstractContextManager[object]] = identity_lock
 
     # Defaults cover loaded stubs constructed without __init__.
-    _identity_cache: dict[tuple[str, bool], IdentityChains] | None = None
+    _identity_cache: dict[tuple[str, bool, bool], IdentityChains] | None = None
     _identity_name_hashes: dict[tuple[str, tuple[object, ...]], ContentHash] | None = (
         None
     )
@@ -457,9 +465,11 @@ class IdentityChainsMixin(ABC):
         if self._identity_cache is None:
             self._identity_cache = {}
         hasher_id = walk.hasher.hasher_id
-        if not walk.include_sources and (hasher_id, True) in self._identity_cache:
-            return self._identity_cache[hasher_id, True]
-        key = (hasher_id, walk.include_sources)
+        guarded = reading_identity_chains()
+        full_key = (hasher_id, True, guarded)
+        if not walk.include_sources and full_key in self._identity_cache:
+            return self._identity_cache[full_key]
+        key = (hasher_id, walk.include_sources, guarded)
         if key not in self._identity_cache:
             self._identity_cache[key] = self._compute_identity_chains(walk)
         return self._identity_cache[key]
@@ -573,30 +583,51 @@ class IdentityChainsMixin(ABC):
                 .names
             )
 
-    def _chain_content_hash(self) -> ContentHash:
-        """Combine structure and sources. This becomes ``content_hash()`` at the switch.
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Combine the pipeline hash and the bound source chain.
 
         Raises:
             UnboundSourceError: If any contributing source slot is unbound.
         """
-        with self._identity_lock, _identity_read():
-            walk = IdentityWalk(self._identity_hasher, include_sources=True)
+        with self._identity_lock:
+            walk = IdentityWalk(
+                self._identity_hasher if hasher is None else hasher,
+                include_sources=True,
+            )
             chains = walk.visit(self)
             if chains.sources is None:
                 names = ", ".join(repr(name) for name in sorted(chains.unbound_slots))
-                raise UnboundSourceError(
-                    f"Content identity is undefined for unbound source slots {names}."
+                detail = (
+                    f"unbound source slots {names}"
+                    if names
+                    else "an upstream source is unbound"
                 )
+                raise UnboundSourceError(f"Content identity is undefined for {detail}.")
             return self._identity_hash(
                 CONTENT_HASH_LABEL, (chains.pipeline_hash(walk.hasher), chains.sources)
             )
 
     def node_hash(self) -> ContentHash:
         """Combine structure and slot names."""
-        with self._identity_lock, _identity_read():
+        with _identity_read():
+            return self._name_based_hash()
+
+    def _name_based_hash(self) -> ContentHash:
+        """Combine structure and names using the current identity read policy."""
+        with self._identity_lock:
             walk = IdentityWalk(self._identity_hasher, include_sources=False)
             chains = walk.visit(self)
             structure = chains.node_pipeline_hash or chains.pipeline_hash
             return self._identity_hash(
                 NODE_HASH_LABEL, (structure(walk.hasher), chains.names)
             )
+
+
+def graph_hash(element: IdentityChainProtocol) -> ContentHash:
+    """Key a bound element by content and an unbound declaration by name."""
+    try:
+        return element.content_hash()
+    except UnboundSourceError:
+        if isinstance(element, IdentityChainsMixin):
+            return element._name_based_hash()  # pyright: ignore[reportPrivateUsage]  # Graph building supports live operators.
+        return element.node_hash()

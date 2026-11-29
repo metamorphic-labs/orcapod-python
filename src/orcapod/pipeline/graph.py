@@ -215,7 +215,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             descriptor: dict[str, Any] = {
                 "node_type": node.node_type,
                 "label": node.label,
-                "content_hash": node.content_hash().to_string(),
+                "content_hash": content_hash_str,
                 "pipeline_hash": node.pipeline_hash().to_string(),
                 # A node's own Arrow types are the saved authority (ITL-640): the
                 # types its rows have, from its typed zero-row table, never types
@@ -489,7 +489,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     # class this process has not registered yet (ITL-1138).
                     node._keep_saved(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
                         pipeline_hash=descriptor.get("pipeline_hash"),
-                        content_hash=descriptor.get("content_hash"),
                         saved_types={"tag": saved_tag, "data": saved_data},
                         nullable=saved_nullable,
                     )
@@ -707,7 +706,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         # Shared read-only structural state (recording + compiled)
         clone._name = self._name
         clone._invocation_lut = self._invocation_lut
-        clone._legacy_invocation_keys = self._legacy_invocation_keys
         clone._capture_key_generation = self._capture_key_generation
         clone._capture_stream_keys = {}
         clone._invocation_input_keys = self._invocation_input_keys

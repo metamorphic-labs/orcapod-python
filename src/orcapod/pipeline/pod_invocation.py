@@ -1,8 +1,8 @@
 """PodInvocation — minimal recording primitives for pipeline invocations.
 
 These lightweight value objects capture a pod-plus-streams invocation at
-recording time. Their legacy content hash mirrors the compiled node's.
-The capture registry retains argument occurrences independently of that hash.
+recording time. Bound capture keys use the structure and source chain,
+and unbound capture keys use the structure and name chain.
 """
 
 from __future__ import annotations
@@ -12,7 +12,9 @@ from weakref import ReferenceType
 
 from orcapod.contexts import resolve_context
 from orcapod.core.base import ContentIdentifiableBase, PipelineElementBase
+from orcapod.core.output_bindings import require_current_outputs
 from orcapod.core.identity_chains import (
+    graph_hash,
     pipeline_argument_group,
     structural_argument_symmetry,
     IdentityChainsMixin,
@@ -20,13 +22,12 @@ from orcapod.core.identity_chains import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import MutableMapping
+    from collections.abc import Callable, MutableMapping
 
     from orcapod.protocols.core_protocols import (
         ArgumentGroup,
         FunctionPodProtocol,
         OperatorPodProtocol,
-        PodProtocol,
         SideEffectPodProtocol,
         StreamProtocol,
     )
@@ -34,9 +35,7 @@ if TYPE_CHECKING:
     from orcapod.types import ContentHash
 
 
-CaptureStreamKeys = tuple[
-    "StreamProtocol | ReferenceType[StreamProtocol]", "ContentHash", "ContentHash"
-]
+CaptureStreamKeys = tuple["StreamProtocol | ReferenceType[StreamProtocol]", str]
 
 
 class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both hash bases use cooperative super().__init__.
@@ -44,11 +43,8 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
 ):
     """Abstract recording primitive for a pod applied to input streams.
 
-    ``PodInvocation.identity_structure()`` returns
-    ``(pod, pod.argument_symmetry(input_streams))``, which mirrors
-    ``StreamBase.identity_structure()`` and therefore guarantees that the
-    hash of a ``PodInvocation`` equals the hash of the corresponding
-    compiled node (``FunctionNode`` / ``OperatorNode``).
+    Its identity follows the pod and each argument occurrence, as on the
+    corresponding compiled node.
 
     Args:
         pod: The pod being invoked (function or operator).
@@ -109,22 +105,21 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         self, hasher: SemanticHasherProtocol | None = None
     ) -> ContentHash:
         """Return the structure hash of this invocation."""
+        require_current_outputs(*self._input_streams)
         return super().pipeline_hash(
             self._identity_hasher if hasher is None else hasher
         )
 
-    def identity_structure(self) -> Any:
-        """Return ``(pod, pod.argument_symmetry(input_streams))``.
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Return the invocation's structure and bound-source identity."""
+        return IdentityChainsMixin.content_hash(self, hasher)
 
-        This matches the identity structure of the corresponding compiled
-        node, ensuring hash equality between invocation and node.
-        """
-        if isinstance(self, OperatorInvocation):
-            require_builtin_operator_identity(self._pod)
-        return (self._pod, self._pod.argument_symmetry(self._input_streams))
+    def identity_structure(self) -> Any:
+        return self.pipeline_identity_structure()
 
     def pipeline_identity_structure(self) -> Any:
         """Return the pod and its complete structural argument group."""
+        require_current_outputs(*self._input_streams)
         if isinstance(self, OperatorInvocation):
             require_builtin_operator_identity(self._pod)
         return (
@@ -133,38 +128,12 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         )
 
     def capture_keys(
-        self, streams: MutableMapping[int, CaptureStreamKeys]
+        self,
+        streams: MutableMapping[int, CaptureStreamKeys],
+        input_key: Callable[[StreamProtocol], str],
     ) -> tuple[str, tuple[str, ...]]:
-        """Resolve multiplicity-aware registry keys while storage keeps its old hash."""
-
-        def invocation_key(
-            pod: PodProtocol,
-            inputs: tuple[StreamProtocol, ...],
-            legacy_key: ContentHash,
-            hasher: SemanticHasherProtocol,
-        ) -> ContentHash:
-            overrides: dict[int, ContentHash] = {}
-            for stream in inputs:
-                _, legacy, key = streams[id(stream)]
-                if key != legacy:
-                    overrides[id(stream)] = key
-            group = pipeline_argument_group(pod, inputs)
-            if not overrides and group == pod.argument_symmetry(inputs):
-                return legacy_key
-
-            def resolve(obj: Any) -> ContentHash:
-                key = overrides.get(id(obj))
-                return key if key is not None else obj.content_hash(hasher)
-
-            # The semantic hasher sorts SymmetricGroup members without deduplicating
-            # them. The legacy set encoding stays equivalent when none were lost.
-            return hasher.hash_object((pod, group), resolver=resolve)
-
-        # Walk uncached streams bottom-up. The memo is keyed by object identity:
-        # distinct streams can share a legacy digest but have different repeats.
-        pending: list[
-            tuple[StreamProtocol, tuple[PodProtocol, tuple[StreamProtocol, ...]] | None]
-        ] = [(stream, None) for stream in reversed(self.input_streams)]
+        """Compute graph keys bottom-up so deep captures stay stack-safe."""
+        pending = [(stream, False) for stream in reversed(self.input_streams)]
         while pending:
             stream, expanded = pending.pop()
             stream_id = id(stream)
@@ -172,32 +141,18 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
                 owner = previous[0]
                 if (owner() if isinstance(owner, ReferenceType) else owner) is stream:
                     continue
-            if expanded is None:
-                pod = stream.producer
-                if pod is not None and (inputs := stream.upstreams):
-                    pending.append((stream, (pod, inputs)))
-                    pending.extend((upstream, None) for upstream in reversed(inputs))
-                    continue
-            legacy = stream.content_hash()
-            key = legacy
-            if expanded is not None:
-                pod, inputs = expanded
-                hasher = (
-                    stream.data_context.semantic_hasher
-                    if isinstance(stream, ContentIdentifiableBase)
-                    else self.data_context.semantic_hasher
-                )
-                key = invocation_key(pod, inputs, legacy, hasher)
-            streams[stream_id] = (stream, legacy, key)
+            if (
+                not expanded
+                and stream.producer is not None
+                and (inputs := stream.upstreams)
+            ):
+                pending.append((stream, True))
+                pending.extend((upstream, False) for upstream in reversed(inputs))
+                continue
+            streams[stream_id] = (stream, input_key(stream))
 
-        key = invocation_key(
-            self.pod,
-            self.input_streams,
-            self.content_hash(),
-            self.data_context.semantic_hasher,
-        )
-        return key.to_string(), tuple(
-            streams[id(stream)][2].to_string() for stream in self.input_streams
+        return graph_hash(self).to_string(), tuple(
+            streams[id(stream)][1] for stream in self.input_streams
         )
 
 

@@ -352,11 +352,11 @@ class TestSourceNode:
         assert "SourceJobNode" in r
         assert "test" in r
 
-    def test_content_hash_delegates_to_concrete(self):
+    def test_source_chain_uses_concrete_address(self):
         stream = _make_source()
         node = self._make_job_node(stream)
-        # SourceJobNode with concrete delegates content_hash to the concrete source
-        assert node.content_hash() == stream.content_hash()
+        assert node.source_chain() == stream.source_chain()
+        assert node.content_hash() != stream.content_hash()
 
     def test_upstreams_setter_rejects_nonempty(self):
         node = self._make_job_node()
@@ -454,8 +454,8 @@ class TestNodeContextDelegation:
             data_schema=Schema({"x": int}),
             bound_source=stream,
         )
-        # SourceJobNode delegates content_hash() to concrete when bound
-        assert node.content_hash() == stream.content_hash()
+        assert node.source_chain() == stream.source_chain()
+        assert node.content_hash() != stream.content_hash()
         # pipeline_hash() is schema-based (stable across different data)
         assert node.pipeline_hash() is not None
 
