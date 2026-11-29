@@ -366,6 +366,7 @@ class TestGetFunctionVariationData:
             "function_signature_hash",
             "function_content_hash",
             "git_hash",
+            "output_keys",
         }
 
     def test_function_version_is_the_full_declared_version(self):
