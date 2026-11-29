@@ -11,6 +11,10 @@
 | Same pipeline repeated with different labels | No second exposed step | 2/2, 2/2 on the retained branch | Both readable |
 | Direct + two-slot MergeJoin, either order | Slots, joins and functions | 2/2, 0/2 on both levels | Existing error |
 | Direct + two-slot SemiJoin, either order | Slots, joins and functions | 2/2, 0/2 on both levels | Existing error |
+| Pending job with equal operators on aliased slots | Slots and operators | No run | Both slots and steps restored |
+
+The pending read-only case is covered by
+`test_password_removal_preserves_source_object_consistency` in `test_saved_credentials.py`.
 """
 
 from __future__ import annotations

@@ -2654,13 +2654,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # node map.  This makes job.dag consistent with the compiled-job path
         # (where compile() builds _node_graph from job nodes).
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
+        # Stored views read the persistent nodes directly. Check for shadowed
+        # steps if a load-only run builds an execution graph to fill live views.
         job_dag: OrcaDAG = OrcaDAG()
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
             job_dag.add_node(node)
-        # Keep any existing errors raised while reconstructing the saved keys.
-        _refuse_shadowed_steps(job._persistent_node_map.values())
         for u_hash, v_hash in job._graph_edges:
             u_node = job._persistent_node_map.get(u_hash)
             v_node = job._persistent_node_map.get(v_hash)
