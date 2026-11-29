@@ -144,20 +144,21 @@ class StarfixArrowHasher:
             # Short-circuit: columns that cannot contain semantic types skip
             # the costly Python round-trip. Extension types must pass through
             # so visit_extension can process them.
-            if not (
+            process_values = (
                 isinstance(field.type, pa.ExtensionType)
                 or pa.types.is_struct(field.type)
                 or pa.types.is_list(field.type)
                 or pa.types.is_large_list(field.type)
                 or pa.types.is_fixed_size_list(field.type)
                 or pa.types.is_map(field.type)
-                or b"ARROW:extension:name" in (field.metadata or {})
+            )
+            if not process_values and b"ARROW:extension:name" not in (
+                field.metadata or {}
             ):
                 new_columns.append(table.column(i))
                 new_fields.append(field)
                 continue
 
-            column_data = table.column(i).to_pylist()
             visitor = SemanticHashingVisitor(
                 self._type_converter, self._semantic_hasher
             )
@@ -171,10 +172,15 @@ class StarfixArrowHasher:
                 # it is part of the hash also when the column holds no value
                 # (ITL-967).
                 new_field = visitor.hashed_field(field)
-                processed_data = [
-                    visitor.visit(field.type, value)[1] for value in column_data
-                ]
-                new_columns.append(pa.array(processed_data, type=new_field.type))
+                column = table.column(i)
+                if process_values:
+                    processed_data = [
+                        visitor.visit(field.type, value)[1]
+                        for value in column.to_pylist()
+                    ]
+                    new_columns.append(pa.array(processed_data, type=new_field.type))
+                else:
+                    new_columns.append(column)
                 new_fields.append(new_field)
 
             except MissingOptionalDependencyError:

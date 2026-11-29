@@ -371,6 +371,11 @@ class ArrowTableHandler:
     def __init__(self, arrow_hasher: "ArrowHasherProtocol | None" = None) -> None:
         self._arrow_hasher = arrow_hasher
 
+    def bind_arrow_hasher(self, arrow_hasher: ArrowHasherProtocol) -> None:
+        """Use the owning data context's Arrow hasher when none was supplied."""
+        if self._arrow_hasher is None:
+            self._arrow_hasher = arrow_hasher
+
     def _get_arrow_hasher(self) -> "ArrowHasherProtocol":
         if self._arrow_hasher is not None:
             return self._arrow_hasher
@@ -404,6 +409,11 @@ class OrcapodTableHandler:
 
     def __init__(self, arrow_hasher: "ArrowHasherProtocol | None" = None) -> None:
         self._arrow_hasher = arrow_hasher
+
+    def bind_arrow_hasher(self, arrow_hasher: ArrowHasherProtocol) -> None:
+        """Use the owning data context's Arrow hasher when none was supplied."""
+        if self._arrow_hasher is None:
+            self._arrow_hasher = arrow_hasher
 
     def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> ContentHash:
         from orcapod.hashing.orcapod_table import OrcapodTable

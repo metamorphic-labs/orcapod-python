@@ -455,9 +455,15 @@ class JSONDataContextRegistry:
         """
         from orcapod.hashing.directory_hashers import require_directory_hash_algorithm
         from orcapod.hashing.hash_utils import require_file_hash_algorithm
+        from orcapod.hashing.orcapod_table import OrcapodTable
+        from orcapod.hashing.semantic_hashing.builtin_handlers import (
+            ArrowTableHandler,
+            OrcapodTableHandler,
+        )
         from orcapod.logical_types.directory_type import Directory
         from orcapod.logical_types.file_type import File
         from orcapod.logical_types.identifier import ValueHashMismatchError
+        import pyarrow as pa
 
         try:
             context_key = spec["context_key"]
@@ -559,6 +565,14 @@ class JSONDataContextRegistry:
                 ref_lut["logical_type_registry"].validate_configured_value_handlers(
                     ref_lut["python_type_handler_registry"]
                 )
+
+            # The semantic hasher is built before the Arrow hasher. Set the table
+            # handlers' default now so their column checks use this context's registry.
+            handler_registry = ref_lut["semantic_hasher"].type_handler_registry
+            for table_type in (pa.Table, pa.RecordBatch, OrcapodTable):
+                handler = handler_registry.get_handler_for_type(table_type)
+                if isinstance(handler, (ArrowTableHandler, OrcapodTableHandler)):
+                    handler.bind_arrow_hasher(ref_lut["arrow_hasher"])
 
             return DataContext(
                 context_key=context_key,

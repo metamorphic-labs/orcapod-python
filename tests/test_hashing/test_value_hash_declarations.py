@@ -1,0 +1,306 @@
+"""Column hashing enforces the value hash declared by a logical type."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pyarrow as pa
+import pytest
+
+import orcapod.contexts as contexts
+from orcapod import function_pod
+from orcapod.contexts.core import DataContext
+from orcapod.core.sources import ArrowTableSource, DictSource
+from orcapod.hashing.semantic_hashing.type_handler_registry import (
+    PythonTypeHandlerRegistry,
+)
+from orcapod.logical_types import ValueHashMismatchError
+from orcapod.logical_types.base_logical_type import BaseLogicalType
+from orcapod.logical_types.identifier import arrow_type_identifier, version_metadata
+from orcapod.logical_types.registry import (
+    make_arrow_extension_type,
+    make_polars_extension_type,
+)
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+from orcapod.types import ContentHash
+from orcapod.utils.arrow_utils import normalize_extension_columns
+from tests.test_logical_types.ignore_list_toy import (
+    LABELLED_HASH_LABEL,
+    Labelled,
+    LabelledHandler,
+    LogicalLabelled,
+)
+
+OTHER_LABEL = "other_v1"
+
+
+@dataclass(frozen=True)
+class Stored:
+    value: int
+
+
+class LogicalStored(BaseLogicalType):
+    logical_type_name = "orcapod.test.value_hash_stored"
+    python_type = Stored
+    metadata = version_metadata(1, "stored")
+    arrow = make_arrow_extension_type(logical_type_name, pa.int64(), metadata)()  # pyright: ignore[reportCallIssue]  # synthesized class takes no arguments
+    polars = make_polars_extension_type(
+        logical_type_name, pa.int64(), metadata.decode()
+    )()  # pyright: ignore[reportCallIssue]  # synthesized class takes no arguments
+
+    def get_arrow_extension_type(self) -> pa.ExtensionType:
+        return self.arrow
+
+    def get_polars_extension_type(self) -> pl.BaseExtension:
+        return self.polars
+
+    def python_to_storage(self, value: Stored, converter: Any = None) -> int:
+        return value.value
+
+    def storage_to_python(self, storage_value: int, converter: Any = None) -> Stored:
+        return Stored(storage_value)
+
+
+class DifferentDeclaration(LabelledHandler):
+    HASH_LABEL = OTHER_LABEL
+
+
+class DifferentResult(LabelledHandler):
+    def hash_ignoring(self, obj: Any, ignore: Iterable[str]) -> ContentHash:
+        return ContentHash(OTHER_LABEL, super().hash_ignoring(obj, ignore).digest)
+
+
+@pytest.fixture
+def context() -> DataContext:
+    result = contexts.create_registry().get_context()
+    converter = result.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(LogicalLabelled(ignore=["label"]))
+    converter.register_logical_type(LogicalStored())
+    result.semantic_hasher.type_handler_registry.register(Labelled, LabelledHandler())
+    return result
+
+
+@pytest.mark.parametrize("tag_only", [True, ("tag_b",)])
+@pytest.mark.asyncio
+async def test_custom_type_columns_and_containers(
+    context: DataContext, tag_only: bool | tuple[str, ...]
+) -> None:
+    def source(label: str, stored: int, *, reverse: bool) -> DictSource:
+        values: dict[str, Any] = {
+            "tag_a": Labelled(2, label),
+            "tag_b": Stored(stored),
+            "data_a": [Labelled(3, label)],
+            "data_b": {Stored(stored)},
+            "data_c": {Labelled(4, label)},
+            "data_d": [[Stored(stored)]],
+        }
+        columns = ["tag_a", "tag_b"]
+        return DictSource(
+            [dict(reversed(values.items())) if reverse else values],
+            tag_columns=list(reversed(columns)) if reverse else columns,
+            tag_only_columns=tag_only,
+            data_context=context,
+        )
+
+    first = source("one", 5, reverse=False)
+    reordered = source("two", 5, reverse=True)
+    changed = source("two", 6, reverse=True)
+    assert first.source_id == reordered.source_id
+    assert first.pipeline_hash() == reordered.pipeline_hash()
+    assert first.source_id != changed.source_id
+    for stream in (first, reordered, changed):
+        assert [data.content_hash() for _, data in stream.iter_data()] == [
+            data.content_hash() async for _, data in stream.async_iter_data()
+        ]
+    assert (
+        next(first.iter_data())[1].content_hash()
+        == next(reordered.iter_data())[1].content_hash()
+    )
+    assert (
+        next(first.iter_data())[1].content_hash()
+        != next(changed.iter_data())[1].content_hash()
+    )
+
+
+def _mismatch(context: DataContext, case: str) -> tuple[type, Any, str, str]:
+    handlers = context.semantic_hasher.type_handler_registry
+    assert isinstance(handlers, PythonTypeHandlerRegistry)
+    if case == "stored":
+        handlers.register(Stored, LabelledHandler())
+        return Stored, Stored(7), "stored", LABELLED_HASH_LABEL
+    if case == "missing":
+        handlers.unregister(Labelled)
+        found = "no handler"
+    elif case == "declared":
+        handlers.register(Labelled, DifferentDeclaration())
+        found = OTHER_LABEL
+    else:
+        handlers.register(Labelled, DifferentResult())
+        found = OTHER_LABEL
+    return Labelled, Labelled(7, "seven"), LABELLED_HASH_LABEL, found
+
+
+def _assert_mismatch(
+    error: ValueHashMismatchError,
+    column: str,
+    identifier: pa.ExtensionType,
+    declared: str,
+    found: str,
+) -> None:
+    assert error.column == column
+    assert error.stored == arrow_type_identifier(identifier)
+    assert error.declared == declared
+    assert found in error.found
+    assert error.stored.text in str(error)
+
+
+@pytest.mark.parametrize("case", ["missing", "declared", "returned", "stored"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_source_refuses_incompatible_column_handler(
+    context: DataContext, case: str, reverse: bool
+) -> None:
+    value_type, value, declared, found = _mismatch(context, case)
+    fields = {"tag_a": 1, "tag_b": 2, "data_a": 3, "bad": [value]}
+    tags = ["tag_a", "bad"] if reverse else ["tag_a", "tag_b"]
+    identifier = context.type_converter.python_type_to_arrow_type(list[value_type])
+    assert isinstance(identifier, pa.ExtensionType)
+    with pytest.raises(ValueHashMismatchError) as error:
+        DictSource(
+            [dict(reversed(fields.items())) if reverse else fields],
+            tag_columns=tags,
+            tag_only_columns=True,
+            data_context=context,
+        )
+    _assert_mismatch(error.value, "bad", identifier, declared, found)
+
+
+@pytest.mark.parametrize("case", ["missing", "declared", "returned", "stored"])
+@pytest.mark.asyncio
+async def test_function_pod_output_refuses_incompatible_column_handler(
+    context: DataContext, case: str
+) -> None:
+    value_type, value, declared, found = _mismatch(context, case)
+    source = DictSource(
+        [{"tag_b": 2, "x": 3, "tag_a": 1, "y": 4}],
+        tag_columns=["tag_a", "tag_b"],
+        tag_only_columns=True,
+        data_context=context,
+    )
+
+    def output(x: int, y: int) -> tuple[Any, int]:
+        return value, x + y
+
+    output.__annotations__["return"] = tuple[value_type, int]
+    pod = function_pod(output_keys=("bad", "good"), data_context=context)(output).pod
+    identifier = context.type_converter.python_type_to_arrow_type(value_type)
+    assert isinstance(identifier, pa.ExtensionType)
+
+    with pytest.raises(ValueHashMismatchError) as sync_error:
+        for _, row in pod(source).iter_data():
+            row.content_hash()
+    _assert_mismatch(sync_error.value, "bad", identifier, declared, found)
+    with pytest.raises(ValueHashMismatchError) as async_error:
+        tag, data = next(source.iter_data())
+        _, row = await pod.async_process_data(tag, data)
+        assert row is not None
+        row.content_hash()
+    _assert_mismatch(async_error.value, "bad", identifier, declared, found)
+
+
+@pytest.mark.parametrize("row_count", [0, 1])
+def test_source_refuses_labelled_column_in_storage_form(
+    context: DataContext, row_count: int
+) -> None:
+    table = context.type_converter.python_dicts_to_arrow_table(
+        [{"tag_a": 1, "tag_b": 2, "bad": [Labelled(3, "three")], "data_b": 4}]
+    )
+    identifier = table.schema.field("bad").type
+    assert isinstance(identifier, pa.ExtensionType)
+    with pytest.raises(ValueHashMismatchError) as error:
+        ArrowTableSource(
+            normalize_extension_columns(table.slice(0, row_count)),
+            tag_columns=["tag_b", "tag_a"],
+            tag_only_columns=True,
+            data_context=context,
+        )
+    _assert_mismatch(
+        error.value, "bad", identifier, LABELLED_HASH_LABEL, "storage type"
+    )
+
+
+def test_stored_columns_hash_the_same_in_live_and_storage_form(
+    context: DataContext,
+) -> None:
+    table = context.type_converter.python_dicts_to_arrow_table(
+        [
+            {
+                "tag_a": 1,
+                "tag_b": Stored(2),
+                "data_a": Stored(3),
+                "data_b": [Stored(4)],
+            },
+            {
+                "tag_a": 5,
+                "tag_b": Stored(6),
+                "data_a": Stored(7),
+                "data_b": [Stored(8)],
+            },
+        ]
+    )
+    live = ArrowTableSource(
+        table,
+        tag_columns=["tag_a", "tag_b"],
+        tag_only_columns=True,
+        data_context=context,
+    )
+    stored = ArrowTableSource(
+        normalize_extension_columns(table),
+        tag_columns=["tag_b", "tag_a"],
+        tag_only_columns=True,
+        data_context=context,
+    )
+    assert live.source_id == stored.source_id
+    assert live.pipeline_hash() == stored.pipeline_hash()
+
+
+@pytest.mark.parametrize("case", ["missing", "mismatched", "stored"])
+def test_context_checks_configured_value_handlers(tmp_path: Path, case: str) -> None:
+    shipped = contexts.create_registry().logical_types_file
+    registration = json.loads(shipped.read_text())
+    handlers = registration["value_handlers"]
+    if case in ("missing", "mismatched"):
+        file_handler = handlers.pop(1)
+        if case == "mismatched":
+            handlers.append([file_handler[0], handlers[-1][1]])
+        name, declared = "orcapod.file", "sha256"
+    else:
+        handlers.append([{"_type": "pathlib.Path"}, handlers[-1][1]])
+        name, declared = "orcapod.path", "stored"
+
+    config = tmp_path / "logical_types.json"
+    config.write_text(json.dumps(registration))
+    registry = contexts.create_registry(logical_types_file=str(config))
+    with pytest.raises(ValueHashMismatchError) as error:
+        registry.get_context()
+    assert error.value.stored.name == name
+    assert error.value.declared == declared
+    assert error.value.column is None
+
+
+def test_deferred_logical_type_checks_configured_value_handler(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    shipped = contexts.create_registry().logical_types_file
+    registration = json.loads(shipped.read_text())
+    registration["deferred_value_handlers"].clear()
+    config = tmp_path / "logical_types.json"
+    config.write_text(json.dumps(registration))
+    context = contexts.create_registry(logical_types_file=str(config)).get_context()
+    with pytest.raises(ValueHashMismatchError, match="no handler") as error:
+        context.type_converter.python_type_to_arrow_type(torch.Tensor)
+    assert error.value.stored.name == "orcapod.torch.tensor"

@@ -43,9 +43,7 @@ class ArrowTypeDataVisitor(ABC):
 
     @abstractmethod
     def visit_list(
-        self,
-        list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType,
-        data: list | None,
+        self, list_type: "pa.ListType", data: list | None
     ) -> tuple["pa.DataType", Any]:
         """Visit a list type with its data."""
         pass
@@ -401,20 +399,19 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
                 storage_type.value_type, element.metadata
             )
             try:
-                _, values = self._visit_list_elements(
-                    pa.large_list(element_type), storage_value
-                )
+                values = [self.visit(element_type, value)[1] for value in storage_value]
             except ValueHashMismatchError as exc:
                 raise ValueHashMismatchError(
                     identifier, declaration, exc.found
                 ) from exc
-            return pa.large_binary(), prefix + _encode_container_elements(values or [])
+            return pa.large_binary(), prefix + _encode_container_elements(values)
 
         assert python_type is not None and handler is not None
         python_obj = self._type_converter.storage_to_python(storage_value, python_type)
-        if isinstance(handler, IgnoreListHandler) and not isinstance(
-            python_obj, (File, Directory)
-        ):
+        if isinstance(python_obj, (File, Directory)):
+            # Keep the semantic hasher's verification of custom path hashers.
+            content_hash = self._python_hasher.hash_object(python_obj)
+        elif isinstance(handler, IgnoreListHandler):
             # The column's own ignore list is part of its identifier (ITL-981).
             _, ignore, _ = parse_ignore_metadata(identifier.metadata)
             content_hash = handler.hash_ignoring(python_obj, ignore)

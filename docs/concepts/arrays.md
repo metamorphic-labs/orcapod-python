@@ -219,8 +219,10 @@ object array, is not a complete `.npy` file of format 3.0, or does not hold exac
 element bytes its header declares, raises a `ValueError` that names the column.
 
 The extension metadata is `{"ignore":[],"value_hash":"ndarray_v1","version":1}`. It records the
-ignore list, the value hash label and the stored layout version. A null array is a null cell, allowed when the column is annotated
-`np.ndarray | None`.
+ignore list, the value hash label and the stored layout version. The table hash uses
+the column's declared label and ignore list. A context with a missing or incompatible
+array handler raises `ValueHashMismatchError` when the configuration or column is checked.
+A null array is a null cell, allowed when the column is annotated `np.ndarray | None`.
 
 ```python
 import io

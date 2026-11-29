@@ -33,6 +33,8 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from orcapod.logical_types import ValueHashMismatchError
+
 import orcapod as op
 from orcapod import PipelineJob
 from orcapod.contexts import get_default_context
@@ -602,7 +604,24 @@ NESTED_CASES = [
     (container, identifier)
     for container in SOURCE_CONTAINERS
     for identifier in NESTED_IDENTIFIERS
+    if identifier != "File"
 ]
+
+
+@pytest.mark.parametrize("container", SOURCE_CONTAINERS)
+def test_a_nested_labelled_field_in_storage_form_is_refused(container: str) -> None:
+    """A source must not hash a File as a path inside a plain Arrow container."""
+    _, _, table = _nested(container, "File")
+    for data_names in (["x", "w"], ["w", "x"]):
+        with pytest.raises(ValueHashMismatchError) as raised:
+            ArrowTableSource(
+                table.select(["k", "g", *data_names]),
+                tag_columns=["g", "k"],
+                tag_only_columns=True,
+            )
+        assert raised.value.column == data_names[0]
+        assert raised.value.stored.name == "orcapod.file"
+        assert raised.value.declared == "sha256"
 
 
 def _data_schema(schema: pa.Schema) -> pa.Schema:

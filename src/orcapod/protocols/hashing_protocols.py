@@ -145,6 +145,10 @@ class PythonTypeHandlerProtocol(Protocol):
         without re-hashing.  This is useful for handlers that compute content-based
         hashes from external data (e.g. file content, Arrow tables).
 
+        A handler used for a logical type's column exposes ``HASH_LABEL`` and
+        returns a ``ContentHash`` with that label. The column's ``value_hash``
+        declaration selects the algorithm.
+
         Args:
             obj:    The object to hash. Always matches the registered type.
             hasher: The active ``SemanticHasherProtocol``. Use
