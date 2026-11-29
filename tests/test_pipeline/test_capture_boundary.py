@@ -84,8 +84,22 @@ def new_job() -> PipelineJob:
 
 def snapshot(graph: Pipeline | PipelineJob) -> tuple[object, ...]:
     return (
-        tuple(graph.graph.nodes),
-        tuple(graph.graph.edges),
+        tuple((key, dict(attrs)) for key, attrs in graph.graph.nodes(data=True)),
+        tuple(
+            (up, down, dict(attrs)) for up, down, attrs in graph.graph.edges(data=True)
+        ),
+        tuple(
+            (name, tuple((key, id(value)) for key, value in vars(graph)[name].items()))
+            for name in (
+                "_invocation_lut",
+                "_invocation_input_keys",
+                "_source_streams",
+                "_capture_leaves",
+                "_capture_nodes",
+                "_captured_calls",
+            )
+            + (("_captured_wire_keys",) if isinstance(graph, Pipeline) else ())
+        ),
         tuple((label, id(node)) for label, node in graph.nodes.items()),
         tuple((name, id(source)) for name, source in graph.sources.items())
         if isinstance(graph, PipelineJob)
@@ -888,47 +902,31 @@ def test_r51_blueprint_membership() -> None:
         _ = graph.dag.predecessors(job.output)
 
 
-def capture_same_leaf(
-    mode: str, *, explicit_first: bool, compile_between: bool
+@pytest.mark.parametrize("kind", [Pipeline, PipelineJob])
+@pytest.mark.parametrize("compile_between", [False, True])
+@pytest.mark.parametrize("explicit_first", [True, False], ids=["r53", "r54"])
+def test_r53_r54_mixed_capture_refused(
+    kind, compile_between: bool, explicit_first: bool
 ) -> None:
-    job = new_job()
+    graph = kind("mixed", auto_compile=False)
     source = src()
-    explicit = SourceNode.from_stream(source, name="a")
-    first = (
-        (double.pod, explicit, "declared")
-        if explicit_first
-        else (triple.pod, source, "direct")
-    )
-    second = (
-        (triple.pod, source, "direct")
-        if explicit_first
-        else (double.pod, explicit, "declared")
-    )
-    with job:
-        first[0](first[1], label=first[2])
-        if not compile_between:
-            second[0](second[1], label=second[2])
+    declaration = SourceNode.from_stream(source, name="a")
+    declared = partial(double.pod, declaration, label="declared")
+    direct = partial(triple.pod, source, label="direct")
+    first, second = (declared, direct) if explicit_first else (direct, declared)
+    with graph:
+        first()
     if compile_between:
-        slot_key = job.a.node_hash()
-        with job:
-            second[0](second[1], label=second[2])
-        assert job.a.node_hash() == slot_key
-    assert set(job.sources) == {"a"}
-    assert job.sources["a"] is source
-    assert job.declared.upstreams[0] is job.a is job.direct.upstreams[0]
-    run(job, mode)
-    assert sorted(job.declared.as_table()["doubled"].to_pylist()) == [6, 8]
-    assert sorted(job.direct.as_table()["tripled"].to_pylist()) == [9, 12]
-
-
-@pytest.mark.parametrize("compile_between", [False, True])
-def test_r53_same_leaf_explicit_then_implicit(mode: str, compile_between: bool) -> None:
-    capture_same_leaf(mode, explicit_first=True, compile_between=compile_between)
-
-
-@pytest.mark.parametrize("compile_between", [False, True])
-def test_r54_same_leaf_implicit_then_explicit(mode: str, compile_between: bool) -> None:
-    capture_same_leaf(mode, explicit_first=False, compile_between=compile_between)
+        graph.compile()
+    with graph:
+        refused(
+            graph,
+            second,
+            "The same source object is already declared under slot 'a'. Use the "
+            "slot declaration or capture the source directly (ITL-1559).",
+        )
+    graph.compile()
+    assert set(graph.nodes) == {"a", "declared" if explicit_first else "direct"}
 
 
 @pytest.fixture(params=["pipeline", "job"])
@@ -1449,10 +1447,11 @@ def test_capture_namespace_cross_product(
     job = new_job()
     held, binding = claim_named_capture(job, holder, 0, mode, tmp_path)
     if holder in FOREIGN_CAPTURE_KINDS:
+        before = snapshot(job)
         with pytest.raises(InconsistentSourceError, match="from outside this job"):
             with job:
                 double.pod(held, label="first_branch")
-        assert not job.graph.nodes
+        assert snapshot(job) == before
         return
 
     with job:
@@ -1580,3 +1579,185 @@ def test_refusals_record_nothing() -> None:
         triple.pod(source, label="after")
     assert set(job.nodes) == {"a", "before", "after"}
     assert job.sources["a"] is source
+
+
+@pytest.mark.parametrize("kind", [Pipeline, PipelineJob])
+def test_r39_automatic_step_shares_its_new_slot_name(
+    kind: type[Pipeline] | type[PipelineJob], mode: str
+) -> None:
+    source = src(double.pod.label)
+    with Pipeline("automatic") if kind is Pipeline else new_job() as graph:
+        double.pod(source)
+    name = double.pod.label
+    step, slot = (
+        (f"{name}_2", f"{name}_1") if kind is Pipeline else (f"{name}_1", f"{name}_2")
+    )
+    assert isinstance(graph.nodes[slot], (SourceNode, SourceJobNode))
+    assert graph.nodes[step].upstreams[0] is graph.nodes[slot]
+    job = (
+        PipelineJob.from_pipeline(
+            graph, database=InMemoryArrowDatabase(), sources={name: source}
+        )
+        if isinstance(graph, Pipeline)
+        else graph
+    )
+    run(job, mode)
+    assert job.nodes[step].as_table()["doubled"].to_pylist() == [6, 8]
+
+
+@pytest.mark.parametrize("outer_kind", [Pipeline, PipelineJob])
+@pytest.mark.parametrize("inner_kind", [Pipeline, PipelineJob])
+def test_r71_stacked_capture_refuses_without_recording(outer_kind, inner_kind) -> None:
+    outer = outer_kind("outer", auto_compile=False)
+    inner = inner_kind("inner", auto_compile=False)
+    slot = SourceNode.from_stream(src(), name="slot")
+    before_outer = snapshot(outer)
+    with outer, inner:
+        refused(
+            inner,
+            lambda: double.pod(slot, label="refused"),
+            foreign(graph="job" if inner_kind is PipelineJob else "pipeline"),
+        )
+    assert snapshot(outer) == before_outer
+    with inner:
+        double.pod(slot, label="accepted")
+    inner.compile()
+    assert set(inner.nodes) == {"slot", "accepted"}
+
+
+@pytest.mark.parametrize("entry", ["from_pipeline", "bind", "setter"])
+@pytest.mark.parametrize(
+    "collision",
+    [
+        "slot_step",
+        "same_object",
+        "equal_prebuilt",
+        "equal_raw",
+        "distinct_prebuilt",
+        "distinct_raw",
+    ],
+)
+def test_bind_namespace_cross_product(entry: str, collision: str, mode: str) -> None:
+    source = src("replacement")
+    original = src("a", 8)
+    distinct = collision.startswith("distinct")
+    other = src("other", 11) if distinct else source
+    if collision == "slot_step":
+        replacement, bound_b = source, double.pod(source)
+    elif collision.endswith("prebuilt"):
+        replacement, bound_b = (
+            SelectDataColumns(["x"])(source),
+            SelectDataColumns(["x"])(other),
+        )
+    elif collision.endswith("raw"):
+        replacement, bound_b = raw(source), raw(other)
+    else:
+        replacement = bound_b = source
+
+    db = InMemoryArrowDatabase()
+    with Pipeline("late_collision") as graph:
+        a = SourceNode.from_stream(original, name="a")
+        b = SourceNode.from_stream(bound_b, name="b")
+        inside = double.pod(a, label="inside")
+        plus.pod(inside, label="after_inside")
+        (plus if collision == "slot_step" else triple).pod(b, label="after_outside")
+
+    def message(a_name: str, b_name: str) -> str:
+        if collision == "slot_step":
+            return (
+                f"Slot {b_name!r} and an in-graph step share a legacy execution identity. "
+                "Capture the step inside the graph and reuse its output (ITL-1559)."
+            )
+        first, second = sorted((a_name, b_name))
+        if collision == "same_object":
+            return (
+                f"Source 'dict_v1:replacement' would be read by slots {first!r} and {second!r}. "
+                "One source object on two slots is not supported yet (ITL-1559, "
+                "step 6). Read it through one slot and branch from that slot."
+            )
+        return (
+            f"Slots {first!r} and {second!r} share a legacy execution identity. Bind distinct "
+            "sources to the slots, or read through one slot and branch from it (ITL-1559)."
+        )
+
+    if entry == "from_pipeline":
+
+        def instantiate() -> PipelineJob:
+            return PipelineJob.from_pipeline(
+                graph, sources={"a": replacement, "b": bound_b}, database=db
+            )
+
+        if not distinct:
+            refused(graph, instantiate, message("a", "b"))
+            return
+        job = instantiate()
+    else:
+        with new_job() as job:
+            inside = double.pod(original, label="inside")
+            plus.pod(inside, label="after_inside")
+            (plus if collision == "slot_step" else triple).pod(
+                bound_b, label="after_outside"
+            )
+        slot_a = job.a
+        slot_b = next(
+            slot for slot in job.source_pods.values() if slot.bound_source is bound_b
+        )
+        before_times = (slot_a.last_modified, slot_b.last_modified)
+
+        def bind() -> None:
+            if entry == "bind":
+                job.bind(sources={"a": replacement}, database=db)
+            else:
+                slot_a.bound_source = replacement
+
+        if distinct:
+            bind()
+        else:
+            refused(job, bind, message("a", slot_b.name))
+            assert slot_a.bound_source is original and slot_b.bound_source is bound_b
+            assert (slot_a.last_modified, slot_b.last_modified) == before_times
+            assert job.database is not db
+
+    run(job, mode)
+    assert job.after_inside.as_table()["plus"].to_pylist() == (
+        [7, 9] if distinct else [17, 19]
+    )
+    if collision == "slot_step":
+        assert job.after_outside.as_table()["plus"].to_pylist() == [7, 9]
+    else:
+        assert job.after_outside.as_table()["tripled"].to_pylist() == (
+            [33, 36] if distinct else [9, 12]
+        )
+
+
+@pytest.mark.parametrize("entry", ["bind", "setter"])
+def test_r67_rebind_checks_current_step_identity(entry: str, mode: str) -> None:
+    original = src("a", 8)
+    replacement = src("replacement")
+    outside = double.pod(src("independent", 11))
+    with new_job() as job:
+        inside = double.pod(original, label="inside")
+        plus.pod(inside, label="after_inside")
+        plus.pod(outside, label="after_outside")
+    _ = job.inside.content_hash()  # Warm the identity before replacing its input.
+    job.bind(sources={"a": replacement})
+    slot = next(
+        slot for slot in job.source_pods.values() if slot.bound_source is outside
+    )
+    alias = double.pod(replacement)
+
+    def bind() -> None:
+        if entry == "bind":
+            job.bind(sources={slot.name: alias})
+        else:
+            slot.bound_source = alias
+
+    refused(
+        job,
+        bind,
+        f"Slot {slot.name!r} and an in-graph step share a legacy execution identity. "
+        "Capture the step inside the graph and reuse its output (ITL-1559).",
+    )
+    run(job, mode)
+    assert job.after_inside.as_table()["plus"].to_pylist() == [7, 9]
+    assert job.after_outside.as_table()["plus"].to_pylist() == [23, 25]

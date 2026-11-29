@@ -7,7 +7,7 @@ import enum
 import logging
 import sys
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
 from orcapod.core.identity_chains import assign_graph_key, graph_key
+from orcapod.core.base import live_content_hashes
 from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
@@ -34,7 +35,11 @@ from orcapod.errors import (
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
 )
-from orcapod.pipeline.base import AbstractPipelineBase, _leaf_object
+from orcapod.pipeline.base import (
+    AbstractPipelineBase,
+    _leaf_object,
+    require_separate_legacy_roles,
+)
 from orcapod.pipeline.dag import (
     OrcaDAG,
     default_node_key,
@@ -49,6 +54,11 @@ from orcapod.pipeline.node_run import (
     clear_run_rows,
     legacy_execution_dag,
     plan_run,
+)
+from orcapod.pipeline.pod_invocation import (
+    FunctionInvocation,
+    OperatorInvocation,
+    SideEffectInvocation,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
@@ -74,7 +84,7 @@ from orcapod.pipeline.source_consistency import (
 )
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
-from orcapod.types import NodeConfig
+from orcapod.types import ContentHash, NodeConfig
 from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
@@ -99,6 +109,7 @@ if TYPE_CHECKING:
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+    from orcapod.protocols.hashing_protocols import ContentIdentifiableProtocol
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 logger = logging.getLogger(__name__)
@@ -777,12 +788,81 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ]
         refuse_restriction_conflicts(nodes, rebinding=rebinding)
         replacements = {id(slot): source for slot, source in rebinding}
-        require_distinct_slot_bindings(
-            (node.name, replacements.get(id(node), node.bound_source))
+        slots = {
+            node.name: replacements.get(id(node), node.bound_source)
             for node in nodes
             if isinstance(node, SourceJobNode)
-        )
+        }
+        require_distinct_slot_bindings(slots.items())
+        if prepared:
+            with live_content_hashes():
+                self._validate_bound_execution_roles(slots, prepared)
         return prepared
+
+    def _validate_bound_execution_roles(
+        self,
+        bindings: dict[str, cp.StreamProtocol | None],
+        prepared: Sequence[
+            tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]
+        ],
+    ) -> None:
+        """Check live execution identities with the proposed bindings in isolation."""
+        bound = {
+            name: source for name, source in bindings.items() if source is not None
+        }
+        by_digest: dict[ContentHash, str] = {}
+        if len(bound) > 1:
+            for name, source in bound.items():
+                digest = source.content_hash()
+                first = by_digest.setdefault(digest, name)
+                if first != name:
+                    raise InconsistentSourceError(
+                        f"Slots {first!r} and {name!r} share a legacy execution identity. "
+                        "Bind distinct sources to the slots, or read through one slot "
+                        "and branch from it (ITL-1559)."
+                    )
+        if not any(
+            not isinstance(source, (RootSource, SourceNodeBase))
+            and (source.producer is not None or source.upstreams)
+            for source in bound.values()
+        ):
+            return
+
+        # Use fresh copies for changed slots and affected steps. Inspecting the
+        # proposal must not invalidate live caches or advance modification times.
+        shadow: dict[int, cp.StreamProtocol] = {}
+        for slot, source, form in prepared:
+            candidate = SourceJobNode.from_stream(slot.as_node())
+            candidate._apply_binding(source, form)  # pyright: ignore[reportPrivateUsage]  # only the temporary slot is changed
+            shadow[id(slot)] = candidate
+
+        steps: list[ContentIdentifiableProtocol] = []
+        nodes = cast(
+            "Iterable[JobNode | SideEffectJobNode]", self._persistent_node_map.values()
+        )
+        for node in nodes:
+            if isinstance(node, SourceJobNode):
+                continue
+            candidate: ContentIdentifiableProtocol = node
+            upstreams = node.upstreams
+            if not self._loaded and any(id(up) in shadow for up in upstreams):
+                inputs = tuple(shadow.get(id(up), up) for up in upstreams)
+                if isinstance(node, SideEffectJobNode):
+                    pod = node.producer
+                    assert pod is not None  # A live side-effect node has its pod.
+                    invocation = SideEffectInvocation(pod, inputs)
+                elif isinstance(node, FunctionJobNode):
+                    invocation = FunctionInvocation(node.producer, inputs)
+                else:
+                    invocation = OperatorInvocation(node.producer, inputs)
+                replacement: cp.StreamProtocol = self._node_from_invocation(
+                    invocation, inputs
+                )
+                shadow[id(node)] = replacement
+                candidate = replacement
+            steps.append(candidate)
+        for name, source in bound.items():
+            require_separate_legacy_roles(name, source, steps)
 
     def _apply_source_bindings(
         self,

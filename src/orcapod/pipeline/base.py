@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Hashable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
 from itertools import chain
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+    from orcapod.protocols.hashing_protocols import ContentIdentifiableProtocol
     from orcapod.types.provenance import Highlight
 else:
     nx = LazyModule("networkx")
@@ -57,6 +60,9 @@ else:
 logger = logging.getLogger(__name__)
 
 NodeT = TypeVar("NodeT", bound=Hashable)
+_capture_batch: ContextVar[tuple[object, set[int], list[Callable[[], None]]] | None] = (
+    ContextVar("capture_batch", default=None)
+)
 
 
 def _refuse_sources_sharing_a_slot_name(
@@ -103,6 +109,42 @@ def _leaf_object(stream: cp.StreamProtocol) -> cp.StreamProtocol:
     return stream
 
 
+def _call_id(
+    pod: object, inputs: Iterable[StreamProtocol]
+) -> tuple[int, tuple[int, ...]]:
+    return id(pod), tuple(id(stream) for stream in inputs)
+
+
+def require_separate_legacy_roles(
+    name: str,
+    leaf: StreamProtocol,
+    steps: Iterable[ContentIdentifiableProtocol],
+) -> None:
+    """Refuse an independent slot that would displace a computed step."""
+    if isinstance(leaf, (RootSource, SourceNodeBase)) or (
+        leaf.producer is None and not leaf.upstreams
+    ):
+        return
+    digest = leaf.content_hash()
+    for step in steps:
+        try:
+            matches = step.content_hash() == digest
+        except NotImplementedError:
+            # A custom operator may not expose its recorded invocation's identity.
+            # The concrete stream can still identify the original call.
+            if not isinstance(step, PodInvocation):
+                continue
+            matches = _call_id(step.pod, step.input_streams) == _call_id(
+                leaf.producer, leaf.upstreams
+            )
+        if matches:
+            raise InconsistentSourceError(
+                f"Slot {name!r} and an in-graph step share a legacy execution "
+                "identity. Capture the step inside the graph and reuse its "
+                "output (ITL-1559)."
+            )
+
+
 def _leaf_description(stream: cp.StreamProtocol, name: str) -> str:
     if isinstance(stream, RootSource):
         return f"source {stream.source_id!r}"
@@ -140,7 +182,6 @@ class _CaptureName:
     key: str
     stream: StreamProtocol
     step: bool = False
-    explicit: bool = False
 
 
 class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, ABC):
@@ -373,51 +414,73 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self, invocation: PodInvocation, imported: dict[int, str] | None = None
     ) -> str:
         """Validate the invocation and record it immediately."""
+        key, publish = self._prepare_recording(invocation, imported)
+        batch = _capture_batch.get()
+        if batch is not None and batch[0] is self and imported is None:
+            _, declarations, publications = batch
+            claims = {
+                id(stream): stream
+                for stream in invocation.input_streams
+                if isinstance(stream, SourceNode) and stream._compiled_graph_key is None
+            }
+            for token, stream in claims.items():
+                if token in declarations:
+                    receiver = (
+                        "job" if self.source_node_class is SourceJobNode else "pipeline"
+                    )
+                    raise self._foreign_capture_input(stream, receiver)
+            declarations.update(claims)
+            publications.append(publish)
+        else:
+            publish()
+        return key
+
+    def _prepare_recording(
+        self, invocation: PodInvocation, imported: dict[int, str] | None = None
+    ) -> tuple[str, Callable[[], None]]:
+        """Check the entire capture and return its publication callback."""
         key, input_keys, node, leaves = self._validate_invocation(invocation, imported)
         captured: dict[str, PodInvocation | StreamProtocol] = {key: invocation}
         captured.update((leaf_key, stream) for leaf_key, stream, _ in leaves.values())
-        self._remember_wire_keys(captured)
-        for stream in invocation.input_streams:
-            if isinstance(stream, SourceNode) and (
-                stream._compiled_graph_key is None
-                and (imported is None or id(stream) not in imported)
-            ):
-                stream._capture_owner = self._capture_owner
-        for name, (leaf_key, stream, slot) in leaves.items():
-            self._capture_leaves[name] = (leaf_key, stream)
-            self._source_streams[leaf_key] = stream
-            self._capture_nodes[leaf_key] = slot
-        self._captured_calls[
-            self._call_id(invocation.pod, invocation.input_streams)
-        ] = key
-        self._remember_invocation(key, invocation, input_keys)
-        previous_node = self._capture_nodes.get(key)
-        if self._invocation_lut[key] is invocation and (
-            previous_node is None or previous_node.label != node.label
-        ):
-            self._capture_nodes[key] = node
-        self._record_edges(key)
-        return key
+        publish_wire_keys = self._prepare_wire_keys(captured)
 
-    @staticmethod
-    def _call_id(
-        pod: object, inputs: Iterable[StreamProtocol]
-    ) -> tuple[int, tuple[int, ...]]:
-        return id(pod), tuple(id(stream) for stream in inputs)
+        def publish() -> None:
+            publish_wire_keys()
+            for stream in invocation.input_streams:
+                if isinstance(stream, SourceNode) and (
+                    stream._compiled_graph_key is None
+                    and (imported is None or id(stream) not in imported)
+                ):
+                    stream._capture_owner = self._capture_owner
+            for name, (leaf_key, stream, slot) in leaves.items():
+                self._capture_leaves[name] = (leaf_key, stream)
+                self._source_streams[leaf_key] = stream
+                self._capture_nodes[leaf_key] = slot
+            self._captured_calls[_call_id(invocation.pod, invocation.input_streams)] = (
+                key
+            )
+            self._remember_invocation(key, invocation, input_keys)
+            previous_node = self._capture_nodes.get(key)
+            if self._invocation_lut[key] is invocation and (
+                previous_node is None or previous_node.label != node.label
+            ):
+                self._capture_nodes[key] = node
+            self._record_edges(key)
+
+        return key, publish
 
     def _held_key(self, stream: StreamProtocol) -> str | None:
         if self._node_graph is not None and stream in self._node_graph:
             return str(node_key_in(self._node_graph, stream))  # pyright: ignore[reportArgumentType]  # membership proved above
         if isinstance(stream, StreamBase) and stream._was_recorded_by(self):
-            return self._captured_calls.get(
-                self._call_id(stream.producer, stream.upstreams)
-            )
+            return self._captured_calls.get(_call_id(stream.producer, stream.upstreams))
         return None
 
-    def _remember_wire_keys(
+    def _prepare_wire_keys(
         self, captured: dict[str, PodInvocation | StreamProtocol]
-    ) -> None:
-        """Record legacy wire keys when the capture itself is serializable."""
+    ) -> Callable[[], None]:
+        """Prepare legacy wire keys when the capture itself is serializable."""
+        return lambda: None
 
     def _record_edges(self, key: str) -> None:
         """Record each input occurrence with its argument position."""
@@ -487,12 +550,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 or isinstance(current, StreamBase)
                 and current._recorded_in_graph
             ):
-                name = self._capture_boundary_name(current)
-                raise InconsistentSourceError(
-                    f"Capturing source slot {name!r} from outside this {receiver} "
-                    "is not supported yet (ITL-1559). Pass the source itself, or "
-                    "use node.as_source() to read another job's stored results."
-                )
+                raise self._foreign_capture_input(current, receiver)
             elif isinstance(current, SourceNode):
                 if current._declared_stream is not None:
                     pending.append((current._declared_stream, prebuilt))
@@ -520,6 +578,16 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 (upstream, prebuilt) for upstream in streams_beneath(current)
             )
         return resolved
+
+    def _foreign_capture_input(
+        self, stream: StreamProtocol, receiver: str
+    ) -> InconsistentSourceError:
+        name = self._capture_boundary_name(stream)
+        return InconsistentSourceError(
+            f"Capturing source slot {name!r} from outside this {receiver} "
+            "is not supported yet (ITL-1559). Pass the source itself, or "
+            "use node.as_source() to read another job's stored results."
+        )
 
     @staticmethod
     def _capture_boundary_name(stream: StreamProtocol) -> str:
@@ -563,6 +631,17 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             _ = self._record_invocation(invocation)
 
         return record
+
+    @contextmanager
+    def _stage_invocations(
+        self, declarations: set[int], publications: list[Callable[[], None]]
+    ) -> Iterator[None]:
+        """Collect publications for a tracker dispatch without changing the graph."""
+        token = _capture_batch.set((self, declarations, publications))
+        try:
+            yield
+        finally:
+            _capture_batch.reset(token)
 
     def _validate_invocation(
         self, invocation: PodInvocation, imported: dict[int, str] | None = None
@@ -611,16 +690,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                         )
             previous = leaves.get(name)
             if previous is not None:
-                leaf_key, first = previous
+                leaf_key, _ = previous
                 self._claim_capture_name(
                     namespace, name, _CaptureName(leaf_key, stream)
                 )
-                if isinstance(first, SourceNode) and not isinstance(stream, SourceNode):
-                    # A later concrete capture supplies the binding for this same
-                    # leaf. Keep the original slot key and its frozen wire key.
-                    slot = self._capture_slot(stream, name)
-                    leaves[name] = (leaf_key, stream)
-                    new_leaves[name] = (leaf_key, stream, slot)
             else:
                 self._claim_capture_name(namespace, name, _CaptureName("", stream))
                 slot = self._capture_slot(stream, name)
@@ -643,7 +716,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._claim_capture_name(
             namespace,
             node.label,
-            _CaptureName(key, node, step=True, explicit=invocation.label is not None),
+            _CaptureName(key, node, step=True),
             input_keys
             if imported is not None
             else tuple(
@@ -660,13 +733,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             name: [_CaptureName(key, stream)]
             for name, (key, stream) in self._capture_leaves.items()
         }
-        for key, invocation in self._invocation_lut.items():
+        for key in self._invocation_lut:
             node = self._capture_nodes[key]
-            names.setdefault(node.label, []).append(
-                _CaptureName(
-                    key, node, step=True, explicit=invocation.label is not None
-                )
-            )
+            names.setdefault(node.label, []).append(_CaptureName(key, node, step=True))
         return names
 
     def _claim_capture_name(
@@ -690,9 +759,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if not held.step and not incoming.step:
                 self._check_leaf(name, held.stream, incoming.stream)
                 return
-            if incoming.step and incoming.explicit and held.key in introduced_slots:
-                # Row 39: the step introduces its own input slot. The slot keeps
-                # its binding name and main gives its display label a suffix.
+            if incoming.step and held.key in introduced_slots:
+                # Row 39: the step introduces its own input slot. Main numbers
+                # the display labels without changing the slot's binding name.
                 continue
             self._taken_capture_name(name, held, incoming)
 
@@ -744,31 +813,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         existing = {name: stream for name, (_, stream) in self._capture_leaves.items()}
         for name, stream in (existing | added).items():
             leaf = _leaf_object(stream)
-            if isinstance(leaf, (RootSource, SourceNodeBase)) or (
-                leaf.producer is None and not leaf.upstreams
-            ):
-                continue
-            digest = leaf.content_hash()
             candidates = (
                 chain((invocation,), self._invocation_lut.values())
                 if name in added
                 else (invocation,)
             )
-            for step in candidates:
-                try:
-                    matches = step.content_hash() == digest
-                except NotImplementedError:
-                    # A custom operator does not expose PodInvocation identity.
-                    # The concrete stream still identifies the original call.
-                    matches = self._call_id(
-                        step.pod, step.input_streams
-                    ) == self._call_id(leaf.producer, leaf.upstreams)
-                if matches:
-                    raise InconsistentSourceError(
-                        f"Slot {name!r} and an in-graph step share a legacy execution "
-                        "identity. Capture the step inside the graph and reuse its "
-                        "output (ITL-1559)."
-                    )
+            require_separate_legacy_roles(name, leaf, candidates)
 
     @staticmethod
     def _leaf_name(stream: StreamProtocol) -> str:
@@ -813,7 +863,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 "stable identity."
             )
         _refuse_sources_sharing_a_slot_name(name, [first, stream])
-        if _leaf_object(first) is not _leaf_object(stream):
+        same_object = _leaf_object(first) is _leaf_object(stream)
+        if same_object and isinstance(first, SourceNode) != isinstance(
+            stream, SourceNode
+        ):
+            raise InconsistentSourceError(
+                f"The same source object is already declared under slot {name!r}. "
+                "Use the slot declaration or capture the source directly (ITL-1559)."
+            )
+        if not same_object:
             raise InconsistentSourceError(
                 f"Slot {name!r} already holds {_leaf_description(first, name)}; "
                 f"{_leaf_description(stream, name)} is another object under the same "
@@ -1031,12 +1089,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         for label, nodes in name_candidates.items():
             if len(nodes) > 1:
                 automatic = [node for node in nodes if not node.has_assigned_label]
-                if len(nodes) - len(automatic) > 1:
-                    candidates = sorted(
-                        nodes, key=lambda n: n.content_hash().to_string()
-                    )
+                candidates = automatic if len(nodes) - len(automatic) == 1 else nodes
+                if len(nodes) - len(automatic) <= 1 and all(
+                    not isinstance(node, SourceNodeBase) for node in nodes
+                ):
+                    candidates = sorted(candidates, key=graph_key)
                 else:
-                    candidates = sorted(automatic, key=graph_key)
+                    candidates = sorted(
+                        candidates, key=lambda n: n.content_hash().to_string()
+                    )
                 i = 1
                 for node in candidates:
                     key = f"{label}_{i}"
@@ -1276,7 +1337,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         instance._validate_leaf_bindings(
             {name: stream for name, (_, stream) in instance._capture_leaves.items()}
         )
-        instance._remember_wire_keys(dict(instance._source_streams))
+        instance._prepare_wire_keys(dict(instance._source_streams))()
         for index, inv in enumerate(graph.invocations):
             key = instance._record_invocation(inv, imported)
             if graph.outputs:

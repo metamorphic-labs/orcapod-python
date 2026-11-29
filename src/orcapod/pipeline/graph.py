@@ -8,6 +8,8 @@ the execution and save boundaries, without feeding them back into topology.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import copy
 import logging
 from pathlib import Path
@@ -148,17 +150,16 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         if not self._from_compiled_job:
             super().compile()
 
-    def _remember_wire_keys(
+    def _prepare_wire_keys(
         self, captured: dict[str, PodInvocation | cp.StreamProtocol]
-    ) -> None:
+    ) -> Callable[[], None]:
         """Freeze the legacy keys before adding the capture to the topology."""
-        self._captured_wire_keys.update(
-            {
-                key: self._wire_key(key, element)
-                for key, element in captured.items()
-                if key not in self._captured_wire_keys
-            }
-        )
+        keys = {
+            key: self._wire_key(key, element)
+            for key, element in captured.items()
+            if key not in self._captured_wire_keys
+        }
+        return lambda: self._captured_wire_keys.update(keys)
 
     def _wire_key(self, key: str, element: PodInvocation | cp.StreamProtocol) -> str:
         """Resolve the legacy key for captured, restored, and job-derived nodes."""
