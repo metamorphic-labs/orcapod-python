@@ -488,6 +488,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def _capture_slot(self, stream: StreamProtocol, name: str) -> SourceNode:
         """Validate the leaf and derive a declaration independent of its data."""
+        from orcapod.core.sources.source_proxy import SourceProxy
+
+        if isinstance(stream, SourceProxy):
+            # A proxy can be declared before it has the system tags required for
+            # binding. Capture can still diagnose conflicting readings of it.
+            return SourceNode.from_stream(stream, name=name)
         slot = self.source_node_class.from_stream(stream, name=name)
         return slot.as_node() if isinstance(slot, SourceJobNode) else slot
 
@@ -496,15 +502,27 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     ) -> None:
         if first is stream:
             return
+        roots = [
+            leaf.source_id for leaf in (first, stream) if isinstance(leaf, RootSource)
+        ]
+        declared = isinstance(first, SourceNodeBase) and isinstance(
+            stream, SourceNodeBase
+        )
+        if (
+            declared or len(roots) == 2
+        ) and first.output_schema() != stream.output_schema():
+            named = (
+                f" ({', '.join(repr(source_id) for source_id in sorted(set(roots)))})"
+                if roots
+                else ""
+            )
+            raise InconsistentSourceError(
+                f"Pipeline '{'.'.join(self._name)}' has 2 source nodes all named "
+                f"{name!r}{named} but with different schemas. Assign distinct source_id "
+                "values to the conflicting sources so each slot has a unique, "
+                "stable identity."
+            )
         _refuse_sources_sharing_a_slot_name(name, [first, stream])
-        if isinstance(first, SourceNodeBase) and isinstance(stream, SourceNodeBase):
-            if first.output_schema() != stream.output_schema():
-                raise InconsistentSourceError(
-                    f"Pipeline '{'.'.join(self._name)}' has 2 source nodes all named "
-                    f"{name!r} but with different schemas. Assign distinct source_id "
-                    "values to the conflicting sources so each slot has a unique, "
-                    "stable identity."
-                )
         if _leaf_object(first) is not _leaf_object(stream):
             raise InconsistentSourceError(
                 f"Slot {name!r} already holds {_leaf_description(first, name)}; "

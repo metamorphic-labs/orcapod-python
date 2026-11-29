@@ -1522,19 +1522,19 @@ def test_explicit_suffixes_remain_addressable_in_every_definition_order(
 
 
 @pytest.mark.parametrize("labels", [("label_z", "label_a"), (None, "label_a")])
-def test_identical_invocations_keep_the_latest_explicit_label(
+def test_identical_invocations_keep_the_smallest_explicit_label(
     labels: tuple[str | None, str],
 ) -> None:
-    """An unlabelled repeat preserves the latest label supplied by the caller."""
+    """Step 3 keeps main's smallest explicit label."""
     for order in (labels, labels[::-1]):
         source = ListSource("reading", [2], source_id="readings")
         job = PipelineJob(name="labels", database=InMemoryArrowDatabase())
         with job:
             for label in order:
                 _ = _double_reading.pod(source, label=label)
-        latest = next(label for label in reversed(order) if label is not None)
-        assert list(job.nodes) == ["readings", latest]
-        assert list(job.run().nodes) == [latest]
+        smallest = min(label for label in order if label is not None)
+        assert list(job.nodes) == ["readings", smallest]
+        assert list(job.run().nodes) == [smallest]
 
 
 def _restricted_job_run(root: Path, names: Sequence[str]) -> None:
