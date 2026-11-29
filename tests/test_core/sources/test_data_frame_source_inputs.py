@@ -58,20 +58,20 @@ REFUSED: dict[str, tuple[Callable[[], Any], str, str]] = {
     "list_of_tuples": (
         lambda: [("a", 1, 1.5, "p"), ("b", 2, 2.5, "q")],
         "list",
-        "DictSource",
+        "ListSource",
     ),
     "list_of_lists": (lambda: [["a", "b"], ["p", "q"]], "list", "ListSource"),
     "empty_list": (lambda: [], "list", "ListSource"),
     "tuple_of_dicts": (lambda: tuple(_ROWS), "tuple", "DictSource"),
     "generator_of_dicts": (lambda: (row for row in _ROWS), "generator", "DictSource"),
-    "none": (lambda: None, "NoneType", "DictSource"),
-    "str": (lambda: "abc", "str", "DictSource"),
+    "none": (lambda: None, "NoneType", 'ListSource("value", [data])'),
+    "str": (lambda: "abc", "str", 'ListSource("value", [data])'),
     "set": (lambda: {1, 2}, "set", "ListSource"),
     # Typed columns in a Python container are still a Python container.
     "dict_of_numpy_arrays": (
         lambda: {name: np.array(values) for name, values in _COLUMNS.items()},
         "dict",
-        "pl.DataFrame(",
+        "ArrowTableSource",
     ),
     "dict_of_polars_series": (
         lambda: {name: pl.Series(values) for name, values in _COLUMNS.items()},
@@ -96,7 +96,7 @@ REFUSED: dict[str, tuple[Callable[[], Any], str, str]] = {
     "list_of_arrow_record_batches": (
         lambda: pa.Table.from_pydict(_COLUMNS).to_batches(),
         "list",
-        "pl.DataFrame(",
+        "ArrowTableSource",
     ),
     # Not a container of Python values, and not a data frame either.
     "polars_series": (
@@ -119,7 +119,11 @@ REFUSED: dict[str, tuple[Callable[[], Any], str, str]] = {
         "pandas.Series",
         "to_frame()",
     ),
-    "numpy_2d": (lambda: np.array([[1, 2], [3, 4]]), "numpy.ndarray", "pl.DataFrame("),
+    "numpy_2d": (
+        lambda: np.array([[1, 2], [3, 4]]),
+        "numpy.ndarray",
+        "ArrowTableSource",
+    ),
     "numpy_1d": (lambda: np.array([1, 2]), "numpy.ndarray", "pl.DataFrame("),
     "numpy_structured": (
         lambda: np.array([(1, 1.5), (2, 2.5)], dtype=[("k", "i8"), ("x", "f8")]),
@@ -155,10 +159,24 @@ ARGUMENTS: dict[str, dict[str, Any]] = {
         (np.array([[1, 2], [3, 4], [5, 6]]), "numpy.ndarray"),
         ([np.array([1, 2]), np.array([3, 4]), np.array([5, 6])], "list"),
         ((np.array([1, 2]), np.array([3, 4])), "tuple"),
+        ([np.array([1, 2]), [3, 4]], "list"),
+        ([[1, 2], np.array([3, 4])], "list"),
+        ((np.array([1, 2]), [3, 4]), "tuple"),
+        (([1, 2], np.array([3, 4])), "tuple"),
         ({"x": np.array([1, 2]), "y": np.array([3, 4])}, "dict"),
         (UserDict({"x": np.array([1, 2]), "y": [3, 4]}), "collections.UserDict"),
     ],
-    ids=["matrix", "list_of_arrays", "tuple_of_arrays", "dict_of_arrays", "mapping"],
+    ids=[
+        "matrix",
+        "list_of_arrays",
+        "tuple_of_arrays",
+        "list_array_first",
+        "list_array_last",
+        "tuple_array_first",
+        "tuple_array_last",
+        "dict_of_arrays",
+        "mapping",
+    ],
 )
 def test_numpy_inputs_are_refused_with_a_named_source(
     data: Any, type_name: str
@@ -170,6 +188,12 @@ def test_numpy_inputs_are_refused_with_a_named_source(
     assert "named columns" in message
     assert "ArrowTableSource" in message
     assert "pl.DataFrame(" in message
+    if isinstance(data, (tuple, list)):
+        assert "Sequence item types:" in message
+        assert "numpy.ndarray" in message
+        assert "DictSource" in message
+        if any(isinstance(item, list) for item in data):
+            assert "Sequence item types: list, numpy.ndarray." in message
     if isinstance(data, (dict, UserDict)):
         assert "row dictionaries" in message
         assert "DictSource" in message
@@ -192,23 +216,8 @@ def test_an_input_that_is_not_a_data_frame_is_refused(
     assert "DataFrameSource accepts a data frame only" in message
     assert f"got {type_name}" in message
     assert remedy in message
-    assert (
-        "pl.DataFrame(" in message or "to_frame()" in message or "collect()" in message
-    )
-
-
-@pytest.mark.parametrize("kind", ["dict_of_lists", "list_of_dicts", "list_of_tuples"])
-def test_the_refusal_of_a_python_container_points_to_both_sources(kind: str) -> None:
-    """A dict or a list names ``DictSource`` and ``ListSource``, and says that a caller
-    who wants Polars' own typing passes ``pl.DataFrame(...)``."""
-    with pytest.raises(TypeError) as info:
-        DataFrameSource(REFUSED[kind][0](), tag_columns=["g"])
-    message = str(info.value)
-    assert "DictSource" in message
-    assert "ListSource" in message
-    assert "pl.DataFrame(" in message
     if kind == "dict_of_lists":
-        assert "convert a mapping of columns to rows first" in message
+        assert "convert the mapping of columns to Python row dictionaries" in message
 
 
 def test_a_generator_is_refused_without_being_read() -> None:

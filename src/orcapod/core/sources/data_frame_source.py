@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
@@ -65,40 +65,70 @@ def _require_data_frame(data: object) -> None:
         return
     if not isinstance(data, pl.Series) and _exports_arrow(data):
         return
+    raise _non_frame_error(data)
+
+
+def _non_frame_error(data: object) -> TypeError:
+    """Name the rejected input and suggest a source for its shape."""
+    received = f"got {_type_name(type(data))}."
+    arrow_remedy = (
+        "Build a pyarrow.Table with named columns of supported column types "
+        "and pass it to ArrowTableSource."
+    )
     if isinstance(data, (pl.Series, pd.Series)):
-        remedy = "Make the series a data frame first: series.to_frame()."
+        remedy = "Pass series.to_frame() to DataFrameSource."
     elif isinstance(data, pl.LazyFrame):
-        remedy = "Collect the lazy frame first: frame.collect()."
-    elif (
-        isinstance(data, np.ndarray)
-        or (
-            isinstance(data, (list, tuple))
-            and data
-            and all(isinstance(value, np.ndarray) for value in data)
-        )
-        or (
-            isinstance(data, Mapping)
-            and any(isinstance(value, np.ndarray) for value in data.values())
-        )
-    ):
+        remedy = "Pass frame.collect() to DataFrameSource."
+    elif _exports_arrow(data):
+        remedy = f"The exporter contains non-struct Arrow data. {arrow_remedy}"
+    elif isinstance(data, np.ndarray):
         remedy = (
-            "Build a pyarrow.Table with named columns of supported column types "
-            "and pass it to ArrowTableSource. "
-            "Or build a data frame first with pl.DataFrame(data, schema=[...])."
+            f"{arrow_remedy} "
+            "Or pass pl.DataFrame(data, schema=[...]) to DataFrameSource."
         )
-        if isinstance(data, Mapping):
-            remedy += " For DictSource, convert the columns to Python row dictionaries."
+    elif isinstance(data, Mapping):
+        remedy = (
+            "For DictSource, convert the mapping of columns to Python row dictionaries. "
+            "Or pass pl.DataFrame(data) to DataFrameSource."
+        )
+        if any(isinstance(value, np.ndarray) for value in data.values()):
+            remedy = f"{arrow_remedy} {remedy}"
+    elif isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
+        item_types = {type(value) for value in data}
+        if item_types:
+            names = ", ".join(sorted({_type_name(kind) for kind in item_types}))
+            received += f" Sequence item types: {names}."
+        if any(issubclass(kind, np.ndarray) for kind in item_types):
+            remedy = (
+                f"{arrow_remedy} "
+                "For DictSource, give the columns names in a mapping, convert NumPy "
+                "arrays to Python lists with tolist(), then build one dictionary per row. "
+                "Or pass pl.DataFrame(data, schema=[...]) to DataFrameSource."
+            )
+        elif item_types and all(issubclass(kind, Mapping) for kind in item_types):
+            remedy = "Pass list(data) to DictSource for rows given as dictionaries."
+        elif item_types and all(
+            issubclass(kind, pa.RecordBatch) for kind in item_types
+        ):
+            remedy = "Pass pyarrow.Table.from_batches(data) to ArrowTableSource."
+        elif item_types and all(issubclass(kind, pl.Series) for kind in item_types):
+            remedy = "Pass pl.DataFrame(data) to DataFrameSource."
+        else:
+            remedy = (
+                'Use ListSource("value", list(data)) to store one value per row. '
+                "Or pass pl.DataFrame(data) to DataFrameSource to infer columns."
+            )
+    elif isinstance(data, Iterable) and not isinstance(data, (str, bytes, bytearray)):
+        remedy = (
+            'Use ListSource("value", list(data)) for values '
+            "or DictSource(list(data)) for row dictionaries."
+        )
     else:
-        remedy = (
-            "Use DictSource for row dictionaries (convert a mapping of columns to rows "
-            "first) or ListSource for a list of values. These sources type Python values "
-            "by Orcapod's rules. To have Polars infer the types, build the frame first: "
-            "DataFrameSource(pl.DataFrame(data), ...)."
-        )
-    raise TypeError(
+        remedy = 'To store one Python value, use ListSource("value", [data]).'
+    return TypeError(
         "DataFrameSource accepts a data frame only (a pandas or Polars DataFrame, or "
         "an object that exports an Arrow C stream or array of structs, such as a pyarrow "
-        f"Table); got {_type_name(type(data))}. {remedy}"
+        f"Table); {received} {remedy}"
     )
 
 
@@ -115,12 +145,7 @@ def _import_arrow_frame(data: ArrowArrayExportable | ArrowStreamExportable) -> p
             "Cannot import schema: ArrowSchema describes non-struct type "
         ):
             raise
-        raise TypeError(
-            f"DataFrameSource got {_type_name(type(data))}, which exports non-struct "
-            "Arrow data. DataFrameSource accepts data frames only. "
-            "Build a pyarrow.Table with named columns of supported column types "
-            "and pass it to ArrowTableSource."
-        ) from exc
+        raise _non_frame_error(data) from exc
 
 
 def _refuse_undeclared_pandas_object_columns(frame: pd.DataFrame) -> None:
