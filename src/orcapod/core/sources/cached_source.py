@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from collections.abc import Iterator
-from typing import Any, ClassVar, TYPE_CHECKING
+from typing import Any, ClassVar, TYPE_CHECKING, cast
 
 import pyarrow as pa
 from typing_extensions import override
@@ -214,6 +214,27 @@ class CachedSource(RootSource):
             # source's config carries; a proxy for a cache config that cannot be
             # rebuilt takes it from there (serialization._source_proxy_from_config).
         }
+
+    @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the save policies of the retained source and cache database."""
+        from orcapod.pipeline.serialization import (
+            database_config_for_resave,
+            source_config_for_resave,
+        )
+
+        saved = dict(config)
+        inner = config.get("inner_source")
+        if isinstance(inner, dict):
+            saved["inner_source"] = source_config_for_resave(
+                cast("dict[str, Any]", inner), block="inner_source"
+            )
+        cache = config.get("cache_database")
+        if isinstance(cache, dict):
+            saved["cache_database"] = database_config_for_resave(
+                cast("dict[str, Any]", cache), block="cache_database"
+            )
+        return saved
 
     @classmethod
     def from_config(

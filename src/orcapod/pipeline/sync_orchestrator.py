@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from orcapod.errors import OrcapodDatabaseError, TypeIdentityError
 from orcapod.pipeline.dag import (
     NodeMap,
-    default_node_key,
     node_key_in,
+    operand_key_in,
     predecessors_of,
     successors_of,
 )
@@ -205,17 +205,15 @@ class SyncPipelineOrchestrator:
         outputs: MutableMapping[Any, StreamProtocol],
     ) -> list[StreamProtocol]:
         """The output streams of an operator node's predecessors, in ``node.upstreams`` order."""
-        predecessors = list(predecessors_of(graph, node))
-        upstream_order = {
-            default_node_key(upstream): i for i, upstream in enumerate(node.upstreams)
-        }
-        sorted_preds = sorted(
-            predecessors,
-            key=lambda p: upstream_order.get(default_node_key(p), 0),
-        )
+        from orcapod.core.nodes.operator_node import ordered_operator_inputs
         from orcapod.core.operators.static_output_pod import at_edge
 
-        return [at_edge(outputs[p]) for p in sorted_preds]
+        predecessors = ordered_operator_inputs(
+            node,
+            predecessors_of(graph, node),
+            key=lambda upstream: operand_key_in(graph, upstream),
+        )
+        return [at_edge(outputs[p]) for p in predecessors]
 
     @staticmethod
     def _release_built_inputs(

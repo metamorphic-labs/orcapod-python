@@ -111,6 +111,13 @@ def node_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
     )
 
 
+def operand_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
+    """Resolve a declared operand, including aliases in a projected execution DAG."""
+    if isinstance(graph, OrcaDAG) and graph._key is not None:
+        return graph._key(node)
+    return node_key_in(graph, node)
+
+
 def default_node_key(node: Hashable) -> Hashable:
     """Resolve pipeline nodes and use caller-supplied keys for generic graphs."""
     return graph_key(node) if isinstance(node, IdentityChainsMixin) else node
@@ -154,20 +161,15 @@ def project_legacy_graph(
     Return each key's representative, the representatives in insertion order, and
     the projected edges. These are boundary data and never update the public DAG.
     """
-    from orcapod.core.base import content_equality
-
     representatives: dict[Hashable, KeyT] = {}
     aliases: dict[KeyT, Hashable] = {}
-    with content_equality():
-        for key, node in nodes.items():
-            identity = legacy_key(key, node)
-            aliases[key] = identity
-            previous = representatives.setdefault(identity, key)
-            if prefer is not None and prefer(key, previous):
-                representatives[identity] = key
-        projected = {
-            key: representatives[identity] for key, identity in aliases.items()
-        }
+    for key, node in nodes.items():
+        identity = legacy_key(key, node)
+        aliases[key] = identity
+        previous = representatives.setdefault(identity, key)
+        if prefer is not None and prefer(key, previous):
+            representatives[identity] = key
+    projected = {key: representatives[identity] for key, identity in aliases.items()}
     return (
         projected,
         dict.fromkeys(representatives.values()),

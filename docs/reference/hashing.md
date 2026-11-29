@@ -316,12 +316,12 @@ combines the pipeline hash and the source chain for streams, invocations and nod
 The combined hash carries the label `content_hash_v1`. A root source's own
 content hash remains its address. Reading the source chain or
 the combined content hash raises `UnboundSourceError` while a contributing slot is
-unbound. Orcapod uses the combined hash for stored node rows. It uses node hashes
-for in-memory topology and keeps the capture-time keys for saved blueprints. DAG adjacency resolves the receiving graph's own node objects.
-Use `job.nodes[label]` or `job.<label>` to look up a node. Public graphs refuse
-object membership with `in`.
-ITL-1590 tracks cases where the existing pipeline hash depends on source equality
-within a commutative input tie.
+unbound. Orcapod uses the combined hash for stored node rows and the pipeline
+hash for stored table paths. Pipeline hashes include every commutative input
+occurrence (ITL-1590). In-memory topology uses node hashes, and saved blueprints
+keep their capture-time wire keys. DAG adjacency resolves the receiving graph's
+own node objects. Use `job.nodes[label]` or `job.<label>` to look up a node.
+Public graphs refuse object membership with `in`.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
 input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
@@ -471,7 +471,7 @@ id is a hash (site 8b).
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |
 | in-memory topological sort of compiled and restored nodes, using the pipeline hash to order ready invocations | `pipeline/base.py:AbstractPipelineBase._ordered_node_map.<locals>.order_key` |
-| canonical input order (sort by digest). Inputs with equal pipeline hashes (developer decision, November 16, 2026, ITL-1154: kept as it is): system-tag column names follow the stable pipeline-hash sort; each row's values are sorted by (source id, record id) by `sort_system_tag_values`, so the result does not depend on argument order; the operator's identity holds its inputs as a frozenset | `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>` |
+| canonical input order (sort by digest). Inputs with equal pipeline hashes (developer decision, November 16, 2026, ITL-1154: kept as it is): system-tag column names follow the stable pipeline-hash sort; each row's values are sorted by (source id, record id) by `sort_system_tag_values`, so the result does not depend on argument order; the operator's structural identity counts all input positions | `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>` |
 | canonical input order for source and name chains (pipeline inputs' canonical JSON, then each chain's labelled hash within a tie) | `core/identity_chains.py:_pool_group` |
 | legacy symmetric hash preimage members | `core/identity_chains.py:_LegacyArgument.__hash__` (keeps legacy grouping for existing pipeline and content digests) |
 | in-memory identity and repr | `core/base.py:ContentIdentifiableBase.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__eq__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__repr__` |
@@ -665,6 +665,7 @@ How containers expand (canonical JSON: sorted object keys, no whitespace, UTF-8)
 | `tuple` | `{"__type__": "tuple", "items": [...]}` | order |
 | `set` | `{"__type__": "set", "items": [...]}`, items sorted by their canonical JSON text | membership only; never iteration order or `PYTHONHASHSEED` (ITL-942: before v0.3, items were sorted by `str()`, so `{1, "1"}` hashed differently per process) |
 | `frozenset` | `{"__type__": "frozenset", "items": [...]}`, items sorted as for `set` | membership, and that it is a `frozenset`: a frozenset and a set of the same items differ (ITL-1154) |
+| `SymmetricGroup` | the historical `frozenset` encoding with all members sorted and repeats preserved | every commutative argument occurrence (ITL-1590) |
 | `dict` with only `str` keys, none of them `"__type__"` | JSON object | keys and values, not insertion order |
 | any other `dict` | `{"__type__": "dict", "items": [[key, value], ...]}`, pairs sorted by canonical JSON | key types: `{1: "x"}` and `{"1": "x"}` differ (ITL-942: before v0.3, keys went through `str()` and could collapse) |
 | namedtuple | `{"__type__": "namedtuple", "name": ..., "fields": [[name, value], ...]}` | class name, field names and values, in declared order (ITL-942: before v0.3 fields were sorted by name, so `Point(x=1, y=2)` and a `Point` declared `(y, x)` holding `y=2, x=1` shared a hash) |
@@ -1147,6 +1148,10 @@ of affected inputs, and changing storage order would move row hashes and what a 
 `set[T]` of a logical type (`set[Path]`, `set[UUID]`) is ordered by `ListLogicalType`, not
 by this rule.
 
+Orcapod 0.4.0 refuses to convert Python `set[T]` values to native set storage when `T` is a
+user class stored as a struct. Use `list[T]` and choose the element order before handing
+the list to Orcapod. ITL-1691 tracks canonical storage ordering for those sets.
+
 **The set's identity is part of the row hash** (ITL-611). A set of a primitive is stored
 under its native container type, and the Arrow hasher hashes an extension column's
 identifier (extension name and metadata) with its stored values. So `{1, 2, 3}` as
@@ -1511,6 +1516,16 @@ its inputs' tables. The async `Join` takes each input's first row as its declara
 compares it with every other input's as it arrives. An input that sends no row over a bare
 row channel (`Join().async_execute(...)` called directly, outside a job) declares nothing
 there; in a job the node knows its inputs' types, and both orchestrators refuse. Carrying the declared types over row channels is ITL-1527.
+
+When calling an operator with raw row channels, pass one `stream.pipeline_hash()`
+per input occurrence in `input_pipeline_hashes`. A Join with two or more operands
+appends `::<pipeline_hash>:<canonical_position>` to each operand's system-tag
+column names. Recorded jobs feed each declared operand in both orchestrators.
+For example, a recorded `Join(a, a)` yields the same system-tag columns as
+`Join(a, b)` when `a` and `b` have the same pipeline hash.
+For a self-join written before both positions were retained, load-only replay
+skips affected rows, a normal run recomputes them, and the saved node's
+`as_source()` can still read the original rows.
 
 Item fields that differ only in name or metadata between two inputs' declarations are not
 refused: both paths give the first input's type (in the join's canonical input order).

@@ -17,27 +17,17 @@ logger = logging.getLogger(__name__)
 _live_content_hashes: ContextVar[
     dict[int, tuple[object, dict[str, ContentHash]]] | None
 ] = ContextVar("live_content_hashes", default=None)
-_use_content_equality: ContextVar[bool] = ContextVar(
-    "use_content_equality", default=False
+_pipeline_hash_probe: ContextVar[object] = ContextVar(
+    "pipeline_hash_probe", default=None
 )
 
 
-def using_content_equality() -> bool:
-    """Whether a legacy content hash or comparison is being evaluated."""
-    return _use_content_equality.get()
+class _UncachedPipelineHash(Exception):
+    """Suspend a structural hash until its resolver's upstream is hashed."""
 
-
-@contextmanager
-def content_equality() -> Iterator[None]:
-    """Use legacy Python equality inside content and storage operations."""
-    if _use_content_equality.get():
-        yield
-        return
-    token = _use_content_equality.set(True)
-    try:
-        yield
-    finally:
-        _use_content_equality.reset(token)
+    def __init__(self, element: PipelineElementBase) -> None:
+        super().__init__()
+        self.element = element
 
 
 @contextmanager
@@ -219,10 +209,9 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
             return obj.content_hash(hasher)
 
         if cache_key not in cache:
-            with content_equality():
-                cache[cache_key] = hasher.hash_object(
-                    self.identity_structure(), resolver=content_resolver
-                )
+            cache[cache_key] = hasher.hash_object(
+                self.identity_structure(), resolver=content_resolver
+            )
         return cache[cache_key]
 
     def __hash__(self) -> int:
@@ -244,8 +233,7 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         if not isinstance(other, ContentIdentifiableBase):
             return NotImplemented
 
-        with content_equality():
-            return self.identity_structure() == other.identity_structure()
+        return self.identity_structure() == other.identity_structure()
 
     def _invalidate_content_hash_cache(self) -> None:
         """Invalidate the cached content hash.
@@ -303,7 +291,7 @@ class PipelineElementBase(DataContextMixin, ABC):
         Return the pipeline-level hash of this element, computed from
         pipeline_identity_structure() and cached by hasher_id.
 
-        The hasher is used for the entire recursive computation — all nested
+        The hasher is used for the entire computation — all nested
         objects are resolved using the same hasher, ensuring one consistent
         context per hash computation.
 
@@ -314,18 +302,42 @@ class PipelineElementBase(DataContextMixin, ABC):
         if hasher is None:
             hasher = self.data_context.semantic_hasher
         cache_key = hasher.hasher_id
-        if cache_key not in self._pipeline_hash_cache:
-            from orcapod.protocols.hashing_protocols import PipelineElementProtocol
+        cached = self._pipeline_hash_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if _pipeline_hash_probe.get() is hasher:
+            raise _UncachedPipelineHash(self)
 
-            def pipeline_resolver(obj: Any) -> ContentHash:
-                if isinstance(obj, PipelineElementProtocol):
+        from orcapod.protocols.hashing_protocols import PipelineElementProtocol
+
+        def pipeline_resolver(obj: Any) -> ContentHash:
+            if isinstance(obj, PipelineElementProtocol):
+                token = _pipeline_hash_probe.set(hasher)
+                try:
                     return obj.pipeline_hash(hasher)
-                return obj.content_hash(hasher)
+                finally:
+                    _pipeline_hash_probe.reset(token)
+            return obj.content_hash(hasher)
 
-            with content_equality():
-                self._pipeline_hash_cache[cache_key] = hasher.hash_object(
-                    self.pipeline_identity_structure(), resolver=pipeline_resolver
-                )
+        pending: list[tuple[PipelineElementBase, Any]] = [
+            (self, self.pipeline_identity_structure())
+        ]
+        active = {id(self)}
+        while pending:
+            element, structure = pending[-1]
+            try:
+                digest = hasher.hash_object(structure, resolver=pipeline_resolver)
+            except _UncachedPipelineHash as request:
+                upstream = request.element
+                identity = id(upstream)
+                if identity in active:
+                    raise ValueError("Cycle in pipeline hash dependencies") from None
+                pending.append((upstream, upstream.pipeline_identity_structure()))
+                active.add(identity)
+            else:
+                element._pipeline_hash_cache[cache_key] = digest
+                active.remove(id(element))
+                pending.pop()
         return self._pipeline_hash_cache[cache_key]
 
     def _invalidate_pipeline_hash_cache(self) -> None:

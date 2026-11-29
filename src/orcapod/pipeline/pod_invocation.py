@@ -13,6 +13,8 @@ from orcapod.contexts import resolve_context
 from orcapod.core.base import ContentIdentifiableBase, PipelineElementBase
 from orcapod.core.output_bindings import require_current_outputs
 from orcapod.core.identity_chains import (
+    pipeline_argument_group,
+    structural_argument_symmetry,
     IdentityChainsMixin,
     require_builtin_operator_identity,
 )
@@ -34,11 +36,8 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
 ):
     """Abstract recording primitive for a pod applied to input streams.
 
-    ``PodInvocation.identity_structure()`` returns
-    ``(pod, pod.argument_symmetry(input_streams))``, which mirrors
-    ``StreamBase.identity_structure()`` and therefore guarantees that the
-    hash of a ``PodInvocation`` equals the hash of the corresponding
-    compiled node (``FunctionNode`` / ``OperatorNode``).
+    Its identity follows the pod and each argument occurrence, as on the
+    corresponding compiled node.
 
     Args:
         pod: The pod being invoked (function or operator).
@@ -93,7 +92,7 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
 
     def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
         """Respect the recorded pod's argument symmetry."""
-        return self._pod.argument_symmetry(inputs)
+        return structural_argument_symmetry(self._pod, inputs)
 
     def pipeline_hash(
         self, hasher: SemanticHasherProtocol | None = None
@@ -109,19 +108,17 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         return IdentityChainsMixin.content_hash(self, hasher)
 
     def identity_structure(self) -> Any:
-        """Return ``(pod, pod.argument_symmetry(input_streams))``.
+        return self.pipeline_identity_structure()
 
-        This matches the identity structure of the corresponding compiled
-        node, ensuring hash equality between invocation and node.
-        """
+    def pipeline_identity_structure(self) -> Any:
+        """Return the pod and its complete structural argument group."""
         require_current_outputs(*self._input_streams)
         if isinstance(self, OperatorInvocation):
             require_builtin_operator_identity(self._pod)
-        return (self._pod, self._pod.argument_symmetry(self._input_streams))
-
-    def pipeline_identity_structure(self) -> Any:
-        """Return same as ``identity_structure()``."""
-        return self.identity_structure()
+        return (
+            self._pod,
+            pipeline_argument_group(self._pod, self._input_streams),
+        )
 
 
 class FunctionInvocation(PodInvocation):

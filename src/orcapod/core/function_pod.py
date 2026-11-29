@@ -913,6 +913,16 @@ class _FunctionPodBase(TraceableBase):
     def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
         return self.multi_stream_handler().argument_symmetry(streams)
 
+    def structural_argument_symmetry(
+        self, streams: tuple[StreamProtocol, ...]
+    ) -> ArgumentGroup:
+        """Use the handler's structural grouping when it supplies the symmetry."""
+        from orcapod.core.identity_chains import structural_argument_symmetry
+
+        if type(self).argument_symmetry is _FunctionPodBase.argument_symmetry:
+            return structural_argument_symmetry(self.multi_stream_handler(), streams)
+        return self.argument_symmetry(streams)
+
     def output_schema(
         self,
         *streams: StreamProtocol,
@@ -958,6 +968,7 @@ class FunctionPod(_FunctionPodBase):
         version: str = "v0.0",
         pod_config: PodConfig | None = None,
         label: str | None = None,
+        data_context: str | contexts.DataContext | None = None,
         **kwargs: Any,
     ) -> "FunctionPod":
         """Construct a ``FunctionPod`` directly from a callable.
@@ -977,6 +988,7 @@ class FunctionPod(_FunctionPodBase):
             version: Version string (default ``"v0.0"``, as for every entry point).
             pod_config: Optional per-pod config.
             label: Optional display label.
+            data_context: Context for both the pod and its data function.
             **kwargs: Forwarded to ``_FunctionPodBase.__init__``.
 
         Returns:
@@ -988,12 +1000,14 @@ class FunctionPod(_FunctionPodBase):
             function_name=name or getattr(fn, "__name__", "unknown"),
             version=version,
             label=label,
+            data_context=data_context,
         )
         return cls(
             data_function=data_function,
             pod_config=pod_config,
             ctx_arg_name=ctx_arg_name,
             label=label,
+            data_context=data_context,
             **kwargs,
         )
 
@@ -1299,7 +1313,13 @@ class FunctionPodStream(StreamBase):
         )
 
     def pipeline_identity_structure(self) -> Any:
-        return self.identity_structure()
+        from orcapod.core.identity_chains import pipeline_argument_group
+
+        require_current_outputs(self._input_stream)
+        return (
+            self._function_pod,
+            pipeline_argument_group(self._function_pod, (self._input_stream,)),
+        )
 
     def keys(
         self,
@@ -2108,6 +2128,15 @@ class WrappedFunctionPod(_FunctionPodBase):
 
     def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
         return self._function_pod.argument_symmetry(streams)
+
+    def structural_argument_symmetry(
+        self, streams: tuple[StreamProtocol, ...]
+    ) -> ArgumentGroup:
+        from orcapod.core.identity_chains import structural_argument_symmetry
+
+        if type(self).argument_symmetry is WrappedFunctionPod.argument_symmetry:
+            return structural_argument_symmetry(self._function_pod, streams)
+        return self.argument_symmetry(streams)
 
     def output_schema(
         self,

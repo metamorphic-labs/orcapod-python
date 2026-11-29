@@ -3,22 +3,28 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, final
+from typing import TYPE_CHECKING, ClassVar, Protocol, TypeVar, final
 from weakref import WeakValueDictionary
 
 from orcapod.core.output_bindings import identity_lock, require_current_outputs
 from orcapod.errors import UnboundSourceError
 from orcapod.protocols.hashing_protocols import IdentityChains
 from orcapod.types import ContentHash
+from orcapod.types.argument_groups import SymmetricGroup
 
 if TYPE_CHECKING:
-    from orcapod.protocols.core_protocols import ArgumentGroup, StreamProtocol
+    from orcapod.protocols.core_protocols import (
+        ArgumentGroup,
+        PodProtocol,
+        StreamProtocol,
+    )
     from orcapod.protocols.hashing_protocols import (
         ContentIdentifiableProtocol,
         IdentityChainProtocol,
@@ -83,12 +89,9 @@ _reading_chains: ContextVar[bool] = ContextVar("reading_identity_chains", defaul
 @contextmanager
 def _identity_read() -> Iterator[None]:
     """Guard recursive identity evaluation against fetching or reading rows."""
-    from orcapod.core.base import content_equality
-
     token = _reading_chains.set(True)
     try:
-        with content_equality():
-            yield
+        yield
     finally:
         _reading_chains.reset(token)
 
@@ -143,6 +146,14 @@ def _hash(label: str, preimage: tuple[object, ...]) -> ContentHash:
     return SemanticAwarePythonHasher(hasher_id=label).hash_object(preimage)
 
 
+class _UncachedIdentityChains(Exception):
+    """Suspend a chain computation until its upstream chains are cached."""
+
+    def __init__(self, element: IdentityChainsMixin) -> None:
+        super().__init__()
+        self.element = element
+
+
 @final
 class IdentityWalk:
     """Walk uncached inputs and connect their caches to their dependents."""
@@ -182,91 +193,41 @@ class IdentityWalk:
         if not isinstance(element, IdentityChainsMixin):
             return element._identity_chains(self)  # pyright: ignore[reportPrivateUsage]  # Transparent stream wrapper.
 
-        if self._consumer is None:
-            from orcapod.core.streams.base import StreamBase
+        if self._consumer is not None:
+            self.depend_on(element)
+            cached = element._cached_identity_chains(self)
+            if cached is None:
+                raise _UncachedIdentityChains(element)
+            return cached
 
-            if isinstance(element, StreamBase):
-                require_current_outputs(element)
-            else:
-                require_current_outputs(*element._identity_inputs())
+        from orcapod.core.streams.base import StreamBase
 
-        self.depend_on(element)
-        consumer = self._consumer
-        self._consumer = element
+        if isinstance(element, StreamBase):
+            require_current_outputs(element)
+        else:
+            require_current_outputs(*element._identity_inputs())
+
+        pending = [element]
+        active = {id(element)}
         try:
-            return element._identity_chains(self)  # pyright: ignore[reportPrivateUsage]  # Internal back edge of the identity walk.
+            while pending:
+                current = pending[-1]
+                self._consumer = current
+                try:
+                    chains = current._identity_chains(self)
+                except _UncachedIdentityChains as request:
+                    upstream = request.element
+                    if id(upstream) in active:
+                        raise ValueError(
+                            "Cycle in identity chain dependencies"
+                        ) from None
+                    active.add(id(upstream))
+                    pending.append(upstream)
+                else:
+                    active.remove(id(pending.pop()))
+            return chains
         finally:
-            self._consumer = consumer
-
-
-class _LegacyArgument:
-    """A legacy symmetric hash-preimage member that delegates hash resolution."""
-
-    def __init__(self, stream: StreamProtocol) -> None:
-        self.stream = stream
-
-    def __hash__(self) -> int:
-        from orcapod.core.base import ContentIdentifiableBase
-
-        if isinstance(self.stream, ContentIdentifiableBase):
-            return self.stream._object_hash().to_int()  # pyright: ignore[reportPrivateUsage]  # use the same hash as the wrapped Python key
-        return hash(self.stream)
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _LegacyArgument):
-            return NotImplemented
-        return legacy_argument_equal(self.stream, other.stream)
-
-    def identity_structure(self) -> Any:
-        return self.stream.identity_structure()
-
-    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
-        return self.stream.content_hash(hasher)
-
-    def pipeline_identity_structure(self) -> Any:
-        return self.stream.pipeline_identity_structure()
-
-    def pipeline_hash(
-        self, hasher: SemanticHasherProtocol | None = None
-    ) -> ContentHash:
-        return self.stream.pipeline_hash(hasher)
-
-
-def legacy_argument_equal(left: object, right: object) -> bool:
-    """Compare legacy argument preimages without using node Python identity."""
-    if left is right:
-        return True
-    from orcapod.core.base import ContentIdentifiableBase
-
-    if isinstance(left, ContentIdentifiableBase) and isinstance(
-        right, ContentIdentifiableBase
-    ):
-        return legacy_argument_equal(
-            left.identity_structure(), right.identity_structure()
-        )
-    if isinstance(left, tuple) and isinstance(right, tuple):
-        return len(left) == len(right) and all(
-            legacy_argument_equal(a, b) for a, b in zip(left, right, strict=True)
-        )
-    return left == right
-
-
-def legacy_argument_stream(argument: ArgumentGroup) -> ArgumentGroup:
-    """Return the source argument of a symmetric hash-preimage member."""
-    return argument.stream if isinstance(argument, _LegacyArgument) else argument
-
-
-def commutative_arguments(streams: Collection[StreamProtocol]) -> ArgumentGroup:
-    """Build an unordered argument group, preserving legacy hash preimages."""
-    from orcapod.core.base import using_content_equality
-
-    if using_content_equality():
-        # Resolvers still see the same content and pipeline hash leaves. Only
-        # equality while constructing the frozen preimage uses the wrapper.
-        return cast(
-            "ArgumentGroup", frozenset(_LegacyArgument(stream) for stream in streams)
-        )
-    return frozenset(streams)
+            self._consumer = None
 
 
 @dataclass(slots=True)
@@ -281,86 +242,117 @@ _ChainEntry = tuple[str, object] | None
 _ChainHasher = Callable[[str, _ChainEntry, tuple[ContentHash, ...]], ContentHash]
 
 
+_GroupValue = TypeVar("_GroupValue")
+
+
+def _argument_children(group: ArgumentGroup) -> Iterable[ArgumentGroup] | None:
+    """Return the immediate children of an argument group."""
+    if isinstance(group, SymmetricGroup):
+        return group.members
+    if isinstance(group, (tuple, frozenset)):
+        return group
+    return None
+
+
+def _transform_argument_group(
+    group: ArgumentGroup,
+    leaf: Callable[[ArgumentGroup], _GroupValue],
+    combine: Callable[[ArgumentGroup, list[_GroupValue]], _GroupValue],
+) -> _GroupValue:
+    """Transform occurrences bottom-up, retaining the order of each group's children."""
+    pending: list[tuple[ArgumentGroup, int | None]] = [(group, None)]
+    values: list[_GroupValue] = []
+    while pending:
+        node, start = pending.pop()
+        if start is not None:
+            value = combine(node, values[start:])
+            del values[start:]
+            values.append(value)
+            continue
+        children = _argument_children(node)
+        if children is None:
+            values.append(leaf(node))
+        else:
+            pending.append((node, len(values)))
+            pending.extend((child, None) for child in reversed(tuple(children)))
+    return values[0]
+
+
+def structural_argument_group(
+    inputs: tuple[StreamProtocol, ...], group: ArgumentGroup
+) -> ArgumentGroup:
+    """Read a symmetry declaration without losing argument occurrences.
+
+    A flat legacy set declares that all inputs commute. Nested declarations
+    must express each occurrence explicitly, since a missing nested group
+    cannot be reconstructed from the surviving members.
+    """
+    positions = Counter(map(id, inputs))
+    if isinstance(group, frozenset) and all(
+        id(member) in positions for member in group
+    ):
+        return SymmetricGroup(inputs)
+
+    pending = [group]
+    occurrences: Counter[int] = Counter()
+    while pending:
+        node = pending.pop()
+        children = _argument_children(node)
+        if children is None:
+            occurrences[id(node)] += 1
+        else:
+            pending.extend(children)
+
+    if occurrences != positions:
+        raise ValueError("argument_symmetry must describe every argument occurrence")
+    return group
+
+
+def structural_argument_symmetry(
+    pod: PodProtocol, inputs: tuple[StreamProtocol, ...]
+) -> ArgumentGroup:
+    """Read the argument occurrences used by all three identity chains."""
+    from orcapod.core.function_pod import _FunctionPodBase
+    from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
+
+    if isinstance(pod, (StaticOutputOperatorPod, _FunctionPodBase)):
+        return pod.structural_argument_symmetry(inputs)
+    return pod.argument_symmetry(inputs)
+
+
+def pipeline_argument_group(
+    pod: PodProtocol, inputs: tuple[StreamProtocol, ...]
+) -> ArgumentGroup:
+    """Keep all input occurrences in the structural preimage."""
+
+    def occurrence(group: InputSymmetry) -> ArgumentGroup:
+        if isinstance(group, int):
+            return inputs[group]
+        if isinstance(group, _SymmetricInputs):
+            return SymmetricGroup(tuple(map(occurrence, group.children)))
+        return tuple(map(occurrence, group))
+
+    return occurrence(
+        encode_input_symmetry(inputs, structural_argument_symmetry(pod, inputs))
+    )
+
+
 def encode_input_symmetry(
-    inputs: tuple[StreamProtocol, ...],
-    symmetry: Callable[[tuple[StreamProtocol, ...]], ArgumentGroup],
-) -> tuple[InputSymmetry | None, bool]:
-    """Encode argument positions and report whether a symmetric group lost inputs."""
-    if len(inputs) < 2:
-        return None, False
+    inputs: tuple[StreamProtocol, ...], group: ArgumentGroup
+) -> InputSymmetry:
+    """Encode each argument occurrence as a position in the symmetry tree."""
+    group = structural_argument_group(inputs, group)
+    remaining: dict[int, deque[int]] = defaultdict(deque)
+    for index, stream in enumerate(inputs):
+        remaining[id(stream)].append(index)
 
-    remaining = dict(enumerate(inputs))
-    symmetric: list[tuple[ArgumentGroup, InputSymmetry, list[InputSymmetry]]] = []
+    def position(node: ArgumentGroup) -> InputSymmetry:
+        return remaining[id(node)].popleft()
 
-    def encode(
-        group: ArgumentGroup, available: dict[int, StreamProtocol], *, repeat: bool
-    ) -> InputSymmetry:
-        if isinstance(group, tuple):
-            return [encode(child, available, repeat=repeat) for child in group]
-        if isinstance(group, frozenset):
-            children: list[InputSymmetry] = []
-            for child in group:
-                position = encode(child, available, repeat=repeat)
-                children.append(position)
-                if not repeat:
-                    symmetric.append((child, position, children))
-            return _SymmetricInputs(children)
-        argument = legacy_argument_stream(group)
-        index = next(
-            (index for index, stream in available.items() if stream is argument), None
-        )
-        if index is None and repeat:
-            index = next(
-                (
-                    index
-                    for index, stream in available.items()
-                    if legacy_argument_equal(stream, argument)
-                ),
-                None,
-            )
-        if index is not None:
-            del available[index]
-            return index
-        raise ValueError("argument_symmetry did not group arguments by occurrence")
+    def encode(node: ArgumentGroup, children: list[InputSymmetry]) -> InputSymmetry:
+        return children if isinstance(node, tuple) else _SymmetricInputs(children)
 
-    group = symmetry(inputs)
-    try:
-        grouped = encode(group, remaining, repeat=False)
-    except ValueError:
-        # Use argument order when the callback does not return the input streams.
-        return None, False
-
-    collapsed = bool(remaining and symmetric)
-    # A frozenset can collapse an equal leaf or an entire equal subgroup.
-    # Keep the standalone chains' existing fallback. This can recover repeats,
-    # but cannot recover the order of equal inputs within a missing subgroup.
-    if remaining:
-        members = [
-            (child, siblings, _input_positions(encoded))
-            for child, encoded, siblings in symmetric
-        ]
-        members.sort(
-            key=lambda member: (-len(member[2]), min(member[2], default=len(inputs)))
-        )
-        for child, siblings, positions in members:
-            while positions and len(remaining) >= len(positions):
-                available = remaining.copy()
-                try:
-                    siblings.append(encode(child, available, repeat=True))
-                except ValueError:
-                    break
-                remaining = available
-    if remaining:
-        return None, collapsed
-    return (None if grouped == list(range(len(inputs))) else grouped), collapsed
-
-
-def _input_positions(group: InputSymmetry) -> tuple[int, ...]:
-    """Return every explicit position in a grouping."""
-    if isinstance(group, int):
-        return (group,)
-    children = group.children if isinstance(group, _SymmetricInputs) else group
-    return tuple(index for child in children for index in _input_positions(child))
+    return _transform_argument_group(group, position, encode)
 
 
 def _group_graph_keys(group: InputSymmetry, keys: tuple[str, ...]) -> object:
@@ -442,14 +434,6 @@ def _pool_group(
     )
 
 
-def _require_complete_symmetry(chains: IdentityChains) -> None:
-    """Refuse to combine chains if a commutative ancestor lost input order."""
-    if chains.collapsed_input_symmetry:
-        raise UndefinedIdentityError(
-            "A commutative group dropped content-equal inputs (ITL-1590)."
-        )
-
-
 class IdentityChainsMixin(ABC):
     """Memoize chains per node and invalidate descendants of a changed slot."""
 
@@ -461,20 +445,21 @@ class IdentityChainsMixin(ABC):
 
     def _legacy_graph_identity(self, *, use_published: bool = True) -> str:
         """Address a legacy node by structure, slot name and declared symmetry."""
-        from orcapod.core.base import content_equality
-
         inputs = self._identity_inputs()
         keys = tuple(
             graph_key(stream, use_published=use_published) for stream in inputs
         )
-        with content_equality():
-            group, _ = encode_input_symmetry(inputs, self._identity_symmetry)
+        group = (
+            encode_input_symmetry(inputs, self._identity_symmetry(inputs))
+            if len(inputs) >= 2
+            else list[InputSymmetry](range(len(inputs)))
+        )
         return _hash(
             _LEGACY_GRAPH_KEY_LABEL,
             (
                 self.pipeline_hash(),
                 getattr(self, "name", None),
-                keys if group is None else _group_graph_keys(group, keys),
+                _group_graph_keys(group, keys),
             ),
         ).to_string()
 
@@ -588,23 +573,29 @@ class IdentityChainsMixin(ABC):
         """Return this element's tagged source and name entries, if any."""
         return None, None
 
-    def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
-        """Look up or publish chains for a walk holding the identity lock.
-
-        A full memo can satisfy a name-only walk. A name-only memo cannot
-        satisfy a walk that includes sources.
-        """
+    def _cached_identity_chains(
+        self, walk: IdentityWalkProtocol
+    ) -> IdentityChains | None:
+        """Read the memo, allowing a full memo to satisfy a name-only walk."""
         if self._identity_cache is None:
-            self._identity_cache = {}
+            return None
         hasher_id = walk.hasher.hasher_id
         guarded = reading_identity_chains()
-        full_key = (hasher_id, True, guarded)
-        if not walk.include_sources and full_key in self._identity_cache:
-            return self._identity_cache[full_key]
-        key = (hasher_id, walk.include_sources, guarded)
-        if key not in self._identity_cache:
-            self._identity_cache[key] = self._compute_identity_chains(walk)
-        return self._identity_cache[key]
+        return self._identity_cache.get(
+            (hasher_id, True, guarded)
+        ) or self._identity_cache.get((hasher_id, walk.include_sources, guarded))
+
+    def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
+        """Look up or publish chains for a walk holding the identity lock."""
+        cached = self._cached_identity_chains(walk)
+        if cached is not None:
+            return cached
+        chains = self._compute_identity_chains(walk)
+        if self._identity_cache is None:
+            self._identity_cache = {}
+        key = (walk.hasher.hasher_id, walk.include_sources, reading_identity_chains())
+        self._identity_cache[key] = chains
+        return chains
 
     def _compute_identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
         """Compute this element's chains from its entries and upstream chains."""
@@ -648,9 +639,11 @@ class IdentityChainsMixin(ABC):
         upstreams = tuple(walk.visit(stream) for stream in inputs)
 
         # Symmetric groups use structural ordering. Occurrences keep repeats.
-        group, collapsed = encode_input_symmetry(inputs, self._identity_symmetry)
-        if group is None:
-            group = list[InputSymmetry](range(len(inputs)))
+        group = (
+            encode_input_symmetry(inputs, self._identity_symmetry(inputs))
+            if len(inputs) >= 2
+            else list[InputSymmetry](range(len(inputs)))
+        )
         from orcapod.hashing.semantic_hashing.semantic_hasher import (
             canonical_json,
             nested_hash,
@@ -682,8 +675,6 @@ class IdentityChainsMixin(ABC):
             frozenset(
                 name for upstream in upstreams for name in upstream.unbound_slots
             ),
-            collapsed_input_symmetry=collapsed
-            or any(upstream.collapsed_input_symmetry for upstream in upstreams),
         )
 
     def source_chain(self) -> ContentHash:
@@ -707,12 +698,7 @@ class IdentityChainsMixin(ABC):
             return chains.sources
 
     def name_chain(self) -> ContentHash:
-        """Return the chain of source-slot names.
-
-        Raises:
-            ValueError: If legacy symmetry needs an unavailable input digest,
-                such as for a Join over a cold polling source in step 1.
-        """
+        """Return the chain of source-slot names."""
         with self._identity_lock, _identity_read():
             return (
                 IdentityWalk(self._identity_hasher, include_sources=False)
@@ -745,13 +731,7 @@ class IdentityChainsMixin(ABC):
             )
 
     def node_hash(self) -> ContentHash:
-        """Combine structure and slot names.
-
-        Raises:
-            ValueError: If a commutative group dropped content-equal inputs
-                (ITL-1590) or legacy symmetry needs an unavailable input digest,
-                such as for a Join over a cold polling source in step 1.
-        """
+        """Combine structure and slot names."""
         with _identity_read():
             return self._name_based_hash()
 
@@ -760,8 +740,6 @@ class IdentityChainsMixin(ABC):
         with self._identity_lock:
             walk = IdentityWalk(self._identity_hasher, include_sources=False)
             chains = walk.visit(self)
-            if reading_identity_chains():
-                _require_complete_symmetry(chains)
             structure = chains.node_pipeline_hash or chains.pipeline_hash
             return self._identity_hash(
                 NODE_HASH_LABEL, (structure(walk.hasher), chains.names)

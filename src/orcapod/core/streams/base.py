@@ -33,6 +33,8 @@ from orcapod.core.output_bindings import (
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
 from orcapod.core.identity_chains import (
+    pipeline_argument_group,
+    structural_argument_symmetry,
     IdentityChainsMixin,
     graph_hash,
     reading_identity_chains,
@@ -778,7 +780,11 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
         """Respect the producer's symmetry, or the input order with no producer."""
         producer = self.producer
-        return inputs if producer is None else producer.argument_symmetry(inputs)
+        return (
+            inputs
+            if producer is None
+            else structural_argument_symmetry(producer, inputs)
+        )
 
     def _identity_leaf(
         self, walk: IdentityWalkProtocol
@@ -815,22 +821,29 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def upstreams(self) -> tuple[StreamProtocol, ...]: ...
 
     def identity_structure(self) -> Any:
+        producer = self._identity_producer()
+        if producer is None:
+            raise NotImplementedError("StreamBase.identity_structure")
+        return producer, producer.argument_symmetry(self.upstreams)
+
+    def _identity_producer(self) -> PodProtocol | None:
+        """Return the producer when its identity is available."""
         require_current_outputs(self)
         producer = self.producer
-        if producer is not None:
-            if reading_identity_chains():
-                from orcapod.core.operators.static_output_pod import (
-                    StaticOutputOperatorPod,
-                )
+        if producer is not None and reading_identity_chains():
+            from orcapod.core.operators.static_output_pod import (
+                StaticOutputOperatorPod,
+            )
 
-                if isinstance(producer, StaticOutputOperatorPod):
-                    require_builtin_operator_identity(producer)
-            return (producer, producer.argument_symmetry(self.upstreams))
-
-        raise NotImplementedError("StreamBase.identity_structure")
+            if isinstance(producer, StaticOutputOperatorPod):
+                require_builtin_operator_identity(producer)
+        return producer
 
     def pipeline_identity_structure(self) -> Any:
-        return self.identity_structure()
+        producer = self._identity_producer()
+        if producer is None:
+            return self.identity_structure()
+        return producer, pipeline_argument_group(producer, self.upstreams)
 
     @property
     def is_stale(self) -> bool:

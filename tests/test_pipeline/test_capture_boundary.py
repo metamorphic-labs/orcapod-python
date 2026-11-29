@@ -797,13 +797,8 @@ def test_r40_merge_join_repeated_input(tmp_path: Path, mode: str) -> None:
         job.joined.node_hash().to_string()
     ]["positions"] == (0, 1)
 
-    message = (
-        "BinaryOperator requires exactly two input streams"
-        if mode == "sync"
-        else r"zip\(\) argument 2 is longer"
-    )
-    with pytest.raises(ValueError, match=message):
-        run(job, mode)
+    run(job, mode)
+    assert job.joined.as_table().num_rows == 2
 
 
 def test_r41_label_kept_as_main(tmp_path: Path, mode: str) -> None:

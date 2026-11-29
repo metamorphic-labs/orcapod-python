@@ -372,6 +372,12 @@ class _MockConnector:
             if table is not None:
                 yield from table.to_batches()
 
+    def existing_record_ids(
+        self, table_name: str, id_column: str, ids: set[bytes]
+    ) -> set[bytes]:
+        """Refuse duplicate checks on this read-only connector."""
+        raise NotImplementedError
+
     def create_table_if_not_exists(self, *a: Any, **kw: Any) -> None:
         pass
 

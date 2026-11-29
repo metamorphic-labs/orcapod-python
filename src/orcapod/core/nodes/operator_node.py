@@ -21,7 +21,15 @@ import dataclasses
 import sys
 import logging
 from abc import abstractmethod
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -42,6 +50,7 @@ from orcapod.channels import Channel, ChannelClosed, ReadableChannel, WritableCh
 from orcapod.config import OrcapodConfig
 from orcapod.core.identity_chains import (
     UndefinedIdentityError,
+    pipeline_argument_group,
     require_builtin_operator_identity,
 )
 from orcapod.core.output_bindings import (
@@ -207,6 +216,25 @@ def job_input_stream(
     return reader.stream if type(reader) is _InputTap else None
 
 
+def ordered_operator_inputs(
+    node: Any, predecessors: Iterable[Any], *, key: Callable[[Any], Hashable]
+) -> list[Any]:
+    """Resolve each declared operand position to its execution predecessor."""
+    upstreams: tuple[StreamProtocol, ...] = node.upstreams
+    # Graph adjacency can hold one edge for several positions. Resolve aliases
+    # through the execution graph's keys and dispatch once per declared position.
+    occurrences: dict[Hashable, list[int]] = {}
+    for index, upstream in enumerate(upstreams):
+        occurrences.setdefault(key(upstream), []).append(index)
+    ranked = [
+        (index, predecessor)
+        for predecessor in predecessors
+        for index in occurrences.get(key(predecessor), [0])
+    ]
+    ranked.sort(key=lambda pair: pair[0])
+    return [predecessor for _, predecessor in ranked]
+
+
 # ---------------------------------------------------------------------------
 # OperatorNodeBase — shared base (no DB)
 # ---------------------------------------------------------------------------
@@ -308,6 +336,14 @@ class OperatorNodeBase(StreamBase):
     def identity_structure(self) -> Any:
         return self.pipeline_identity_structure()
 
+    def pipeline_identity_structure(self) -> Any:
+        require_current_outputs(*self._identity_inputs())
+        require_builtin_operator_identity(self._operator)
+        return (
+            self._operator,
+            pipeline_argument_group(self._operator, self._input_streams),
+        )
+
     def _identity_leaf(self, walk: IdentityWalkProtocol) -> None:
         """Require the operator's grouping unless the saved unary form suffices."""
         if self._operator is not None:
@@ -336,11 +372,6 @@ class OperatorNodeBase(StreamBase):
             "Cannot compute operator identity chains because the saved form "
             "does not carry input symmetry yet and the operator is unavailable."
         )
-
-    def pipeline_identity_structure(self) -> Any:
-        require_current_outputs(*self._identity_inputs())
-        require_builtin_operator_identity(self._operator)
-        return (self._operator, self._operator.argument_symmetry(self._input_streams))
 
     # ------------------------------------------------------------------
     # Read-only overrides (for deserialized nodes without live operator)
@@ -417,6 +448,7 @@ class OperatorNodeBase(StreamBase):
         with self._identity_lock:
             self._input_streams = value
             invalidate_output_lineage()
+            self._invalidate_pipeline_hash_cache()
             self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 

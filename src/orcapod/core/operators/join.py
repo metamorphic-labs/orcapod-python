@@ -16,7 +16,6 @@ from orcapod.core.operators.meta_columns import (
     without_meta_columns,
     without_meta_fields,
 )
-from orcapod.core.identity_chains import commutative_arguments
 from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.core.operators.match_keys import frozen_scalar
 from orcapod.core.operators.arrow_keys import polars_key_frame
@@ -52,6 +51,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, DataType, Schema
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.utils import arrow_utils, schema_utils
 
 # The row-number columns of the frames Polars joins (``_inner_join``); a tag, so a
@@ -378,13 +378,17 @@ class Join(NonZeroInputOperator):
             raise InputValidationError(f"Input streams are not compatible: {e}") from e
 
     def order_input_streams(self, *streams: StreamProtocol) -> list[StreamProtocol]:
-        # Canonically order by pipeline_hash for deterministic operation.
-        # pipeline_hash is structure-only, so streams with the same schema+topology
-        # get the same ordering regardless of data content.
+        # Canonically order by structure, retaining input order within ties.
         return sorted(streams, key=lambda s: s.pipeline_hash().to_hex())
 
     def argument_symmetry(self, streams: Collection) -> ArgumentGroup:
-        return commutative_arguments(streams)
+        return frozenset(streams)
+
+    def structural_argument_symmetry(
+        self, streams: tuple[StreamProtocol, ...]
+    ) -> ArgumentGroup:
+        """Declare every interchangeable occurrence without comparing the streams."""
+        return SymmetricGroup(streams)
 
     def output_schema(
         self,
@@ -967,8 +971,8 @@ class Join(NonZeroInputOperator):
             output: Writable channel for downstream.
             input_pipeline_hashes: Pipeline hash for each input,
                 positionally matching ``inputs``. With 2+ inputs, each input's
-                system-tag columns are renamed after its hash, as on the sync
-                path.
+                system-tag columns are renamed after its hash and canonical
+                position, as on the sync path. Include every input occurrence.
 
         Raises:
             ValueError: If ``input_pipeline_hashes`` does not have one hash per input.

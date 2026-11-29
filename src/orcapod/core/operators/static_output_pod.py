@@ -36,6 +36,7 @@ from orcapod.core.data_tags import (
 )
 from orcapod.core.function_pod import FunctionPodStream
 from orcapod.core.identity_chains import (
+    pipeline_argument_group,
     refuse_identity_io,
     require_builtin_operator_identity,
 )
@@ -284,6 +285,12 @@ class StaticOutputOperatorPod(TraceableBase):
                 return (frozenset([a, b]), c)
         """
         ...
+
+    def structural_argument_symmetry(
+        self, streams: tuple[StreamProtocol, ...]
+    ) -> ArgumentGroup:
+        """Declare argument occurrences for structural identities."""
+        return self.argument_symmetry(streams)
 
     @abstractmethod
     def output_schema(
@@ -1831,13 +1838,7 @@ class DynamicPodStream(StreamBase):
         return super().pipeline_hash(hasher)
 
     def identity_structure(self) -> Any:
-        require_current_outputs(*self._upstreams)
-        require_builtin_operator_identity(self._pod)
-        self._pod._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
-        structure = (self._pod,)
-        if self._upstreams:
-            structure += (self._pod.argument_symmetry(self._upstreams),)
-        return structure
+        return self.pipeline_identity_structure()
 
     def pipeline_identity_structure(self) -> Any:
         require_current_outputs(*self._upstreams)
@@ -1845,7 +1846,7 @@ class DynamicPodStream(StreamBase):
         self._pod._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
         structure = (self._pod,)
         if self._upstreams:
-            structure += (self._pod.argument_symmetry(self._upstreams),)
+            structure += (pipeline_argument_group(self._pod, self._upstreams),)
         return structure
 
     @property

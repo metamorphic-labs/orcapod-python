@@ -90,8 +90,6 @@ def require_positively_commutative(
     Raises:
         ValueError: If the operator is not positively known to be commutative.
     """
-    from orcapod.core.base import content_equality
-    from orcapod.core.identity_chains import legacy_argument_stream
     from orcapod.core.operators.base import BinaryOperator
 
     # A binary operator given one stream twice has one edge in a legacy file (an edge
@@ -116,16 +114,13 @@ def require_positively_commutative(
     if operator is None or len(input_streams) != len(input_keys):
         raise refusal
     try:
-        with content_equality():
-            symmetry = operator.argument_symmetry(input_streams)
+        symmetry = operator.argument_symmetry(input_streams)
     except Exception as exc:
         raise refusal from exc
     if not isinstance(symmetry, frozenset):
         raise refusal
     members = cast("frozenset[Any]", symmetry)
-    if {id(legacy_argument_stream(member)) for member in members} != {
-        id(stream) for stream in input_streams
-    }:
+    if {id(member) for member in members} != {id(stream) for stream in input_streams}:
         raise refusal
 
 
@@ -571,6 +566,71 @@ def saved_connector_kind(config: Any) -> str | None:
             if kind == known:
                 return known
     return "unknown connector kind"
+
+
+def _warn_unknown_resave_block(block: str) -> None:
+    """Name the retained block without logging its type or values."""
+    logger.warning("Saving unknown %s block unchanged. It may hold credentials.", block)
+
+
+def _owned_config_for_resave(
+    config: dict[str, Any], owner: type | None, block: str
+) -> dict[str, Any]:
+    """Apply the owning class's policy or warn when no owner is available."""
+    if owner is None:
+        _warn_unknown_resave_block(block)
+        return config
+    redact = getattr(owner, "config_for_resave", None)
+    return config if redact is None else redact(config)
+
+
+def connector_owner_config_for_resave(config: dict[str, Any]) -> dict[str, Any]:
+    """Apply the connector's save policy to the block embedded by a wrapper."""
+    from orcapod.databases.postgresql_connector import PostgreSQLConnector
+
+    connector = config.get("connector")
+    if not isinstance(connector, dict):
+        return config
+    connector = cast("dict[str, Any]", connector)
+    kind = connector.get("connector_type")
+    if kind == "postgresql":
+        return {**config, "connector": PostgreSQLConnector.config_for_resave(connector)}
+    if kind not in _CONNECTOR_KINDS:
+        _warn_unknown_resave_block("connector")
+    return config
+
+
+def database_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
+    """Apply the database's save policy to a retained legacy config."""
+    from orcapod.databases.connector_arrow_database import (
+        CONNECTOR_DATABASE_TYPE,
+        ConnectorArrowDatabase,
+    )
+
+    kind = config.get("type")
+    if kind == "scoped":
+        return config  # A registry reference and path, with no storage settings.
+    owner = DATABASE_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if owner is None and kind == CONNECTOR_DATABASE_TYPE:
+        # The connector is supplied by the caller rather than reconstructed.
+        owner = ConnectorArrowDatabase
+    return _owned_config_for_resave(config, owner, block)
+
+
+def source_config_for_resave(config: dict[str, Any], *, block: str) -> dict[str, Any]:
+    """Apply the source's save policy to a retained legacy config."""
+    from orcapod.core.sources.db_table_source import DBTableSource
+    from orcapod.core.sources.polling_source import PollingSource
+
+    kind = config.get("source_type")
+    owner = SOURCE_REGISTRY.get(kind) if isinstance(kind, str) else None
+    if owner is None:
+        # These built-in source classes can save but cannot be rebuilt.
+        if kind == DBTableSource.SOURCE_KIND:
+            owner = DBTableSource
+        elif kind == PollingSource.SOURCE_KIND:
+            owner = PollingSource
+    return _owned_config_for_resave(config, owner, block)
 
 
 def resolve_operator_from_config(config: dict[str, Any]) -> Any:

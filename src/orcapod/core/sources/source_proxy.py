@@ -353,8 +353,12 @@ class SourceProxy(RootSource):
     # -------------------------------------------------------------------------
 
     def to_config(self, db_registry=None) -> dict[str, Any]:
-        """Return the original source's config (preserves source_type)."""
-        return dict(self._source_config)
+        """Return the original source's config with its save policy applied."""
+        from orcapod.pipeline.serialization import source_config_for_resave
+
+        return source_config_for_resave(
+            dict(self._source_config), block=f"source proxy {self.source_id!r}"
+        )
 
     @classmethod
     def from_config(cls, config: dict[str, Any], db_registry=None) -> SourceProxy:
