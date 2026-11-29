@@ -604,10 +604,10 @@ class TestPipelineRecording:
         with _make_pipeline(tracker_manager=mgr) as tracker:
             tracker.record_function_pod_invocation(pod, stream)
 
-        # Raw stream is preserved in _source_streams during/after recording
-        stream_hash = graph_key(stream)
-        assert stream_hash in tracker._source_streams
-        assert tracker._source_streams[stream_hash] is stream
+        # Recording preserves the raw stream under its named capture key.
+        capture_key = graph_key(stream, capture_slots=True)
+        assert capture_key in tracker._source_streams
+        assert tracker._source_streams[capture_key] is stream
 
         # After compile(), _upstreams holds a SourceNode wrapper (schema-only)
         tracker.compile()
