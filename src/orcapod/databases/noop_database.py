@@ -33,13 +33,12 @@ class NoOpArrowDatabase:
     def preview_appended_rows(
         self,
         record_path: tuple[str, ...],
-        stored: pa.Table,
         incoming: pa.Table,
         *,
         record_id_column: str,
-    ) -> pa.Table:
-        """Return ``stored``: this store keeps no appended row."""
-        return stored
+    ) -> None:
+        """Defer to the empty readback of this discard-only store."""
+        return None
 
     def __init__(
         self,

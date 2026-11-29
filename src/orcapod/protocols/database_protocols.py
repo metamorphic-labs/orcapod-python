@@ -29,24 +29,20 @@ class ArrowDatabaseProtocol(Protocol):
     def preview_appended_rows(
         self,
         record_path: tuple[str, ...],
-        stored: pa.Table,
         incoming: pa.Table,
         *,
         record_id_column: str,
     ) -> pa.Table | None:
         """Return the rows a read gives after ``incoming`` is appended, writing nothing.
 
-        ``stored`` is a table read from this store and ``incoming`` rows not yet in
-        it. The result follows this store's own append: its row order, and what it
-        does with a column or nested field only one of the two tables has. A cached
-        source uses it to let enclosing caches check a delivery before any cache
-        writes (ITL-1396). Append validation uses the same checks as the write.
+        A cached source uses this to let enclosing caches check a delivery before
+        writing (ITL-1396). A store that previews rows reuses its own append
+        validation and readback code. Other stores defer to the actual append.
 
         Args:
             record_path: The destination table.
-            stored: The rows read from the destination, including their record IDs.
             incoming: The new rows, already deduplicated against the destination.
-            record_id_column: The name of the record ID in both tables.
+            record_id_column: The name of the record ID in the incoming and returned rows.
 
         Returns:
             The combined rows, or ``None`` to defer presentation to the real append.

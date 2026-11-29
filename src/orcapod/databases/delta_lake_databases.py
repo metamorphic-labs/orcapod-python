@@ -3397,28 +3397,12 @@ class DeltaTableDatabase:
     def preview_appended_rows(
         self,
         record_path: tuple[str, ...],
-        stored: pa.Table,
         incoming: pa.Table,
         *,
         record_id_column: str,
-    ) -> pa.Table | None:
-        """Validate as for a real append, then present the rows without writing."""
-        self._validate_record_path(record_path)
-        if not incoming.num_rows:
-            return stored
-        incoming = self._prepare_append_input(record_path, incoming, record_id_column)
-        incoming, _ = self._validate_append(record_path, incoming, "error")
-        incoming = self._handle_record_id_column(incoming, record_id_column)
-        if not self.allow_schema_evolution:
-            # MERGE without schema evolution leaves unknown columns out.
-            incoming = incoming.select(
-                [name for name in stored.column_names if name in incoming.column_names]
-            )
-        try:
-            return self._concat_read_parts([stored, incoming])
-        except pa.ArrowException:
-            # MERGE can accept compatible layouts that Arrow cannot concatenate.
-            return None
+    ) -> None:
+        """Defer to Delta's committed schema and readback."""
+        return None
 
     def _concat_read_parts(self, parts: list[pa.Table]) -> pa.Table:
         """Combine read parts in Delta's large layout with typed nulls for omissions."""

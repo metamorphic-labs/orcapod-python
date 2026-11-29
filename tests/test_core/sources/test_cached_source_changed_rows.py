@@ -890,13 +890,18 @@ def test_a_refused_read_leaves_every_nested_cache_unchanged(
     assert _stored_cache(inner, inner_db).num_rows == 3
 
 
-@pytest.mark.parametrize("deferred", [False, True], ids=["previewed", "deferred"])
+@pytest.mark.parametrize("backend", ["memory", "deferred-memory", "delta"])
 def test_checking_for_new_data_leaves_a_nested_delivery_for_the_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     """Freshness leaves publication to the read even when preview is unavailable."""
     path = tmp_path / "readings.csv"
-    inner_db, outer_db = InMemoryArrowDatabase(), InMemoryArrowDatabase()
+    inner_db = (
+        DeltaTableDatabase(tmp_path / "inner")
+        if backend == "delta"
+        else InMemoryArrowDatabase()
+    )
+    outer_db = InMemoryArrowDatabase()
 
     _write(path, ROWS[:1])
     seed = _cached(path, outer_db)
@@ -908,7 +913,7 @@ def test_checking_for_new_data_leaves_a_nested_delivery_for_the_read(
     assert _presented(inner) == ROWS[1:]
     inner_before = _stored_cache(inner, inner_db)
     outer = inner.cached(outer_db)
-    if deferred:
+    if backend == "deferred-memory":
         monkeypatch.setattr(
             inner_db, "preview_appended_rows", lambda *_args, **_kwargs: None
         )
@@ -918,7 +923,7 @@ def test_checking_for_new_data_leaves_a_nested_delivery_for_the_read(
     assert _stored_cache(inner, inner_db).equals(inner_before)
     with pytest.raises(CachedSourceChangedRowError):
         _ = outer.as_table()
-    if deferred:
+    if backend != "memory":
         assert _stored_cache(inner, inner_db).num_rows == len(ROWS)
     else:
         assert _stored_cache(inner, inner_db).equals(inner_before)

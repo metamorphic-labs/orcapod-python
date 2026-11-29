@@ -1006,11 +1006,11 @@ one row, so the cache never takes a second, different row under a record id it h
   any stored value of the row differs: a tag, a data column, a system tag or a source-info
   token.
 
-Nested caches check the delivery at every level before writing rows, including through a
-bound source proxy or a `DerivedSource(tags_as_data=...)` with explicit record key columns.
-A positional derivation uses its origin cache's read order, so its origin may write rows
-before an enclosing cache refuses them. When a store needs a real append to determine
-what it will return, the enclosing cache checks those rows after the inner cache writes.
+Nested in-memory caches check the delivery at every level before writing rows, including
+through a bound source proxy or a `DerivedSource(tags_as_data=...)` with explicit record key
+columns. Delta and connector-backed caches use the actual readback, so an inner cache may
+write its accepted delivery before an enclosing cache refuses it. A positional derivation
+also uses its origin cache's actual read order.
 
 Use a new `cache_path` or cache database for changed data. With an automatic cache path,
 giving the source a new `source_id` also selects a new cache.

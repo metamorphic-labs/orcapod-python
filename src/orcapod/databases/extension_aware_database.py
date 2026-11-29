@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     import pyarrow as pa
+
     from orcapod.databases._pending_commits import PendingCommit
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
@@ -255,15 +257,20 @@ class ExtensionAwareDatabase:
     def preview_appended_rows(
         self,
         record_path: tuple[str, ...],
-        stored: pa.Table,
         incoming: pa.Table,
         *,
         record_id_column: str,
     ) -> pa.Table | None:
-        """Delegate to the wrapped database, whose append decides the rows read back."""
-        return self._db.preview_appended_rows(
-            record_path, stored, incoming, record_id_column=record_id_column
+        """Apply the same logical-type restoration used for the wrapped store's reads."""
+        preview = self._db.preview_appended_rows(
+            record_path, incoming, record_id_column=record_id_column
         )
+        try:
+            return self._process(preview)
+        except Exception:  # noqa: BLE001  # Read errors belong to actual readback.
+            # Only the backing append may refuse during preview. A read error
+            # belongs to the actual readback.
+            return None
 
     @property
     def storage_location(self) -> str:

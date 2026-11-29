@@ -159,44 +159,12 @@ class ConnectorArrowDatabase:
     def preview_appended_rows(
         self,
         record_path: tuple[str, ...],
-        stored: pa.Table,
         incoming: pa.Table,
         *,
         record_id_column: str,
-    ) -> pa.Table | None:
-        """Run the append checks and present the incoming rows in the held schema.
-
-        A backend may enforce constraints while executing the insert. If Arrow
-        cannot represent the incoming values under the held schema, defer to the
-        real write so the connector decides what happens to those rows.
-        """
-        if self._sql_store is not None:
-            record_path = self._plain_path(record_path)
-        self._validate_record_path(record_path)
-        if not incoming.num_rows:
-            return stored
-        incoming, table_name = self._prepare_append_input(
-            record_path, incoming, record_id_column
-        )
-        record_key = self._get_record_key(record_path)
-        _ = self._check_append_owner(record_path, record_key, table_name)
-        incoming = self._align_queued_append(record_path, incoming)
-        pending = self._pending_batches.get(record_key)
-        ready = incoming if pending is None else pa.concat_tables([pending, incoming])
-        full_path = self._path_prefix + record_path
-        schema = self._schema_from_record_key(record_key)
-        committed = self._find_committed_table(table_name, full_path, schema=schema)
-        if committed is not None:
-            schema, name = committed
-            _ = self._validate_ready_append(
-                name, ready, self._stored_columns(name, schema)
-            )
-        incoming = self._handle_record_id_column(incoming, record_id_column)
-        try:
-            presented = incoming.select(stored.column_names).cast(stored.schema)
-            return pa.concat_tables([stored, presented])
-        except (pa.ArrowException, KeyError, ValueError):
-            return None
+    ) -> None:
+        """Defer to the connector's insert and readback."""
+        return None
 
     def __init__(
         self,

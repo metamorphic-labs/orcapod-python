@@ -538,13 +538,12 @@ class ProtocolDatabase(DatabaseWithoutCommitGuards):
     def preview_appended_rows(
         self,
         record_path: tuple[str, ...],
-        stored: pa.Table,
         incoming: pa.Table,
         *,
         record_id_column: str,
     ) -> pa.Table | None:
         return self._inner.preview_appended_rows(
-            record_path, stored, incoming, record_id_column=record_id_column
+            record_path, incoming, record_id_column=record_id_column
         )
 
     def pending_result(

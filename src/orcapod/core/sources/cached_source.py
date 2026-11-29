@@ -1131,18 +1131,16 @@ class CachedSource(RootSource):
             }
             if additions:
                 new_rows = delivery.take(sorted(additions.values()))
-                if stored is None:
-                    rows = new_rows.drop([self.HASH_COLUMN_NAME])
-                else:
-                    preview = self._cache_database.preview_appended_rows(
-                        self.cache_path,
-                        stored,
-                        self._physical_delivery(new_rows),
-                        record_id_column=self.HASH_COLUMN_NAME,
-                    )
-                    if preview is None:
-                        raise _AppendPreviewUnavailable(self, delivery, seen)
-                    rows = preview.drop(self._STORED_ONLY_COLUMNS)
+                preview = self._cache_database.preview_appended_rows(
+                    self.cache_path,
+                    self._physical_delivery(new_rows),
+                    record_id_column=self.HASH_COLUMN_NAME,
+                )
+                if preview is None:
+                    raise _AppendPreviewUnavailable(self, delivery, seen)
+                rows = keep_rows_of_data_context(preview, self.data_context_key).drop(
+                    self._STORED_ONLY_COLUMNS
+                )
         return self._stream_over(rows if rows is not None else self._empty_table())
 
     def _publish_stream(
@@ -1286,8 +1284,9 @@ class CachedSource(RootSource):
                     preparation.publishing = False
             # Publish from the inside out. Prepare replayed deliveries again
             # because they use the database's actual presentation order.
+            replay = len(pending) > preparation.published
             self._publish_prepared_reads(preparation)
-            if pending:
+            if replay:
                 delivery = self._prepare_ingestion()
             return self._publish_stream(delivery, seen)
         finally:

@@ -57,19 +57,15 @@ class InMemoryArrowDatabase:
     def preview_appended_rows(
         self,
         record_path: tuple[str, ...],
-        stored: pa.Table,
         incoming: pa.Table,
         *,
         record_id_column: str,
-    ) -> pa.Table:
-        """Return stored and new rows after running the append's schema checks."""
+    ) -> pa.Table | None:
+        """Run append validation and read the combined rows in their stored form."""
         self._validate_record_path(record_path)
-        if not incoming.num_rows:
-            return stored
-        incoming = self._prepare_append(record_path, incoming, record_id_column)
-        return pa.concat_tables(
-            [stored, self._handle_record_id_column(incoming, record_id_column)]
-        )
+        if incoming.num_rows:
+            incoming = self._prepare_append(record_path, incoming, record_id_column)
+        return self._read_all_records(record_path, record_id_column, incoming=incoming)
 
     @staticmethod
     def _validate_append_schema(held: list[pa.Schema], records: pa.Table) -> pa.Table:
@@ -609,13 +605,19 @@ class InMemoryArrowDatabase:
             table = self._pending_batches.get(key)
         return None if table is None else table.schema
 
-    def _combined_table(self, record_key: str) -> "pa.Table | None":
-        """Return pending + committed data for a key, or None if nothing exists."""
+    def _combined_table(
+        self, record_key: str, incoming: pa.Table | None = None
+    ) -> pa.Table | None:
+        """Read the committed rows followed by the queue, including a previewed batch."""
         parts = []
         committed = self._tables.get(record_key)
         if committed is not None and committed.num_rows > 0:
             parts.append(committed)
         pending = self._pending_batches.get(record_key)
+        if incoming is not None and incoming.num_rows:
+            pending = (
+                incoming if pending is None else pa.concat_tables([pending, incoming])
+            )
         if pending is not None and pending.num_rows > 0:
             parts.append(pending)
         if not parts:
@@ -661,8 +663,18 @@ class InMemoryArrowDatabase:
         record_path: tuple[str, ...],
         record_id_column: str | None = None,
     ) -> "pa.Table | None":
+        return self._read_all_records(record_path, record_id_column)
+
+    def _read_all_records(
+        self,
+        record_path: tuple[str, ...],
+        record_id_column: str | None,
+        *,
+        incoming: pa.Table | None = None,
+    ) -> pa.Table | None:
+        """Present all rows with the requested name for their record IDs."""
         record_key = self._get_record_key(record_path)
-        table = self._combined_table(record_key)
+        table = self._combined_table(record_key, incoming)
         if table is None:
             return None
         return self._handle_record_id_column(table, record_id_column)
