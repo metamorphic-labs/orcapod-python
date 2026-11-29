@@ -14,7 +14,14 @@ from __future__ import annotations
 import pyarrow as pa
 import pytest
 
-from orcapod.core.function_pod import FunctionPodStream, FunctionPod, function_pod
+from orcapod.core.data_function import PythonDataFunction
+from orcapod.core.function_pod import (
+    FunctionPod,
+    FunctionPodStream,
+    function_pod,
+    side_effect_function_pod,
+)
+from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import FunctionPodProtocol, StreamProtocol
 
 from ..conftest import make_int_stream
@@ -219,3 +226,41 @@ class TestFunctionPodDecoratorWrapperImplementation:
     def test_wraps_preserves_docstring(self):
         assert documented.__doc__ == "Multiply x by two."
         assert documented.__doc__ == documented.__wrapped__.__doc__
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_tag_forged",
+        "_tag::forged",
+        "_tag_source_id::extra",
+        "_tag_record_id::extra",
+        "_source_forged",
+        "_input_source_forged",
+        "__forged",
+        "__delta_rs_source",
+        "_context_key",
+    ],
+)
+@pytest.mark.parametrize(
+    "route", ["decorator", "from_fn", "side_effect", "constructor"]
+)
+def test_function_pods_refuse_reserved_output_keys(name: str, route: str) -> None:
+    def forged(x: int) -> tuple[int, str | None]:
+        return x + 1, "forged"
+
+    keys = ["y", name]
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        if route == "decorator":
+            _ = function_pod(
+                output_keys=keys, output_schema={"y": int, name: str | None}
+            )(forged)
+        elif route == "from_fn":
+            _ = FunctionPod.from_fn(forged, output_keys=keys)
+        elif route == "side_effect":
+            _ = side_effect_function_pod(forged, output_keys=keys, ctx_arg_name="x")
+        else:
+            data_function = PythonDataFunction(forged, output_keys=keys)
+            _ = FunctionPod(
+                data_function,  # pyright: ignore[reportArgumentType]  # PythonDataFunction's protocol typing is incomplete.
+            )

@@ -1027,7 +1027,7 @@ of its identity (GroupBy's `member_order`), never the input's column order.
 | `__` | System metadata | `__data_id`, `__pod_version` | `ColumnConfig(meta=True)` |
 | `_source_` | Source info provenance | `_source_age` | `ColumnConfig(source=True)` |
 | `_input_source_` | Source-info provenance of an input data column as stored by a function node | `_input_source_age` | `ColumnConfig(source=True)` |
-| `_tag::` | System tag | `_tag::source:abc123` | `ColumnConfig(system_tags=True)` |
+| `_tag_` | System tag | `_tag_source_id::abc123` | `ColumnConfig(system_tags=True)` |
 | `_context_key` | Data context | `_context_key` | `ColumnConfig(context=True)` |
 
 Prefixes are computed from `SystemConstant` in `system_constants.py`. The `constants` singleton
@@ -1567,7 +1567,10 @@ data. The rules:
   changed, so `int8` stays `int8`. Sources refuse Arrow type `null` at any depth, including
   in reserved raw columns. Declare a supported nullable type for missing values.
   Orcapod constructs system tags (ITL-1751). Public source and stream inputs refuse
-  columns in the system-tag namespace. Tables built by operators, sources, row transport
+  columns in the system-tag namespace. Function pod outputs and operator rename targets
+  cannot use reserved system column names. Saved source configs that nominate system
+  tags are refused before loading a wrapped source or resolving its cache.
+  Tables built by operators, sources, row transport
   and storage reads enter through the private Arrow stream factory. It preserves system-tag
   field declarations and requires string values without nulls. Cached source rows also
   require non-nullable fields without metadata, pending ITL-1561.

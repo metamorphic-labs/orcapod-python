@@ -363,6 +363,7 @@ class SourceProxy(RootSource):
     @classmethod
     def from_config(cls, config: dict[str, Any], db_registry=None) -> SourceProxy:
         """Not supported — SourceProxy is created by the deserialization pipeline."""
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "SourceProxy cannot be reconstructed via from_config. "
             "It is created automatically when a source cannot be loaded."
