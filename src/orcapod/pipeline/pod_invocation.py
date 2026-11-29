@@ -19,6 +19,8 @@ from orcapod.core.identity_chains import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import MutableMapping
+
     from orcapod.protocols.core_protocols import (
         ArgumentGroup,
         FunctionPodProtocol,
@@ -29,6 +31,9 @@ if TYPE_CHECKING:
     )
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import ContentHash
+
+
+CaptureStreamKeys = tuple["StreamProtocol", "ContentHash", "ContentHash"]
 
 
 class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both hash bases use cooperative super().__init__.
@@ -129,27 +134,10 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
             ),
         )
 
-    def capture_keys(self) -> tuple[str, tuple[str, ...]]:
+    def capture_keys(
+        self, streams: MutableMapping[int, CaptureStreamKeys]
+    ) -> tuple[str, tuple[str, ...]]:
         """Resolve multiplicity-aware registry keys while storage keeps its old hash."""
-        streams: dict[int, ContentHash] = {}
-        legacy_keys: dict[int, ContentHash] = {}
-
-        def stream_key(stream: StreamProtocol) -> ContentHash:
-            stream_id = id(stream)
-            if stream_id not in streams:
-                legacy_key = legacy_keys[stream_id] = stream.content_hash()
-                pod = stream.producer
-                hasher = (
-                    stream.data_context.semantic_hasher
-                    if isinstance(stream, ContentIdentifiableBase)
-                    else self.data_context.semantic_hasher
-                )
-                streams[stream_id] = (
-                    invocation_key(pod, stream.upstreams, legacy_key, hasher)
-                    if pod is not None and stream.upstreams
-                    else legacy_key
-                )
-            return streams[stream_id]
 
         def invocation_key(
             pod: PodProtocol,
@@ -159,8 +147,8 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         ) -> ContentHash:
             overrides: dict[int, ContentHash] = {}
             for stream in inputs:
-                key = stream_key(stream)
-                if key != legacy_keys[id(stream)]:
+                _, legacy, key = streams[id(stream)]
+                if key != legacy:
                     overrides[id(stream)] = key
             group = pod.argument_symmetry(inputs)
             if not overrides and group == content_argument_group(group):
@@ -174,6 +162,31 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
             # them. The legacy set encoding stays equivalent when none were lost.
             return hasher.hash_object((pod, group), resolver=resolve)
 
+        # Walk uncached streams bottom-up. The memo is keyed by object identity:
+        # distinct streams can share a legacy digest but have different repeats.
+        pending = [(stream, False) for stream in reversed(self.input_streams)]
+        while pending:
+            stream, ready = pending.pop()
+            stream_id = id(stream)
+            if stream_id in streams:
+                continue
+            pod = stream.producer
+            inputs = stream.upstreams if pod is not None else ()
+            if inputs and not ready:
+                pending.append((stream, True))
+                pending.extend((upstream, False) for upstream in reversed(inputs))
+                continue
+            legacy = stream.content_hash()
+            key = legacy
+            if pod is not None and inputs:
+                hasher = (
+                    stream.data_context.semantic_hasher
+                    if isinstance(stream, ContentIdentifiableBase)
+                    else self.data_context.semantic_hasher
+                )
+                key = invocation_key(pod, inputs, legacy, hasher)
+            streams[stream_id] = (stream, legacy, key)
+
         key = invocation_key(
             self.pod,
             self.input_streams,
@@ -181,7 +194,7 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
             self.data_context.semantic_hasher,
         )
         return key.to_string(), tuple(
-            streams[id(stream)].to_string() for stream in self.input_streams
+            streams[id(stream)][2].to_string() for stream in self.input_streams
         )
 
 

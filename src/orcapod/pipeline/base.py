@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from collections import ChainMap
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
+from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.nodes.function_node import FunctionNodeBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.dag import OrcaDAG
@@ -34,7 +36,9 @@ if TYPE_CHECKING:
     from orcapod.types.provenance import Highlight
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.pipeline.source_consistency import SourceUse
+    from orcapod.pipeline.pod_invocation import CaptureStreamKeys
     from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.types import ContentHash
 else:
     nx = LazyModule("networkx")
 
@@ -137,6 +141,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # --- Additive recording state (never cleared) -----------------
         # Maps capture key → PodInvocation for each recorded invocation.
         self._invocation_lut: dict[str, PodInvocation] = {}
+        self._legacy_invocation_keys: dict[ContentHash, str] = {}
+        self._capture_key_generation = ContentIdentifiableBase.content_hash_generation()
+        self._capture_stream_keys: dict[int, CaptureStreamKeys] = {}
         # Ordered graph keys chosen at capture, which stay fixed across rebindings.
         self._invocation_input_keys: dict[str, tuple[str, ...]] = {}
         # Maps content-hash-string → raw stream for each unregistered upstream.
@@ -324,7 +331,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def _record_invocation(self, invocation: PodInvocation) -> None:
         """Validate the invocation and record it immediately."""
-        key, input_keys = self._validate_invocation(invocation)
+        key, input_keys = self._validate_invocation(invocation, remember_streams=True)
         self._remember_invocation(key, invocation, input_keys)
         self._hash_graph.add_node(key)
         for upstream, upstream_hash in zip(
@@ -354,7 +361,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         return partial(self._record_invocation, invocation)
 
     def _validate_invocation(
-        self, invocation: PodInvocation
+        self, invocation: PodInvocation, *, remember_streams: bool = False
     ) -> tuple[str, tuple[str, ...]]:
         """Check whether a capture can be recorded and resolve its graph keys.
 
@@ -393,7 +400,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._validate_capture_sources(inputs)
         uses = tuple(self._source_uses(invocation))
         require_live_source_bindings(stream for _, stream in uses)
-        key, input_keys = invocation.capture_keys()
+        capture_streams = self._capture_key_memo()
+        key, input_keys = invocation.capture_keys(capture_streams)
         self._refuse_shared_legacy_identity(key, invocation)
         # Checked before anything is recorded, so a refused invocation leaves the
         # graph as it was. A restriction does not change a source's identity, so the
@@ -404,7 +412,18 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
 
+        if remember_streams:
+            self._capture_stream_keys.update(capture_streams.maps[0])
         return key, input_keys
+
+    def _capture_key_memo(self) -> ChainMap[int, CaptureStreamKeys]:
+        """Reuse upstream keys until binding or other legacy identity invalidation."""
+        generation = ContentIdentifiableBase.content_hash_generation()
+        if self._capture_key_generation is not generation:
+            self._capture_stream_keys.clear()
+            self._capture_key_generation = generation
+        # Stage new entries until validation succeeds.
+        return ChainMap({}, self._capture_stream_keys)
 
     def _refuse_shared_legacy_identity(
         self, key: str, invocation: PodInvocation
@@ -422,17 +441,17 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             ValueError: If an invocation recorded under another capture key has the
                 same legacy content hash.
         """
-        legacy = invocation.content_hash()
-        for other_key, other in self._invocation_lut.items():
-            if other_key != key and other.content_hash() == legacy:
-                raise ValueError(
-                    f"Cannot record {invocation.label or 'this invocation'!r}: it and "
-                    f"{other.label or 'an earlier invocation'!r} apply the same pod "
-                    "to the same inputs and differ only in how many times an input "
-                    "of a commutative operator is repeated. A job cannot yet run "
-                    "both: build them in separate jobs, or join a repeated input "
-                    "once."
-                )
+        other_key = self._legacy_invocation_keys.get(invocation.content_hash())
+        if other_key is not None and other_key != key:
+            other = self._invocation_lut[other_key]
+            raise ValueError(
+                f"Cannot record {invocation.label or 'this invocation'!r}: it and "
+                f"{other.label or 'an earlier invocation'!r} apply the same pod "
+                "to the same inputs and differ only in how many times an input "
+                "of a commutative operator is repeated. A job cannot yet run "
+                "both: build them in separate jobs, or join a repeated input "
+                "once."
+            )
 
     def _remember_invocation(
         self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]
@@ -442,6 +461,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         if previous is not None and previous.label is not None:
             if invocation.label is None or previous.label < invocation.label:
                 return
+        if previous is not None:
+            del self._legacy_invocation_keys[previous.content_hash()]
+        self._legacy_invocation_keys[invocation.content_hash()] = key
         self._invocation_lut[key] = invocation
         self._invocation_input_keys[key] = input_keys
 
@@ -897,13 +919,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_live_source_bindings(inputs)
         require_consistent_sources(invocation_source_uses(graph.invocations))
         instance._source_streams = dict(graph.source_streams)
+        capture_streams = instance._capture_key_memo()
         for inv in graph.invocations:
-            key, input_keys = inv.capture_keys()
+            key, input_keys = inv.capture_keys(capture_streams)
             instance._refuse_shared_legacy_identity(key, inv)
             instance._remember_invocation(key, inv, input_keys)
             instance._hash_graph.add_node(key)
             for input_key in input_keys:
                 instance._hash_graph.add_edge(input_key, key)
+        instance._capture_stream_keys.update(capture_streams.maps[0])
         # Also add source hashes as isolated nodes (no incoming edges)
         for h in graph.source_streams:
             if h not in instance._hash_graph:

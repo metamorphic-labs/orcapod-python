@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import groupby
 from threading import RLock
-from typing import TYPE_CHECKING, ClassVar, final
+from typing import TYPE_CHECKING, ClassVar, TypeVar, final
 from weakref import WeakValueDictionary
 
 from orcapod.errors import UnboundSourceError
@@ -153,6 +153,48 @@ _ChainEntry = tuple[str, object] | None
 _ChainHasher = Callable[[str, _ChainEntry, tuple[ContentHash, ...]], ContentHash]
 
 
+_GroupValue = TypeVar("_GroupValue")
+
+
+def _argument_children(group: ArgumentGroup) -> Iterable[ArgumentGroup] | None:
+    """Return the immediate children of an argument group."""
+    if isinstance(group, SymmetricGroup):
+        return group.members
+    if isinstance(group, (tuple, frozenset)):
+        return group
+    return None
+
+
+def _transform_argument_group(
+    group: ArgumentGroup,
+    leaf: Callable[[ArgumentGroup], _GroupValue],
+    combine: Callable[[ArgumentGroup, list[_GroupValue]], _GroupValue],
+    *,
+    descend_legacy_sets: bool = True,
+) -> _GroupValue:
+    """Transform occurrences bottom-up, retaining the order of each group's children."""
+    pending: list[tuple[ArgumentGroup, int | None]] = [(group, None)]
+    values: list[_GroupValue] = []
+    while pending:
+        node, start = pending.pop()
+        if start is not None:
+            value = combine(node, values[start:])
+            del values[start:]
+            values.append(value)
+            continue
+        children = (
+            None
+            if not descend_legacy_sets and isinstance(node, frozenset)
+            else _argument_children(node)
+        )
+        if children is None:
+            values.append(leaf(node))
+        else:
+            pending.append((node, len(values)))
+            pending.extend((child, None) for child in reversed(tuple(children)))
+    return values[0]
+
+
 def structural_argument_group(
     inputs: tuple[StreamProtocol, ...], group: ArgumentGroup
 ) -> ArgumentGroup:
@@ -162,23 +204,23 @@ def structural_argument_group(
     must express each occurrence explicitly, since a missing nested group
     cannot be reconstructed from the surviving members.
     """
+    positions = Counter(map(id, inputs))
     if isinstance(group, frozenset) and all(
-        any(member is stream for stream in inputs) for member in group
+        id(member) in positions for member in group
     ):
         return SymmetricGroup(inputs)
 
-    def occurrences(node: ArgumentGroup) -> Iterator[int]:
-        if isinstance(node, SymmetricGroup):
-            children = node.members
-        elif isinstance(node, (tuple, frozenset)):
-            children = node
+    pending = [group]
+    occurrences: Counter[int] = Counter()
+    while pending:
+        node = pending.pop()
+        children = _argument_children(node)
+        if children is None:
+            occurrences[id(node)] += 1
         else:
-            yield id(node)
-            return
-        for child in children:
-            yield from occurrences(child)
+            pending.extend(children)
 
-    if Counter(occurrences(group)) != Counter(map(id, inputs)):
+    if occurrences != positions:
         raise ValueError("argument_symmetry must describe every argument occurrence")
     return group
 
@@ -191,29 +233,33 @@ def encode_input_symmetry(
         return list(range(len(inputs)))
 
     group = structural_argument_group(inputs, group)
-    remaining = dict(enumerate(inputs))
+    remaining: dict[int, deque[int]] = defaultdict(deque)
+    for index, stream in enumerate(inputs):
+        remaining[id(stream)].append(index)
 
-    def encode(node: ArgumentGroup) -> InputSymmetry:
-        if isinstance(node, tuple):
-            return [encode(child) for child in node]
-        if isinstance(node, SymmetricGroup):
-            return _SymmetricInputs([encode(child) for child in node.members])
-        if isinstance(node, frozenset):
-            return _SymmetricInputs([encode(child) for child in node])
-        index = next(index for index, stream in remaining.items() if stream is node)
-        del remaining[index]
-        return index
+    def position(node: ArgumentGroup) -> InputSymmetry:
+        return remaining[id(node)].popleft()
 
-    return encode(group)
+    def encode(node: ArgumentGroup, children: list[InputSymmetry]) -> InputSymmetry:
+        return children if isinstance(node, tuple) else _SymmetricInputs(children)
+
+    return _transform_argument_group(group, position, encode)
 
 
 def content_argument_group(group: ArgumentGroup) -> ArgumentGroup:
     """Use the existing preimage until the content hash switches to the chains."""
-    if isinstance(group, SymmetricGroup):
-        return frozenset(content_argument_group(child) for child in group.members)
-    if isinstance(group, tuple):
-        return tuple(content_argument_group(child) for child in group)
-    return group
+
+    def unchanged(node: ArgumentGroup) -> ArgumentGroup:
+        return node
+
+    def legacy(node: ArgumentGroup, children: list[ArgumentGroup]) -> ArgumentGroup:
+        return (
+            frozenset(children) if isinstance(node, SymmetricGroup) else tuple(children)
+        )
+
+    return _transform_argument_group(
+        group, unchanged, legacy, descend_legacy_sets=False
+    )
 
 
 def _has_symmetric_group(group: InputSymmetry) -> bool:

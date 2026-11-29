@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, ClassVar
 
 import orcapod.contexts as contexts
 from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
@@ -131,6 +131,13 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
     Two content-identifiable objects are considered equal if their `identity_structure` returns the same value.
     """
 
+    _content_hash_generation: ClassVar[object] = object()
+
+    @classmethod
+    def content_hash_generation(cls) -> object:
+        """Return the generation of explicitly invalidated legacy identities."""
+        return ContentIdentifiableBase._content_hash_generation
+
     def __init__(
         self,
         data_context: str | contexts.DataContext | None = None,
@@ -237,6 +244,7 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         accessing ``_content_hash_cache`` directly.
         """
         self._content_hash_cache.clear()
+        ContentIdentifiableBase._content_hash_generation = object()
         self._cached_int_hash = None
 
 
