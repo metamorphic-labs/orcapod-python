@@ -14,7 +14,10 @@ import pyarrow as pa
 
 
 from orcapod.semantic_types.nested_storage import UserClassSetNotStorableError
-from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+from orcapod.semantic_types.universal_converter import (
+    UniversalTypeConverter,
+    _converter_for_arrow_field,
+)
 
 
 class SemanticSchemaConverter:
@@ -74,13 +77,18 @@ class SemanticSchemaConverter:
         """
         Convert a list of Python dictionaries to a list of Arrow-compatible struct dictionaries.
         """
+        return self._convert_rows(data, self._python_to_arrow_converters)
+
+    def _convert_rows(
+        self, data: list[dict[str, Any]], converters: dict[str, Callable[[Any], Any]]
+    ) -> list[dict[str, Any]]:
         if not data:
             raise ValueError("Cannot convert empty data list")
 
         converted_data = []
         for record in data:
             converted_record = {}
-            for field_name, converter in self._python_to_arrow_converters.items():
+            for field_name, converter in converters.items():
                 # TODO: test the case of None/missing value
                 value = record.get(field_name)
                 if value is None:
@@ -147,10 +155,15 @@ class SemanticSchemaConverter:
                 when the caller needs to enforce specific field types or nullable
                 flags that differ from what was inferred at construction time.
         """
-        return pa.Table.from_pylist(
-            self.python_dicts_to_struct_dicts(data),
-            schema=arrow_schema or self.arrow_schema,
-        )
+        if arrow_schema:
+            converters = {
+                name: _converter_for_arrow_field(converter, arrow_schema, name)
+                for name, converter in self._python_to_arrow_converters.items()
+            }
+            rows = self._convert_rows(data, converters)
+        else:
+            rows = self.python_dicts_to_struct_dicts(data)
+        return pa.Table.from_pylist(rows, schema=arrow_schema or self.arrow_schema)
 
     def arrow_table_to_python_dicts(self, table: pa.Table) -> list[dict[str, Any]]:
         """

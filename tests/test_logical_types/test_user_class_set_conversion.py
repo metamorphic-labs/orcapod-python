@@ -43,6 +43,7 @@ from orcapod.logical_types.registry import (
 )
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.pipeline.serialization import SOURCE_REGISTRY, resolve_source_from_config
+from orcapod.semantic_types.nested_none import NestedNoneNotRestorableError
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
     UserClassSetNotStorableError,
@@ -684,6 +685,148 @@ def test_empty_table_with_both_schemas_retains_eager_validation(
         )
 
 
+_SET_WRITE_CASES = [
+    pytest.param({PlainPoint(3)}, id="instances"),
+    pytest.param({1, 2}, id="wrong-class"),
+    pytest.param({None}, id="only-null"),
+    pytest.param(set(), id="empty"),
+    pytest.param(None, id="null"),
+]
+_NONE_DIAGNOSTIC = (
+    ", which does not admit None (it would be stored as an empty container or a wrong "
+    "value). Give a value of that type, or declare the column's own type '| None' "
+    "if a missing value is meant."
+)
+
+
+@pytest.mark.parametrize("api", ["universal", "precomputed", "source"])
+@pytest.mark.parametrize("destination", ["set", "list", "plain", "omitted"])
+@pytest.mark.parametrize("optional", [False, True], ids=["required", "optional"])
+@pytest.mark.parametrize("value", _SET_WRITE_CASES)
+def test_set_write_validates_elements_and_uses_the_actual_destination(
+    api: str, destination: str, optional: bool, value: Any
+) -> None:
+    """Match main's storage and diagnostics except on a valid native class-set write."""
+    context = create_registry().get_context()
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    python_schema: dict[str, Any] = {
+        "id": int,
+        "points": set[PlainPoint] | None if optional else set[PlainPoint],
+    }
+    converter.ensure_types_registered_for_schemas(
+        Schema(python_schema), Schema({"points": list[PlainPoint]})
+    )
+    schema = converter.python_schema_to_arrow_schema(python_schema)
+    field = schema.field("points")
+    if destination == "list":
+        field = field.with_type(converter.python_type_to_arrow_type(list[PlainPoint]))
+    elif destination == "plain":
+        field = field.with_type(pa.large_list(pa.struct([("x", pa.int64())])))
+    arrow_schema = pa.schema(
+        [schema.field("id")] + ([field] if destination != "omitted" else [])
+    )
+    rows: list[dict[str, Any]] = [{"id": 5, "points": value}]
+
+    def write() -> tuple[pa.Table, list[dict[str, Any]]]:
+        if api == "universal":
+            table = converter.python_dicts_to_arrow_table(
+                rows, python_schema, arrow_schema
+            )
+        elif api == "precomputed":
+            writer = SemanticSchemaConverter(converter, python_schema=python_schema)
+            table = writer.python_dicts_to_arrow_table(rows, arrow_schema)
+        else:
+            table = (
+                DictSource(
+                    rows,
+                    data_schema=python_schema if destination == "set" else arrow_schema,
+                    data_context=context,
+                    source_id="review",
+                )
+                .as_table()
+                .select(arrow_schema.names)
+            )
+        table.validate(full=True)
+        return table, converter.arrow_table_to_python_dicts(table)
+
+    error: type[Exception] | None = None
+    message = ""
+    if api == "source" and destination == "omitted":
+        pass
+    elif api == "source" and destination == "plain" and value == {None}:
+        error = NestedNoneNotRestorableError
+        message = (
+            "Column 'points': a stored None inside a container, at a position of "
+            "Arrow type struct<x: int64>, cannot be read back faithfully yet (it would "
+            "read as an empty value or fail). Remove the None before the value is put "
+            "in a container (e.g. DropNulls on the column before GroupBy or Batch), "
+            "or hold the value in a dataclass. Follow-up: ITL-1144."
+        )
+    elif (
+        api == "source"
+        and destination == "plain"
+        and value in ({PlainPoint(3)}, {1, 2})
+    ):
+        error = pa.ArrowTypeError
+        item = (
+            "PlainPoint(x=3) with type PlainPoint"
+            if value == {PlainPoint(3)}
+            else "1 with type int"
+        )
+        message = (
+            f"Could not convert {item}: was not a dict, tuple, or recognized null "
+            "value for conversion to struct type"
+        )
+    elif value == {1, 2}:
+        error = TypeError
+        message = (
+            f"Cannot store a value of class builtins.int as {PlainPoint.__module__}.PlainPoint: "
+            "an ordinary dataclass or pydantic model is stored only from instances of "
+            "that class or a subclass. Build an instance of the class, or annotate "
+            "the value with its own class."
+        )
+    elif value == {None}:
+        error = UnsupportedValueError
+        prefix = "" if api == "precomputed" else "Column 'points': "
+        message = (
+            f"{prefix}a None is given where {PlainPoint} is declared{_NONE_DIAGNOSTIC}"
+        )
+    elif value is None and not optional and api != "precomputed":
+        error = UnsupportedValueError
+        declared = f"set[{PlainPoint.__module__}.PlainPoint]"
+        if api == "source" and destination == "list":
+            declared = f"list[{PlainPoint.__module__}.PlainPoint]"
+        elif api == "source" and destination == "plain":
+            declared = "list[orcapod.semantic_types.universal_converter.Struct_x_int]"
+        message = f"Column 'points': a None is given where {declared} is declared{_NONE_DIAGNOSTIC}"
+    elif destination == "set" and value == {PlainPoint(3)}:
+        error = UserClassSetNotStorableError
+        message = (
+            f"Column 'points': a set of {PlainPoint.__module__}.PlainPoint values cannot "
+            "be stored in this version; use list[PlainPoint]."
+        )
+
+    if error is not None:
+        with pytest.raises(error) as caught:
+            _ = write()
+        assert type(caught.value) is error
+        assert str(caught.value) == message
+        return
+
+    table, decoded = write()
+    assert table.schema.equals(arrow_schema, check_metadata=True)
+    expected: dict[str, Any] = {"id": 5}
+    if destination != "omitted":
+        expected["points"] = None if value is None else [{"x": 3}] if value else []
+    assert table.to_pylist() == [expected]
+    if destination == "set":
+        expected["points"] = value
+    elif destination == "list" and value is not None:
+        expected["points"] = list(value)
+    assert decoded == [expected]
+
+
 def test_required_set_null_keeps_the_existing_error() -> None:
     converter = create_registry().get_context().type_converter
     with pytest.raises(UnsupportedValueError) as error:
@@ -696,6 +839,32 @@ def test_required_set_null_keeps_the_existing_error() -> None:
         "value). Give a value of that type, or declare the column's own type '| None' "
         "if a missing value is meant."
     )
+
+
+@pytest.mark.parametrize("value", [{1, 2}, {None}, set()])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_unresolved_set_plan_keeps_its_error_without_valid_instances(
+    value: set[Any], wrapped: bool
+) -> None:
+    maker = create_registry().get_context().type_converter
+    declared = Schema({"points": set[PlainPoint]})
+    maker.ensure_types_registered_for_schemas(declared)
+    arrow_schema = maker.python_schema_to_arrow_schema(declared)
+    converter = create_registry().get_context().type_converter
+    element = Annotated[PlainPoint, _METADATA] if wrapped else PlainPoint
+    message = (
+        f"Unsupported generic type: {Annotated}"
+        if wrapped
+        else f"Unsupported Python type: {PlainPoint}."
+    )
+
+    with guard_calls() as calls, pytest.raises(ValueError) as caught:
+        _ = converter.python_dicts_to_arrow_table(
+            [{"points": value}], {"points": set[element]}, arrow_schema
+        )
+    assert type(caught.value) is ValueError
+    assert str(caught.value) == message
+    assert calls == []
 
 
 def test_empty_declaration_and_precomputed_read_skip_classification() -> None:
