@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 
 import pyarrow as pa
 
@@ -46,6 +48,51 @@ class PendingCommits:
         self._attempts: dict[str, PendingCommit] = {}
         self._guards: dict[str, dict[bytes, PendingCommit]] = {}
         self._schema_checks: dict[str, Callable[[pa.Schema], None]] = {}
+        self._receipts: dict[str, set[bytes]] = {}
+        self._peer_receipts: dict[str, dict[bytes, bool]] = {}
+        self._receipt_lock = Lock()
+
+    def record_receipts(self, key: str, ids: set[bytes]) -> None:
+        """Keep completed deliveries queued until their records commit."""
+        if _recording_receipt.get():
+            with self._receipt_lock:
+                self._receipts.setdefault(key, set()).update(ids)
+
+    def note_peer_receipts(
+        self, key: str, ids: set[bytes], *, same_connection: bool
+    ) -> None:
+        """Remember peer commits for queued receipts, preferring the same connection."""
+        with self._receipt_lock:
+            matching = ids & self._receipts.get(key, set())
+            if matching:
+                evidence = self._peer_receipts.setdefault(key, {})
+                for record_id in matching:
+                    evidence[record_id] = same_connection or evidence.get(
+                        record_id, False
+                    )
+
+    def receipt_peer_evidence(self, key: str, record_id: bytes) -> bool | None:
+        """Return whether the peer used our connection, or None without evidence."""
+        with self._receipt_lock:
+            return self._peer_receipts.get(key, {}).get(record_id)
+
+    def has_receipts(self, key: str, ids: set[bytes]) -> bool:
+        """Return whether this batch contains completed deliveries."""
+        with self._receipt_lock:
+            return not ids.isdisjoint(self._receipts.get(key, ()))
+
+    def fail_batch(self, key: str, batch: pa.Table, ids: set[bytes]) -> None:
+        """Keep failed receipts and withdraw records depending on this commit."""
+        with self._receipt_lock:
+            receipts = ids & self._receipts.get(key, set())
+        if receipts:
+            self.restore(
+                key,
+                batch if receipts == ids else self._select(batch, receipts, keep=True),
+                receipts,
+            )
+        self.forget(key, ids - receipts)
+        self.finish(key, committed=False)
 
     @contextmanager
     def guard_schema(
@@ -62,6 +109,10 @@ class PendingCommits:
     def schema_check(self, key: str) -> Callable[[pa.Schema], None] | None:
         """Get the check for a batch being committed."""
         return self._schema_checks.get(key)
+
+    def has_pending(self, key: str, ids: set[bytes]) -> bool:
+        """Return whether any of the given IDs are still queued."""
+        return not ids.isdisjoint(self._ids.get(key, ()))
 
     def attempt(self, key: str) -> PendingCommit:
         """Get the attempt shared by all rows currently pending for a table."""
@@ -137,6 +188,18 @@ class PendingCommits:
 
     def forget(self, key: str, ids: set[bytes]) -> None:
         """Forget dependencies for records that are leaving the queue."""
+        with self._receipt_lock:
+            receipts = self._receipts.get(key)
+            if receipts is not None:
+                receipts.difference_update(ids)
+                if not receipts:
+                    del self._receipts[key]
+            evidence = self._peer_receipts.get(key)
+            if evidence is not None:
+                for record_id in ids:
+                    _ = evidence.pop(record_id, None)
+                if not evidence:
+                    del self._peer_receipts[key]
         if key not in self._batches:
             self._schema_checks.pop(key, None)
         guards = self._guards.get(key)
@@ -153,3 +216,71 @@ class PendingCommits:
             for record_id in batch[self._record_id_column].to_pylist()
         ]
         return batch.filter(pa.array(mask, type=pa.bool_()))
+
+
+_queue_lookup: ContextVar[list[PendingCommits] | None] = ContextVar(
+    "_queue_lookup", default=None
+)
+RecordObserver = Callable[[str, set[bytes], Set[bytes]], None]
+_recording_receipt: ContextVar[bool] = ContextVar("recording_receipt", default=False)
+
+_record_observer: ContextVar[RecordObserver | None] = ContextVar(
+    "_record_observer", default=None
+)
+
+
+def observing_records() -> bool:
+    """Return whether the caller needs record acceptance or durability evidence."""
+    return _record_observer.get() is not None
+
+
+@contextmanager
+def record_completion_receipt(tracked: bool) -> Iterator[None]:
+    """Keep a delivery receipt in its store queue if its flush fails."""
+    token = _recording_receipt.set(tracked)
+    try:
+        yield
+    finally:
+        _recording_receipt.reset(token)
+
+
+@contextmanager
+def observe_queue() -> Iterator[list[PendingCommits]]:
+    """Identify a forwarding view's native queue during a path lookup."""
+    queues: list[PendingCommits] = []
+    token = _queue_lookup.set(queues)
+    try:
+        yield queues
+    finally:
+        _queue_lookup.reset(token)
+
+
+def report_queue(queue: PendingCommits) -> None:
+    """Report the native queue to a caller observing a view's path."""
+    queues = _queue_lookup.get()
+    if queues is not None:
+        queues.append(queue)
+
+
+@contextmanager
+def observe_records(
+    observer: RecordObserver,
+) -> Iterator[None]:
+    """Observe the IDs resolved by an existing write or completion lookup."""
+    token = _record_observer.set(observer)
+    try:
+        yield
+    finally:
+        _record_observer.reset(token)
+
+
+def report_records(
+    key: str,
+    *,
+    added: set[bytes],
+    durable: Set[bytes] = frozenset(),
+) -> None:
+    """Report accepted and already durable IDs using the resolved table key."""
+    observer = _record_observer.get()
+    if observer is not None:
+        observer(key, added, durable)
