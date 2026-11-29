@@ -152,6 +152,34 @@ def test_equal_content_nodes_share_the_first_writers_records(run_async: bool) ->
     assert database.get_all_records(path, record_id_column="key") == before
 
 
+def test_partially_bound_job_records_absent_content_hash(tmp_path: Path) -> None:
+    """A saved run records a hash only where a source was bound."""
+    import json
+
+    source = _source("reading", False)
+    pipeline = Pipeline(name="partial_content")
+    with pipeline:
+        add.pod(SourceNode.from_stream(source, name="present"), label="computed")
+        add.pod(SourceNode.from_stream(source, name="absent"), label="skipped")
+    database = InMemoryArrowDatabase()
+    job = PipelineJob.from_pipeline(
+        pipeline, database=database, sources={"present": source}
+    )
+    job.run()
+    path = tmp_path / "job.json"
+    job.save(path)
+    hashes = json.loads(path.read_text())["run"]["node_job_content_hashes"]
+    assert hashes == {
+        "computed": job.nodes["computed"].content_hash().to_string(),
+        "skipped": None,
+    }
+    loaded = PipelineJob.load(path, database=database)
+    assert (
+        loaded.nodes["computed"].get_all_records()
+        == job.nodes["computed"].get_all_records()
+    )
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("run_async", [False, True])
 def test_chain_agrees_across_plain_recorded_and_job_forms(

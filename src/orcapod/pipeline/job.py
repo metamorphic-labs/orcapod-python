@@ -974,13 +974,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             else:
                 node_map[node_hash] = job_node.as_node()
 
-        # Translate old (concrete) hash keys → new (schema-based) node content hashes.
-        # Blueprint nodes use schema-based content_hash() (SourceNode is schema-only,
-        # so FunctionNode/OperatorNode upstreaming SourceNodes are also schema-based).
+        # Remap captured keys to the corresponding blueprint declarations' hashes.
         old_to_new: dict[str, str] = {
             h: graph_hash(bp_node).to_string() for h, bp_node in node_map.items()
         }
-        # Re-key node_map with schema-based hashes.
+        # Re-key node_map with declaration hashes.
         new_node_map: dict[str, object] = {
             new_h: node_map[h] for h, new_h in old_to_new.items()
         }

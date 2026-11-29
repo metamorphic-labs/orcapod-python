@@ -1503,7 +1503,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
 def slot_name_for(stream: StreamProtocol, content: ContentHash | None = None) -> str:
     """Return the current implicit slot name of a stream.
 
-    Root sources use their source name. Other streams use their label and content
+    Root sources use their source name. Other streams use their label and graph
     digest, as when captured on their own.
     """
     from orcapod.core.sources.base import RootSource
@@ -1511,7 +1511,7 @@ def slot_name_for(stream: StreamProtocol, content: ContentHash | None = None) ->
     if isinstance(stream, RootSource):
         return stream.source_name
     if content is None:
-        content = stream.content_hash()
+        content = graph_hash(stream)
     return f"{stream.label}:{content.to_hex()}"
 
 
@@ -2269,11 +2269,10 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
            bound source).
         2. *stream* is a ``SourceNode`` (schema-only, no data) — create an
            **unbound** ``SourceJobNode`` with the same name and schemas. The
-           resulting SJN has ``bound_source=None`` and the same
-           ``content_hash()`` as *stream* (schema-based).
+           resulting SJN has ``bound_source=None`` and the same node hash as *stream*.
         3. Any other concrete stream (``ArrowTableSource``, etc.) — create a
-           **bound** ``SourceJobNode`` whose ``content_hash()`` delegates to
-           the concrete stream.
+           **bound** ``SourceJobNode`` whose source chain includes the concrete
+           stream's identity.
 
         Used by ``Pipeline.compile`` for each leaf of the pipeline. The stream is
         bound as any source is, so a leaf without exactly one source-id and one

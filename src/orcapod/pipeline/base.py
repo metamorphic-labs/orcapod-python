@@ -361,20 +361,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Check whether a capture can be recorded and resolve its graph keys.
 
         Non-source nodes in ``_persistent_node_map`` are keyed by the
-        corresponding ``PodInvocation.content_hash()`` string.  For
-        ``PipelineJob`` (where ``source_node_class`` is ``SourceJobNode``),
-        a bound ``SourceJobNode`` delegates its ``content_hash()`` to the
-        underlying concrete source, so invocation and compiled-node hashes
-        agree throughout the graph.
-
-        For ``Pipeline`` (where ``source_node_class`` is ``SourceNode``), a
-        concrete ``RootSource`` upstream is promoted to a ``SourceNode`` whose
-        identity is ``("source_node", name, tag_schema, data_schema)`` — a
-        different structure from the raw source.  As a result the compiled
-        ``FunctionNode`` / ``OperatorNode``'s own ``content_hash()`` may
-        diverge from the invocation hash used as its key.  This is intentional:
-        the hash-graph topology is always built from raw stream hashes, and
-        ``_persistent_node_map`` uses those same keys for consistent lookup.
+        corresponding invocation's content hash while bound, and its node
+        hash while unbound. A ``Pipeline`` promotes concrete inputs to
+        unbound source declarations when it compiles. The persistent node map
+        keeps the keys from capture so its topology can still be resolved.
 
         Args:
             invocation: The pod invocation to record.
