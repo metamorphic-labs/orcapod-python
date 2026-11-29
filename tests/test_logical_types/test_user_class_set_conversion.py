@@ -283,7 +283,7 @@ class CustomRebuiltSource(DictSource):
         cls, config: dict[str, Any], db_registry: Any = None
     ) -> CustomRebuiltSource:
         return cls(
-            [{"points": {Point(1)}}],
+            [{"points": cast(DataValue, {Point(1)})}],
             data_schema={"points": set[Point]},
             source_id=config["source_name"],
         )
