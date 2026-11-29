@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pyarrow as pa
+import pytest
 
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.data_function import PythonDataFunction
@@ -155,10 +156,11 @@ class TestSourceJobNodeFromStream:
         sjn = SourceJobNode.from_stream(concrete)
         assert isinstance(sjn, SourceJobNode)
         assert sjn.bound_source is concrete
-        assert sjn.content_hash() == concrete.content_hash()
+        assert sjn.source_chain() == concrete.source_chain()
+        assert sjn.content_hash() != concrete.content_hash()
 
     def test_unbound_sjn_hash_equals_source_node_hash(self):
-        """Unbound SJN must have same content_hash as the corresponding SourceNode."""
+        """Both declarations have the same node hash."""
         from orcapod.types import Schema
 
         sn = SourceNode(
@@ -167,7 +169,7 @@ class TestSourceJobNodeFromStream:
             data_schema=Schema({"value": int}),
         )
         sjn = SourceJobNode.from_stream(sn)
-        assert sjn.content_hash() == sn.content_hash()
+        assert sjn.node_hash() == sn.node_hash()
 
 
 class TestCrossWithBlockReconnection:
@@ -200,9 +202,9 @@ class TestCrossWithBlockReconnection:
         )[0]
         assert source_hash_first == source_hash_second
 
-    def test_pipeline_source_hash_after_compile_differs_from_concrete_stream_hash(self):
-        """Pipeline: SourceNode's own content_hash() is schema-based, not data-inclusive."""
-        from orcapod.core.nodes.source_node import SourceNode
+    def test_pipeline_source_declaration_has_only_graph_identity(self):
+        """Compilation turns a concrete input into an unbound declaration."""
+        from orcapod.errors import UnboundSourceError
 
         pod = _fn()
         stream = _src("key", "value")
@@ -211,8 +213,6 @@ class TestCrossWithBlockReconnection:
             pod(stream, label="out")
         original_hash = stream.content_hash().to_string()
         # After compile, the source entry is a SourceNode.
-        # Its own content_hash() is schema-based and must differ from the
-        # data-inclusive hash of the original concrete ArrowTableSource.
         source_nodes = {
             h: n
             for h, n in pipeline._persistent_node_map.items()
@@ -220,4 +220,6 @@ class TestCrossWithBlockReconnection:
         }
         assert len(source_nodes) == 1
         source_node = list(source_nodes.values())[0]
-        assert source_node.content_hash().to_string() != original_hash
+        assert source_node.node_hash().to_string() != original_hash
+        with pytest.raises(UnboundSourceError, match="unbound"):
+            source_node.content_hash()

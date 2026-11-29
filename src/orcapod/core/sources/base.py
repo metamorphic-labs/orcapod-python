@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from orcapod import contexts
 from orcapod.config import OrcapodConfig
+from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.streams.base import (
     StreamBase,
     reads_as_its_class,
@@ -225,7 +226,7 @@ class RootSource(StreamBase):
             The content hash, unchanged by the record.
         """
         self._note_provisional_identity_use()
-        return super().content_hash(hasher)
+        return ContentIdentifiableBase.content_hash(self, hasher)
 
     def pipeline_hash(
         self, hasher: SemanticHasherProtocol | None = None

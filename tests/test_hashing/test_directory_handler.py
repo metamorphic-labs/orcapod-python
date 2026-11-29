@@ -11,6 +11,7 @@ from typing_extensions import override
 from upath import UPath
 
 from orcapod.contexts import get_default_semantic_hasher
+from orcapod.logical_types import ValueHashMismatchError
 from orcapod.logical_types.directory_type import Directory
 from orcapod.hashing.directory_hashers import BasicDirectoryHasher
 from orcapod.hashing.file_hashers import FileHasher
@@ -361,19 +362,29 @@ def test_directory_handler_refuses_a_reassigned_custom_algorithm(
 
 
 @pytest.mark.parametrize(
-    "result",
+    ("result", "exception", "message"),
     [
-        pytest.param(ContentHash("md5", b"\x00" * 32), id="wrong-label"),
-        pytest.param(ContentHash("directory_v1", b"\x00" * 16), id="wrong-length"),
+        pytest.param(
+            ContentHash("md5", b"\x00" * 32),
+            ValueHashMismatchError,
+            "'directory_v1'.*'md5'",
+            id="wrong-label",
+        ),
+        pytest.param(
+            ContentHash("directory_v1", b"\x00" * 16),
+            ValueError,
+            "Directory hash must have 32 bytes",
+            id="wrong-length",
+        ),
     ],
 )
 def test_directory_handler_rejects_an_invalid_custom_result(
-    tmp_path: Path, result: ContentHash
+    tmp_path: Path, result: ContentHash, exception: type[ValueError], message: str
 ) -> None:
     """A SHA-256 declaration cannot make an invalid result acceptable."""
     handler = DirectoryHandler(_CustomDirectoryHasher(result))
 
-    with pytest.raises(ValueError, match="Directory hash"):
+    with pytest.raises(exception, match=message):
         _ = handler.handle(Directory(tmp_path), get_default_semantic_hasher())
 
 
