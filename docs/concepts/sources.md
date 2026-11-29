@@ -226,6 +226,27 @@ For example, `pa.large_list(pa.field("item", pa.int64(), nullable=False))` decla
 required items. That field has a different Arrow schema identity from the default
 nullable item. Use matching nested flags when joining sources or binding a slot.
 
+The inner field's `nullable` flag is part of a list column's type. Orcapod preserves the
+inner field's name and metadata as given and ignores both when hashing or comparing list
+column types. For example, changing the inner field name from `item` to `element` leaves
+the pipeline hash unchanged.
+
+```python
+import pyarrow as pa
+
+from orcapod.sources import ArrowTableSource
+
+
+def list_source(field_name):
+    list_type = pa.large_list(pa.field(field_name, pa.int64()))
+    table = pa.table({"values": pa.array([[1, 2]], type=list_type)})
+    return ArrowTableSource(table)
+
+
+print(list_source("item").pipeline_hash() == list_source("element").pipeline_hash())
+# True
+```
+
 When `DictSource` or `ListSource` builds a source from Python values, it checks the
 first row for a Python `float` in a top-level column declared `numpy.float32` or
 `numpy.float32 | None` in the Python schema. If it finds one, Orcapod issues a
