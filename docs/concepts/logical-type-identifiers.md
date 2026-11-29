@@ -254,6 +254,75 @@ Rules for an identifier:
   `stored`, `sha256`, or a label in the form `<algorithm>_v<N>` with a positive
   integer version. Import the label constant from the algorithm's module.
 
+### Migrating a custom ignore-list type
+
+Set `VALUE_HASH` in your `IgnoreListLogicalType` subclass to the same algorithm label
+constant already used for `HASH_LABEL` in your `IgnoreListHandler` subclass. The logical
+type's inherited metadata writer uses `VALUE_HASH`, and registration raises `ValueError`
+if the declaration is missing. Your handler's `HASH_LABEL` stays the source of the label
+on the digest it returns.
+
+If you write metadata directly, pass the same label as the third argument to
+`ignore_metadata(version, ignore, value_hash)`. When reading it, unpack
+`parse_ignore_metadata(metadata)` as `(version, names, value_hash)`.
+
+```python
+import hashlib
+import json
+from dataclasses import dataclass
+
+from orcapod.logical_types.ignore_list import (
+    IgnoreListHandler,
+    IgnoreListLogicalType,
+    ignore_metadata,
+    parse_ignore_metadata,
+)
+from orcapod.logical_types.registry import LogicalTypeRegistry
+
+READING_HASH_LABEL = "reading_v1"
+
+
+@dataclass
+class Reading:
+    amount: int
+    unit: str
+
+
+class LogicalReading(IgnoreListLogicalType):
+    EXTENSION_NAME = "example.reading"
+    STORAGE_TYPE = pa.large_string()
+    VERSION = 1
+    OPTIONS = frozenset({"unit"})
+    VALUE_HASH = READING_HASH_LABEL
+    python_type = Reading
+
+    def python_to_storage(self, value: Reading, converter=None) -> str:
+        return json.dumps([value.amount, value.unit])
+
+    def storage_to_python(self, storage_value: str, converter=None) -> Reading:
+        return Reading(*json.loads(storage_value))
+
+
+class ReadingHandler(IgnoreListHandler):
+    EXTENSION_NAME = LogicalReading.EXTENSION_NAME
+    OPTIONS = LogicalReading.OPTIONS
+    HASH_LABEL = READING_HASH_LABEL
+
+    def digest(self, obj: Reading, ignore: frozenset[str]) -> bytes:
+        unit = "" if "unit" in ignore else obj.unit
+        return hashlib.sha256(json.dumps([obj.amount, unit]).encode()).digest()
+
+
+reading_type = LogicalReading(ignore=["unit"])
+LogicalTypeRegistry().register_logical_type(reading_type)
+metadata = ignore_metadata(LogicalReading.VERSION, reading_type.ignore, READING_HASH_LABEL)
+assert metadata == logical_type_identifier(reading_type).metadata
+version, names, value_hash = parse_ignore_metadata(metadata)
+print(version, names, value_hash)
+# 1 ('unit',) reading_v1
+assert ReadingHandler().hash_ignoring(Reading(20, "C"), names).method == value_hash
+```
+
 ## Reading data stored under another identifier
 
 `readable_extension_metadata()` returns every stored metadata value the type can read, the
@@ -299,5 +368,12 @@ except LogicalTypeIdentifierError as error:
 ### Data written before identifiers existed
 
 Path, UPath, UUID, File and Directory still accept the empty metadata written before
-identifiers were introduced. The old versioned metadata without `value_hash` is
-unreadable. Stores written with those development builds need to be recomputed.
+identifiers were introduced.
+
+### Migrating jobs and schemas from earlier development builds
+
+The later versioned metadata without `value_hash` is
+unreadable. A saved job or schema that references an identifier with that metadata fails
+at load time. Use the Orcapod version that wrote the file if you need to open it. To
+migrate, recreate the job or schema from the original pipeline under the current version,
+save it again, and recompute the affected results.
