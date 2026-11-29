@@ -48,7 +48,7 @@ constructs a model.
 Orcapod 0.4.0 refuses `set[T]` when `T` is a user class stored as an Arrow struct.
 This includes ordinary dataclasses, `op.dataclass` classes and pydantic models, even when
 the set is nested in another type or declared as a field. Use `list[T]` and supply the
-items in the order you want stored. A canonical order for these sets is deferred.
+items in the order you want stored. A canonical order for these sets is deferred to ITL-1691.
 
 ## `op.dataclass` in a notebook
 

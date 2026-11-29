@@ -70,7 +70,7 @@ def require_supported_sets(
                 ):
                     raise NestedTypeNotStorableError(
                         "Sets of user classes are not supported in this version. "
-                        f"Use list[{element.__qualname__}] instead (ITL-922)."
+                        f"Use list[{element.__qualname__}] instead."
                     )
         if origin in (list, set, dict, tuple, typing.Union, UnionType):
             for arg in args:
