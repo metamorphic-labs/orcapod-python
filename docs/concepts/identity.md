@@ -13,6 +13,10 @@ pipeline. A stream, invocation, or node combines its pipeline hash with its sour
 The source chain follows the input tree and includes each bound source’s address. An unbound
 slot leaves the content hash undefined.
 
+When a job captures a prebuilt stream without a root source name as an implicit input
+slot, the slot name is `<label>:<content hash hex>`, so a rebind of the upgraded job
+needs the new name after the content-hash switch.
+
 Most sources use their schema, `source_id` and key columns in their identity (the
 `record_id_columns` that name its rows, or none when rows are named by position). What the
 `source_id` is depends on how the source was created:
