@@ -12,6 +12,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone, tzinfo
 from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID
@@ -278,8 +279,9 @@ def public_lifecycle(path: Path, mode: str) -> dict[str, Any]:
             "uri": observer.uri,
         }
 
+    fixed_run_id = UUID("01234567-89ab-4def-8abc-0123456789ab")
     with (
-        patch("uuid.uuid4", return_value=UUID("01234567-89ab-4def-8abc-0123456789ab")),
+        patch("orcapod.pipeline.job.uuid", SimpleNamespace(uuid4=lambda: fixed_run_id)),
         patch("orcapod.__version__", "0.4.0"),
     ):
         addresses = {"first": observe(job)}
