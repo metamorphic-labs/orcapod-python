@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from orcapod.core.nodes import GraphNode
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.protocols.core_protocols import (
         DataProtocol,
         StreamProtocol,
@@ -42,8 +43,8 @@ class _NodeIdentityProtocol(Protocol):
         """Return the chain of source-slot names."""
         ...
 
-    def _chain_content_hash(self) -> ContentHash:
-        """Combine structure and sources for the provisional content identity."""
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Combine structure and sources."""
         ...
 
 

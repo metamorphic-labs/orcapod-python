@@ -276,7 +276,7 @@
   "source_schema_hash.record_id_column": "_tag_record_id::92328c06f66aeca8fa8d92d8c55d8b040787685f349b857264027be6533fd439",
   "source_schema_hash.schema_hash": "92328c06f66aeca8fa8d92d8c55d8b040787685f349b857264027be6533fd439",
   "source_schema_hash.source_id_column": "_tag_source_id::92328c06f66aeca8fa8d92d8c55d8b040787685f349b857264027be6533fd439",
-  "source_stream_builder.default_source_id.content_hash": "semantic_v1:009629979b4c06b806427cd5092ce527ab6cb106e9056f84429ba245e2adcb1b",
+  "source_stream_builder.default_source_id.content_hash": "content_hash_v1:c4d804f85f99d3896ffc0dbdd9aaca8b0573c974953a5fa6565f54f1183badaa",
   "source_stream_builder.default_source_id.pipeline_hash": "semantic_v1:f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c",
   "source_stream_builder.default_source_id.row[{\"subject\":\"s1\"}]._tag_record_id::f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c": "row_0",
   "source_stream_builder.default_source_id.row[{\"subject\":\"s1\"}]._tag_source_id::f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c": "arrow_table_v1:arrow_v1:000002e12eafa1dc72203ca9da1ca5d064031683cf089f47bad40744ecd2c923d0fde3",
@@ -294,7 +294,7 @@
     "_tag_record_id::f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c"
   ],
   "source_stream_builder.default_source_id.table_hash": "arrow_v1:000002e12eafa1dc72203ca9da1ca5d064031683cf089f47bad40744ecd2c923d0fde3",
-  "source_stream_builder.named_source_id.content_hash": "semantic_v1:8dde39203a78afd3b41758b09371216caf514a95829c4525877d14bf02230a52",
+  "source_stream_builder.named_source_id.content_hash": "content_hash_v1:b68d9979f1328b0331dd7aa185fa728a7738854b108dfa20d1f500a0347b75d9",
   "source_stream_builder.named_source_id.pipeline_hash": "semantic_v1:f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c",
   "source_stream_builder.named_source_id.row[{\"subject\":\"s1\"}]._tag_record_id::f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c": "row_0",
   "source_stream_builder.named_source_id.row[{\"subject\":\"s1\"}]._tag_source_id::f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c": "arrow_table_v1:golden_source",
@@ -312,7 +312,7 @@
     "_tag_record_id::f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c"
   ],
   "source_stream_builder.named_source_id.table_hash": "arrow_v1:000002e12eafa1dc72203ca9da1ca5d064031683cf089f47bad40744ecd2c923d0fde3",
-  "source_stream_builder.record_id_column.content_hash": "semantic_v1:d2541bcfede1d7f96e29ef308bff6b5186d05c9bd64bc20ec93c170c88b96c0f",
+  "source_stream_builder.record_id_column.content_hash": "content_hash_v1:a8a8679ba8f2b68169c62493b815acb655230d7a7324e313ae915638a32c34e4",
   "source_stream_builder.record_id_column.pipeline_hash": "semantic_v1:f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c",
   "source_stream_builder.record_id_column.row[{\"subject\":\"s1\"}]._tag_record_id::f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c": "{\"subject\":\"s1\"}",
   "source_stream_builder.record_id_column.row[{\"subject\":\"s1\"}]._tag_source_id::f5d66bb4e8f5952319cd657bc6f95326296089cd88e21095071d3494864b402c": "arrow_table_v1:golden_source",

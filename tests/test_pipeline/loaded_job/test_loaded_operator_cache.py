@@ -708,10 +708,10 @@ def test_saved_replay_reports_the_older_operator_cache_layout(
     assert after is not None and after.equals(old, check_metadata=True)
 
 
-def test_source_fed_job_keeps_its_pipeline_record_keys(
+def test_source_fed_job_pins_its_pipeline_record_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ordinary source identity still yields the same keys under fixed result IDs."""
+    """Pin record keys with the combined node content hash and fixed result IDs."""
     import uuid
     from itertools import count
 
@@ -728,8 +728,8 @@ def test_source_fed_job_keeps_its_pipeline_record_keys(
     keys = records["key"].to_pylist()
     assert all(isinstance(value, bytes) for value in keys)
     assert sorted(bytes(value).hex() for value in keys if value is not None) == [
-        "6172726f775f76313a0000023c18eebf286c50d33cec2d0b6ff1d2c564d27ddb57b1327d9f12c81b246df83c",
-        "6172726f775f76313a000002c70b291e05964b790d5cbd0d505e06a9b4238bb01332370bf4159e2922181065",
+        "6172726f775f76313a0000022da9383a2854ddc3e905325c7cd38c20fe7941a73ba7ee59ebf44d5c6d30f7b3",
+        "6172726f775f76313a0000027d049f09e43207b1e2fb1562a19222a031d3ccabe2c1be1b45cfd65d9a5af9f5",
     ]
 
 
@@ -787,23 +787,23 @@ def test_arrow_dataframe_job_pins_ids_for_nullable_input(
     expected_ids = {
         (False, False): (
             "00000229127efd218e1c4d9b1e8059f1bb89a6402189b5af3289a346d3afc088d28924",
-            "0000024377751a82a42ab9ddfa0925e57c971b7277a067b7da53f89ac28330b288dc62",
-            "00000270ae6160cd399cde2ef0751ef670de8350f6daec711dfbd733744d0d027ed630",
+            "0000022d5d60e9b7af6a249a28089c0f868ee17e89c2d2586c02a2e1c149e848192c2f",
+            "000002d0114337c2a5f1c2c4d0c0df1b4a1932b1eab88cb7151aa43cb2af84c2eef641",
         ),
         (False, True): (
             "0000023351fc9a0df93ca8ab202dff6db47d9baaf18a12ff46a80b7939a97afe31adf9",
-            "000002302f9cec6defc62ffb06763a1568739b4885813b1ada445f94f19a446aae12c9",
-            "00000236c42c633c2ebb4c8ff2e7a046c701c249d4311534f553fa90a45392b1d800b5",
+            "00000266a27429e3e8a93a953828067cde789b6a9bd6821ad414f3d6fa10ad2286e5d8",
+            "000002b57168f6708a225edfdc71499da9fb74d19f2e3af9ba67aa227a5e22843cf3cd",
         ),
         (True, False): (
             "00000280719058733166e7e3090cabd1b0268ca8a4a411f587537b5527f6765db921fa",
-            "000002ebecd3c8f65f1adaf01e5bdc65d960515b6b434334d5668a73e8036a9ea9091c",
-            "00000215ea315dc569242851a52858d41641c70c600feac2648bdb3c05bc9cbef45dae",
+            "000002b188e9a7937f76b9d7b8cd270300d966b40f75b1b877f44cf5e75ce6d7119618",
+            "00000299f823cca54389c3286b527d972dd91a2c42bd77f138aff830c69b2c37006ad9",
         ),
         (True, True): (
             "0000024b66a701276fafd90f9da4b27e7a7878324384d720885a3a23c090ff5093e43c",
-            "0000029153133eba81a1ee1c2f7f5fef995d8a960a293f9930f4dd914d9cfbc9b64579",
-            "000002ca6e07c11ab0f5ab67b0ac09ad27a2a2200ae0f7e1856c92a1216bc7311bdfa9",
+            "000002a87ecd62bdab371bc753347423b358ad1d479c1ee43b096c6b21819b4389d3f6",
+            "0000025d6c300b2aa4a5790ed572496f40a3be9e500aaeedfb01bf9647e3e27b2e4e91",
         ),
     }
     wanted_entry, wanted_instance, wanted_record = expected_ids[

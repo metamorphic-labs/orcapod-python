@@ -60,12 +60,12 @@ class TestThinOperatorNode:
         cloned = op_node.as_node()
         assert isinstance(cloned, OperatorNode)
         assert cloned is not op_node
-        assert cloned.content_hash() == op_node.content_hash()
+        assert cloned.node_hash() == op_node.node_hash()
         assert cloned.pipeline_hash() == op_node.pipeline_hash()
 
 
 class TestOperatorJobNodeHashParity:
-    def test_content_hash_matches_operator_node(self, source_pair):
+    def test_node_hash_matches_operator_node(self, source_pair):
         from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
         from orcapod.core.operators.join import Join
 
@@ -73,7 +73,7 @@ class TestOperatorJobNodeHashParity:
         node_a, node_b = source_pair
         thin = OperatorNode(operator=op, input_streams=(node_a, node_b))
         job = OperatorJobNode(operator=op, input_streams=(node_a, node_b))
-        assert thin.content_hash() == job.content_hash()
+        assert thin.node_hash() == job.node_hash()
 
     def test_pipeline_hash_matches_operator_node(self, source_pair):
         from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
@@ -94,7 +94,7 @@ class TestOperatorJobNodeHashParity:
         job = OperatorJobNode(operator=op, input_streams=(node_a, node_b))
         thin = job.as_node()
         assert isinstance(thin, OperatorNode)
-        assert thin.content_hash() == job.content_hash()
+        assert thin.node_hash() == job.node_hash()
 
 
 class TestSiblingHierarchy:

@@ -92,6 +92,8 @@ These exceptions and warnings report problems running pipelines, processing rows
 
 ::: orcapod.errors.UpstreamFailedError
 
+::: orcapod.errors.StaleOutputError
+
 ::: orcapod.errors.EmptyDataAccessError
 
 ::: orcapod.errors.EmptyDataHashMissingError

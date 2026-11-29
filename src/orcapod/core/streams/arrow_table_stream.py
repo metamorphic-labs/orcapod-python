@@ -3,35 +3,39 @@ from __future__ import annotations
 import itertools
 import logging
 from collections.abc import Collection, Iterator
+from datetime import datetime
 from typing import Any
 
 import pyarrow as pa
 
-from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod import contexts
-from orcapod.errors import InputValidationError
+from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import refuse_identity_io
+from orcapod.core.output_bindings import MaterializedOutput, capture_output_bindings
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
     check_head_size,
 )
 from orcapod.core.streams.view import StreamView
+from orcapod.errors import InputValidationError
+from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod.protocols.core_protocols import PodProtocol, StreamProtocol, TagProtocol
 from orcapod.protocols.hashing_protocols import (
     IdentityChains,
     IdentityWalkProtocol,
     PipelineElementProtocol,
+    SemanticHasherProtocol,
 )
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Schema, SourceInfoValue
+from orcapod.types import ColumnConfig, ContentHash, Schema, SourceInfoValue
 from orcapod.utils import arrow_utils, schema_utils
 
 logger = logging.getLogger(__name__)
 
 
-class ArrowTableStream(StreamBase):
+class ArrowTableStream(MaterializedOutput, StreamBase):
     """
     An immutable stream based on a PyArrow Table.
     This stream is designed to be used with data that is already in a tabular format,
@@ -107,6 +111,8 @@ class ArrowTableStream(StreamBase):
 
         self._producer = producer
         self._upstreams = upstreams
+        if upstreams:
+            self._output_bindings = capture_output_bindings(*upstreams)
 
         # Dictionary-encoded columns are not currently supported (ITL-1264,
         # ITL-1277): every source and operator result becomes a stream here, so this
@@ -325,6 +331,7 @@ class ArrowTableStream(StreamBase):
         return self._producer is not None
 
     def identity_structure(self) -> Any:
+        self._require_current_output()
         if self._producer is not None:
             return super().identity_structure()
         # A raw stream (no producer) is its table, its tag columns and its data-tags,
@@ -380,8 +387,17 @@ class ArrowTableStream(StreamBase):
 
     _identity_origin: StreamProtocol | None = None
 
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Keep the original stream's attribution when materializing its rows."""
+        with self._identity_lock:
+            self._require_current_output()
+            if self._identity_origin is not None:
+                return self._identity_origin.content_hash(hasher)
+            return super().content_hash(hasher)
+
     def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
         """A row build represents the original stream for the new chains."""
+        self._require_current_output()
         if self._identity_origin is not None:
             return walk.visit(self._identity_origin)
         return super()._identity_chains(walk)
@@ -390,7 +406,21 @@ class ArrowTableStream(StreamBase):
         """A table without a producer hashes as a root."""
         return self.upstreams if self.producer is not None else ()
 
+    def _identity_leaf(
+        self, walk: IdentityWalkProtocol
+    ) -> tuple[str | None, ContentHash | None] | None:
+        """Use the canonical table digest as the source entry of a raw stream."""
+        if self.producer is None:
+            digest = (
+                ContentIdentifiableBase.content_hash(self, walk.hasher)
+                if walk.include_sources
+                else None
+            )
+            return None, digest
+        return super()._identity_leaf(walk)
+
     def pipeline_identity_structure(self) -> Any:
+        self._require_current_output()
         if self._producer is None or not isinstance(
             self._producer, PipelineElementProtocol
         ):
@@ -408,11 +438,18 @@ class ArrowTableStream(StreamBase):
         return super().pipeline_identity_structure()
 
     @property
+    def last_modified(self) -> datetime | None:
+        """Return the materialized output's timestamp while its bindings are current."""
+        self._require_current_output()
+        return super().last_modified
+
+    @property
     def producer(self) -> PodProtocol | None:
         return self._producer
 
     @property
     def upstreams(self) -> tuple[StreamProtocol, ...]:
+        self._require_current_output()
         return self._upstreams
 
     def keys(
@@ -426,6 +463,7 @@ class ArrowTableStream(StreamBase):
         This is useful for accessing the columns in the stream.
         """
         tag_columns = self._tag_columns
+        self._require_current_output()
         columns_config = ColumnConfig.handle_config(columns, all_info=all_info)
         # TODO: add standard parsing of columns
         if columns_config.system_tags:
@@ -443,6 +481,7 @@ class ArrowTableStream(StreamBase):
         This is useful for accessing the types of the columns in the stream.
         """
         # normalize column config
+        self._require_current_output()
         columns_config = ColumnConfig.handle_config(columns, all_info=all_info)
         # TODO: consider using MappingProxyType to avoid copying the dicts
         converter = self.data_context.type_converter
@@ -509,6 +548,7 @@ class ArrowTableStream(StreamBase):
             columns_config: The column groups to include, and whether to sort by tags.
             limit: Assemble only the first ``limit`` rows; ``None`` for all of them.
         """
+        self._require_current_output()
         output_table = self._table
         data_context_table = self._data_context_table
         source_info_table = self._source_info_table
@@ -572,6 +612,7 @@ class ArrowTableStream(StreamBase):
         Yields:
             A ``(Tag, Data)`` tuple for each row.
         """
+        self._require_current_output()
         # TODO: make it work with table batch stream
         if self._cached_elements is None:
             cached_elements = []
@@ -600,12 +641,20 @@ class ArrowTableStream(StreamBase):
                 # A fresh empty tag per row, so rows never share one object.
                 tag = next(tags) if tags is not None else Tag({})
 
+                self._require_current_output()
                 yield tag, data
 
                 cached_elements.append((tag, data))
             self._cached_elements = cached_elements
         else:
-            yield from self._cached_elements
+            if self._output_bindings:
+                for row in self._cached_elements:
+                    self._require_current_output()
+                    yield row
+            else:
+                yield from self._cached_elements
+        if self._output_bindings:
+            self._require_current_output()
 
     def __repr__(self) -> str:
         refs = f", data_tags={self._data_tags}" if self._data_tags else ""

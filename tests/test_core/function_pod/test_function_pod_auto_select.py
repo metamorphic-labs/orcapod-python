@@ -270,7 +270,7 @@ _JOINED_PIPELINE_HASH = (
 # The content hash moved once more for ITL-1425: the sources' ids gained their kind part
 # and the class name left the source identity (the pipeline hash did not move).
 _JOINED_CONTENT_HASH = (
-    "d7626a640c05c053d13d1e09a4d57a967d8ab7f4e9b424b4dfa85439242b6379"
+    "b2fbbdb39e057bbcf1b091264f456b277fc25e7b73b5dad1e2fc95dd07e4c2a7"
 )
 
 
