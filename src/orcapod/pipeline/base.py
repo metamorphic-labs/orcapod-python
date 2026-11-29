@@ -330,9 +330,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._capture_leaves: dict[str, tuple[str, StreamProtocol]] = {}
         self._execution_roles = ExecutionRoles()
         self._unbound_keys: set[str] = set()
-        # Public callers see capture-time content keys and plain edges.
-        self._public_graph: "nx.DiGraph[str]" = nx.DiGraph()
-        self._public_keys: dict[str, str] = {}
         self._capture_names: dict[str, dict[str, _CaptureName]] = {}
         self._leaf_names_by_object: dict[tuple[bool, int], dict[str, None]] = {}
         self._capture_owner = object()
@@ -363,13 +360,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     def name(self) -> tuple[str, ...]:
         """Pipeline name tuple."""
         return self._name
-
-    @property
-    def graph(self) -> "nx.DiGraph[str]":
-        """Live, read-only NetworkX view with legacy keys and attribute snapshots."""
-        from orcapod.pipeline.graph_view import public_graph_view
-
-        return public_graph_view(self._public_graph)
 
     @property
     def nodes(self) -> dict[str, Any]:
@@ -554,11 +544,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     ) -> tuple[str, Callable[[], None]]:
         """Check the entire capture and return its publication callback."""
         key, input_keys, node, leaves = self._validate_invocation(invocation, imported)
-        public_inputs = tuple(
-            _legacy_key(stream) for stream in invocation.input_streams
-        )
-        invocation_key = _legacy_key(invocation)
-        public_key = invocation_key if invocation_key is not None else _legacy_key(node)
         unbound_leaves = {
             leaf_key
             for leaf_key, stream, _ in leaves.values()
@@ -575,15 +560,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             )
         )
         retained = self._prefer_invocation(invocation, self._invocation_lut.get(key))
-        digests = dict(zip(input_keys, public_inputs, strict=True))
         publish_roles = self._execution_roles.prepare(
             (
-                (name, digests[leaf_key])
-                for name, (leaf_key, _, _) in leaves.items()
+                (name, _legacy_key(stream))
+                for name, (leaf_key, stream, _) in leaves.items()
                 if leaf_key not in unbound_leaves
             ),
             key if retained else None,
-            invocation_key if retained and not unbound else None,
+            _legacy_key(invocation) if retained and not unbound else None,
         )
         captured: dict[str, PodInvocation | StreamProtocol] = {key: invocation}
         captured.update((leaf_key, stream) for leaf_key, stream, _ in leaves.values())
@@ -598,15 +582,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     self._unbound_keys.add(key)
                 else:
                     self._unbound_keys.discard(key)
-            if public_key is not None:
-                self._public_graph.add_node(public_key)
-                self._public_keys.setdefault(key, public_key)
-                for input_key, public_input in zip(
-                    input_keys, public_inputs, strict=True
-                ):
-                    if public_input is not None:
-                        self._public_graph.add_edge(public_input, public_key)
-                        self._public_keys.setdefault(input_key, public_input)
             for stream in invocation.input_streams:
                 if isinstance(stream, SourceNode) and (
                     stream._compiled_graph_key is None
@@ -1297,21 +1272,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             attrs["label"] = node.label
             if not attrs.get("pipeline_hash"):
                 attrs["pipeline_hash"] = node.pipeline_hash().to_string()
-            public_key = self._public_keys.get(node_hash)
-            if public_key is not None and public_key in self._public_graph:
-                public_attrs = self._public_graph.nodes[public_key]
-                if not public_attrs.get("node_type"):
-                    public_attrs["node_type"] = attrs["node_type"]
-                if not public_attrs.get("label"):
-                    label = node._label or (
-                        node.computed_label()
-                        if hasattr(node, "computed_label")
-                        else None
-                    )
-                    if label:
-                        public_attrs["label"] = label
-                if not public_attrs.get("pipeline_hash"):
-                    public_attrs["pipeline_hash"] = attrs["pipeline_hash"]
 
         # 6. Populate fields used by is_runnable(), run(), and save().
         self._node_lut = {
@@ -1527,11 +1487,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             key = instance._record_invocation(inv, imported)
             if graph.outputs:
                 imported[id(graph.outputs[index])] = key
-        for original_key, stream in graph.source_streams.items():
-            public_key = _legacy_key(stream) if graph.outputs else original_key
-            if public_key is not None:
-                instance._public_graph.add_node(public_key)
-                instance._public_keys.setdefault(imported[id(stream)], public_key)
         instance.compile()
         if not graph.outputs:
             for stream in graph.source_streams.values():

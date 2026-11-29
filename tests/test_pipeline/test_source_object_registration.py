@@ -1833,8 +1833,8 @@ def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
         """Snapshot public topology, compiled nodes and registered sources."""
         invocations = pipeline.to_invocations()
         return (
-            tuple(pipeline.graph.nodes),
-            tuple(pipeline.graph.edges),
+            tuple(id(node) for node in pipeline.dag.nodes()),
+            tuple((id(up), id(down)) for up, down in pipeline.dag.edges()),
             {label: id(node) for label, node in pipeline.nodes.items()},
             tuple(invocations.source_streams),
             tuple(invocation.label for invocation in invocations.invocations),

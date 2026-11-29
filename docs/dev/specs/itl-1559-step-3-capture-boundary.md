@@ -42,9 +42,9 @@ labels). A label exists while a slot below is unbound, and a rebind does not cha
 nodes, edges and labels are held under the **graph key**, the node hash
 (`node_hash_v1:<hex>`). The key is an implementation matter. It is fixed at capture and
 never recomputed after a bind, a rebind or a recompile. It is never shown as a public
-answer: `job.nodes` is keyed by label, as on `main`. The public `Pipeline.graph`
-and `PipelineJob.graph` use main's legacy vertex keys, edge endpoints and attributes.
-Argument positions belong to the internal graph.
+answer: `job.nodes` is keyed by label, as on `main`. The developer removed
+`Pipeline.graph` and `PipelineJob.graph` on November 29, 2026. Use the public DAG
+for topology and adjacency. Argument positions belong to the internal graph.
 
 **(3) Identity: when two nodes are equivalent.**
 - A **blueprint** node (a `Pipeline` node) is identified by its **node hash**: the same
@@ -56,8 +56,8 @@ Argument positions belong to the internal graph.
 **(4) Membership: object membership on public graphs is refused.** On November 29, 2026,
 the developer accepted this breaking change until membership semantics are settled.
 `in` with a stream, node or invocation object raises `UndefinedGraphMembershipError`.
-Use `job.nodes[label]` or `pipeline.nodes[label]`. NetworkX key-string membership remains
-available. DAG adjacency resolves the receiving graph's own node objects by identity and
+Use `job.nodes[label]` or `pipeline.nodes[label]`. DAG adjacency resolves the
+receiving graph's own node objects by identity and
 raises `KeyError` for an object from another graph.
 
 **(5) Total identity: a follow-up, not part of step 3.** A node is pinned completely only by
@@ -110,8 +110,7 @@ Run on `main` at `813c5110` (rows 43 to 51, section 6):
 - `hash(node)`: `main` returns the content hash as an integer. Step 3 keeps it. No graph
   container uses a node's `__eq__` or `__hash__` (R2), so neither answer decides membership.
 - Object membership through `in` raises `UndefinedGraphMembershipError` on the public DAG,
-  DAG vertex listing, label mapping and NetworkX graph. Native NetworkX algorithms use
-  key strings and retain their results. Adjacency still resolves the graph's own records
+  DAG vertex listing and label mapping. Adjacency still resolves the graph's own records
   and raises `KeyError` for a foreign node.
 - Adjacency results are `frozenset` snapshots, as on `main`. Building a public
   snapshot uses the public node hash. Internal traversal resolves adjacency by graph key.
@@ -318,8 +317,8 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 50 | A job's own node, unbound instance then `bind` | `in` True before and after the bind | = main | - | A member | - | **Refused (developer, 2026-11-29)**. Own adjacency answers before and after binding. |
 | 51 | A blueprint's own node, and an instance's node, in the blueprint's `dag` | `tpl.output in tpl.dag` True; `inst().output in tpl.dag` **True** | = main | - | Own: member; instance's: not | - | **Refused (developer, 2026-11-29)**. Blueprint adjacency answers for its own node and raises `KeyError` for the instance's node. |
 | 52 | A standalone `SourceJobNode` (built by `SourceJobNode.from_stream`, in no job) captured into a `Pipeline` | Accepted at capture (checked only against other leaves) | = main | None (foreign) | - | Nothing | **Refuse (change)** as row 21 (section 10); ITL-1700 |
-| 53 | Explicit slot from `s` named `a`, then the exact `s` captured implicitly | Declared branch empty with a partial run | Both branches run and storage changes | `a` | One object through two capture routes | Nothing | **Refuse** the second capture, including across compilations |
-| 54 | Row 53 in reverse order | Same partial run | Same storage change | `a` | One object through two capture routes | Nothing | **Refuse** the second capture |
+| 53 | Explicit slot from `s` named `a`, then the exact `s` captured implicitly | Declared branch empty with a partial run | Both branches run and storage changes | `a` | One object through two capture routes | Nothing | **Refuse (developer, 2026-11-29)** the second capture, including across compilations. ITL-1553 tracks accepting both routes with one slot. |
+| 54 | Row 53 in reverse order | Same partial run | Same storage change | `a` | One object through two capture routes | Nothing | **Refuse (developer, 2026-11-29)** the second capture. ITL-1553 tracks accepting both routes with one slot. |
 | 55 | Compiled node from another blueprint, captured into a blueprint or a job | Capture succeeds | Capture succeeds | None (foreign) | — | Nothing | **Refuse (change)** |
 | 56 | Compiled slot from another blueprint, captured into a blueprint or a job | Capture succeeds | Capture succeeds | None (foreign) | — | Nothing | **Refuse (change)** |
 | 57 | The invocation stream returned during another blueprint's capture | Capture succeeds | Capture succeeds | None (foreign) | — | Nothing | **Refuse (change)** |
@@ -341,9 +340,9 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 73 | Bind a standalone executable node over an independent stream | Function bindings keep metadata and load-only runs refuse side-effect delivery | Same | Receiving slot | Independent prebuilt stream | = main | Accept the binding and keep the existing run rules |
 | 74 | Capture equal-content prebuilt streams with different inferred names and branch from both | One legacy input and computation; the downstream output is `[70, 90]` in sync and async | The legacy projection can leave the downstream output empty | `first:<digest>` and `second:<digest>` | Two slots share one legacy execution identity | Nothing from the refused capture | **Refuse** the second capture, name both slots and preserve the first branch |
 | 75 | Capture a declaration made from a stream with the same digest as a recorded step. Also try a declaration made from schemas alone. Instantiate the blueprint unbound and supply distinct bindings. | Both branches run with outputs `[7, 9]` and `[17, 19]` | Same | Explicit `declared`, implicit `left` | Independent slots after bind | Main's wire keys | **Accept** either capture order and bind route |
-| 76 | Inspect `graph` before and after compile, including NetworkX reads and exports on a bound job | Legacy vertices, edges, attributes and read results | Same | As on main | As on main | As on main | **Preserve** the public view |
+| 76 | Inspect `Pipeline.graph` or `PipelineJob.graph` | Legacy vertices, edges and attributes | Read-only view | — | — | As on main | **Removed (developer, 2026-11-29)**. Use `dag`, `nodes[label]` and `diagram()`. |
 | 77 | Capture independent branches in one graph | Legacy capture checks | Each new slot and retained step visits the execution-role index once | Distinct | Distinct | As on main | **Check incrementally** |
-| 78 | Edit vertices, edges or attributes through `Pipeline.graph` or `PipelineJob.graph` | Edits change the public graph | Edits raise | As on main | As on main | As on main | **Expose a live read-only view**. Use the pipeline API to change a pipeline. |
+| 78 | Edit vertices, edges or attributes through `Pipeline.graph` or `PipelineJob.graph` | Edits change the public graph | Read-only view | — | — | As on main | **Removed (developer, 2026-11-29)**. Use the pipeline API to change a pipeline. |
 | 79 | Bind a source and a database that cannot store a pending step’s table | Before compile, the pending source name is refused | The incompatible database is refused before either binding is published | Pending source name | Prospective nodes, including any compiled branches | Nothing | **Validate before publication**. Keep sources, databases, execution context and capture registries intact. |
 
 Rows 1–52 retain their earlier decisions. Rows 53–74 record additional capture and binding
@@ -414,8 +413,7 @@ objects that test expects to be released). The probe is not committed.
 
 `==`, `hash()` and label access keep main's behavior. The developer's November 29, 2026
 decision refuses object membership for rows 42–51 with `UndefinedGraphMembershipError`,
-a `TypeError` subclass. This applies to the DAG, its vertex listing, the label mapping
-and the public NetworkX graph. Key-string membership still works on the NetworkX graph.
+a `TypeError` subclass. This applies to the DAG, its vertex listing and the label mapping.
 Adjacency for an owned node answers. A foreign node's adjacency raises `KeyError`.
 
 On main at `39be606a`, two bound jobs instantiated from one blueprint answered `False`
@@ -512,9 +510,9 @@ The follow-up examples use the same notation:
 | 73 | Bind standalone function and side-effect nodes over independent streams. | Narrower reads keep metadata and load-only runs refuse delivery. |
 | 74 | Capture separately built `double` streams over one source, labelled `first` and `second`. Feed both into `plus` and feed the second result into `finish`. | The second capture raises with both inferred slot names. The first result remains `[7, 9]`. |
 | 75 | Use a matching schema example or schemas alone, capture in either order, and bind distinct inputs together or separately to an unbound instance. | Both branches return main's rows in sync and async. |
-| 76 | Inspect graph topology and attributes, traverse, relabel into a copy, draw, and export adjacency, edge lists, JSON, GML and GraphML. | The raw graph exposes legacy keys and attributes. NetworkX reads return the same results as on main. |
+| 76 | Access `Pipeline.graph` or `PipelineJob.graph` before or after compile. | **Removed (developer, 2026-11-29)**. The DAG and label mapping expose the compiled topology and nodes. |
 | 77 | Count the slot and step records offered by successive captures. | One slot and one step per branch. |
-| 78 | Edit the graph or its views through structural mutators, attribute writes or replacement, bulk updates, clearing or in-place operators. | Each edit raises with a diagnostic directing the caller to the pipeline API. `graph.copy()` gives an independent, editable graph. |
+| 78 | Attempt to edit through the former public NetworkX graph. | **Removed (developer, 2026-11-29)**. The pipeline API is the supported way to change a pipeline. |
 | 79 | Bind a replacement source and an incompatible pipeline or result database while a function is still pending. Repeat after compiling an independent branch. | Failure preserves the job’s public state and registries. A subsequent valid binding compiles and runs. |
 
 ## 9. Which rule would have prevented each review's finding
@@ -528,7 +526,7 @@ The follow-up examples use the same notation:
 | Second, 2: the DAG lost a vertex through `dict.fromkeys` over nodes | Listing lost a node | R2: no node `__eq__` or `__hash__` in the graph layer |
 | Third, 1: two raw streams merged before they were named | **Yes** | R1: names first, then comparison |
 | Third, 2: a saved blueprint took the wrong representative and repeated an edge | A saved value moved | R3: saved as `main` projects it |
-| Third, 3: a node of another instance was looked up by content | No (membership) | Section 2 (4): membership from the graph's own records (Q5) |
+| Third, 3: a node of another instance was looked up by content | No (membership) | Section 2 (4): public object membership is refused (Q5) |
 | Fourth: slots of two instances merged; one branch ran on the other source | **Yes** | R1: foreign objects are refused in a `Pipeline` (Q1) |
 | This document, row 38: a bound root source merged into an unbound slot of the same name | **Yes** | R2: one leaf object per slot name (Q3) |
 
@@ -565,8 +563,9 @@ The developer's answers left these points open; each was decided conservatively:
 
 ### Decisions for the developer
 
-**Rows 53–54.** Step 3 refuses the second capture under R4. The alternative is to
-accept both capture orders, use one bound slot and run both branches. The third
+**Rows 53–54.** The developer confirmed the refusal in either order on November 29, 2026.
+ITL-1553 tracks acceptance with one bound slot and both branches running once source and
+stream equivalence is defined. The third
 review tested both orders in sync and async, with and without compilation between
 captures. Main has two live slots named `a`, leaves the declaration unbound and
 reports a partial run. It stores two triple results and two corresponding pipeline
@@ -687,7 +686,7 @@ sync and async where the graph runs.
 | 50 | `test_r50_own_node_unbound_then_bind` | Object membership refused. Own adjacency answers before and after binding. |
 | 51 | `test_r51_blueprint_membership` | Object membership refused. Blueprint adjacency answers for its own node and raises `KeyError` for the instance's node. |
 | 52 | `test_r52_standalone_job_slot_into_blueprint_refused` | Refused |
-| 53–54 | `test_r53_r54_mixed_capture_refused` | Second capture refused in both graph types and both orders, with and without compile between calls |
+| 53–54 | `test_r53_r54_mixed_capture_refused` | Second capture refused in both graph types and both orders, with and without compile between calls. ITL-1553 tracks acceptance. |
 | 55 | `test_r55_foreign_blueprint_node_refused` | Foreign-object refusal |
 | 56 | `test_r56_foreign_blueprint_slot_refused` | Foreign-object refusal |
 | 57 | `test_r57_foreign_blueprint_invocation_stream_refused` | Foreign-object refusal |
@@ -709,15 +708,15 @@ sync and async where the graph runs.
 | 73 | `test_meta_columns_of_a_narrower_stream_are_kept`, `test_a_load_only_run_refuses_a_source_slot_bound_to_a_side_effect_node` | Binding preserves metadata and load-only runs refuse delivery |
 | 74 | `test_r74_equal_prebuilt_streams_with_different_inferred_names`, `test_r74_invocation_import_validates_its_slots`, `test_r74_prepared_invocation_validates_current_records`, `test_execution_identity_matrix` | Both receivers refuse the alias before publication, including imported slots and delayed recording. The first branch keeps main's rows in both modes. |
 | 75 | `test_r75_schema_only_slot_binds_independently` | Main's rows with a matching example or schemas alone, both capture orders and both binding routes |
-| 76 | `test_r76_public_graph_preserves_capture_keys_and_attributes`, `test_r76_public_graph_networkx_reads` | Main's topology, attributes, traversal, copies, derived views, layout and exports |
+| 76 | `test_public_graph_attribute_is_removed` | **Removed (developer, 2026-11-29)**. Label access and DAG adjacency remain available. |
 | 77 | `test_r77_capture_reads_each_invocation_a_constant_number_of_times` | Linear execution-role record visits during capture |
-| 78 | `test_r78_public_graph_refuses_edits` | Structural and attribute edits raise, including metadata replacement, bulk updates and edits on derived views. Copies are editable. |
+| 78 | `test_public_graph_attribute_is_removed` | **Removed (developer, 2026-11-29)**. The former edit surface is gone. |
 | 79 | `test_r79_pending_bind_storage_refusal_is_atomic` | The proposed pipeline or result database is refused before sources, database views or job registries change. |
 
 Property tests:
 
 - `test_object_membership_requires_label_access` checks streams, compiled nodes and
-  invocations on both receivers. String keys and labels remain usable.
+  invocations on both receivers. Label lookup and label membership remain usable.
 - `test_graph_layer_uses_no_node_equality`: replace `__eq__` and `__hash__` of `StreamBase`,
   `SourceNodeBase` and `PodInvocation` with functions that raise, except inside the one
   `main`-compatible projection used for saving and the run URI, and when comparing

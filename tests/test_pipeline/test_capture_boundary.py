@@ -12,7 +12,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-import networkx as nx
 import pytest
 
 import orcapod
@@ -92,9 +91,16 @@ def new_job() -> PipelineJob:
 
 def snapshot(graph: Pipeline | PipelineJob) -> tuple[object, ...]:
     return (
-        tuple((key, dict(attrs)) for key, attrs in graph.graph.nodes(data=True)),
         tuple(
-            (up, down, dict(attrs)) for up, down, attrs in graph.graph.edges(data=True)
+            (
+                tuple((key, dict(attrs)) for key, attrs in topology.nodes(data=True)),
+                tuple(
+                    (up, down, dict(attrs))
+                    for up, down, attrs in topology.edges(data=True)
+                ),
+                dict(topology.graph),
+            )
+            for topology in (vars(graph)["_capture_graph"], vars(graph)["_hash_graph"])
         ),
         tuple(
             (name, tuple((key, id(value)) for key, value in vars(graph)[name].items()))
@@ -2155,53 +2161,6 @@ def test_r75_schema_only_slot_binds_independently(
     ].to_pylist() == [17, 19]
 
 
-@pytest.mark.parametrize("graph_type", [Pipeline, PipelineJob])
-def test_r76_public_graph_preserves_capture_keys_and_attributes(graph_type) -> None:
-    source = src()
-    graph = graph_type("public_graph", auto_compile=False)
-    with graph:
-        output = double.pod(source, label="output")
-    keys = (output.content_hash().to_string(), source.content_hash().to_string())
-    assert tuple(graph.graph.nodes(data=True)) == tuple((key, {}) for key in keys)
-    assert tuple(graph.graph.edges(data=True)) == ((keys[1], keys[0], {}),)
-    view = graph.graph
-    graph.compile()
-    assert tuple(graph.graph.nodes) == keys
-    assert tuple(graph.graph.edges(data=True)) == ((keys[1], keys[0], {}),)
-    for key, label in zip(keys, ("output", "a"), strict=True):
-        node = graph.nodes[label]
-        assert view.nodes[key] == {
-            "label": label,
-            "node_type": node.node_type,
-            "pipeline_hash": node.pipeline_hash().to_string(),
-        }
-    assert list(nx.topological_sort(view)) == [keys[1], keys[0]]
-    assert nx.ancestors(view, keys[0]) == {keys[1]}
-    assert tuple(view.reverse().edges(data=True)) == ((keys[0], keys[1], {}),)
-    encoded = json.loads(json.dumps(nx.node_link_data(view)))
-    assert encoded.get("edges", encoded.get("links")) == [
-        {"source": keys[1], "target": keys[0]}
-    ]
-    for edit in (
-        lambda: view.remove_edge(keys[1], keys[0]),
-        lambda: view.update(edges=[(keys[0], keys[1])]),
-        view.clear_edges,
-    ):
-        with pytest.raises(nx.NetworkXError):
-            edit()
-    with pytest.raises(TypeError):
-        view.nodes[keys[0]]["label"] = "changed"
-    with pytest.raises(TypeError):
-        view.edges[keys[1], keys[0]]["changed"] = True
-    with pytest.raises(TypeError):
-        view.get_edge_data(keys[1], keys[0])["changed"] = True
-    copy = view.copy()
-    copy.remove_edge(keys[1], keys[0])
-    copy.nodes[keys[0]]["label"] = "changed"
-    assert view.has_edge(keys[1], keys[0])
-    assert view.nodes[keys[0]]["label"] == "output"
-
-
 @pytest.mark.parametrize("branches", [32, 64])
 def test_r77_capture_reads_each_invocation_a_constant_number_of_times(
     monkeypatch: pytest.MonkeyPatch, branches: int
@@ -2225,7 +2184,7 @@ def test_r77_capture_reads_each_invocation_a_constant_number_of_times(
     with PipelineJob("visits", auto_compile=False) as graph:
         for i in range(branches):
             double.pod(src(f"source_{i}"), label=f"step_{i}")
-    assert len(graph.graph) == 2 * branches
+    assert len(vars(graph)["_capture_graph"]) == 2 * branches
     assert (slot_visits, step_visits) == (branches, branches)
 
 
@@ -2265,7 +2224,6 @@ def test_r79_pending_bind_storage_refusal_is_atomic(
         private = vars(job)
         return (
             snapshot(job),
-            dict(job.graph.graph),
             job.database,
             job.result_database,
             job.execution_context,
@@ -2313,161 +2271,6 @@ def test_r79_pending_bind_storage_refusal_is_atomic(
 
 
 @pytest.mark.parametrize(
-    "read",
-    [
-        lambda g: [(node, neighbors.copy()) for node, neighbors in g.adjacency()],
-        nx.to_dict_of_dicts,
-        nx.to_dict_of_lists,
-        lambda g: list(nx.to_edgelist(g)),
-        nx.to_numpy_array,
-        nx.to_pandas_adjacency,
-        nx.to_pandas_edgelist,
-        lambda g: list(nx.generate_adjlist(g)),
-        lambda g: list(nx.generate_edgelist(g)),
-        lambda g: list(nx.generate_gml(g)),
-        lambda g: list(nx.generate_graphml(g)),
-        nx.node_link_data,
-        nx.adjacency_data,
-        lambda g: list(nx.topological_sort(g)),
-        lambda g: nx.ancestors(g, next(iter(g))),
-        lambda g: dict(nx.all_pairs_shortest_path_length(g)),
-        nx.dag_longest_path,
-        lambda g: list(g.degree()),
-        lambda g: nx.to_dict_of_dicts(g.copy()),
-        lambda g: nx.to_dict_of_dicts(g.copy(as_view=True)),
-        lambda g: list(g.subgraph(list(g)).edges(data=True)),
-        lambda g: list(g.edge_subgraph(list(g.edges)).edges(data=True)),
-        lambda g: nx.to_dict_of_dicts(g.reverse()),
-        lambda g: nx.to_dict_of_dicts(g.reverse(copy=False)),
-        lambda g: nx.to_dict_of_dicts(g.to_directed()),
-        lambda g: nx.to_dict_of_dicts(g.to_undirected()),
-        lambda g: nx.to_dict_of_dicts(g.to_undirected(as_view=True)),
-        lambda g: nx.to_dict_of_dicts(
-            nx.relabel_nodes(g, {node: node.upper() for node in g})
-        ),
-        lambda g: {
-            node: coord.tolist() for node, coord in nx.circular_layout(g).items()
-        },
-    ],
-    ids=[
-        "adjacency-copy",
-        "dict-of-dicts",
-        "dict-of-lists",
-        "edgelist",
-        "numpy-adjacency",
-        "pandas-adjacency",
-        "pandas-edgelist",
-        "adjlist-text",
-        "edgelist-text",
-        "gml",
-        "graphml",
-        "node-link",
-        "adjacency-json",
-        "topological-sort",
-        "ancestors",
-        "shortest-path-lengths",
-        "dag-longest-path",
-        "degree",
-        "copy",
-        "copy-view",
-        "subgraph",
-        "edge-subgraph",
-        "reverse",
-        "reverse-view",
-        "directed",
-        "undirected",
-        "undirected-view",
-        "relabel",
-        "circular-layout",
-    ],
-)
-def test_r76_public_graph_networkx_reads(read: Callable[[Any], Any]) -> None:
-    view = instance(src("bound")).graph
-    # Main exposed a plain DiGraph with this same topology, order and metadata.
-    main = nx.DiGraph()
-    main.graph.update(view.graph)
-    main.add_nodes_from(view.nodes(data=True))
-    main.add_edges_from(view.edges(data=True))
-    expected = read(main)
-    actual = read(view)
-    if hasattr(expected, "equals"):
-        assert expected.equals(actual)
-    elif hasattr(expected, "tolist"):
-        assert expected.tolist() == actual.tolist()
-    else:
-        assert expected == actual
-
-
-def test_r78_public_graph_refuses_edits() -> None:
-    from operator import delitem, ior, setitem
-
-    view = instance(src("bound")).graph
-    u, v = next(iter(view.edges))
-    for edit in (
-        lambda: view.add_node("new"),
-        lambda: view.add_nodes_from(["new"]),
-        lambda: view.remove_node(u),
-        lambda: view.remove_nodes_from([u]),
-        lambda: view.add_edge(v, u),
-        lambda: view.add_edges_from([(v, u)]),
-        lambda: view.add_weighted_edges_from([(v, u, 2)]),
-        lambda: view.remove_edge(u, v),
-        lambda: view.remove_edges_from([(u, v)]),
-        lambda: view.update(nodes=["new"]),
-        lambda: view.update(nodes=[], edges=[]),
-        lambda: view.update(nx.DiGraph()),
-        lambda: nx.add_path(view, [v, u]),
-        lambda: nx.add_star(view, [v, u]),
-        lambda: nx.add_cycle(view, [v, u]),
-        view.clear,
-        view.clear_edges,
-        lambda: setattr(view, "graph", {}),
-        lambda: setattr(view, "nodes", {}),
-        lambda: setattr(view, "edges", {}),
-        lambda: setattr(view, "adj", {}),
-        lambda: setitem(cast("Any", view), u, {}),
-        lambda: delattr(view, "graph"),
-        lambda: setattr(view, "name", "changed"),
-        lambda: setitem(view.graph, "title", "changed"),
-        lambda: delitem(view.graph, "title"),
-        lambda: view.graph.update(title="changed"),
-        lambda: view.graph.setdefault("title", "changed"),
-        lambda: view.graph.pop("title", None),
-        view.graph.popitem,
-        view.graph.clear,
-        lambda: ior(view.graph, {"title": "changed"}),
-        lambda: nx.set_node_attributes(view, {u: {"label": "changed"}}),
-        lambda: nx.set_edge_attributes(view, {(u, v): "changed"}, "label"),
-        lambda: setitem(view.nodes[u], "label", "changed"),
-        lambda: setitem(view.edges[u, v], "label", "changed"),
-        lambda: setitem(view.adj[u][v], "label", "changed"),
-        lambda: setitem(view.succ[u][v], "label", "changed"),
-        lambda: setitem(view.pred[v][u], "label", "changed"),
-        lambda: setitem(view.get_edge_data(u, v), "label", "changed"),
-        lambda: setitem(cast("Any", view.nodes), u, {}),
-        lambda: setitem(cast("Any", view.edges), (u, v), {}),
-        lambda: setitem(view.adj[u], v, {}),
-        lambda: nx.relabel_nodes(view, {u: "changed"}, copy=False),
-        lambda: ior(view, nx.DiGraph()),
-        view.copy(as_view=True).clear_edges,
-        view.subgraph([]).clear_edges,
-        view.reverse(copy=False).clear_edges,
-        view.to_undirected(as_view=True).clear_edges,
-    ):
-        with pytest.raises((nx.NetworkXError, TypeError), match="pipeline API"):
-            edit()
-
-    copied = view.copy()
-    copied.graph = {"title": "copy"}
-    copied.nodes[u]["label"] = "copy"
-    copied.edges[u, v]["weight"] = 2
-    copied.remove_edge(u, v)
-    assert view.graph == {}
-    assert view.nodes[u]["label"] != "copy"
-    assert view.edges[u, v] == {}
-
-
-@pytest.mark.parametrize(
     "graph",
     [blueprint, lambda: instance(src("bound"))],
     ids=["blueprint", "bound-job"],
@@ -2476,33 +2279,30 @@ def test_object_membership_requires_label_access(
     graph: Callable[[], Pipeline | PipelineJob],
 ) -> None:
     pipeline = graph()
-    graph_view = pipeline.graph
     for operand in (
         src("unrelated"),
         pipeline.output,
         pipeline.to_invocations().invocations[0],
     ):
-        for collection in (
-            pipeline.dag,
-            pipeline.dag.nodes(),
-            pipeline.nodes,
-            graph_view,
-            graph_view.nodes,
-            graph_view.nodes(),
-            graph_view.copy(as_view=True),
-            graph_view.subgraph([]),
-            graph_view.reverse(copy=False),
-            graph_view.to_undirected(as_view=True),
-        ):
+        for collection in (pipeline.dag, pipeline.dag.nodes(), pipeline.nodes):
             with pytest.raises(
                 UndefinedGraphMembershipError,
                 match=r"membership is not defined yet.*nodes\[label\]",
             ):
                 _ = operand in collection  # pyright: ignore[reportOperatorIssue]  # intentionally pass objects to the membership API
 
-    key = next(iter(graph_view))
-    assert key in graph_view
-    assert key in graph_view.nodes
     assert "output" in pipeline.nodes
     assert "unknown" not in pipeline.nodes
-    assert pipeline.output not in graph_view.copy()
+
+
+@pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])
+def test_public_graph_attribute_is_removed(receiver) -> None:
+    graph = receiver("graph-api")
+    with pytest.raises(AttributeError):
+        _ = getattr(graph, "graph")
+    with graph:
+        _ = double.pod(src(), label="output")
+    with pytest.raises(AttributeError):
+        _ = getattr(graph, "graph")
+    assert graph.nodes["output"] is graph.output
+    assert len(graph.dag.predecessors(graph.output)) == 1

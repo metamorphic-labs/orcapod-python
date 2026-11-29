@@ -316,8 +316,7 @@ combines the pipeline hash and the source chain for streams, invocations and nod
 A root source's own content hash remains its address. Reading the source chain or
 the combined content hash raises `UnboundSourceError` while a contributing slot is
 unbound. Orcapod uses the combined hash for stored node rows. It uses node hashes
-for in-memory topology and keeps the capture-time keys for public NetworkX listings
-and saved blueprints. DAG adjacency resolves the receiving graph's own node objects.
+for in-memory topology and keeps the capture-time keys for saved blueprints. DAG adjacency resolves the receiving graph's own node objects.
 Use `job.nodes[label]` or `job.<label>` to look up a node. Public graphs refuse
 object membership with `in`.
 ITL-1590 tracks cases where the existing pipeline hash depends on source equality
@@ -465,7 +464,7 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 | in-memory graph keys | `core/identity_chains.py:graph_key`, `core/identity_chains.py:IdentityChainsMixin._legacy_graph_identity` (node hash or a namespaced key derived from structure and positioned upstream addresses) |
 | pipeline hash attached to an in-memory graph vertex | `pipeline/base.py:AbstractPipelineBase.compile` |
 | in-memory concrete-source checks | `pipeline/source_consistency.py:require_consistent_sources`, `pipeline/restrictions.py:sources_read`, `pipeline/base.py:AbstractPipelineBase._validate_invocation` |
-| public raw graph keys and in-memory validation of shared legacy execution identities across slots and steps | `pipeline/base.py:_legacy_key` |
+| in-memory validation of shared legacy execution identities across slots and steps | `pipeline/base.py:_legacy_key` |
 | exported invocation graph source keys | `pipeline/base.py:AbstractPipelineBase.to_invocations` |
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |

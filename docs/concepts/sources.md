@@ -163,7 +163,7 @@ The table gives the remedy when capture or binding raises `InconsistentSourceErr
 | One source object on two slots of a job, including in a saved job | Bind it to one slot and branch from that slot. |
 | Two independently built streams or declarations sharing a slot name | Reuse the original object, or declare one under another name with `SourceNode.from_stream(stream, name=...)`. |
 | An explicit slot and a different root source taking one name | Declare the two leaves under distinct names. |
-| An explicit slot and a direct capture of its exact source | Use the declaration or capture the source directly, then branch from it. |
+| An explicit slot and a direct capture of its exact source | Use one capture form and branch from it until ITL-1553 defines source and stream equivalence. |
 | Two bound slots sharing an execution identity | Bind distinct sources, or read through one slot and branch from it. |
 | A prebuilt stream with the same execution identity as a step in the graph | Reuse the step’s output inside the graph. |
 | A node, slot, or stream recorded by another graph, including through an outside-built projection | Pass the source itself, or use `node.as_source()` to read another job's stored results. |

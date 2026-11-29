@@ -463,9 +463,9 @@ Every job also carries its blueprint as `job.pipeline`.
 
 ## Seeing the graph
 
-`Pipeline.graph` and `PipelineJob.graph` are live, read-only NetworkX views for traversal
-and export. Use the pipeline API to change the pipeline. Call `graph.copy()` to make an
-independent NetworkX graph you can edit.
+Use `job.dag` or `pipeline.dag` for topology and adjacency. Read node metadata through
+`job.nodes[label]` or `pipeline.nodes[label]`, and call `diagram()` to display the graph.
+The `graph` property was removed from `Pipeline` and `PipelineJob`.
 
 !!! caution "In development"
     `Pipeline.diagram()`, `PipelineJob.diagram()`, `PipelineDiagram` and its methods and

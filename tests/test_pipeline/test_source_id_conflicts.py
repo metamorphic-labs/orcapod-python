@@ -633,11 +633,11 @@ def test_deferred_capture_refuses_new_source_conflict() -> None:
         OperatorInvocation(other, (first,), "reused")
     )
     record_first()
-    before = pipeline.graph.copy()
+    before = pipeline._capture_graph.copy()
     with pytest.raises(InconsistentSourceError, match="distinct source objects"):
         record_conflicting()
-    assert set(pipeline.graph.nodes) == set(before.nodes)
-    assert set(pipeline.graph.edges) == set(before.edges)
+    assert set(pipeline._capture_graph.nodes) == set(before.nodes)
+    assert set(pipeline._capture_graph.edges) == set(before.edges)
     record_shared()
     pipeline.compile()
     assert set(pipeline.nodes) == {"first", "reused", "shared"}

@@ -129,6 +129,4 @@ class TestPipelineTracker:
         tracker.record_function_pod_invocation(pod, spec)
 
         tracker.compile()
-        graph = tracker.graph
-        assert graph is not None
-        assert graph.number_of_nodes() >= 1
+        assert len(tracker.dag) >= 1

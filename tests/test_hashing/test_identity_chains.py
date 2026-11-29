@@ -720,7 +720,6 @@ def test_loaded_commutative_stub_requires_unsaved_symmetry(
     for _ in range(2):
         loaded = PipelineJob.load(path, database=job.database)
         node = loaded.nodes["joined"]
-        assert loaded.graph.nodes[saved_key]["label"] == node.label
         assert loaded._hash_graph.nodes[f"legacy:{saved_key}"]["label"] == node.label
         assert node.producer is None
         assert node.pipeline_hash() == original.pipeline_hash()
