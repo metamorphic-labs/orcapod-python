@@ -102,7 +102,9 @@ def test_raw_system_tag_fields_survive_a_record_batch_channel() -> None:
         ],
         schema=schema,
     )
-    stream = ArrowTableStream(table, tag_columns=("subject", "trial"))
+    stream = ArrowTableStream._from_derived_table(
+        table, tag_columns=("subject", "trial")
+    )
 
     async def forward() -> StreamProtocol:
         output = OutputChannel(stream)
@@ -2406,7 +2408,9 @@ def test_channel_keeps_first_system_tag_declaration_and_entry_id() -> None:
         schema=pa.schema([pa.field("k", pa.int64()), pa.field("x", pa.int64()), field]),
     )
     stream = _UntypedStream(table, tag_columns=["k"])
-    first, second = batches_of(ArrowTableStream(table, tag_columns=["k"]), rows=1)
+    first, second = batches_of(
+        ArrowTableStream._from_derived_table(table, tag_columns=["k"]), rows=1
+    )
 
     async def read(pieces: Sequence[pa.RecordBatch]):
         channel = OutputChannel(stream)

@@ -9,16 +9,16 @@ from typing import Any, ClassVar, cast
 
 import pyarrow as pa
 
-from orcapod.types.explanation import plain_repr
-from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.channels import ReadableChannel, WritableChannel
+from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.operators.base import ProjectionType, UnaryOperator
-from orcapod.system_constants import constants
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.operators.meta_columns import WithoutMetaWriter
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
+from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, DataType, Schema, SourceInfoValue
+from orcapod.types.explanation import plain_repr
 from orcapod.utils import arrow_utils, schema_utils
 
 logger = logging.getLogger(__name__)
@@ -471,7 +471,7 @@ class Index(UnaryOperator):
             else:
                 output_schema = input_schema.append(element_field)  # pyright: ignore[reportUnknownMemberType]  # stubs leave Field unparametrized
                 output_schema = output_schema.append(token_field)  # pyright: ignore[reportUnknownMemberType]  # stubs leave Field unparametrized
-            return stream_from_derived_table(
+            return ArrowTableStream._from_derived_table(
                 self._in_row_order(output_schema.empty_table(), tag_columns),
                 tag_columns=tag_columns,
                 data_context=stream.data_context,

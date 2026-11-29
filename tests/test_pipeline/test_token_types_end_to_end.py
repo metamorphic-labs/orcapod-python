@@ -146,7 +146,9 @@ def _with_tokens(
     table = source.as_table(columns={"source": True, "system_tags": True})
     for name, (values, kind) in tokens.items():
         table = with_token_column(table, name, values, kind)
-    return ArrowTableStream(table, tag_columns=list(ARRANGEMENTS[arrangement][0]))
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=list(ARRANGEMENTS[arrangement][0])
+    )
 
 
 def _counting(name: str, x: Any, w: Any) -> Any:
@@ -629,7 +631,9 @@ def _data_tag_stream(tags: tuple[str, ...]) -> ArrowTableStream:
             pa.field(column, kind, nullable=True),
             pa.array(values, kind),
         )
-    return ArrowTableStream(table, tag_columns=list(tags), data_tags=list(tags))
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=list(tags), data_tags=list(tags)
+    )
 
 
 def _data_tag_job(

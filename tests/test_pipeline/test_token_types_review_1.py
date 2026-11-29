@@ -145,7 +145,7 @@ def _with_tokens(
             pa.field(column, kind, nullable=True),
             pa.array(values, kind),
         )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table, tag_columns=list(tags), data_tags=list(tags) if data_tags else []
     )
 

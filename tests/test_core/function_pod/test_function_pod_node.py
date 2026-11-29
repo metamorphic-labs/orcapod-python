@@ -60,19 +60,19 @@ def _make_node_with_system_tags(
     schema = pa.schema(
         [
             pa.field("id", pa.int64(), nullable=False),
-            pa.field("run", pa.large_string(), nullable=False),
+            pa.field("_tag_run", pa.large_string(), nullable=False),
             pa.field("x", pa.int64(), nullable=False),
         ]
     )
     table = pa.table(
         {
             "id": list(range(n)),
-            "run": [f"r{i}" for i in range(n)],
+            "_tag_run": [f"r{i}" for i in range(n)],
             "x": list(range(n)),
         },
         schema=schema,
     )
-    stream = ArrowTableStream(table, tag_columns=["id"], system_tag_columns=["run"])
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
     return FunctionJobNode(
         function_pod=FunctionPod(data_function=pf),
         input_stream=stream,

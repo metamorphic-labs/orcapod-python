@@ -14,13 +14,15 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
-    declare_native_custom_system_tags,
-    require_supported_nullable_types,
     require_live_logical_types,
+    require_supported_nullable_types,
 )
 from orcapod.types import DataValue, SchemaLike
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import _normalize_column_list
+from orcapod.utils.schema_utils import (
+    _normalize_column_list,
+    require_names_not_system_tags,
+)
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
 
 
@@ -55,7 +57,6 @@ class DictSource(RootSource):
         self,
         data: Collection[Mapping[str, DataValue]],
         tag_columns: str | Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         data_schema: SchemaLike | pa.Schema | None = None,
         source_id: str | None = None,
         *,
@@ -84,11 +85,20 @@ class DictSource(RootSource):
         else:
             rows = [dict(row) for row in data]
 
+        for row in rows:
+            require_names_not_system_tags(row.keys())
+        if data_schema is not None:
+            require_names_not_system_tags(
+                data_schema.names
+                if isinstance(data_schema, pa.Schema)
+                else tuple(data_schema)
+            )
+
         # Accept either a Python SchemaLike (Mapping[str, type]) or a
         # pa.Schema directly via data_schema; route to the converter accordingly.
         if isinstance(data_schema, pa.Schema):
             require_supported_nullable_types(data_schema)
-            require_live_logical_types(data_schema, exclude=system_tag_columns)
+            require_live_logical_types(data_schema)
             arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
                 rows,
                 arrow_schema=data_schema,
@@ -99,9 +109,6 @@ class DictSource(RootSource):
                 python_schema=data_schema,
             )
             if data_schema is None:
-                arrow_table = declare_native_custom_system_tags(
-                    arrow_table, system_tag_columns
-                )
                 # No explicit schema — infer nullable from actual values.
                 # The type converter defaults all fields to nullable=True; derive
                 # the correct flags here so the builder can trust the schema as-is.
@@ -119,7 +126,6 @@ class DictSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
-            system_tag_columns=system_tag_columns,
         )
 
         self._stream = result.stream
@@ -148,6 +154,7 @@ class DictSource(RootSource):
         Raises:
             NotImplementedError: Always.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "DictSource cannot be reconstructed from config — "
             "original data is not serializable."

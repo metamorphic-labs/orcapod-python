@@ -228,7 +228,7 @@ class TestAggregatedContentHashes:
         """The whole output stream's content hash is layout-independent too."""
         _, _, result = aggregated
         assert (
-            ArrowTableStream(
+            ArrowTableStream._from_derived_table(
                 result.as_table(columns={"source": True, "system_tags": True}),
                 tag_columns=result.keys()[0],
             ).content_hash()

@@ -274,6 +274,16 @@ class RootSource(StreamBase):
             "source_version": self.SOURCE_VERSION,
         }
 
+    @staticmethod
+    def _require_no_saved_system_tags(config: dict[str, Any]) -> None:
+        """Refuse saved configurations that nominated custom system tags."""
+        if names := config.get("system_tag_columns"):
+            raise ValueError(
+                f"Saved source config contains system_tag_columns {names!r}. "
+                "Orcapod creates system tags itself. Remove this setting and use "
+                "ordinary tag columns for those fields."
+            )
+
     @classmethod
     def _from_saved_name(
         cls, config: dict[str, Any], build: Callable[[str | None], _SourceT]
@@ -306,7 +316,7 @@ class RootSource(StreamBase):
 
     @classmethod
     def require_saved_name_fields(cls, config: dict[str, Any]) -> None:
-        """Refuse a saved config written before source ids named their kind (ITL-1425).
+        """Check reserved settings in a saved source config.
 
         Such a config holds a ``source_id`` and no ``source_name``. It is not read as
         anything else: ``from_config`` refuses it, and ``PipelineJob.load`` refuses a
@@ -317,8 +327,10 @@ class RootSource(StreamBase):
             config: A saved source config (``to_config``).
 
         Raises:
-            ValueError: If the config holds a ``source_id`` but no ``source_name``.
+            ValueError: If the config names custom system tags or holds a
+                ``source_id`` without a ``source_name``.
         """
+        cls._require_no_saved_system_tags(config)
         if "source_id" in config and "source_name" not in config:
             raise ValueError(
                 f"the saved {cls.SOURCE_KIND} source config holds a source_id but no "

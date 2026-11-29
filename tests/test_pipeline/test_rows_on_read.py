@@ -129,7 +129,7 @@ def test_a_narrower_raw_bind_keeps_the_slots_system_tag_order() -> None:
     record_id = next(n for n in table.column_names if "record_id" in n)
     others = [n for n in table.column_names if n not in (source_id, record_id)]
     reversed_pair = table.select([*others, record_id, source_id])
-    raw = ArrowTableStream(reversed_pair, tag_columns=["k"])
+    raw = ArrowTableStream._from_derived_table(reversed_pair, tag_columns=["k"])
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="reversed_pair", database=database)
@@ -553,7 +553,7 @@ def test_an_operator_result_keeps_its_own_column_order() -> None:
             plain = [n for n in names if not n.startswith("_source_")]
             source = ["_source_y", "_source_x"]
             rest = [n for n in names if n.startswith("_source_") and n not in source]
-            return ArrowTableStream(
+            return ArrowTableStream._from_derived_table(
                 table.select([*plain, "y", "x", *source, *rest]), tag_columns=["k"]
             )
 
@@ -968,26 +968,28 @@ def test_a_nullable_raw_system_tag_is_stored_with_its_declared_field() -> None:
     )
 
 
-def test_a_source_refuses_a_non_text_custom_system_tag() -> None:
-    """Source-built system tags must be non-nullable text."""
+def test_a_source_refuses_a_prefixed_system_tag() -> None:
+    """Public tables reserve the system-tag prefix for Orcapod."""
     from orcapod.core.streams.base import system_tags_as_rows_give
 
     schema = pa.schema(
         [
             pa.field("k", pa.int64(), nullable=False),
             pa.field("x", pa.int64(), nullable=False),
-            pa.field("region", pa.int16(), nullable=False),
+            pa.field("_tag_region", pa.int16(), nullable=False),
         ]
     )
-    with pytest.raises(InputValidationError, match=r"'region'.*non-nullable string"):
+    with pytest.raises(InputValidationError, match=r"'_tag_region'.*reserved"):
         ArrowTableSource(
             pa.Table.from_pylist(
-                [{"k": 1, "x": 10, "region": 1}, {"k": 2, "x": 20, "region": 2}],
+                [
+                    {"k": 1, "x": 10, "_tag_region": 1},
+                    {"k": 2, "x": 20, "_tag_region": 2},
+                ],
                 schema=schema,
             ),
             tag_columns=["k"],
             tag_only_columns=True,
-            system_tag_columns=["region"],
             source_id="s",
         )
     stock = _plain()
@@ -1107,7 +1109,7 @@ def test_a_lazy_output_describes_itself_without_converting_python_types(
     source = ArrowTableSource(
         base, tag_columns=["k"], tag_only_columns=True, source_id="s"
     )
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         source.as_table(columns={"source": True, "system_tags": True}),
         tag_columns=["k"],
     )
@@ -1191,7 +1193,7 @@ def _system_tag_outcome(case: str, asynchronous: bool) -> Any:
             table = out.as_table(columns={"source": True, "system_tags": True})
             field = pa.field(name, pa.large_string(), nullable=False, metadata=metadata)
             table = table.append_column(field, pa.array(values, pa.large_string()))
-            return ArrowTableStream(table, tag_columns=["k"])
+            return ArrowTableStream._from_derived_table(table, tag_columns=["k"])
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="system_tag_kinds", database=database)

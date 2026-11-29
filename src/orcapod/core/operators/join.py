@@ -38,10 +38,7 @@ from orcapod.core.operators.key_nullability import (
     reconcile_key_nullability,
 )
 from orcapod.core.datagrams import Tag
-from orcapod.core.streams.arrow_table_stream import (
-    ArrowTableStream,
-    stream_from_derived_table,
-)
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
@@ -795,13 +792,12 @@ class Join(NonZeroInputOperator):
             )
             for field in result_table.schema
         ):
-            return _TiedJoinStream(
-                result_table,
-                tag_columns=tag_columns,
-                data_tags=data_tags,
-                inferred_system_tags=inferred,
+            tied = _TiedJoinStream._from_derived_table(
+                result_table, tag_columns=tag_columns, data_tags=data_tags
             )
-        return stream_from_derived_table(
+            tied._inferred_system_tags = inferred
+            return tied
+        return ArrowTableStream._from_derived_table(
             result_table, tag_columns=tag_columns, data_tags=data_tags
         )
 
@@ -1855,21 +1851,7 @@ class Join(NonZeroInputOperator):
 class _TiedJoinStream(ArrowTableStream):
     """A Join table whose tied system-tag fields are inferred on row reads."""
 
-    def __init__(
-        self,
-        table: pa.Table,
-        *,
-        tag_columns: Collection[str],
-        data_tags: Collection[str],
-        inferred_system_tags: frozenset[str],
-    ) -> None:
-        super().__init__(
-            table,
-            tag_columns=tag_columns,
-            data_tags=data_tags,
-            _system_tags_are_derived=True,
-        )
-        self._inferred_system_tags = inferred_system_tags
+    _inferred_system_tags: frozenset[str]
 
     def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:
         return Tag.rows_of(

@@ -825,7 +825,11 @@ def _relayout(
 def _stream_hash(stream: StreamProtocol) -> str:
     """Return the content hash of ``stream``'s full table."""
     table = stream.as_table(columns={"source": True, "system_tags": True})
-    return ArrowTableStream(table, tag_columns=stream.keys()[0]).content_hash().to_hex()
+    return (
+        ArrowTableStream._from_derived_table(table, tag_columns=stream.keys()[0])
+        .content_hash()
+        .to_hex()
+    )
 
 
 class TestContentHashes:

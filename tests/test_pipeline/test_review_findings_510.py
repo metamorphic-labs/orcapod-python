@@ -184,8 +184,8 @@ def test_a_failed_batch_preparation_is_raised_again_without_a_second_read() -> N
 
 
 def _with_system_tag(column: pa.Array[Any]) -> ArrowTableStream:
-    table = pa.table({"k": [1, 2], "x": [10, 20], "e": column})
-    return ArrowTableStream(table, tag_columns=["k"], system_tag_columns=["e"])
+    table = pa.table({"k": [1, 2], "x": [10, 20], "_tag_e": column})
+    return ArrowTableStream._from_derived_table(table, tag_columns=["k"])
 
 
 @pytest.mark.parametrize(

@@ -33,7 +33,7 @@ from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
     validate_source_table,
 )
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
@@ -51,7 +51,7 @@ from orcapod.errors import (
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
-from orcapod.utils import arrow_utils
+from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
@@ -62,7 +62,6 @@ from orcapod.utils.schema_utils import (
 if TYPE_CHECKING:
     from polars._typing import FrameInitTypes
 
-    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import Schema
@@ -336,6 +335,7 @@ class PollingSource(RootSource, Generic[T]):
         self._declared_arrow: pa.Schema | None = None
         unified_schema = self._impl.schema()
         if isinstance(unified_schema, pa.Schema):
+            schema_utils.require_names_not_system_tags(unified_schema.names)
             require_supported_nullable_types(unified_schema)
             require_live_logical_types(unified_schema)
             # Canonicalize the declaration for comparison to batch schemas (ITL-640).
@@ -589,7 +589,7 @@ class PollingSource(RootSource, Generic[T]):
             table = typed_zero_row_table(batch)
             if table is None:
                 return None
-            zero_rows = stream_from_derived_table(
+            zero_rows = ArrowTableStream._from_derived_table(
                 table=validate_source_table(table), tag_columns=self._tag_columns
             )
             result = zero_rows if result is None else self._combine(result, zero_rows)
@@ -935,6 +935,7 @@ class PollingSource(RootSource, Generic[T]):
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
+        schema_utils.require_names_not_system_tags(df.columns)
         raw = df.to_arrow()
         require_supported_nullable_types(raw.schema)
         # An Arrow input has already been checked against its authoritative schema.
@@ -1124,7 +1125,7 @@ class PollingSource(RootSource, Generic[T]):
             ],
             promote_options="default",
         )
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             table=validate_source_table(combined), tag_columns=self._tag_columns
         )
 

@@ -11,11 +11,23 @@ import pytest
 from orcapod.core.operators import Join
 from orcapod.core.streams import ArrowTableStream
 from orcapod.errors import InputValidationError
-from orcapod.sources import ArrowTableSource, DataFrameSource, DictSource
+from orcapod.sources import ArrowTableSource
 from orcapod.system_constants import constants
 from orcapod.utils.arrow_utils import add_system_tag_columns, system_tag_column_names
 
 SOURCE_ID, RECORD_ID = system_tag_column_names("origin")
+
+
+@pytest.mark.parametrize("name", ["_tag_application", "_tag::application"])
+def test_public_stream_refuses_system_tag_names(name: str) -> None:
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        ArrowTableStream(pa.table({"data": [1, 2], name: ["a", "b"]}))
+
+
+def test_public_stream_has_no_system_tag_columns_argument() -> None:
+    kwargs = {"system_tag_columns": ["tag"]}
+    with pytest.raises(TypeError, match="system_tag_columns"):
+        ArrowTableStream(pa.table({"data": [1, 2], "tag": ["a", "b"]}), **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -26,92 +38,41 @@ SOURCE_ID, RECORD_ID = system_tag_column_names("origin")
         (pa.string(), [None], True, "null values"),
     ],
 )
-@pytest.mark.parametrize("nominated", [False, True])
 def test_invalid_system_tags_are_refused_at_construction(
     dtype: pa.DataType,
     values: list[object],
     nullable: bool,
     message: str,
-    nominated: bool,
 ) -> None:
-    """Both ways of defining a system tag validate its field and values."""
-    name = "st" if nominated else f"{constants.SYSTEM_TAG_PREFIX}st"
+    """Internal tables validate system-tag fields and values."""
+    name = f"{constants.SYSTEM_TAG_PREFIX}st"
     table = add_system_tag_columns(pa.table({"x": [1]}), "origin", "source", ["row"])
     table = table.append_column(
         pa.field(name, dtype, nullable=nullable), pa.array(values, type=dtype)
     )
     with pytest.raises(InputValidationError, match=rf"_tag_st.*{message}"):
-        ArrowTableStream(table, system_tag_columns=[name] if nominated else ())
-
-
-@pytest.mark.parametrize("name", [SOURCE_ID, RECORD_ID])
-def test_a_system_tag_id_requires_its_partner(name: str) -> None:
-    """Report the present column when either partner is missing."""
-    table = pa.table({"x": [1]}).append_column(
-        pa.field(name, pa.string(), nullable=False), pa.array(["id"])
-    )
-    with pytest.raises(InputValidationError, match=re.escape(name)):
-        ArrowTableStream(table)
-
-
-def test_pairing_uses_the_full_provenance_path() -> None:
-    """A second source ID cannot be paired with a record ID of another path."""
-    table = add_system_tag_columns(pa.table({"x": [1]}), "origin", "source", ["row"])
-    unpaired, _ = system_tag_column_names("origin::branch:1")
-    table = table.append_column(
-        pa.field(unpaired, pa.string(), nullable=False), pa.array(["id"])
-    )
-    with pytest.raises(InputValidationError, match=re.escape(unpaired)):
-        ArrowTableStream(table)
+        ArrowTableStream._from_derived_table(table)
 
 
 def test_nullable_string_field_is_preserved_when_values_are_present() -> None:
-    """Wrapping a raw stream preserves the declaration of a valid string tag."""
+    """Wrapping an internal table preserves the declaration of a valid string tag."""
     name = f"{constants.SYSTEM_TAG_PREFIX}label"
     table = pa.table({"x": [1], name: ["custom"]})
-    stream = ArrowTableStream(table)
+    stream = ArrowTableStream._from_derived_table(table)
     result = stream.as_table(columns={"system_tags": True})
     assert result.schema.field(name).equals(pa.field(name, pa.large_string()))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("source_type", [ArrowTableSource, DataFrameSource, DictSource])
-@pytest.mark.parametrize("name", ["source_id::external", "record_id::external"])
-async def test_source_preserves_nominated_custom_id_tag(
-    source_type: type[ArrowTableSource] | type[DataFrameSource] | type[DictSource],
-    name: str,
-) -> None:
-    """Sources nominate custom tags separately from the pair they generate."""
-    table = pa.table({"k": [1, 2], "x": [3, 4]}).append_column(
-        pa.field(name, pa.string(), nullable=False), pa.array(["a", "b"])
-    )
-    if issubclass(source_type, DictSource):
-        source = source_type(
-            table.to_pylist(), tag_columns=["k"], system_tag_columns=[name]
-        )
-    else:
-        source = source_type(table, tag_columns=["k"], system_tag_columns=[name])
-
-    expected_name = f"{constants.SYSTEM_TAG_PREFIX}{name}"
-    sync = source.as_table(columns={"system_tags": True})
-    asynchronous = pa.Table.from_batches(await source.open_channel().collect())
-    for result in (sync, asynchronous):
-        assert result[expected_name].to_pylist() == ["a", "b"]
-        assert result.schema.field(expected_name).equals(
-            pa.field(expected_name, pa.large_string(), nullable=False)
-        )
 
 
 def test_join_extends_complete_pairs_and_custom_system_tags() -> None:
     """Joined output can carry multiple valid pairs and preserve custom tags."""
     left_table = add_system_tag_columns(pa.table({"x": [1]}), "left", "l", ["row"])
     left_table = left_table.append_column(
-        pa.field("label", pa.string_view(), nullable=False),
+        pa.field("_tag_label", pa.string_view(), nullable=False),
         pa.array(["custom"], type=pa.string_view()),
     )
     right_table = add_system_tag_columns(pa.table({"y": [2]}), "right", "r", ["row"])
-    left = ArrowTableStream(left_table, system_tag_columns=["label"])
-    right = ArrowTableStream(right_table)
+    left = ArrowTableStream._from_derived_table(left_table)
+    right = ArrowTableStream._from_derived_table(right_table)
     joined = Join()(left, right).as_table(columns={"system_tags": True})
     system_names = [
         name
@@ -127,9 +88,8 @@ def test_join_extends_complete_pairs_and_custom_system_tags() -> None:
 @pytest.mark.parametrize("custom_name", ["source_id", "record_id"])
 @pytest.mark.parametrize("operation", ["join", "merge_join", "batch", "group_by"])
 @pytest.mark.parametrize("execution", ["sync", "async"])
-@pytest.mark.parametrize("raw", [False, True], ids=["source", "raw"])
 async def test_extended_custom_id_tags_survive_operator_log(
-    custom_name: str, operation: str, execution: str, raw: bool
+    custom_name: str, operation: str, execution: str
 ) -> None:
     """An ordinary custom string tag survives extension, LOG and further operators."""
     from orcapod.channels import Channel, ReadableChannel
@@ -144,17 +104,11 @@ async def test_extended_custom_id_tags_survive_operator_log(
     from orcapod.types import CacheMode
 
     table = pa.table({"k": [1, 2], "x": [3, 4]}).append_column(
-        pa.field(custom_name, pa.string(), nullable=False), pa.array(["a", "b"])
+        pa.field(f"_tag_{custom_name}", pa.string(), nullable=False),
+        pa.array(["a", "b"]),
     )
-    left: StreamProtocol = (
-        ArrowTableStream(table, tag_columns=["k"], system_tag_columns=[custom_name])
-        if raw
-        else ArrowTableSource(
-            table,
-            tag_columns=["k"],
-            tag_only_columns=True,
-            system_tag_columns=[custom_name],
-        )
+    left: StreamProtocol = ArrowTableStream._from_derived_table(
+        table, tag_columns=["k"]
     )
     right: StreamProtocol = ArrowTableSource(
         pa.table({"k": [1, 2], "y": [5, 6]}),
@@ -216,14 +170,14 @@ async def test_extended_custom_id_tags_survive_operator_log(
         )
 
 
-def test_detached_custom_id_tag_read_as_raw_requires_its_partner() -> None:
-    """A detached table can no longer distinguish a custom tag from a raw ID."""
+def test_public_stream_refuses_a_detached_system_tag() -> None:
+    """A detached system-tag column still belongs to Orcapod."""
     from orcapod.operators import Batch
 
-    table = pa.table({"x": [1], "source_id": ["custom"]})
-    source = ArrowTableStream(table, system_tag_columns=["source_id"])
+    table = pa.table({"x": [1], "_tag_source_id": ["derived"]})
+    source = ArrowTableStream._from_derived_table(table)
     detached = Batch(batch_size=1)(source).as_table(columns={"system_tags": True})
-    _, partner = system_tag_column_names(source.pipeline_hash().to_hex())
+    (name,) = (c for c in detached.column_names if c.startswith("_tag_source_id"))
 
-    with pytest.raises(InputValidationError, match=re.escape(partner)):
+    with pytest.raises(InputValidationError, match=rf"{re.escape(name)}.*reserved"):
         _ = ArrowTableStream(detached)

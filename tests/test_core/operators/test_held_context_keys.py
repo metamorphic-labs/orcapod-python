@@ -303,7 +303,7 @@ def test_drop_nulls_keeps_context_and_provenance(
         outgoing: Channel[Row] = Channel()
         for index, key in enumerate(HELD_KEYS):
             # Form each channel row in its own registered stream context.
-            singleton = ArrowTableStream(
+            singleton = ArrowTableStream._from_derived_table(
                 table.slice(index, 1),
                 tag_columns=stream.keys()[0],
                 data_tags=[

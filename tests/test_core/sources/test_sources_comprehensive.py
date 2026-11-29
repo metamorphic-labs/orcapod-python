@@ -16,7 +16,7 @@ Coverage added here:
   TagProtocol.as_dict() protocol, identity_structure stability
 - ArrowTableSource: table property, source_id controls provenance tokens,
   negative row index raises, duplicate record_id takes first match,
-  system_tag_columns forwarded, integer record_id_column values
+  integer record_id_column values
 - SourceRegistry: replace() returns None when no prior entry, replace() with
   empty source_id raises, register() with None raises, __repr__
 """
@@ -483,16 +483,6 @@ class TestArrowTableSourceAdditional:
         source_cols = [c for c in t.column_names if c.startswith("_source_")]
         token = t.column(source_cols[0])[0].as_py()
         assert token.startswith("arrow_table_v1:my_source::")
-
-    def test_system_tag_columns_forwarded_to_stream(self):
-        """system_tag_columns passed at construction are preserved."""
-        table = pa.table({"x": [1, 2], "sys_col": ["a", "b"]})
-        src = ArrowTableSource(
-            table=table, system_tag_columns=["sys_col"], infer_nullable=True
-        )
-        assert src.as_table(columns={"system_tags": True}).column(
-            "_tag_sys_col"
-        ).to_pylist() == ["a", "b"]
 
     def test_as_table_all_info_includes_system_tag_columns(self):
         """as_table(all_info=True) exposes paired _tag_source_id and _tag_record_id columns."""

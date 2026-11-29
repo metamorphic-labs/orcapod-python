@@ -56,7 +56,6 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.core.streams.arrow_table_stream import (
     ArrowTableStream,
-    stream_from_derived_table,
 )
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -487,7 +486,7 @@ class StaticOutputOperatorPod(TraceableBase):
         table = StaticOutputOperatorPod._in_row_order(
             result.as_table(columns=ZERO_ROW_INPUT_COLUMNS), tag_keys
         )
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             table,
             tag_columns=tag_keys,
             data_tags=stream_data_tags(result),
@@ -510,7 +509,7 @@ class StaticOutputOperatorPod(TraceableBase):
     def _keep_output_table(table: pa.Table, result: StreamProtocol) -> ArrowTableStream:
         """Put the result table in row order using its declared fields."""
         tag_keys = result.keys()[0]
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             StaticOutputOperatorPod._in_row_order(table, tag_keys),
             tag_columns=tag_keys,
             data_tags=stream_data_tags(result),
@@ -713,7 +712,7 @@ class StaticOutputOperatorPod(TraceableBase):
                     for field in schema
                 ]
             )
-            return stream_from_derived_table(
+            return ArrowTableStream._from_derived_table(
                 normalized.empty_table(),
                 tag_columns=only.keys()[0],
                 data_tags=stream_data_tags(only),
@@ -762,7 +761,7 @@ class StaticOutputOperatorPod(TraceableBase):
         table, tag_keys, data_tags = row_table
         # No ``source_info`` argument: the table's own ``_source_*`` columns
         # pass through, one value per row.
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             table, tag_columns=tag_keys, data_tags=data_tags
         )
 
@@ -871,18 +870,18 @@ class StaticOutputOperatorPod(TraceableBase):
             # otherwise it would fall back to a root's schema-only hash and an
             # operator would name its system tags after that. A source's pipeline
             # hash is that schema-only hash already.
-            stream = _RowsOfStream(
+            stream = _RowsOfStream._from_derived_table(
                 table,
                 tag_columns=tag_keys,
-                pipeline_hash=upstream.pipeline_hash(),
                 data_tags=data_tags,
                 upstreams=upstream.upstreams,
                 data_context=context,
             )
+            stream._input_pipeline_hash = upstream.pipeline_hash()
         else:
             # No ``source_info`` argument: the table's own ``_source_*`` columns
             # pass through, one value per row.
-            stream = stream_from_derived_table(
+            stream = ArrowTableStream._from_derived_table(
                 table,
                 tag_columns=tag_keys,
                 data_tags=data_tags,
@@ -938,13 +937,13 @@ class StaticOutputOperatorPod(TraceableBase):
             pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
             pa.array([data.data_context_key for _, data in rows], pa.large_string()),
         )
-        stream = _RowsOfStream(
+        stream = _RowsOfStream._from_derived_table(
             table,
             tag_columns=tag_keys,
-            pipeline_hash=pipeline_hash,
             data_tags=data_tags,
             data_context=contexts.resolve_context(rows[0][1].data_context_key),
         )
+        stream._input_pipeline_hash = pipeline_hash
         stream._identity_origin = job_input_stream(reader)  # pyright: ignore[reportPrivateUsage]  # This stream is a row representation.
         return stream
 
@@ -1702,33 +1701,9 @@ class _RowsOfStream(ArrowTableStream):
     node's ``input_pipeline_hashes``, or the upstream's own). Its content hash is
     that of its table, as for any ``ArrowTableStream`` without a producer.
 
-    Args:
-        table: The rows.
-        tag_columns: The user tag columns.
-        pipeline_hash: The pipeline hash of the stream the rows came from.
-        upstreams: The upstreams of the stream the rows came from, if any.
-        data_context: The rows' data context; ``None`` for the default.
     """
 
-    def __init__(
-        self,
-        table: pa.Table,
-        *,
-        tag_columns: Collection[str],
-        pipeline_hash: ContentHash,
-        data_tags: Collection[str] = (),
-        upstreams: tuple[StreamProtocol, ...] = (),
-        data_context: DataContext | None = None,
-    ) -> None:
-        super().__init__(
-            table,
-            tag_columns=tag_columns,
-            data_tags=data_tags,
-            upstreams=upstreams,
-            data_context=data_context,
-            _system_tags_are_derived=True,
-        )
-        self._input_pipeline_hash: ContentHash = pipeline_hash
+    _input_pipeline_hash: ContentHash
 
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """Preserve the restored node's lineage even without its pod."""
@@ -1885,19 +1860,19 @@ class DynamicPodStream(StreamBase):
                 # not (a raw stream's meta columns enter its hash, and its zero-row
                 # table has none): the system-tag names then follow the upstream's
                 # hash, as on the sync path (``_as_upstream_stream``'s rule).
-                rows = _RowsOfStream(
+                rows = _RowsOfStream._from_derived_table(
                     table,
                     tag_columns=upstream.keys()[0],
-                    pipeline_hash=upstream.pipeline_hash(),
                     data_tags=stream_data_tags(upstream),
                     upstreams=upstream.upstreams,
                     data_context=context,
                 )
+                rows._input_pipeline_hash = upstream.pipeline_hash()
                 rows._identity_origin = upstream  # pyright: ignore[reportPrivateUsage]  # This stream is a row representation.
                 inputs.append(rows)
                 continue
             inputs.append(
-                stream_from_derived_table(
+                ArrowTableStream._from_derived_table(
                     table,
                     tag_columns=upstream.keys()[0],
                     data_tags=stream_data_tags(upstream),

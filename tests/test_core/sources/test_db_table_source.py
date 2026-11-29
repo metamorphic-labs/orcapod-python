@@ -523,29 +523,6 @@ class TestConfig:
         config = src.to_config()
         assert config["source_name"] == "custom_id"
 
-    def test_to_config_system_tag_columns_preserved(self, connector, monkeypatch):
-        get_column_info = connector.get_column_info
-
-        def with_non_nullable_session_id(table_name: str) -> list[ColumnInfo]:
-            """Declare the connector's string key as non-nullable."""
-            return [
-                ColumnInfo(info.name, info.arrow_type, nullable=False)
-                if info.name == "session_id"
-                else info
-                for info in get_column_info(table_name)
-            ]
-
-        monkeypatch.setattr(connector, "get_column_info", with_non_nullable_session_id)
-        src = DBTableSource(
-            connector,
-            "measurements",
-            system_tag_columns=["session_id"],
-            source_id="lab.db",
-            tag_only_columns=True,
-        )
-        config = src.to_config()
-        assert config["system_tag_columns"] == ["session_id"]
-
 
 class TestQueryOverride:
     def test_custom_query_overrides_default_select(self, measurements_table):
@@ -581,40 +558,3 @@ class TestQueryOverride:
             tag_only_columns=True,
         )
         assert src.as_table().num_rows == 2  # only s2, s3 have trial > 1
-
-
-@pytest.mark.parametrize("nullable", [True, False])
-def test_db_source_checks_the_batch_system_tag_declaration_without_column_info(
-    nullable: bool,
-) -> None:
-    """A null-free batch cannot supply the missing non-nullable tag declaration."""
-    from orcapod.errors import InputValidationError
-
-    class BatchSchemaConnector(MockDBConnector):
-        def get_column_info(self, table_name: str) -> list[ColumnInfo]:
-            return []
-
-    table = pa.table(
-        {"id": [1], "extra": ["tag"]},
-        schema=pa.schema(
-            [
-                pa.field("id", pa.int64(), nullable=False),
-                pa.field("extra", pa.large_string(), nullable=nullable),
-            ]
-        ),
-    )
-    conn = BatchSchemaConnector({"rows": table}, {"rows": ["id"]})
-    if nullable:
-        with pytest.raises(InputValidationError, match="extra.*nullable"):
-            _ = DBTableSource(
-                conn, "rows", source_id="db", system_tag_columns=["extra"]
-            )
-    else:
-        source = DBTableSource(
-            conn, "rows", source_id="db", system_tag_columns=["extra"]
-        )
-        assert (
-            not source.as_table(columns={"system_tags": True})
-            .schema.field("_tag_extra")
-            .nullable
-        )

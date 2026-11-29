@@ -134,16 +134,15 @@ def _hand_branch(
 ) -> ArrowTableStream:
     """A hand-built branch: tag ``k``, one system tag, data column ``data``."""
     n = len(origin)
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array(tag, pa.int64()),
                 data: pa.array([float(i) for i in range(n)], pa.float64()),
-                "origin": pa.array(origin, pa.large_string()),
+                "_tag_origin": pa.array(origin, pa.large_string()),
             }
         ),
         tag_columns=["k"],
-        system_tag_columns=["origin"],
     )
 
 
@@ -167,16 +166,15 @@ def test_different_origin_rows_do_not_match_and_a_null_tag_equals_a_null() -> No
 
 def _repeated(n: int, data: str, k: list[int] | None = None) -> ArrowTableStream:
     """``n`` rows of ONE origin row: tag ``k``, one system tag, data ``data`` = 0..n-1."""
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array(k or [1] * n, pa.int64()),
                 data: pa.array(range(n), pa.int64()),
-                "origin": pa.array(["x"] * n, pa.large_string()),
+                "_tag_origin": pa.array(["x"] * n, pa.large_string()),
             }
         ),
         tag_columns=["k"],
-        system_tag_columns=["origin"],
     )
 
 
@@ -333,19 +331,18 @@ def other_context(monkeypatch: pytest.MonkeyPatch) -> contexts.DataContext:
 
 def _in_context(context: contexts.DataContext, data: str) -> ArrowTableStream:
     """A raw stream of the given data context: tag ``g``, one system tag, ``data``."""
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "g": pa.array([1, 2, 3], pa.int64()),
                 data: pa.array([0.5, 0.25, 0.125], pa.float64()),
-                "origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
+                "_tag_origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
                 constants.CONTEXT_KEY: pa.array(
                     [context.context_key] * 3, pa.large_string()
                 ),
             }
         ),
         tag_columns=["g"],
-        system_tag_columns=["origin"],
         data_context=context,
     )
 
@@ -381,16 +378,15 @@ def test_refusals_are_the_sync_paths_before_the_first_batch() -> None:
         )
     )
     left = _hand_branch("a", origin=["r1"], tag=[1])
-    retyped = ArrowTableStream(
+    retyped = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1], pa.int32()),
                 "b": pa.array([0.0]),
-                "origin": pa.array(["r1"], pa.large_string()),
+                "_tag_origin": pa.array(["r1"], pa.large_string()),
             }
         ),
         tag_columns=["k"],
-        system_tag_columns=["origin"],
     )
     for inputs in (
         (origin.select_data_columns(["depth"]), joined),
@@ -522,15 +518,14 @@ def test_repeats_with_three_inputs_can_pair_by_arrival() -> None:
         return _repeated(len(k), data, k)
 
     def plain(data: str) -> ArrowTableStream:
-        return ArrowTableStream(
+        return ArrowTableStream._from_derived_table(
             pa.table(
                 {
                     data: pa.array([10, 20], pa.int64()),
-                    "origin": pa.array(["x", "x"], pa.large_string()),
+                    "_tag_origin": pa.array(["x", "x"], pa.large_string()),
                 }
             ),
             tag_columns=[],
-            system_tag_columns=["origin"],
         )
 
     inputs = _in_canonical_order(

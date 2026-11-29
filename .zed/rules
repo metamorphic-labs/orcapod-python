@@ -995,7 +995,7 @@ of its identity (GroupBy's member_order), never the input's column order.
 
   __ prefix       — System metadata (ColumnConfig meta)
   _source_ prefix — Source info provenance (ColumnConfig source)
-  _tag:: prefix   — System tag (ColumnConfig system_tags)
+  _tag_  prefix   — System tag (ColumnConfig system_tags)
   _context_key    — Data context (ColumnConfig context)
 
 Prefixes are computed from SystemConstant in system_constants.py.
@@ -1504,19 +1504,14 @@ data. The rules:
   to large_list, recursively). Width, nullability and logical (extension) types are never
   changed, so `int8` stays `int8`. Sources refuse Arrow type `null` at any depth, including
   in reserved raw columns. Declare a supported nullable type for missing values.
-  A source's custom system-tag names must each identify an existing non-nullable text
-  column with no null values and no Arrow field metadata. Remove field metadata before
-  building the source. This restriction is a stopgap pending ITL-1561. System-tag fields on
-  a raw ArrowTableStream keep their metadata. DataFrameSource uses an explicit schema for
-  custom system-tag nullability and validates the raw values, types and metadata before casting.
-  Join's sync and batch sort pairs source and record IDs within each printed
-  provenance path. The rebuilt ID field can hold nulls when any corresponding
-  input field can hold nulls or an input lacks that field. Custom tags keep their
-  input positions in these tables. Standalone row channels sort the custom tags
-  of a tied path with its IDs at every link. Join rows infer tied system-tag
-  fields from values. Non-tied system-tag fields keep their Arrow declarations.
-  A raw `ArrowTableStream` preserves the system-tag fields in its table and
-  rows, including the Arrow Null type (ITL-1543).
+  Orcapod constructs system tags (ITL-1751). Public source and stream inputs refuse
+  columns in the system-tag namespace. Tables built by operators, sources, row transport
+  and storage reads enter through the private Arrow stream factory. It preserves system-tag
+  field declarations and requires string values without nulls. Cached source rows also
+  require non-nullable fields without metadata, pending ITL-1561.
+  Join's sync and batch sort source and record ID pairs within each printed provenance
+  path. Join rows infer tied system-tag fields from values. Non-tied system-tag fields
+  keep their Arrow declarations.
   Streams, rows and record batches declare every `_source_*` token field nullable (ITL-1557).
   The top-level flag comes from `arrow_utils.source_info_field` and is independent
   of the token values and of any list item fields. CachedSource writes these fields

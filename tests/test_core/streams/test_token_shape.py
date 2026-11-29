@@ -434,7 +434,12 @@ def test_a_logical_list_counts_as_one_list_layer(aggregation: str) -> None:
         columns={"source": True, "system_tags": True}
     )
     tags = [n for n in ("g", "k") if n in system.column_names]
-    assert ArrowTableStream(system, tag_columns=tags).as_table().num_rows > 0
+    assert (
+        ArrowTableStream._from_derived_table(system, tag_columns=tags)
+        .as_table()
+        .num_rows
+        > 0
+    )
 
 
 def test_an_operator_over_a_valid_stream_keeps_it_valid() -> None:
