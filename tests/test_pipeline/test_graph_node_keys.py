@@ -107,37 +107,100 @@ def test_diamond_and_repeated_input_positions() -> None:
     assert not job.is_runnable(address(job.repeat))
 
 
-def test_automatic_names_follow_node_hash_in_two_processes() -> None:
+def automatic_job(order: int) -> PipelineJob:
+    sources = [source("a", "x", 3), source("b", "x", 8)]
+    with PipelineJob("automatic", database=InMemoryArrowDatabase()) as job:
+        for stream in sources[::order]:
+            double.pod(stream)
+    return job
+
+
+def automatic_labels(job: PipelineJob) -> dict[str, str]:
+    return {address(node): node.label for node in job.function_pods.values()}
+
+
+def test_automatic_names_follow_node_hash_across_orders_processes_and_bindings() -> (
+    None
+):
+    job = automatic_job(1)
+    expected = automatic_labels(job)
+    assert [expected[key] for key in sorted(expected)] == ["double_1", "double_2"]
+    assert automatic_labels(automatic_job(-1)) == expected
+    job.bind(sources={"a": source("b_new", "x", 20), "b": source("a_new", "x", 30)})
+    assert automatic_labels(job) == expected
+
     script = """
 import json
 import sys
+from test_graph_node_keys import automatic_job, automatic_labels
 
-from test_graph_node_keys import address, double, source
-from orcapod import PipelineJob
-from orcapod.databases import InMemoryArrowDatabase
-
-sources = [source("a", "x", 3), source("b", "x", 8)]
-job = PipelineJob(database=InMemoryArrowDatabase())
-with job:
-    for stream in sources[::int(sys.argv[1])]:
-        double.pod(stream)
-before = sorted((address(node), node.label) for node in job.function_pods.values())
-assert before[0][1].endswith("_1")
-assert before[1][1].endswith("_2")
-job.bind(sources={"a": source("b_new", "x", 20), "b": source("a_new", "x", 30)})
-assert sorted((address(node), node.label) for node in job.function_pods.values()) == before
-print(json.dumps(before))
+print(json.dumps(automatic_labels(automatic_job(int(sys.argv[1])))))
 """
-    first, second = (
-        subprocess.check_output(
+    for order, seed in ((1, "3"), (-1, "91")):
+        result = subprocess.check_output(
             [sys.executable, "-c", script, str(order)],
             cwd=Path(__file__).parent,
             env={**os.environ, "PYTHONHASHSEED": seed},
             text=True,
         )
-        for order, seed in ((1, "3"), (-1, "91"))
-    )
-    assert first == second
+        assert json.loads(result) == expected
+
+
+@pytest.mark.parametrize("legacy_labels", [False, True], ids=["branch", "main"])
+def test_load_preserves_saved_automatic_labels(
+    tmp_path: Path, legacy_labels: bool
+) -> None:
+    job = automatic_job(1)
+    job.run()
+    path = tmp_path / "automatic.json"
+    job.save(path)
+    saved = json.loads(path.read_text())
+    expected = automatic_labels(job)
+    run_hashes = {
+        node.label: node.content_hash().to_string()
+        for node in job.function_pods.values()
+    }
+    assert {
+        label: saved["run"]["node_job_content_hashes"][label] for label in run_hashes
+    } == run_hashes
+
+    if legacy_labels:
+        # The same job on main (08c048a7) gave each pair the opposite labels.
+        swaps = {
+            first: second
+            for base in ("double", "SelectDataColumns")
+            for first, second in (
+                (f"{base}_1", f"{base}_2"),
+                (f"{base}_2", f"{base}_1"),
+            )
+        }
+        for descriptor in saved["pipeline"]["nodes"].values():
+            label = descriptor["label"]
+            descriptor["label"] = swaps.get(label, label)
+        for field in ("node_job_content_hashes", "expected_rows"):
+            saved["run"][field] = {
+                swaps.get(label, label): value
+                for label, value in saved["run"][field].items()
+            }
+        path.write_text(json.dumps(saved))
+        expected = {key: swaps[label] for key, label in expected.items()}
+
+    loaded = PipelineJob.load(path, database=job.database)
+    assert automatic_labels(loaded) == expected
+    loaded.bind(sources=job.sources)
+    assert loaded.run(load_only=True).ok
+    assert automatic_labels(loaded) == expected
+    for key, label in expected.items():
+        assert loaded.nodes_by_label[label].as_table().equals(job.nodes[key].as_table())
+
+
+def test_automatic_suffixes_skip_explicit_labels() -> None:
+    with PipelineJob() as job:
+        double.pod(source("a", "x", 3))
+        double.pod(source("b", "x", 8))
+        double.pod(source("c", "x", 13), label="double_1")
+    assert set(job.function_pods) == {"double_1", "double_2", "double_3"}
+    assert job.double_1.upstreams[0].upstreams[0] is job.c
 
 
 def test_latest_explicit_label_keeps_its_node_key() -> None:

@@ -693,13 +693,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         reserved_names = set(name_candidates)
         for label, nodes in name_candidates.items():
             if len(nodes) > 1:
-                explicitly_named = [node for node in nodes if node._label is not None]
-                if len(explicitly_named) == 1:
-                    # A computed label can coincide with an otherwise unique explicit one.
-                    nodes = [node for node in nodes if node is not explicitly_named[0]]
-                sorted_nodes = sorted(nodes, key=graph_key)
+                automatic = [node for node in nodes if not node.has_assigned_label]
+                if len(nodes) - len(automatic) > 1:
+                    # Label-based lookup and saved run records need a unique label.
+                    raise ValueError(f"Multiple nodes were given the label {label!r}.")
                 i = 1
-                for node in sorted_nodes:
+                for node in sorted(automatic, key=graph_key):
                     key = f"{label}_{i}"
                     while key in reserved_names:
                         i += 1

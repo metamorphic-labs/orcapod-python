@@ -18,7 +18,7 @@ This module holds every rule that reads them:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, TypeAlias, TypeVar
 
 from orcapod.types import CacheMode, Condition
 
@@ -28,6 +28,9 @@ if TYPE_CHECKING:
     from orcapod.core.sources.base import RootSource
     from orcapod.pipeline.dag import OrcaDAG
     from orcapod.protocols.core_protocols import StreamProtocol
+
+
+_StreamT = TypeVar("_StreamT", bound="StreamProtocol")
 
 
 Restriction: TypeAlias = tuple[Condition, int | None]
@@ -468,7 +471,7 @@ def restrictions_in_force(
     return found
 
 
-def warn_restricted_aggregation(dag: OrcaDAG[StreamProtocol]) -> None:
+def warn_restricted_aggregation(dag: OrcaDAG[_StreamT]) -> None:
     """Warn once when a restricted source feeds a ``GroupBy``, ``Batch`` or ``MergeJoin``.
 
     Called by ``job.run()`` and ``run_async()`` before the run (ITL-1218). The
@@ -502,7 +505,7 @@ def warn_restricted_aggregation(dag: OrcaDAG[StreamProtocol]) -> None:
     if not pairs:
         return
     # A source is named by its assigned label; its id is then given once, at the end.
-    shown = node_display_names(position)
+    shown = node_display_names(dag.nodes())
     texts = {slot: shown[slot][0] for slot, _, _ in pairs if slot in shown}
     legend = "".join(
         f" {text!r} is {shown[slot][1]}." for slot, text in sorted(texts.items())

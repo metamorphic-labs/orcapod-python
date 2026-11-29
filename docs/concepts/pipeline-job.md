@@ -90,6 +90,8 @@ node:
 | Function pod | The `label=` passed when it was applied; otherwise the function's name |
 | Operator | The operator's class name (`Join`, `GroupBy`), numbered when there are several (`SelectDataColumns_1`) |
 
+Steps with the same automatic name are numbered in `node_hash()` order.
+
 ```python
 print(sorted(job.nodes_by_label))
 # ['bmi', 'mice']
