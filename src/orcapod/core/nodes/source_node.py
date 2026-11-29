@@ -1408,7 +1408,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         )
 
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_hash(self).to_string()
         if observer is not None:
             observer.on_node_start(node_label, node_hash)
         # The table and keys of this node's rows, when F of the table is provably the
@@ -1448,8 +1448,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             UnboundSourceError: When no concrete data is available.
         """
         node_label = self.label
-        node_hash = self.content_hash().to_string()
         try:
+            node_hash = graph_hash(self).to_string()
             if observer is not None:
                 observer.on_node_start(node_label, node_hash)
             async for tag, data in self.async_iter_data():
