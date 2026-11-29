@@ -21,7 +21,7 @@ import dataclasses
 import sys
 import logging
 from abc import abstractmethod
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -128,6 +128,7 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
 
 
 if TYPE_CHECKING:
+    from orcapod.protocols.node_protocols import OperatorNodeProtocol
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 
@@ -200,6 +201,31 @@ def job_input_stream(
 ) -> StreamProtocol | None:
     """Return the upstream description carried by an operator job's input tap."""
     return reader.stream if type(reader) is _InputTap else None
+
+
+def ordered_operator_inputs(
+    node: OperatorNodeProtocol, predecessors: Iterable[Any]
+) -> list[Any]:
+    """Order graph predecessors by operand position, retaining repeats for Join."""
+    from orcapod.core.operators.join import Join
+
+    upstreams = node.upstreams
+    if not isinstance(getattr(node, "producer", None), Join):
+        positions = {id(upstream): i for i, upstream in enumerate(upstreams)}
+        return sorted(
+            predecessors, key=lambda predecessor: positions.get(id(predecessor), 0)
+        )
+
+    occurrences: dict[int, list[int]] = {}
+    for index, upstream in enumerate(upstreams):
+        occurrences.setdefault(id(upstream), []).append(index)
+    ranked = [
+        (index, predecessor)
+        for predecessor in predecessors
+        for index in occurrences.get(id(predecessor), [0])
+    ]
+    ranked.sort(key=lambda pair: pair[0])
+    return [predecessor for _, predecessor in ranked]
 
 
 # ---------------------------------------------------------------------------

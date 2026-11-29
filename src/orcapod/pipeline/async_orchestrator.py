@@ -24,7 +24,6 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     TypeIdentityError,
 )
-from orcapod.pipeline.dag import ordered_operator_inputs
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
 from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
@@ -210,6 +209,7 @@ class AsyncPipelineOrchestrator:
         held_rows: Mapping[Any, list[tuple[TagProtocol, DataProtocol]]] | None = None,
     ) -> OrchestratorResult:
         """Core async logic: wire channels, launch tasks, collect results."""
+        from orcapod.core.nodes.operator_node import ordered_operator_inputs
         from orcapod.core.operators.static_output_pod import (
             rows_on_read,
         )
@@ -235,7 +235,7 @@ class AsyncPipelineOrchestrator:
             for node, predecessors in in_edges.items():
                 if is_operator_node(node):
                     predecessors = in_edges[node] = ordered_operator_inputs(
-                        node.upstreams, predecessors
+                        node, predecessors
                     )
                 for position, upstream in enumerate(predecessors):
                     out_edges[upstream].append((node, position))

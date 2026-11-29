@@ -11,7 +11,6 @@ import uuid
 from typing import TYPE_CHECKING, Any, Literal
 
 from orcapod.errors import OrcapodDatabaseError, TypeIdentityError
-from orcapod.pipeline.dag import ordered_operator_inputs
 from orcapod.pipeline.result import OrchestratorResult
 from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
@@ -194,9 +193,10 @@ class SyncPipelineOrchestrator:
         outputs: dict[Any, StreamProtocol],
     ) -> list[StreamProtocol]:
         """The output streams of an operator node's predecessors, in ``node.upstreams`` order."""
+        from orcapod.core.nodes.operator_node import ordered_operator_inputs
         from orcapod.core.operators.static_output_pod import at_edge
 
-        predecessors = ordered_operator_inputs(node.upstreams, graph.predecessors(node))
+        predecessors = ordered_operator_inputs(node, graph.predecessors(node))
         return [at_edge(outputs[p]) for p in predecessors]
 
     @staticmethod

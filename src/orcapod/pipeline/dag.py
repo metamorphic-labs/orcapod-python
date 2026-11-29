@@ -55,22 +55,6 @@ NodeT = TypeVar("NodeT", bound=Hashable)
 ComparableNodeT = TypeVar("ComparableNodeT", bound=Comparable)
 
 
-def ordered_operator_inputs(
-    upstreams: tuple[Any, ...], predecessors: Iterable[NodeT]
-) -> list[NodeT]:
-    """Expand each graph edge at every position where the operator uses it."""
-    positions: dict[int, list[int]] = {}
-    for index, upstream in enumerate(upstreams):
-        positions.setdefault(id(upstream), []).append(index)
-    ranked = [
-        (index, predecessor)
-        for predecessor in predecessors
-        for index in positions.get(id(predecessor), [0])
-    ]
-    ranked.sort(key=lambda pair: pair[0])
-    return [predecessor for _, predecessor in ranked]
-
-
 @runtime_checkable
 class GraphProtocol(Protocol[NodeT]):
     """Structural protocol for DAG backend implementations.
