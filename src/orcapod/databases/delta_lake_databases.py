@@ -1820,11 +1820,19 @@ class _CommittedSnapshot:
     dataset_filesystem: "pa_fs.FileSystem | None" = None
 
 
-# Option keys that carry credentials or point to credential material.
+# Credential keys and their exact aliases. Native spellings come from object_store
+# 0.13.2's aws/azure/gcp builder FromStr tables and deltalake 1.6.6's AWS option
+# constants and UnityCatalogConfigKey parser. For OpenDAL, deltalake's
+# crates/opendal/src/config.rs strips "opendal." and forwards the remainder to the
+# services enabled in python/Cargo.toml. Their OpenDAL 0.56.0 config.rs fields and
+# serde aliases supply the prefixed spellings below. Keep the existing AWS web
+# identity file locators and identifiers such as role ARNs and GCS metadata
+# service-account names. The Python wheel exposes no option-key catalog.
 _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
     {
         "access_key",
         "access_key_id",
+        "access_token",
         "account_key",
         "application_credentials",
         "aws_access_key_id",
@@ -1851,6 +1859,10 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
         "certificate_password",
         "client_secret",
         "container_authorization_token_file",
+        "databricks_access_token",
+        "databricks_client_secret",
+        "databricks_federated_token_file",
+        "databricks_token",
         "external_id",
         "fabric_session_token",
         "federated_token_file",
@@ -1860,6 +1872,51 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
         "google_service_account_key",
         "google_service_account_path",
         "master_key",
+        "opendal.access_key",
+        "opendal.access_key_id",
+        "opendal.access_key_secret",
+        "opendal.account_key",
+        "opendal.application_key",
+        "opendal.application_key_id",
+        "opendal.aws_access_key_id",
+        "opendal.aws_secret_access_key",
+        "opendal.aws_session_token",
+        "opendal.aws_sse_customer_key_base64",
+        "opendal.aws_token",
+        "opendal.azure_storage_access_key",
+        "opendal.azure_storage_account_key",
+        "opendal.azure_storage_master_key",
+        "opendal.azure_storage_sas_key",
+        "opendal.azure_storage_sas_token",
+        "opendal.client_secret",
+        "opendal.credential",
+        "opendal.credential_path",
+        "opendal.delegation",
+        "opendal.encryption_key",
+        "opendal.external_id",
+        "opendal.google_application_credentials",
+        "opendal.google_service_account_key",
+        "opendal.key",
+        "opendal.master_key",
+        "opendal.oidc_token_file",
+        "opendal.password",
+        "opendal.sas_key",
+        "opendal.sas_token",
+        "opendal.secret_access_key",
+        "opendal.secret_id",
+        "opendal.secret_key",
+        "opendal.security_token",
+        "opendal.server_side_encryption_customer_key",
+        "opendal.service_account_key",
+        "opendal.session_token",
+        "opendal.temp_url_key",
+        "opendal.token",
+        "opendal.tos_access_key_id",
+        "opendal.tos_secret_access_key",
+        "opendal.tos_security_token",
+        "opendal.volcengine_access_key_id",
+        "opendal.volcengine_secret_access_key",
+        "opendal.volcengine_session_token",
         "sas_key",
         "sas_token",
         "secret_access_key",
@@ -1869,6 +1926,9 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
         "session_token",
         "sse_customer_key_base64",
         "token",
+        "unity_access_token",
+        "unity_client_secret",
+        "unity_federated_token_file",
     }
 )
 

@@ -26,9 +26,6 @@ from orcapod.databases import (
     DeltaTableDatabase,
     PostgreSQLConnector,
 )
-from orcapod.databases.delta_lake_databases import (
-    _CREDENTIAL_STORAGE_OPTION_KEYS,
-)
 from orcapod.databases.storage_utils import parse_base_path
 from orcapod.errors import InconsistentSourceError
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
@@ -291,18 +288,90 @@ def test_delta_azure_round_trip_uses_environment_access_key(
 @pytest.mark.parametrize(
     "uri", ["s3://fixtures/data", "az://fixtures/data", "gs://fixtures/data"]
 )
-def test_delta_omits_every_listed_credential_option(
+def test_delta_omits_credential_options_from_upstream_parsers(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, uri: str, reverse: bool
 ) -> None:
+    # The deltalake 1.6.6 wheel has no Python API listing backend option names.
+    # Pin the expected keys independently of Orcapod's filter. Recheck the
+    # FromStr parsers in object_store 0.13.2 (aws/azure/gcp src/*/builder.rs)
+    # and delta-rs (crates/catalog-unity/src/lib.rs) on dependency upgrades.
+    native_keys = """
+        access_key_id aws_access_key_id secret_access_key aws_secret_access_key
+        token session_token aws_token aws_session_token
+        aws_container_authorization_token_file container_authorization_token_file
+        sse_customer_key_base64 aws_sse_customer_key_base64
+        access_key account_key master_key azure_storage_access_key
+        azure_storage_account_key azure_storage_master_key
+        sas_key sas_token azure_storage_sas_key azure_storage_sas_token
+        bearer_token azure_storage_token
+        client_secret azure_client_secret azure_storage_client_secret
+        federated_token_file azure_federated_token_file
+        fabric_session_token azure_fabric_session_token
+        service_account service_account_path google_service_account
+        google_service_account_path service_account_key google_service_account_key
+        application_credentials google_application_credentials
+        access_token unity_access_token databricks_access_token databricks_token
+        unity_client_secret databricks_client_secret
+        unity_federated_token_file databricks_federated_token_file
+    """.split()
+    retained_omissions = """
+        aws_access_key_id_dynamodb aws_secret_access_key_dynamodb
+        aws_session_token_dynamodb aws_external_id external_id
+        certificate_password google_bearer_token
+    """.split()
+    # delta-rs python/Cargo.toml selects these OpenDAL 0.56.0 services.
+    # Each opendal-service-<service>/src/config.rs declares fields and aliases.
+    opendal_keys = {
+        "s3": """
+            access_key_id aws_access_key_id secret_access_key aws_secret_access_key
+            session_token aws_session_token aws_token token external_id
+            server_side_encryption_customer_key aws_sse_customer_key_base64
+        """,
+        "azblob": """
+            account_key access_key master_key azure_storage_account_key
+            azure_storage_access_key azure_storage_master_key encryption_key
+            sas_token sas_key azure_storage_sas_key azure_storage_sas_token
+        """,
+        "azdls": "account_key client_secret sas_token",
+        "gcs": """
+            credential google_service_account_key service_account_key
+            credential_path google_application_credentials token
+        """,
+        "oss": "access_key_id access_key_secret security_token oidc_token_file",
+        "obs": "access_key_id secret_access_key",
+        "cos": "secret_id secret_key",
+        "tos": """
+            access_key_id tos_access_key_id volcengine_access_key_id
+            secret_access_key tos_secret_access_key volcengine_secret_access_key
+            security_token tos_security_token volcengine_session_token
+        """,
+        "b2": "application_key_id application_key",
+        "swift": "token temp_url_key",
+        "webhdfs": "delegation",
+        "webdav": "password token",
+        "ftp": "password",
+        "sftp": "key",
+        "hf": "token",
+    }
+    expected_keys = set(native_keys + retained_omissions)
+    expected_keys.update(
+        f"opendal.{key}" for keys in opendal_keys.values() for key in keys.split()
+    )
     caplog.set_level(logging.DEBUG, logger="orcapod")
     private = {
         (key.upper() if index % 2 else key.title()): f"{SECRET}-{index}"
-        for index, key in enumerate(sorted(_CREDENTIAL_STORAGE_OPTION_KEYS))
+        for index, key in enumerate(sorted(expected_keys))
     }
     public = {
         "unknown_option": "  literal value  ",
         "user_agent": "fixture-loader/1.0 (+https://example.test/project?sig=example)",
         "region": "",
+        "opendal.endpoint": "https://example.test/one?sig=example",
+        "opendal.region": "  literal region  ",
+        "opendal.role_arn": "arn:aws:iam::123456789012:role/fixture",
+        "opendal.service_account": "fixture@example.test",
+        "opendal.server_side_encryption_aws_kms_key_id": "alias/test-key",
+        "opendal.unknown_token_option": "literal value",
     }
     options = public | private
     if reverse:

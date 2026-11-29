@@ -65,6 +65,51 @@ def test_saved_job_reopens_s3_tables_with_environment_credentials(
     assert loaded.to_config()["storage_options"] == options
 
 
+def test_saved_job_omits_opendal_s3_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    s3_base_uri: str,
+    s3_storage_options: dict[str, str],
+) -> None:
+    """Write through OpenDAL and reopen the job with its configured database."""
+    monkeypatch.chdir(tmp_path)
+    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    public_options = {
+        "opendal.bucket": s3_base_uri.split("/")[2],
+        "opendal.endpoint": s3_storage_options["AWS_ENDPOINT_URL"],
+        "opendal.region": s3_storage_options["AWS_REGION"],
+    }
+    credentials = {
+        "opendal.access_key_id": s3_storage_options["AWS_ACCESS_KEY_ID"],
+        "opendal.secret_access_key": s3_storage_options["AWS_SECRET_ACCESS_KEY"],
+    }
+    database = DeltaTableDatabase(
+        f"opendal+{s3_base_uri}", storage_options=public_options | credentials
+    )
+    data = pa.table({"x": [1]})
+    database.add_record(("table",), b"id", data, flush=True)
+    path = tmp_path / "job.json"
+    with PipelineJob(database=database) as job:
+        source = ArrowTableSource(
+            pa.table({"t": [1], "x": [1]}),
+            source_id="data",
+            tag_columns="t",
+            tag_only_columns=True,
+        )
+        _ = source.select_data_columns("x", label="selected")
+    job.save(path)
+
+    assert json.loads(path.read_text())["bindings"]["database"]["storage_options"] == (
+        public_options
+    )
+    loaded = PipelineJob.load(path, database=database).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    rows = loaded.get_record_by_id(("table",), b"id")
+    assert rows is not None
+    assert rows.select(["x"]) == data
+
+
 # ---------------------------------------------------------------------------
 # Core S3 operations
 # ---------------------------------------------------------------------------
