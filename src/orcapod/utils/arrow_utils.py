@@ -8,6 +8,7 @@ from typing import Any, TYPE_CHECKING, cast
 
 import pyarrow as pa
 
+from orcapod.errors import InputValidationError
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, SourceInfoValue
 
@@ -1805,6 +1806,24 @@ def tied_system_tag_columns(
         ]
 
 
+class TiedSystemTagTypeError(InputValidationError):
+    """A tied Join's positional system tag has incompatible Arrow declarations."""
+
+
+def require_tied_system_tag_type(
+    name: str, left: pa.DataType, right: pa.DataType
+) -> pa.DataType:
+    """Return the common type or refuse a column whose type could follow row order."""
+    kind = normalize_to_large_types(left)
+    if kind != normalize_to_large_types(right):
+        first, second = sorted((describe_arrow_type(left), describe_arrow_type(right)))
+        raise TiedSystemTagTypeError(
+            f"Tied Join system tag {name!r} has incompatible Arrow types "
+            f"{first} and {second}."
+        )
+    return kind
+
+
 def sort_system_tag_values(
     table: "pa.Table", suffixes: Collection[str] = ()
 ) -> "pa.Table":
@@ -1853,10 +1872,8 @@ def sort_system_tag_values(
                 if name in table.column_names
             ]
             kind = normalize_to_large_types(present[0].type)
-            if any(normalize_to_large_types(field.type) != kind for field in present):
-                raise ValueError(
-                    f"Tied Join system tag {base!r} has incompatible types."
-                )
+            for field in present[1:]:
+                kind = require_tied_system_tag_type(base, kind, field.type)
             nullable = len(present) != len(bundles) or any(f.nullable for f in present)
             arrays = [
                 table[name].cast(kind).combine_chunks()

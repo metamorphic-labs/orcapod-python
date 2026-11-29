@@ -67,6 +67,7 @@ from orcapod.core.operators.streaming_joins import TRANSPORT_COLUMNS, StreamingJ
 from orcapod.core.row_ids import ENTRY_ID_COL, entry_id
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.streams import ArrowTableStream
+from orcapod import PipelineJob
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
@@ -3206,3 +3207,129 @@ def test_tag_order_changes_no_token_of_a_row(operator: str, layout: str) -> None
             )
         )
     assert seen[0] == seen[1]
+
+
+def _revision_type_stream(
+    source: str, revision: pa.Array[Any], *, distinct: bool = False, match: bool = True
+) -> ArrowTableStream:
+    """A raw stream with two data-tags and a custom system-tag declaration."""
+    columns = {
+        "k": pa.array([1, 2] if match else [5, 6]),
+        "l": pa.array([3, 4]),
+        "_tag_source_id": pa.array([source, source], pa.large_string()),
+        "_tag_record_id": pa.array(["r1", "r2"], pa.large_string()),
+        "_tag_revision": revision,
+    }
+    tags = ["k", "l"]
+    if distinct:
+        columns["extra"] = pa.array([9, 10])
+        tags.append("extra")
+    table = pa.Table.from_arrays(
+        list(columns.values()),
+        schema=pa.schema(
+            pa.field(name, col.type, False) for name, col in columns.items()
+        ),
+    )
+    return ArrowTableStream(table, tag_columns=tags, data_tags=["k", "l"])
+
+
+@pytest.mark.parametrize("mode", ["graph", "schema", "table", "rows", "batches"])
+@pytest.mark.parametrize("arity", [2, 3])
+@pytest.mark.parametrize("match", [True, False])
+def test_tied_join_refuses_disagreeing_custom_system_tag_types(
+    mode: str, arity: int, match: bool
+) -> None:
+    """Shared custom tags need one Arrow declaration, even without matching rows."""
+    left = _revision_type_stream("a", pa.array(["v", "v"], pa.large_string()))
+    right = _revision_type_stream("b", pa.array([7, 7], pa.int64()), match=match)
+    inputs = (left, right)
+    if arity == 3:
+        inputs += (_revision_type_stream("c", pa.array(["w", "w"], pa.large_string())),)
+    assert len({operand.pipeline_hash() for operand in inputs}) == 1
+    for order in (inputs, inputs[::-1]):
+        join = Join()
+        with pytest.raises(InputValidationError, match="_tag_revision") as error:
+            if mode == "graph":
+                with PipelineJob(
+                    name="mixed_revision", database=InMemoryArrowDatabase()
+                ):
+                    _ = join(*order, label="joined")
+            elif mode == "schema":
+                _ = join.output_schema(*order, columns={"system_tags": True})
+            elif mode == "table":
+                _ = join.static_process(*order).as_table()
+            elif mode == "rows":
+                _ = async_rows(join, *order)
+            else:
+                _ = StreamingJoin(join, order)
+        assert "large_string" in str(error.value)
+        assert "int64" in str(error.value)
+
+
+def test_non_tied_join_keeps_differently_typed_custom_system_tags() -> None:
+    """Independent positions retain each source's value and Arrow type."""
+    left = _revision_type_stream("a", pa.array(["v", "v"], pa.large_string()))
+    right = _revision_type_stream("b", pa.array([7, 7], pa.int64()), distinct=True)
+    assert left.pipeline_hash() != right.pipeline_hash()
+    for inputs in ((left, right), (right, left)):
+        join = Join()
+        result = join(*inputs)
+        table = result.as_table(columns={"system_tags": True})
+        fields = [
+            field for field in table.schema if field.name.startswith("_tag_revision::")
+        ]
+        assert {field.type: table[field.name].to_pylist() for field in fields} == {
+            pa.large_string(): ["v", "v"],
+            pa.int64(): [7, 7],
+        }
+        assert_equivalent(list(result.iter_data()), async_rows(join, *inputs))
+        kernel = StreamingJoin(join, inputs)
+        emitted = [
+            result_batch
+            for index, operand in enumerate(inputs)
+            for batch in operand.as_table(columns=TRANSPORT_COLUMNS).to_batches()
+            for result_batch in kernel.push(index, batch)
+        ]
+        emitted.extend(
+            batch for index in range(len(inputs)) for batch in kernel.close(index)
+        )
+        batched = pa.Table.from_batches(emitted).select(table.column_names)
+        assert batched.sort_by("k").equals(table.sort_by("k"))
+
+
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse_inner", [False, True])
+@pytest.mark.parametrize("reverse_outer", [False, True])
+def test_tied_join_diamond_keeps_branch_provenance(
+    mode: str, reverse_inner: bool, reverse_outer: bool
+) -> None:
+    """Each position receives the source IDs of one intact branch on every path."""
+    from tests.test_hashing.golden.cases import tied_join_sources
+
+    shared, a, b, c, z = tied_join_sources()
+    left = (shared, a, z)
+    right = (shared, b, c)
+    if reverse_inner:
+        left, right = left[::-1], right[::-1]
+    inputs = (Join()(*left), Join()(*right))
+    assert inputs[0].pipeline_hash() == inputs[1].pipeline_hash()
+    assert inputs[0].content_hash() != inputs[1].content_hash()
+    if reverse_outer:
+        inputs = inputs[::-1]
+
+    table, rows = _tied_join_outputs(mode, Join(), inputs)
+    for position, bundle in enumerate((("0", "a", "z"), ("0", "b", "c"))):
+        names = sorted(
+            name
+            for name in table.column_names
+            if name.startswith("_tag_source_id") and name.endswith(f":{position}")
+        )
+        expected = tuple(f"arrow_table_v1:{source}" for source in bundle)
+        assert tuple(table[name][0].as_py() for name in names) == expected
+        assert tuple(table[name][1].as_py() for name in names) == expected
+
+    hasher = get_default_arrow_hasher()
+    assert sorted(entry_id(hasher, tag, data).to_string() for tag, data in rows) == [
+        "arrow_v1:0000028a9b6e40369d0350a8b84ec071cd267d2ea581c8055bfa1e0ed55bc914af175d",
+        "arrow_v1:000002b6ad095086966d207ea3cef12b1a3cf55f699ab2ad59a19a5d3f2c2bf8bd3019",
+    ]

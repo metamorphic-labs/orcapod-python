@@ -419,6 +419,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | the `_content_hash` column | `core/streams/arrow_table_stream.py:ArrowTableStream._assemble_table.<locals>.hashes`, `core/function_pod.py:FunctionPodStream.as_table.<locals>.all_content_hashes`, `core/function_pod.py:FunctionPodStream.head.<locals>.shown_content_hashes`, `core/function_pod.py:FunctionPodStream.head.<locals>.<lambda>`, `core/nodes/function_node.py:FunctionNodeBase.as_table.<locals>.all_content_hashes`, `core/nodes/function_node.py:FunctionNodeBase._head_of_pairs.<locals>.<lambda>`, `side_effects.py:_table_of_rows` |
 | `__pf_var_function_signature_hash`, `__pf_var_function_content_hash` | `core/data_function.py:function_signature_hash`, `core/data_function.py:function_content_hash`, `core/data_function.py:PythonDataFunction.__init__` |
 | saved pipeline and job files | `pipeline/graph.py:Pipeline.save`, `pipeline/job.py:PipelineJob.save`, `pipeline/job.py:PipelineJob.as_pipeline`, `core/sources/base.py:RootSource._identity_config` |
+| capture registry keys, serialized as graph vertices | `pipeline/pod_invocation.py:PodInvocation.capture_keys`, `pipeline/pod_invocation.py:PodInvocation.capture_keys.<locals>.<genexpr>`, `pipeline/pod_invocation.py:PodInvocation.capture_keys.<locals>.stream_key`, `pipeline/pod_invocation.py:PodInvocation.capture_keys.<locals>.invocation_key`, `pipeline/pod_invocation.py:PodInvocation.capture_keys.<locals>.invocation_key.<locals>.resolve` |
 | cached file hashes (in-memory writes compare validated hashes, SQLite and PostgreSQL read and write `b"sha256:" + digest`) | `hashing/hash_cachers.py:InMemoryHashCacher.put`, `hashing/hash_cachers.py:SqliteHashCacher.get`, `hashing/hash_cachers.py:SqliteHashCacher.put`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.get`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.put`, `hashing/file_hashers.py:parse_stored_file_hash`, `hashing/file_hashers.py:serialize_storable_file_hash` |
 | `InvocationContext.invocation_hash` (`<label>:<hex>::<label>:<hex>`; its redesign is a side-effect follow-up) | `invocation.py:_serialize_component` |
 
@@ -451,7 +452,7 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 |---|---|
 | observer events (`node_hash`) | `core/nodes/function_node.py:FunctionJobNode.execute`, `core/nodes/function_node.py:FunctionJobNode.async_execute`, `core/nodes/function_node.py:FunctionJobNode._execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_cache_only`, `core/nodes/operator_node.py:OperatorJobNode.execute`, `core/nodes/operator_node.py:OperatorJobNode.async_execute`, `core/nodes/source_node.py:SourceNodeBase.execute`, `core/nodes/source_node.py:SourceNodeBase.async_execute` |
 | hooks (`pod_hash`) | `core/function_pod.py:_FunctionPodBase._build_post_run_payload` |
-| in-memory graph keys and sort keys | `pipeline/base.py:AbstractPipelineBase.compile`, `pipeline/base.py:AbstractPipelineBase.compile.<locals>.<lambda>`, `pipeline/base.py:AbstractPipelineBase._validate_invocation`, `pipeline/base.py:AbstractPipelineBase._validate_invocation.<locals>.<genexpr>`, `pipeline/base.py:AbstractPipelineBase.to_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations.<locals>.<genexpr>`, `pipeline/job.py:PipelineJob.compile`, `pipeline/restrictions.py:sources_read` (the source identity a restriction is kept under, ITL-1218) |
+| in-memory graph keys and sort keys | `pipeline/base.py:AbstractPipelineBase.compile`, `pipeline/base.py:AbstractPipelineBase.compile.<locals>.<lambda>`, `pipeline/base.py:AbstractPipelineBase.to_invocations`, `pipeline/job.py:PipelineJob.compile`, `pipeline/restrictions.py:sources_read` (the source identity a restriction is kept under, ITL-1218) |
 | in-memory source registration keys | `pipeline/source_consistency.py:require_consistent_sources` |
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |
@@ -751,7 +752,8 @@ by source and record IDs. Other system tags break ID ties in field-name order. A
 tags move together, including tags that carry inner provenance paths. A missing field
 contributes a null value. Each position declares the union of the fields it can receive,
 with nullable declarations for fields that can be absent or null and no top-level metadata
-on moved fields. Tables, row channels and record batches share this rule.
+on moved fields. A custom field shared by tied inputs must have one Arrow type after layout
+normalization. Tables, row channels and record batches share this rule.
 
 **`MergeJoin` is ordered** (developer decision, November 19, 2026, ITL-1281). Its identity
 holds its inputs as a tuple, in argument order. So `MergeJoin()(a, b)` and `MergeJoin()(b, a)`
@@ -1224,10 +1226,9 @@ and `k` such stages stacked carry each one `2 ** k` times (ITL-1114). The table 
 `head()` and the notebook preview of a stream that has not run are built from carries the system
 tag columns too, so those calls are as wide as the joins make them (ITL-1132).
 
-Join sorts source and record IDs as pairs within each printed provenance path.
-Sync and record-batch tables keep custom system tags in their input positions.
-Standalone row channels sort custom tags on the same path with the ID pair.
-Join rows on these tied paths infer their system-tag fields from values.
+For inputs with the same pipeline hash, each row sorts complete operand bundles by their
+source and record IDs. Custom tags and the inner provenance paths move with their input.
+All three execution paths keep the same declarations for these tied columns.
 
 ---
 

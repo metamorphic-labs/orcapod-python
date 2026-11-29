@@ -1451,3 +1451,46 @@ def test_name_entry_memo_respects_semantic_types_after_rebind(
     )
     assert first != expected
     assert result.name_chain() == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_capture_keeps_distinct_nested_join_arities(reverse: bool) -> None:
+    """The compiled outer Join keeps the two distinct recorded operands."""
+    source = _data_tags("a")
+    job = PipelineJob(name="nested_arities", database=InMemoryArrowDatabase())
+    with job:
+        two = Join()(source, source, label="two")
+        three = Join()(source, source, source, label="three")
+        operands = (three, two) if reverse else (two, three)
+        joined = Join()(*operands, label="joined")
+
+    node = job.nodes["joined"]
+    invocation = next(
+        inv for inv in job._invocation_lut.values() if inv.label == "joined"
+    )
+    assert invocation.pipeline_hash() == joined.pipeline_hash() == node.pipeline_hash()
+    assert tuple(upstream.label for upstream in node.upstreams) == tuple(
+        operand.label for operand in operands
+    )
+    assert len(job.nodes["two"].upstreams) == 2
+    assert len(job.nodes["three"].upstreams) == 3
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_capture_keeps_join_argument_multiplicities(reverse: bool) -> None:
+    """Distinct multisets of the same sources remain distinct recorded nodes."""
+    a, b = _data_tags("a"), _data_tags("b")
+    invocations = [("two", (a, b)), ("more_a", (a, a, b)), ("more_b", (a, b, b))]
+    if reverse:
+        invocations.reverse()
+    job = PipelineJob(name="multiplicities", database=InMemoryArrowDatabase())
+    with job:
+        for label, inputs in invocations:
+            _ = Join()(*inputs, label=label)
+        _ = Join()(b, b, a, label="same_as_more_b")
+
+    for label, inputs in invocations:
+        assert [node.content_hash() for node in job.nodes[label].upstreams] == [
+            stream.content_hash() for stream in inputs
+        ]
+    assert "same_as_more_b" not in job.nodes

@@ -1,9 +1,8 @@
 """PodInvocation — minimal recording primitives for pipeline invocations.
 
 These lightweight value objects capture a pod-plus-streams invocation at
-recording time.  Their ``content_hash()`` is structurally identical to the
-corresponding compiled node's ``content_hash()``, which means the same hash
-key can be used in both ``_invocation_lut`` and ``_persistent_node_map``.
+recording time. Their legacy content hash mirrors the compiled node's.
+The capture registry retains argument occurrences independently of that hash.
 """
 
 from __future__ import annotations
@@ -24,6 +23,7 @@ if TYPE_CHECKING:
         ArgumentGroup,
         FunctionPodProtocol,
         OperatorPodProtocol,
+        PodProtocol,
         SideEffectPodProtocol,
         StreamProtocol,
     )
@@ -127,6 +127,61 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
             structural_argument_group(
                 self._input_streams, self._pod.argument_symmetry(self._input_streams)
             ),
+        )
+
+    def capture_keys(self) -> tuple[str, tuple[str, ...]]:
+        """Resolve multiplicity-aware registry keys while storage keeps its old hash."""
+        streams: dict[int, ContentHash] = {}
+        legacy_keys: dict[int, ContentHash] = {}
+
+        def stream_key(stream: StreamProtocol) -> ContentHash:
+            stream_id = id(stream)
+            if stream_id not in streams:
+                legacy_key = legacy_keys[stream_id] = stream.content_hash()
+                pod = stream.producer
+                hasher = (
+                    stream.data_context.semantic_hasher
+                    if isinstance(stream, ContentIdentifiableBase)
+                    else self.data_context.semantic_hasher
+                )
+                streams[stream_id] = (
+                    invocation_key(pod, stream.upstreams, legacy_key, hasher)
+                    if pod is not None and stream.upstreams
+                    else legacy_key
+                )
+            return streams[stream_id]
+
+        def invocation_key(
+            pod: PodProtocol,
+            inputs: tuple[StreamProtocol, ...],
+            legacy_key: ContentHash,
+            hasher: SemanticHasherProtocol,
+        ) -> ContentHash:
+            overrides: dict[int, ContentHash] = {}
+            for stream in inputs:
+                key = stream_key(stream)
+                if key != legacy_keys[id(stream)]:
+                    overrides[id(stream)] = key
+            group = pod.argument_symmetry(inputs)
+            if not overrides and group == content_argument_group(group):
+                return legacy_key
+
+            def resolve(obj: Any) -> ContentHash:
+                key = overrides.get(id(obj))
+                return key if key is not None else obj.content_hash(hasher)
+
+            # The semantic hasher sorts SymmetricGroup members without deduplicating
+            # them. The legacy set encoding stays equivalent when none were lost.
+            return hasher.hash_object((pod, group), resolver=resolve)
+
+        key = invocation_key(
+            self.pod,
+            self.input_streams,
+            self.content_hash(),
+            self.data_context.semantic_hasher,
+        )
+        return key.to_string(), tuple(
+            streams[id(stream)].to_string() for stream in self.input_streams
         )
 
 

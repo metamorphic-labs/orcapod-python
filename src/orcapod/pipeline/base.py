@@ -135,7 +135,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._name: tuple[str, ...] = (name,) if isinstance(name, str) else tuple(name)
 
         # --- Additive recording state (never cleared) -----------------
-        # Maps content-hash-string → PodInvocation for each recorded invocation.
+        # Maps capture key → PodInvocation for each recorded invocation.
         self._invocation_lut: dict[str, PodInvocation] = {}
         # Ordered graph keys chosen at capture, which stay fixed across rebindings.
         self._invocation_input_keys: dict[str, tuple[str, ...]] = {}
@@ -359,7 +359,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Check whether a capture can be recorded and resolve its graph keys.
 
         Non-source nodes in ``_persistent_node_map`` are keyed by the
-        corresponding ``PodInvocation.content_hash()`` string.  For
+        corresponding invocation's capture key. This retains commutative
+        occurrences even when the legacy content hash drops them. For
         ``PipelineJob`` (where ``source_node_class`` is ``SourceJobNode``),
         a bound ``SourceJobNode`` delegates its ``content_hash()`` to the
         underlying concrete source, so invocation and compiled-node hashes
@@ -392,8 +393,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._validate_capture_sources(inputs)
         uses = tuple(self._source_uses(invocation))
         require_live_source_bindings(stream for _, stream in uses)
-        key = invocation.content_hash().to_string()
-        input_keys = tuple(upstream.content_hash().to_string() for upstream in inputs)
+        key, input_keys = invocation.capture_keys()
         # Checked before anything is recorded, so a refused invocation leaves the
         # graph as it was. A restriction does not change a source's identity, so the
         # pipeline keeps one restriction (or none) per source identity, whatever
@@ -869,10 +869,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_consistent_sources(invocation_source_uses(graph.invocations))
         instance._source_streams = dict(graph.source_streams)
         for inv in graph.invocations:
-            key = inv.content_hash().to_string()
-            input_keys = tuple(
-                up.content_hash().to_string() for up in inv.input_streams
-            )
+            key, input_keys = inv.capture_keys()
             instance._remember_invocation(key, inv, input_keys)
             instance._hash_graph.add_node(key)
             for input_key in input_keys:

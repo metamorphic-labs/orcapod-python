@@ -2,6 +2,7 @@ import asyncio
 import functools
 import itertools
 import json
+from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from typing import Any, ClassVar
 
@@ -38,6 +39,7 @@ from orcapod.core.operators.key_nullability import (
 )
 from orcapod.core.datagrams import Tag
 from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.base import shared_zero_row_memo
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
@@ -345,6 +347,10 @@ class Join(NonZeroInputOperator):
         # TODO: add more helpful validation
         try:
             self.output_schema(*streams)
+            if len(streams) > 1:
+                self._predict_system_tag_schema(*streams, ties_only=True)
+        except arrow_utils.TiedSystemTagTypeError:
+            raise
         except Exception as e:
             if isinstance(e, TypeError):
                 explain_nested_join_conflict("Join", *streams)
@@ -565,7 +571,9 @@ class Join(NonZeroInputOperator):
                     + f"second): {exc}"
                 ) from exc
 
-    def _predict_system_tag_schema(self, *streams: StreamProtocol) -> Schema:
+    def _predict_system_tag_schema(
+        self, *streams: StreamProtocol, ties_only: bool = False
+    ) -> Schema:
         """Predict the system tag columns that the join would produce.
 
         Each input stream's existing system tag columns get renamed by
@@ -573,28 +581,51 @@ class Join(NonZeroInputOperator):
         computes those output column names without performing the join.
         """
         hashes = [stream.pipeline_hash() for stream in streams]
+        counts = Counter(hashes)
+        if ties_only and len(hashes) == len(counts):
+            return Schema({})
         suffixes = self._compute_system_tag_suffixes(hashes)
         system_tags: dict[str, DataType] = {}
-        # Stay on the memoized schema walk. Asking upstreams for Arrow schemas
-        # would run their typed zero-row processing again along shared paths.
+        owners: dict[str, int] = {}
         for index in pipeline_order(hashes):
+            if ties_only and counts[hashes[index]] == 1:
+                continue
             tag_schema, _ = streams[index].output_schema(columns={"system_tags": True})
             for name, kind in tag_schema.items():
                 if name.startswith(constants.SYSTEM_TAG_PREFIX):
-                    system_tags[
-                        f"{name}{constants.BLOCK_SEPARATOR}{suffixes[index]}"
-                    ] = kind
+                    renamed = f"{name}{constants.BLOCK_SEPARATOR}{suffixes[index]}"
+                    system_tags[renamed] = kind
+                    owners[renamed] = index
 
+        arrow_schemas: dict[int, pa.Schema] = {}
         for bundles in arrow_utils.tied_system_tag_columns(system_tags, suffixes):
             if not bundles[0]:
                 continue
             kinds: dict[str, DataType] = {}
             for base in bundles[0]:
-                fields = [
-                    system_tags[bundle[base]]
-                    for bundle in bundles
-                    if bundle[base] in system_tags
+                present = [
+                    bundle[base] for bundle in bundles if bundle[base] in system_tags
                 ]
+                root = base.split(constants.BLOCK_SEPARATOR, 1)[0]
+                if len(present) > 1 and root not in (
+                    constants.SYSTEM_TAG_SOURCE_ID_PREFIX,
+                    constants.SYSTEM_TAG_RECORD_ID_PREFIX,
+                ):
+                    # Python schemas can describe different Arrow widths by the same
+                    # Python type. Ask for physical fields only for shared custom tags.
+                    with shared_zero_row_memo():
+                        for name in present:
+                            index = owners[name]
+                            if index not in arrow_schemas:
+                                arrow_schemas[index] = streams[index].arrow_schema()
+                    types = [
+                        arrow_schemas[owners[name]].field(base).type for name in present
+                    ]
+                    for other in types[1:]:
+                        _ = arrow_utils.require_tied_system_tag_type(
+                            base, types[0], other
+                        )
+                fields = [system_tags[name] for name in present]
                 kind = fields[0]
                 for field_type in fields[1:]:
                     kind = kind | field_type
@@ -938,6 +969,14 @@ class Join(NonZeroInputOperator):
 
             suffixes = self._compute_system_tag_suffixes(input_pipeline_hashes)
             await self._streaming_join(inputs, output, suffixes)
+        except BaseExceptionGroup as group:
+            errors, rest = group.split(arrow_utils.TiedSystemTagTypeError)
+            if errors is None or rest is not None:
+                raise
+            error = errors.exceptions[0]
+            while isinstance(error, BaseExceptionGroup):
+                error = error.exceptions[0]
+            raise error from group
         finally:
             await output.close()
 
@@ -974,6 +1013,12 @@ class Join(NonZeroInputOperator):
                 inputs[right_idx],
                 output,
                 merge_fn,
+                check_first_pair=(
+                    self._check_tied_system_tag_types
+                    if pair_suffixes[0].rsplit(":", 1)[0]
+                    == pair_suffixes[1].rsplit(":", 1)[0]
+                    else None
+                ),
             )
             return
 
@@ -1038,12 +1083,15 @@ class Join(NonZeroInputOperator):
 
         def declare(position: int, tag: TagProtocol, data: DataProtocol) -> None:
             for other, (other_tag, other_data) in sorted(first_rows.items()):
+                if digests[position] == digests[other]:
+                    self._check_tied_system_tag_types(tag, other_tag)
                 if other < position:
                     self._check_merged_token_types(other_tag, other_data, tag, data)
                 else:
                     self._check_merged_token_types(tag, data, other_tag, other_data)
             first_rows[position] = (tag, data)
 
+        digests = [suffixes[index].rsplit(":", 1)[0] for index in canon_order]
         async with asyncio.TaskGroup() as tg:
             # Pre-rename system tags for each input so binary joins
             # can pass them through without modification
@@ -1100,6 +1148,8 @@ class Join(NonZeroInputOperator):
             [TagProtocol, DataProtocol, TagProtocol, DataProtocol],
             tuple[TagProtocol, DataProtocol],
         ],
+        *,
+        check_first_pair: Callable[[TagProtocol, TagProtocol], None] | None = None,
     ) -> None:
         """Binary symmetric hash join.
 
@@ -1159,6 +1209,8 @@ class Join(NonZeroInputOperator):
                             continue
                         this_keys = set(tag.keys())
                         other_keys = set(buffers[other][0][0].keys())
+                        if check_first_pair is not None:
+                            check_first_pair(tag, buffers[other][0][0])
                         shared_keys = tuple(sorted(this_keys & other_keys))
                         # Check the key types once, on the first row of each side,
                         # so the error does not depend on whether any values match.
@@ -1377,6 +1429,21 @@ class Join(NonZeroInputOperator):
             if name.startswith(constants.SYSTEM_TAG_PREFIX)
         ]
         return tag.as_table(columns=columns).select(names) if names else None
+
+    @staticmethod
+    def _check_tied_system_tag_types(left: TagProtocol, right: TagProtocol) -> None:
+        """Compare the Arrow declarations on the first row of two tied inputs."""
+        left_fields = Join._system_tag_table(left)
+        right_fields = Join._system_tag_table(right)
+        if left_fields is not None and right_fields is not None:
+            for name in sorted(
+                set(left_fields.column_names) & set(right_fields.column_names)
+            ):
+                _ = arrow_utils.require_tied_system_tag_type(
+                    name,
+                    left_fields.schema.field(name).type,
+                    right_fields.schema.field(name).type,
+                )
 
     @staticmethod
     def _build_tag(

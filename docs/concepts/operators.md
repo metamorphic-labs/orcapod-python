@@ -103,6 +103,12 @@ order, so `Join()(a, b)` and `Join()(b, a)` have the same columns in the same or
 ordered operators such as `SemiJoin` and `MergeJoin` keep operand order; either way, address
 columns by name rather than by position.
 
+When inputs have the same pipeline hash, Join sorts their system-tag bundles by
+source and record IDs and moves each bundle together. Each shared custom system
+tag must have the same Arrow type across those inputs, after normalizing layouts
+such as `string` to `large_string`. Join raises `InputValidationError` if their
+types differ. A tag that some inputs omit becomes nullable at every tied position.
+
 ```python
 from orcapod.sources import DictSource
 from orcapod.operators import Join

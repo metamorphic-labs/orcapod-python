@@ -250,13 +250,13 @@
                 "digest": "bee03a9ad12cd2b8fb44edcf3bd90bb8e3ba69dd506361a4506afbee72d4619d"
             },
             {
-                "date": "2026-11-26",
+                "date": "2026-11-28",
                 "release": null,
                 "added": {
-                    "pipeline-02.json": "fcc0de37838f5d59003c953c5e3650b45495ea2cad13800e68247ebb265a6958"
+                    "pipeline-02.json": "12de92cf9518f0522ecadc737d73221ab5d84c3e98ee5e2f9b5569b121e1be3b"
                 },
                 "previous": "bee03a9ad12cd2b8fb44edcf3bd90bb8e3ba69dd506361a4506afbee72d4619d",
-                "digest": "136ec3c849f14f5560e0cb8d3465410803103acfd1eaa0599a339d888eab8a0a"
+                "digest": "8965afad2982d413971e21e435d295003ddec4d4e29edc4c60d59e0ba1ae7e11"
             }
         ],
         "provisional": {
