@@ -113,9 +113,10 @@ class DataFrameSource(RootSource):
 
         tag_columns = _normalize_column_list(tag_columns)
 
-        require_supported_nullable_types(
-            polars_data_utils.get_system_columns(df).to_arrow().schema
-        )
+        system_schema = polars_data_utils.get_system_columns(df).to_arrow().schema
+        require_supported_nullable_types(system_schema)
+        if input_schema is None:
+            require_live_logical_types(system_schema)
         df = polars_data_utils.drop_system_columns(df)
 
         missing = set(tag_columns) - set(df.columns)
@@ -123,6 +124,8 @@ class DataFrameSource(RootSource):
             raise ValueError(f"TagProtocol column(s) not found in data: {missing}")
 
         arrow_table = df.to_arrow()
+        if input_schema is None:
+            require_live_logical_types(arrow_table.schema, exclude=system_tag_columns)
         if schema is not None:
             require_supported_nullable_types(schema)
             if arrow_input_schema is None:

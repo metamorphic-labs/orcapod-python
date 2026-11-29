@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -19,6 +20,7 @@ import pyarrow.csv as pa_csv
 import pytest
 from arro3.core import Table as ArroTable
 
+import orcapod.sources as public_sources
 from orcapod import PipelineJob, function_pod
 from orcapod.contexts import get_default_context
 from orcapod.contexts.stored import with_data_context
@@ -32,12 +34,14 @@ from orcapod.core.sources import (
     DataFrameSource,
     DBTableSource,
     DeltaTableSource,
+    DerivedSource,
     DictSource,
     ListSource,
     PollingSource,
     PostgreSQLTableSource,
     SpiralDBTableSource,
     SQLiteTableSource,
+    stream_builder,
 )
 from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.core.streams import ArrowTableStream
@@ -50,6 +54,7 @@ from orcapod.errors import InputValidationError
 from orcapod.operators import DropNulls
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+from orcapod.sources import RootSource
 from orcapod.types import CacheMode, ColumnInfo, Cursor, DataValue
 from orcapod.utils.arrow_utils import (
     normalize_extension_columns,
@@ -62,17 +67,17 @@ if TYPE_CHECKING:
     from polars._typing import FrameInitTypes
 
 TAGS = ("g", "k")
-SOURCE_KINDS = (
-    "arrow",
-    "dict",
-    "dataframe",
-    "csv",
-    "delta",
-    "db",
-    "postgres",
-    "spiral",
-    "sqlite",
-)
+SOURCE_KINDS = {
+    "arrow": ArrowTableSource,
+    "dict": DictSource,
+    "dataframe": DataFrameSource,
+    "csv": CSVSource,
+    "delta": DeltaTableSource,
+    "db": DBTableSource,
+    "postgres": PostgreSQLTableSource,
+    "spiral": SpiralDBTableSource,
+    "sqlite": SQLiteTableSource,
+}
 
 
 class _SourceOptions(TypedDict):
@@ -201,6 +206,53 @@ def _table(field: pa.Field[Any], values: list[Any]) -> pa.Table:
         ],
         schema=schema,
     )
+
+
+def test_exported_sources_reach_stored_form_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the validation walker through each public external source."""
+    checked: set[str] = set()
+    walk = stream_builder._stored_logical_fields  # pyright: ignore[reportPrivateUsage]
+
+    def record(field: pa.Field[Any]) -> Iterator[tuple[str, str]]:
+        checked.add(field.name)
+        yield from walk(field)
+
+    monkeypatch.setattr(stream_builder, "_stored_logical_fields", record)
+    # These have no external Arrow intake. They delegate to a bound source or
+    # decode Orcapod's own records (covered by the stored-record round-trip test).
+    internal_sources = {RootSource, CachedSource, DerivedSource, SourceProxy}
+    kinds = {source: kind for kind, source in SOURCE_KINDS.items()}
+    for name in public_sources.__all__:
+        source_type: object = getattr(public_sources, name)
+        if not isinstance(source_type, type) or not issubclass(source_type, RootSource):
+            continue
+        if source_type in internal_sources:
+            continue
+        checked.clear()
+        table = pa.table({"k": [1, 2], "g": ["a", "b"], "payload": ["c", "d"]})
+        if source_type is ListSource:
+            source = ListSource("payload", ["c", "d"])
+        elif source_type is PollingSource:
+            source = PollingSource(
+                _Poll(None, pl.DataFrame(table)),
+                ["k"],
+                source_id="poll",
+                record_id_columns="k",
+            )
+            assert source.check_for_new_data()
+        else:
+            assert source_type in kinds, f"Add an intake case for {name}"
+            path = tmp_path / name
+            path.mkdir()
+            with monkeypatch.context() as patches:
+                built = _source(kinds[source_type], table, path, patches)
+                # Sources may defer validation until they start reading rows.
+                _ = built.as_table()
+            source = built
+        assert type(source) is source_type
+        assert "payload" in checked, f"{name} skipped stored-form validation"
 
 
 def _live_paths() -> pa.Table:
@@ -662,7 +714,7 @@ class _Poll:
 
     async def poll(self, cursor: Cursor[int] | None = None) -> bool:
         """There are no rows after the initial fetch."""
-        return False
+        return cursor is None
 
     async def close(self) -> None:
         """There is no connection to close."""
@@ -710,6 +762,54 @@ def test_polling_refuses_stored_logical_types(
         build()
     assert "'path'" in str(error.value) and "'other'" in str(error.value)
     assert "orcapod.path" in str(error.value)
+
+
+@pytest.mark.parametrize("route", ["dataframe", "polling-sync", "polling-async"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_plain_schema_cannot_hide_stored_polars_fields(
+    route: str, reverse: bool
+) -> None:
+    """Validate the data's annotations even when the declaration has none."""
+    extension_name = "test.polars.stored"
+    frame = pl.DataFrame(
+        {"k": [1, 2], "path": ["a", "b"], "other": ["c", "d"]}
+    ).with_columns(
+        pl.col("path", "other").ext.to(pl.Extension(extension_name, pl.String, "{}"))
+    )
+    if reverse:
+        frame = frame.select(frame.columns[::-1])
+    incoming = frame.to_arrow().schema
+    for name in ("path", "other"):
+        field = incoming.field(name)
+        assert field.type == pa.large_string()
+        assert field.metadata == {
+            b"ARROW:extension:name": extension_name.encode(),
+            b"ARROW:extension:metadata": b"{}",
+        }
+    plain_schema = pa.schema([field.remove_metadata() for field in incoming])
+
+    async def read_async(poll: PollingSource[int]) -> None:
+        async with contextlib.aclosing(poll.async_iter_data()) as rows:
+            _ = await anext(rows)
+
+    with pytest.raises(InputValidationError) as error:
+        if route == "dataframe":
+            _ = DataFrameSource(frame, schema=plain_schema, tag_columns=["k"])
+        else:
+            poll = PollingSource(
+                _Poll(plain_schema, frame),
+                ["k"],
+                source_id="poll",
+                record_id_columns="k",
+            )
+            if route == "polling-sync":
+                _ = poll.check_for_new_data()
+            else:
+                asyncio.run(read_async(poll))
+    message = str(error.value)
+    assert "'other'" in message and "'path'" in message
+    assert message.count(extension_name) == 2
+    assert "stored form" in message and "drop the annotation" in message
 
 
 class _UnregisteredExtension(pa.ExtensionType):
