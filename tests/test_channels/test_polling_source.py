@@ -2082,10 +2082,10 @@ def test_cached_polling_source_has_node_hash_without_fetch(
     assert cached.content_hash() == source.content_hash()
 
 
-def test_batch_identities_do_not_fetch_pending_schema(
+def test_batch_name_and_node_identity_do_not_fetch_pending_schema(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A downstream identity cannot infer a schema by polling its input."""
+    """Standalone name and node identity do not fetch a pending schema."""
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.operators import Batch
 
@@ -2106,9 +2106,36 @@ def test_batch_identities_do_not_fetch_pending_schema(
     _ = source.content_hash()
     with monkeypatch.context() as guard:
         guard.setattr(source, "_sync_poll_and_commit", unexpected_fetch)
-        for accessor in (result.node_hash, result.content_hash):
-            with pytest.raises(ValueError, match="undefined.*requires a schema"):
-                _ = accessor()
+        with pytest.raises(ValueError, match="undefined.*requires a schema"):
+            _ = result.node_hash()
     assert list(source)
     assert result.name_chain() == name
     assert result.node_hash() and result.content_hash()
+
+
+@pytest.mark.parametrize("warm_address", [False, True])
+def test_cold_polling_batch_can_compute_content_hash_and_capture(
+    warm_address: bool,
+) -> None:
+    """Live Batch identity can resolve the schema from the first batch."""
+    from orcapod import PipelineJob
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.operators import Batch
+
+    def pending() -> PollingSource[Any]:
+        return PollingSource(
+            FakeDynamicSource(batches=[_batch(1, 10)]),
+            tag_columns="id",
+            source_id="pending",
+            record_id_columns="id",
+        )
+
+    source = pending()
+    if warm_address:
+        source.content_hash()
+    assert Batch(2)(source).content_hash()
+
+    job = PipelineJob(name="cold_batch", database=InMemoryArrowDatabase())
+    with job:
+        Batch(2)(pending(), label="batched")
+    assert tuple(job.nodes) == ("pending", "batched")

@@ -24,7 +24,7 @@ import pyarrow as pa
 from orcapod import contexts
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
-from orcapod.core.base import TraceableBase
+from orcapod.core.base import ContentIdentifiableBase, TraceableBase
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
@@ -777,8 +777,11 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         return IdentityChainsMixin.content_hash(self, hasher)
 
     def _object_hash(self) -> ContentHash:
-        """Keep unbound slots usable in graph sets and dictionaries."""
-        return graph_hash(self)
+        """Preserve the Python key identity shared by a bound slot and its stream."""
+        bound = self._bound_stream()
+        if isinstance(bound, ContentIdentifiableBase):
+            return bound._object_hash()
+        return ContentIdentifiableBase.content_hash(self)
 
     def pipeline_hash(self, hasher=None) -> ContentHash:
         """Return the pipeline hash; a slot rebuilt from a saved job returns the saved one.
@@ -1963,16 +1966,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         )
 
     def identity_structure(self) -> Any:
-        """Delegate to ``bound_source.identity_structure()`` when bound.
-
-        This is the correct extension point: content_hash() flows from
-        identity_structure(), so overriding here avoids bypassing the
-        caching and resolver logic in ContentIdentifiableBase.content_hash().
-
-        Returns:
-            Bound source's identity structure when bound; schema-based
-            identity (inherited from SourceNodeBase) when unbound.
-        """
+        """Use the bound source's equality preimage, or the declaration's if unbound."""
         track_binding_dependency(self)
         source = self._bound_stream()
         if source is not None:

@@ -260,7 +260,6 @@ class OperatorNodeBase(StreamBase):
         from orcapod.pipeline.serialization import LoadStatus
 
         self._load_status: LoadStatus = LoadStatus.FULL
-        self._stored_content_hash: str | None = None
         self._stored_pipeline_hash: str | None = None
         self._stored_schema: dict = {}
         self._stored_node_uri: tuple[str, ...] = ()
@@ -339,13 +338,11 @@ class OperatorNodeBase(StreamBase):
 
         A node of a job loaded from a file that records its run's content hash returns
         that: the rows the run stored carry it, and inputs rebuilt from the file (an
-        in-memory source is not saved) cannot reproduce it (ITL-1043). Otherwise a
-        read-only node returns its descriptor's value, and any other node computes it.
+        in-memory source is not saved) cannot reproduce it (ITL-1043). Nodes without
+        a recorded run hash compute their content hash from the current bindings.
         """
         if self._saved_run_content_hash is not None:
             return ContentHash.from_string(self._saved_run_content_hash)
-        if self._operator is None and self._stored_content_hash is not None:
-            return ContentHash.from_string(self._stored_content_hash)
         return super().content_hash(hasher)
 
     def pipeline_hash(self, hasher=None) -> ContentHash:
@@ -662,6 +659,12 @@ class OperatorNode(OperatorNodeBase):
 
     _saved_identity_inputs: tuple[StreamProtocol, ...] | None = None
 
+    def _object_hash(self) -> ContentHash:
+        """Key a read-only blueprint object by its recorded graph identity."""
+        if self._operator is None:
+            return ContentHash.from_string(self._descriptor["content_hash"])
+        return super()._object_hash()
+
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """Retain a restored blueprint node's inputs for its identity walk."""
         if self._saved_identity_inputs is not None:
@@ -822,7 +825,6 @@ class OperatorNode(OperatorNodeBase):
         # Descriptor metadata for read-only access
         node._descriptor = descriptor
         node._stored_schema = descriptor.get("output_schema", {})
-        node._stored_content_hash = descriptor.get("content_hash")
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_pipeline_path = tuple(descriptor.get("pipeline_path", ()))
         node._stored_node_uri = tuple(descriptor.get("node_uri") or [])
@@ -1216,7 +1218,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # Descriptor metadata for read-only access
         node._descriptor = descriptor
         node._stored_schema = descriptor.get("output_schema", {})
-        node._stored_content_hash = descriptor.get("content_hash")
         node._saved_run_content_hash = job_content_hash
         node._expected_row_count = expected_row_count
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
@@ -1326,17 +1327,6 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
-
-    def _run_content_hash(self) -> ContentHash:
-        """Return the content hash this node's run stores its rows under.
-
-        A node that runs computes it. A loaded node has the one its saved job records
-        (ITL-1043; ``PipelineJob.load`` refuses a file without it): the hash it would
-        recompute from inputs rebuilt from the file is not the run's.
-        """
-        if not self._loaded or self._saved_run_content_hash is None:
-            return self.content_hash()
-        return ContentHash.from_string(self._saved_run_content_hash)
 
     def _expected_row_count_to_save(self, run_finished: bool) -> int | None:
         """Return the count ``PipelineJob.save`` records for this node, if certain.

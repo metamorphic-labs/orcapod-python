@@ -65,8 +65,6 @@ class IdentityChainProtocol(Protocol):
 
         Raises:
             UnboundSourceError: If any contributing source slot is unbound.
-            ValueError: If a commutative group dropped content-equal inputs
-                (ITL-1590), such as a Join given the same stream twice.
         """
         ...
 

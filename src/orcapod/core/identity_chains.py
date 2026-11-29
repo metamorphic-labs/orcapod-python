@@ -32,9 +32,6 @@ CONTENT_HASH_LABEL = "content_hash_v1"
 NODE_HASH_LABEL = "node_hash_v1"
 
 _reading_chains: ContextVar[bool] = ContextVar("reading_identity_chains", default=False)
-_reading_structure: ContextVar[bool] = ContextVar(
-    "reading_identity_structure", default=False
-)
 
 
 @contextmanager
@@ -49,7 +46,7 @@ def _identity_read() -> Iterator[None]:
 
 def refuse_identity_io(reason: str = "this source requires a schema") -> None:
     """Report why an identity read would need rows or a source callback."""
-    if reading_identity_chains() or _reading_structure.get():
+    if reading_identity_chains():
         raise ValueError(f"Pipeline identity is undefined: {reason}.")
 
 
@@ -386,11 +383,7 @@ class IdentityChainsMixin(ABC):
 
     def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
         """Use the legacy structure, evaluated only when a consumer needs it."""
-        token = _reading_structure.set(True)
-        try:
-            return self.pipeline_hash(hasher)
-        finally:
-            _reading_structure.reset(token)
+        return self.pipeline_hash(hasher)
 
     @abstractmethod
     def pipeline_hash(
@@ -564,7 +557,6 @@ class IdentityChainsMixin(ABC):
 
         Raises:
             UnboundSourceError: If any contributing source slot is unbound.
-            ValueError: If a commutative group dropped content-equal inputs.
         """
         with self._identity_lock:
             walk = IdentityWalk(
@@ -580,7 +572,6 @@ class IdentityChainsMixin(ABC):
                     else "an upstream source is unbound"
                 )
                 raise UnboundSourceError(f"Content identity is undefined for {detail}.")
-            _require_complete_symmetry(chains)
             return self._identity_hash(
                 CONTENT_HASH_LABEL, (chains.pipeline_hash(walk.hasher), chains.sources)
             )
@@ -601,7 +592,8 @@ class IdentityChainsMixin(ABC):
         with self._identity_lock:
             walk = IdentityWalk(self._identity_hasher, include_sources=False)
             chains = walk.visit(self)
-            _require_complete_symmetry(chains)
+            if reading_identity_chains():
+                _require_complete_symmetry(chains)
             structure = chains.node_pipeline_hash or chains.pipeline_hash
             return self._identity_hash(
                 NODE_HASH_LABEL, (structure(walk.hasher), chains.names)

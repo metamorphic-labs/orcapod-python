@@ -671,6 +671,13 @@ class FunctionNodeBase(StreamBase):
         deserialized descriptor is returned (empty tuple when absent).
         """
         if self._data_function is None:
+            if (
+                isinstance(self, FunctionJobNode)
+                and self._table_scope == "content_hash"
+            ):
+                return self._stored_pipeline_path + (
+                    f"instance:{self.content_hash().to_hex()}",
+                )
             return self._stored_pipeline_path
         if self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
@@ -1001,6 +1008,12 @@ class FunctionNode(FunctionNodeBase):
 
     _saved_identity_inputs: tuple[StreamProtocol, ...] | None = None
 
+    def _object_hash(self) -> ContentHash:
+        """Key a read-only blueprint object by its recorded graph identity."""
+        if self._function_pod is None:
+            return ContentHash.from_string(self._descriptor["content_hash"])
+        return super()._object_hash()
+
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """Retain a restored blueprint node's input for its identity walk."""
         if self._saved_identity_inputs is not None:
@@ -1142,9 +1155,9 @@ class FunctionNode(FunctionNodeBase):
         node._cached_content_hash_column = None
 
         # Descriptor metadata for read-only access
+        node._stored_content_hash = None
         node._descriptor = descriptor
         node._stored_schema = descriptor.get("output_schema", {})
-        node._stored_content_hash = descriptor.get("content_hash")
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_pipeline_path = tuple(descriptor.get("pipeline_path", ()))
         node._stored_node_uri = tuple(descriptor.get("node_uri") or [])
@@ -1889,14 +1902,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         # FunctionNodeBase descriptor fields (normally set by __init__)
         node._load_status = LoadStatus.UNAVAILABLE
-        # Restore the live content hash from the serialised descriptor so that
-        # ``content_hash()`` on the deserialised node matches the hash that was
-        # computed when the original node ran.
-        node._stored_content_hash = (
-            job_content_hash
-            if job_content_hash is not None
-            else descriptor.get("content_hash")
-        )
+        # A run hash names historical rows. An unbound branch has no run hash.
+        node._stored_content_hash = job_content_hash
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_schema = descriptor.get("output_schema", {})
         node._stored_node_uri = tuple(descriptor.get("node_uri") or ())
@@ -1923,15 +1930,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._stored_pipeline_path = pod_uri + (
             f"schema:{_bare_digest(pipeline_hash_str)}",
         )
-        if raw_table_scope != "pipeline_hash":
-            # Use _stored_content_hash (already set to job_content_hash when
-            # provided, otherwise falls back to the blueprint hash from the
-            # descriptor) so the instance fragment matches the DB path written
-            # during the original run for table_scope="content_hash".
-            content_hash_str = node._stored_content_hash or ""
-            node._stored_pipeline_path += (
-                f"instance:{_bare_digest(content_hash_str)}",
-            )
 
         # FunctionJobNode — stream-level caching state
         node._cached_output_datas = {}

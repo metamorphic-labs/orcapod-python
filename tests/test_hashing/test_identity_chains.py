@@ -887,10 +887,10 @@ def test_nested_symmetry_preserves_order_in_collapsed_pairs(
     assert original.name_chain() == swapped.name_chain()
 
 
-def test_combined_hashes_refuse_collapsed_commutative_groups(
+def test_node_hash_refuses_collapsed_commutative_groups(
     collapsed_nested_pair: tuple[StreamProtocol, StreamProtocol],
 ) -> None:
-    """A collapsed group makes both combined hashes undefined, including downstream."""
+    """Standalone node identity keeps its provisional guard on collapsed input groups."""
     from orcapod.operators import SelectDataColumns
 
     source = _data_tags("reading")
@@ -902,8 +902,7 @@ def test_combined_hashes_refuse_collapsed_commutative_groups(
         for stream in (result, unary, ordered):
             with pytest.raises(ValueError, match="commutative.*ITL-1590"):
                 _ = stream.node_hash()
-            with pytest.raises(ValueError, match="commutative.*ITL-1590"):
-                _ = stream.content_hash()
+            assert stream.content_hash()
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -1516,3 +1515,74 @@ def test_name_entry_memo_respects_semantic_types_after_rebind(
     )
     assert first != expected
     assert result.name_chain() == expected
+
+
+def _join_source() -> DictSource:
+    """Make a source with both tag-only and data-tag columns."""
+    return DictSource(
+        [{"k": 1, "x": 3, "y": 4}, {"k": 2, "x": 5, "y": 6}],
+        tag_columns=["k", "x", "y"],
+        tag_only_columns=["k"],
+        source_id="a",
+    )
+
+
+def test_bound_slot_and_root_share_a_python_key() -> None:
+    """A bound slot compares and hashes like its source, including inside Join."""
+    from orcapod.operators import SelectDataColumns
+
+    source = _join_source()
+    pipeline = Pipeline(name="root_slot")
+    with pipeline:
+        SelectDataColumns(["x"])(SourceNode.from_stream(source, name="r"), label="keep")
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"r": source}
+    )
+    slot = job.nodes["r"]
+    assert source == slot
+    assert hash(source) == hash(slot)
+    assert {source: 1}[slot] == 1
+    # This is the main-branch digest when the frozenset sees one input.
+    assert Join()(source, slot).pipeline_hash().to_hex() == (
+        "e4143f9276aaf4f9f0d207a4abc277b07263e5f6755f5c8f88c5c81a3b9fa518"
+    )
+
+
+def test_repeated_join_input_has_content_identity_and_captures() -> None:
+    """Step 5 keeps repeated-input Join hash and capture available."""
+    source = _join_source()
+    result = Join()(source, source)
+    assert result.content_hash()
+    job = PipelineJob(name="repeat", database=InMemoryArrowDatabase())
+    with job:
+        Join()(source, source, label="result")
+    assert set(job.nodes) == {"a", "result"}
+
+
+def test_loaded_partial_job_refreshes_unrecorded_function_content(
+    tmp_path: Path,
+) -> None:
+    """A branch without a saved run hash needs live bindings for its content hash."""
+    a = _source("a", False)
+    b = _source("b", False, shift=100)
+    pipeline = Pipeline(name="partial")
+    with pipeline:
+        add.pod(SourceNode.from_stream(a, name="present"), label="one")
+        add.pod(SourceNode.from_stream(b, name="absent"), label="two")
+    database = InMemoryArrowDatabase()
+    job = PipelineJob.from_pipeline(pipeline, database=database, sources={"present": a})
+    job.run()
+    path = tmp_path / "partial.json"
+    job.save(path)
+
+    loaded = PipelineJob.load(path, database=database)
+    restored = loaded.nodes["two"]
+    assert loaded.nodes["one"].content_hash() == job.nodes["one"].content_hash()
+    with pytest.raises(UnboundSourceError, match="unbound.*absent"):
+        restored.content_hash()
+    loaded.bind(sources={"absent": b})
+    assert restored.content_hash() == SemanticAwarePythonHasher(
+        hasher_id=CONTENT_HASH_LABEL
+    ).hash_object((restored.pipeline_hash(), restored.source_chain()))
+    job.bind(sources={"absent": b})
+    assert restored.content_hash() == job.nodes["two"].content_hash()

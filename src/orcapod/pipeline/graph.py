@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 import orcapod
 from orcapod.config import config_for_save, validate_descriptor_config
 from orcapod.contexts import resolve_saved_context
-from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes import (
     FunctionNode,
     GraphNode,
@@ -216,7 +215,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             descriptor: dict[str, Any] = {
                 "node_type": node.node_type,
                 "label": node.label,
-                "content_hash": graph_hash(node).to_string(),
+                "content_hash": content_hash_str,
                 "pipeline_hash": node.pipeline_hash().to_string(),
                 # A node's own Arrow types are the saved authority (ITL-640): the
                 # types its rows have, from its typed zero-row table, never types
