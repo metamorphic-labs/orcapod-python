@@ -533,8 +533,7 @@ def _frame_to_ipc_bytes(df: pl.DataFrame) -> bytes:
     Returns:
         The bytes ``df.write_ipc`` writes (Arrow IPC file format) with Polars' default
         compression and compatibility level, both pinned here. ``record_batch_size`` is
-        left at its default without being named: the oldest supported Polars (1.36) has
-        no such parameter.
+        left at its default without being named for compatibility with Polars 1.x.
 
     Raises:
         ValueError: If a column's dtype cannot be stored and hashed exactly (see
@@ -562,14 +561,7 @@ def _ipc_bytes_to_frame(storage_value: Any) -> pl.DataFrame:
     Returns:
         The frame, with the schema it was stored with, in one chunk.
     """
-    return pl.read_ipc(
-        io.BytesIO(bytes(storage_value)),
-        columns=None,
-        n_rows=None,
-        use_pyarrow=False,
-        memory_map=False,
-        rechunk=True,
-    )
+    return pl.read_ipc(io.BytesIO(bytes(storage_value)), use_pyarrow=False).rechunk()
 
 
 class LogicalPolarsDataFrame(IgnoreListLogicalType):

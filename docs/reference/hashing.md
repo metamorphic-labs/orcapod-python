@@ -375,7 +375,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | directory hasher | a directory tree | Merkle tree of SHA-256 entries, `directory_v1`; file leaves taken with their label. The handler verifies custom directory hashes against the library Merkle procedure. | `Directory` value hash | `hashing/directory_hashers.py:BasicDirectoryHasher.hash_directory`, `hashing/directory_hashers.py:_hash_dir`, `hashing/semantic_hashing/builtin_handlers.py:DirectoryHandler.handle`, `hashing/directory_hashers.py:verified_directory_hash`, `hashing/directory_hashers.py:canonical_directory_hash` |
 | array value hash | an array: element digest, then order, byte order, struct layout | SHA-256, `ndarray_v1` (the element digest is a step of the same algorithm) | `numpy.ndarray` value hash | `logical_types/numpy_type.py:array_value_digest`, `logical_types/array_format.py:array_digest_v1` |
 | tensor value hash | element digest, flags, strides, class | SHA-256, `torch_tensor_v1` | `torch.Tensor` value hash | `logical_types/torch_type.py:tensor_digest` |
-| pandas value hash | descriptor, `\0`, `b"arrow_ordered_v1:" + D` | SHA-256, `pandas_dataframe_v1` / `pandas_series_v1` | pandas value hash | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash`, `hashing/labelled_hash.py:labelled_content_hash`, `hashing/semantic_hashing/builtin_handlers.py:PandasDataFrameHandler.digest`, `hashing/semantic_hashing/builtin_handlers.py:PandasSeriesHandler.digest` |
+| pandas value hash | descriptor, `\0`, `b"arrow_ordered_v1:" + D`; inferred struct fields in `object` columns are sorted by name at every depth before computing `D` | SHA-256, `pandas_dataframe_v1` / `pandas_series_v1` | pandas value hash | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash`, `hashing/labelled_hash.py:labelled_content_hash`, `hashing/semantic_hashing/builtin_handlers.py:PandasDataFrameHandler.digest`, `hashing/semantic_hashing/builtin_handlers.py:PandasSeriesHandler.digest` |
 | Polars value hash | descriptor, `\0`, starfix digest called directly (a step of this algorithm) | SHA-256, `polars_dataframe_v1` / `polars_series_v1` | Polars value hash | `logical_types/polars_type.py:_digest`, `logical_types/polars_type.py:_values_digest` |
 | Polars expression hash | the expression's canonical tree | SHA-256 of canonical JSON, `polars_expr_v1` | `PolarsFilter` identity (an operator that is not recommended) | `hashing/semantic_hashing/polars_expr.py:polars_expr_content_hash` |
 | value handlers with an ignore list | wrap the value digests above | the type's label | top level, nested, Arrow cell | `logical_types/ignore_list.py:IgnoreListHandler.handle`, `logical_types/ignore_list.py:IgnoreListHandler.hash_ignoring` |
@@ -2235,7 +2235,8 @@ ContentHash("pandas_dataframe_v1" | "pandas_series_v1",
   renamed by position, `c0 .. cN-1` for the columns in frame order, then `i0 .. iM-1` for
   the index levels in order. A Series is digested as its one-column frame. `D` covers the
   values, the Arrow types, row order, the row count, **column order, index level order and
-  struct field order**.
+  struct field order** in the prepared table. Struct fields inferred from an `object`
+  column are sorted by name at every depth.
 - `descriptor` is canonical JSON (sorted keys, `,` and `:` separators, UTF-8) in a grammar
   Orcapod owns, built from the pandas objects themselves. It carries what the Arrow values
   do not show: `attrs`, typed labels, `columns.names`, the dtype of the column axis, index
@@ -2320,8 +2321,10 @@ level whose values are not strings does not read back as `object`: `[1, 2]` read
 Such a column is described and digested in the form it reads back in, so it hashes like the
 typed column it becomes. An `object` column of lists or dicts stays `object`, but its
 elements can change (a list `[1, None]` reads back `[1.0, nan]`), so the Arrow form of what
-is read back is digested. Any other `object` column that reads back as `object` (strings,
-bytes, decimals, dates) is hashed as it is.
+is read back is digested. The hash sorts inferred struct fields by name at every depth,
+including inside lists, so dictionary insertion order gives the same hash across PyArrow
+versions. Any other `object` column that reads back as `object` (strings, bytes, decimals,
+dates) is hashed as it is.
 
 **The axes are described as storage restores them.** Storage writes the name of an index
 level as text. The index names `1` and `"1"` are therefore one name once read back, and
