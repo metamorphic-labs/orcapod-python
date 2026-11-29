@@ -15,7 +15,8 @@ slot leaves the content hash undefined.
 
 When a job captures a prebuilt stream without a root source name as an implicit input
 slot, the slot name is `<label>:<content hash hex>`, so a rebind of the upgraded job
-needs the new name after the content-hash switch.
+needs the new name after the content-hash switch (ITL-1700 tracks content-independent
+slot names).
 
 Most sources use their schema, `source_id` and key columns in their identity (the
 `record_id_columns` that name its rows, or none when rows are named by position). What the
