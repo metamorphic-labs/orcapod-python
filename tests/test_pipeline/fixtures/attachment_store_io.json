@@ -1,0 +1,796 @@
+{
+  "cases": {
+    "memory": {
+      "delivery": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "duplicate_operator": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "failed_flush": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "failed_flush_then_fresh_receipt": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "forwarding_attachment": [
+        {
+          "rows": {},
+          "statements": {
+            "get_all_records": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "forwarding_load_only": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "forwarding_store": [
+        {
+          "rows": {},
+          "statements": {
+            "get_all_records": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "function": [
+        {
+          "rows": {},
+          "statements": {
+            "get_all_records": 1,
+            "get_records_with_column_value": 4,
+            "get_table_schema": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "load_only": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "pending_replay": [
+        {
+          "rows": {
+            "get_record_by_id": 2
+          },
+          "statements": {
+            "get_record_by_id": 2
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "rebind": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "replay": [
+        {
+          "rows": {
+            "get_record_by_id": 2
+          },
+          "statements": {
+            "get_record_by_id": 2
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "wrappers": [
+        {
+          "rows": {},
+          "statements": {
+            "get_all_records": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ]
+    },
+    "postgres": {
+      "delivery": [
+        {
+          "rows": {
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 2,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name = %s AND paths.entry_kind = %s AND paths.entry_name = ''": 1,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name LIKE %s ESCAPE '!' AND paths.entry_kind = %s AND paths.entry_name = ''": 1
+          },
+          "statements": {
+            "BEGIN": 5,
+            "DEALLOCATE ALL": 1,
+            "ROLLBACK": 5,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 2,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name = %s AND paths.entry_kind = %s AND paths.entry_name = ''": 1,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name LIKE %s ESCAPE '!' AND paths.entry_kind = %s AND paths.entry_name = ''": 1
+          }
+        },
+        {
+          "rows": {
+            "SELECT column_name, data_type, udt_name, is_nullable FROM information_schema.columns WHERE table_schema = COALESCE(%s, current_schema()) AND table_name = %s ORDER BY ordinal_position": 5,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1
+          },
+          "statements": {
+            "BEGIN": 2,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_attached_side_effects__deli_e5841eedf17116508df160ee00b88b05\" ( \"__record_id\" BYTEA PRIMARY KEY, \"entry_id\" BYTEA, \"pipeline_run_id\" TEXT, \"executed_at\" TIMESTAMPTZ, \"__data_context\" TEXT NOT NULL )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO \"schema\".\"o1_attached_side_effects__deli_e5841eedf17116508df160ee00b88b05\" (\"__record_id\", \"entry_id\", \"pipeline_run_id\", \"executed_at\", \"__data_context\") VALUES (%s, %s, %s, %s, %s) ON CONFLICT (\"__record_id\") DO NOTHING": 1,
+            "RELEASE \"_pg3_1\"": 1,
+            "ROLLBACK": 1,
+            "ROLLBACK TO \"_pg3_1\"": 1,
+            "SAVEPOINT \"_pg3_1\"": 1,
+            "SELECT column_name, data_type, udt_name, is_nullable FROM information_schema.columns WHERE table_schema = COALESCE(%s, current_schema()) AND table_name = %s ORDER BY ordinal_position": 1,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1
+          }
+        }
+      ],
+      "duplicate_operator": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 0,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 0
+          },
+          "statements": {
+            "BEGIN": 2,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BYTEA PRIMARY KEY, \"value\" BIGINT )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO \"schema\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (%s, %s) ON CONFLICT (\"__record_id\") DO UPDATE SET \"value\" = EXCLUDED.\"value\"": 1,
+            "INSERT INTO \"schema\".\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (%s, %s, '', %s, %s)": 1,
+            "ROLLBACK": 1,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "failed_flush": [
+        {
+          "rows": {
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 2,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name = %s AND paths.entry_kind = %s AND paths.entry_name = ''": 1,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name LIKE %s ESCAPE '!' AND paths.entry_kind = %s AND paths.entry_name = ''": 1
+          },
+          "statements": {
+            "BEGIN": 5,
+            "DEALLOCATE ALL": 1,
+            "ROLLBACK": 5,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 2,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name = %s AND paths.entry_kind = %s AND paths.entry_name = ''": 1,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name LIKE %s ESCAPE '!' AND paths.entry_kind = %s AND paths.entry_name = ''": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "failed_flush_then_fresh_receipt": [
+        {
+          "rows": {
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 2,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name = %s AND paths.entry_kind = %s AND paths.entry_name = ''": 1,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name LIKE %s ESCAPE '!' AND paths.entry_kind = %s AND paths.entry_name = ''": 1
+          },
+          "statements": {
+            "BEGIN": 5,
+            "ROLLBACK": 5,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 2,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name = %s AND paths.entry_kind = %s AND paths.entry_name = ''": 1,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name LIKE %s ESCAPE '!' AND paths.entry_kind = %s AND paths.entry_name = ''": 1
+          }
+        },
+        {
+          "rows": {
+            "SELECT column_name, data_type, udt_name, is_nullable FROM information_schema.columns WHERE table_schema = COALESCE(%s, current_schema()) AND table_name = %s ORDER BY ordinal_position": 5,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1
+          },
+          "statements": {
+            "BEGIN": 2,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_attached_side_effects__deli_e5841eedf17116508df160ee00b88b05\" ( \"__record_id\" BYTEA PRIMARY KEY, \"entry_id\" BYTEA, \"pipeline_run_id\" TEXT, \"executed_at\" TIMESTAMPTZ, \"__data_context\" TEXT NOT NULL )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO \"schema\".\"o1_attached_side_effects__deli_e5841eedf17116508df160ee00b88b05\" (\"__record_id\", \"entry_id\", \"pipeline_run_id\", \"executed_at\", \"__data_context\") VALUES (%s, %s, %s, %s, %s) ON CONFLICT (\"__record_id\") DO NOTHING": 2,
+            "RELEASE \"_pg3_1\"": 1,
+            "ROLLBACK": 1,
+            "ROLLBACK TO \"_pg3_1\"": 1,
+            "SAVEPOINT \"_pg3_1\"": 1,
+            "SELECT column_name, data_type, udt_name, is_nullable FROM information_schema.columns WHERE table_schema = COALESCE(%s, current_schema()) AND table_name = %s ORDER BY ordinal_position": 1,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1
+          }
+        }
+      ],
+      "forwarding_attachment": [
+        {
+          "rows": {
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 6,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 4
+          },
+          "statements": {
+            "BEGIN": 10,
+            "ROLLBACK": 10,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 6,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 4
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "forwarding_load_only": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "forwarding_store": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 0,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 7,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 4,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 0
+          },
+          "statements": {
+            "BEGIN": 12,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_sibling_side_effects__deliv_502547eb12adf57616baa1aa066d9ee3\" ( \"__record_id\" BYTEA PRIMARY KEY, \"entry_id\" BYTEA, \"pipeline_run_id\" TEXT, \"executed_at\" TIMESTAMPTZ, \"__data_context\" TEXT NOT NULL )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO \"schema\".\"o1_sibling_side_effects__deliv_502547eb12adf57616baa1aa066d9ee3\" (\"__record_id\", \"entry_id\", \"pipeline_run_id\", \"executed_at\", \"__data_context\") VALUES (%s, %s, %s, %s, %s) ON CONFLICT (\"__record_id\") DO NOTHING": 2,
+            "INSERT INTO \"schema\".\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (%s, %s, '', %s, %s)": 1,
+            "ROLLBACK": 11,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 7,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 4,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "function": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 0,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 0
+          },
+          "statements": {
+            "BEGIN": 2,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BYTEA PRIMARY KEY, \"value\" BIGINT )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO \"schema\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (%s, %s) ON CONFLICT (\"__record_id\") DO UPDATE SET \"value\" = EXCLUDED.\"value\"": 1,
+            "INSERT INTO \"schema\".\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (%s, %s, '', %s, %s)": 1,
+            "ROLLBACK": 1,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1,
+            "get_all_records": 1,
+            "get_records_with_column_value": 4,
+            "get_table_schema": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "load_only": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "pending_replay": [
+        {
+          "rows": {
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 3
+          },
+          "statements": {
+            "BEGIN": 6,
+            "ROLLBACK": 6,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 3
+          }
+        },
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 0,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 0
+          },
+          "statements": {
+            "BEGIN": 2,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_attached_side_effects__deli_afb3b24a6538f4bb14f2a151291c9f57\" ( \"__record_id\" BYTEA PRIMARY KEY, \"entry_id\" BYTEA, \"pipeline_run_id\" TEXT, \"executed_at\" TIMESTAMPTZ, \"__data_context\" TEXT NOT NULL )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO \"schema\".\"o1_attached_side_effects__deli_afb3b24a6538f4bb14f2a151291c9f57\" (\"__record_id\", \"entry_id\", \"pipeline_run_id\", \"executed_at\", \"__data_context\") VALUES (%s, %s, %s, %s, %s) ON CONFLICT (\"__record_id\") DO NOTHING": 2,
+            "INSERT INTO \"schema\".\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (%s, %s, '', %s, %s)": 1,
+            "ROLLBACK": 1,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1
+          }
+        }
+      ],
+      "rebind": [
+        {
+          "rows": {
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 6,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 4
+          },
+          "statements": {
+            "BEGIN": 10,
+            "ROLLBACK": 10,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 6,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 4
+          }
+        },
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 0,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 2,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 2,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 0
+          },
+          "statements": {
+            "BEGIN": 4,
+            "COMMIT": 2,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_attached_side_effects__deli_e5841eedf17116508df160ee00b88b05\" ( \"__record_id\" BYTEA PRIMARY KEY, \"entry_id\" BYTEA, \"pipeline_run_id\" TEXT, \"executed_at\" TIMESTAMPTZ, \"__data_context\" TEXT NOT NULL )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_other_side_effects__deliver_8e9915a6d0a8973841e683da10828610\" ( \"__record_id\" BYTEA PRIMARY KEY, \"entry_id\" BYTEA, \"pipeline_run_id\" TEXT, \"executed_at\" TIMESTAMPTZ, \"__data_context\" TEXT NOT NULL )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 2,
+            "DEALLOCATE ALL": 1,
+            "INSERT INTO \"schema\".\"o1_attached_side_effects__deli_e5841eedf17116508df160ee00b88b05\" (\"__record_id\", \"entry_id\", \"pipeline_run_id\", \"executed_at\", \"__data_context\") VALUES (%s, %s, %s, %s, %s) ON CONFLICT (\"__record_id\") DO NOTHING": 2,
+            "INSERT INTO \"schema\".\"o1_other_side_effects__deliver_8e9915a6d0a8973841e683da10828610\" (\"__record_id\", \"entry_id\", \"pipeline_run_id\", \"executed_at\", \"__data_context\") VALUES (%s, %s, %s, %s, %s) ON CONFLICT (\"__record_id\") DO NOTHING": 2,
+            "INSERT INTO \"schema\".\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (%s, %s, '', %s, %s)": 2,
+            "ROLLBACK": 2,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 2,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 2,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 2,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 2
+          }
+        }
+      ],
+      "replay": [
+        {
+          "rows": {
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 3,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name = %s AND paths.entry_kind = %s AND paths.entry_name = ''": 2,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name LIKE %s ESCAPE '!' AND paths.entry_kind = %s AND paths.entry_name = ''": 1
+          },
+          "statements": {
+            "BEGIN": 6,
+            "ROLLBACK": 6,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 3,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 3,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name = %s AND paths.entry_kind = %s AND paths.entry_name = ''": 2,
+            "SELECT paths.table_name, paths.entry_value, paths.layout_version, physical.oid IS NOT NULL FROM \"schema\".\"orcapod.store_paths.v1\" AS paths LEFT JOIN pg_catalog.pg_class AS physical ON physical.relname = paths.table_name AND physical.relnamespace = %s AND physical.relkind IN ('r', 'p') WHERE paths.table_name LIKE %s ESCAPE '!' AND paths.entry_kind = %s AND paths.entry_name = ''": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "wrappers": [
+        {
+          "rows": {
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 6,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 4
+          },
+          "statements": {
+            "BEGIN": 10,
+            "ROLLBACK": 10,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 6,
+            "SELECT ns.nspname, ns.oid, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid), rel.oid IS NOT NULL FROM pg_catalog.pg_namespace AS ns LEFT JOIN pg_catalog.pg_class AS rel ON rel.relnamespace = ns.oid AND rel.relname = %s AND rel.relkind = 'r' WHERE ns.nspname = COALESCE(%s, current_schema())": 4
+          }
+        },
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 0,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 0
+          },
+          "statements": {
+            "BEGIN": 2,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"o1_attached_side_effects__deli_e5841eedf17116508df160ee00b88b05\" ( \"__record_id\" BYTEA PRIMARY KEY, \"entry_id\" BYTEA, \"pipeline_run_id\" TEXT, \"executed_at\" TIMESTAMPTZ, \"__data_context\" TEXT NOT NULL )": 1,
+            "CREATE TABLE IF NOT EXISTS \"schema\".\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO \"schema\".\"o1_attached_side_effects__deli_e5841eedf17116508df160ee00b88b05\" (\"__record_id\", \"entry_id\", \"pipeline_run_id\", \"executed_at\", \"__data_context\") VALUES (%s, %s, %s, %s, %s) ON CONFLICT (\"__record_id\") DO NOTHING": 2,
+            "INSERT INTO \"schema\".\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (%s, %s, '', %s, %s)": 1,
+            "ROLLBACK": 1,
+            "SELECT entry_value, layout_version FROM \"schema\".\"orcapod.store_paths.v1\" WHERE table_name = %s AND entry_kind = %s AND entry_name = ''": 1,
+            "SELECT ns.nspname, ns.oid = pg_my_temp_schema() OR pg_is_other_temp_schema(ns.oid) FROM pg_catalog.pg_namespace AS ns WHERE ns.nspname = current_schema()": 1,
+            "SELECT oid = pg_my_temp_schema() OR pg_is_other_temp_schema(oid), pg_advisory_xact_lock(%s, oid::integer) FROM pg_catalog.pg_namespace WHERE nspname = %s": 1,
+            "SELECT rel.relkind FROM pg_catalog.pg_class AS rel JOIN pg_catalog.pg_namespace AS ns ON ns.oid = rel.relnamespace WHERE ns.nspname = %s AND rel.relname = %s": 1
+          }
+        }
+      ]
+    },
+    "sqlite": {
+      "delivery": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "duplicate_operator": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "failed_flush": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "failed_flush_then_fresh_receipt": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "forwarding_attachment": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1,
+            "get_all_records": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "forwarding_load_only": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "forwarding_store": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1,
+            "get_all_records": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "function": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1,
+            "get_all_records": 1,
+            "get_records_with_column_value": 4,
+            "get_table_schema": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "load_only": [
+        {
+          "rows": {},
+          "statements": {}
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "pending_replay": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0,
+            "get_record_by_id": 2
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1,
+            "get_record_by_id": 2
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "rebind": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1,
+            "get_all_records": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "replay": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0,
+            "get_record_by_id": 2
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1,
+            "get_record_by_id": 2
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ],
+      "wrappers": [
+        {
+          "rows": {
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 0,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 0
+          },
+          "statements": {
+            "BEGIN IMMEDIATE": 1,
+            "COMMIT": 1,
+            "CREATE TABLE IF NOT EXISTS \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" ( \"__record_id\" BLOB PRIMARY KEY, \"value\" INTEGER )": 1,
+            "CREATE TABLE IF NOT EXISTS main.\"orcapod.store_paths.v1\" ( table_name TEXT NOT NULL, entry_kind TEXT NOT NULL, entry_name TEXT NOT NULL, entry_value TEXT NOT NULL, layout_version INTEGER NOT NULL CHECK (layout_version = 1), PRIMARY KEY (table_name, entry_kind, entry_name) )": 1,
+            "INSERT INTO main.\"orcapod.store_paths.v1\" (table_name, entry_kind, entry_name, entry_value, layout_version) VALUES (?, ?, '', ?, ?)": 1,
+            "INSERT OR REPLACE INTO \"main\".\"o1_owned_queued_501c21093366b2dbfa897ed5de06379e\" (\"__record_id\", \"value\") VALUES (?, ?)": 1,
+            "SELECT entry_value, layout_version FROM main.\"orcapod.store_paths.v1\" WHERE table_name = ? AND entry_kind = ? AND entry_name = ''": 1,
+            "SELECT name, type FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE": 1,
+            "get_all_records": 1
+          }
+        },
+        {
+          "rows": {},
+          "statements": {}
+        }
+      ]
+    }
+  },
+  "main": "4faef270ede72083f5ff37b541af038d98fd3693"
+}
