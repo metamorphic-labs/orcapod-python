@@ -1170,7 +1170,7 @@ def test_the_first_batch_fixes_the_column_order(retain: bool, declared: bool) ->
     stream = (
         source()
         if declared
-        else _UntypedStream(
+        else _UntypedStream._from_derived_table(
             table, tag_columns=["subject", "trial"], data_tags=["trial"]
         )
     )
@@ -1226,7 +1226,7 @@ def test_a_reordered_batch_must_still_have_the_streams_columns(declared: bool) -
     stream = (
         source()
         if declared
-        else _UntypedStream(
+        else _UntypedStream._from_derived_table(
             table, tag_columns=["subject", "trial"], data_tags=["trial"]
         )
     )
@@ -1639,7 +1639,7 @@ def test_without_arrow_types_the_names_are_still_the_streams() -> None:
     """A stream with no typed zero-row table: the first record batch gives the Arrow
     types, but a batch whose columns contradict the stream's keys is refused."""
     table = source().as_table(columns=ALL)
-    stream = _UntypedStream(
+    stream = _UntypedStream._from_derived_table(
         table, tag_columns=["subject", "trial"], data_tags=["trial"]
     )
     assert not stream.arrow_types_declared  # no Arrow types without rows
@@ -1662,7 +1662,7 @@ def test_without_arrow_types_the_names_are_still_the_streams() -> None:
 def test_a_refused_first_batch_sets_no_schema() -> None:
     """Without Arrow types in the description, a refused first batch sets nothing: a
     correct batch sent next is taken."""
-    stream = _UntypedStream(
+    stream = _UntypedStream._from_derived_table(
         source().as_table(columns=ALL),
         tag_columns=["subject", "trial"],
         data_tags=["trial"],
@@ -2154,7 +2154,7 @@ def test_a_batch_with_a_duplicate_column_is_refused() -> None:
     """Without Arrow types the names are compared as a multiset: a duplicate is refused
     (Codex on PR #485, round 5)."""
     table = source().as_table(columns=ALL)
-    stream = _UntypedStream(
+    stream = _UntypedStream._from_derived_table(
         table, tag_columns=["subject", "trial"], data_tags=["trial"]
     )
     (batch,) = batches_of(stream)
@@ -2278,7 +2278,7 @@ def test_batches_send_accepts_are_assembled(case: str) -> None:
     parts, declared, tokens = ONE_TYPE_CASES[case]
     stream = shaped_source(declared)
     if case == "zero_rows_first":
-        stream = _UntypedStream(
+        stream = _UntypedStream._from_derived_table(
             stream.as_table(columns=ALL),
             tag_columns=["subject", "trial"],
             data_tags=["trial"],
@@ -2325,7 +2325,7 @@ def test_a_batch_that_declares_another_token_type_is_refused_at_send(
         if order == "as_listed"
         else list(reversed(TWO_TYPE_CASES[case]))
     )
-    stream = _UntypedStream(
+    stream = _UntypedStream._from_derived_table(
         shaped_source(first).as_table(columns=ALL),
         tag_columns=["subject", "trial"],
         data_tags=["trial"],

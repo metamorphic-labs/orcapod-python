@@ -819,7 +819,9 @@ def _relayout(
     an override changes.
     """
     tag_columns, _ = stream.keys()
-    return ArrowTableStream(_relayout_table(stream, overrides), tag_columns=tag_columns)
+    return ArrowTableStream._from_derived_table(
+        _relayout_table(stream, overrides), tag_columns=tag_columns
+    )
 
 
 def _stream_hash(stream: StreamProtocol) -> str:

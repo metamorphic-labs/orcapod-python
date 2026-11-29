@@ -196,7 +196,9 @@ def _in_list_layout(stream: StreamProtocol) -> ArrowTableStream:
     The stream presents ``large_list`` again (ITL-1122).
     """
     tag_columns, _ = stream.keys()
-    return ArrowTableStream(_list_layout_table(stream), tag_columns=tag_columns)
+    return ArrowTableStream._from_derived_table(
+        _list_layout_table(stream), tag_columns=tag_columns
+    )
 
 
 class TestAggregatedContentHashes:

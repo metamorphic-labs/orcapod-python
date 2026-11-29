@@ -756,7 +756,9 @@ class DerivedSource(RootSource):
             tags_as_data: Maps a tag column of the origin to the name of its copy.
         """
         require_supported_nullable_types(table.schema)
-        table = arrow_utils.drop_system_columns(table)
+        table = arrow_utils.drop_columns_with_prefix(
+            table, (constants.SYSTEM_TAG_PREFIX,)
+        )
         for tag, name in tags_as_data.items():
             # The copy is the tag's own Arrow column under a renamed field, so its
             # type, nullability and field metadata are the tag's exactly.

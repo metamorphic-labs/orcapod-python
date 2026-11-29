@@ -297,6 +297,17 @@ def test_load_shares_repeated_configs_written_by_main(
     assert job.nodes["b"].as_table().to_pylist() == ROWS
 
 
+def test_load_refuses_a_saved_custom_system_tag(tmp_path: Path) -> None:
+    fixture = Path(__file__).with_name("fixtures") / "itl_1469_main_shared_source.json"
+    saved = json.loads(fixture.read_text())
+    saved["bindings"]["sources"]["b"]["system_tag_columns"] = ["revision"]
+    path = tmp_path / "custom-tags.json"
+    path.write_text(json.dumps(saved))
+
+    with pytest.raises(ValueError, match="system_tag_columns.*revision"):
+        PipelineJob.load(path)
+
+
 def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> None:
     """Record the existing read-only DAG failure for this shared-source topology."""
     db = InMemoryArrowDatabase()

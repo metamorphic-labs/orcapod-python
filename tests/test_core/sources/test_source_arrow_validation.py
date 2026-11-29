@@ -334,7 +334,7 @@ def test_saved_nonempty_system_tag_columns_are_refused(kind: str) -> None:
         SOURCE_KINDS[kind].from_config({"system_tag_columns": ["extra"]})
 
 
-@pytest.mark.parametrize("kind", ["csv", "delta", "sqlite"])
+@pytest.mark.parametrize("kind", ["csv", "delta", "sqlite", "postgres", "spiral"])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_saved_config_loads_without_system_tags(
     kind: str, legacy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -344,9 +344,15 @@ def test_saved_config_loads_without_system_tags(
     config = source.to_config()
     if legacy:
         config["system_tag_columns"] = []
-    restored = SOURCE_KINDS[kind].from_config(config)
-    assert restored.to_config() == source.to_config()
-    assert restored.as_table(all_info=True).equals(source.as_table(all_info=True))
+    sdk = (
+        fake_spiral_sdk.install(tmp_path / "spiral")
+        if kind == "spiral"
+        else contextlib.nullcontext()
+    )
+    with sdk:
+        restored = SOURCE_KINDS[kind].from_config(config)
+        assert restored.to_config() == source.to_config()
+        assert restored.as_table(all_info=True).equals(source.as_table(all_info=True))
 
 
 @pytest.mark.parametrize("kind", SOURCE_KINDS)
