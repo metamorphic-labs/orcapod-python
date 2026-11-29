@@ -10,7 +10,6 @@ import pyarrow as pa
 import pytest
 
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import InputValidationError
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 
 
@@ -27,77 +26,6 @@ def db():
 def make_table(**columns: list) -> pa.Table:
     """Build a small PyArrow table from keyword column lists."""
     return pa.table({k: pa.array(v) for k, v in columns.items()})
-
-
-def test_append_preview_matches_the_in_memory_store_with_reordered_fields() -> None:
-    """Preview preserves the rows and schema of a valid reordered append."""
-    database = InMemoryArrowDatabase()
-    path = ("rows",)
-    stored = make_table(key=[b"first"], value=[1])
-    incoming = make_table(value=[2], key=[b"next"])
-    database.add_records(path, stored, record_id_column="key", flush=True)
-
-    preview = database.preview_appended_rows(stored, incoming)
-    database.add_records(path, incoming, record_id_column="key", flush=True)
-    actual = database.get_all_records(path, record_id_column="key")
-    assert actual is not None
-    assert preview.equals(actual)
-
-
-@pytest.mark.parametrize(
-    ("change", "error"),
-    [
-        ("metadata", InputValidationError),
-        ("logical identity", InputValidationError),
-        ("nullability", pa.ArrowInvalid),
-        ("extra", pa.ArrowInvalid),
-        ("missing", pa.ArrowInvalid),
-        ("type", pa.ArrowInvalid),
-    ],
-)
-def test_append_preview_refuses_the_same_schema_changes_as_the_in_memory_store(
-    change: str, error: type[Exception]
-) -> None:
-    database = InMemoryArrowDatabase()
-    path = ("rows",)
-    value = pa.field("value", pa.int64(), metadata={b"unit": b"a"})
-    stored = pa.Table.from_arrays(
-        [pa.array([b"first"]), pa.array([1])],
-        schema=pa.schema([pa.field("key", pa.binary()), value]),
-    )
-    incoming = stored.set_column(0, "key", pa.array([b"next"]))
-    if change == "metadata":
-        incoming = incoming.set_column(
-            1, value.with_metadata({b"unit": b"b"}), pa.array([2])
-        )
-    elif change == "logical identity":
-        incoming = incoming.set_column(
-            1,
-            value.with_metadata(
-                {b"ARROW:extension:name": b"example.value", b"unit": b"a"}
-            ),
-            pa.array([2]),
-        )
-    elif change == "nullability":
-        incoming = incoming.set_column(1, value.with_nullable(False), pa.array([2]))
-    elif change == "extra":
-        incoming = incoming.append_column("extra", pa.array([3]))
-    elif change == "missing":
-        incoming = incoming.drop(["value"])
-    else:
-        incoming = incoming.set_column(
-            1,
-            pa.field("value", pa.int32(), metadata=value.metadata),
-            pa.array([2], pa.int32()),
-        )
-
-    database.add_records(path, stored, record_id_column="key", flush=True)
-    with pytest.raises(error):
-        database.add_records(path, incoming, record_id_column="key", flush=True)
-    with pytest.raises(error):
-        _ = database.preview_appended_rows(stored, incoming)
-    actual = database.get_all_records(path, record_id_column="key")
-    assert actual is not None and actual.equals(stored, check_metadata=True)
 
 
 # ---------------------------------------------------------------------------

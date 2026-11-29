@@ -156,21 +156,47 @@ class ConnectorArrowDatabase:
     RECORD_ID_COLUMN = "__record_id"
     _ROW_INDEX_COLUMN = "__row_index"
 
-    def preview_appended_rows(self, stored: pa.Table, incoming: pa.Table) -> pa.Table:
-        """Return ``stored`` followed by ``incoming``, as a read after the append gives them.
+    def preview_appended_rows(
+        self,
+        record_path: tuple[str, ...],
+        stored: pa.Table,
+        incoming: pa.Table,
+        *,
+        record_id_column: str,
+    ) -> pa.Table | None:
+        """Run the append checks and present the incoming rows in the held schema.
 
-        This store keeps a table's columns as they are: ``incoming`` holds every
-        stored column, taken by name.
-
-        Raises:
-            ValueError: If the incoming column names differ from the stored names.
+        A backend may enforce constraints while executing the insert. If Arrow
+        cannot represent the incoming values under the held schema, defer to the
+        real write so the connector decides what happens to those rows.
         """
-        if set(incoming.column_names) != set(stored.column_names):
-            raise ValueError(
-                "Schema mismatch in connector append preview. "
-                "Schema evolution is not supported."
+        if self._sql_store is not None:
+            record_path = self._plain_path(record_path)
+        self._validate_record_path(record_path)
+        if not incoming.num_rows:
+            return stored
+        incoming, table_name = self._prepare_append_input(
+            record_path, incoming, record_id_column
+        )
+        record_key = self._get_record_key(record_path)
+        _ = self._check_append_owner(record_path, record_key, table_name)
+        incoming = self._align_queued_append(record_path, incoming)
+        pending = self._pending_batches.get(record_key)
+        ready = incoming if pending is None else pa.concat_tables([pending, incoming])
+        full_path = self._path_prefix + record_path
+        schema = self._schema_from_record_key(record_key)
+        committed = self._find_committed_table(table_name, full_path, schema=schema)
+        if committed is not None:
+            schema, name = committed
+            _ = self._validate_ready_append(
+                name, ready, self._stored_columns(name, schema)
             )
-        return pa.concat_tables(_alike([stored, incoming.select(stored.column_names)]))
+        incoming = self._handle_record_id_column(incoming, record_id_column)
+        try:
+            presented = incoming.select(stored.column_names).cast(stored.schema)
+            return pa.concat_tables([stored, presented])
+        except (pa.ArrowException, KeyError, ValueError):
+            return None
 
     def __init__(
         self,
@@ -629,64 +655,14 @@ class ConnectorArrowDatabase:
         if records.num_rows == 0:
             return
 
-        if record_id_column is None:
-            record_id_column = records.column_names[0]
-        if record_id_column not in records.column_names:
-            raise ValueError(
-                f"record_id_column '{record_id_column}' not found in table columns: "
-                f"{records.column_names}"
-            )
-
-        # Normalise to internal column name
-        if record_id_column != self.RECORD_ID_COLUMN:
-            rename_map = {record_id_column: self.RECORD_ID_COLUMN}
-            records = records.rename_columns(
-                [rename_map.get(c, c) for c in records.column_names]
-            )
-
-        # Enforce binary record-id type — string columns are rejected to prevent
-        # silent deduplication failures (set[str] & set[bytes] is always empty).
-        rid_type = records[self.RECORD_ID_COLUMN].type
-        if not pa.types.is_large_binary(rid_type) and not pa.types.is_binary(rid_type):
-            raise TypeError(
-                f"Record-id column must be pa.large_binary() or pa.binary(), "
-                f"got {rid_type}. Encode the column to bytes before calling add_records()."
-            )
-
-        # Checked and buffered in the large variants every connector reads back
-        # (view types included), so a read that joins buffered and committed rows
-        # sees one layout (ITL-1122, ITL-1162).
-        self.require_storable(
-            normalize_schema_to_large_types(records.schema, keep_null=True)
+        records, table_name = self._prepare_append_input(
+            record_path, records, record_id_column
         )
-        full_path = self._path_prefix + record_path
-        table_name = self._path_to_table_name(full_path)
-        self._require_table_name(table_name)
-        records = normalize_table_to_large_types(records, keep_null=True)
-        self._connector.validate_records(records)
-
         record_key = self._get_record_key(record_path)
-        pending_owner_key: tuple[str, str] | None = None
-        if self._sql_store is not None:
-            schema = self._schema_from_record_key(record_key)
-            assert schema is not None
-            _ = self._find_committed_table(table_name, full_path, schema=schema)
-            pending_owner_key = (schema, table_name)
-            queued = self._pending_table_owners.get(pending_owner_key)
-            if queued is not None and queued[0] != record_key:
-                require_store_table_owner(
-                    table_name, self._plain_path(full_path), queued[1]
-                )
-        # Columns match by name: rows with the held columns in another order are
-        # put in the held order, so the connector always receives the stored order
-        # (ITL-1367).
-        # A column of another logical type is refused first, on the raw identifier
-        # bytes, before the reorder compares types (ITL-1371).
-        # The held schemas are gathered once for both checks (one table listing).
-        held = self._held_schemas(record_path)
-        self._refuse_changed_columns(record_path, records, held, identity_only=True)
-        records = in_held_column_order(records, self._held_column_order(record_path))
-        self._refuse_changed_columns(record_path, records, held)
+        pending_owner_key = self._check_append_owner(
+            record_path, record_key, table_name
+        )
+        records = self._align_queued_append(record_path, records)
 
         records = self._deduplicate_within_table(records)
         input_ids = set(cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist()))
@@ -723,7 +699,7 @@ class ConnectorArrowDatabase:
             if pending_owner_key is not None:
                 self._pending_table_owners[pending_owner_key] = (
                     record_key,
-                    self._plain_path(full_path),
+                    self._plain_path(self._path_prefix + record_path),
                 )
                 self._pending_owner_keys[record_key] = pending_owner_key
             self._pending_batches[record_key] = records
@@ -738,6 +714,86 @@ class ConnectorArrowDatabase:
 
         if flush:
             self.flush()
+
+    def _prepare_append_input(
+        self,
+        record_path: tuple[str, ...],
+        records: pa.Table,
+        record_id_column: str | None,
+    ) -> tuple[pa.Table, str]:
+        """Normalize and validate rows before comparing them to held columns."""
+        if record_id_column is None:
+            record_id_column = records.column_names[0]
+        if record_id_column not in records.column_names:
+            raise ValueError(
+                f"record_id_column '{record_id_column}' not found in table columns: "
+                f"{records.column_names}"
+            )
+
+        # Normalise to internal column name
+        if record_id_column != self.RECORD_ID_COLUMN:
+            rename_map = {record_id_column: self.RECORD_ID_COLUMN}
+            records = records.rename_columns(
+                [rename_map.get(c, c) for c in records.column_names]
+            )
+
+        # Enforce binary record-id type — string columns are rejected to prevent
+        # silent deduplication failures (set[str] & set[bytes] is always empty).
+        rid_type = records[self.RECORD_ID_COLUMN].type
+        if not pa.types.is_large_binary(rid_type) and not pa.types.is_binary(rid_type):
+            raise TypeError(
+                f"Record-id column must be pa.large_binary() or pa.binary(), "
+                f"got {rid_type}. Encode the column to bytes before calling add_records()."
+            )
+
+        # Checked and buffered in the large variants every connector reads back
+        # (view types included), so a read that joins buffered and committed rows
+        # sees one layout (ITL-1122, ITL-1162).
+        self.require_storable(
+            normalize_schema_to_large_types(records.schema, keep_null=True)
+        )
+        full_path = self._path_prefix + record_path
+        table_name = self._path_to_table_name(full_path)
+        self._require_table_name(table_name)
+        records = normalize_table_to_large_types(records, keep_null=True)
+        self._connector.validate_records(records)
+
+        return records, table_name
+
+    def _check_append_owner(
+        self, record_path: tuple[str, ...], record_key: str, table_name: str
+    ) -> tuple[str, str] | None:
+        """Check that the table name belongs to this path and return its queue key."""
+        full_path = self._path_prefix + record_path
+        pending_owner_key: tuple[str, str] | None = None
+        if self._sql_store is not None:
+            schema = self._schema_from_record_key(record_key)
+            assert schema is not None
+            _ = self._find_committed_table(table_name, full_path, schema=schema)
+            pending_owner_key = (schema, table_name)
+            queued = self._pending_table_owners.get(pending_owner_key)
+            if queued is not None and queued[0] != record_key:
+                require_store_table_owner(
+                    table_name, self._plain_path(full_path), queued[1]
+                )
+        return pending_owner_key
+
+    def _align_queued_append(
+        self, record_path: tuple[str, ...], records: pa.Table
+    ) -> pa.Table:
+        """Check held identities and align names to the pending batch, if any."""
+        # Columns match by name: rows with the held columns in another order are
+        # put in the held order, so the connector always receives the stored order
+        # (ITL-1367).
+        # A column of another logical type is refused first, on the raw identifier
+        # bytes, before the reorder compares types (ITL-1371).
+        # The held schemas are gathered once for both checks (one table listing).
+        held = self._held_schemas(record_path)
+        self._refuse_changed_columns(record_path, records, held, identity_only=True)
+        records = in_held_column_order(records, self._held_column_order(record_path))
+        self._refuse_changed_columns(record_path, records, held)
+
+        return records
 
     def _held_column_order(
         self, record_path: tuple[str, ...]
@@ -1025,29 +1081,7 @@ class ConnectorArrowDatabase:
         if check is not None:
             check(pending.schema if existing is None else pa.schema(existing))
         if existing is not None:
-            # A connector reads text and binary back in their large variants,
-            # which are the same types (ITL-1162).
-            existing_cols = {f.name: cast(pa.DataType, f.type) for f in existing}
-            pending_cols = {
-                c.name: normalize_to_large_types(c.arrow_type, keep_null=True)
-                for c in columns
-            }
-            if existing_cols != pending_cols:
-
-                def _fmt(cols: Mapping[str, pa.DataType]) -> str:
-                    return (
-                        "{"
-                        + ", ".join(f"{k}: {v}" for k, v in sorted(cols.items()))
-                        + "}"
-                    )
-
-                raise ValueError(
-                    f"Schema mismatch for table {table_name!r}: "
-                    f"existing={_fmt(existing_cols)}, "
-                    f"pending={_fmt(pending_cols)}. "
-                    "Schema evolution is not supported."
-                )
-            pending = in_held_column_order(pending, existing)
+            pending = self._validate_ready_append(table_name, pending, existing)
 
         if self._sql_store is None:
             self._connector.create_table_if_not_exists(
@@ -1070,6 +1104,33 @@ class ConnectorArrowDatabase:
                 skip_existing=skip_existing,
                 schema=schema,
             )
+
+    @staticmethod
+    def _validate_ready_append(
+        table_name: str, pending: pa.Table, existing: list[pa.Field[Any]]
+    ) -> pa.Table:
+        """Require matching held names and types, as checked in the flush."""
+        # A connector reads text and binary back in their large variants,
+        # which are the same types (ITL-1162).
+        existing_cols = {f.name: cast(pa.DataType, f.type) for f in existing}
+        pending_cols = {
+            f.name: normalize_to_large_types(f.type, keep_null=True)
+            for f in pending.schema
+        }
+        if existing_cols != pending_cols:
+
+            def _fmt(cols: Mapping[str, pa.DataType]) -> str:
+                return (
+                    "{" + ", ".join(f"{k}: {v}" for k, v in sorted(cols.items())) + "}"
+                )
+
+            raise ValueError(
+                f"Schema mismatch for table {table_name!r}: "
+                f"existing={_fmt(existing_cols)}, "
+                f"pending={_fmt(pending_cols)}. "
+                "Schema evolution is not supported."
+            )
+        return in_held_column_order(pending, existing)
 
     # ── Read methods ──────────────────────────────────────────────────────────
 

@@ -94,11 +94,24 @@ class _PreparedCacheRead:
     reads_prepared_cache: bool
 
 
+class _AppendPreviewUnavailable(Exception):
+    """The real append must supply the rows to present to an enclosing cache."""
+
+    def __init__(
+        self, cache: CachedSource, delivery: pa.Table | None, seen: datetime | None
+    ) -> None:
+        super().__init__()
+        self.cache = cache
+        self.delivery = delivery
+        self.seen = seen
+
+
 @dataclass
 class _CacheReadPreparation:
     """The cache reads for one delivery, collected before any of them publish."""
 
     reads: list[_PreparedCacheRead] = field(default_factory=list)
+    published: int = 0
     publishing: bool = False
 
 
@@ -110,7 +123,11 @@ _PREPARED_CACHE_READS: ContextVar[_CacheReadPreparation | None] = ContextVar(
 def has_unpublished_cache_reads() -> bool:
     """Whether the current read has used rows from an unpublished cache delivery."""
     preparation = _PREPARED_CACHE_READS.get()
-    return bool(preparation and preparation.reads and not preparation.publishing)
+    return bool(
+        preparation
+        and len(preparation.reads) > preparation.published
+        and not preparation.publishing
+    )
 
 
 def _recorded_at_field() -> "pa.Field[pa.DataType]":
@@ -589,6 +606,17 @@ class CachedSource(RootSource):
 
     def _write_delivery(self, live_with_hash: pa.Table, seen: datetime | None) -> None:
         """Write an accepted delivery, deduplicating on its stored row hash."""
+        self._cache_database.add_records(
+            self.cache_path,
+            self._physical_delivery(live_with_hash),
+            record_id_column=self.HASH_COLUMN_NAME,
+            skip_duplicates=True,
+        )
+        self._cache_database.flush()
+        self._source_seen = seen
+
+    def _physical_delivery(self, live_with_hash: pa.Table) -> pa.Table:
+        """Add the stored-only fields that participate in append validation."""
         # When the cache wrote these rows: one time for the whole write, appended
         # after the record hashes like the data context, so in no hash. A row the
         # cache already holds is skipped below and keeps its first time.
@@ -600,14 +628,7 @@ class CachedSource(RootSource):
                 recorded_at.type,
             ),
         )
-        self._cache_database.add_records(
-            self.cache_path,
-            with_data_context(to_store, self.data_context_key),
-            record_id_column=self.HASH_COLUMN_NAME,
-            skip_duplicates=True,
-        )
-        self._cache_database.flush()
-        self._source_seen = seen
+        return with_data_context(to_store, self.data_context_key)
 
     def _require_no_changed_rows(self, live_with_hash: pa.Table) -> None:
         """Refuse live rows that change a row the cache holds (ITL-1396).
@@ -868,6 +889,11 @@ class CachedSource(RootSource):
             if seen == self._source_seen:
                 return False
             live = self._live_records().column(self.HASH_COLUMN_NAME).to_pylist()
+        except _AppendPreviewUnavailable:
+            # Request a consuming read, which can publish and use real readback.
+            self._cached_stream = None
+            self._update_modified_time()
+            return True
         finally:
             _PREPARED_CACHE_READS.reset(token)
         # The next read presents the cache's rows and the live rows together (the
@@ -1079,7 +1105,9 @@ class CachedSource(RootSource):
             )
             return None
 
-    def _preview_stream(self, delivery: pa.Table | None) -> ArrowTableStream:
+    def _preview_stream(
+        self, delivery: pa.Table | None, seen: datetime | None
+    ) -> ArrowTableStream:
         """Present the cached and newly accepted rows while enclosing caches check them."""
         # With a delivery, the stored rows are not held to the source's declared
         # types here: the append may evolve the table (a new nullable column or struct
@@ -1102,14 +1130,19 @@ class CachedSource(RootSource):
                 if record_hash not in existing
             }
             if additions:
-                new_rows = delivery.take(sorted(additions.values())).drop(
-                    [self.HASH_COLUMN_NAME]
-                )
-                rows = (
-                    new_rows
-                    if rows is None
-                    else self._cache_database.preview_appended_rows(rows, new_rows)
-                )
+                new_rows = delivery.take(sorted(additions.values()))
+                if stored is None:
+                    rows = new_rows.drop([self.HASH_COLUMN_NAME])
+                else:
+                    preview = self._cache_database.preview_appended_rows(
+                        self.cache_path,
+                        stored,
+                        self._physical_delivery(new_rows),
+                        record_id_column=self.HASH_COLUMN_NAME,
+                    )
+                    if preview is None:
+                        raise _AppendPreviewUnavailable(self, delivery, seen)
+                    rows = preview.drop(self._STORED_ONLY_COLUMNS)
         return self._stream_over(rows if rows is not None else self._empty_table())
 
     def _publish_stream(
@@ -1217,7 +1250,7 @@ class CachedSource(RootSource):
             pending = preparation.reads
             checkpoint = len(pending)
             delivery = self._prepare_delivery(pending)
-            preview = self._preview_stream(delivery)
+            preview = self._preview_stream(delivery, seen)
             pending.append(
                 _PreparedCacheRead(
                     self, preview, delivery, seen, len(pending) != checkpoint
@@ -1229,24 +1262,49 @@ class CachedSource(RootSource):
         pending = preparation.reads
         token = _PREPARED_CACHE_READS.set(preparation)
         try:
-            delivery = self._prepare_delivery(pending)
+            while True:
+                try:
+                    delivery = self._prepare_delivery(pending)
+                    break
+                except _AppendPreviewUnavailable as deferred:
+                    # Publish the dependencies first, then give this append to the
+                    # store. The enclosing delivery is checked against real readback.
+                    had_pending = len(pending) > preparation.published
+                    self._publish_prepared_reads(preparation)
+                    accepted = (
+                        deferred.cache._prepare_ingestion()
+                        if had_pending
+                        else deferred.delivery
+                    )
+                    stream = deferred.cache._publish_stream(accepted, deferred.seen)
+                    pending.append(
+                        _PreparedCacheRead(
+                            deferred.cache, stream, accepted, deferred.seen, False
+                        )
+                    )
+                    preparation.published = len(pending)
+                    preparation.publishing = False
             # Publish from the inside out. Prepare replayed deliveries again
             # because they use the database's actual presentation order.
-            preparation.publishing = True
-            for prepared in pending:
-                accepted = (
-                    prepared.cache._prepare_ingestion()
-                    if prepared.reads_prepared_cache
-                    else prepared.delivery
-                )
-                prepared.stream = prepared.cache._publish_stream(
-                    accepted, prepared.seen
-                )
+            self._publish_prepared_reads(preparation)
             if pending:
                 delivery = self._prepare_ingestion()
             return self._publish_stream(delivery, seen)
         finally:
             _PREPARED_CACHE_READS.reset(token)
+
+    @staticmethod
+    def _publish_prepared_reads(preparation: _CacheReadPreparation) -> None:
+        """Publish from the inside out, replaying reads that used provisional rows."""
+        preparation.publishing = True
+        for prepared in preparation.reads[preparation.published :]:
+            accepted = (
+                prepared.cache._prepare_ingestion()
+                if prepared.reads_prepared_cache
+                else prepared.delivery
+            )
+            prepared.stream = prepared.cache._publish_stream(accepted, prepared.seen)
+            preparation.published += 1
 
     def clear_cache(self) -> None:
         """Discard in-memory cached stream (forces rebuild on next access)."""

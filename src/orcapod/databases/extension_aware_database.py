@@ -252,9 +252,18 @@ class ExtensionAwareDatabase:
         """Return whether the wrapped database retains records."""
         return self._db.stores_records
 
-    def preview_appended_rows(self, stored: pa.Table, incoming: pa.Table) -> pa.Table:
+    def preview_appended_rows(
+        self,
+        record_path: tuple[str, ...],
+        stored: pa.Table,
+        incoming: pa.Table,
+        *,
+        record_id_column: str,
+    ) -> pa.Table | None:
         """Delegate to the wrapped database, whose append decides the rows read back."""
-        return self._db.preview_appended_rows(stored, incoming)
+        return self._db.preview_appended_rows(
+            record_path, stored, incoming, record_id_column=record_id_column
+        )
 
     @property
     def storage_location(self) -> str:

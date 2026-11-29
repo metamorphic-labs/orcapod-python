@@ -2938,44 +2938,7 @@ class DeltaTableDatabase:
         if records.num_rows == 0:
             return
 
-        # Arrow type equality can overlook nested field metadata in extension
-        # storage and dictionary values. Check every chunk before any casts.
-        self._require_top_level_logical_types(
-            field.with_type(chunk.type)
-            for index, field in enumerate(records.schema)
-            for chunk in records.column(index).chunks
-        )
-
-        # Convert view types up front so the whole write path (group_by dedup,
-        # filters, storage) avoids string_view's missing kernels (ENG-601).
-        records = arrow_utils.normalize_table_view_types(records)
-
-        if record_id_column is None:
-            record_id_column = records.column_names[0]
-
-        # Step 1: Validate that record ID column exist
-        if record_id_column not in records.column_names:
-            raise ValueError(
-                f"Specified record ID column {record_id_column} not found in input table {records.column_names}"
-            )
-
-        # rename record ID column to a standard name
-        if record_id_column != self.RECORD_ID_COLUMN:
-            rename_map = {record_id_column: self.RECORD_ID_COLUMN}
-            total_name_map = {k: rename_map.get(k, k) for k in records.column_names}
-            records = records.rename_columns(total_name_map)
-
-        # A column Delta cannot hold is refused before anything is buffered (ITL-1334).
-        self.require_storable(records.schema)
-        self._refuse_untyped_null_columns(record_path, records.schema)
-        # A logical type identifier known to differ from the held one is refused
-        # first (ITL-1371), whatever skip_duplicates: found from the Delta log, before
-        # anything decodes a stored type (the duplicate scan below does), so no read
-        # failure can come before it. A whole-input condition, outside the row error
-        # policy.
-        identity = self._identity_refusal(record_path, records)
-        if identity is not None:
-            raise InputValidationError(identity)
+        records = self._prepare_append_input(record_path, records, record_id_column)
 
         # Step 2: Deduplicate within input table (keep last occurrence)
         deduplicated_table = self._deduplicate_within_table(records)
@@ -3017,6 +2980,87 @@ class DeltaTableDatabase:
                     )
             filtered_table = deduplicated_table
 
+        schema_compatible_table, staged_pending = self._validate_append(
+            record_path, filtered_table, schema_handling
+        )
+        if staged_pending is not None:
+            self._pending_batches[self._get_record_key(record_path)] = staged_pending
+
+        # Step 7: Add to pending batch (no overwrite logic needed)
+        added = self._add_to_pending_batch(record_path, schema_compatible_table)
+        record_key = self._get_record_key(record_path)
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(
+            record_key,
+            added=added,
+            durable=durable,
+        )
+
+        # Step 8: Flush if asked to; otherwise commit this table alone once its
+        # pending batch reaches batch_size. Only the full table: committing every
+        # pending table here would commit another table's rows, such as pipeline
+        # records whose results are still pending, out of their writer's order
+        # (ITL-919).
+        if flush:
+            self.flush()
+        elif self._should_auto_flush(record_path):
+            self.flush_batch(record_path)
+
+    def _prepare_append_input(
+        self,
+        record_path: tuple[str, ...],
+        records: pa.Table,
+        record_id_column: str | None,
+    ) -> pa.Table:
+        """Normalize and validate the input before duplicate filtering."""
+        # Arrow type equality can overlook nested field metadata in extension
+        # storage and dictionary values. Check every chunk before any casts.
+        self._require_top_level_logical_types(
+            field.with_type(chunk.type)
+            for index, field in enumerate(records.schema)
+            for chunk in records.column(index).chunks
+        )
+
+        # Convert view types up front so the whole write path (group_by dedup,
+        # filters, storage) avoids string_view's missing kernels (ENG-601).
+        records = arrow_utils.normalize_table_view_types(records)
+
+        if record_id_column is None:
+            record_id_column = records.column_names[0]
+
+        # Step 1: Validate that record ID column exist
+        if record_id_column not in records.column_names:
+            raise ValueError(
+                f"Specified record ID column {record_id_column} not found in input table {records.column_names}"
+            )
+
+        # rename record ID column to a standard name
+        if record_id_column != self.RECORD_ID_COLUMN:
+            rename_map = {record_id_column: self.RECORD_ID_COLUMN}
+            total_name_map = {k: rename_map.get(k, k) for k in records.column_names}
+            records = records.rename_columns(total_name_map)
+
+        # A column Delta cannot hold is refused before anything is buffered (ITL-1334).
+        self.require_storable(records.schema)
+        self._refuse_untyped_null_columns(record_path, records.schema)
+        # A logical type identifier known to differ from the held one is refused
+        # first (ITL-1371), whatever skip_duplicates: found from the Delta log, before
+        # anything decodes a stored type (the duplicate scan below does), so no read
+        # failure can come before it. A whole-input condition, outside the row error
+        # policy.
+        identity = self._identity_refusal(record_path, records)
+        if identity is not None:
+            raise InputValidationError(identity)
+
+        return records
+
+    def _validate_append(
+        self,
+        record_path: tuple[str, ...],
+        filtered_table: pa.Table,
+        schema_handling: str,
+    ) -> tuple[pa.Table, pa.Table | None]:
+        """Check the rows to be queued against the pending and committed schemas."""
         # Against the rows queued, on the rows that remain once duplicates are
         # skipped: an all-duplicate add queues nothing and is not refused (ITL-1403).
         self._refuse_case_clash_with_pending(record_path, filtered_table.schema)
@@ -3049,27 +3093,7 @@ class DeltaTableDatabase:
         )
         if staged_pending is not None:
             self._refuse_unmergeable_append(record_path, staged_pending, staged_pending)
-            self._pending_batches[self._get_record_key(record_path)] = staged_pending
-
-        # Step 7: Add to pending batch (no overwrite logic needed)
-        added = self._add_to_pending_batch(record_path, schema_compatible_table)
-        record_key = self._get_record_key(record_path)
-        self._pending_commits.record_receipts(record_key, added)
-        report_records(
-            record_key,
-            added=added,
-            durable=durable,
-        )
-
-        # Step 8: Flush if asked to; otherwise commit this table alone once its
-        # pending batch reaches batch_size. Only the full table: committing every
-        # pending table here would commit another table's rows, such as pipeline
-        # records whose results are still pending, out of their writer's order
-        # (ITL-919).
-        if flush:
-            self.flush()
-        elif self._should_auto_flush(record_path):
-            self.flush_batch(record_path)
+        return schema_compatible_table, staged_pending
 
     def _deduplicate_within_table(self, table: pa.Table) -> pa.Table:
         # TODO: consider erroring out if duplicates are found
@@ -3370,14 +3394,31 @@ class DeltaTableDatabase:
             table = self._concat_read_parts(parts)
         return self._handle_record_id_column(table, record_id_column)
 
-    def preview_appended_rows(self, stored: pa.Table, incoming: pa.Table) -> pa.Table:
-        """Combine stored rows with new, deduplicated rows without queuing an append."""
+    def preview_appended_rows(
+        self,
+        record_path: tuple[str, ...],
+        stored: pa.Table,
+        incoming: pa.Table,
+        *,
+        record_id_column: str,
+    ) -> pa.Table | None:
+        """Validate as for a real append, then present the rows without writing."""
+        self._validate_record_path(record_path)
+        if not incoming.num_rows:
+            return stored
+        incoming = self._prepare_append_input(record_path, incoming, record_id_column)
+        incoming, _ = self._validate_append(record_path, incoming, "error")
+        incoming = self._handle_record_id_column(incoming, record_id_column)
         if not self.allow_schema_evolution:
             # MERGE without schema evolution leaves unknown columns out.
             incoming = incoming.select(
                 [name for name in stored.column_names if name in incoming.column_names]
             )
-        return self._concat_read_parts([stored, incoming])
+        try:
+            return self._concat_read_parts([stored, incoming])
+        except pa.ArrowException:
+            # MERGE can accept compatible layouts that Arrow cannot concatenate.
+            return None
 
     def _concat_read_parts(self, parts: list[pa.Table]) -> pa.Table:
         """Combine read parts in Delta's large layout with typed nulls for omissions."""

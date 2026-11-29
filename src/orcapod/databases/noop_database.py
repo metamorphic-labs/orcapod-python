@@ -30,7 +30,14 @@ class NoOpArrowDatabase:
 
     stores_records = False
 
-    def preview_appended_rows(self, stored: pa.Table, incoming: pa.Table) -> pa.Table:
+    def preview_appended_rows(
+        self,
+        record_path: tuple[str, ...],
+        stored: pa.Table,
+        incoming: pa.Table,
+        *,
+        record_id_column: str,
+    ) -> pa.Table:
         """Return ``stored``: this store keeps no appended row."""
         return stored
 

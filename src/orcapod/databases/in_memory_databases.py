@@ -54,15 +54,22 @@ class InMemoryArrowDatabase:
 
     RECORD_ID_COLUMN = "__record_id"
 
-    def preview_appended_rows(self, stored: pa.Table, incoming: pa.Table) -> pa.Table:
-        """Return ``stored`` followed by ``incoming``, as a read after the append gives them.
-
-        Validate the incoming schema and match its columns by name, as for a write.
-        """
+    def preview_appended_rows(
+        self,
+        record_path: tuple[str, ...],
+        stored: pa.Table,
+        incoming: pa.Table,
+        *,
+        record_id_column: str,
+    ) -> pa.Table:
+        """Return stored and new rows after running the append's schema checks."""
+        self._validate_record_path(record_path)
         if not incoming.num_rows:
             return stored
-        incoming = self._validate_append_schema([stored.schema], incoming)
-        return pa.concat_tables([stored, incoming])
+        incoming = self._prepare_append(record_path, incoming, record_id_column)
+        return pa.concat_tables(
+            [stored, self._handle_record_id_column(incoming, record_id_column)]
+        )
 
     @staticmethod
     def _validate_append_schema(held: list[pa.Schema], records: pa.Table) -> pa.Table:
@@ -278,6 +285,54 @@ class InMemoryArrowDatabase:
         if records.num_rows == 0:
             return
 
+        records = self._prepare_append(record_path, records, record_id_column)
+        record_key = self._get_record_key(record_path)
+
+        # Deduplicate within the incoming batch (keep last)
+        records = self._deduplicate_within_table(records)
+
+        durable: set[bytes] = set()
+        if skip_duplicates:
+            records, durable = self._filter_existing_records(record_key, records)
+            if records.num_rows == 0:
+                report_records(record_key, added=set(), durable=durable)
+                return
+        else:
+            # Check for conflicts in the pending batch only
+            input_ids = set(
+                cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
+            )
+            pending_conflicts = input_ids & self._pending_record_ids[record_key]
+            if pending_conflicts:
+                raise ValueError(
+                    f"Records with IDs {pending_conflicts} already exist in the "
+                    f"pending batch. Use skip_duplicates=True to skip them."
+                )
+
+        # Add to pending batch
+        existing_pending = self._pending_batches.get(record_key)
+        if existing_pending is None:
+            self._pending_batches[record_key] = records
+        else:
+            self._pending_batches[record_key] = pa.concat_tables(
+                [existing_pending, records]
+            )
+        pending_ids = cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
+        added = set(pending_ids)
+        self._pending_record_ids[record_key].update(added)
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(record_key, added=added, durable=durable)
+
+        if flush:
+            self.flush()
+
+    def _prepare_append(
+        self,
+        record_path: tuple[str, ...],
+        records: pa.Table,
+        record_id_column: str | None,
+    ) -> pa.Table:
+        """Normalize the record ID and validate the existing table's schema."""
         if record_id_column is None:
             record_id_column = records.column_names[0]
 
@@ -319,43 +374,7 @@ class InMemoryArrowDatabase:
                 f"Cannot append to the table at {record_path!r}: {exc}. Nothing was written."
             ) from exc
 
-        # Deduplicate within the incoming batch (keep last)
-        records = self._deduplicate_within_table(records)
-
-        durable: set[bytes] = set()
-        if skip_duplicates:
-            records, durable = self._filter_existing_records(record_key, records)
-            if records.num_rows == 0:
-                report_records(record_key, added=set(), durable=durable)
-                return
-        else:
-            # Check for conflicts in the pending batch only
-            input_ids = set(
-                cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
-            )
-            pending_conflicts = input_ids & self._pending_record_ids[record_key]
-            if pending_conflicts:
-                raise ValueError(
-                    f"Records with IDs {pending_conflicts} already exist in the "
-                    f"pending batch. Use skip_duplicates=True to skip them."
-                )
-
-        # Add to pending batch
-        existing_pending = self._pending_batches.get(record_key)
-        if existing_pending is None:
-            self._pending_batches[record_key] = records
-        else:
-            self._pending_batches[record_key] = pa.concat_tables(
-                [existing_pending, records]
-            )
-        pending_ids = cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
-        added = set(pending_ids)
-        self._pending_record_ids[record_key].update(added)
-        self._pending_commits.record_receipts(record_key, added)
-        report_records(record_key, added=added, durable=durable)
-
-        if flush:
-            self.flush()
+        return records
 
     # ------------------------------------------------------------------
     # Flush

@@ -890,9 +890,11 @@ def test_a_refused_read_leaves_every_nested_cache_unchanged(
     assert _stored_cache(inner, inner_db).num_rows == 3
 
 
+@pytest.mark.parametrize("deferred", [False, True], ids=["previewed", "deferred"])
 def test_checking_for_new_data_leaves_a_nested_delivery_for_the_read(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deferred: bool
 ) -> None:
+    """Freshness leaves publication to the read even when preview is unavailable."""
     path = tmp_path / "readings.csv"
     inner_db, outer_db = InMemoryArrowDatabase(), InMemoryArrowDatabase()
 
@@ -906,13 +908,20 @@ def test_checking_for_new_data_leaves_a_nested_delivery_for_the_read(
     assert _presented(inner) == ROWS[1:]
     inner_before = _stored_cache(inner, inner_db)
     outer = inner.cached(outer_db)
+    if deferred:
+        monkeypatch.setattr(
+            inner_db, "preview_appended_rows", lambda *_args, **_kwargs: None
+        )
 
     _write(path, _changed(ROWS, ("s1", 1)))
     assert outer.check_for_new_data()
     assert _stored_cache(inner, inner_db).equals(inner_before)
     with pytest.raises(CachedSourceChangedRowError):
         _ = outer.as_table()
-    assert _stored_cache(inner, inner_db).equals(inner_before)
+    if deferred:
+        assert _stored_cache(inner, inner_db).num_rows == len(ROWS)
+    else:
+        assert _stored_cache(inner, inner_db).equals(inner_before)
     assert _stored_cache(outer, outer_db).equals(outer_before)
 
 

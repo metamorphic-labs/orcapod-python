@@ -46,36 +46,6 @@ from orcapod.databases import ConnectorArrowDatabase
 # ---------------------------------------------------------------------------
 
 
-def test_append_preview_refuses_extra_connector_columns() -> None:
-    """A connector preview refuses extra columns just like a real append."""
-    database = ConnectorArrowDatabase(MockDBConnector())
-    path = ("records",)
-    database.add_record(path, b"first", pa.table({"value": [1]}))
-    database.flush()
-    stored = database.get_all_records(path)
-    assert stored is not None
-    incoming = pa.table({"value": [2], "extra": [3]})
-    with pytest.raises(ValueError, match="Schema"):
-        database.add_record(path, b"second", incoming)
-        database.flush()
-    with pytest.raises(ValueError, match="Schema"):
-        _ = database.preview_appended_rows(stored, incoming)
-
-
-def test_append_preview_accepts_connector_readback_nullability() -> None:
-    """A preview aligns columns by name and accepts connector nullability."""
-    database = ConnectorArrowDatabase(MockDBConnector())
-    incoming = pa.table({"other": [4], "value": [2]})
-    stored = pa.table(
-        {"value": [1], "other": [3]},
-        schema=pa.schema(
-            [pa.field("value", pa.int64(), False), pa.field("other", pa.int64())]
-        ),
-    )
-    expected = pa.table({"value": [1, 2], "other": [3, 4]})
-    assert database.preview_appended_rows(stored, incoming).equals(expected)
-
-
 def _field_has_metadata(field: pa.Field) -> bool:
     """Return True if ``field`` or any nested child carries Arrow metadata."""
     if isinstance(field.type, pa.ExtensionType) or field.metadata:

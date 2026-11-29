@@ -1009,7 +1009,8 @@ one row, so the cache never takes a second, different row under a record id it h
 Nested caches check the delivery at every level before writing rows, including through a
 bound source proxy or a `DerivedSource(tags_as_data=...)` with explicit record key columns.
 A positional derivation uses its origin cache's read order, so its origin may write rows
-before an enclosing cache refuses them.
+before an enclosing cache refuses them. When a store needs a real append to determine
+what it will return, the enclosing cache checks those rows after the inner cache writes.
 
 Use a new `cache_path` or cache database for changed data. With an automatic cache path,
 giving the source a new `source_id` also selects a new cache.
