@@ -14,6 +14,7 @@ from functools import cached_property
 import pyarrow as pa
 
 
+from orcapod.semantic_types.nested_storage import UserClassSetNotStorableError
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 
 
@@ -44,6 +45,8 @@ class SemanticSchemaConverter:
                 "Either python_schema or arrow_schema must be provided to initialize SemanticSchemaConverter."
             )
 
+        # Keep the deferred write plan aligned with the schema resolved above.
+        self._python_schema_items = tuple(self.python_schema.items())
         self._arrow_to_python_converters: dict[str, Callable[[Any], Any]] = {}
 
         for field in self.arrow_schema:
@@ -54,10 +57,15 @@ class SemanticSchemaConverter:
     @cached_property
     def _python_to_arrow_converters(self) -> dict[str, Callable[[Any], Any]]:
         """Build write converters only when converting Python rows."""
-        return {
-            name: self.universal_converter.get_python_to_arrow_converter(python_type)
-            for name, python_type in self.python_schema.items()
-        }
+        converters = {}
+        for name, python_type in self._python_schema_items:
+            try:
+                converters[name] = (
+                    self.universal_converter.get_python_to_arrow_converter(python_type)
+                )
+            except UserClassSetNotStorableError as exc:
+                raise UserClassSetNotStorableError(f"Column {name!r}: {exc}") from exc
+        return converters
 
     def python_dict_to_struct_dict(self, record: dict[str, Any]) -> dict[str, Any]:
         """

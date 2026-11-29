@@ -589,6 +589,29 @@ class CustomRebuiltSource(DictSource):
         )
 
 
+def test_precomputed_write_retains_schema_after_caller_mutation() -> None:
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    schema = {"x": int}
+    precomputed = SemanticSchemaConverter(converter, python_schema=schema)
+    schema.clear()
+
+    assert precomputed.python_dicts_to_arrow_table([{"x": 1}]).to_pylist() == [{"x": 1}]
+
+
+def test_precomputed_set_write_refusal_names_the_column() -> None:
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    schema = {"points": set[Point]}
+    converter.ensure_types_registered_for_schemas(Schema(schema))
+    precomputed = SemanticSchemaConverter(converter, python_schema=schema)
+
+    with pytest.raises(
+        UserClassSetNotStorableError, match=r"^Column 'points': .*use list\[Point\]\."
+    ):
+        precomputed.python_dicts_to_arrow_table([{"points": {Point(1)}}])
+
+
 def test_declarations_inference_and_arrow_reads_skip_the_check() -> None:
     with guard_calls() as calls:
         pod = op.function_pod(output_keys="points")(points_sync)
