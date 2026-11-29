@@ -172,7 +172,6 @@ def test_delta_job_and_cached_source(
                 "sas_token",
                 "bearer_token",
                 "azure_client_secret",
-                "federated_token_file",
                 "azure_fabric_session_token",
             ),
             id="azure",
@@ -189,11 +188,7 @@ def test_delta_job_and_cached_source(
                 "google_proxy_url": "http://proxy.example.test:8080",
             },
             (
-                "google_service_account",
-                "service_account_path",
-                "google_service_account_path",
                 "google_service_account_key",
-                "application_credentials",
                 "google_bearer_token",
                 "certificate_password",
             ),
@@ -221,7 +216,6 @@ def test_delta_job_and_cached_source(
                 "access_key_id",
                 "secret_access_key",
                 "aws_token",
-                "container_authorization_token_file",
                 "aws_sse_customer_key_base64",
             ),
             id="s3",
@@ -298,25 +292,20 @@ def test_delta_omits_credential_options_from_upstream_parsers(
     native_keys = """
         access_key_id aws_access_key_id secret_access_key aws_secret_access_key
         token session_token aws_token aws_session_token
-        aws_container_authorization_token_file container_authorization_token_file
         sse_customer_key_base64 aws_sse_customer_key_base64
         access_key account_key master_key azure_storage_access_key
         azure_storage_account_key azure_storage_master_key
         sas_key sas_token azure_storage_sas_key azure_storage_sas_token
         bearer_token azure_storage_token
         client_secret azure_client_secret azure_storage_client_secret
-        federated_token_file azure_federated_token_file
         fabric_session_token azure_fabric_session_token
-        service_account service_account_path google_service_account
-        google_service_account_path service_account_key google_service_account_key
-        application_credentials google_application_credentials
+        service_account_key google_service_account_key
         access_token unity_access_token databricks_access_token databricks_token
         unity_client_secret databricks_client_secret
-        unity_federated_token_file databricks_federated_token_file
     """.split()
-    retained_omissions = """
+    legacy_secret_keys = """
         aws_access_key_id_dynamodb aws_secret_access_key_dynamodb
-        aws_session_token_dynamodb aws_external_id external_id
+        aws_session_token_dynamodb
         certificate_password google_bearer_token
     """.split()
     # delta-rs python/Cargo.toml selects these OpenDAL 0.56.0 services.
@@ -324,7 +313,7 @@ def test_delta_omits_credential_options_from_upstream_parsers(
     opendal_keys = {
         "s3": """
             access_key_id aws_access_key_id secret_access_key aws_secret_access_key
-            session_token aws_session_token aws_token token external_id
+            session_token aws_session_token aws_token token
             server_side_encryption_customer_key aws_sse_customer_key_base64
         """,
         "azblob": """
@@ -334,10 +323,9 @@ def test_delta_omits_credential_options_from_upstream_parsers(
         """,
         "azdls": "account_key client_secret sas_token",
         "gcs": """
-            credential google_service_account_key service_account_key
-            credential_path google_application_credentials token
+            credential google_service_account_key service_account_key token
         """,
-        "oss": "access_key_id access_key_secret security_token oidc_token_file",
+        "oss": "access_key_id access_key_secret security_token",
         "obs": "access_key_id secret_access_key",
         "cos": "secret_id secret_key",
         "tos": """
@@ -350,10 +338,9 @@ def test_delta_omits_credential_options_from_upstream_parsers(
         "webhdfs": "delegation",
         "webdav": "password token",
         "ftp": "password",
-        "sftp": "key",
         "hf": "token",
     }
-    expected_keys: set[str] = set(native_keys + retained_omissions)
+    expected_keys: set[str] = set(native_keys + legacy_secret_keys)
     expected_keys.update(
         f"opendal.{key}" for keys in opendal_keys.values() for key in keys.split()
     )
@@ -386,6 +373,71 @@ def test_delta_omits_credential_options_from_upstream_parsers(
         open_table.assert_called_once_with(f"{uri}/table", storage_options=public)
     output = path.read_text() + caplog.text
     assert all(secret not in output for secret in private.values())
+
+
+@pytest.mark.parametrize(
+    ("uri", "locator_keys", "role_keys"),
+    [
+        (
+            "gs://fixtures/data",
+            "google_service_account google_service_account_path service_account "
+            "service_account_path google_application_credentials application_credentials",
+            "",
+        ),
+        (
+            "opendal+gcs://fixtures/data",
+            "opendal.credential_path opendal.google_application_credentials",
+            "",
+        ),
+        ("opendal+sftp://localhost/data", "opendal.key", ""),
+        (
+            "opendal+oss://fixtures/data",
+            "opendal.oidc_token_file",
+            "opendal.role_arn opendal.oidc_provider_arn",
+        ),
+        (
+            "az://fixtures/data",
+            "azure_federated_token_file federated_token_file",
+            "",
+        ),
+        (
+            "uc://catalog/schema/fixture",
+            "unity_federated_token_file databricks_federated_token_file",
+            "",
+        ),
+        (
+            "s3://fixtures/data",
+            "aws_container_authorization_token_file container_authorization_token_file "
+            "aws_web_identity_token_file web_identity_token_file",
+            "aws_external_id external_id aws_role_arn role_arn "
+            "aws_iam_role_arn aws_s3_assume_role_arn",
+        ),
+        (
+            "opendal+s3://fixtures/data",
+            "",
+            "opendal.external_id opendal.role_arn opendal.role_session_name",
+        ),
+    ],
+)
+def test_delta_preserves_credential_locators_and_role_options(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    uri: str,
+    locator_keys: str,
+    role_keys: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    # Use distinct strings to catch dropped aliases, normalization, and rewrites.
+    options = {
+        key.title(): f"  ./fixtures/λ/{key}.json  " for key in locator_keys.split()
+    } | {key.upper(): f"  arn:example:fixture:λ/{key}  " for key in role_keys.split()}
+    path = tmp_path / "job.json"
+    saved = _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
+    job = PipelineJob.load(path)
+    resaved_path = tmp_path / "resaved.json"
+    job.save(resaved_path)
+    assert saved["database"]["storage_options"] == options
+    assert resaved_path.read_bytes() == path.read_bytes()
 
 
 # On main, saving and loading a Delta binding preserves these strings as supplied.
@@ -522,7 +574,7 @@ def test_delta_aws_role_settings_reach_backend_after_round_trip(
         token_file_key: str(tmp_path / "web-identity.jwt"),
         "AWS_REGION": "us-east-1",
     }
-    private = {"AWS_EXTERNAL_ID": SECRET, "AWS_SECRET_ACCESS_KEY": SECRET}
+    private = {"AWS_SECRET_ACCESS_KEY": SECRET}
     options = public | private
     if reverse:
         options = dict(reversed(options.items()))

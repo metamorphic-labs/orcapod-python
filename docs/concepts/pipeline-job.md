@@ -546,7 +546,9 @@ the **Nodes** table below the picture for each node's columns and status.
 ## Saving and loading
 
 `job.save(path)` writes the graph, database locations and source settings to a JSON file.
-Delta omits its listed credential option keys and saves all other values verbatim.
+Delta omits recognized options that carry secret values, such as access keys,
+tokens, and inline service-account keys. It saves all other values verbatim,
+including credential-file paths, role ARNs, and AWS external IDs.
 For PostgreSQL, when psycopg parses the connection string and finds `password`,
 `sslpassword`, or `oauth_client_secret`, it serializes the remaining settings. This
 includes omitting a URI password that psycopg returns as the `password` keyword.
