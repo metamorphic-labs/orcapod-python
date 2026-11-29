@@ -33,7 +33,7 @@ class TestSourceNodeHashStability:
 
     For tag_schema=Schema({"id": int}), data_schema=Schema({"value": float}),
     name="slot_a":
-      content_hash  = semantic_v1:f592d8db11dd79a9ce34502338df4262002079a573dd33a006d7f971e5cd4bd1
+      node_hash     = node_hash_v1:f816b8f1739e1a7e4f4b68da02727c59592d53ecb0de6bd6e8849f1be7c618c1
       pipeline_hash = semantic_v1:58ec9593e8ccbc9e69c3a6b959932ae2a2f7c5d6705bec0a7edef9a1bf763b3b
     """
 
@@ -48,25 +48,21 @@ class TestSourceNodeHashStability:
         )
         assert node_a.node_hash() == node_b.node_hash()
 
-    def test_content_hash_stable_value(self, tag_schema, data_schema):
-        """content_hash must match the value anchored at migration time.
-
-        Digest (hex): f592d8db11dd79a9ce34502338df4262002079a573dd33a006d7f971e5cd4bd1
-
-        Note: hash changed in ENG-493 when identity_structure() prefix was updated
-        from ``"SourceSpec"`` to ``"source_node"`` to better reflect the node type.
-        """
+    def test_node_hash_stable_value(self, tag_schema, data_schema):
+        """Pin the declaration's graph identity while its content hash is undefined."""
+        from orcapod.core.identity_chains import NODE_HASH_LABEL
         from orcapod.core.nodes.source_node import SourceNode
         from orcapod.types import ContentHash
 
         node = SourceNode(name="slot_a", tag_schema=tag_schema, data_schema=data_schema)
-        expected = ContentHash(
-            method="semantic_v1",
+        assert node.node_hash() == ContentHash(
+            method=NODE_HASH_LABEL,
             digest=bytes.fromhex(
-                "f592d8db11dd79a9ce34502338df4262002079a573dd33a006d7f971e5cd4bd1"
+                "f816b8f1739e1a7e4f4b68da02727c59592d53ecb0de6bd6e8849f1be7c618c1"
             ),
         )
-        assert node.content_hash() == expected
+        with pytest.raises(UnboundSourceError, match="unbound.*slot_a"):
+            node.content_hash()
 
     def test_pipeline_hash_is_deterministic(self, tag_schema, data_schema):
         from orcapod.core.nodes.source_node import SourceNode
