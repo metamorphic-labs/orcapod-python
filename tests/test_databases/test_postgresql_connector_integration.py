@@ -609,7 +609,7 @@ def test_function_node_job_refused(connector: PostgreSQLConnector) -> None:
     with pytest.raises(UnstorableColumnError) as exc_info:
         with job:
             _ = double.pod(source, label="dbl")
-    assert exc_info.value.column == "__pf_exec_executor_info"
+    assert exc_info.value.column == "__pf_var_output_keys"
     assert connector.get_table_names() == []
 
 
