@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import UserDict
 from dataclasses import make_dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -164,11 +165,9 @@ class TestOrcapodConfigFromDict:
 
         data = {
             "hashing": {},
-            "datetime": {"timezone_policy": "coerce_utc"},
             "display": {"max_rows": 100, "show_source_columns": True},
         }
         cfg = OrcapodConfig.from_dict(data)
-        assert cfg.datetime.timezone_policy == "coerce_utc"
         assert cfg.display.max_rows == 100
         assert cfg.display.show_source_columns is True
 
@@ -192,7 +191,6 @@ class TestOrcapodConfigFromDict:
 
     def test_source_path_appears_in_warning(self, caplog):
         import logging
-        from pathlib import Path
 
         from orcapod.config import OrcapodConfig
 
@@ -201,6 +199,15 @@ class TestOrcapodConfigFromDict:
                 {"bad_section": {}}, source_path=Path("/some/config.toml")
             )
         assert "/some/config.toml" in caplog.text
+
+    def test_removed_datetime_section_warns_and_uses_defaults(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
+
+        cfg = OrcapodConfig.from_dict({"datetime": {"timezone_policy": "coerce_utc"}})
+        assert cfg == DEFAULT_CONFIG
+        assert "Unknown config section 'datetime'" in caplog.text
 
     def test_non_dict_hashing_section_warns_and_uses_defaults(self, caplog):
         import logging
@@ -224,6 +231,17 @@ class TestOrcapodConfigFromDict:
 
 
 class TestLoadConfig:
+    def test_removed_datetime_section_warns_and_uses_defaults(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from orcapod.config import DEFAULT_CONFIG, load_config
+
+        project_cfg = tmp_path / "orcapod_config.toml"
+        _ = project_cfg.write_text('[datetime]\ntimezone_policy = "coerce_utc"\n')
+        cfg = load_config(project_cfg, tmp_path / "missing.toml")
+        assert cfg == DEFAULT_CONFIG
+        assert f"Unknown config section 'datetime' in {project_cfg}" in caplog.text
+
     def test_no_files_returns_default(self, tmp_path):
         from orcapod.config import DEFAULT_CONFIG, load_config
 

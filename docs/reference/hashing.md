@@ -5,10 +5,8 @@ orcapod-python framework. For conceptual background on the two identity chains
 (`content_hash` and `pipeline_hash`), see [Identity & Hashing](../concepts/identity.md).
 Every hash listed here that Orcapod stores or embeds in a name is pinned as a golden value;
 how released values are protected is described in [Golden Hashes](golden-hashes.md). A
-release freezes every golden value except those of the provisional operators
-(`orcapod.operators.PROVISIONAL_OPERATORS`, such as `Filter` and `GroupBy`) and of every step downstream
-of one: their identity may still change in a later release (see
-[Provisional operators](../concepts/operators.md#provisional-operators)).
+release freezes the golden values outside the [provisional files](golden-hashes.md#provisional-files).
+The identities of provisional features and hashes downstream may change in a later release.
 
 ---
 
@@ -93,9 +91,8 @@ Hash labels:
 | `batch_v1` | the folded source id and record id of `Batch` (site 6b) | `BATCH_FOLD_LABEL`, `core/operators/batch.py` |
 | `group_v1` | the folded source id and record id of `GroupBy` (site 6b), and the merged source-info token of a data-tag group key | `GROUP_BY_FOLD_LABEL`, `core/operators/group_by.py` |
 | `join_v1` | the merged source-info token of a key that is a data-tag on several inputs of a `Join` (site 6b) | `JOIN_FOLD_LABEL`, `core/operators/join.py` |
-| `slot_name_v1` | SHA-256 of the canonical tuple `("slot", name)` | `SLOT_NAME_HASH_LABEL`, `core/identity_chains.py` |
-| `source_chain_v1` | SHA-256 of the canonical tuple of upstream source chains, with any local contribution | `SOURCE_CHAIN_HASH_LABEL`, `core/identity_chains.py` |
-| `name_chain_v1` | SHA-256 of the canonical tuple of upstream name chains, with any local contribution | `NAME_CHAIN_HASH_LABEL`, `core/identity_chains.py` |
+| `source_chain_v1` | SHA-256 of the canonical tuple `(entry, [upstream source chains])` | `SOURCE_CHAIN_HASH_LABEL`, `core/identity_chains.py` |
+| `name_chain_v1` | SHA-256 of the canonical tuple `(entry, [upstream name chains])` | `NAME_CHAIN_HASH_LABEL`, `core/identity_chains.py` |
 | `content_hash_v1` | SHA-256 of the canonical tuple of the pipeline hash and source chain | `CONTENT_HASH_LABEL`, `core/identity_chains.py` |
 | `node_hash_v1` | SHA-256 of the canonical tuple of the pipeline hash and name chain | `NODE_HASH_LABEL`, `core/identity_chains.py` |
 | `sha256` | the file content hash: SHA-256 of the file's bytes | `SHA256_ALGORITHM`, `hashing/hash_utils.py` |
@@ -299,22 +296,26 @@ reordered.
 ## Structure, source and name chains
 
 A stream, invocation or job node carries three chains. `pipeline_hash()` describes the
-structure. `source_chain()` starts at each slot with the bound source's own content hash.
-`name_chain()` starts with the slot's name. A raw stream outside a slot contributes
-an anonymous name term. Display labels do not participate. A single-input step passes both chains
-through unchanged unless the step contributes a term of its own. Ordered groups pool
-inputs in argument order. Commutative groups use the pipeline hash's canonical order,
-including when a group contains other groups. Within a tie the source and name chains
-each sort their own values. Repeated inputs contribute at every position.
+structure. Each node hashes its typed source or name entry with the list of upstream
+values for that chain. A slot uses `("source", bound_source_identity)` and
+`("slot", slot_name)` as its entries. An uncaptured root source uses its source name,
+and a raw stream uses `("slot", None)`. An entry of `None` marks a step with no local
+contribution. Display labels do not participate.
+
+Ordered groups use argument order. Commutative groups use the pipeline hash's canonical
+order, including when a group contains other groups. Each chain sorts its own values
+within a structural tie. Repeated inputs contribute at every position, and a shared
+upstream is hashed once per chain.
 
 `node_hash()` combines the pipeline hash and the name chain. The chain-based content
-hash combines the pipeline hash and the source chain and is undefined while any
-contributing slot is unbound. The chain-based content hash is available internally as
+hash combines the pipeline hash and the source chain. Reading either the source chain
+or the chain-based content hash raises `UnboundSourceError` while a contributing slot
+is unbound. The chain-based content hash is available internally as
 `_chain_content_hash()` until the switch to `content_hash()`. Orcapod continues to use
 the existing hashes for graph keys and persistence. ITL-1590 tracks cases where the
 existing pipeline hash depends on source equality within a commutative input tie.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
-input uses the saved pipeline hash and passes through that input's chains, even when
+input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
 inputs needs its input symmetry and reports an undefined identity for either chain
 or combined hash.
@@ -337,7 +338,7 @@ schema. The legacy symmetry check uses the inputs' content digests to form a
 set. The step 1 accessors report an undefined identity when that check needs
 the polling implementation.
 
-A plain derived source, including one wrapped in a cache, has no source chain while
+A plain derived source, including one wrapped in a cache, reports an undefined source chain while
 a contributing slot of its origin is unbound. Chain accessors report an undefined
 identity when they would have to build a lazy upstream from rows or hash a raw
 Arrow stream's rows. A raw Arrow stream can report its node hash from its schema
@@ -369,7 +370,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | Location | What is hashed | Algorithm / label | Used as | Call sites |
 |---|---|---|---|---|
 | structure hasher | a Python value as a tagged JSON tree | SHA-256 of canonical JSON, `semantic_v1` | every `content_hash()` / `pipeline_hash()`, type and function hash; the names built on schema hashes | `hashing/semantic_hashing/semantic_hasher.py:SemanticAwarePythonHasher._hash_to_content_hash` |
-| three-chain hashes | a slot name, a pool of upstream chains, or the pipeline hash paired with one chain | SHA-256 of canonical JSON, with the corresponding chain or combined-hash label | into a hash for chain pooling and combining, or returned by an identity accessor | `core/identity_chains.py:_hash`, `core/identity_chains.py:_pool`, `core/identity_chains.py:IdentityChainsMixin._identity_hash`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.<genexpr>`, `core/identity_chains.py:IdentityChainsMixin._chain_content_hash`, `core/identity_chains.py:IdentityChainsMixin.node_hash`, `core/sources/polling_source.py:PollingSource._identity_node_pipeline_hash` |
+| three-chain hashes | a typed entry with its list of upstream chains, or the pipeline hash paired with one chain | SHA-256 of canonical JSON, with the corresponding chain or combined-hash label | into a hash for chain construction and combining, or returned by an identity accessor | `core/identity_chains.py:_hash`, `core/identity_chains.py:_pool_group`, `core/identity_chains.py:IdentityChainsMixin._identity_hash`, `core/identity_chains.py:IdentityChainsMixin._identity_chain_hash`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.hash_chain`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.<genexpr>`, `core/identity_chains.py:IdentityChainsMixin._chain_content_hash`, `core/identity_chains.py:IdentityChainsMixin.node_hash`, `core/sources/polling_source.py:PollingSource._identity_node_pipeline_hash` |
 | Arrow hasher | a table after the semantic visitor | starfix, `arrow_v1` (a table Orcapod built: float rule on); `hash_table_strict`: `arrow_strict_v1` (a pyarrow table given as a value: every bit counts); `hash_table_ordered`: `arrow_ordered_v1` (a library value's digest: every bit counts); `hash_schema`: `arrow_schema_v1` | row data hashes, entry ids, row keys, default source ids, table values; every schema in an identity | `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_strict`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_ordered`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_schema`, `hashing/arrow_hashers.py:StarfixArrowHasher._digest`, `hashing/starfix_digest.py:_digest_table`, `hashing/starfix_digest.py:digest_schema` |
 | file hasher | a file's bytes | SHA-256 of the bytes, label `sha256`. Hashers, cache writes, and data context loading reject other algorithms. Direct cache lookups for other labels miss (ITL-1155). Custom file hasher results are verified against SHA-256 of the file bytes. | `File` value hash | `hashing/hash_utils.py:hash_file`, `hashing/semantic_hashing/builtin_handlers.py:FileHandler.handle`, `hashing/file_hashers.py:verified_file_hash`, `hashing/file_hashers.py:canonical_file_hash`, `hashing/file_hashers.py:_validated_file_digest`, `hashing/hash_cachers.py:InMemoryHashCacher.put`, `hashing/hash_cachers.py:SqliteHashCacher.get`, `hashing/hash_cachers.py:SqliteHashCacher.put`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.get`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.put` |
 | directory hasher | a directory tree | Merkle tree of SHA-256 entries, `directory_v1`; file leaves taken with their label. The handler verifies custom directory hashes against the library Merkle procedure. | `Directory` value hash | `hashing/directory_hashers.py:BasicDirectoryHasher.hash_directory`, `hashing/directory_hashers.py:_hash_dir`, `hashing/semantic_hashing/builtin_handlers.py:DirectoryHandler.handle`, `hashing/directory_hashers.py:verified_directory_hash`, `hashing/directory_hashers.py:canonical_directory_hash` |
@@ -1516,10 +1517,22 @@ November 26, 2026; to be reconsidered in ITL-1475).
 
 ## 4. Side-Effect Log Key & Invocation Hash
 
-Side-effect pods (and `FunctionPod` instances with a `ctx_arg_name`) are keyed by the entry id
-of §3 (site 7), computed by the same function. Pod-version scoping is handled at the delivery
-log's table-path level via `pipeline_hash()` and `uri`, not at the preimage level — consistent
-with how `FunctionJobNode` scopes its pipeline table in §3.
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
+Side-effect pods check delivery by the entry id of §3 (site 7). A function pod configured
+with `ctx_arg` uses that same entry id for its invocation hash and its input data hash
+for result reuse. The side-effect pod scopes its delivery log by `pipeline_hash()` and
+`uri` in the table path, as a function job node scopes its pipeline table in §3.
 
 The `invocation_hash` string is composed from two `ContentHash` components and exposed to
 the pod function as an idempotency key via `InvocationContext.invocation_hash`.
@@ -2083,9 +2096,9 @@ a null. A source whose table has such a column fails when it is constructed.
 A label names the algorithm that produced one hash. It does not say which generation of
 Orcapod's hashing a stored row belongs to. That is the **data context**: one key that changes
 whenever any existing hash value can change (the hashers, the identity definitions, the
-record-id recipes, the libraries behind them). This does not cover a provisional operator:
-its identity, and every hash downstream of one, can change in a later release under the same
-key ([Provisional operators](../concepts/operators.md#provisional-operators)). Orcapod v0.3
+record-id recipes, the libraries behind them). Provisional features and their downstream
+hashes can change in a later release under the same key
+([Provisional files](golden-hashes.md#provisional-files)). Orcapod v0.3
 writes `std:v1:default`; everything stored before v0.3 is the earlier generation,
 `std:v0.1:default`. The manifest of
 the current data context is `orcapod/contexts/data/v1.json`. It is frozen at the release of
@@ -2105,7 +2118,7 @@ Every row Orcapod stores names its data context in the column `__data_context`:
 | Function result table | `rdb_v1`, after the revision of the data function type's record (`.../python.function.v1/rev1/rdb_v1`; see [Data function types](data-function-types.md)) |
 | Operator-node cache table | `odb_v3` |
 | Cached-source table | `sdb_v2` |
-| Side-effect invocation log | `tdb_v2` |
+| Side-effect invocation log | `tdb_v2` (provisional in 0.4.0) |
 
 The layout component is always the last component of a table's path, also when a
 `CachedSource` is given an explicit `cache_path`. The `sdb_v2` layout stores

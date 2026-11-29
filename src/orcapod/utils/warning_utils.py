@@ -29,8 +29,10 @@ def outside_orcapod_stacklevel() -> int:
     return 2
 
 
-def warn_at_frame(message: str, category: type[Warning], frame: FrameType) -> None:
-    """Issue a warning shown at ``frame``'s line, at every call.
+def warn_at_frame(
+    message: str | Warning, category: type[Warning], frame: FrameType | None
+) -> None:
+    """Issue a warning at every call, using ``frame``'s line when available.
 
     The one place Orcapod issues a warning at a frame it names (ITL-1344), for the
     warnings of a run, which are shown at the user's line that started it. Each call
@@ -61,17 +63,23 @@ def warn_at_frame(message: str, category: type[Warning], frame: FrameType) -> No
     a module with no file on disk (a zip import) is shown on every version.
 
     Args:
-        message: The warning's text.
+        message: The warning's text or an existing warning instance.
         category: The warning's class.
-        frame: The frame whose file, line and module name the warning is shown at.
+        frame: The frame whose file, line and module name the warning is shown at,
+            or ``None`` to report from this module when the caller frame is unavailable.
     """
-    filename = frame.f_code.co_filename
-    _ = linecache.lazycache(filename, frame.f_globals)
+    if frame is None:
+        filename, lineno, module = __file__, 1, __name__
+    else:
+        filename = frame.f_code.co_filename
+        lineno = frame.f_lineno
+        module = frame.f_globals.get("__name__")
+        _ = linecache.lazycache(filename, frame.f_globals)
     warnings.warn_explicit(
         message,
         category,
         filename,
-        frame.f_lineno,
-        module=frame.f_globals.get("__name__"),
+        lineno,
+        module=module,
         registry=None,
     )
