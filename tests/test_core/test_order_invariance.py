@@ -145,7 +145,7 @@ from .operators.several_items import (
     make_source,
 )
 from .order_rules import KNOWN_VIOLATIONS, ORDER_EXCEPTIONS
-from .sources.test_source_arrow_validation import _Connector
+from .sources.test_source_arrow_validation import _Connector, _PostgreSQLConnector
 from tests.test_databases import fake_spiral_sdk
 
 pytestmark = [
@@ -1153,12 +1153,11 @@ def test_database_stream_and_rows_agree_on_tag_data_and_token_fields(
                 )
                 _assert_stream_and_row_fields(stream, native_async=False)
         else:
-            connector = _Connector(raw)
             # The shared fixture defaults to a different key; use this table's key.
             if kind is PostgreSQLTableSource:
                 monkeypatch.setattr(
                     "orcapod.core.sources.postgresql_table_source.PostgreSQLConnector",
-                    lambda *args, **kwargs: connector,
+                    lambda dsn: _PostgreSQLConnector(raw, dsn),
                 )
                 stream = PostgreSQLTableSource(
                     "postgresql://localhost/test",
@@ -1169,7 +1168,7 @@ def test_database_stream_and_rows_agree_on_tag_data_and_token_fields(
                 )
             else:
                 stream = DBTableSource(
-                    connector,
+                    _Connector(raw),
                     "rows",
                     tag_columns=tags,
                     source_id="rows",
