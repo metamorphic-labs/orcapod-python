@@ -902,13 +902,15 @@ class ProvisionalHashWarning(UserWarning):
     with data context v1. The warning is issued once per source kind per process, when
     the source is constructed (also from a saved config).
 
-    The ``tags_as_data`` argument itself is provisional (ITL-1020). Its warning is
-    issued once per process on the first use of a non-empty mapping.
-
     To silence it, call ``warnings.filterwarnings("ignore",
     category=ProvisionalHashWarning)`` after importing Orcapod. Python's ``-W`` option
     and ``PYTHONWARNINGS`` cannot name this class: they are read before installed
     packages can be imported.
+
+    Warning:
+        ``tags_as_data`` may change or be removed in a later version (ITL-1020).
+        A non-empty mapping warns once per route per process. Prefer a data-tag
+        at the source, or start with data and promote it to a data-tag if needed.
     """
 
 

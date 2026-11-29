@@ -233,8 +233,7 @@ class GroupBy(UnaryOperator):
     the input.  The members' values of a dropped plain tag are not carried
     anywhere.  If a downstream step needs to know which member each element
     came from, make that value a data column before grouping: declare the tag
-    a data-tag at the source (the default), declare it as data, or use
-    ``DerivedSource(origin, tags_as_data={...})``.
+    a data-tag at the source (the default), or declare it as data.
 
     Members are sorted by the input's non-group-key tags in name order, each
     ascending with nulls last, then by the ``record_id`` columns and then the
@@ -289,6 +288,12 @@ class GroupBy(UnaryOperator):
     Contrast with ``Batch``, which partitions by row count for throughput.  It
     has no key, so it keeps every tag column, list-valued: those lists are
     what tells a batch's members apart.
+
+    Warning:
+        ``DerivedSource(origin, tags_as_data={...})`` can copy an existing
+        plain tag into data before grouping, but ``tags_as_data`` may change or be
+        removed in a later version. Prefer a data-tag at the source, or start
+        with data and promote it to a data-tag if needed.
 
     Args:
         by: Tag column names to group on, in any order (a set too), or one

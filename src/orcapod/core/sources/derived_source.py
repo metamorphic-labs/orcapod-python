@@ -17,6 +17,7 @@ from typing_extensions import override
 from orcapod.core.identity_chains import require_bound_identity_origin
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.provisional import (
+    TagsAsDataRoute,
     warn_provisional_source,
     warn_provisional_tags_as_data,
 )
@@ -174,8 +175,13 @@ class DerivedSource(RootSource):
             ``<algorithm label>:<hex>`` of the origin's content hash, so its id is
             ``derived_v1:semantic_v1:<hex>``.
         tags_as_data: Maps a tag column of the origin to the name of the data
-            column that receives a copy of it. This argument is provisional and
-            may change or be removed in a later version.
+            column that receives a copy of it.
+
+            :::caution[Provisional]
+            `tags_as_data` may change or be removed in a later version. Start
+            with a data-tag at the source, or start with data and promote it
+            to a data-tag if needed.
+            :::
         record_id_columns: Key columns whose values identify a row in record IDs and
             provenance tokens, instead of the row position. Only with
             ``tags_as_data``.
@@ -269,6 +275,9 @@ class DerivedSource(RootSource):
         from orcapod.core.nodes.staleness import RunHoldingNode
         from orcapod.pipeline.source_consistency import require_live_source_bindings
 
+        # A direct constructor call can also take a job node. The two as_source
+        # methods explicitly identify their route.
+        route: TagsAsDataRoute = kwargs.pop("_tags_as_data_route", "DerivedSource")
         key_columns = normalize_record_id_columns(record_id_columns)
         if tags_as_data is None:
             if isinstance(origin, RootSource):
@@ -307,7 +316,7 @@ class DerivedSource(RootSource):
             source_id = hash_source_name(origin.content_hash())
         super().__init__(source_id=source_id, **kwargs)
         if self._tags_as_data:
-            warn_provisional_tags_as_data()
+            warn_provisional_tags_as_data(route)
         self._origin = origin
         self._record_id_columns = key_columns
         self._key_columns = key_columns or ()

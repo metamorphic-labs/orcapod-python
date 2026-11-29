@@ -1033,9 +1033,12 @@ per source kind per process; filter its class to silence it, as for
     with a data-tag at the source, or start with data and promote it to a data-tag
     if needed. How to promote a plain tag to a data-tag is still being designed.
 
-    A non-empty mapping warns once per process across `DerivedSource`,
-    `node.as_source()` and `SpiralDBTableSource`. This warning covers the argument
-    itself and is separate from the warning about `DerivedSource` identity.
+    A non-empty mapping warns on first use per process for each of
+    `DerivedSource`, `node.as_source()` (shared by function and operator nodes),
+    and `SpiralDBTableSource`. Loading a job with such a mapping also warns for
+    that route, even if the source stays unbound. Saved node-backed sources use
+    the `node.as_source()` route. The warning about `DerivedSource` identity is
+    still issued separately.
 
 ## What a source does at a run
 

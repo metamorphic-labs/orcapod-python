@@ -270,9 +270,10 @@ def test_derived_source_warns_once_for_every_form_and_node_kind() -> None:
             _ = build(job)
             _ = build(job)
     messages = _provisional_warnings(caught)
-    assert len(messages) == 2, messages
+    assert len(messages) == 3, messages
     assert messages[0].startswith("DerivedSource is provisional")
-    assert messages[1].startswith("tags_as_data is provisional")
+    assert messages[1].endswith("Used via DerivedSource.")
+    assert messages[2].endswith("Used via node.as_source().")
 
 
 @pytest.mark.parametrize("form", sorted(DERIVED_FORMS))
@@ -289,11 +290,10 @@ def test_each_derived_form_warns_in_a_new_process(form: str) -> None:
     identity, *feature = _provisional_warnings(caught)
     assert identity.startswith("DerivedSource is provisional")
     if form.startswith("tags_as_data"):
-        assert feature == [
-            "tags_as_data is provisional and may change or be removed in a later "
-            "version. When in doubt, declare the column as a data-tag (or at least "
-            "as data) at the source."
-        ]
+        (message,) = feature
+        assert message.startswith("tags_as_data is provisional")
+        route = "node.as_source()" if " node" in form else "DerivedSource"
+        assert message.endswith(f"Used via {route}.")
     else:
         assert feature == []
     assert used == {"DerivedSource"}
@@ -473,6 +473,12 @@ def test_reading_a_polling_sources_identity_structure_is_a_use() -> None:
 NODE_BACKED: dict[str, Any] = {
     "plain over the function node": lambda job: job.nodes["total"].as_source(),
     "plain over the operator node": lambda job: job.nodes["picked"].as_source(),
+    "empty mapping over the function node": lambda job: job.nodes["total"].as_source(
+        tags_as_data={}, source_id="total_empty"
+    ),
+    "tags_as_data over the function node": lambda job: job.nodes["total"].as_source(
+        tags_as_data=AS_DATA, source_id="total_copied"
+    ),
     "tags_as_data over the operator node": lambda job: job.nodes["picked"].as_source(
         tags_as_data=AS_DATA, source_id="picked_copied"
     ),
@@ -498,26 +504,51 @@ def _consumer_job(tmp_path: Any, build: Any) -> Any:
     return path
 
 
-@pytest.mark.parametrize("form", sorted(NODE_BACKED))
-def test_a_loaded_job_over_a_node_backed_derived_source_warns(
+@pytest.mark.parametrize("form", ["over an in-memory source", *sorted(NODE_BACKED)])
+def test_a_loaded_job_over_an_unbound_derived_source_warns(
     tmp_path: Any, form: str
 ) -> None:
-    """Its origin cannot be rebuilt, but the load still warns once and notes the use
-    (Codex review 2 of PR 469)."""
+    """The saved mapping warns once even though the origin cannot be rebuilt."""
     from orcapod import PipelineJob
     from orcapod.databases import InMemoryArrowDatabase
 
-    path = _consumer_job(tmp_path, NODE_BACKED[form])
+    build = NODE_BACKED.get(form, DERIVED_FORMS["tags_as_data over a source"])
+    path = _consumer_job(tmp_path, build)
     reset_provisional_use_warnings()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with recording_provisional_uses() as used:
             loaded = PipelineJob.load(path, database=InMemoryArrowDatabase())
-    assert [m.split(" ", 1)[0] for m in _provisional_warnings(caught)] == [
-        "DerivedSource"
-    ]
-    assert "DerivedSource" in used
+            _ = PipelineJob.load(path, database=InMemoryArrowDatabase())
+    identity, *feature = _provisional_warnings(caught)
+    assert identity.startswith("DerivedSource is provisional")
+    if form.startswith(("plain", "empty mapping")):
+        assert feature == []
+    else:
+        (message,) = feature
+        assert message.startswith("tags_as_data is provisional")
+        route = "node.as_source()" if "node" in form else "DerivedSource"
+        assert message.endswith(f"Used via {route}.")
+    assert used == {"DerivedSource"}
     assert loaded.sources == {}
+    assert len(loaded.unbound_sources) == 1
+
+
+def test_loading_an_unbound_job_honors_the_tags_as_data_error_filter(
+    tmp_path: Any,
+) -> None:
+    from orcapod import PipelineJob
+    from orcapod.databases import InMemoryArrowDatabase
+
+    path = _consumer_job(tmp_path, NODE_BACKED["tags_as_data over the function node"])
+    reset_provisional_use_warnings()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ProvisionalHashWarning)
+        warnings.filterwarnings(
+            "error", "^tags_as_data is provisional", ProvisionalHashWarning
+        )
+        with pytest.raises(ProvisionalHashWarning, match="Used via node.as_source"):
+            _ = PipelineJob.load(path, database=InMemoryArrowDatabase())
 
 
 @pytest.mark.parametrize("form", ["over a CSV source", *sorted(NODE_BACKED)])

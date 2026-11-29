@@ -31,6 +31,7 @@ from orcapod.utils.provisional import (
     recording_provisional_uses,
     reset_provisional_use_warnings,
 )
+from tests.test_core.sources.test_provisional_sources import AS_DATA, _ran_job
 from tests.test_databases import fake_spiral_sdk
 
 pytestmark = pytest.mark.filterwarnings(
@@ -99,9 +100,10 @@ def fresh_process() -> Iterator[None]:
     reset_provisional_use_warnings()
 
 
-def test_only_nonempty_mappings_warn_once_across_source_types(
+def test_only_nonempty_mappings_warn_once_per_route(
     project, fresh_process: None
 ) -> None:
+    job = _ran_job()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ProvisionalHashWarning)
         origin = _source()
@@ -112,14 +114,19 @@ def test_only_nonempty_mappings_warn_once_across_source_types(
             _ = _source(tags_as_data={"unit_id": "unit"})
         assert used == set()
         _ = DerivedSource(origin, tags_as_data=_COPY, source_id="derived")
+        _ = job.nodes["total"].as_source(tags_as_data=AS_DATA, source_id="total")
+        _ = job.nodes["picked"].as_source(tags_as_data=AS_DATA, source_id="picked")
 
-    feature, identity = [
+    spiral_feature, identity, derived_feature, node_feature = [
         str(w.message) for w in caught if w.category is ProvisionalHashWarning
     ]
-    assert feature.startswith(
-        "tags_as_data is provisional and may change or be removed in a later version."
-    )
+    assert spiral_feature.startswith("tags_as_data is provisional")
+    assert spiral_feature.endswith("Used via SpiralDBTableSource.")
     assert identity.startswith("DerivedSource is provisional")
+    assert derived_feature.startswith("tags_as_data is provisional")
+    assert derived_feature.endswith("Used via DerivedSource.")
+    assert node_feature.startswith("tags_as_data is provisional")
+    assert node_feature.endswith("Used via node.as_source().")
 
 
 def _column(name: str, table: pa.Table) -> list[Any]:
