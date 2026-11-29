@@ -267,6 +267,27 @@ class CachedSource(RootSource):
         }
 
     @classmethod
+    def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Apply the save policies of the retained source and cache database."""
+        from orcapod.pipeline.serialization import (
+            database_config_for_resave,
+            source_config_for_resave,
+        )
+
+        saved = dict(config)
+        inner = config.get("inner_source")
+        if isinstance(inner, dict):
+            saved["inner_source"] = source_config_for_resave(
+                cast("dict[str, Any]", inner), block="inner_source"
+            )
+        cache = config.get("cache_database")
+        if isinstance(cache, dict):
+            saved["cache_database"] = database_config_for_resave(
+                cast("dict[str, Any]", cache), block="cache_database"
+            )
+        return saved
+
+    @classmethod
     def from_config(
         cls,
         config: dict[str, Any],

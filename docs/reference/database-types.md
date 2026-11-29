@@ -23,6 +23,9 @@ preserve a nested extension. Use the corresponding Orcapod container or class ty
 to keep the logical type: it stores its children in Arrow storage form within one
 top-level logical column.
 
+Orcapod 0.4.0 refuses to convert Python sets of struct-stored user classes to native set
+storage. Use `list[T]` for those classes.
+
 What a cell says:
 
 - **kept**: read back exactly: the Arrow type with the name, nullability and metadata of

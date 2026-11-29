@@ -119,6 +119,12 @@ class MockDBConnector:
 
     # ── Write ─────────────────────────────────────────────────────────────────
 
+    def existing_record_ids(
+        self, table_name: str, id_column: str, ids: set[bytes]
+    ) -> set[bytes]:
+        """Return the matching IDs from the stored Arrow table."""
+        return ids.intersection(self._tables[table_name][id_column].to_pylist())
+
     def create_table_if_not_exists(
         self, table_name: str, columns: list[ColumnInfo], pk_column: str
     ) -> None:
@@ -514,6 +520,33 @@ class TestAddRecordsRoundTrip:
 # ===========================================================================
 # 7. Duplicate handling
 # ===========================================================================
+
+
+def test_strict_append_looks_up_only_incoming_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse a stored conflict after one call with exactly the incoming IDs."""
+    connector = MockDBConnector()
+    db = ConnectorArrowDatabase(connector)
+    path = ("records",)
+    db.add_record(path, b"first", pa.table({"payload": ["stored"]}), flush=True)
+
+    requests = []
+    lookup = connector.existing_record_ids
+
+    def existing_record_ids(
+        table_name: str, id_column: str, ids: set[bytes]
+    ) -> set[bytes]:
+        requests.append((table_name, id_column, ids))
+        return lookup(table_name, id_column, ids)
+
+    monkeypatch.setattr(connector, "existing_record_ids", existing_record_ids)
+    with pytest.raises(ValueError, match="already exist.*stored"):
+        db.add_records(
+            path,
+            pa.table({"id": [b"first", b"new"], "payload": ["replacement", "new"]}),
+        )
+    assert requests == [("records", "__record_id", {b"first", b"new"})]
 
 
 class TestDuplicateHandling:

@@ -488,6 +488,12 @@ A class a user defines is one of two kinds (developer, November 12, 2026, ITL-97
   only conversion, and Orcapod never calls it.
 - A declared class stores its own instances and subclasses (`UserClassLogicalType.accepts_instance`);
   only the declared class fields enter storage. Unrelated look-alike classes are refused.
+- For 0.4.0, build a refusing Python-to-Arrow converter for native `set[T]` storage
+  when the element is a struct-stored user class (developer decision D47, ITL-922).
+  Use the converter's normal resolution and caching, including deferred types.
+  A logical type selected for the whole set owns its storage.
+  The refusal surfaces on a Python value write. Declarations and Arrow reads use
+  their existing paths. Direct writers to `list[T]`. ITL-1691 tracks canonical ordering.
 - The identity record (`logical_types/user_class_identity.py`) is `{kind, name, fields}`
   with JSON type tokens. The Arrow extension name is `name@<SHA-256 of the record>` and the
   record is part of the extension metadata; together they are the logical type identifier. A nested
@@ -1378,8 +1384,11 @@ and `as_table()` methods. `all_info=True` sets everything to True.
   `import orcapod` never loads (networkx, deltalake, `pyarrow.fs`, `pyarrow.dataset`, git)
   and for the optional extras (psycopg, ray, spiral).
   `tests/test_utils/test_lazy_module_use.py` checks it.
-- **Argument symmetry** — each operator declares `argument_symmetry(streams)` returning
-  `frozenset` (commutative) or `tuple` (ordered). Determines how upstream hashes combine.
+- **Argument symmetry** — `structural_argument_symmetry(streams)` describes the occurrences
+  in a structural identity. A commutative `SymmetricGroup` sorts hashes and keeps repeats.
+  A tuple preserves argument order. Content hashes use the resulting pipeline hash
+  and the source chain. System-tag suffixes use the same structural digest as stored
+  table paths (ITL-1590).
 - **`StaticOutputPod.process()` → `DynamicPodStream`** — wraps `static_process()` output
   with timestamp-based staleness detection and automatic recomputation.
 - **Source delegation** — CSVSource, DictSource, etc. all create an internal

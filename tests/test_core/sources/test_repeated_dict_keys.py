@@ -59,7 +59,7 @@ from orcapod.logical_types import make_arrow_extension_type, make_polars_extensi
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.operators import SelectDataColumns
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
-from orcapod.types import CacheMode, Cursor, PollingConfig
+from orcapod.types import CacheMode, Cursor, PollingConfig, Schema
 from orcapod.utils.arrow_utils import normalize_extension_columns
 from tests.test_databases import fake_spiral_sdk
 
@@ -370,11 +370,10 @@ _MEASUREMENTS = [Measurement("sensor", 4), Measurement("sensor", 5)]
     ("annotation", "events"),
     [
         (list[Measurement], _MEASUREMENTS),
-        (set[Measurement], set(_MEASUREMENTS)),
         (list[list[Measurement]], [_MEASUREMENTS]),
         (Measurements, Measurements(_MEASUREMENTS)),
     ],
-    ids=["list", "set", "nested", "field"],
+    ids=["list", "nested", "field"],
 )
 def test_native_containers_keep_key_value_dataclasses(
     annotation: Any, events: Any
@@ -386,6 +385,26 @@ def test_native_containers_keep_key_value_dataclasses(
         data_schema={"a": str, "d": annotation},
     )
     assert next(source.iter_data())[1].as_dict()["d"] == events
+
+
+def test_existing_set_storage_keeps_key_value_dataclasses() -> None:
+    # ITL-922 refuses new Python writes of this set. Build its legacy Arrow
+    # storage directly so the duplicate-key check still exercises the read.
+    converter = get_default_context().type_converter
+    declared = Schema({"a": str, "d": set[Measurement]})
+    converter.ensure_types_registered_for_schemas(declared)
+    schema = converter.python_schema_to_arrow_schema(declared)
+    table = pa.Table.from_pylist(
+        [
+            {
+                "a": "batch",
+                "d": [{"key": m.key, "value": m.value} for m in _MEASUREMENTS],
+            }
+        ],
+        schema=schema,
+    )
+    source = ArrowTableSource(table, tag_columns=["a"], tag_only_columns=True)
+    assert next(source.iter_data())[1].as_dict()["d"] == set(_MEASUREMENTS)
 
 
 @dataclass
@@ -936,7 +955,8 @@ def test_a_cached_source_refuses_a_stored_row_with_a_repeated_key() -> None:
 
 def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> None:
     stream = ArrowTableStream(_one_row(["dup", "dup"]), tag_columns=["a", "b"])
-    database = InMemoryArrowDatabase()
+    tables: dict[str, pa.Table] = {}
+    database = InMemoryArrowDatabase(_shared_tables=tables)
     node = OperatorJobNode(
         operator=SelectDataColumns(["d"]),
         input_streams=[stream],
@@ -953,17 +973,12 @@ def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> No
     with pytest.raises(RepeatedDictKeyError):
         list(derived.iter_data())
 
-    # Correct the logged record. The same source should retry the read.
-    (path,) = database.list_table_paths()
-    stored = database.get_all_records(path, record_id_column=node.HASH_COLUMN_NAME)
-    assert stored is not None
-    corrected = stored.set_column(
+    # Repair the stored fixture in place so the same source can retry the read.
+    ((key, stored),) = tables.items()
+    tables[key] = stored.set_column(
         stored.schema.get_field_index("d"),
         stored.schema.field("d"),
         _one_row(["ok"])["d"],
-    )
-    database.add_records(
-        path, corrected, record_id_column=node.HASH_COLUMN_NAME, flush=True
     )
     assert derived.as_table()["d"].to_pylist() == [_entries("ok")]
 
