@@ -27,6 +27,7 @@ from orcapod.errors import (
     SourceSlotNameCollisionError,
     SourceSpecMismatchError,
     UnboundSourceError,
+    UndefinedGraphMembershipError,
 )
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.base import ExecutionRoles, InvocationGraph
@@ -815,12 +816,15 @@ def test_r41_label_kept_as_main(tmp_path: Path, mode: str) -> None:
 
 
 def check_foreign(first: PipelineJob, second: PipelineJob) -> None:
-    assert second.output not in first.dag
-    assert second.slot not in first.dag
+    for node in (second.output, second.slot):
+        with pytest.raises(UndefinedGraphMembershipError):
+            _ = node in first.dag
     with pytest.raises(KeyError):
         _ = first.dag.predecessors(second.output)
     with pytest.raises(KeyError):
         _ = first.dag.successors(second.slot)
+    with pytest.raises(KeyError):
+        _ = first.dag.ancestors(second.output)
 
 
 def check_own(
@@ -830,10 +834,12 @@ def check_own(
     source = graph.nodes[slot]
     assert output is getattr(graph, label)
     assert source is getattr(graph, slot)
-    assert output in graph.dag
-    assert source in graph.dag
+    for node in (output, source):
+        with pytest.raises(UndefinedGraphMembershipError):
+            _ = node in graph.dag
     assert any(node is source for node in graph.dag.predecessors(output))
     assert any(node is output for node in graph.dag.successors(source))
+    assert any(node is source for node in graph.dag.ancestors(output))
 
 
 def test_r42_foreign_object_lookup() -> None:
@@ -903,8 +909,9 @@ def test_r51_blueprint_membership() -> None:
     graph = blueprint()
     job = PipelineJob.from_pipeline(graph)
     check_own(graph)
-    assert job.output not in graph.dag
-    assert job.slot not in graph.dag
+    for node in (job.output, job.slot):
+        with pytest.raises(UndefinedGraphMembershipError):
+            _ = node in graph.dag
     with pytest.raises(KeyError):
         _ = graph.dag.predecessors(job.output)
 
@@ -1350,7 +1357,7 @@ def test_r71_foreign_declaration_refused_at_capture(
     )
     if not compile_first:
         inner.compile()
-    assert inner.slot in inner.dag
+    assert any(node is inner.nodes["slot"] for node in inner.dag.nodes())
 
 
 @pytest.mark.parametrize("prebuilt_first", [False, True])
@@ -1618,8 +1625,11 @@ def test_public_listings_equal_main(row: str) -> None:
     )
     for label, node in graph.nodes.items():
         assert getattr(graph, label) is node
-        assert node in graph.dag
-        assert node in graph.dag.nodes()
+        assert any(listed is node for listed in graph.dag.nodes())
+        with pytest.raises(UndefinedGraphMembershipError):
+            _ = node in graph.dag
+        with pytest.raises(UndefinedGraphMembershipError):
+            _ = node in graph.dag.nodes()
 
 
 @pytest.mark.parametrize(
@@ -2455,3 +2465,44 @@ def test_r78_public_graph_refuses_edits() -> None:
     assert view.graph == {}
     assert view.nodes[u]["label"] != "copy"
     assert view.edges[u, v] == {}
+
+
+@pytest.mark.parametrize(
+    "graph",
+    [blueprint, lambda: instance(src("bound"))],
+    ids=["blueprint", "bound-job"],
+)
+def test_object_membership_requires_label_access(
+    graph: Callable[[], Pipeline | PipelineJob],
+) -> None:
+    pipeline = graph()
+    graph_view = pipeline.graph
+    for operand in (
+        src("unrelated"),
+        pipeline.output,
+        pipeline.to_invocations().invocations[0],
+    ):
+        for collection in (
+            pipeline.dag,
+            pipeline.dag.nodes(),
+            pipeline.nodes,
+            graph_view,
+            graph_view.nodes,
+            graph_view.nodes(),
+            graph_view.copy(as_view=True),
+            graph_view.subgraph([]),
+            graph_view.reverse(copy=False),
+            graph_view.to_undirected(as_view=True),
+        ):
+            with pytest.raises(
+                UndefinedGraphMembershipError,
+                match=r"membership is not defined yet.*nodes\[label\]",
+            ):
+                _ = operand in collection  # pyright: ignore[reportOperatorIssue]  # intentionally pass objects to the membership API
+
+    key = next(iter(graph_view))
+    assert key in graph_view
+    assert key in graph_view.nodes
+    assert "output" in pipeline.nodes
+    assert "unknown" not in pipeline.nodes
+    assert pipeline.output not in graph_view.copy()

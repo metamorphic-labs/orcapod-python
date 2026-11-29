@@ -317,8 +317,9 @@ A root source's own content hash remains its address. Reading the source chain o
 the combined content hash raises `UnboundSourceError` while a contributing slot is
 unbound. Orcapod uses the combined hash for stored node rows. It uses node hashes
 for in-memory topology and keeps the capture-time keys for public NetworkX listings
-and saved blueprints. DAG membership and adjacency resolve the receiving graph's
-own node objects. Use `job.nodes[label]` or `job.<label>` to look up a node.
+and saved blueprints. DAG adjacency resolves the receiving graph's own node objects.
+Use `job.nodes[label]` or `job.<label>` to look up a node. Public graphs refuse
+object membership with `in`.
 ITL-1590 tracks cases where the existing pipeline hash depends on source equality
 within a commutative input tie.
 The saved job format does not carry input symmetry yet. A loaded built-in with one

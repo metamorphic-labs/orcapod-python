@@ -804,7 +804,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     nodes_by_label[node.label] = node
         pipeline._nodes = nodes_by_label
 
-        node_dag: OrcaDAG[GraphNode] = keyed_dag(default_node_key)
+        node_dag: OrcaDAG[GraphNode] = keyed_dag(default_node_key, public=True)
         for key, node in reconstructed.items():
             assign_graph_key(node, key)
             node_dag.add_node(node)

@@ -20,6 +20,7 @@ from __future__ import annotations
 import heapq
 from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping, Set
 from graphlib import CycleError, TopologicalSorter
+from inspect import getattr_static
 from typing import (
     Any,
     Generic,
@@ -32,6 +33,7 @@ from typing import (
 )
 
 from orcapod.core.identity_chains import IdentityChainsMixin, graph_key
+from orcapod.errors import UndefinedGraphMembershipError
 
 __all__ = ["Comparable", "GraphProtocol", "OrcaDAG", "CycleError"]
 
@@ -112,10 +114,26 @@ def default_node_key(node: Hashable) -> Hashable:
     return graph_key(node) if isinstance(node, IdentityChainsMixin) else node
 
 
-def keyed_dag(key: Callable[[NodeT], Hashable]) -> OrcaDAG[NodeT]:
-    """Build an internal DAG indexed by a caller's identity."""
+def require_membership_key(node: object) -> None:
+    """Refuse a stream, node, or invocation as a public membership operand."""
+    if isinstance(node, str):
+        return
+    # Use static lookup to cover transparent stream wrappers without evaluating
+    # any properties or asking the stream to compute an identity.
+    if getattr_static(node, "_identity_chains", None) is not None:
+        raise UndefinedGraphMembershipError(
+            "Graph object membership is not defined yet. Access the node by label "
+            "with job.nodes[label] or pipeline.nodes[label]."
+        )
+
+
+def keyed_dag(
+    key: Callable[[NodeT], Hashable], *, public: bool = False
+) -> OrcaDAG[NodeT]:
+    """Build a keyed DAG with the public membership rule when exposed to users."""
     dag: OrcaDAG[NodeT] = OrcaDAG()
     dag._key = key
+    dag._public = public
     return dag
 
 
@@ -208,12 +226,22 @@ class NodeSet(Set[NodeT]):
     """Read-only set of nodes with membership determined by graph keys."""
 
     def __init__(
-        self, nodes: Mapping[Hashable, NodeT], key: Callable[[NodeT], Hashable]
+        self,
+        nodes: Mapping[Hashable, NodeT],
+        key: Callable[[NodeT], Hashable],
+        *,
+        public: bool = False,
     ) -> None:
         self._nodes = nodes
         self._key = key
+        self._public = public
 
     def __contains__(self, node: object) -> bool:
+        if self._public:
+            require_membership_key(node)
+        return self._contains_node(node)
+
+    def _contains_node(self, node: object) -> bool:
         try:
             return self._key(cast(NodeT, node)) in self._nodes
         except (KeyError, TypeError):
@@ -228,14 +256,14 @@ class NodeSet(Set[NodeT]):
     def __le__(self, other: Set[object]) -> bool:
         if not isinstance(other, Set):
             return NotImplemented
-        return len(self) <= len(other) and sum(node in self for node in other) == len(
-            self
-        )
+        return len(self) <= len(other) and sum(
+            self._contains_node(node) for node in other
+        ) == len(self)
 
     def __ge__(self, other: Set[object]) -> bool:
         if not isinstance(other, Set):
             return NotImplemented
-        return all(node in self for node in other)
+        return all(self._contains_node(node) for node in other)
 
     def __lt__(self, other: Set[object]) -> bool:
         if not isinstance(other, Set):
@@ -307,6 +335,7 @@ class OrcaDAG(Generic[NodeT]):
 
     def __init__(self) -> None:
         self._key: Callable[[NodeT], Hashable] | None = None
+        self._public = False
         self._nodes: dict[Hashable, NodeT] = {}
         self._pipeline_node_keys: dict[int, Hashable] = {}
         self._has_pipeline_nodes = False
@@ -394,6 +423,12 @@ class OrcaDAG(Generic[NodeT]):
     # ------------------------------------------------------------------
 
     def __contains__(self, node: object) -> bool:
+        if self._public:
+            require_membership_key(node)
+        return self._contains_node(node)
+
+    def _contains_node(self, node: object) -> bool:
+        """Test internal membership without calling the public API."""
         try:
             return self._key_for(cast(NodeT, node)) in self._attrs
         except (KeyError, TypeError):
@@ -418,7 +453,7 @@ class OrcaDAG(Generic[NodeT]):
         """
         if self._key is None and not self._has_pipeline_nodes:
             return cast("Iterable[NodeT]", self._nodes.keys())
-        return NodeSet(self._nodes, self._key_for)
+        return NodeSet(self._nodes, self._key_for, public=self._public)
 
     def _snapshot(self, keys: Iterable[Hashable]) -> frozenset[NodeT]:
         return frozenset(self._nodes[key] for key in keys)

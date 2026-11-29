@@ -1,7 +1,7 @@
 ## `src/orcapod/pipeline/dag.py` — the node DAG of a `PipelineJob`
 
 ### DAG1 — a source slot's node is lost from `job.dag` once a source is bound to it
-**Status:** open
+**Status:** resolved
 **Severity:** medium
 **Issue:** ITL-1204
 
@@ -18,3 +18,9 @@ and tools that use the public `job.dag` by node break. The notebook diagram (ITL
 its adjacency from `edges()` for this reason. Options: key the DAG by a stable key (the
 compile-time hash key, or identity), give job nodes an identity-based `__hash__`, or rebuild
 the DAG on bind; each needs a check of other places that put job nodes in sets or dict keys.
+
+
+**Fix:** Step 3 of ITL-1559 keys the DAG by a stable graph key and resolves owned objects
+for adjacency. Adjacency keeps working after a binding changes a node's current content
+hash. Public object membership raises `UndefinedGraphMembershipError`. Use the label
+mapping to access a node.

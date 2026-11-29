@@ -11,6 +11,8 @@ import networkx as nx
 from networkx.classes.coreviews import AdjacencyView, AtlasView
 from networkx.classes.reportviews import EdgeView, InEdgeView, NodeView, OutEdgeView
 
+from orcapod.pipeline.dag import require_membership_key
+
 if TYPE_CHECKING:
     _AtlasView = AtlasView[str, str, Any]
     _AdjacencyView = AdjacencyView[str, str, Any]
@@ -127,7 +129,11 @@ class _ReadOnlyAdjacency(_ReadOnlyMapping, _AdjacencyView):
 
 
 class _ReadOnlyNodes(_ReadOnlyMapping, _NodeView):
-    """Protect node attribute mappings from replacement."""
+    """Protect node attributes and refuse object membership."""
+
+    def __contains__(self, node: object) -> bool:
+        require_membership_key(node)
+        return super().__contains__(node)
 
 
 class _ReadOnlyOutEdges(_ReadOnlyMapping, _OutEdgeView):
@@ -165,6 +171,11 @@ class _PipelineGraph(_Graph):
         super().__delattr__(name)
 
     __setitem__ = __delitem__ = _refuse_attributes
+
+    def __contains__(self, node: object) -> bool:
+        if isinstance(self.graph, _GraphAttributes):
+            require_membership_key(node)
+        return super().__contains__(node)
 
     def __ior__(self, _other: object) -> Any:
         if nx.is_frozen(self):

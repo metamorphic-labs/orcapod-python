@@ -97,6 +97,10 @@ class TypeIdentityError(ValueError):
     """
 
 
+class UndefinedGraphMembershipError(TypeError):
+    """Raised when a public pipeline graph is queried for an object's membership."""
+
+
 class RecursiveTypeError(TypeError):
     """Raised when a class refers back to itself through its fields.
 

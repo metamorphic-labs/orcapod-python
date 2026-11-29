@@ -29,7 +29,13 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.errors import InconsistentSourceError, UnboundSourceError
-from orcapod.pipeline.dag import OrcaDAG, default_node_key, keyed_dag, node_key_in
+from orcapod.pipeline.dag import (
+    OrcaDAG,
+    default_node_key,
+    keyed_dag,
+    node_key_in,
+    require_membership_key,
+)
 from orcapod.pipeline.pod_invocation import (
     FunctionInvocation,
     OperatorInvocation,
@@ -273,6 +279,14 @@ class _CaptureName:
     step: bool = False
 
 
+class _NodeLabels(dict[str, Any]):
+    """A copy of the graph's label lookup with object membership refused."""
+
+    def __contains__(self, key: object) -> bool:
+        require_membership_key(key)
+        return super().__contains__(key)
+
+
 class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, ABC):
     """Shared recording mechanism and graph state for Pipeline and PipelineJob.
 
@@ -360,7 +374,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     @property
     def nodes(self) -> dict[str, Any]:
         """Copy of the compiled nodes dict (label → node)."""
-        return self._nodes.copy()
+        return _NodeLabels(self._nodes)
 
     @property
     def source_pods(self) -> dict[str, Any]:
@@ -413,7 +427,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         Returns an ``OrcaDAG`` whose vertices are the compiled node objects
         (``GraphNode`` for ``Pipeline``, ``JobNode`` for ``PipelineJob``) and
-        whose edges follow the data-flow topology.
+        whose edges follow the data-flow topology. Use ``nodes[label]`` to
+        access a node by label. Object membership with ``in`` raises
+        ``UndefinedGraphMembershipError``.
 
         Raises:
             RuntimeError: If the pipeline has not been compiled yet.
@@ -553,7 +569,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             or any(input_key in self._unbound_keys for input_key in input_keys)
             or self.source_node_class is SourceNode
             and self._node_graph is not None
-            and any(stream in self._node_graph for stream in invocation.input_streams)
+            and any(
+                self._node_graph._contains_node(stream)  # pyright: ignore[reportPrivateUsage]  # capture checks the receiving graph's objects
+                for stream in invocation.input_streams
+            )
         )
         retained = self._prefer_invocation(invocation, self._invocation_lut.get(key))
         digests = dict(zip(input_keys, public_inputs, strict=True))
@@ -615,7 +634,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         return key, publish
 
     def _held_key(self, stream: StreamProtocol) -> str | None:
-        if self._node_graph is not None and stream in self._node_graph:
+        if self._node_graph is not None and self._node_graph._contains_node(stream):  # pyright: ignore[reportPrivateUsage]  # capture checks the receiving graph's objects
             return str(node_key_in(self._node_graph, stream))  # pyright: ignore[reportArgumentType]  # membership proved above
         if isinstance(stream, StreamBase) and stream._was_recorded_by(self):
             return self._captured_calls.get(_call_id(stream.producer, stream.upstreams))
@@ -1258,7 +1277,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 4. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
-        node_dag: OrcaDAG[NodeT] = keyed_dag(default_node_key)
+        node_dag: OrcaDAG[NodeT] = keyed_dag(default_node_key, public=True)
         for node in node_map.values():
             node_dag.add_node(node)
         for up_hash, down_hash in graph_edges:

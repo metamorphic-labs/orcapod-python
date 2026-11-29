@@ -1273,7 +1273,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         # Build _node_graph (OrcaDAG with node objects as vertices).
         # node_map here contains GraphNode objects (blueprint nodes).
-        bp_dag: OrcaDAG[GraphNode] = keyed_dag(default_node_key)
+        bp_dag: OrcaDAG[GraphNode] = keyed_dag(default_node_key, public=True)
         for key, node in new_node_map.items():
             assign_graph_key(node, key)
             bp_dag.add_node(node)
@@ -2772,7 +2772,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # node map.  This makes job.dag consistent with the compiled-job path
         # (where compile() builds _node_graph from job nodes).
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
-        job_dag: OrcaDAG[JobNode] = keyed_dag(default_node_key)
+        job_dag: OrcaDAG[JobNode] = keyed_dag(default_node_key, public=True)
         for key, node in job._persistent_node_map.items():
             assign_graph_key(node, key)
             if isinstance(node, RunHoldingNode):
