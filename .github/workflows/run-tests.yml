@@ -74,6 +74,44 @@ jobs:
           # fails a pull request, whose fork uploads are tokenless (ITL-1193).
           fail_ci_if_error: ${{ github.event_name != 'pull_request' }}
 
+  dependency-range-hashing:
+    name: Hashing tests (${{ matrix.resolution }}, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.11"
+            resolution: lowest-direct
+          - python-version: "3.13"
+            resolution: highest
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          fetch-depth: 0   # required: hatch-vcs needs full tag history
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d  # v10.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run hashing tests with freshly resolved dependencies
+        # Resolve the editable project's runtime dependencies outside uv.lock. Give the
+        # test runner and PostgreSQL test imports their dev-group floors. The locked
+        # suite above exercises the optional PyTorch cases.
+        run: >-
+          uv run --no-project --python ${{ matrix.python-version }}
+          --resolution ${{ matrix.resolution }} --with-editable .
+          --with 'pytest>=8.3.5' --with 'pytest-asyncio>=1.3.0'
+          --with 'psycopg[binary]>=3.1.17' --with 'testcontainers[postgres]>=4.0.0'
+          pytest -m 'not postgres' tests/test_hashing
+
   spiral-integration:
     runs-on: ubuntu-latest
     # Only run on push/manual trigger — not on PRs — to avoid consuming SpiralDB

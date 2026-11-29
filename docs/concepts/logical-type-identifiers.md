@@ -20,13 +20,19 @@ identifier = logical_type_identifier(path_type)
 print(identifier.name)
 # orcapod.path
 print(identifier.metadata)
-# b'{"version":1}'
+# b'{"value_hash":"stored","version":1}'
 ```
 
-The identifier answers one question: *would a value be stored and hashed the same way?*
-Two columns with the same identifier hold values in the same layout, hashed by the same
-rule. Orcapod treats the identifier as opaque. It never interprets the metadata; it only
-stores it, hashes it and compares it byte for byte.
+Two columns with the same identifier declare the same stored layout and hashing
+procedure. The type declares the procedure in its metadata as `value_hash`. The declaration
+is the value hash label or `stored` when the stored bytes are the value's identity.
+Orcapod stores and hashes the whole identifier and compares its metadata byte for byte.
+
+When you supply Arrow data to a source, logical columns must use their live Arrow
+extension types. A plain storage field with an extension annotation is refused, including
+inside a list, struct or map. Pass the column as its logical type, or remove the extension
+annotation if the column is meant to hold plain data. Orcapod continues to decode its own
+stored results when reading caches and derived sources.
 
 ## Where the identifier goes
 
@@ -46,7 +52,7 @@ stores it, hashes it and compares it byte for byte.
 
 ```python
 print(identifier.text)
-# orcapod.path;7b2276657273696f6e223a317d
+# orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d
 ```
 
 - **A change of identifier is a schema change.** Stored tables are placed under their
@@ -78,23 +84,25 @@ version, like any other change to a released hash ([Golden Hashes](../reference/
 ## Built-in types
 
 Orcapod's own types follow the same contract as yours. Their metadata is the JSON text
-`{"version":N}`, or `{"ignore":[...],"version":N}` for a library value type (below):
+written by `version_metadata` or, for library value types, `ignore_metadata`.
+`version` identifies the stored layout and `value_hash` identifies the hashing procedure.
 
 | Python type | Extension name | Extension metadata |
 |---|---|---|
-| `pathlib.Path` | `orcapod.path` | `{"version":1}` |
-| `upath.UPath` | `orcapod.upath` | `{"version":1}` |
-| `uuid.UUID` | `orcapod.uuid` | `{"version":1}` |
-| `orcapod.File` | `orcapod.file` | `{"version":1}` |
-| `orcapod.Directory` | `orcapod.directory` | `{"version":1}` |
-| `numpy.ndarray` | `orcapod.numpy.ndarray` | `{"ignore":[],"version":1}` |
-| `torch.Tensor` (optional, needs PyTorch) | `orcapod.torch.tensor` | `{"ignore":[],"version":1}` |
-| `pandas.DataFrame` | `orcapod.pandas.dataframe` | `{"ignore":[],"version":1}` |
-| `pandas.Series` | `orcapod.pandas.series` | `{"ignore":[],"version":1}` |
-| `polars.DataFrame` | `orcapod.polars.dataframe` | `{"ignore":[],"version":1}` |
-| `polars.Series` | `orcapod.polars.series` | `{"ignore":[],"version":1}` |
+| `pathlib.Path` | `orcapod.path` | `{"value_hash":"stored","version":1}` |
+| `upath.UPath` | `orcapod.upath` | `{"value_hash":"stored","version":1}` |
+| `uuid.UUID` | `orcapod.uuid` | `{"value_hash":"stored","version":1}` |
+| `orcapod.File` | `orcapod.file` | `{"value_hash":"sha256","version":1}` |
+| `orcapod.Directory` | `orcapod.directory` | `{"value_hash":"directory_v1","version":1}` |
+| `numpy.ndarray` | `orcapod.numpy.ndarray` | `{"ignore":[],"value_hash":"ndarray_v1","version":1}` |
+| `torch.Tensor` (optional, needs PyTorch) | `orcapod.torch.tensor` | `{"ignore":[],"value_hash":"torch_tensor_v1","version":1}` |
+| `pandas.DataFrame` | `orcapod.pandas.dataframe` | `{"ignore":[],"value_hash":"pandas_dataframe_v1","version":1}` |
+| `pandas.Series` | `orcapod.pandas.series` | `{"ignore":[],"value_hash":"pandas_series_v1","version":1}` |
+| `polars.DataFrame` | `orcapod.polars.dataframe` | `{"ignore":[],"value_hash":"polars_dataframe_v1","version":1}` |
+| `polars.Series` | `orcapod.polars.series` | `{"ignore":[],"value_hash":"polars_series_v1","version":1}` |
 
-`{"version":N}` is the convention of the built-in types only. Your types may use any bytes.
+A third-party type can add its own keys to the JSON object. Registration requires
+a valid `value_hash` declaration for every logical type except native containers.
 
 ### Library value types: the ignore list
 
@@ -104,8 +112,8 @@ the properties a data context may choose to ignore. The names a data context ign
 type's *ignore list*, and the list is part of the identifier: the extension metadata is
 
 ```
-{"ignore":[],"version":1}
-{"ignore":["byte_order","memory_order"],"version":1}
+{"ignore":[],"value_hash":"ndarray_v1","version":1}
+{"ignore":["byte_order","memory_order"],"value_hash":"ndarray_v1","version":1}
 ```
 
 with the names sorted, each once, the keys sorted and no whitespace; `ignore` is present
@@ -123,7 +131,8 @@ extension type named `list[<name of T>]` or `set[<name of T>]`. These two are th
 containers*. They are logical types only because Arrow cannot hold an extension type inside
 a list; conceptually they are an ordinary list or set of `T`. By design:
 
-- **A native container has no version of its own.** Its metadata is JSON with `category`
+- **A native container takes its value hash from its innermost element.**
+  It has no `version` or `value_hash` key. A plain Arrow element is hashed as stored. Its metadata is JSON with `category`
   (`list` or `set`) and the element's extension name and metadata (for a set of a primitive,
   the element's Arrow type; see below), and nothing else. Its
   identifier is the container kind plus the element's identifier, so it changes exactly when
@@ -215,13 +224,14 @@ class LogicalCelsius(BaseLogicalType):
     logical_type_name = "example.celsius"
     python_type = Celsius
 
+    _metadata = b'{"layout":2,"value_hash":"stored"}'
     _arrow = make_arrow_extension_type(
         "example.celsius",
         pa.float64(),
-        b"layout-2",              # the identifier's metadata: any bytes you choose
-        also_reads=(b"layout-1",),  # older identifiers this version still decodes
+        _metadata,
+        also_reads=(b'{"layout":1,"value_hash":"stored"}',),
     )()
-    _polars = make_polars_extension_type("example.celsius", pa.float64(), "layout-2")()
+    _polars = make_polars_extension_type("example.celsius", pa.float64(), _metadata.decode())()
 
     def get_arrow_extension_type(self) -> pa.ExtensionType:
         return self._arrow
@@ -238,16 +248,86 @@ class LogicalCelsius(BaseLogicalType):
 
 celsius = LogicalCelsius()
 print(logical_type_identifier(celsius).text)
-# example.celsius;6c61796f75742d32
+# example.celsius;7b226c61796f7574223a322c2276616c75655f68617368223a2273746f726564227d
 print(celsius.readable_extension_metadata())
-# (b'layout-2', b'layout-1')
+# (b'{"layout":2,"value_hash":"stored"}', b'{"layout":1,"value_hash":"stored"}')
 ```
 
 Rules for an identifier:
 
 - The extension name must not contain `;` (registration raises `ValueError`).
-- If the metadata is JSON, write it canonically (fixed key order and spacing): it is
-  compared and hashed as bytes.
+- Use a JSON object with a fixed key order and spacing. Write `value_hash` as
+  `stored`, `sha256`, or a label in the form `<algorithm>_v<N>` with a positive
+  integer version. Import the label constant from the algorithm's module.
+
+### Migrating a custom ignore-list type
+
+Set `VALUE_HASH` in your `IgnoreListLogicalType` subclass to the same algorithm label
+constant already used for `HASH_LABEL` in your `IgnoreListHandler` subclass. The logical
+type's inherited metadata writer uses `VALUE_HASH`, and registration raises `ValueError`
+if the declaration is missing. Your handler's `HASH_LABEL` stays the source of the label
+on the digest it returns.
+
+If you write metadata directly, pass the same label as the third argument to
+`ignore_metadata(version, ignore, value_hash)`. When reading it, unpack
+`parse_ignore_metadata(metadata)` as `(version, names, value_hash)`.
+
+```python
+import hashlib
+import json
+from dataclasses import dataclass
+
+from orcapod.logical_types.ignore_list import (
+    IgnoreListHandler,
+    IgnoreListLogicalType,
+    ignore_metadata,
+    parse_ignore_metadata,
+)
+from orcapod.logical_types.registry import LogicalTypeRegistry
+
+READING_HASH_LABEL = "reading_v1"
+
+
+@dataclass
+class Reading:
+    amount: int
+    unit: str
+
+
+class LogicalReading(IgnoreListLogicalType):
+    EXTENSION_NAME = "example.reading"
+    STORAGE_TYPE = pa.large_string()
+    VERSION = 1
+    OPTIONS = frozenset({"unit"})
+    VALUE_HASH = READING_HASH_LABEL
+    python_type = Reading
+
+    def python_to_storage(self, value: Reading, converter=None) -> str:
+        return json.dumps([value.amount, value.unit])
+
+    def storage_to_python(self, storage_value: str, converter=None) -> Reading:
+        return Reading(*json.loads(storage_value))
+
+
+class ReadingHandler(IgnoreListHandler):
+    EXTENSION_NAME = LogicalReading.EXTENSION_NAME
+    OPTIONS = LogicalReading.OPTIONS
+    HASH_LABEL = READING_HASH_LABEL
+
+    def digest(self, obj: Reading, ignore: frozenset[str]) -> bytes:
+        unit = "" if "unit" in ignore else obj.unit
+        return hashlib.sha256(json.dumps([obj.amount, unit]).encode()).digest()
+
+
+reading_type = LogicalReading(ignore=["unit"])
+LogicalTypeRegistry().register_logical_type(reading_type)
+metadata = ignore_metadata(LogicalReading.VERSION, reading_type.ignore, READING_HASH_LABEL)
+assert metadata == logical_type_identifier(reading_type).metadata
+version, names, value_hash = parse_ignore_metadata(metadata)
+print(version, names, value_hash)
+# 1 ('unit',) reading_v1
+assert ReadingHandler().hash_ignoring(Reading(20, "C"), names).method == value_hash
+```
 
 ## Reading data stored under another identifier
 
@@ -288,12 +368,18 @@ except LogicalTypeIdentifierError as error:
     print(error.column, error.stored.name, error.stored.metadata)
     print(error.readable)
 # location orcapod.path b'{"version":7}'
-# (b'{"version":1}', b'')
+# (b'{"value_hash":"stored","version":1}', b'')
 ```
 
 ### Data written before identifiers existed
 
-Before v0.3 the path, UPath, UUID, file, directory and pandas types wrote **empty**
-metadata. Their layout was already version 1, so these seven types list the empty value as
-readable (the `b''` above): a table written by an older Orcapod, opened as a source, is read
-as version 1. The array type never wrote empty metadata and does not read it.
+Path, UPath, UUID, File and Directory still accept the empty metadata written before
+identifiers were introduced.
+
+### Migrating jobs and schemas from earlier development builds
+
+The later versioned metadata without `value_hash` is
+unreadable. A saved job or schema that references an identifier with that metadata fails
+at load time. Use the Orcapod version that wrote the file if you need to open it. To
+migrate, recreate the job or schema from the original pipeline under the current version,
+save it again, and recompute the affected results.

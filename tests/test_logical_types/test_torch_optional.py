@@ -99,7 +99,7 @@ READ_TENSOR_COLUMN = textwrap.dedent(
             super().__init__(pa.large_binary(), "orcapod.torch.tensor")
 
         def __arrow_ext_serialize__(self):
-            return b'{"ignore":[],"version":1}'
+            return b'{"ignore":[],"value_hash":"torch_tensor_v1","version":1}'
 
         @classmethod
         def __arrow_ext_deserialize__(cls, storage_type, serialized):
