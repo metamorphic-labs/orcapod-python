@@ -1890,9 +1890,9 @@ The same walker gives the form of every other place a schema is compared or save
   type at the top of a column becomes the live type, which is what a source holds and what
   gives the column its Python type. Arrow cannot build an empty table with an extension type
   inside a list, struct or map, so an identifier nested in a plain container is never made
-  live: it stays in the storage form, and the slot, a source of the same table and the
-  slot made from that source have one Python schema, one Arrow schema and one pipeline
-  hash.
+  live. Blueprint slots, saved schemas and raw Arrow streams can still carry the stored
+  identifier. Sources, including a polling implementation's Arrow declaration, require
+  incoming logical fields to be live extension types.
 
 Python declarations produce implicitly nullable nested fields in data context v1.
 For example, `list[int]` and `list[int | None]` convert to the same Arrow type
