@@ -58,7 +58,7 @@ def test_unbound_graph_keys_survive_bind_rebind_and_reload(
         keys == set(job.graph.nodes) == {address(node) for node in job.nodes.values()}
     )
     assert {job.left.label, job.right.label} == set(job.unbound_sources)
-    assert not job.is_runnable(address(job.result))
+    assert not job.is_runnable("result")
     assert job.graph[address(job.left)][address(job.joined)]["positions"] == (0,)
     assert job.graph[address(job.right)][address(job.joined)]["positions"] == (1,)
     result_input = address(job.result.upstreams[0])
@@ -66,7 +66,7 @@ def test_unbound_graph_keys_survive_bind_rebind_and_reload(
 
     job.bind(sources={"right": right, "left": left})
     assert set(job.graph.nodes) == keys
-    assert job.is_runnable(address(job.result))
+    assert job.is_runnable("result")
     left = source("replacement", "x", 5)
     job.bind(sources={"left": left, "right": right})
     job.compile()
@@ -104,7 +104,7 @@ def test_diamond_and_repeated_input_positions() -> None:
         address(job.second),
     }
     assert job.graph[address(job.first)][address(job.repeat)]["positions"] == (0, 1)
-    assert not job.is_runnable(address(job.repeat))
+    assert not job.is_runnable("repeat")
 
 
 def automatic_job(order: int) -> PipelineJob:

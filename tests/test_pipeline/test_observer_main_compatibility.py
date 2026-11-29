@@ -332,30 +332,12 @@ def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
         )
         values = dict(cast("dict[str, object]", vars(summary)))
         _ = values.pop("lost_observer_events", None)
-        summary_by_label = getattr(summary, "nodes_by_label", summary.nodes)
-        _ = values.pop("nodes_by_label", None)
-        summaries: dict[str, object] = {}
-        for label, node_summary in summary_by_label.items():
-            node_values = asdict(node_summary)
-            if "node_key" in node_values:
-                assert (
-                    node_values.pop("node_key")
-                    == nodes_by_label[label].node_hash().to_string()
-                )
-            summaries[label] = _record_value(node_values)
-        values["nodes"] = summaries
+        values["nodes"] = {
+            label: _record_value(asdict(node_summary))
+            for label, node_summary in summary.nodes.items()
+        }
         node = cast("StreamProtocol", nodes_by_label["result"])
         rows = cast("list[dict[str, object]]", node.as_table().to_pylist())
-    if any(key.startswith("node_hash_v1:") for key in job.graph.nodes):
-        # Validate graph addresses in the live hooks before comparing the rest of
-        # the record against the old hook payloads.
-        for call in calls:
-            if call[2] not in ("on_node_start", "on_node_end"):
-                continue
-            payload = cast("list[str]", call[3])
-            node = nodes_by_label[payload[0]]
-            assert payload[1] == node.node_hash().to_string()
-            payload[1] = node.content_hash().to_string()
     return {
         "outcome": outcome,
         "summary": values,

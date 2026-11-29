@@ -7,7 +7,7 @@ import enum
 import logging
 import sys
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
@@ -55,7 +55,6 @@ from orcapod.pipeline.restrictions import (
     refuse_restricted_operator_caches,
     refuse_restriction_conflicts,
     restrictions_in_force,
-    streams_beneath,
     warn_restricted_aggregation,
 )
 from orcapod.pipeline.run_summary import (
@@ -335,11 +334,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         AutoRegisteringContextBasedTracker.__exit__(
             self, exc_type, exc_value, traceback
         )
-        if exc_type is None and self._auto_compile:
+        if exc_type is None and self._auto_compile and not self._loaded:
             self.compile()
 
-    def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
-        """Require original bindings and refuse captures that can detach a slot."""
+    def _validate_capture_state(self) -> None:
+        """Require a live graph with its original bindings before recording."""
+        if self._loaded:
+            raise InconsistentSourceError(
+                "Capturing into a loaded job is not supported yet (ITL-1559). "
+                "Rebuild the job from its original code before adding steps."
+            )
         # ITL-1559: refuse additive capture until the relationship between captured
         # objects and slots is defined. Check at recording so a bind inside an
         # open capture context cannot bypass the rule.
@@ -359,46 +363,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{names}. Bind them back to their original objects or build a new "
                 "job (ITL-1559)."
             )
-        # ITL-1559 stopgap: SourceJobNode has a mutable bound_source even when
-        # unbound. SourceNode only declares a name and schemas.
-        # A prebuilt stream can retain an own slot after compile replaces it.
-        # Only recorded steps are rewired to their job's current slots.
-        own_nodes = {id(node) for node in self._persistent_node_map.values()}
-        visited: set[tuple[int, bool]] = set()
-        pending = [(stream, False) for stream in streams]
-        while pending:
-            stream, prebuilt = pending.pop()
-            key = id(stream), prebuilt
-            if key in visited:
-                continue
-            visited.add(key)
-            if (
-                isinstance(stream, DerivedSource)
-                and stream.stored_result_origin is not None
-                and (dependency := independent_source_dependency(stream, self))
-                is not None
-            ):
-                # The stored origin ends the live capture walk. Its metadata
-                # still follows bindings, which must be valid for the new slot.
-                raise binding_dependency_error(dependency, stream.source_name)
-            if isinstance(stream, SourceJobNode):
-                if id(stream) not in own_nodes:
-                    raise InconsistentSourceError(
-                        f"Capturing source slot {stream.name!r} from outside this job "
-                        "is not supported yet (ITL-1559). Pass the source itself, or "
-                        "use node.as_source() to read another job's stored results."
-                    )
-                if prebuilt:
-                    raise InconsistentSourceError(
-                        f"Capturing a prebuilt stream over source slot {stream.name!r} "
-                        "is not supported yet (ITL-1559). Build the step inside the "
-                        "job from its slot, or pass the source itself."
-                    )
-            elif id(stream) not in own_nodes and not (
-                isinstance(stream, StreamBase) and stream._was_recorded_by(self)
-            ):
-                prebuilt = True
-            pending.extend((upstream, prebuilt) for upstream in streams_beneath(stream))
+
+    def _validate_capture_root(self, stream: RootSource) -> None:
+        if (
+            isinstance(stream, DerivedSource)
+            and stream.stored_result_origin is not None
+            and (dependency := independent_source_dependency(stream, self)) is not None
+        ):
+            # A stored origin ends the live capture walk, but its metadata still
+            # follows bindings that must be valid for the new slot.
+            raise binding_dependency_error(dependency, stream.source_name)
 
     def _source_uses(self, extra: PodInvocation | None = None) -> Iterator[SourceUse]:
         """Validate actual graph leaves after a binding replaces a captured input."""
@@ -478,8 +452,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, RunHoldingNode):
                 node._set_pipeline_job(self)  # pyright: ignore[reportPrivateUsage]  # compiled node provenance
             if isinstance(node, SourceJobNode):
-                if not self._loaded:
-                    self._sources_as_captured.setdefault(key, node.bound_source)
+                if not self._loaded and key not in self._rebound_source_keys:
+                    self._sources_as_captured[key] = node.bound_source
                 node._set_binding_owner(self)  # pyright: ignore[reportPrivateUsage]  # setters participate in this job's binding transaction
                 if node.bound_source is not None:
                     self._sources[node.name] = node.bound_source
@@ -1183,7 +1157,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Return whether a compiled node has all its sources bound.
 
         Args:
-            node_label: A graph key or a display label.
+            node_label: Label of the node to check.
 
         Returns:
             Whether the node can execute with the current bindings.
@@ -1191,12 +1165,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if self._loaded or not self._compiled:
             return False
 
-        target_hash = node_label
-        if target_hash not in self._persistent_node_map:
-            target = self._nodes.get(node_label)
-            if target is None:
-                return False
-            target_hash = graph_key(target)
+        target = self._nodes.get(node_label)
+        if target is None:
+            return False
+        target_hash = graph_key(target)
         if target_hash not in self._hash_graph:
             return False
 

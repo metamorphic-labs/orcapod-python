@@ -89,15 +89,15 @@ class GraphProtocol(Protocol[NodeT]):
 
     def edges(self) -> Iterable[tuple[NodeT, NodeT]]: ...
 
-    def successors(self, node: NodeT) -> Set[NodeT]: ...
+    def successors(self, node: NodeT) -> frozenset[NodeT]: ...
 
-    def predecessors(self, node: NodeT) -> Set[NodeT]: ...
+    def predecessors(self, node: NodeT) -> frozenset[NodeT]: ...
 
     def in_degree(self, node: NodeT) -> int: ...
 
     def topological_sort(self) -> list[NodeT]: ...
 
-    def ancestors(self, node: NodeT) -> Set[NodeT]: ...
+    def ancestors(self, node: NodeT) -> frozenset[NodeT]: ...
 
 
 def node_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
@@ -420,10 +420,8 @@ class OrcaDAG(Generic[NodeT]):
             return cast("Iterable[NodeT]", self._nodes.keys())
         return NodeSet(self._nodes, self._key_for)
 
-    def _snapshot(self, keys: Iterable[Hashable]) -> Set[NodeT]:
-        if self._key is None and not self._has_pipeline_nodes:
-            return cast("frozenset[NodeT]", frozenset(keys))
-        return NodeSet({key: self._nodes[key] for key in keys}, self._key_for)
+    def _snapshot(self, keys: Iterable[Hashable]) -> frozenset[NodeT]:
+        return frozenset(self._nodes[key] for key in keys)
 
     def edges(self) -> Iterable[tuple[NodeT, NodeT]]:
         """Return an iterable over all (source, target) edge pairs.
@@ -436,7 +434,7 @@ class OrcaDAG(Generic[NodeT]):
             return iter(view)
         return view
 
-    def successors(self, node: NodeT) -> Set[NodeT]:
+    def successors(self, node: NodeT) -> frozenset[NodeT]:
         """Return the immediate successors (outgoing neighbours) of *node*.
 
         Returns a read-only snapshot so callers cannot mutate internal
@@ -453,7 +451,7 @@ class OrcaDAG(Generic[NodeT]):
         """
         return self._snapshot(self._successors[self._key_for(node)])
 
-    def predecessors(self, node: NodeT) -> Set[NodeT]:
+    def predecessors(self, node: NodeT) -> frozenset[NodeT]:
         """Return the immediate predecessors (incoming neighbours) of *node*.
 
         Returns a read-only snapshot so callers cannot mutate internal
@@ -564,7 +562,7 @@ class OrcaDAG(Generic[NodeT]):
 
         return ordered
 
-    def ancestors(self, node: NodeT) -> Set[NodeT]:
+    def ancestors(self, node: NodeT) -> frozenset[NodeT]:
         """Return all transitive predecessors of *node* via BFS.
 
         Args:

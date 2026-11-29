@@ -1467,6 +1467,14 @@ def test_schema_declaration_gives_each_job_its_own_binding(
         declaration = SourceNode.from_stream(original, name="a")
     assert isinstance(declaration, SourceNode)
     assert not hasattr(declaration, "bound_source")
+    if origin != "standalone":
+        # A compiled slot belongs to its blueprint. A fresh declaration states
+        # the same schema without capturing that graph's node.
+        declaration = SourceNode(
+            name=declaration.name,
+            tag_schema=declaration.tag_schema,
+            data_schema=declaration.data_schema,
+        )
 
     with PipelineJob(database=InMemoryArrowDatabase()) as first:
         total.pod(declaration, label="result")

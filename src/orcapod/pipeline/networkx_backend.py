@@ -25,7 +25,7 @@ Example:
 from __future__ import annotations
 
 import heapq
-from collections.abc import Hashable, Set
+from collections.abc import Hashable
 from graphlib import TopologicalSorter
 from typing import TYPE_CHECKING, Any, Generic, Iterable, Iterator, TypeVar, cast
 
@@ -72,10 +72,8 @@ class NetworkxBackend(Generic[NodeT]):
         self._nodes: dict[Hashable, NodeT] = {}
         self._has_pipeline_nodes = False
 
-    def _snapshot(self, keys: Iterable[Hashable]) -> Set[NodeT]:
-        if self._has_pipeline_nodes:
-            return NodeSet({key: self._nodes[key] for key in keys}, default_node_key)
-        return cast("frozenset[NodeT]", frozenset(keys))
+    def _snapshot(self, keys: Iterable[Hashable]) -> frozenset[NodeT]:
+        return frozenset(self._nodes[key] for key in keys)
 
     # ------------------------------------------------------------------
     # Construction
@@ -171,7 +169,7 @@ class NetworkxBackend(Generic[NodeT]):
             return EdgeView(self._nodes, self._graph.succ, default_node_key)
         return self._graph.edges()
 
-    def successors(self, node: NodeT) -> Set[NodeT]:
+    def successors(self, node: NodeT) -> frozenset[NodeT]:
         """Return the immediate successors (outgoing neighbours) of *node*.
 
         Returns a read-only snapshot so callers cannot mutate internal graph
@@ -191,7 +189,7 @@ class NetworkxBackend(Generic[NodeT]):
             raise KeyError(key)
         return self._snapshot(self._graph.successors(key))
 
-    def predecessors(self, node: NodeT) -> Set[NodeT]:
+    def predecessors(self, node: NodeT) -> frozenset[NodeT]:
         """Return the immediate predecessors (incoming neighbours) of *node*.
 
         Returns a read-only snapshot so callers cannot mutate internal graph
@@ -301,7 +299,7 @@ class NetworkxBackend(Generic[NodeT]):
 
         return ordered
 
-    def ancestors(self, node: NodeT) -> Set[NodeT]:
+    def ancestors(self, node: NodeT) -> frozenset[NodeT]:
         """Return all transitive predecessors of *node*.
 
         Args:

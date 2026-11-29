@@ -714,11 +714,16 @@ def _rename_map(
 
 class StreamBase(TraceableBase, IdentityChainsMixin):
     _recording_trackers: tuple[ReferenceType[TrackerProtocol], ...] = ()
+    _recorded_in_graph = False
 
     def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
         """Remember recording provenance where a tracker supports weak references."""
+        from orcapod.pipeline.base import AbstractPipelineBase
+
         recordings: list[ReferenceType[TrackerProtocol]] = []
         for tracker in manager.get_active_trackers():
+            if isinstance(tracker, AbstractPipelineBase):
+                self._recorded_in_graph = True
             try:
                 recordings.append(ref(tracker))
             except TypeError:

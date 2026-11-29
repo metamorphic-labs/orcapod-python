@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import copy
 import logging
-from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -106,6 +105,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         """
         super().__init__(name=name, tracker_manager=tracker_manager)
         self._auto_compile = auto_compile
+        self._loaded = False
         # A loaded blueprint's operator input keys in argument order (ITL-1417).
         self._loaded_input_keys: dict[str, list[str]] = {}
         self._saved_keys: dict[str, str] = {}
@@ -128,25 +128,14 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
     # Serialization
     # ------------------------------------------------------------------
 
-    def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
-        from orcapod.core.nodes.source_node import SourceJobNode
-        from orcapod.errors import InconsistentSourceError
-        from orcapod.pipeline.restrictions import streams_beneath
+    def _validate_capture_state(self) -> None:
+        if self._loaded:
+            from orcapod.errors import InconsistentSourceError
 
-        pending = list(streams)
-        seen: set[int] = set()
-        while pending:
-            stream = pending.pop()
-            if id(stream) in seen:
-                continue
-            seen.add(id(stream))
-            if isinstance(stream, SourceJobNode):
-                raise InconsistentSourceError(
-                    f"Capturing source slot {stream.name!r} from outside this pipeline "
-                    "is not supported yet (ITL-1559). Pass the source itself, or "
-                    "use node.as_source() to read another job's stored results."
-                )
-            pending.extend(streams_beneath(stream))
+            raise InconsistentSourceError(
+                "Capturing into a loaded pipeline is not supported yet (ITL-1559). "
+                "Rebuild the pipeline from its original code before adding steps."
+            )
 
     def _remember_wire_keys(
         self, captured: dict[str, PodInvocation | cp.StreamProtocol]
@@ -774,6 +763,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         )
 
         pipeline = cls(name=name, auto_compile=False)
+        pipeline._loaded = True
         pipeline._saved_keys = {value: key for key, value in file_to_graph.items()}
         pipeline._loaded_output_schemas = {
             file_to_graph[key]: descriptor["output_schema"]
@@ -844,50 +834,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
 
         pipeline._compiled = True
         return pipeline
-
-    def _clone_for_execution(self) -> "Pipeline":
-        """Create a lightweight copy of this compiled pipeline for isolated execution.
-
-        All structural state (``_node_lut``, ``_upstreams``, ``_graph_edges``,
-        ``_hash_graph``, ``_node_graph``, ``_persistent_node_map``) is shared
-        read-only with the original — these are immutable after ``compile()``.
-        Only ``_nodes`` (the label → exec-node mapping) gets its own copy so
-        that execution setup can update it without affecting other
-        ``PipelineJob`` instances that reference this blueprint.
-
-        The clone is never registered as a tracker context manager.
-
-        Returns:
-            A new ``Pipeline`` instance sharing read-only state with ``self``.
-        """
-        clone = Pipeline.__new__(Pipeline)
-        # Base class state — clone is inactive and never registered
-        clone._tracker_manager = self._tracker_manager
-        clone._active = False
-        # Shared read-only structural state (recording + compiled)
-        clone._name = self._name
-        clone._invocation_lut = self._invocation_lut
-        clone._invocation_input_keys = self._invocation_input_keys
-        clone._source_streams = self._source_streams
-        clone._node_lut = self._node_lut
-        clone._upstreams = self._upstreams
-        clone._graph_edges = self._graph_edges
-        clone._hash_graph = self._hash_graph
-        clone._persistent_node_map = self._persistent_node_map
-        clone._saved_keys = self._saved_keys
-        clone._captured_wire_keys = self._captured_wire_keys
-        clone._capture_nodes = self._capture_nodes
-        clone._capture_leaves = self._capture_leaves
-        clone._captured_calls = self._captured_calls
-        clone._capture_graph = self._capture_graph
-        clone._loaded_input_keys = self._loaded_input_keys
-        clone._node_graph = self._node_graph
-        clone._auto_compile = self._auto_compile
-        clone._compiled = self._compiled
-        clone._loaded_output_schemas = self._loaded_output_schemas
-        # Mutable per-execution state — own copy so runs don't interfere
-        clone._nodes = dict(self._nodes)
-        return clone
 
     def __dir__(self) -> list[str]:
         return list(super().__dir__()) + list(self._nodes.keys())

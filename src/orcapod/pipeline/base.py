@@ -5,11 +5,16 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Hashable, Iterable, Iterator
+from copy import copy
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
-from orcapod.core.identity_chains import assign_graph_key, graph_key
+from orcapod.core.identity_chains import (
+    IdentityChainsMixin,
+    assign_graph_key,
+    graph_key,
+)
 from orcapod.core.nodes.function_node import FunctionNodeBase
 from orcapod.core.nodes.source_node import (
     SourceJobNode,
@@ -31,6 +36,7 @@ from orcapod.pipeline.pod_invocation import (
 from orcapod.pipeline.source_consistency import (
     invocation_source_uses,
     require_consistent_sources,
+    require_distinct_slot_bindings,
     require_live_source_bindings,
 )
 from orcapod.protocols import core_protocols as cp
@@ -402,8 +408,98 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             edge = self._capture_graph[upstream][key]
             edge["positions"] += (position,)
 
-    def _validate_capture_sources(self, streams: Iterable[StreamProtocol]) -> None:
-        """Check the streams of a new capture before recording it."""
+    def _validate_capture_state(self) -> None:
+        """Check that this graph can record a new invocation."""
+
+    def _validate_capture_root(self, stream: RootSource) -> None:
+        """Check receiver-specific requirements for a root source."""
+
+    def _capture_input_key(
+        self, stream: StreamProtocol, imported: dict[int, str]
+    ) -> str | None:
+        """Classify a capture input and check wrappers before choosing a slot."""
+        from orcapod.pipeline.restrictions import streams_beneath
+
+        receiver = "job" if self.source_node_class is SourceJobNode else "pipeline"
+        pending = [(stream, False)]
+        seen: set[tuple[int, bool]] = set()
+        resolved: str | None = None
+        while pending:
+            current, prebuilt = pending.pop()
+            visit = id(current), prebuilt
+            if visit in seen:
+                continue
+            seen.add(visit)
+            if id(current) in imported:
+                if current is stream:
+                    resolved = imported[id(current)]
+                continue
+            held = (
+                self._held_key(current)
+                if isinstance(current, (StreamBase, SourceNodeBase))
+                else None
+            )
+            if held is not None:
+                if prebuilt:
+                    name = self._capture_boundary_name(current)
+                    raise InconsistentSourceError(
+                        f"Capturing a prebuilt stream over source slot {name!r} "
+                        f"is not supported yet (ITL-1559). Build the step inside the "
+                        f"{receiver} from its slot, or pass the source itself."
+                    )
+                if current is stream:
+                    resolved = held
+            elif (
+                isinstance(current, SourceJobNode)
+                or isinstance(current, IdentityChainsMixin)
+                and current._compiled_graph_key is not None
+                or isinstance(current, StreamBase)
+                and current._recorded_in_graph
+            ):
+                name = self._capture_boundary_name(current)
+                raise InconsistentSourceError(
+                    f"Capturing source slot {name!r} from outside this {receiver} "
+                    "is not supported yet (ITL-1559). Pass the source itself, or "
+                    "use node.as_source() to read another job's stored results."
+                )
+            elif isinstance(current, SourceNode):
+                if current._declared_stream is not None:
+                    pending.append((current._declared_stream, prebuilt))
+            elif isinstance(current, RootSource):
+                self._validate_capture_root(current)
+            elif isinstance(current, StreamBase):
+                prebuilt = True
+            else:
+                raise InconsistentSourceError(
+                    f"Capturing an input of type {type(current).__name__!r} is not "
+                    "supported yet (ITL-1559). Pass a source or a supported stream."
+                )
+            pending.extend(
+                (upstream, prebuilt) for upstream in streams_beneath(current)
+            )
+        return resolved
+
+    @staticmethod
+    def _capture_boundary_name(stream: StreamProtocol) -> str:
+        """Find a diagnostic slot name without reading data or hashing."""
+        from orcapod.pipeline.restrictions import streams_beneath
+
+        pending = [stream]
+        seen: set[int] = set()
+        while pending:
+            current = pending.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            if isinstance(current, SourceNodeBase):
+                return current.name
+            if isinstance(current, RootSource):
+                return current.source_name
+            upstreams = streams_beneath(current)
+            if not upstreams and isinstance(current, StreamBase):
+                upstreams = current._identity_inputs()
+            pending.extend(reversed(upstreams))
+        return stream.label
 
     def prepare_invocation(self, invocation: PodInvocation) -> Callable[[], None]:
         """Validate *invocation* and prepare to update the topology graph.
@@ -438,11 +534,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         from orcapod.pipeline.restrictions import require_one_restriction
 
         inputs = tuple(invocation.input_streams)
-        self._validate_capture_sources(inputs)
+        self._validate_capture_state()
         owned = imported or {}
-        resolved = [
-            owned.get(id(stream)) or self._held_key(stream) for stream in inputs
-        ]
+        resolved = [self._capture_input_key(stream, owned) for stream in inputs]
         names = [
             None if key is not None else self._leaf_name(stream)
             for stream, key in zip(inputs, resolved, strict=True)
@@ -462,7 +556,24 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if previous is not None:
                 leaf_key, first = previous
                 self._check_leaf(name, first, stream)
+                if isinstance(first, SourceNode) and not isinstance(stream, SourceNode):
+                    # A later concrete capture supplies the binding for this same
+                    # leaf. Keep the original slot key and its frozen wire key.
+                    slot = self._capture_slot(stream, name)
+                    leaves[name] = (leaf_key, stream)
+                    new_leaves[name] = (leaf_key, stream, slot)
             else:
+                if self.source_node_class is SourceNode:
+                    for other_name, (_, other) in leaves.items():
+                        if isinstance(stream, SourceNode) != isinstance(
+                            other, SourceNode
+                        ) and _leaf_object(stream) is _leaf_object(other):
+                            require_distinct_slot_bindings(
+                                (
+                                    (other_name, _leaf_object(other)),
+                                    (name, _leaf_object(stream)),
+                                )
+                            )
                 slot = self._capture_slot(stream, name)
                 leaf_key = graph_key(slot, use_published=False)
                 leaves[name] = (leaf_key, stream)
@@ -742,10 +853,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if len(nodes) > 1:
                 automatic = [node for node in nodes if not node.has_assigned_label]
                 if len(nodes) - len(automatic) > 1:
-                    # Label-based lookup and saved run records need a unique label.
-                    raise ValueError(f"Multiple nodes were given the label {label!r}.")
+                    candidates = sorted(
+                        nodes, key=lambda n: n.content_hash().to_string()
+                    )
+                else:
+                    candidates = sorted(automatic, key=graph_key)
                 i = 1
-                for node in sorted(automatic, key=graph_key):
+                for node in candidates:
                     key = f"{label}_{i}"
                     while key in reserved_names:
                         i += 1
@@ -947,19 +1061,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             A compiled instance of ``cls``.
         """
         instance = cls(name=name)
-        inputs = tuple(
-            chain(
-                graph.source_streams.values(),
-                chain.from_iterable(
-                    invocation.input_streams for invocation in graph.invocations
-                ),
-            )
-        )
-        instance._validate_capture_sources(inputs)
-        require_live_source_bindings(inputs)
-        require_consistent_sources(invocation_source_uses(graph.invocations))
         imported: dict[int, str] = {}
-        for stream in graph.source_streams.values():
+        for original in graph.source_streams.values():
+            stream = original
+            if graph.outputs and isinstance(original, SourceNode):
+                # The exports carry the declarations, and every graph owns its slots.
+                stream = copy(original)
+                stream._compiled_graph_key = None
+            else:
+                instance._capture_input_key(stream, {})
             name = instance._leaf_name(stream)
             slot = instance._capture_slot(stream, name)
             key = graph_key(slot, use_published=False)
@@ -973,10 +1083,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             )
             leaf_key, first = instance._capture_leaves.setdefault(name, (key, leaf))
             instance._check_leaf(name, first, leaf)
-            imported[id(stream)] = leaf_key
+            imported[id(original)] = leaf_key
             instance._source_streams.setdefault(leaf_key, stream)
             instance._capture_nodes.setdefault(leaf_key, slot)
             instance._capture_graph.add_node(leaf_key)
+        require_live_source_bindings(instance._source_streams.values())
+        require_consistent_sources(
+            (f"source {stream.label!r}", stream)
+            for stream in instance._source_streams.values()
+        )
         instance._validate_leaf_bindings(
             {name: stream for name, (_, stream) in instance._capture_leaves.items()}
         )

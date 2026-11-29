@@ -89,7 +89,6 @@ class RunSummary:
     Attributes:
         job_name: The job's name.
         nodes: Per function node, in run order, keyed by label.
-        nodes_by_label: The same summaries indexed by label.
         load_only: Whether the run was a load-only run (``job.run(load_only=True)``):
             it computed nothing; ``reused`` counts the rows it loaded.
         target: For the run of one node and the nodes it depends on
@@ -153,7 +152,6 @@ class RunSummary:
         """
         self.job_name: str = job_name
         self.nodes: Mapping[str, NodeRunSummary] = {node.label: node for node in nodes}
-        self.nodes_by_label = self.nodes
         self.load_only: bool = load_only
         self.target: str | None = target
         self.unchecked_sources: tuple[str, ...] = tuple(unchecked_sources)
@@ -624,6 +622,7 @@ def run_node_summaries(
     """
     from dataclasses import replace
 
+    from orcapod.pipeline.dag import predecessors_of
     from orcapod.protocols.node_protocols import (
         is_function_node,
         is_side_effect_function_node,
@@ -635,7 +634,7 @@ def run_node_summaries(
     summaries: list[NodeRunSummary] = []
     for node in order:
         above: set[int] = set()
-        for upstream in dag.predecessors(node):
+        for upstream in predecessors_of(dag, node):
             above |= skipping_above.get(id(upstream), set())
             if getattr(upstream, "last_run_not_stored", 0):
                 above.add(id(upstream))

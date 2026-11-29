@@ -149,8 +149,8 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
     object is determined by the structure returned by the `identity_structure` method.
     The hash of the object is computed based on the `identity_structure` using the provided `ObjectHasher`,
     which defaults to the one returned by `get_default_semantic_hasher`.
-    Objects compare their identity structures by default. Compiled nodes compare
-    their stable graph keys in Python collections.
+    Objects compare their identity structures by default. Pipeline graph lookups
+    use the graph's own records.
     """
 
     def __init__(

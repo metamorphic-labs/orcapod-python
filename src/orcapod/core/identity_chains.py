@@ -72,7 +72,7 @@ def graph_key(
 
 
 def assign_graph_key(element: object, key: str) -> None:
-    """Publish a compiled node's address for observer events and graph lookups."""
+    """Publish a compiled node's address for graph lookups."""
     if isinstance(element, IdentityChainsMixin):
         element._compiled_graph_key = key
 

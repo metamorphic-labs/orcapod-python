@@ -26,11 +26,11 @@ from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.pipeline import StatusObserver
 from orcapod.pipeline.observer import NoOpObserver
-from orcapod.sources import DictSource
+from orcapod.sources import CSVSource, DictSource
 from orcapod.types import SchemaLike
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN = "813c51109ec5c4330bc5ce7e854089fe691a474a"
+MAIN = "f5a954c425eaf0f2cbc0632cd021c0a266dca379"
 CALLS: list[int] = []
 
 
@@ -95,14 +95,10 @@ def stored_run(path: Path, mode: str) -> dict[str, Any]:
             "schema": str(table.schema),
             "rows": sorted(table.to_pylist(), key=repr),
         }
-    summary_nodes = {
-        label: {key: value for key, value in asdict(node).items() if key != "node_key"}
-        for label, node in getattr(summary, "nodes_by_label", summary.nodes).items()
-    }
     return {
         "calls": sorted(CALLS),
         "summary": {
-            "nodes": summary_nodes,
+            "nodes": {label: asdict(node) for label, node in summary.nodes.items()},
             "job_name": summary.job_name,
             "load_only": summary.load_only,
             "target": summary.target,
@@ -139,6 +135,7 @@ def probe(package: Path, *args: str) -> dict[str, Any]:
         cwd=ROOT,
         env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (package, ROOT)))},
         text=True,
+        timeout=60,
     )
     return json.loads(output)
 
@@ -150,6 +147,16 @@ class CustomSelect(SelectDataColumns):
 class NodeStarts(NoOpObserver):
     def __init__(self) -> None:
         self.addresses: dict[str, str] = {}
+        self.ends: dict[str, str] = {}
+        self.uri = ""
+
+    @override
+    def on_run_start(self, run_id: str, pipeline_uri: str = "") -> None:
+        self.uri = pipeline_uri
+
+    @override
+    def on_node_end(self, node_label: str, node_hash: str) -> None:
+        self.ends[node_label] = node_hash
 
     @override
     def on_node_start(
@@ -176,7 +183,9 @@ def test_legacy_keys_and_observer_addresses_survive_binding(mode: str) -> None:
             if mode == "async"
             else job.run(observer=observer)
         )
-        assert observer.addresses == keys
+        assert observer.addresses == {
+            label: job.nodes[label].content_hash().to_string() for label in keys
+        }
         assert set(summary.nodes) == {"result"}
         job.compile()
         assert {attrs["label"]: key for key, attrs in job.graph.nodes.items()} == keys
@@ -195,5 +204,128 @@ def test_run_rows_and_uri_match_main(
         assert actual == probe(baseline, str(tmp_path / "main"), mode)
 
 
+def public_listings(graph: Pipeline | PipelineJob) -> dict[str, Any]:
+    """Record public labels and adjacency with the node each label refers to."""
+    dag = graph.dag
+    listed = list(dag.nodes())
+    assert sorted(map(id, listed)) == sorted(map(id, graph.nodes.values()))
+    for label, node in graph.nodes.items():
+        assert getattr(graph, label) is node
+
+    def adjacency(node: Any) -> list[Any]:
+        values = []
+        for related in (
+            dag.predecessors(node),
+            dag.successors(node),
+            dag.ancestors(node),
+        ):
+            assert isinstance(related, frozenset)
+            assert hash(related) == hash(frozenset(iter(related)))
+            values.append(sorted(other.label for other in related))
+        return [*values, dag.in_degree(node)]
+
+    return {
+        "nodes": {
+            label: node.content_hash().to_string()
+            for label, node in graph.nodes.items()
+        },
+        "source_pods": sorted(graph.source_pods),
+        "function_pods": sorted(graph.function_pods),
+        "operator_pods": sorted(graph.operator_pods),
+        "dag_nodes": sorted(node.label for node in listed),
+        "dag_iter": sorted(node.label for node in dag),
+        "topological_sort": sorted(node.label for node in dag.topological_sort()),
+        "edges": sorted((up.label, down.label) for up, down in dag.edges()),
+        "adjacency": {node.label: adjacency(node) for node in listed},
+        "runnable": {label: graph.is_runnable(label) for label in graph.nodes}
+        if isinstance(graph, PipelineJob)
+        else {},
+    }
+
+
+def public_lifecycle(path: Path, mode: str) -> dict[str, Any]:
+    """Compare label assignment and observer addresses across the graph lifecycle."""
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("compat", database=database)
+
+    def csv_source(name: str, first: int) -> CSVSource:
+        file = path.with_name(f"{name}.csv")
+        file.write_text(f"id,x\n1,{first}\n2,{first + 1}\n")
+        return CSVSource(
+            str(file), source_id=name, tag_columns=["id"], tag_only_columns=True
+        )
+
+    with job:
+        double.pod(csv_source("a", 3), label="d")
+        select = SelectDataColumns(["x"])(csv_source("b", 8), label="select")
+        double.pod(select, label="d")
+    public = {
+        "captured": public_listings(job),
+        "blueprint": public_listings(job.pipeline),
+    }
+    job.compile()
+    public["recompiled"] = public_listings(job)
+
+    def observe(job: PipelineJob, *, load_only: bool = False) -> dict[str, Any]:
+        observer = NodeStarts()
+        if mode == "async":
+            asyncio.run(job.run_async(observer=observer, load_only=load_only))
+        else:
+            job.run(observer=observer, load_only=load_only)
+        return {
+            "starts": observer.addresses,
+            "ends": observer.ends,
+            "uri": observer.uri,
+        }
+
+    with (
+        patch("uuid.uuid4", return_value=UUID("01234567-89ab-4def-8abc-0123456789ab")),
+        patch("orcapod.__version__", "0.4.0"),
+    ):
+        addresses = {"first": observe(job)}
+        job.save(path)
+    public["run"] = public_listings(job)
+    job.bind(sources={"a": csv_source("replacement", 13)})
+    addresses["rebound"] = observe(job)
+    loaded = PipelineJob.load(path, database=database)
+    public["loaded"] = public_listings(loaded)
+    for node in (*loaded.function_pods.values(), *loaded.operator_pods.values()):
+        node.clear_cache()
+    public["cleared"] = public_listings(loaded)
+    addresses["loaded"] = observe(loaded, load_only=True)
+    rows = {
+        label: sorted(node.as_table()["out"].to_pylist())
+        for label, node in loaded.function_pods.items()
+    }
+    return {
+        "listings": public,
+        "addresses": addresses,
+        "rows": rows,
+        "saved": path.read_text(),
+    }
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_r65_duplicate_explicit_labels_and_public_lifecycle_match_main(
+    tmp_path: Path, baseline: Path | None, mode: str
+) -> None:
+    actual = probe(ROOT / "src", "public", str(tmp_path / "branch.json"), mode)
+    assert set(actual["rows"]) == {"d_1", "d_2"}
+    assert sorted(actual["rows"].values()) == [[6, 8], [16, 18]]
+    for state in ("first", "rebound", "loaded"):
+        addresses = actual["addresses"][state]
+        assert addresses["starts"] == addresses["ends"]
+        assert addresses["starts"]
+        assert all(
+            digest.startswith("semantic_v1:") for digest in addresses["starts"].values()
+        )
+    if baseline is not None:
+        assert actual == probe(baseline, "public", str(tmp_path / "main.json"), mode)
+
+
 if __name__ == "__main__":
-    print(json.dumps(stored_run(Path(sys.argv[1]), sys.argv[2]), default=str))
+    args = sys.argv[1:]
+    if args[0] == "public":
+        print(json.dumps(public_lifecycle(Path(args[1]), args[2]), default=str))
+    else:
+        print(json.dumps(stored_run(Path(args[0]), args[1]), default=str))

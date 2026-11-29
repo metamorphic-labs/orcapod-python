@@ -42,7 +42,6 @@ from orcapod.channels import Channel, ChannelClosed, ReadableChannel, WritableCh
 from orcapod.config import OrcapodConfig
 from orcapod.core.identity_chains import (
     UndefinedIdentityError,
-    graph_key,
     require_builtin_operator_identity,
 )
 from orcapod.core.operators.static_output_pod import (
@@ -1840,7 +1839,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         refuse_restricted_operator_cache(self, self._cache_mode, streams=input_streams)
 
         node_label = self.label
-        node_hash = graph_key(self)
+        node_hash = self.content_hash().to_string()
 
         obs = observer if observer is not None else NoOpObserver()
         ctx_obs = obs.contextualize(*self.node_identity_path)
@@ -2441,7 +2440,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         obs = observer if observer is not None else NoOpObserver()
         node_label = self.label
-        node_hash = graph_key(self)
+        node_hash = self.content_hash().to_string()
         ctx_obs = obs.contextualize(*self.node_identity_path)
 
         try:

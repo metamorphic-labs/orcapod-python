@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -20,8 +20,13 @@ from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError, SourceSpecMismatchError
 from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.observer import NoOpObserver
+from orcapod.side_effects import SideEffectPod
 from orcapod.sources import CachedSource, DictSource
-from orcapod.types import Schema
+from orcapod.types import Schema, SchemaLike
+
+if TYPE_CHECKING:
+    from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 
 @function_pod(output_keys="doubled")
@@ -218,17 +223,18 @@ def test_r27_instance_slots_other_binding_refused() -> None:
             refused(graph, lambda: double.pod(job.slot), foreign())
 
 
-def test_r28_loaded_job_node_refused(tmp_path: Path) -> None:
+def test_r28_loaded_job_node_refused(tmp_path: Path, receiver) -> None:
     job = instance(src())
     job.run()
     path = tmp_path / "job.json"
     job.save(path)
     loaded = PipelineJob.load(path, database=job.database)
-    with Pipeline("p") as graph:
-        refused(graph, lambda: plus.pod(loaded.output), foreign())
+    graph, kind = receiver
     prebuilt = SelectDataColumns(["doubled"])(loaded.output)
     with graph:
-        refused(graph, lambda: plus.pod(prebuilt), foreign())
+        refused(graph, lambda: plus.pod(loaded.output), foreign(graph=kind))
+        refused(graph, lambda: double.pod(loaded.slot), foreign(graph=kind))
+        refused(graph, lambda: plus.pod(prebuilt), foreign(graph=kind))
 
 
 def test_r35_slot_name_other_leaf_refused() -> None:
@@ -434,11 +440,27 @@ def mode(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
-def run(job: PipelineJob, mode: str) -> None:
+class Addresses(NoOpObserver):
+    def __init__(self) -> None:
+        self.starts: dict[str, str] = {}
+        self.ends: dict[str, str] = {}
+
+    def on_node_start(
+        self, node_label: str, node_hash: str, tag_schema: SchemaLike | None = None
+    ) -> None:
+        self.starts[node_label] = node_hash
+
+    def on_node_end(self, node_label: str, node_hash: str) -> None:
+        self.ends[node_label] = node_hash
+
+
+def run(
+    job: PipelineJob, mode: str, *, observer: ExecutionObserverProtocol | None = None
+) -> None:
     if mode == "async":
-        asyncio.run(job.run_async())
+        asyncio.run(job.run_async(observer=observer))
     else:
-        job.run()
+        job.run(observer=observer)
 
 
 def accepted(
@@ -454,7 +476,8 @@ def accepted(
     path = tmp_path / f"{row}.json"
     graph.save(path)
     baseline = Path(__file__).with_name("fixtures") / "itl_1559_capture"
-    assert path.read_bytes() == (baseline / path.name).read_bytes()
+    saved_main = (baseline / path.name).read_bytes()
+    assert path.read_bytes() == saved_main
     assert listings(graph) == json.loads(
         (baseline / f"{row}.listings.json").read_text()
     )
@@ -466,7 +489,15 @@ def accepted(
     assert len(graph.dag) == len(labels)
     if rows is not None:
         assert isinstance(graph, PipelineJob)
-        run(graph, mode)
+        observer = Addresses()
+        run(graph, mode, observer=observer)
+        assert observer.starts == observer.ends
+        expected = json.loads(saved_main)["run"]["node_job_content_hashes"]
+        assert {
+            label: digest
+            for label, digest in observer.starts.items()
+            if label in expected
+        } == expected
         for label, (column, values) in rows.items():
             assert (
                 graph.nodes[label]
@@ -847,6 +878,196 @@ def test_r51_blueprint_membership() -> None:
         _ = graph.dag.predecessors(job.output)
 
 
+def capture_same_leaf(
+    mode: str, *, explicit_first: bool, compile_between: bool
+) -> None:
+    job = new_job()
+    source = src()
+    explicit = SourceNode.from_stream(source, name="a")
+    first = (
+        (double.pod, explicit, "declared")
+        if explicit_first
+        else (triple.pod, source, "direct")
+    )
+    second = (
+        (triple.pod, source, "direct")
+        if explicit_first
+        else (double.pod, explicit, "declared")
+    )
+    with job:
+        first[0](first[1], label=first[2])
+        if not compile_between:
+            second[0](second[1], label=second[2])
+    if compile_between:
+        slot_key = job.a.node_hash()
+        with job:
+            second[0](second[1], label=second[2])
+        assert job.a.node_hash() == slot_key
+    assert set(job.sources) == {"a"}
+    assert job.sources["a"] is source
+    assert job.declared.upstreams[0] is job.a is job.direct.upstreams[0]
+    run(job, mode)
+    assert sorted(job.declared.as_table()["doubled"].to_pylist()) == [6, 8]
+    assert sorted(job.direct.as_table()["tripled"].to_pylist()) == [9, 12]
+
+
+@pytest.mark.parametrize("compile_between", [False, True])
+def test_r53_same_leaf_explicit_then_implicit(mode: str, compile_between: bool) -> None:
+    capture_same_leaf(mode, explicit_first=True, compile_between=compile_between)
+
+
+@pytest.mark.parametrize("compile_between", [False, True])
+def test_r54_same_leaf_implicit_then_explicit(mode: str, compile_between: bool) -> None:
+    capture_same_leaf(mode, explicit_first=False, compile_between=compile_between)
+
+
+@pytest.fixture(params=["pipeline", "job"])
+def receiver(request: pytest.FixtureRequest) -> tuple[Pipeline | PipelineJob, str]:
+    kind = str(request.param)
+    return (Pipeline("outer") if kind == "pipeline" else new_job()), kind
+
+
+@pytest.mark.parametrize("entry", ["pod", "record", "operator"])
+def test_r55_foreign_blueprint_node_refused(receiver, entry: str) -> None:
+    outer, kind = receiver
+    upstream = blueprint()
+    captures = {
+        "pod": lambda: plus.pod(upstream.output),
+        "record": lambda: outer.record_function_pod_invocation(
+            plus.pod, upstream.output
+        ),
+        "operator": lambda: SelectDataColumns(["doubled"])(upstream.output),
+    }
+    with outer:
+        refused(outer, captures[entry], foreign(graph=kind))
+
+
+def test_r56_foreign_blueprint_slot_refused(receiver) -> None:
+    outer, kind = receiver
+    upstream = blueprint()
+    with outer:
+        refused(outer, lambda: double.pod(upstream.slot), foreign(graph=kind))
+
+
+def test_r57_foreign_blueprint_invocation_stream_refused(receiver) -> None:
+    outer, kind = receiver
+    with Pipeline("inner", auto_compile=False):
+        step = double.pod(src("slot"), label="output")
+    with outer:
+        refused(outer, lambda: plus.pod(step), foreign(graph=kind))
+
+
+def test_r58_prebuilt_over_foreign_blueprint_refused(receiver) -> None:
+    outer, kind = receiver
+    upstream = blueprint()
+    step = SelectDataColumns(["doubled"])(upstream.output)
+    with outer:
+        refused(outer, lambda: plus.pod(step), foreign(graph=kind))
+
+
+@pytest.mark.parametrize("form", ["output", "slot", "prebuilt"])
+def test_r59_loaded_blueprint_object_refused(
+    tmp_path: Path, receiver, form: str
+) -> None:
+    outer, kind = receiver
+    path = tmp_path / "blueprint.json"
+    blueprint().save(path)
+    loaded = Pipeline.load(path)
+    stream = (
+        loaded.nodes[form]
+        if form != "prebuilt"
+        else SelectDataColumns(["doubled"])(loaded.output)
+    )
+    pod = double.pod if form == "slot" else plus.pod
+    with outer:
+        refused(outer, lambda: pod(stream), foreign(graph=kind))
+
+
+def test_r60_unknown_capture_input_refused(receiver) -> None:
+    outer, _ = receiver
+    refused(
+        outer,
+        lambda: outer.record_function_pod_invocation(double.pod, cast(Any, object())),
+        "Capturing an input of type 'object' is not supported yet (ITL-1559). "
+        "Pass a source or a supported stream.",
+    )
+
+
+def test_r61_capture_into_loaded_blueprint_refused(tmp_path: Path) -> None:
+    with Pipeline("inner") as original:
+        SelectDataColumns(["x"])(src("slot"), label="output")
+    path = tmp_path / "blueprint.json"
+    original.save(path)
+    loaded = Pipeline.load(path)
+    with loaded:
+        refused(
+            loaded,
+            lambda: double.pod(loaded.output),
+            "Capturing into a loaded pipeline is not supported yet (ITL-1559). "
+            "Rebuild the pipeline from its original code before adding steps.",
+        )
+
+
+def test_r62_capture_into_loaded_job_refused(tmp_path: Path) -> None:
+    original = instance(src())
+    original.run()
+    path = tmp_path / "job.json"
+    original.save(path)
+    loaded = PipelineJob.load(path, database=original.database)
+    before = snapshot(loaded)
+    with loaded:
+        refused(
+            loaded,
+            lambda: plus.pod(loaded.output),
+            "Capturing into a loaded job is not supported yet (ITL-1559). "
+            "Rebuild the job from its original code before adding steps.",
+        )
+    assert snapshot(loaded) == before
+
+
+def test_r63_side_effect_over_root(mode: str) -> None:
+    delivered = []
+
+    def deliver(x: int, ctx) -> None:
+        delivered.append(x)
+
+    with new_job() as job:
+        SideEffectPod(deliver)(src(), label="delivery")
+    run(job, mode)
+    assert sorted(delivered) == [3, 4]
+
+
+def test_r64_stored_source_with_promoted_tags(mode: str) -> None:
+    upstream = instance(src())
+    run(upstream, mode)
+    source = upstream.output.as_source(
+        source_id="derived", tags_as_data={"id": "tag_copy"}
+    )
+
+    @function_pod(output_keys="out")
+    def increment(tag_copy: int) -> int:
+        return tag_copy + 1
+
+    with new_job() as job:
+        increment.pod(source, label="increment")
+    run(job, mode)
+    assert sorted(job.increment.as_table()["out"].to_pylist()) == [2, 3]
+
+
+@pytest.mark.parametrize("explicit_first", [True, False])
+def test_r66_same_leaf_different_mixed_slot_names_refused(
+    receiver, explicit_first: bool
+) -> None:
+    graph, _ = receiver
+    source = src()
+    declaration = SourceNode.from_stream(source, name="alias")
+    name_order = ("alias", "a") if explicit_first else ("a", "alias")
+    first, second = (declaration, source) if explicit_first else (source, declaration)
+    with graph:
+        double.pod(first, label="first")
+        refused(graph, lambda: triple.pod(second), shared(*name_order))
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -887,14 +1108,16 @@ def test_graph_layer_uses_no_node_equality(
     from orcapod.pipeline.pod_invocation import PodInvocation
 
     projecting = ContextVar("projecting", default=False)
-    projection = dag.project_legacy_graph
 
-    def allow_projection(*args, **kwargs):
-        token = projecting.set(True)
-        try:
-            return projection(*args, **kwargs)
-        finally:
-            projecting.reset(token)
+    def allow_projection(project):
+        def projected(*args, **kwargs):
+            token = projecting.set(True)
+            try:
+                return project(*args, **kwargs)
+            finally:
+                projecting.reset(token)
+
+        return projected
 
     def guard(method):
         def checked(node, *args):
@@ -903,8 +1126,12 @@ def test_graph_layer_uses_no_node_equality(
 
         return checked
 
-    monkeypatch.setattr(dag, "project_legacy_graph", allow_projection)
-    monkeypatch.setattr(graph, "project_legacy_graph", allow_projection)
+    project_legacy = allow_projection(dag.project_legacy_graph)
+    monkeypatch.setattr(dag, "project_legacy_graph", project_legacy)
+    monkeypatch.setattr(graph, "project_legacy_graph", project_legacy)
+    # Public frozensets use public node equality. The separate listing property
+    # checks these snapshots against main without intercepting their equality.
+    monkeypatch.setitem(globals(), "listings", allow_projection(listings))
     for cls in (StreamBase, SourceNodeBase, PodInvocation):
         monkeypatch.setattr(cls, "__hash__", guard(cls.__hash__))
         monkeypatch.setattr(cls, "__eq__", guard(cls.__eq__))
@@ -920,7 +1147,7 @@ def test_graph_layer_uses_no_node_equality(
                     node.clear_cache()
         else:
             loaded = Pipeline.load(path)
-        _ = listings(loaded)
+        assert sorted(node.label for node in loaded.dag) == sorted(loaded.nodes)
 
 
 def test_keys_fixed_at_capture(tmp_path: Path) -> None:

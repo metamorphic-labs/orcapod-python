@@ -128,8 +128,8 @@ derived source still uses the node's live schema and keys. Restriction checks
 stop at the wrapper, and source object registration uses the wrapper itself
 and its content hash.
 
-Capturing into a loaded job or recompiling it can lose its restored graph
-(ITL-1560). Recompilation preserves the loaded job's public `sources` mapping.
+A loaded graph refuses new captures. Rebuild the graph from its original code
+to add steps. Recompiling a loaded job can lose its restored graph (ITL-1560).
 
 A slot name identifies one leaf object. A job binds a source object to one slot.
 The table gives the remedy when capture or binding raises `InconsistentSourceError`.
@@ -143,8 +143,9 @@ The table gives the remedy when capture or binding raises `InconsistentSourceErr
 | A source or its cache paired with a `SourceProxy` restored for it | Choose one source object and reuse it. |
 | One source object on two slots of a job, including in a saved job | Bind it to one slot and branch from that slot. |
 | Two independently built streams or declarations sharing a slot name | Reuse the original object, or declare one under another name with `SourceNode.from_stream(stream, name=...)`. |
-| An explicit slot and a root source taking one name | Rename the explicit slot, or pass the root source directly. |
-| A job node, job slot or a prebuilt stream over either captured into a blueprint | Pass the source itself, or use `node.as_source()` to read another job's stored results. |
+| An explicit slot and a different root source taking one name | Declare the two leaves under distinct names. |
+| An explicit slot and a direct capture of its source using different names | Use one slot name for both captures. |
+| A node, slot, or stream recorded by another graph, including through an outside-built projection | Pass the source itself, or use `node.as_source()` to read another job's stored results. |
 
 ```python
 from orcapod import Pipeline, function_pod
