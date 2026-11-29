@@ -1301,6 +1301,7 @@ def test_r72_generated_step_name_is_reserved(receiver) -> None:
     with graph:
         double.pod(src("left"), label="shared")
         double.pod(src("right", 8), label="shared")
+    with graph:
         before = snapshot(graph)
         with pytest.raises(
             InconsistentSourceError, match="Name 'shared_1' already holds step"

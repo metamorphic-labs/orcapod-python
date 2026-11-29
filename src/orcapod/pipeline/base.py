@@ -445,7 +445,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         from orcapod.core.operators.static_output_pod import DynamicPodStream
         from orcapod.core.streams.arrow_table_stream import ArrowTableStream
         from orcapod.pipeline.restrictions import streams_beneath
-        from orcapod.side_effects import SideEffectJobNode, SideEffectPodStream
+        from orcapod.side_effects import SideEffectPodStream
 
         receiver = "job" if self.source_node_class is SourceJobNode else "pipeline"
         pending = [(stream, False)]
@@ -506,7 +506,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     FunctionJobNode,
                     FunctionPodStream,
                     OperatorJobNode,
-                    SideEffectJobNode,
+                    SideEffectNode,
                     SideEffectPodStream,
                 ),
             ):
@@ -696,31 +696,24 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 continue
             self._taken_capture_name(name, held, incoming)
 
-        base, _, suffix = name.rpartition("_")
-        # Main reserves explicit display labels before allocating automatic
-        # ones. An explicit step can still claim a suffix before compilation.
-        can_reserve = incoming.step and incoming.explicit and name not in self._nodes
-        if not owners and not can_reserve and suffix.isascii() and suffix.isdecimal():
-            group = namespace.get(base, ())
-            if len(group) > 1:
-                explicit = sum(claim.explicit for claim in group)
-                count = len(group) - 1 if explicit == 1 else len(group)
-                if name in self._numbered_labels(base, set(namespace), count):
-                    self._taken_capture_name(name, group[0], incoming)
+        # A suffix becomes a display label when compilation publishes it.
+        # Until then, main lets slot names and explicit labels reserve it.
+        if not owners:
+            published = self._nodes.get(name)
+            if isinstance(published, (StreamBase, SourceNodeBase)):
+                key = graph_key(published)
+                if not incoming.step or incoming.key != key:
+                    self._taken_capture_name(
+                        name,
+                        _CaptureName(
+                            key,
+                            published,
+                            step=not isinstance(published, SourceNodeBase),
+                        ),
+                        incoming,
+                    )
         if not incoming.step and not owners:
             namespace[name] = [incoming]
-
-    @staticmethod
-    def _numbered_labels(base: str, reserved: set[str], count: int) -> Iterator[str]:
-        """Yield the available display suffixes in the compiler's order."""
-        index = 1
-        for _ in range(count):
-            name = f"{base}_{index}"
-            while name in reserved:
-                index += 1
-                name = f"{base}_{index}"
-            yield name
-            index += 1
 
     @staticmethod
     def _taken_capture_name(
@@ -1044,10 +1037,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     )
                 else:
                     candidates = sorted(automatic, key=graph_key)
-                numbered = self._numbered_labels(label, reserved_names, len(candidates))
-                for node, key in zip(candidates, numbered, strict=True):
+                i = 1
+                for node in candidates:
+                    key = f"{label}_{i}"
+                    while key in reserved_names:
+                        i += 1
+                        key = f"{label}_{i}"
                     reserved_names.add(key)
                     node._label = key
+                    i += 1
 
         node_map = self._ordered_node_map(node_map, self._hash_graph)
         self._persistent_node_map = node_map

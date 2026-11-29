@@ -1490,14 +1490,15 @@ def _double_reading(reading: int | None) -> int:
     return (reading or 0) * 2
 
 
-@pytest.mark.parametrize("first_source", ["a", "_double_reading_1"])
+@pytest.mark.parametrize("first_source", ["a", "_double_reading_2"])
 def test_explicit_suffixes_remain_addressable_in_every_definition_order(
     first_source: str,
 ) -> None:
-    """A generated suffix never shadows a node with its own label."""
+    """A generated suffix never shadows a slot name or an explicit step label."""
     explicit = "_double_reading_1"
     definitions = ((first_source, 1, None), ("b", 2, None), ("c", 3, explicit))
     results: dict[str, dict[str, Any]] = {}
+    suffixes = (3, 4) if first_source == "_double_reading_2" else (2, 3)
     for order in itertools.permutations(definitions):
         job = PipelineJob(name="labels", database=InMemoryArrowDatabase())
         with job:
@@ -1505,10 +1506,8 @@ def test_explicit_suffixes_remain_addressable_in_every_definition_order(
                 source = ListSource("reading", [value], source_id=name)
                 _ = _double_reading.pod(source, label=label)
         summary = job.run()
-        assert set(summary.nodes) == {
-            explicit,
-            "_double_reading_2",
-            "_double_reading_3",
+        assert set(summary.nodes) == {explicit} | {
+            f"_double_reading_{number}" for number in suffixes
         }
         assert job.nodes[explicit].as_table()["doubled"].to_pylist() == [6]
         results["".join(name for name, _, _ in order)] = {

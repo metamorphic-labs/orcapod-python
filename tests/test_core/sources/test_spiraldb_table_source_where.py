@@ -1182,10 +1182,10 @@ class TestRunsAndSavedJobs:
     @pytest.mark.parametrize(
         "prebuilt_first", [False, True], ids=["captured first", "prebuilt first"]
     )
-    def test_a_stream_with_the_hash_of_an_equal_captured_output_is_accepted(
+    def test_a_stream_with_the_hash_of_a_captured_output_is_refused(
         self, project, tmp_path, prebuilt_first
     ):
-        """Prebuilt and captured projections can reuse one restricted source."""
+        """Refuse a restricted projection that would shadow a captured step."""
 
         @function_pod(output_keys="a")
         def first(amplitude: float | None) -> float | None:
@@ -1200,9 +1200,17 @@ class TestRunsAndSavedJobs:
         with job:
             if prebuilt_first:
                 first.pod(outside, label="first")
-            events.select_data_columns(["amplitude"])
-            if not prebuilt_first:
-                first.pod(outside, label="first")
+                with pytest.raises(
+                    InconsistentSourceError, match="share a legacy execution identity"
+                ):
+                    events.select_data_columns(["amplitude"])
+            else:
+                inside = events.select_data_columns(["amplitude"])
+                with pytest.raises(
+                    InconsistentSourceError, match="share a legacy execution identity"
+                ):
+                    first.pod(outside, label="first")
+                first.pod(inside, label="first")
 
         job.run()
 

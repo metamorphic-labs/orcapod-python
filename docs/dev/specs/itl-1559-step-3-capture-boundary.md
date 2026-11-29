@@ -177,8 +177,8 @@ and implicit slot names, and explicit, automatic and numbered step labels at
 capture. Reusing the object that holds a name leaves the existing entry in place.
 A different slot or step that would take the name is refused (row 72). Main's
 suffix allocation still applies to step display labels, including duplicate
-explicit labels (Q6b) and reserving explicit step labels before numbering
-automatic step labels. Row 39 keeps main's display label for an input slot
+explicit labels (Q6b) and reserving slot names and explicit step labels before
+publishing automatic suffixes. Row 39 keeps main's display label for an input slot
 introduced by the step naming it. An independent stream and an in-graph computation sharing a legacy
 execution identity are also refused at capture (row 67). Their capture names can
 differ, but scheduling them under one legacy key can displace the computation.
@@ -218,7 +218,7 @@ An exported blueprint projected from a job is also read-only for capture (70).
 A slot declaration belongs to its receiver as soon as capture succeeds, even
 before compile (71). The live-input provenance check also applies when a job
 prepares a binding through instantiation, `bind` or its slot setter (69).
-An executable job node constructed independently of any graph is a prebuilt
+An executable node constructed independently of any graph is a prebuilt
 stream and can still be bound as such (73).
 
 ### 5.1 Refusal errors
@@ -330,7 +330,7 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 70 | Add a step to a job-derived blueprint, using an independent root or the blueprint's own slot | Compile can discard the original branch | The original branch can be discarded or capture raises a graph-key error | — | — | Existing blueprint | **Refuse** at capture and keep the compiled blueprint |
 | 71 | Capture a declaration already captured by a different blueprint, before or after that blueprint compiles | Accepts | Accepts before compile and refuses after compile | Declaration's slot name | Foreign in either order | Nothing | **Refuse** after the first successful capture, irrespective of compile |
 | 72 | An unrelated slot and step claim one name, or a new object claims a numbered label | Labels can be renumbered | Labels can be renumbered | Taken name | Distinct objects | Nothing | **Refuse** the second claim, with the row 39 and 65 numbering behavior |
-| 73 | Bind a standalone executable function job node over an independent root | Binding keeps the node's metadata columns | Binding keeps the metadata columns | Receiving slot | Independent prebuilt stream | = main | Accept through the existing binding path |
+| 73 | Bind a standalone executable node over an independent stream | Function bindings keep metadata and load-only runs refuse side-effect delivery | Same | Receiving slot | Independent prebuilt stream | = main | Accept the binding and keep the existing run rules |
 
 Rows 1–52 retain their earlier decisions. Rows 53–66 record the additional cases from the
 capture review. Section 7.2 lists the three public membership and adjacency exceptions.
@@ -491,7 +491,7 @@ The follow-up examples use the same notation:
 | 70 | Capture inside `job.pipeline` from a separate root or its own slot. | Refuses and keeps the original branch on compile. |
 | 71 | Capture the same slot declaration in two receivers with and without compiling the first receiver. | Refuses in the second receiver. |
 | 72 | Clash a natural implicit slot name against a step label in both orders and try a numbered label. | Refuses the second object and preserves existing entries. |
-| 73 | Bind a standalone job node over an independent root to a narrower slot. | Direct and async reads keep the node's metadata columns. |
+| 73 | Bind standalone function and side-effect nodes over independent streams. | Narrower reads keep metadata and load-only runs refuse delivery. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -668,7 +668,7 @@ sync and async where the graph runs.
 | 70 | `test_r70_capture_into_job_derived_blueprint_refused` | Refused and compiled blueprint preserved |
 | 71 | `test_r71_foreign_declaration_refused_at_capture` | Refused before and after compile. The independent-job and storage-form fixtures give each job a fresh declaration of the same schema |
 | 72 | `test_r72_slot_and_step_name_collision_refused`, `test_r72_generated_step_name_is_reserved` | Refused before changing the graph |
-| 73 | `test_meta_columns_of_a_narrower_stream_are_kept` | Binding preserves metadata through both read forms |
+| 73 | `test_meta_columns_of_a_narrower_stream_are_kept`, `test_a_load_only_run_refuses_a_source_slot_bound_to_a_side_effect_node` | Binding preserves metadata and load-only runs refuse delivery |
 
 Property tests:
 
