@@ -25,7 +25,10 @@ from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.view import (
     ViewStatus,
     StreamView,
@@ -879,7 +882,7 @@ class DerivedSource(RootSource):
         """Return this source's stream over the origin rows ``table``."""
         if self._tags_as_data is not None:
             return self._derive_from(table, self._tags_as_data)
-        return ArrowTableStream(
+        return stream_from_derived_table(
             validate_source_table(table),
             tag_columns=self._origin.keys()[0],
             data_tags=self._data_tags(),
