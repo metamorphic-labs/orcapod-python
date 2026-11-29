@@ -457,6 +457,11 @@ print(job_c.nodes["bmi"].as_table().num_rows)
 
 Every job also carries its blueprint as `job.pipeline`.
 
+## Job graph limitations
+
+Orcapod rejects distinct steps that would share one execution graph vertex and lose a step’s current-run rows (ITL-1767), so put a direct self-join and its two-slot equivalent in separate jobs or use just one form.
+
+
 ## Seeing the graph
 
 !!! caution "In development"

@@ -718,6 +718,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     i += 1
 
         node_map = self._ordered_node_map(node_map, self._hash_graph)
+        self._validate_compiled_nodes(node_map.values())
         self._persistent_node_map = node_map
         self._nodes.clear()
         self._nodes.update((node.label, node) for node in node_map.values())
@@ -760,6 +761,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._graph_edges = graph_edges
 
         self._compiled = True
+
+    def _validate_compiled_nodes(self, nodes: Iterable[NodeT]) -> None:
+        """Check the newly compiled nodes before publishing them."""
 
     @staticmethod
     def _ordered_node_map(
