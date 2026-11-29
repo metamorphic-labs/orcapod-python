@@ -34,6 +34,7 @@ from orcapod.pipeline.dag import (
     default_node_key,
     keyed_dag,
     node_key_in,
+    public_dag,
     require_membership_key,
 )
 from orcapod.pipeline.pod_invocation import (
@@ -418,8 +419,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         Returns an ``OrcaDAG`` whose vertices are the compiled node objects
         (``GraphNode`` for ``Pipeline``, ``JobNode`` for ``PipelineJob``) and
         whose edges follow the data-flow topology. Use ``nodes[label]`` to
-        access a node by label. Object membership with ``in`` raises
-        ``UndefinedGraphMembershipError``.
+        access a node by label. The DAG holds its own vertices and raises
+        ``UndefinedGraphMembershipError`` for membership of foreign stream, node,
+        and invocation objects. Use the pipeline API to change the topology.
 
         Raises:
             RuntimeError: If the pipeline has not been compiled yet.
@@ -1252,7 +1254,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 4. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
-        node_dag: OrcaDAG[NodeT] = keyed_dag(default_node_key, public=True)
+        node_dag: OrcaDAG[NodeT] = keyed_dag(default_node_key)
         for node in node_map.values():
             node_dag.add_node(node)
         for up_hash, down_hash in graph_edges:
@@ -1260,7 +1262,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             down_node = node_map.get(down_hash)
             if up_node is not None and down_node is not None:
                 node_dag.add_edge(up_node, down_node)
-        self._node_graph = node_dag
+        self._node_graph = public_dag(node_dag)
 
         # 5. Enrich hash_graph node attributes (used by serialization).
         for node_hash, node in node_map.items():

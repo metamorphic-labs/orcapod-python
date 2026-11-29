@@ -46,6 +46,7 @@ from orcapod.pipeline.dag import (
     keyed_dag,
     node_key_in,
     nodes_of,
+    public_dag,
     successors_of,
 )
 from orcapod.pipeline.node_run import (
@@ -1253,13 +1254,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         # Build _node_graph (OrcaDAG with node objects as vertices).
         # node_map here contains GraphNode objects (blueprint nodes).
-        bp_dag: OrcaDAG[GraphNode] = keyed_dag(default_node_key, public=True)
+        bp_dag: OrcaDAG[GraphNode] = keyed_dag(default_node_key)
         for key, node in new_node_map.items():
             assign_graph_key(node, key)
             bp_dag.add_node(node)
         for up_h, down_h in new_graph_edges:
             bp_dag.add_edge(new_node_map[up_h], new_node_map[down_h])
-        pipeline._node_graph = bp_dag
+        pipeline._node_graph = public_dag(bp_dag)
 
         pipeline._compiled = True
 
@@ -2750,7 +2751,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # node map.  This makes job.dag consistent with the compiled-job path
         # (where compile() builds _node_graph from job nodes).
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
-        job_dag: OrcaDAG[JobNode] = keyed_dag(default_node_key, public=True)
+        job_dag: OrcaDAG[JobNode] = keyed_dag(default_node_key)
         for key, node in job._persistent_node_map.items():
             assign_graph_key(node, key)
             if isinstance(node, RunHoldingNode):
@@ -2761,7 +2762,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             v_node = job._persistent_node_map.get(v_hash)
             if u_node is not None and v_node is not None:
                 job_dag.add_edge(u_node, v_node)
-        job._node_graph = job_dag
+        job._node_graph = public_dag(job_dag)
 
         restored_slots = job._binding_slots()
         job._bind_sources(

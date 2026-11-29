@@ -18,9 +18,11 @@ Example:
 from __future__ import annotations
 
 import heapq
+import operator
 from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping, Set
 from graphlib import CycleError, TopologicalSorter
 from inspect import getattr_static
+from types import MappingProxyType
 from typing import (
     Any,
     Generic,
@@ -127,13 +129,16 @@ def require_membership_key(node: object) -> None:
         )
 
 
-def keyed_dag(
-    key: Callable[[NodeT], Hashable], *, public: bool = False
-) -> OrcaDAG[NodeT]:
-    """Build a keyed DAG with the public membership rule when exposed to users."""
+def keyed_dag(key: Callable[[NodeT], Hashable]) -> OrcaDAG[NodeT]:
+    """Build a DAG with a caller-supplied key."""
     dag: OrcaDAG[NodeT] = OrcaDAG()
     dag._key = key
-    dag._public = public
+    return dag
+
+
+def public_dag(dag: OrcaDAG[NodeT]) -> OrcaDAG[NodeT]:
+    """Publish a compiled DAG with read-only topology."""
+    dag._public = True
     return dag
 
 
@@ -229,16 +234,11 @@ class NodeSet(Set[NodeT]):
         self,
         nodes: Mapping[Hashable, NodeT],
         key: Callable[[NodeT], Hashable],
-        *,
-        public: bool = False,
     ) -> None:
         self._nodes = nodes
         self._key = key
-        self._public = public
 
     def __contains__(self, node: object) -> bool:
-        if self._public:
-            require_membership_key(node)
         return self._contains_node(node)
 
     def _contains_node(self, node: object) -> bool:
@@ -285,6 +285,89 @@ class NodeSet(Set[NodeT]):
             )
 
         return cls({key(node): node for node in it}, key)
+
+
+class PublicNodeView(Set[NodeT]):
+    """Expose dict-key collection operations over the compiled vertices."""
+
+    def __init__(
+        self,
+        nodes: dict[Hashable, NodeT],
+        attrs: Mapping[Hashable, dict[str, Any]],
+        contains: Callable[[object], bool],
+    ) -> None:
+        self._nodes = nodes
+        self._attrs = attrs
+        self._contains = contains
+
+    def __contains__(self, node: object) -> bool:
+        return self._contains(node)
+
+    def __iter__(self) -> Iterator[NodeT]:
+        return iter(self._nodes.values())
+
+    def __len__(self) -> int:
+        return len(self._nodes)
+
+    def __reversed__(self) -> Iterator[NodeT]:
+        return (self._nodes[key] for key in reversed(self._nodes))
+
+    def __repr__(self) -> str:
+        return f"dict_keys({list(self)!r})"
+
+    def _node_attrs(self) -> dict[NodeT, dict[str, Any]]:
+        # Hash vertices only for public operations that used dict keys on main.
+        return {node: self._attrs[key] for key, node in self._nodes.items()}
+
+    @property
+    def mapping(self) -> Mapping[NodeT, dict[str, Any]]:
+        """Return a read-only mapping from vertices to their attribute dictionaries."""
+        return MappingProxyType(self._node_attrs())
+
+    @staticmethod
+    def _operand(other: object) -> object:
+        if isinstance(other, PublicNodeView):
+            return other._node_attrs().keys()
+        return other
+
+    def __and__(self, other: Iterable[object]) -> set[NodeT]:
+        return operator.and_(self._node_attrs().keys(), self._operand(other))
+
+    __rand__ = __and__
+
+    def __or__(self, other: Iterable[object]) -> set[object]:
+        return operator.or_(self._node_attrs().keys(), self._operand(other))
+
+    __ror__ = __or__
+
+    def __sub__(self, other: Iterable[object]) -> set[NodeT]:
+        return operator.sub(self._node_attrs().keys(), self._operand(other))
+
+    def __rsub__(self, other: Iterable[object]) -> set[object]:
+        return operator.sub(self._operand(other), self._node_attrs().keys())
+
+    def __xor__(self, other: Iterable[object]) -> set[object]:
+        return operator.xor(self._node_attrs().keys(), self._operand(other))
+
+    __rxor__ = __xor__
+
+    def __eq__(self, other: object) -> bool:
+        return operator.eq(self._node_attrs().keys(), self._operand(other))
+
+    def __le__(self, other: Set[object]) -> bool:
+        return self._node_attrs().keys() <= cast("Set[object]", self._operand(other))
+
+    def __lt__(self, other: Set[object]) -> bool:
+        return self._node_attrs().keys() < cast("Set[object]", self._operand(other))
+
+    def __ge__(self, other: Set[object]) -> bool:
+        return self._node_attrs().keys() >= cast("Set[object]", self._operand(other))
+
+    def __gt__(self, other: Set[object]) -> bool:
+        return self._node_attrs().keys() > cast("Set[object]", self._operand(other))
+
+    def isdisjoint(self, other: Iterable[object]) -> bool:
+        return self._node_attrs().keys().isdisjoint(other)
 
 
 class EdgeView(Collection[tuple[NodeT, NodeT]]):
@@ -366,7 +449,12 @@ class OrcaDAG(Generic[NodeT]):
         Args:
             node: The node to add.
             **attrs: Attribute key/value pairs to store on the node.
+
+        Raises:
+            TypeError: If the DAG has been published by a pipeline.
         """
+        if self._public:
+            raise TypeError("Pipeline DAG topology is read-only. Use the pipeline API.")
         key = default_node_key(node) if self._key is None else self._key(node)
         if key not in self._attrs:
             self._nodes[key] = node
@@ -389,6 +477,9 @@ class OrcaDAG(Generic[NodeT]):
         Args:
             u: Source node.
             v: Target node.
+
+        Raises:
+            TypeError: If the DAG has been published by a pipeline.
         """
         self.add_node(u)
         self.add_node(v)
@@ -423,9 +514,11 @@ class OrcaDAG(Generic[NodeT]):
     # ------------------------------------------------------------------
 
     def __contains__(self, node: object) -> bool:
+        if self._contains_node(node):
+            return True
         if self._public:
             require_membership_key(node)
-        return self._contains_node(node)
+        return False
 
     def _contains_node(self, node: object) -> bool:
         """Test internal membership without calling the public API."""
@@ -439,7 +532,7 @@ class OrcaDAG(Generic[NodeT]):
 
     def __iter__(self) -> Iterator[NodeT]:
         """Iterate over all nodes (insertion order)."""
-        return iter(self.nodes())
+        return iter(self._nodes.values())
 
     # ------------------------------------------------------------------
     # Traversal
@@ -451,9 +544,11 @@ class OrcaDAG(Generic[NodeT]):
         Returns:
             Iterable of all nodes.
         """
+        if self._public:
+            return PublicNodeView(self._nodes, self._attrs, self.__contains__)
         if self._key is None and not self._has_pipeline_nodes:
             return cast("Iterable[NodeT]", self._nodes.keys())
-        return NodeSet(self._nodes, self._key_for, public=self._public)
+        return NodeSet(self._nodes, self._key_for)
 
     def _snapshot(self, keys: Iterable[Hashable]) -> frozenset[NodeT]:
         return frozenset(self._nodes[key] for key in keys)

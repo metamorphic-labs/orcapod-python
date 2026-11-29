@@ -39,7 +39,7 @@ class PipelineProtocol(Protocol[NodeT]):
 
     @property
     def nodes(self) -> dict[str, NodeT]:
-        """Copy of the compiled nodes, keyed by identity for a job and label for a blueprint."""
+        """Copy of the compiled nodes, keyed by label."""
         ...
 
     @property

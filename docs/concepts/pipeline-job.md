@@ -456,8 +456,9 @@ print(job_c.nodes["bmi"].as_table().num_rows)
 ```
 
 Access a node by label with `job.nodes[label]` or `job.<label>`. For a blueprint,
-use `pipeline.nodes[label]`. Using `in` with a stream, node or invocation object on
-a public graph raises `UndefinedGraphMembershipError`.
+use `pipeline.nodes[label]`. The DAG and its vertex listing contain their own
+compiled nodes. Using `in` with a foreign stream, node or invocation raises
+`UndefinedGraphMembershipError`. Change the topology through the pipeline API.
 
 Every job also carries its blueprint as `job.pipeline`.
 

@@ -53,12 +53,11 @@ for topology and adjacency. Argument positions belong to the internal graph.
   data. It is undefined below an unbound slot, it changes on a rebind, and it is what
   storage uses.
 
-**(4) Membership: object membership on public graphs is refused.** On November 29, 2026,
-the developer accepted this breaking change until membership semantics are settled.
-`in` with a stream, node or invocation object raises `UndefinedGraphMembershipError`.
-Use `job.nodes[label]` or `pipeline.nodes[label]`. DAG adjacency resolves the
-receiving graph's own node objects by identity and
-raises `KeyError` for an object from another graph.
+**(4) Membership.** On the public DAG and its vertex listing, `in` returns `True` for a
+held vertex by object identity and raises `UndefinedGraphMembershipError` for a foreign
+stream, node or invocation object. The label mapping accepts labels. DAG adjacency
+resolves the receiving graph's own node objects by identity and raises `KeyError` for an
+object from another graph.
 
 **(5) Total identity: a follow-up, not part of step 3.** A node is pinned completely only by
 three chains together: its structure (the pipeline hash), its source chain (which data) and
@@ -93,7 +92,7 @@ meaning.
 
 | Proposed method | Semantics | In step 3 |
 |---|---|---|
-| `graph.holds(node) -> bool` | True if and only if this graph recorded this object (`is`). Another graph's object is never held | Proposal only; `node in graph.dag` gives this answer (section 3.1) |
+| `graph.holds(node) -> bool` | True if and only if this graph recorded this object (`is`). Another graph's object is never held | Proposal only |
 | `graph.node_for_label(label) -> Node` | The node this graph shows under the label; `KeyError` naming the known labels otherwise | Proposal only; `graph.nodes[label]` and `graph.<label>` already do this |
 | `a.same_declaration_as(b) -> bool` | Equal node hashes: same structure and slot names, whatever is bound | Proposal only |
 | `a.same_computation_as(b) -> bool` | Equal content hashes: same computation over the same data. Raises `UnboundSourceError` when either is undefined | Proposal only |
@@ -109,9 +108,9 @@ Run on `main` at `813c5110` (rows 43 to 51, section 6):
   instances on different sources, row 43): the implementation restores `main`'s.
 - `hash(node)`: `main` returns the content hash as an integer. Step 3 keeps it. No graph
   container uses a node's `__eq__` or `__hash__` (R2), so neither answer decides membership.
-- Object membership through `in` raises `UndefinedGraphMembershipError` on the public DAG,
-  DAG vertex listing and label mapping. Adjacency still resolves the graph's own records
-  and raises `KeyError` for a foreign node.
+- DAG and vertex-list membership follow section 2 (4). The label mapping raises
+  `UndefinedGraphMembershipError` for stream, node and invocation operands. Public
+  vertex collection operations use main's node equality and hashing on demand.
 - Adjacency results are `frozenset` snapshots, as on `main`. Building a public
   snapshot uses the public node hash. Internal traversal resolves adjacency by graph key.
 - Execution observers receive `main`'s content digest in `on_node_start` and
@@ -312,10 +311,10 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 45 | Two instances on two equal source objects | As row 44 | As row 44 | - | Not a member | - | **Refused (developer, 2026-11-29)**. Equality, hashing and adjacency follow row 44. |
 | 46 | Two UNBOUND instances | `==` True; hashes equal; `j2.output in j1.dag` **True**; adjacency answers | = main | - | Not a member | - | **Refused (developer, 2026-11-29)**. Unbound nodes compare equally. Foreign adjacency raises `KeyError`. |
 | 47 | A bound and an unbound instance | `==` False; `in` False; adjacency `KeyError` | `==` True; `in` True | - | Not a member | - | **Refused (developer, 2026-11-29)**. Bound and unbound nodes compare unequally. Foreign adjacency raises `KeyError`. |
-| 48 | A job's OWN node, job made by `from_pipeline(..., sources=...)` | `j.output in j.dag` **False**; adjacency of `j.output` raises `KeyError`; `j.nodes["output"] is j.output` | `in` True; adjacency answers; `j.nodes["output"]` raises `KeyError` | - | A member | - | **Refused (developer, 2026-11-29)**. Access the job's own node by label. Own adjacency answers. |
-| 49 | A job's own node, job built by capture | `J.d in J.dag` True; `J.nodes["d"] is J.d` | `J.nodes["d"]` raises `KeyError` | - | A member | - | **Refused (developer, 2026-11-29)**. Access the directly captured node by label. Own adjacency answers. |
-| 50 | A job's own node, unbound instance then `bind` | `in` True before and after the bind | = main | - | A member | - | **Refused (developer, 2026-11-29)**. Own adjacency answers before and after binding. |
-| 51 | A blueprint's own node, and an instance's node, in the blueprint's `dag` | `tpl.output in tpl.dag` True; `inst().output in tpl.dag` **True** | = main | - | Own: member; instance's: not | - | **Refused (developer, 2026-11-29)**. Blueprint adjacency answers for its own node and raises `KeyError` for the instance's node. |
+| 48 | A job's OWN node, job made by `from_pipeline(..., sources=...)` | `j.output in j.dag` **False**; adjacency of `j.output` raises `KeyError`; `j.nodes["output"] is j.output` | `in` True; adjacency answers; `j.nodes["output"]` raises `KeyError` | - | A member | - | **Accept** own-node membership and adjacency, including after instantiation binds the source. |
+| 49 | A job's own node, job built by capture | `J.d in J.dag` True; `J.nodes["d"] is J.d` | `J.nodes["d"]` raises `KeyError` | - | A member | - | **Accept** the directly captured node in membership and adjacency queries. |
+| 50 | A job's own node, unbound instance then `bind` | `in` True before and after the bind | = main | - | A member | - | **Accept** own-node membership and adjacency before and after binding. |
+| 51 | A blueprint's own node, and an instance's node, in the blueprint's `dag` | `tpl.output in tpl.dag` True; `inst().output in tpl.dag` **True** | = main | - | Own: member; instance's: not | - | **Accept** the blueprint’s own node in membership and adjacency queries. **Refuse** the instance’s node as in row 42. |
 | 52 | A standalone `SourceJobNode` (built by `SourceJobNode.from_stream`, in no job) captured into a `Pipeline` | Accepted at capture (checked only against other leaves) | = main | None (foreign) | - | Nothing | **Refuse (change)** as row 21 (section 10); ITL-1700 |
 | 53 | Explicit slot from `s` named `a`, then the exact `s` captured implicitly | Declared branch empty with a partial run | Both branches run and storage changes | `a` | One object through two capture routes | Nothing | **Refuse (developer, 2026-11-29)** the second capture, including across compilations. ITL-1553 tracks accepting both routes with one slot. |
 | 54 | Row 53 in reverse order | Same partial run | Same storage change | `a` | One object through two capture routes | Nothing | **Refuse (developer, 2026-11-29)** the second capture. ITL-1553 tracks accepting both routes with one slot. |
@@ -344,9 +343,10 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 77 | Capture independent branches in one graph | Legacy capture checks | Each new slot and retained step visits the execution-role index once | Distinct | Distinct | As on main | **Check incrementally** |
 | 78 | Edit vertices, edges or attributes through `Pipeline.graph` or `PipelineJob.graph` | Edits change the public graph | Read-only view | — | — | As on main | **Removed (developer, 2026-11-29)**. Use the pipeline API to change a pipeline. |
 | 79 | Bind a source and a database that cannot store a pending step’s table | Before compile, the pending source name is refused | The incompatible database is refused before either binding is published | Pending source name | Prospective nodes, including any compiled branches | Nothing | **Validate before publication**. Keep sources, databases, execution context and capture registries intact. |
+| 80 | Use a compiled blueprint or directly captured job DAG as a vertex collection | Iteration, sizing, reversal, comparison, set algebra, disjointness and membership of held vertices work | Some operations raise through their own membership guard | — | Held vertices | = main | **Preserve** main’s collection results and own-vertex queries, including NetworkX membership checks. |
+| 81 | Insert a foreign compiled node or invocation stream through the public DAG, as a vertex or either edge endpoint | Insertion succeeds silently and the invocation stream can subsequently be captured as an implicit source | Insertion succeeds and later capture can raise a bare `KeyError` | — | Foreign | Nothing | **Refuse** topology edits through the public DAG before mutation. Direct capture gives the existing foreign-source diagnostic. |
 
-Rows 1–52 retain their earlier decisions. Rows 53–74 record additional capture and binding
-cases. Section 7.2 records the public membership decision and the adjacency results.
+Section 7.2 records the public membership decision and adjacency results.
 
 ## 7. Behaviour changes against `main` in step 3
 
@@ -412,9 +412,8 @@ objects that test expects to be released). The probe is not committed.
 ### 7.2 Public answers that change
 
 `==`, `hash()` and label access keep main's behavior. The developer's November 29, 2026
-decision refuses object membership for rows 42–51 with `UndefinedGraphMembershipError`,
-a `TypeError` subclass. This applies to the DAG, its vertex listing and the label mapping.
-Adjacency for an owned node answers. A foreign node's adjacency raises `KeyError`.
+membership decision applies as specified in section 2 (4). Rows 42–51 distinguish held
+vertices from foreign objects. A foreign node's adjacency raises `KeyError`.
 
 On main at `39be606a`, two bound jobs instantiated from one blueprint answered `False`
 for `j2.output in j1.dag` and raised `KeyError` for predecessors and successors of
@@ -514,6 +513,8 @@ The follow-up examples use the same notation:
 | 77 | Count the slot and step records offered by successive captures. | One slot and one step per branch. |
 | 78 | Attempt to edit through the former public NetworkX graph. | **Removed (developer, 2026-11-29)**. The pipeline API is the supported way to change a pipeline. |
 | 79 | Bind a replacement source and an incompatible pipeline or result database while a function is still pending. Repeat after compiling an independent branch. | Failure preserves the job’s public state and registries. A subsequent valid binding compiles and runs. |
+| 80 | Use the public vertex collection with main’s `dict_keys` operations, and pass a held vertex to NetworkX’s singleton path check. | Main’s collection results and a successful path check. |
+| 81 | Insert a foreign compiled node or invocation stream with `dag.add_node` or `dag.add_edge`, then offer it to capture. | The edit raises `TypeError` before changing the topology. Capture raises the diagnostic from row 55 or 57. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -556,8 +557,8 @@ The developer's answers left these points open; each was decided conservatively:
 4. **The leaf object of an explicit slot** declared from a stream is that stream (section 4),
    so row 34 (one stream declared twice under `x`) stays one slot and row 35 (two streams) is
    refused.
-5. **Object membership is refused** (section 7.2). The developer accepted the breaking
-   change on November 29, 2026.
+5. **Foreign object membership is refused** (section 7.2). The developer accepted the
+   breaking change on November 29, 2026.
 6. **Row 4, 11 and 41 labels** follow Q6 (b): `main`'s smallest label in step 3, the most
    recent explicit label in step 4.
 
@@ -681,10 +682,10 @@ sync and async where the graph runs.
 | 45 | `test_r45_instances_equal_source_objects` | Object membership refused. Equality, hashing and adjacency follow row 44. |
 | 46 | `test_r46_unbound_instances` | Object membership refused. Unbound nodes compare equally. Foreign adjacency raises `KeyError`. |
 | 47 | `test_r47_bound_and_unbound_instance` | Object membership refused. Bound and unbound nodes compare unequally. Foreign adjacency raises `KeyError`. |
-| 48 | `test_r48_own_node_after_from_pipeline_bind` | Object membership refused. Access the job's own node by label. Own adjacency answers. |
-| 49 | `test_r49_own_node_captured_job` | Object membership refused. Access the directly captured node by label. Own adjacency answers. |
-| 50 | `test_r50_own_node_unbound_then_bind` | Object membership refused. Own adjacency answers before and after binding. |
-| 51 | `test_r51_blueprint_membership` | Object membership refused. Blueprint adjacency answers for its own node and raises `KeyError` for the instance's node. |
+| 48 | `test_r48_own_node_after_from_pipeline_bind` | Own-node membership and adjacency answer after instantiation and binding. |
+| 49 | `test_r49_own_node_captured_job` | Own-node membership and adjacency answer for a directly captured job. |
+| 50 | `test_r50_own_node_unbound_then_bind` | Own-node membership and adjacency answer before and after binding. |
+| 51 | `test_r51_blueprint_membership` | The blueprint accepts its own node and refuses the instance’s node. |
 | 52 | `test_r52_standalone_job_slot_into_blueprint_refused` | Refused |
 | 53–54 | `test_r53_r54_mixed_capture_refused` | Second capture refused in both graph types and both orders, with and without compile between calls. ITL-1553 tracks acceptance. |
 | 55 | `test_r55_foreign_blueprint_node_refused` | Foreign-object refusal |
@@ -712,11 +713,13 @@ sync and async where the graph runs.
 | 77 | `test_r77_capture_reads_each_invocation_a_constant_number_of_times` | Linear execution-role record visits during capture |
 | 78 | `test_public_graph_attribute_is_removed` | **Removed (developer, 2026-11-29)**. The former edit surface is gone. |
 | 79 | `test_r79_pending_bind_storage_refusal_is_atomic` | The proposed pipeline or result database is refused before sources, database views or job registries change. |
+| 80 | `test_r80_public_dag_vertex_operations_match_main` | The vertex collection matches main’s dictionary-key operations on held vertices. |
+| 81 | `test_r81_public_dag_rejects_foreign_insertions` | Both receivers reject foreign vertex and edge insertion before mutation and keep the capture diagnostic. |
 
 Property tests:
 
-- `test_object_membership_requires_label_access` checks streams, compiled nodes and
-  invocations on both receivers. Label lookup and label membership remain usable.
+- `test_object_membership_requires_label_access` checks foreign streams, compiled nodes
+  and invocations on both receivers. Label lookup and label membership remain usable.
 - `test_graph_layer_uses_no_node_equality`: replace `__eq__` and `__hash__` of `StreamBase`,
   `SourceNodeBase` and `PodInvocation` with functions that raise, except inside the one
   `main`-compatible projection used for saving and the run URI, and when comparing

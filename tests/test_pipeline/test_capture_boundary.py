@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import operator
 import re
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
@@ -12,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import networkx as nx
 import pytest
 
 import orcapod
@@ -841,8 +843,8 @@ def check_own(
     assert output is getattr(graph, label)
     assert source is getattr(graph, slot)
     for node in (output, source):
-        with pytest.raises(UndefinedGraphMembershipError):
-            _ = node in graph.dag
+        assert node in graph.dag
+        assert node in graph.dag.nodes()
     assert any(node is source for node in graph.dag.predecessors(output))
     assert any(node is output for node in graph.dag.successors(source))
     assert any(node is source for node in graph.dag.ancestors(output))
@@ -1632,10 +1634,8 @@ def test_public_listings_equal_main(row: str) -> None:
     for label, node in graph.nodes.items():
         assert getattr(graph, label) is node
         assert any(listed is node for listed in graph.dag.nodes())
-        with pytest.raises(UndefinedGraphMembershipError):
-            _ = node in graph.dag
-        with pytest.raises(UndefinedGraphMembershipError):
-            _ = node in graph.dag.nodes()
+        assert node in graph.dag
+        assert node in graph.dag.nodes()
 
 
 @pytest.mark.parametrize(
@@ -2281,7 +2281,7 @@ def test_object_membership_requires_label_access(
     pipeline = graph()
     for operand in (
         src("unrelated"),
-        pipeline.output,
+        blueprint().output,
         pipeline.to_invocations().invocations[0],
     ):
         for collection in (pipeline.dag, pipeline.dag.nodes(), pipeline.nodes):
@@ -2291,6 +2291,8 @@ def test_object_membership_requires_label_access(
             ):
                 _ = operand in collection  # pyright: ignore[reportOperatorIssue]  # intentionally pass objects to the membership API
 
+    with pytest.raises(UndefinedGraphMembershipError):
+        _ = pipeline.output in pipeline.nodes
     assert "output" in pipeline.nodes
     assert "unknown" not in pipeline.nodes
 
@@ -2306,3 +2308,77 @@ def test_public_graph_attribute_is_removed(receiver) -> None:
         _ = getattr(graph, "graph")
     assert graph.nodes["output"] is graph.output
     assert len(graph.dag.predecessors(graph.output)) == 1
+
+
+@pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])
+def test_r80_public_dag_vertex_operations_match_main(receiver) -> None:
+    graph = receiver("vertex-api")
+    with graph:
+        double.pod(src(), label="output")
+    dag = graph.dag
+    vertices = cast("Any", dag.nodes())
+    output = graph.output
+    # Main's OrcaDAG returns the keys of its node-attribute dictionary.
+    expected = {node: dag.node_attrs(node) for node in dag}.keys()
+    other_view = cast("Any", dag.nodes())
+    assert len(dag) == len(vertices) == len(expected)
+    assert list(dag) == list(vertices) == list(expected)
+    assert list(reversed(vertices)) == list(reversed(expected))
+    assert vertices.mapping == expected.mapping
+    assert repr(vertices) == repr(expected)
+    assert output in dag
+    assert output in vertices
+    assert nx.is_simple_path(dag, [output])
+
+    for operand in ({output}, list(expected), expected, other_view):
+        oracle = expected if operand is other_view else operand
+        for operation in (operator.and_, operator.or_, operator.sub, operator.xor):
+            assert operation(vertices, operand) == operation(expected, oracle)
+            if isinstance(operand, list):
+                continue
+            result = operation(operand, vertices)
+            assert type(result) is set
+            assert result == operation(oracle, expected)
+        assert vertices.isdisjoint(operand) == expected.isdisjoint(oracle)
+        if isinstance(operand, list):
+            continue
+        for operation in (
+            operator.eq,
+            operator.ne,
+            operator.le,
+            operator.lt,
+            operator.ge,
+            operator.gt,
+        ):
+            assert operation(vertices, operand) == operation(expected, oracle)
+            assert operation(operand, vertices) == operation(oracle, expected)
+    assert vertices.isdisjoint([])
+    assert (vertices & iter([output])) == {output}
+
+
+@pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])
+@pytest.mark.parametrize("form", ["invocation", "node"])
+@pytest.mark.parametrize("edit", ["node", "incoming", "outgoing"])
+def test_r81_public_dag_rejects_foreign_insertions(receiver, form, edit) -> None:
+    graph = receiver("receiver")
+    with graph:
+        double.pod(src(), label="output")
+    with Pipeline("other") as other:
+        invocation = double.pod(src("slot"), label="external")
+    outside = invocation if form == "invocation" else other.external
+    before = snapshot(graph)
+    dag = graph.dag
+    with pytest.raises(TypeError, match="read-only.*pipeline API"):
+        if edit == "node":
+            dag.add_node(outside)
+        elif edit == "incoming":
+            dag.add_edge(outside, graph.output)
+        else:
+            dag.add_edge(graph.output, outside)
+    assert snapshot(graph) == before
+    with graph:
+        refused(
+            graph,
+            lambda: plus.pod(outside),
+            foreign(graph="job" if receiver is PipelineJob else "pipeline"),
+        )

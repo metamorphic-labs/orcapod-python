@@ -98,7 +98,7 @@ class TypeIdentityError(ValueError):
 
 
 class UndefinedGraphMembershipError(TypeError):
-    """Raised when a public pipeline graph is queried for an object's membership."""
+    """Raised for object membership queries with no defined answer on a public graph."""
 
 
 class RecursiveTypeError(TypeError):
