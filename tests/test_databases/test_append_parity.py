@@ -241,19 +241,20 @@ def test_append_parity(backend: str, empty: bool, change: str, tmp_path: Path) -
 
 
 @pytest.mark.parametrize("backend", sorted(_MEMORY_BACKENDS))
-def test_append_promotes_a_queued_replacement(backend: str, tmp_path: Path) -> None:
-    """Read only the replacement after an append flushes the existing queue."""
+def test_append_promotes_queued_rows(backend: str, tmp_path: Path) -> None:
+    """Read the stored, queued and incoming rows after an append flushes the queue."""
     open_database = _open_database(backend, tmp_path)
     database = open_database()
     seed, incoming = _batches("same")
     assert _append_error(database, seed) is None
-    replacement = seed.set_column(1, seed.schema.field("value"), pa.array([3]))
-    database.add_records(_PATH, replacement, record_id_column=_KEY)
+    key = seed.schema.field(_KEY)
+    queued = seed.set_column(0, key, pa.array([b"queued"], type=key.type))
+    database.add_records(_PATH, queued, record_id_column=_KEY)
     database.add_records(
         _PATH, incoming, record_id_column=_KEY, skip_duplicates=True, flush=True
     )
     _assert_same_rows(
-        pa.concat_tables([replacement, incoming]),
+        pa.concat_tables([seed, queued, incoming]),
         open_database().get_all_records(_PATH, record_id_column=_KEY),
     )
 
