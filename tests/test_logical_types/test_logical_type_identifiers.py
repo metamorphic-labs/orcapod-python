@@ -40,6 +40,7 @@ from orcapod.logical_types.identifier import (
     LogicalTypeIdentifier,
     logical_type_identifier,
 )
+from orcapod.logical_types.list_logical_type_factory import ListLogicalType
 from orcapod.pipeline import PipelineJob
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.logical_types.protocols import LogicalTypeProtocol
@@ -107,20 +108,23 @@ class Thing:
 
 
 def _thing_logical_type(
-    metadata: bytes, also_reads: tuple[bytes, ...] = ()
+    metadata: bytes,
+    also_reads: tuple[bytes, ...] = (),
+    *,
+    name: str = "thirdparty.thing",
 ) -> LogicalTypeProtocol:
-    """Build a third-party logical type ``thirdparty.thing`` with the given metadata."""
+    """Build a third-party logical type with the given name and metadata."""
     arrow_cls: Any = make_arrow_extension_type(
-        "thirdparty.thing", pa.large_string(), metadata, also_reads=also_reads
+        name, pa.large_string(), metadata, also_reads=also_reads
     )
     polars_cls: Any = make_polars_extension_type(
-        "thirdparty.thing", pa.large_string(), metadata.decode() or None
+        name, pa.large_string(), metadata.decode() or None
     )
 
     class LogicalThing(BaseLogicalType):
         """Logical type for ``Thing`` built from the enclosing function's arguments."""
 
-        logical_type_name = "thirdparty.thing"
+        logical_type_name = name
         python_type = Thing
         _arrow: pa.ExtensionType = arrow_cls()
         _polars: pl.BaseExtension = polars_cls()
@@ -185,6 +189,34 @@ def test_registration_rejects_invalid_value_hash_metadata(metadata: bytes) -> No
     with pytest.raises(ValueError, match=r"thirdparty\.thing.*value_hash"):
         registry.register_logical_type(logical_type)
     assert registry.get_by_python_type(Thing) is None
+
+
+@pytest.mark.parametrize(
+    "metadata", [b"", b'{"version":1}', b'{"value_hash":"algorithm"}']
+)
+@pytest.mark.parametrize(
+    "wrappers",
+    [(False,), (True,), (False, False), (True, False)],
+    ids=["list", "set", "nested-list", "list-of-sets"],
+)
+def test_native_container_registration_rejects_invalid_element_declaration(
+    metadata: bytes, wrappers: tuple[bool, ...]
+) -> None:
+    """A native container must carry a valid declaration from its logical element."""
+    registry = LogicalTypeRegistry()
+    element_name = "thirdparty.container_registration_element"
+    logical_type = _thing_logical_type(metadata, name=element_name)
+    for is_set in wrappers:
+        logical_type = ListLogicalType(logical_type, is_set=is_set)
+
+    with pytest.raises(
+        ValueError, match=r"thirdparty\.container_registration_element.*value_hash"
+    ):
+        registry.register_logical_type(logical_type)
+    assert registry.registered_extension_names() == ()
+    assert registry.get_by_python_type(logical_type.python_type) is None
+    with pytest.raises(pa.ArrowKeyError):
+        pa.unregister_extension_type(logical_type.logical_type_name)
 
 
 def test_registration_accepts_a_versioned_value_hash_label() -> None:

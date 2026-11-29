@@ -20,6 +20,7 @@ from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.logical_types.identifier import LogicalTypeIdentifier
 from orcapod.logical_types.identifier import (
     arrow_type_identifier,
+    container_element_identifier,
     read_value_hash,
     require_value_hash_handler,
 )
@@ -409,7 +410,8 @@ class LogicalTypeRegistry:
                 ``binds_python_type`` on ``ListLogicalType``), or if the
                 Arrow extension name contains ``;`` (the separator between name
                 and metadata in the identifier text that is hashed), or if a
-                non-container type lacks a valid value hash declaration.
+                logical type lacks a valid value hash declaration. Native containers
+                of logical elements must embed that declaration in the element identifier.
         """
         from orcapod.logical_types.list_logical_type_factory import ListLogicalType
 
@@ -420,13 +422,27 @@ class LogicalTypeRegistry:
                 f"Cannot register logical type with Arrow extension name "
                 f"{arrow_ext_name!r}: an extension name must not contain ';'."
             )
-        if not isinstance(logical_type, ListLogicalType):
-            try:
-                read_value_hash(arrow_ext.__arrow_ext_serialize__())
-            except ValueError as exc:
-                raise ValueError(
-                    f"Cannot register logical type {arrow_ext_name!r}: {exc}"
-                ) from exc
+        identifier = arrow_type_identifier(arrow_ext)
+        element_type = logical_type
+        try:
+            while isinstance(element_type, ListLogicalType):
+                inner_type = element_type.element_logical_type
+                if inner_type is None:
+                    # A set of plain Arrow elements has no logical declaration.
+                    break
+                inner = container_element_identifier(identifier)
+                if inner is None:
+                    raise ValueError(
+                        f"native container {identifier.name!r} has no embedded element identifier"
+                    )
+                identifier = inner
+                element_type = inner_type
+            else:
+                read_value_hash(identifier.metadata)
+        except ValueError as exc:
+            raise ValueError(
+                f"Cannot register logical type {arrow_ext_name!r}: {exc}"
+            ) from exc
         py_type = logical_type.python_type
         logical_name = logical_type.logical_type_name
         # A logical type whose Python type is shared by other logical types (a set
