@@ -267,6 +267,14 @@ def test_stored_columns_hash_the_same_in_live_and_storage_form(
     )
     assert live.source_id == stored.source_id
     assert live.pipeline_hash() == stored.pipeline_hash()
+    context.semantic_hasher.type_handler_registry.register(Stored, LabelledHandler())
+    with pytest.raises(ValueHashMismatchError, match="declares value_hash 'stored'"):
+        ArrowTableSource(
+            normalize_extension_columns(table),
+            tag_columns=["tag_b", "tag_a"],
+            tag_only_columns=True,
+            data_context=context,
+        )
 
 
 @pytest.mark.parametrize("case", ["missing", "mismatched", "stored"])

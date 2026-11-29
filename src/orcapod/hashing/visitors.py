@@ -302,7 +302,6 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         identifier = arrow_type_identifier(extension_type)
         if identifier in self._column_handlers:
             return self._column_handlers[identifier]
-        declaration = declared_value_hash(identifier)
         python_type = self._type_converter.arrow_type_to_python_type(extension_type)
         element = identifier
         while (inner := container_element_identifier(element)) is not None:
@@ -310,6 +309,7 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
             args = get_args(python_type)
             python_type = args[0] if args else None
 
+        declaration = declared_value_hash(element)
         if declaration is None and element.metadata == b"":
             # A live built-in type with readable empty metadata keeps its current
             # value hash declaration.
@@ -323,7 +323,11 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
                     arrow_type_identifier(logical_type.get_arrow_extension_type())
                 )
 
-        concrete_type = python_type if isinstance(python_type, type) else None
+        concrete_type = (
+            python_type
+            if isinstance(python_type, type) and python_type is not Any
+            else None
+        )
         handler = None
         if declaration is not None:
             if concrete_type is not None:
@@ -351,16 +355,26 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         identifier = LogicalTypeIdentifier(
             name.decode("utf-8"), metadata.get(b"ARROW:extension:metadata", b"")
         )
-        declaration = declared_value_hash(identifier)
-        if declaration not in (None, "stored"):
-            # Preserve MissingOptionalDependencyError for a known optional type.
-            element = identifier
-            while (inner := container_element_identifier(element)) is not None:
-                element = inner
-            self._type_converter.get_logical_type_by_arrow_extension_name(element.name)
+        element = identifier
+        while (inner := container_element_identifier(element)) is not None:
+            element = inner
+        declaration = declared_value_hash(element)
+        if declaration is None:
+            return
+        # This lookup also preserves MissingOptionalDependencyError for a known
+        # optional type.
+        logical_type = self._type_converter.get_logical_type_by_arrow_extension_name(
+            element.name
+        )
+        if declaration != "stored":
             raise ValueHashMismatchError(
                 identifier, declaration, "only the Arrow storage type for this field"
             )
+        if logical_type is not None and isinstance(logical_type.python_type, type):
+            handler = self._python_hasher.type_handler_registry.get_handler_for_type(
+                logical_type.python_type
+            )
+            require_value_hash_handler(identifier, declaration, handler)
 
     def visit_extension(
         self,
