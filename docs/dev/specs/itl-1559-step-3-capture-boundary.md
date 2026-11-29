@@ -1,9 +1,10 @@
 # Step 3 capture boundary (ITL-1559)
 
-Status: specification under review, 2026-11-28. The implementation of step 3 (PR 662) is
-paused until this document is decided. It extends `itl-1559-three-chain-hash.md` (the three
-chains, the decisions and the step table). That document decides what happens inside a
-graph. This one decides what happens when something enters a graph.
+Status: **final**, per the developer's answers of 2026-11-29 (section 11). The implementation
+of step 3 (PR 662) follows this document. It extends `itl-1559-three-chain-hash.md` (the
+three chains, the decisions and the step table). That document decides what happens inside a
+graph. This one decides what happens when something enters a graph, and how a node is
+referred to, keyed, identified and found.
 
 ## 1. Why this document exists
 
@@ -12,27 +13,122 @@ them found a route that gives a wrong result without an error. Each time, someth
 outside the graph (a node of another job, a prebuilt stream, a second slot on one source)
 entered the graph and was merged with a different node. The last implementation round put a
 rule inside the graph: a node's identity is its graph key. The remaining faults are at the
-boundary, where things are captured. No document decided that boundary. This one does, as a
-table of every way in and a few rules that produce the table.
+boundary, where things are captured. This document decides that boundary, as a table of
+every way in and a few rules that produce the table.
 
 Constraints already decided by the developer:
 
 - No stored value moves in step 3. Run URIs, stored rows and saved bytes equal `main`'s,
-  except the label rules of section 2.2 of the three-chain document (BL16 numbering; see Q6
-  for the most recent explicit label).
+  except the BL16 label numbering of section 2.2 of the three-chain document. The most
+  recent explicit label rule waits for step 4 (Q6).
 - D43: an implicit slot of a prebuilt stream is named `<label>:<digest of its content hash>`
   for now. Content-independent implicit names are ITL-1700.
-- D31: `main` refuses one source object on two slots in some routes and a second object with
-  an equal content hash (PR 577). Step 6 lifts both. Step 3 leaves them exactly as on `main`.
+- D31, amended on 2026-11-29 (Q4): `main` refuses a second object with an equal content hash
+  (PR 577); step 3 keeps that refusal. One source object on two slots, which `main` accepts,
+  is refused in step 3. Step 6 lifts both.
 - Slot model direction (ITL-1559): `g.pod(source)` derives a slot, registers it, and binds
   it if unbound; the node label names the slot.
 
-## 2. Terms
+## 2. Reference, key, identity, membership
+
+This section is THE rule. Four questions are asked of a node, and each has its own answer.
+They are never mixed.
+
+**(1) Reference: how a user names a node.** A user refers to a node by its **label**:
+`job.<label>` or `job.nodes[label]` (the run summary's `nodes_by_label` uses the same
+labels). A label exists while a slot below is unbound, and a rebind does not change it.
+
+**(2) Key: how a graph holds a node.** Inside one graph (a `Pipeline` or a `PipelineJob`),
+nodes, edges and labels are held under the **graph key**, the node hash
+(`node_hash_v1:<hex>`). The key is an implementation matter. It is fixed at capture and
+never recomputed after a bind, a rebind or a recompile. It is never shown as a public
+answer: `job.nodes` is keyed by label, as on `main`.
+
+**(3) Identity: when two nodes are equivalent.**
+- A **blueprint** node (a `Pipeline` node) is identified by its **node hash**: the same
+  declaration (structure and slot names).
+- A **job** node is identified by its **content hash**: the same computation over the same
+  data. It is undefined below an unbound slot, it changes on a rebind, and it is what
+  storage uses.
+
+**(4) Membership: whether an object belongs to a graph.** Membership is never decided by an
+equal hash alone. Three different questions have three different answers:
+- "Is this object in this graph?" is answered from the graph's own records: the object
+  identity (`is`) of the nodes the graph recorded. An equal hash does not make another
+  graph's object a member.
+- "Are these two job nodes the same computation over the same data?" compares content
+  hashes.
+- "Do these two nodes have the same declaration?" compares node hashes.
+
+**(5) Total identity: a follow-up, not part of step 3.** A node is pinned completely only by
+three chains together: its structure (the pipeline hash), its source chain (which data) and
+its name chain (which named slots). The **total identity** is
+`H(pipeline_hash, source_chain, name_chain)`. Neither hash used today is enough on its own:
+
+| Case | Content hash | Node hash | Total identity |
+|---|---|---|---|
+| Two slots `x` and `y` on one source, through one pod | Equal | Different | Different |
+| Two instances of one blueprint on different sources | Different | Equal | Different |
+| Two instances of one blueprint on one source | Equal | Equal | Equal |
+
+The total identity is undefined while a slot below is unbound, like the content hash.
+
+Step 3 does **not** introduce it: no new stored or saved hash before the developer decides.
+Proposed design, for the follow-up issue (**issue to be filed by the coordinator**):
+- Name: `total_identity()` on a node, a `ContentHash` labelled `total_identity_v1`, preimage
+  `(pipeline_hash, source_chain, name_chain)`, defined beside the other chains in
+  `core/identity_chains.py`.
+- Uses: the precise "same node" test between two jobs (`a.same_node_as(b)` below), run
+  summaries and observability that must tell two slots on one source apart, probes and
+  restrictions attached per edge (an edge is pinned by the total identities of its two
+  ends), and comparing a loaded job with a live one. Storage keeps the content hash.
+
+## 3. Membership methods
+
+`in`, `==` and `hash()` answer a vague question. Step 3 keeps `==` and `hash()` exactly as on
+`main` and documents what each one compares. A small set of descriptive methods is proposed
+so that callers say what they check. **Step 3 adds nothing public**: each method below is a
+proposal for the developer to approve. The implementation uses private helpers with the same
+meaning.
+
+| Proposed method | Semantics | In step 3 |
+|---|---|---|
+| `graph.holds(node) -> bool` | True if and only if this graph recorded this object (`is`). Another graph's object is never held | Proposal only; `node in graph.dag` gives this answer (section 3.1) |
+| `graph.node_for_label(label) -> Node` | The node this graph shows under the label; `KeyError` naming the known labels otherwise | Proposal only; `graph.nodes[label]` and `graph.<label>` already do this |
+| `a.same_declaration_as(b) -> bool` | Equal node hashes: same structure and slot names, whatever is bound | Proposal only |
+| `a.same_computation_as(b) -> bool` | Equal content hashes: same computation over the same data. Raises `UnboundSourceError` when either is undefined | Proposal only |
+| `a.same_node_as(b) -> bool` | Equal total identities (section 2 (5)). Raises `UnboundSourceError` when undefined | Proposal only, with the total identity follow-up |
+
+### 3.1 What `in`, `==` and `hash()` do in step 3
+
+Run on `main` at `813c5110` (rows 43 to 51, section 6):
+
+- `a == b` between nodes: `main` compares identity structures, so two job nodes are equal
+  when their computations over their data are equal (their content hashes agree). Step 3
+  keeps `main`'s answer in every row. The head today answers by node hash (`True` for two
+  instances on different sources, row 43): the implementation restores `main`'s.
+- `hash(node)`: `main` returns the content hash as an integer. Step 3 keeps it. No graph
+  container uses a node's `__eq__` or `__hash__` (R2), so neither answer decides membership.
+- `node in graph.dag` and adjacency (`predecessors`, `successors`): answered from the graph's
+  own records, by object identity (section 2 (4); Q5). For a foreign object, `in` is `False`
+  and adjacency raises `KeyError`, as on `main` in row 42. Three answers differ from `main`
+  (section 7.2), because `main` decides `in` by the node's current hash.
+- `graph.nodes[label]`, `graph.<label>`: unchanged from `main`; always this graph's own node.
+  The head today keys `job.nodes` by graph key (`job.nodes["output"]` raises `KeyError`): the
+  implementation restores `main`'s label keys.
+
+## 4. Terms
 
 - **Graph**: a `Pipeline` (a blueprint) or a `PipelineJob`, while it records steps.
 - **Capture**: recording a step into a graph, `pod(stream)` inside `with graph:`. Every
   input of the step is either a node this graph already holds or a new **leaf**.
 - **Leaf**: an input the graph does not trace further back. It becomes a slot.
+- **Leaf object**: the object a leaf stands for. For a root source, a source wrapper, a
+  prebuilt stream or a raw stream, the object itself. For an explicit slot declared from a
+  stream (`SourceNode.from_stream(s, name=...)`), the stream `s` it was declared from; the
+  declaration remembers `s` for this comparison only (not bound, not hashed, not saved). For
+  a slot declared from schemas alone, the declaration itself. For a job's slot, its bound
+  source, or the slot itself when unbound.
 - **Slot**: a named input of a graph. An **explicit slot** has a name the user gave
   (`SourceNode(name=...)`, `SourceNode.from_stream(s, name=...)`). An **implicit slot** gets
   its name from the leaf: a root source's `source_name`, or `<label>:<content digest>` for
@@ -44,24 +140,28 @@ Constraints already decided by the developer:
   step 3 it is `main`'s key: the node's content hash (`semantic_v1:<hex>`).
 - **Instance**: a job made from a blueprint, `PipelineJob.from_pipeline(blueprint, ...)`.
   Two instances of one blueprint have equal node hashes, since their slot names are equal.
+- **Foreign object**: a node, slot or stream that another graph recorded, or a stream built
+  over one.
 
-## 3. The rules
+## 5. The rules
 
-Four rules generate the table in section 4.
+Four rules generate the table in section 6.
 
 **R1. The receiving graph names every leaf, at capture, before anything is compared.**
 The name comes only from the leaf and from what the user passed: the explicit name if one
 was given; the `source_name` of a root source or source wrapper; otherwise
 `<label>:<content digest>`, with `main`'s content hash read once at capture (D43). A name,
-key or label that another graph gave the object is never the leaf's name.
+key or label that another graph gave the object is never the leaf's name. A foreign object
+captured into a `Pipeline` is refused (Q1), as `main` refuses it in a `PipelineJob`.
 
-**R2. Two captures are the same node if and only if the receiving graph computes the same
-graph key for them.** For a leaf, that is the same slot name and the same pipeline hash. For
-a step, the same pod and the same input keys in the order of section 2.3 of the three-chain
-document. Leaves that receive one slot name must agree. They must have one schema, and
-either be one object, be equal by content digest (an implicit slot, whose name holds the
-digest), or both be schema-only declarations. Otherwise capture refuses, before anything is
-recorded. No graph container uses Python `__eq__` or `__hash__` of a node, stream or
+**R2. A slot name has exactly one leaf object, and in a job a source object has exactly one
+slot.** (Q3b, Q4.) Two captures are the same node if and only if the receiving graph
+computes the same graph key for them. For a leaf: the same slot name and the same leaf
+object. A second, different leaf object under a name already taken is refused, whatever its
+content or schema, until source equivalence is defined (ITL-1553). In a job, one source object
+bound to two slots is refused, at capture and at bind, until step 6. Each refusal happens at
+the step that brings the second leaf, or at the `bind` call, before anything is recorded or
+bound. No graph container uses Python `__eq__` or `__hash__` of a node, stream or
 invocation.
 
 **R3. Keys are fixed at capture, and only this graph's keys are used.** A graph key published
@@ -70,76 +170,174 @@ key, and an object this graph did not record is not one of its members. A key is
 recomputed after a bind, a rebind or a recompile. The wire key is `main`'s content hash read
 at capture and kept. The saved file, the run URI and the run's stored rows are projected
 from the graph exactly as `main` builds them: the same representative node for each wire
-key, the same edge set, the same execution grouping.
+key, the same edge set, the same execution grouping, and `main`'s label choice (Q6).
 
 **R4. What this document does not decide is refused.** Where `main` refuses, step 3 keeps
-`main`'s error. Where `main` gives an inconsistent answer, step 3 refuses with an error that
-names the slot and the two leaves.
+`main`'s error.
 
-## 4. The table
+### 5.1 Refusal errors
+
+Every new refusal raises `InconsistentSourceError` before anything is recorded or bound, and
+names the slot and both leaves:
+
+| Kind | Rows | Error text |
+|---|---|---|
+| Foreign object into a `Pipeline` | 21 to 28, 52 | `Capturing source slot 'slot' from outside this pipeline is not supported yet (ITL-1559). Pass the source itself, or use node.as_source() to read another job's stored results.` (`main`'s `PipelineJob` text, with "pipeline" for "job"; for a node, the slot reached below it is named, as on `main`) |
+| Second leaf object under a taken slot name | 12, 19, 35, 37, 38 | `Slot 'x' already holds <first leaf>; <second leaf> is another object under the same name. A slot holds exactly one source object until source equivalence is defined (ITL-1553). Pass the same object again, or declare the second one under its own slot name with SourceNode.from_stream(stream, name=...).` |
+| One source object on two slots, in a job | 6, 7 | `Source 'dict_v1:a' would be read by slots 'x' and 'y'. One source object on two slots is not supported yet (ITL-1559, step 6). Read it through one slot and branch from that slot.` |
+
+A leaf is shown as its kind and its name: `source 'dict_v1:a'`, `prebuilt stream
+'double:61a…'`, `declared slot 'x'`. Main's own refusals (rows 8, 9, 15, 16, 20, 30, 31, 33,
+36) keep `main`'s type and text.
+
+## 6. The table
 
 Notation for the snippets: `s = DictSource([...], source_id="a", tag_columns=["id"],
 tag_only_columns=True)`; `D`, `T`, `P` are function pods; `J = PipelineJob("j",
 database=db)`; `B = Pipeline("p")`; `tpl` is a blueprint with slot `slot` feeding step
-`output`; `inst(s) = PipelineJob.from_pipeline(tpl, sources={"slot": s})`. "Leaf key"
-means `node_hash_v1(pipeline hash, ("slot", name))`.
+`output`; `inst(s) = PipelineJob.from_pipeline(tpl, sources={"slot": s})`, and `inst()` the
+unbound instance. "Leaf key" means `node_hash_v1(pipeline hash, ("slot", name))`.
 
-Every "Main today" cell was run on `origin/main` at `2b4d30dc` through the public API (one
-script per case, outside the repository). "Head today" is PR 662 at `e06ae8f2` with the same
-script. Section 5 lists each snippet with its raw result.
+Rows 1 to 42: "Main today" was run on `origin/main` at `2b4d30dc` through the public API
+(one script per case, outside the repository); "Head today" is PR 662 at `e06ae8f2`. Rows 43
+to 51 were run on `origin/main` at `813c5110` and on PR 662 at `7e393d02`. Section 8 lists
+each snippet with its raw result. In the "Decision" column, **Refuse (change)** marks a row
+`main` accepts.
 
 | # | What enters the graph | Main today (run) | Head today | Slot name (R1) | Same node when (R2) | Saved (R3) | Decision |
 |---|---|---|---|---|---|---|---|
 | 1 | A pod applied to a stream built inside this graph | 3 nodes, rows correct | = main | The root's `source_name` | Same pod and same input keys | = main | Accept |
 | 2 | A node of this job, used in a later capture | 3 nodes, rows correct | = main | No new leaf | The held node's key | = main | Accept |
 | 3 | A root source object, once | Slot `a`, rows correct | = main | `source_name` (`a`) | One leaf | = main | Accept |
-| 4 | One source object, same pod twice, labels `d1`, `d2` | One node, label `d1` | One node, label `d2` | `a` | Equal keys: one node | = main except the label (Q6) | Accept, one node, most recent label |
+| 4 | One source object, same pod twice, labels `d1`, `d2` | One node, label `d1` | One node, label `d2` | `a` | Equal keys: one node | = main | Accept, one node, label `d1` (Q6) |
 | 5 | One source object, two pods | 3 nodes | = main | `a`, one slot | The two steps differ by pod | = main | Accept |
-| 6 | One source object bound to two declared slots (`bind`) | Accepted. 4 nodes; `rb` reads zero rows after the run (ITL-1442) | = main | `a` and `b`, as declared | Different slot names: different nodes | = main | Keep `main` (D31); Q4 |
-| 7 | One source object on two explicit slots at capture | Accepted. 4 nodes; `ry` reads zero rows | = main | `x` and `y` | Different slot names | = main | Keep `main` (D31); Q4 |
+| 6 | One source object bound to two declared slots (`bind`) | Accepted. 4 nodes; `rb` reads zero rows after the run (ITL-1442) | = main | `a` and `b`, as declared | One object on two slots | Nothing | **Refuse (change)** at `bind` (Q4); step 6 |
+| 7 | One source object on two explicit slots at capture | Accepted. 4 nodes; `ry` reads zero rows | = main | `x` and `y` | One object on two slots | Nothing | **Refuse (change)** at the step that brings `y` (Q4); step 6 |
 | 8 | Two source objects with equal content hash (also: one `source_id`, other rows) | Refused, `InconsistentSourceError` (PR 577) | = main | `a` for both | Would be one slot | Nothing | Refuse, `main`'s error (D31) |
 | 9 | Two sources with one `source_name` and other key columns, job or blueprint | Refused, `InconsistentSourceError` (ITL-1506) | = main | `a` for both | Would be one slot | Nothing | Refuse, `main`'s error |
 | 10 | A prebuilt stream (built outside any graph), once | Implicit slot `double:<digest>` | = main | `<label>:<content digest>` (D43) | One leaf | = main | Accept |
-| 11 | The same prebuilt stream object, twice | One slot, one step node | = main, label `p2` | `double:<digest>` | Equal keys: one node | = main except the label (Q6) | Accept |
-| 12 | Two prebuilt streams, equal pipeline hash, equal content | One slot, one step node | = main, label `p2` | One name (equal digest) | Equal keys: one node | = main except the label (Q6) | Accept |
+| 11 | The same prebuilt stream object, twice | One slot, one step node | = main, label `p2` | `double:<digest>` | One leaf object: one node | = main | Accept, label `p1` (Q6) |
+| 12 | Two prebuilt streams, equal pipeline hash, equal content | One slot, one step node | = main, label `p2` | One name (equal digest) | Two leaf objects under one name | Nothing | **Refuse (change)** (Q3b); ITL-1553 |
 | 13 | Two prebuilt streams, equal pipeline hash, other content | Two slots, rows correct | = main | Two names (digests differ) | Different names | = main | Accept |
 | 14 | A prebuilt stream over a root also captured directly | Two slots (`a`, `double:<digest>`) | = main | `a`; `double:<digest>` | Different names | = main | Accept |
 | 15 | A prebuilt stream over this job's own slot | Refused, `InconsistentSourceError` (ITL-1559 stopgap) | = main | None | - | Nothing | Refuse, `main`'s error |
 | 16 | A raw `ArrowTableStream` without system tags, in a job | Refused at bind, `SourceSpecMismatchError` | = main | `ArrowTableStream:<digest>` | - | Nothing | Refuse, `main`'s error |
 | 17 | A raw `ArrowTableStream` with system tags, once | Implicit slot, rows correct | = main | `ArrowTableStream:<digest>` | One leaf | = main | Accept |
 | 18 | Two raw streams, other content (job or blueprint) | Two slots, rows 6 and 8 | = main (fixed after the third review) | Two names | Different names | = main | Accept |
-| 19 | Two raw stream objects, equal content | One slot | = main | One name | Equal names: one slot | = main | Accept |
+| 19 | Two raw stream objects, equal content | One slot | = main | One name | Two leaf objects under one name | Nothing | **Refuse (change)** (Q3b); ITL-1553 |
 | 20 | A node or slot of another job, captured into a `PipelineJob` (bound or unbound) | Refused, `InconsistentSourceError` (ITL-1559 stopgap) | = main | None | - | Nothing | Refuse, `main`'s error |
-| 21 | A bound node of another job, captured into a blueprint | Implicit slot `output:<digest>` | = main | `output:<content digest>` | One leaf | = main | Q1: refuse (recommended) or accept as `main` |
-| 22 | An unbound node of another job, into a blueprint | Implicit slot `output:<schema digest>` | = main | `output:<content digest>`; unbound, so schema-based | One leaf | = main | Q1 |
-| 23 | Nodes of two instances, same binding, into one blueprint | One slot, one step node | = main, label `p2` | One name (equal digest) | Equal names: one node | = main except the label (Q6) | Q1 |
-| 24 | Nodes of two instances, different bindings, into one blueprint | Two slots, two steps | **Two nodes: one input lost, no error** | Two names (digests differ) | Different names | = main | Q1. Under R1 and R3, never one node |
-| 25 | A bound slot of another job, into a blueprint | Implicit slot `slot:<digest>` | = main | `slot:<content digest>` (Q2) | One leaf | = main | Q1, Q2 |
-| 26 | An unbound slot of another job, into a blueprint | Implicit slot `slot:<schema digest>` | = main | `slot:<content digest>` | One leaf | = main | Q1, Q2 |
-| 27 | Slots of two instances, different bindings, into one blueprint (fourth review) | Two slots; rows `[6, 8]` and `[16, 18]` | **Two nodes; `from_second` runs on the first source, `[6, 8]`, no error** | Two names | Different names | = main | Q1. Under R1 and R3, never one node |
-| 28 | A loaded job's node, into a blueprint | Implicit slot `output:<digest>`; same bytes as row 21 | = main | `output:<content digest>` | One leaf | = main | Q1 |
+| 21 | A bound node of another job, captured into a blueprint | Implicit slot `output:<digest>` | = main | None (foreign) | - | Nothing | **Refuse (change)** (Q1); ITL-1700 |
+| 22 | An unbound node of another job, into a blueprint | Implicit slot `output:<schema digest>` | = main | None (foreign) | - | Nothing | **Refuse (change)** (Q1); ITL-1700 |
+| 23 | Nodes of two instances, same binding, into one blueprint | One slot, one step node | = main, label `p2` | None (foreign) | - | Nothing | **Refuse (change)** (Q1); ITL-1700 |
+| 24 | Nodes of two instances, different bindings, into one blueprint | Two slots, two steps | **Two nodes: one input lost, no error** | None (foreign) | - | Nothing | **Refuse (change)** (Q1); ITL-1700 |
+| 25 | A bound slot of another job, into a blueprint | Implicit slot `slot:<digest>` | = main | None (foreign) | - | Nothing | **Refuse (change)** (Q1); ITL-1700 |
+| 26 | An unbound slot of another job, into a blueprint | Implicit slot `slot:<schema digest>` | = main | None (foreign) | - | Nothing | **Refuse (change)** (Q1); ITL-1700 |
+| 27 | Slots of two instances, different bindings, into one blueprint (fourth review) | Two slots; rows `[6, 8]` and `[16, 18]` | **Two nodes; `from_second` runs on the first source, `[6, 8]`, no error** | None (foreign) | - | Nothing | **Refuse (change)** (Q1); ITL-1700 |
+| 28 | A loaded job's node, into a blueprint | Implicit slot `output:<digest>`; same bytes as row 21 | = main | None (foreign) | - | Nothing | **Refuse (change)** (Q1); ITL-1700 |
 | 29 | `node.as_source()` of another job's node | Slot named by the derived source name | = main | `source_name` (`semantic_v1:<hex>`) | One leaf | = main | Accept |
 | 30 | Two `as_source()` objects of one node | Refused, `InconsistentSourceError` (PR 577) | = main | One name | Would be one slot | Nothing | Refuse, `main`'s error (D31) |
 | 31 | `as_source()` of a loaded job's node, into a job | Refused, `SourceSpecMismatchError` (pre-existing) | = main | - | - | Nothing | Refuse, `main`'s error; out of scope |
 | 32 | A `CachedSource` | Slot named by the wrapped source | = main | Wrapped `source_name` | One leaf | = main | Accept |
 | 33 | A `CachedSource` and its wrapped source together | Refused, `InconsistentSourceError` (PR 577) | = main | One name | Would be one slot | Nothing | Refuse, `main`'s error (D31) |
-| 34 | An explicit slot name repeated, same leaf | One slot | = main | `x` | Same name and schema: one slot | = main | Accept |
-| 35 | An explicit slot name repeated, other leaf, same schema (blueprint) | One slot | = main | `x` | Both schema-only: one slot | = main | Accept |
+| 34 | An explicit slot name repeated, same leaf object | One slot | = main | `x` | One leaf object: one slot | = main | Accept |
+| 35 | An explicit slot name repeated, other leaf object, same schema (blueprint) | One slot | = main | `x` | Two leaf objects under one name | Nothing | **Refuse (change)** (Q3b); ITL-1553 |
 | 36 | An explicit slot name repeated, other schema | Refused, `InconsistentSourceError` | = main | `x` | Would be one slot | Nothing | Refuse, `main`'s error |
-| 37 | An explicit slot and a root source with the same name, blueprint | **Inconsistent**: 3 graph nodes, 4 saved nodes, two slots named `x` | One slot `x`, 3 saved nodes | `x` for both | Would be one slot | Nothing | Refuse (R4); Q3 |
-| 38 | An explicit unbound slot and a bound root source with the same name, job | **Inconsistent**: two slots named `x`, 4 graph nodes, 3 saved | **One unbound slot; `t` reads zero rows, no error** | `x` for both | Would be one slot | Nothing | Refuse (R4); Q3 |
+| 37 | An explicit slot and a root source with the same name, blueprint | **Inconsistent**: 3 graph nodes, 4 saved nodes, two slots named `x` | One slot `x`, 3 saved nodes | `x` for both | Two leaf objects under one name | Nothing | **Refuse (change)** at the step that brings the root (Q3) |
+| 38 | An explicit unbound slot and a bound root source with the same name, job | **Inconsistent**: two slots named `x`, 4 graph nodes, 3 saved | **One unbound slot; `t` reads zero rows, no error** | `x` for both | Two leaf objects under one name | Nothing | **Refuse (change)** at the step that brings the root (Q3) |
 | 39 | A slot name equal to a step label | Step relabelled `a_1` | = main | `a` | - | = main | Accept |
 | 40 | One input twice in an ordered operator, `MergeJoin()(s, s)` | One slot, one edge; running raises (disclosed) | = main, positions `(0, 1)` | `a` | One leaf, two positions | = main | Accept |
-| 41 | One step declared `r1`, then `r2`, then unlabelled | One node, label `r1` | One node, label `r2` | `a` | Equal keys: one node | = main except the label (Q6) | Accept, label `r2` |
-| 42 | A foreign object looked up in a graph (`j2.output in j1.dag`, adjacency) | `False`; adjacency raises `KeyError` | `True`; adjacency answers | - | Not a member (R3) | - | `main`'s answer; Q5 |
+| 41 | One step declared `r1`, then `r2`, then unlabelled | One node, label `r1` | One node, label `r2` | `a` | Equal keys: one node | = main | Accept, label `r1` (Q6) |
+| 42 | A foreign object looked up in a graph (`j2.output in j1.dag`, adjacency) | `False`; adjacency raises `KeyError` | `True`; adjacency answers | - | Not a member (R3) | - | `False`; `KeyError` (Q5) |
+| 43 | Two instances of one blueprint on DIFFERENT sources: `==`, `hash`, `in`, label, adjacency | `==` False; hashes differ; `in` False; `j1.nodes["output"]` is `j1`'s; adjacency `KeyError` | `==` True; hashes equal; `in` True; adjacency answers; `j1.nodes["output"]` raises `KeyError` | - | Not a member | - | `main`'s answers |
+| 44 | Two instances on the SAME source object | `==` True; hashes equal; `in` False (also for `j1`'s own node); adjacency `KeyError` | `==` True; `in` True; adjacency answers | - | Not a member | - | `==` True, hashes equal (main); `j2.output in j1.dag` False; `j1.output in j1.dag` True (change, row 48) |
+| 45 | Two instances on two equal source objects | As row 44 | As row 44 | - | Not a member | - | As row 44 |
+| 46 | Two UNBOUND instances | `==` True; hashes equal; `j2.output in j1.dag` **True**; adjacency answers | = main | - | Not a member | - | `==` True (main); `in` **False**, adjacency `KeyError` (change, section 7.2) |
+| 47 | A bound and an unbound instance | `==` False; `in` False; adjacency `KeyError` | `==` True; `in` True | - | Not a member | - | `main`'s answers |
+| 48 | A job's OWN node, job made by `from_pipeline(..., sources=...)` | `j.output in j.dag` **False**; adjacency of `j.output` raises `KeyError`; `j.nodes["output"] is j.output` | `in` True; adjacency answers; `j.nodes["output"]` raises `KeyError` | - | A member | - | `in` **True**, adjacency answers (change, section 7.2); label as main |
+| 49 | A job's own node, job built by capture | `J.d in J.dag` True; `J.nodes["d"] is J.d` | `J.nodes["d"]` raises `KeyError` | - | A member | - | `main`'s answers |
+| 50 | A job's own node, unbound instance then `bind` | `in` True before and after the bind | = main | - | A member | - | `main`'s answers |
+| 51 | A blueprint's own node, and an instance's node, in the blueprint's `dag` | `tpl.output in tpl.dag` True; `inst().output in tpl.dag` **True** | = main | - | Own: member; instance's: not | - | Own True (main); instance's **False** (change, section 7.2) |
+| 52 | A standalone `SourceJobNode` (built by `SourceJobNode.from_stream`, in no job) captured into a `Pipeline` | Accepted at capture (checked only against other leaves) | = main | None (foreign) | - | Nothing | **Refuse (change)** as row 21 (section 10); ITL-1700 |
 
-Counts: 42 rows. Head today differs from `main` in rows 4, 11, 12, 23 and 41 (the label
-rule, Q6), in row 42 (a decided change in the third review's fix, Q5), and in rows 24, 27, 37
-and 38. Rows 24, 27 and 38 give a wrong result without an error on the head.
+Counts: 52 rows. **Sixteen rows are behaviour changes**: step 3 refuses what `main` accepts
+in rows 6, 7, 12, 19, 21 to 28, 35, 37, 38 and 52 (in rows 37 and 38 `main` accepts with an
+inconsistent result). Section 7.2 lists three further public
+answers that change (rows 46, 48 and 51). Rows 24, 27 and 38 give a wrong result without an
+error on the head today; all three are refused.
 
-## 5. Snippets and raw results on `main`
+## 7. Behaviour changes against `main` in step 3
 
-Each line is the case body; the result is what `origin/main` at `2b4d30dc` printed.
+### 7.1 Routes `main` accepts and step 3 refuses
+
+| Rows | Route | Remedy | Turned on again by |
+|---|---|---|---|
+| 6, 7 | One source object on two slots of a job | Read the source through one slot and branch from that slot | Step 6 of ITL-1559 (both branches run; ITL-1442) |
+| 21 to 28, 52 | A node or slot of another job (instance, unbound or loaded), or a standalone job slot, captured into a `Pipeline` | Pass the source itself, or `node.as_source()` for another job's stored results | ITL-1700 (consistent slot naming) |
+| 12, 19, 35 | A second leaf object under a slot name already taken (equal prebuilt streams, equal raw streams, a repeated explicit name) | Pass the same object again, or declare the second under its own slot name | ITL-1553 (source equivalence) |
+| 37, 38 | An explicit slot and a root source taking the same name | Give the explicit slot another name, or pass the root source itself | None planned |
+
+Tests and documentation samples on `main` that use one of these routes, found by running
+`main` at `813c5110` with a probe that records each refused route (every test file that
+builds a pipeline, and `tests/test_docs/test_doc_samples.py`). Each must change in the
+implementation PR:
+
+| Test on `main` | Route (rows) | What changes |
+|---|---|---|
+| `tests/test_hashing/test_identity_chains.py`, fixture `collapsed_nested_pair` (used by `test_combined_hashes_refuse_collapsed_commutative_groups` and the strict xfail `test_nested_symmetry_preserves_order_in_collapsed_pairs`) | One source object on slots `a` to `d` of a job, at capture and at `bind` (6, 7) | Build the four slots from four source objects of distinct content |
+| `tests/test_hashing/test_identity_chains.py::test_slots_keep_their_names_across_bindings` | `job.bind(sources={"y_slot": source})` while `x_slot` holds `source` (6) | Bind `y_slot` to a second source with other rows; the blueprint part (one stream declared under two names) stays |
+| `tests/test_pipeline/test_source_id_conflicts.py::test_bind_checks_all_prospective_slots_atomically` | `job.bind(sources={"right": second})` while `left` holds `second` (6) | Assert the new refusal there |
+| `tests/test_pipeline/test_source_object_registration.py::test_bind_refuses_two_objects_with_one_hash` | `job.bind(sources={"a": first, "b": first})` (6) | Assert the new refusal |
+| `tests/test_pipeline/test_source_object_registration.py::test_load_reuses_one_object_for_identical_saved_configs` | `job.bind(sources=dict.fromkeys(slots, source))`; the load then reuses one object for two slots (6) | The bind is refused; the load of such a file is refused too (section 10) |
+| `tests/test_pipeline/test_source_object_registration.py::test_itl_1554_loading_shared_slots_feeding_the_same_pod` | `job.bind(sources={"a": source, "b": source})` (6) | The bind is refused; the ITL-1554 load failure it records needs another setup or moves to step 6 |
+| `tests/test_pipeline/test_source_object_registration.py::test_swapping_or_rotating_slots_blocks_capture_but_preserves_rows` (setter variant) | Rotating bindings one `bound_source` setter at a time passes through one object on two slots (6) | The setter variant is refused mid-rotation; the one-call `bind` variant stays (the check reads the state after the whole call) |
+| `tests/test_pipeline/test_source_object_registration.py::test_coalesced_captures_release_duplicate_projections` | Eight `source.select_data_columns(...)` objects of equal content captured into one blueprint (12) | Capture one projection object eight times, or assert the refusal |
+| `tests/test_pipeline/test_source_object_registration.py::test_compile_refuses_schema_conflict_introduced_through_live_slot` | A standalone `SourceJobNode` captured into a `Pipeline` (52) | Refused at capture; the compile-time check needs another route or is unreachable from a blueprint |
+| `tests/test_pipeline/test_source_object_registration.py::test_capture_reports_both_uses_of_slots_with_the_same_name` | A standalone `SourceJobNode` captured into a `Pipeline` (52) | The first capture is refused with the foreign-object error; the message test moves to two root sources or two blueprint slots |
+
+No documentation sample uses a refused route (each page's samples were run with the probe).
+Two pages describe source registration in prose and need a line each in the implementation
+PR: `docs/concepts/sources.md` (the table of refused source combinations and their remedies)
+and `docs/concepts/identity.md` ("A pipeline or job registers one source object per content
+hash"): one object per slot name, and in a job one slot per source object.
+
+Tests on `main` that hit a refused route but expect `main`'s own refusal there (rows 8, 9,
+30, 36) keep passing only if `main`'s error is raised first: the implementation runs `main`'s
+checks before the new ones. They are
+`tests/test_core/sources/test_source_id_review_findings.py::TestFinding2SourcesSharingASlotName::test_two_sources_with_one_name_are_refused`,
+`tests/test_core/sources/test_source_id_review_findings.py::TestSecondReview3Claims::test_one_name_with_two_schemas_names_both_full_ids`,
+`tests/test_pipeline/test_source_id_conflicts.py::test_same_name_across_kinds_still_collides_at_capture_but_can_bind_separate_slots`
+and
+`tests/test_pipeline/test_source_id_conflicts.py::test_same_slot_name_describes_distinct_derived_sources_with_equal_rows`.
+
+Method: every test file that builds a `Pipeline` or a `PipelineJob` (each file naming
+`Pipeline(`, `PipelineJob`, `from_pipeline` or `SourceNode`, PostgreSQL and SpiralDB
+integration files excepted) ran in one process on `main` at `813c5110` with a probe that
+recorded each capture or `bind` taking a refused route; then `tests/test_docs/test_doc_samples.py`
+ran with the probe in every page's interpreter. 28,980 tests passed; the one failure,
+`test_coalesced_captures_release_duplicate_projections`, was the probe's own (it holds the
+objects that test expects to be released). The probe is not committed.
+
+### 7.2 Public answers that change
+
+For the developer. `==`, `hash()` and label access keep `main`'s answers in every row. These
+`in` and adjacency answers differ from `main`, because `main` looks a node up by its current
+content hash and step 3 answers from the graph's own records (section 2 (4), Q5):
+
+| Row | Question | `main` | Step 3 | Why |
+|---|---|---|---|---|
+| 46 | `j2.output in j1.dag`, two unbound instances | `True`; adjacency answers | `False`; adjacency `KeyError` | Q5: an object another graph recorded is not a member |
+| 48 | `j.output in j.dag`, a job's own node after `from_pipeline(..., sources=...)` | `False`; adjacency `KeyError` | `True`; adjacency answers | A graph's own node is a member. `main`'s answer comes from a stale hash key (the node's content hash changed after the graph was built) |
+| 51 | `inst().output in tpl.dag`, an instance's node in its blueprint | `True` | `False` | Q5 |
+
+If the developer prefers, these three can keep `main`'s answers in step 3; the table's
+decisions then change in these rows only.
+
+## 8. Snippets and raw results on `main`
+
+Each line is the case body; the result is what `origin/main` printed (rows 1 to 42 at
+`2b4d30dc`, rows 43 to 51 at `813c5110`). In rows 43 to 51, `src(name, base)` is a
+`DictSource` with rows `base` and `base + 1`, and `tpl` is `with tpl: D.pod(src("slot", 0),
+label="output")`.
 
 | # | Snippet | Main result |
 |---|---|---|
@@ -185,138 +383,211 @@ Each line is the case body; the result is what `origin/main` at `2b4d30dc` print
 | 40 | `with J: MergeJoin()(s, s)` | 2 nodes, 1 edge |
 | 41 | `with J: D.pod(s, label="r1"); D.pod(s, label="r2"); D.pod(s)` | one node, label `r1` |
 | 42 | `j1, j2 = inst(src("first", 3)), inst(src("second", 7))`; `j2.output in j1.dag`; `j1.dag.predecessors(j2.output)` | `False` (both forms); `KeyError` |
+| 43 | `a, b = inst(src("first", 3)).output, inst(src("second", 7)).output`; `a == b`, `hash(a) == hash(b)`, `b in j1.dag`, `j1.nodes["output"] is a`, `j1.dag.predecessors(b)`, `j1.dag.successors(j2.slot)` | `False`, `False`, `False`, `True`, `KeyError`, `KeyError`; content hashes differ, pipeline hashes equal |
+| 44 | as 43 with `s = src("same", 3)` for both | `True`, `True`, `False` (and `a in j1.dag` `False`), `True`, `KeyError`, `KeyError`; content hashes equal |
+| 45 | as 43 with two objects `src("same", 3)` | as 44 |
+| 46 | as 43 with `inst()`, `inst()` | `True`, `True`, `True` (and `a in j1.dag` `True`), `True`, 1 predecessor, 1 successor |
+| 47 | as 43 with `inst(src("first", 3))`, `inst()` | `False`, `False`, `False`, `True`, `KeyError`, `KeyError` |
+| 48 | `j = inst(src("first", 3))`; `j.output in j.dag`, `j.slot in j.dag`, `any(n is j.output for n in j.dag.nodes())`, `j.dag.predecessors(j.output)` | `False`, `False`, `True`, `KeyError` |
+| 49 | `with J: D.pod(src("a", 3), label="d")`; `J.d in J.dag`, `J.nodes["d"] is J.d` | `True`, `True` |
+| 50 | `j = inst()`; `j.output in j.dag`; `j.bind(sources={"slot": src("first", 3)})`; `j.output in j.dag` | `True`, `True` |
+| 51 | `tpl.output in tpl.dag`; `inst().output in tpl.dag` | `True`, `True` |
 
-Every row was run for this document.
+Every row was run for this document. On the head at `7e393d02`, rows 43 to 47 answer `==`
+`True`, `in` `True` and adjacency without error in every case, row 48 answers `True`, and
+`job.nodes[label]` raises `KeyError` (rows 43 to 49), because `job.nodes` is keyed by graph
+key there.
 
-## 6. Which rule would have prevented each review's finding
+## 9. Which rule would have prevented each review's finding
 
 | Review and finding | Wrong result without an error? | Rule |
 |---|---|---|
-| First, 1: one object bound to two slots doubled the status rows | A stored value moved | R3: the run is grouped as `main` groups it |
+| First, 1: one object bound to two slots doubled the status rows | A stored value moved | R2: refused in step 3 (Q4); R3: the run is grouped as `main` groups it |
 | First, 2: DAG adjacency returned tuples | No (public type) | Property test: listings equal `main`'s |
 | First, 3: a custom operator's key changed after a rebind and recompile | No (addresses moved) | R3: keys fixed at capture |
 | Second, 1: saving a blueprint after a rebind rewrote its wire key | A saved value moved | R3: the wire key is read at capture and kept |
 | Second, 2: the DAG lost a vertex through `dict.fromkeys` over nodes | Listing lost a node | R2: no node `__eq__` or `__hash__` in the graph layer |
 | Third, 1: two raw streams merged before they were named | **Yes** | R1: names first, then comparison |
 | Third, 2: a saved blueprint took the wrong representative and repeated an edge | A saved value moved | R3: saved as `main` projects it |
-| Third, 3: a node of another instance was looked up by content | No (membership) | R3: an object this graph did not record is not a member (Q5) |
-| Fourth: slots of two instances merged; one branch ran on the other source | **Yes** | R3: another graph's compiled key is never this graph's key; R1: the receiving graph names the leaf |
-| This document, row 38: a bound root source merged into an unbound slot of the same name | **Yes** | R2: leaves under one name must agree, else refuse |
+| Third, 3: a node of another instance was looked up by content | No (membership) | Section 2 (4): membership from the graph's own records (Q5) |
+| Fourth: slots of two instances merged; one branch ran on the other source | **Yes** | R1: foreign objects are refused in a `Pipeline` (Q1) |
+| This document, row 38: a bound root source merged into an unbound slot of the same name | **Yes** | R2: one leaf object per slot name (Q3) |
 
-## 7. Open questions for the developer
+## 10. Decided by the worker, for the developer to check
 
-**Q1. Is capturing a node or slot of another job (an instance or a loaded job) into a
-blueprint supported in 0.4.0?** `main` accepts it into a `Pipeline` as an implicit slot
-`<label>:<content digest>` and refuses it into a `PipelineJob` (rows 20 to 28). `main`'s
-answers are correct in every row run.
-- (a) Accept, exactly as `main`, under R1 and R3.
-- (b) Refuse in step 3 for a `Pipeline` too, with `main`'s `PipelineJob` error and remedy
-  (pass the source itself, or `node.as_source()`).
-- Recommendation: **(b)**. The route is the one where three of four reviews found faults, its
-  slot names hold a content digest that step 5 moves and ITL-1700 replaces, and the slot model
-  direction (the node label names the slot) is not decided for foreign nodes. Refusing is
-  certain and small. Reopen it with ITL-1700.
+The developer's answers left these points open; each was decided conservatively:
+
+1. **Q4 applies to jobs only.** One source object declared under two explicit names in a
+   *blueprint* (`SourceNode.from_stream(s, name="x")` and `name="y"`) stays accepted: a
+   blueprint declaration binds nothing, and the defect of rows 6 and 7 is a run reading one
+   bound object through two slots. Binding the instance's two slots to one object is refused
+   at `bind` (row 6). The blueprint part of
+   `tests/test_hashing/test_identity_chains.py::test_slots_keep_their_names_across_bindings`
+   and `test_unbound_blueprint_names_all_upstream_slots` stay valid.
+2. **Where Q4 is checked in a job.** At capture (the step that brings the second slot), at
+   `bind` on the state after the whole call (so a one-call swap or rotation is accepted),
+   at each `bound_source` setter call (so a rotation one setter at a time is refused at the
+   step that puts one object on two slots), at `from_pipeline(..., sources=...)`, and at
+   `PipelineJob.load`: a saved file whose slots hold identical source configs (which `main`
+   rebuilds as one object) is refused with the same error, since two rebuilt objects would
+   be refused by PR 577.
+3. **Standalone job slots and prebuilt streams over a foreign object.** A `SourceJobNode`
+   that belongs to no job (row 52) is refused in a `Pipeline` as another job's slot is, as
+   `main` refuses it in a `PipelineJob`. A stream built outside the graph over another job's
+   node or slot is refused too. This mirrors `main`'s `PipelineJob` stopgap.
+   `node.as_source()` ends the walk and stays accepted (row 29).
+4. **The leaf object of an explicit slot** declared from a stream is that stream (section 4),
+   so row 34 (one stream declared twice under `x`) stays one slot and row 35 (two streams) is
+   refused.
+5. **Three `in` answers change** (section 7.2) as a direct application of Q5 and section 2 (4).
+   Keeping `main`'s answers there is the alternative.
+6. **Row 4, 11 and 41 labels** follow Q6 (b): `main`'s smallest label in step 3, the most
+   recent explicit label in step 4.
+
+## 11. Questions and the developer's answers (2026-11-29)
+
+**Q1. Is capturing a node or slot of another job into a blueprint supported in 0.4.0?**
+Answer, 2026-11-29: **(b) refuse**. "agree on refusing this right now until we can properly
+and consistently name the slot." Refused in a `Pipeline` with `main`'s `PipelineJob` error and
+remedy (pass the source itself, or `node.as_source()`). Turned on again with consistent slot
+naming (ITL-1700). Rows 21 to 28 change.
 
 **Q2. If Q1 is (a): does a bound slot of another instance enter as its slot name or as an
-implicit slot of its content?**
-- (a) Implicit slot `slot:<content digest>`, as `main` (rows 25 to 27).
-- (b) Its own name, `slot`. Two instances would then claim one name with two bindings and
-  R2 would refuse them.
-- Recommendation: **(a)** for step 3, since no saved byte may move; decide (b) with ITL-1700.
+implicit slot of its content?** Answer, 2026-11-29: **moot** (Q1 is (b)).
 
-**Q3. An explicit slot and a root source that take the same name (rows 37 and 38).** `main`
-records two slots under one name and saves a different node count than its graph holds. The
-head merges them; in a job the bound branch then reads zero rows.
-- (a) Refuse at capture, naming the slot and both leaves.
-- (b) One slot, when both are unbound and have one schema (a blueprint only).
-- Recommendation: **(a)**. `main` is inconsistent here, so no behavior is kept by accepting.
+**Q3. An explicit slot and a root source that take the same name (rows 37 and 38).** Answer,
+2026-11-29: **(a) refuse at capture**, at the step that brings the second leaf, naming the
+slot and both leaves. "I agree that should have been recognized as a clear error at the step
+T.pod(src("x",3)) as there is already a bound slot "x" and the new src is not the same as the
+currently bound source (what constitutes equivalent is a subject of a future case but at
+least judging by not being equal instance is conservatively safe although a bit too
+refusing)."
 
-**Q4. One source object on two slots (rows 6 and 7).** `main` accepts it, runs one branch,
-and the other branch reads zero rows after a successful run (ITL-1442). D31 keeps `main`'s
-behavior until step 6.
-- (a) Keep `main` exactly (D31); step 6 makes both branches run.
-- (b) Refuse in step 3 until step 6.
-- Recommendation: **(a)**, as D31 decided, with the empty read recorded as a known `main`
-  defect closed by step 6. Choose (b) if a silent empty branch is not acceptable for 0.4.0.
+**Q3b. Is one rule enough: a slot name has exactly one leaf object?** Answer, 2026-11-29:
+**(a)**. "I agree with (a) -- one slot should be bound to exactly one source identity. Until we
+make equivalence relationship between sources more well-established ... we should determine
+identity of a source by object instance." Rows 12, 19 and 35 change. The follow-up is ITL-1553
+(sources and streams answer whether two objects are the same source).
 
-**Q5. Is an object recorded by another graph a member of this graph (row 42)?** `main`:
-no, and adjacency raises `KeyError`. The head after the third review: yes, by graph key.
-- (a) `main`'s answer: membership and lookups use this graph's own records only.
-- (b) The head's answer: an equal graph key is a member.
-- Recommendation: **(a)**. It follows R3 and moves no public answer.
+**Q4. One source object on two slots (rows 6 and 7).** Answer, 2026-11-29: **(b) refuse until
+step 6**. "OK for 4 I agree to refuse it until the proper fix comes in." This amends D31's
+choice to keep `main` there.
 
-**Q6. The most recent explicit label (section 2.2 of the three-chain document) changes saved
-labels in rows 4, 11, 12, 23 and 41.** The brief allows only the BL16 numbering to move.
-- (a) Allow both label rules to change saved labels in step 3.
-- (b) Keep `main`'s label choice (the smallest label) in saved files until step 4.
-- Recommendation: **(a)**. The rule is decided, and changing labels now is cheaper than
-  writing it twice.
+**Q5. Is an object recorded by another graph a member of this graph (row 42)?** Answer,
+2026-11-29: **(a)**. "I agree that it should come out False."
 
-## 8. Test plan
+**Q6. The most recent explicit label changes saved labels in rows 4, 11, 12, 23 and 41.**
+Answer, 2026-11-29: **(b)**. "Q6 ok with (b) -- and later change the saved labels." `main`'s
+label choice stays in saved files in step 3; step 4 brings the most recent explicit label.
 
-One test per row, in `tests/test_pipeline/test_capture_boundary.py`, through the public API,
-each asserting the slot names, the graph keys (equal or different as the "Same node" column
-says), the rows after a run where the graph runs, the saved bytes against a file frozen from
-`main` at `2b4d30dc` (labels excepted per Q6), or the refusal's error type and the names it
-gives:
+**On identity (D50 (a), with a condition).** Answer, 2026-11-29: "How we refer to it vs how
+we establish equivalence are two separate things -- we refer to and talk about the node object
+via the label access. However the 'identity' of that node should be determined by node content
+hash in pipeline job"; "in Pipeline template, a node should be identified by their node hash";
+"It's just that membership must be more carefully taken"; and the total identity of
+structural, source and name chains, with "'In' should be very carefully used and likely we
+should provide more descriptive membership methods". Recorded in sections 2 and 3.
 
-`test_r01_step_inside_graph`, `test_r02_own_node_later_capture`, `test_r03_root_once`,
-`test_r04_same_object_same_pod`, `test_r05_same_object_two_pods`,
-`test_r06_one_object_two_slots_bind`, `test_r07_one_object_two_slots_capture`,
-`test_r08_equal_content_objects_refused`, `test_r09_one_name_other_keys_refused`,
-`test_r10_prebuilt_once`, `test_r11_prebuilt_same_object_twice`,
-`test_r12_prebuilt_equal_builds`, `test_r13_prebuilt_other_content`,
-`test_r14_prebuilt_and_its_root`, `test_r15_prebuilt_over_own_slot_refused`,
-`test_r16_raw_without_system_tags_refused`, `test_r17_raw_once`,
-`test_r18_raw_two_distinct` (job and blueprint), `test_r19_raw_two_equal`,
-`test_r20_other_job_into_job_refused`, `test_r21_other_job_bound_node`,
-`test_r22_other_job_unbound_node`, `test_r23_instances_same_binding`,
-`test_r24_instances_other_binding`, `test_r25_other_job_bound_slot`,
-`test_r26_other_job_unbound_slot`, `test_r27_instance_slots_other_binding`,
-`test_r28_loaded_job_node`, `test_r29_derived_source`,
-`test_r30_two_derived_objects_refused`, `test_r31_loaded_derived_source_refused`,
-`test_r32_cached_source`, `test_r33_cached_and_wrapped_refused`,
-`test_r34_slot_name_same_leaf`, `test_r35_slot_name_other_leaf`,
-`test_r36_slot_name_other_schema_refused`, `test_r37_slot_and_root_name_blueprint`,
-`test_r38_slot_and_root_name_job`, `test_r39_slot_name_equals_step_label`,
-`test_r40_merge_join_repeated_input`, `test_r41_most_recent_label`,
-`test_r42_foreign_object_lookup`.
+## 12. Test plan
 
-Rows 21 to 28 test the refusal if Q1 is (b), and `main`'s result if it is (a). Each row runs
-sync and async where the graph runs. Before rows 21 to 28 are refused, the implementation
-lists every test on `main` that captures another job's node into a blueprint.
+One test per row, in `tests/test_pipeline/test_capture_boundary.py`, through the public API.
+Each asserts what its row decides: the slot names, the graph keys (equal or different as the
+"Same node" column says), the rows after a run where the graph runs, the saved bytes against
+a file frozen from `main` (labels as `main`'s, Q6), or the refusal's error type and the slot
+and leaves its message names. A refused row also asserts that nothing was recorded or bound
+(the graph's nodes, labels and bindings equal those before the refused call). Each row runs
+sync and async where the graph runs.
+
+| Row | Test | Decision asserted |
+|---|---|---|
+| 1 | `test_r01_step_inside_graph` | Accept |
+| 2 | `test_r02_own_node_later_capture` | Accept |
+| 3 | `test_r03_root_once` | Accept |
+| 4 | `test_r04_same_object_same_pod` | One node, label `d1` |
+| 5 | `test_r05_same_object_two_pods` | Accept |
+| 6 | `test_r06_one_object_two_slots_bind_refused` | Refused at `bind`; both slots keep their bindings |
+| 7 | `test_r07_one_object_two_slots_capture_refused` | Refused at the step bringing `y` |
+| 8 | `test_r08_equal_content_objects_refused` | `main`'s error |
+| 9 | `test_r09_one_name_other_keys_refused` | `main`'s error |
+| 10 | `test_r10_prebuilt_once` | Accept |
+| 11 | `test_r11_prebuilt_same_object_twice` | One node, label `p1` |
+| 12 | `test_r12_prebuilt_equal_builds_refused` | Refused, names the slot and both streams |
+| 13 | `test_r13_prebuilt_other_content` | Accept |
+| 14 | `test_r14_prebuilt_and_its_root` | Accept |
+| 15 | `test_r15_prebuilt_over_own_slot_refused` | `main`'s error |
+| 16 | `test_r16_raw_without_system_tags_refused` | `main`'s error |
+| 17 | `test_r17_raw_once` | Accept |
+| 18 | `test_r18_raw_two_distinct` (job and blueprint) | Accept |
+| 19 | `test_r19_raw_two_equal_refused` | Refused |
+| 20 | `test_r20_other_job_into_job_refused` | `main`'s error |
+| 21 | `test_r21_other_job_bound_node_refused` | Refused, `main`'s text for a pipeline |
+| 22 | `test_r22_other_job_unbound_node_refused` | Refused |
+| 23 | `test_r23_instances_same_binding_refused` | Refused |
+| 24 | `test_r24_instances_other_binding_refused` | Refused |
+| 25 | `test_r25_other_job_bound_slot_refused` | Refused |
+| 26 | `test_r26_other_job_unbound_slot_refused` | Refused |
+| 27 | `test_r27_instance_slots_other_binding_refused` | Refused |
+| 28 | `test_r28_loaded_job_node_refused` | Refused; also a prebuilt stream over it |
+| 29 | `test_r29_derived_source` | Accept |
+| 30 | `test_r30_two_derived_objects_refused` | `main`'s error |
+| 31 | `test_r31_loaded_derived_source_refused` | `main`'s error |
+| 32 | `test_r32_cached_source` | Accept |
+| 33 | `test_r33_cached_and_wrapped_refused` | `main`'s error |
+| 34 | `test_r34_slot_name_same_leaf` | Accept, one slot |
+| 35 | `test_r35_slot_name_other_leaf_refused` | Refused |
+| 36 | `test_r36_slot_name_other_schema_refused` | `main`'s error |
+| 37 | `test_r37_slot_and_root_name_blueprint_refused` | Refused at the root's step |
+| 38 | `test_r38_slot_and_root_name_job_refused` | Refused at the root's step |
+| 39 | `test_r39_slot_name_equals_step_label` | Accept, `a_1` |
+| 40 | `test_r40_merge_join_repeated_input` | Accept |
+| 41 | `test_r41_label_kept_as_main` | One node, label `r1` |
+| 42 | `test_r42_foreign_object_lookup` | `False`; `KeyError` |
+| 43 | `test_r43_instances_different_sources` | `main`'s `==`, `hash`; not a member; label and adjacency |
+| 44 | `test_r44_instances_same_source_object` | `==` True; not a member |
+| 45 | `test_r45_instances_equal_source_objects` | As row 44 |
+| 46 | `test_r46_unbound_instances` | `==` True; not a member; adjacency `KeyError` |
+| 47 | `test_r47_bound_and_unbound_instance` | `main`'s answers |
+| 48 | `test_r48_own_node_after_from_pipeline_bind` | A member; adjacency answers |
+| 49 | `test_r49_own_node_captured_job` | A member; label access |
+| 50 | `test_r50_own_node_unbound_then_bind` | A member before and after |
+| 51 | `test_r51_blueprint_membership` | Own node a member; instance's node not |
+| 52 | `test_r52_standalone_job_slot_into_blueprint_refused` | Refused |
 
 Property tests:
 
 - `test_graph_layer_uses_no_node_equality`: replace `__eq__` and `__hash__` of `StreamBase`,
   `SourceNodeBase` and `PodInvocation` with functions that raise, except inside the one
-  `main`-compatible projection used for saving and the run URI. Run every row's case through
-  capture, compile, bind, run, save, load and `clear_cache`.
-- `test_public_listings_equal_main`: for every accepted row, `job.nodes_by_label`,
-  `dag.nodes()`, `dag.edges()`, adjacency, `source_pods` and the saved file equal those of
-  the frozen `main` output, compared as sets of labels and slot names (order is not a result).
-- `test_keys_fixed_at_capture`: for rows 3, 6, 21 and a custom operator, the graph keys and
+  `main`-compatible projection used for saving and the run URI. Run every accepted row's case
+  through capture, compile, bind, run, save, load and `clear_cache`.
+- `test_public_listings_equal_main`: for every accepted row, `job.nodes`, `dag.nodes()`,
+  `dag.edges()`, adjacency, `source_pods` and the saved file equal those of the frozen `main`
+  output, compared as sets of labels and slot names (order is not a result).
+- `test_public_equality_equals_main`: for rows 43 to 51, `==` and `hash()` equal `main`'s.
+- `test_keys_fixed_at_capture`: for rows 3, 34 and a custom operator, the graph keys and
   wire keys are equal before and after a bind, a rebind and a recompile.
 - `test_names_before_comparison`: for every pair of rows that `main` keeps apart, the receiving
   graph's slot names differ before any key is computed.
+- `test_refusals_record_nothing`: for every refused row, the graph's nodes, edges, labels and
+  bindings after the refused call equal those before it.
 
-## 9. What steps 4 and 6 change
+## 13. What steps 4, 5 and 6 change
 
 **Step 4** (saved files carry the new hashes). The "Saved" column changes for every accepted
 row: the wire key becomes the graph key, and a saved slot records its name and its source
-identity. The slot names and the "Same node" column do not change. Implicit names still
-follow D43.
+identity. Saved labels take the most recent explicit label (rows 4, 11 and 41; Q6). The slot
+names and the "Same node" column do not change. Implicit names still follow D43.
 
 **Step 5** (the switch). Content digests move, so every implicit name `<label>:<digest>`
-(rows 10 to 14, 17 to 19, and 21 to 28 if Q1 is (a)) changes. ITL-1700 decides
-content-independent names before then or with it.
+(rows 10, 11, 13, 14, 17 and 18) changes. ITL-1700 decides content-independent names before
+then or with it, and with them turns rows 21 to 28 and 52 on again.
 
 **Step 6** (lift the two-slot refusals).
-- Rows 6 and 7: both branches run; equal-content nodes write if missing (DQ1). Q4's defect
-  closes.
+- Rows 6 and 7: accepted; both branches run; equal-content nodes write if missing (DQ1).
 - Rows 8, 30 and 33: two equal objects under one slot name refer to one slot and are
-  accepted (section 6 of the three-chain document). Under differently named slots, two
-  equal objects are accepted as two slots.
+  accepted (section 6 of the three-chain document), once ITL-1553 defines when two objects
+  are the same source. Rows 12, 19 and 35 follow the same rule. Under differently named slots,
+  two equal objects are accepted as two slots.
 - Row 9 stays refused while the two readings take one slot name (ITL-1506).
 - Row 15 (a prebuilt stream over the job's own slot) stays refused until capture can match
   the slot (ITL-1470, ITL-1387).
+- Rows 37 and 38 stay refused: no change is planned.
