@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol
 
 from orcapod.types import DataType, Schema, SchemaLike
 
@@ -60,16 +60,6 @@ class TypeConverterProtocol(Protocol):
     def get_logical_type_for_python_type(
         self, annotation: Any
     ) -> "LogicalTypeProtocol | None": ...
-
-
-@runtime_checkable
-class DictStorageConverterProtocol(Protocol):
-    """Describe Arrow storage for the source's repeated dict key check.
-
-    A converter can implement this protocol alongside ``TypeConverterProtocol``.
-    Sources otherwise use the standard bare Arrow dict layout and treat logical
-    extensions as opaque.
-    """
 
     def dict_entry_fields(
         self, arrow_type: "pa.DataType"

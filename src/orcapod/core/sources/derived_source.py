@@ -700,9 +700,9 @@ class DerivedSource(RootSource):
         # earlier read (ITL-1331), as a provisional operator's stream does.
         self._require_origin_bindings()
         self._note_provisional_identity_use()
+        if self._cached_stream is not None:
+            return self._cached_stream
         if self._tags_as_data is not None:
-            if self._cached_stream is not None:
-                return self._cached_stream
             self._origin_seen = self._origin.last_modified
             stream, has_rows = self._build_derived_stream(self._tags_as_data)
             if has_rows:
@@ -711,14 +711,13 @@ class DerivedSource(RootSource):
                 self._cached_stream = stream
             return stream
 
-        if self._cached_table is not None:
-            return self._stream_over(self._cached_table)
         seen = self._origin.last_modified
         records = self._origin_records()
         table = self._empty_origin_table() if records is None else records
         stream = self._stream_over(table)
         self._origin_seen = seen
         self._cached_table = table
+        self._cached_stream = stream
         return stream
 
     def _held_rows(self) -> "pa.Table | None":
@@ -776,10 +775,13 @@ class DerivedSource(RootSource):
             # The stored rows' ids may not be theirs to keep in another order: order
             # counts unless a record_id_columns were given (never assume).
             unchanged = same_rows(held, read, ordered=not self._record_id_columns)
-            self._origin_seen = seen
             if unchanged:
+                self._origin_seen = seen
                 return False
+            stream = self._stream_over(read)
+            self._origin_seen = seen
             self._cached_table = read
+            self._cached_stream = stream
         self._update_modified_time()
         return True
 
@@ -811,13 +813,10 @@ class DerivedSource(RootSource):
         self._note_provisional_identity_use()
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         origin_kind = "held" if isinstance(self._origin, RootSource) else "stored"
-        if self._tags_as_data is not None and self._cached_stream is not None:
+        if self._cached_stream is not None:
             return self._cached_stream.head(n, columns=config).for_stream(
                 self, origin=origin_kind
             )
-        if self._tags_as_data is None and self._cached_table is not None:
-            stream = self._stream_over(self._cached_table)
-            return stream.head(n, columns=config).for_stream(self, origin=origin_kind)
         if isinstance(self._origin, RootSource):
             origin_head = self._origin.head(n)
             if (

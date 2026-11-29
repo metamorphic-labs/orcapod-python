@@ -135,38 +135,51 @@ def test_repeated_dict_key_error_preserves_its_diagnostic_when_pickled(
     )
 
 
-class ConverterWithoutDictTraversal:
-    """A converter adapter exposing the conversion methods available on main."""
+class ForwardingConverter:
+    """A converter adapter forwarding the full conversion interface."""
 
-    def __init__(self, **kwargs: Any) -> None:
-        self._converter = UniversalTypeConverter(**kwargs)
+    def __init__(
+        self, delegate: UniversalTypeConverter | None = None, **kwargs: Any
+    ) -> None:
+        self._converter = delegate or UniversalTypeConverter(**kwargs)
 
     def __getattr__(self, name: str) -> Any:
-        if name in ("dict_entry_fields", "logical_storage_fields"):
-            raise AttributeError(name)
         return getattr(self._converter, name)
 
 
+class ConverterWithUnusedStorageProperty(ForwardingConverter):
+    @property
+    def logical_storage_fields(self) -> Any:
+        raise AssertionError("A bare dict must not inspect the logical storage hook")
+
+
 @pytest.mark.parametrize("from_spec", [False, True], ids=["direct", "from-spec"])
-def test_a_custom_converter_without_dict_traversal_can_build_a_source(
+def test_a_forwarding_converter_can_validate_a_source(
     from_spec: bool, tmp_path: Path
 ) -> None:
     if from_spec:
         spec = json.loads(
             files("orcapod.contexts").joinpath("data", "v1.json").read_text()
         )
-        spec["type_converter"]["_class"] = f"{__name__}.ConverterWithoutDictTraversal"
+        spec["type_converter"]["_class"] = f"{__name__}.ForwardingConverter"
         _ = (tmp_path / "v1.json").write_text(json.dumps(spec))
         context = JSONDataContextRegistry(contexts_dir=tmp_path).get_context()
     else:
-        context = replace(
-            get_default_context(), type_converter=ConverterWithoutDictTraversal()
-        )
+        context = replace(get_default_context(), type_converter=ForwardingConverter())
 
     plain = ArrowTableSource(pa.table({"i": [1, 2]}), data_context=context)
     assert plain.as_table().to_pydict() == {"i": [1, 2]}
     valid = ArrowTableSource(_one_row(["p", "q"]), data_context=context)
     assert valid.as_table()["d"].to_pylist() == [_entries("p", "q")]
+    with pytest.raises(RepeatedDictKeyError) as info:
+        ArrowTableSource(_one_row(["dup", "dup"]), data_context=context)
+    _refused(info, "d", "dup")
+
+
+def test_a_bare_dict_does_not_inspect_the_logical_storage_hook() -> None:
+    context = replace(
+        get_default_context(), type_converter=ConverterWithUnusedStorageProperty()
+    )
     with pytest.raises(RepeatedDictKeyError) as info:
         ArrowTableSource(_one_row(["dup", "dup"]), data_context=context)
     _refused(info, "d", "dup")
@@ -499,6 +512,28 @@ def test_a_source_refuses_repeated_dict_keys_inside_user_class_fields(
     table.validate(full=True)
     with pytest.raises(RepeatedDictKeyError) as info:
         _source(table)
+    _refused(info, "d", "sensor")
+
+
+def test_a_forwarding_converter_refuses_repeats_inside_a_logical_type() -> None:
+    context = get_default_context()
+    assert isinstance(context.type_converter, UniversalTypeConverter)
+    converter = ForwardingConverter(context.type_converter)
+    context.type_converter.register_python_class(DictAtOtherField)
+    arrow_type = context.type_converter.python_type_to_arrow_type(DictAtOtherField)
+    assert isinstance(arrow_type, pa.ExtensionType)
+    column = pa.ExtensionArray.from_storage(
+        arrow_type,
+        pa.array(
+            [{"identifier": 1, "readings": _entries("sensor", "sensor")}],
+            type=arrow_type.storage_type,
+        ),
+    )
+    with pytest.raises(RepeatedDictKeyError) as info:
+        ArrowTableSource(
+            pa.table({"d": column}),
+            data_context=replace(context, type_converter=converter),
+        )
     _refused(info, "d", "sensor")
 
 
@@ -919,6 +954,35 @@ def test_a_plain_derived_source_refuses_a_stored_row_with_a_repeated_key() -> No
         path, corrected, record_id_column=node.HASH_COLUMN_NAME, flush=True
     )
     assert derived.as_table()["d"].to_pylist() == [_entries("ok")]
+
+
+def test_a_plain_derived_source_validates_held_rows_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = ArrowTableStream(_one_row(["ok"]), tag_columns=["a", "b"])
+    node = OperatorJobNode(
+        operator=SelectDataColumns(["d"]),
+        input_streams=[stream],
+        pipeline_database=InMemoryArrowDatabase(),
+        cache_mode=CacheMode.LOG,
+    )
+    node.run()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ProvisionalHashWarning)
+        derived = node.as_source()
+
+    sizes: list[int] = []
+    scan = dict_keys.refuse_repeated_dict_keys
+
+    def count_scan(column: pa.ChunkedArray[Any], converter: Any) -> None:
+        sizes.append(len(column))
+        scan(column, converter)
+
+    monkeypatch.setattr(dict_keys, "refuse_repeated_dict_keys", count_scan)
+    assert derived.as_table()["d"].to_pylist() == [_entries("ok")]
+    assert derived.head(1).table["d"].to_pylist() == [_entries("ok")]
+    assert derived.as_table()["d"].to_pylist() == [_entries("ok")]
+    assert sizes == [1]
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["direct", "fresh-cache"])

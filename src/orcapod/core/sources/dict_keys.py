@@ -23,8 +23,6 @@ import pyarrow.compute as pc
 
 from orcapod.core.operators import arrow_keys
 from orcapod.errors import RepeatedDictKeyError
-from orcapod.protocols.semantic_types_protocols import DictStorageConverterProtocol
-from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 
 if TYPE_CHECKING:
     from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
@@ -54,12 +52,10 @@ def holds_dict_type(arrow_type: pa.DataType, converter: TypeConverterProtocol) -
 def _dict_entry_fields(
     arrow_type: pa.DataType, converter: TypeConverterProtocol
 ) -> tuple[pa.Field[Any], pa.Field[Any]] | None:
-    """Identify a bare Arrow dict using the converter's storage rules, if supplied."""
+    """Identify a bare Arrow dict using the converter's storage rules."""
     if not arrow_keys.is_list_kind(arrow_type):
         return None
-    if isinstance(converter, DictStorageConverterProtocol):
-        return converter.dict_entry_fields(arrow_type)
-    return UniversalTypeConverter.dict_entry_fields(arrow_type)
+    return converter.dict_entry_fields(arrow_type)
 
 
 def _storage_fields(
@@ -67,9 +63,7 @@ def _storage_fields(
 ) -> tuple[pa.Field[Any], ...]:
     """Return the fields read individually, preserving nested logical types."""
     if isinstance(arrow_type, pa.BaseExtensionType):
-        if isinstance(converter, DictStorageConverterProtocol):
-            return converter.logical_storage_fields(arrow_type)
-        return ()
+        return converter.logical_storage_fields(arrow_type)
     if arrow_keys.is_list_kind(arrow_type):
         lists = cast("pa.LargeListType[Any]", arrow_type)
         return (lists.value_field,)
