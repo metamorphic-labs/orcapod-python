@@ -663,9 +663,11 @@ of a notebook cell it is shown as a table; `print` shows the same as text. The j
 `job.last_run`. The results themselves are read from `job.nodes`, as above.
 
 The computed and from-store counts describe the work each node actually did in that run.
-In an async run, equal inputs can arrive from different sources before a result is
-available. Several rows may compute it concurrently, while later arrivals can reuse it.
-Scheduling can change which nodes get credit for computing or reusing a result.
+In an async run, equal inputs arriving during a call wait for it to finish. After a
+successful call, each waiting row looks up the input in the result store, as it would
+in a sync run. If the lookup misses or the call fails or is cancelled, the row makes
+its own attempt. Scheduling can change which result a lookup finds when several
+callers write to a shared result table.
 
 Running the same job again computes nothing new, and the summary says so:
 
