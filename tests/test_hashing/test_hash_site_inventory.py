@@ -115,6 +115,29 @@ def test_every_documented_site_exists() -> None:
     assert not stale, f"documented hash sites that no longer exist: {stale}"
 
 
+def test_documented_instance_ids_match_the_worked_example() -> None:
+    """The Site 8 rows in the reference come from the runnable example."""
+    result = subprocess.run(
+        [sys.executable, "scripts/hash_audit_example.py"],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=PROJECT_ROOT,
+        env=_subprocess_env(),
+    )
+    actual = dict(
+        re.findall(r"(\w+)\s+instance id \(hex\)\s+= '([0-9a-f]+)'", result.stdout)
+    )
+    documented = dict(
+        re.findall(
+            r"\| 8 \| `(\w+)` instance id \| `([0-9a-f]+)` \|",
+            REFERENCE.read_text(encoding="utf-8"),
+        )
+    )
+    assert set(actual) == {"alice", "bob"}
+    assert documented == actual
+
+
 _PERSISTENT_CACHERS = [
     ("hashing/hash_cachers.py", "SqliteHashCacher"),
     ("hashing/postgres_hash_cacher.py", "PostgresHashCacher"),
