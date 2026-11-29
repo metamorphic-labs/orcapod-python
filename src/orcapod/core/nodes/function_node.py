@@ -52,7 +52,8 @@ from orcapod.core.data_tags import (
 from orcapod.channels import Channel, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
 from orcapod.core.cached_function_pod import CachedFunctionPod
-from orcapod.core.data_function import declaration_for
+from orcapod.core.data_function import PYTHON_FUNCTION, declaration_for
+from orcapod.core.result_cache import with_recorded_output_keys
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -73,6 +74,7 @@ import orcapod.core.row_ids as row_ids
 from orcapod.core.data_function import output_source_info
 from orcapod.core.datagrams.tag_data import Data, EmptyData, Tag
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
+from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.errors import (
     EphemeralResultMissingError,
     InputValidationError,
@@ -1157,6 +1159,8 @@ class FunctionNode(FunctionNodeBase):
         node._load_status = LoadStatus.UNAVAILABLE
 
         node._node_type = descriptor["node_type"]
+        if node._node_type == "side_effect_function":
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
 
         return node
 
@@ -1902,6 +1906,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # their pipeline paths, and new files also record their result path.
         pod_uri = node._stored_node_uri
         if node._node_type == "side_effect_function":
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
             pod_uri = ("side_effect_function",) + pod_uri
         node._stored_result_record_path = tuple(
             descriptor.get("result_record_path", pod_uri)
@@ -3653,6 +3658,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 database, path, record_id_column=constants.DATA_RECORD_ID
             )
             if stored is not None:
+                if path[-3:-2] == (PYTHON_FUNCTION.type_id,):
+                    stored = with_recorded_output_keys(stored)
                 found.append(keep_rows_of_data_context(stored, context_key))
         result_table = (
             None
@@ -3742,6 +3749,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # ------------------------------------------------------------------
         # Persistent join
         # ------------------------------------------------------------------
+        record_path = self._cached_function_pod.record_path
+        has_output_keys = record_path[-3:-2] == (PYTHON_FUNCTION.type_id,)
         results_schema = None
         results: pa.Table | None = None
         eph_results: pa.Table | None = None
@@ -3749,7 +3758,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if persistent_taginfo_df.height > 0:
             results = read_stored_result_table(
                 self._cached_function_pod.result_database,
-                self._cached_function_pod.record_path,
+                record_path,
                 record_id_column=constants.DATA_RECORD_ID,
             )
             if results is not None:
@@ -3759,6 +3768,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 results = keep_rows_of_data_context(results, context_key).drop(
                     [constants.DATA_CONTEXT_COL]
                 )
+                if has_output_keys:
+                    results = with_recorded_output_keys(results)
                 results_schema = results.schema
                 persistent_df = persistent_taginfo_df.join(
                     _row_frame(results, (constants.DATA_RECORD_ID,), _RESULT_ROW),
@@ -3786,6 +3797,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 eph_results = keep_rows_of_data_context(eph_results, context_key).drop(
                     [constants.DATA_CONTEXT_COL]
                 )
+                if has_output_keys:
+                    eph_results = with_recorded_output_keys(eph_results)
                 if results_schema is None:
                     results_schema = eph_results.schema
                 eph_frame = _row_frame(

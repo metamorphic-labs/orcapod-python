@@ -106,6 +106,32 @@ nullable. A token column that names no
 output of the row is refused. Custom token types are not supported.
 """
 
+_OUTPUT_KEYS_TYPE = pa.large_list(pa.large_string())
+OUTPUT_KEYS_COLUMN = StoredColumn(
+    "output_keys",
+    list[str] | None,
+    str(_OUTPUT_KEYS_TYPE),
+    True,
+    "the output names in declared order on every new row. Null means the row "
+    + "predates this column. Nothing compares this column today",
+)
+_OUTPUT_KEYS_FIELD = pa.field(
+    f"{constants.PF_VARIATION_PREFIX}{OUTPUT_KEYS_COLUMN.name}", _OUTPUT_KEYS_TYPE
+)
+
+
+def with_recorded_output_keys(table: pa.Table) -> pa.Table:
+    """Supply null output-key metadata for rows from before the column existed."""
+    index = table.schema.get_field_index(_OUTPUT_KEYS_FIELD.name)
+    if index == -1:
+        return table.append_column(
+            _OUTPUT_KEYS_FIELD, pa.nulls(table.num_rows, type=_OUTPUT_KEYS_TYPE)
+        )
+    field = table.schema.field(index)
+    if not field.nullable:
+        return table.set_column(index, field.with_nullable(True), table.column(index))
+    return table
+
 
 def _with_declared_token_columns(
     data_table: pa.Table, output_keys: tuple[str, ...], carried: pa.Schema
@@ -258,6 +284,8 @@ class ResultCache:
         auto_flush: bool = True,
         delivers_side_effects: bool = False,
         name_path: tuple[str, ...] | None = None,
+        *,
+        variation_columns: tuple[StoredColumn, ...] = (),
     ) -> None:
         """Create a result cache over one result table.
 
@@ -277,6 +305,8 @@ class ResultCache:
                 the part that holds no hash. Result tables written before v0.3 are
                 looked for under it, whatever hashes their paths hold (ITL-954).
                 ``None`` looks at the paths computed from ``record_path`` only.
+            variation_columns: The type's declared variation columns and their
+                stored nullability. Undeclared columns are nullable.
         """
         self._result_database = result_database
         self._record_path = record_path
@@ -284,6 +314,10 @@ class ResultCache:
         self._auto_flush = auto_flush
         self._delivers_side_effects = delivers_side_effects
         self._name_path = name_path
+        self._variation_nullability = {
+            column.name: column.nullable for column in variation_columns
+        }
+        self._records_output_keys = OUTPUT_KEYS_COLUMN in variation_columns
         # Set once a read has reported the stored rows it skipped.
         self._skipped_rows_reported = False
         # Set once stored results of other generations have been accounted for.
@@ -460,6 +494,8 @@ class ResultCache:
             c for c in constraints if c in result_table.column_names
         ]
         result_table = result_table.drop_columns(drop_cols)
+        if self._records_output_keys:
+            result_table = with_recorded_output_keys(result_table)
 
         return Data(
             result_table,
@@ -512,10 +548,15 @@ class ResultCache:
         # Use a running counter for insertion position since add_column shifts indices.
         col_idx = 0
         var_table = variation_datagram.as_table()
-        for name in var_table.column_names:
+        for field in var_table.schema:
+            name = field.name
             data_table = data_table.add_column(
                 col_idx,
-                f"{constants.PF_VARIATION_PREFIX}{name}",
+                pa.field(
+                    f"{constants.PF_VARIATION_PREFIX}{name}",
+                    field.type,
+                    nullable=self._variation_nullability.get(name, True),
+                ),
                 var_table.column(name),
             )
             col_idx += 1
@@ -669,4 +710,6 @@ class ResultCache:
             )
         if result_table.num_rows == 0:
             return None
+        if self._records_output_keys:
+            result_table = with_recorded_output_keys(result_table)
         return result_table.drop([constants.DATA_CONTEXT_COL])

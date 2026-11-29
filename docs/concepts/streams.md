@@ -224,6 +224,12 @@ side-effect stream outside a job delivers its side effects again (its `head()` s
 a polling source polls again and a `SpiralDBTableSource` reads its whole table again. A view never asks its stream for more columns, because for those
 streams asking again is not a read.
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 What `run()` does on each kind of object:
 
 | Object | `run()` |

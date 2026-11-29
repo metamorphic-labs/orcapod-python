@@ -30,6 +30,7 @@ from orcapod.core.data_tags import (
     data_tag_names,
     stream_data_tags,
 )
+from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -74,6 +75,7 @@ from orcapod.types import (
     resolve_concurrency,
 )
 from orcapod.utils import arrow_utils, schema_utils
+from orcapod.utils.provisional import note_provisional_use
 
 from datetime import datetime, timezone
 
@@ -151,6 +153,8 @@ class _FunctionPodBase(TraceableBase):
             self.input_data_schema,
             output_schema,
         )
+        if self._ctx_arg_name is not None:
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
 
     def computed_label(self) -> str | None:
         """Use the data function's canonical name as the default label."""
@@ -204,12 +208,14 @@ class _FunctionPodBase(TraceableBase):
 
     def identity_structure(self) -> Any:
         if self._ctx_arg_name is not None:
+            note_provisional_use(CONTEXT_FUNCTION_POD)
             return (self.data_function, self._ctx_arg_name)
         return self.data_function
 
     def pipeline_identity_structure(self) -> Any:
         """Include the parameter that receives the invocation context, when set."""
         if self._ctx_arg_name is not None:
+            note_provisional_use(CONTEXT_FUNCTION_POD)
             return (self.data_function, self._ctx_arg_name)
         return self.data_function
 
@@ -1014,6 +1020,8 @@ class FunctionPod(_FunctionPodBase):
         Returns:
             A ``FunctionPodStream`` wrapping the computation.
         """
+        if self._ctx_arg_name is not None:
+            note_provisional_use(CONTEXT_FUNCTION_POD)
         logger.debug("Invoking kernel %s on streams: %s", self, streams)
 
         input_stream = self.handle_input_streams(*streams)

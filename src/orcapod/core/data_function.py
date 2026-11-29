@@ -23,13 +23,18 @@ from orcapod.contexts import DataContext
 from orcapod.contexts.stored import require_same_data_context
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_function_types import DataFunctionTypeDeclaration, StoredColumn
+from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.datagrams import Datagram, Data
 from orcapod.hashing.semantic_hashing.builtin_handlers import (
     DEFAULT_VALUE_REFUSALS,
     default_value_refused,
     hash_default_value,
 )
-from orcapod.core.result_cache import ResultCache, context_result_path
+from orcapod.core.result_cache import (
+    OUTPUT_KEYS_COLUMN,
+    ResultCache,
+    context_result_path,
+)
 from orcapod.errors import (
     NoOutputsDeclaredError,
     OutputContainerTypeError,
@@ -724,6 +729,7 @@ PYTHON_FUNCTION = DataFunctionTypeDeclaration(
             "the git commit of the function's file or working directory, with "
             + "-dirty, -untracked and -<source> suffixes; unknown outside git",
         ),
+        OUTPUT_KEYS_COLUMN,
     ),
     execution=(
         StoredColumn(
@@ -963,6 +969,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             "function_signature_hash": self._function_signature_hash,
             "function_content_hash": self._function_content_hash,
             "git_hash": self._git_hash,
+            "output_keys": list(self._output_keys),
         }
 
     def get_function_variation_data_schema(self) -> Schema:
@@ -1600,13 +1607,16 @@ class CachedDataFunction(DataFunctionWrapper):
         self._result_database = result_database
         self._record_path_prefix = record_path_prefix
         if context_parameter is not None:
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
             record_path_prefix += ("side_effect_function",)
+        declaration = self.declaration
         self._cache = ResultCache(
             result_database=result_database,
             record_path=context_result_path(
                 record_path_prefix + self.uri, context_parameter
             ),
-            revision=self.declaration.revision_component,
+            revision=declaration.revision_component,
+            variation_columns=declaration.variation,
             auto_flush=True,
             delivers_side_effects=context_parameter is not None,
             # The first uri component is the function's name; no hash before it.

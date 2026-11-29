@@ -5,7 +5,7 @@ import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Self
 
 logger = logging.getLogger(__name__)
 
@@ -89,28 +89,6 @@ class _SectionConfig:
 
 
 @dataclass(frozen=True)
-class DatetimeConfig(_SectionConfig):
-    """Datetime handling policy settings.
-
-    Controls how ``UniversalTypeConverter`` treats Python ``datetime`` values
-    when converting to Arrow.
-
-    Attributes:
-        timezone_policy: How to handle naive (timezone-less) ``datetime`` values.
-
-            ``"strict"`` (default) — raise ``ValueError`` immediately when a naive
-            datetime is passed to the converter.  Forces callers to be explicit
-            about timezone semantics before data reaches Arrow.
-
-            ``"coerce_utc"`` — silently attach ``timezone.utc`` to naive datetimes
-            before writing to Arrow.  Convenient when the caller knows that all
-            naive datetimes in their data represent UTC.
-    """
-
-    timezone_policy: Literal["strict", "coerce_utc"] = "strict"
-
-
-@dataclass(frozen=True)
 class HashingConfig(_SectionConfig):
     """Hashing configuration. System-tag names and logical paths use full digests."""
 
@@ -141,7 +119,6 @@ class OrcapodConfig:
 
     hashing: HashingConfig = field(default_factory=HashingConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
-    datetime: DatetimeConfig = field(default_factory=DatetimeConfig)
 
     def __post_init__(self) -> None:
         """Refuse removed settings supplied through a programmatic hashing section."""
@@ -185,7 +162,6 @@ class OrcapodConfig:
         return OrcapodConfig(
             hashing=self.hashing.merge(other.hashing),
             display=self.display.merge(other.display),
-            datetime=self.datetime.merge(other.datetime),
         )
 
     @classmethod
@@ -238,7 +214,7 @@ class OrcapodConfig:
         cls, data: Mapping[str, Any], source_path: Path | str | None = None
     ) -> OrcapodConfig:
         """Parse a configuration after checking for removed hash-length settings."""
-        known_sections = {"hashing", "display", "datetime"}
+        known_sections = {"hashing", "display"}
         path_str = f" in {source_path}" if source_path is not None else ""
 
         for key in data:
@@ -273,23 +249,7 @@ class OrcapodConfig:
             **{k: v for k, v in display_dict.items() if k in known_display}
         )
 
-        datetime_dict = data.get("datetime", {})
-        known_datetime = set(DatetimeConfig.__dataclass_fields__)
-        if not isinstance(datetime_dict, Mapping):
-            logger.warning(
-                "Config section [datetime]%s is not a table — ignored", path_str
-            )
-            datetime_dict = {}
-        for key in datetime_dict:
-            if key not in known_datetime:
-                logger.warning(
-                    "Unknown field %r in [datetime]%s — ignored", key, path_str
-                )
-        datetime_config = DatetimeConfig(
-            **{k: v for k, v in datetime_dict.items() if k in known_datetime}
-        )
-
-        return cls(display=display, datetime=datetime_config)
+        return cls(display=display)
 
 
 # Module-level default config — created at import time.
@@ -351,7 +311,6 @@ def load_config(
     )
 
     known_display = set(DisplayConfig.__dataclass_fields__)
-    known_datetime = set(DatetimeConfig.__dataclass_fields__)
 
     config = DEFAULT_CONFIG
 
@@ -372,7 +331,7 @@ def load_config(
 
         # Warn on unknown top-level sections.
         for key in data:
-            if key not in {"hashing", "display", "datetime"}:
+            if key not in {"hashing", "display"}:
                 logger.warning("Unknown config section %r in %s — ignored", key, path)
 
         # Apply only the keys explicitly present in this file so that a
@@ -403,29 +362,9 @@ def load_config(
                     )
         display_updates = {k: v for k, v in display_data.items() if k in known_display}
 
-        datetime_data = data.get("datetime", {})
-        if not isinstance(datetime_data, dict):
-            logger.warning(
-                "Config section [datetime] in %s is not a table — ignored", path
-            )
-            datetime_data = {}
-        else:
-            for key in datetime_data:
-                if key not in known_datetime:
-                    logger.warning(
-                        "Unknown field %r in [datetime] in %s — ignored", key, path
-                    )
-        datetime_updates = {
-            k: v for k, v in datetime_data.items() if k in known_datetime
-        }
-
         if display_updates:
             config = config.with_updates(
                 display=replace(config.display, **display_updates)
-            )
-        if datetime_updates:
-            config = config.with_updates(
-                datetime=replace(config.datetime, **datetime_updates)
             )
 
     return config
