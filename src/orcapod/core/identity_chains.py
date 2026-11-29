@@ -26,7 +26,6 @@ if TYPE_CHECKING:
         SemanticHasherProtocol,
     )
 
-SLOT_NAME_HASH_LABEL = "slot_name_v1"
 SOURCE_CHAIN_HASH_LABEL = "source_chain_v1"
 NAME_CHAIN_HASH_LABEL = "name_chain_v1"
 CONTENT_HASH_LABEL = "content_hash_v1"
@@ -148,6 +147,8 @@ class _SymmetricInputs:
 
 
 InputSymmetry = int | list["InputSymmetry"] | _SymmetricInputs
+_ChainEntry = tuple[str, object] | None
+_ChainHasher = Callable[[str, _ChainEntry, tuple[ContentHash, ...]], ContentHash]
 
 
 def encode_input_symmetry(
@@ -244,29 +245,14 @@ class _GroupChains:
     names: ContentHash
 
 
-def _pool(
-    hash_term: Callable[[str, tuple[object, ...]], ContentHash],
-    label: str,
-    inputs: tuple[ContentHash, ...],
-    own_term: object | None = None,
-) -> ContentHash:
-    """Pass a lone input through, or hash the pool and any node contribution."""
-    pooled = inputs[0] if len(inputs) == 1 else hash_term(label, inputs)
-    if own_term is None:
-        return pooled
-    # Extension terms may compare equal in Python while encoding differently.
-    # The enclosing chain memo already caches their result until invalidation.
-    return _hash(label, ("term", pooled, own_term))
-
-
 def _pool_group(
     group: InputSymmetry,
     inputs: tuple[_GroupChains, ...],
-    hash_term: Callable[[str, tuple[object, ...]], ContentHash],
-    source_term: object | None = None,
-    name_term: object | None = None,
+    hash_chain: _ChainHasher,
+    source_entry: _ChainEntry = None,
+    name_entry: _ChainEntry = None,
 ) -> _GroupChains:
-    """Pool in structural order, breaking structural ties separately per chain."""
+    """Hash children in structural order, with null entries for nested groups."""
     from orcapod.hashing.semantic_hashing.semantic_hasher import canonical_json
 
     if isinstance(group, int):
@@ -274,7 +260,7 @@ def _pool_group(
 
     symmetric = isinstance(group, _SymmetricInputs)
     group_children = group.children if isinstance(group, _SymmetricInputs) else group
-    children = [_pool_group(child, inputs, hash_term) for child in group_children]
+    children = [_pool_group(child, inputs, hash_chain) for child in group_children]
     if symmetric:
         children.sort(key=lambda child: child.structure_key)
     structure = None
@@ -304,10 +290,10 @@ def _pool_group(
     return _GroupChains(
         structure,
         canonical_json(structure) if structure is not None else "",
-        _pool(hash_term, SOURCE_CHAIN_HASH_LABEL, tuple(sources), source_term)
+        hash_chain(SOURCE_CHAIN_HASH_LABEL, source_entry, tuple(sources))
         if len(sources) == len(children)
         else None,
-        _pool(hash_term, NAME_CHAIN_HASH_LABEL, tuple(names), name_term),
+        hash_chain(NAME_CHAIN_HASH_LABEL, name_entry, tuple(names)),
     )
 
 
@@ -363,8 +349,14 @@ class IdentityChainsMixin(ABC):
                     _ = dependency._identity_dependents.pop(key, None)
                 node._identity_dependencies.clear()
 
-    def _identity_hash(self, label: str, preimage: tuple[object, ...]) -> ContentHash:
-        """Reuse canonical hash terms across chain reads and unchanged name inputs."""
+    def _identity_hash(
+        self,
+        label: str,
+        key_parts: tuple[object, ...],
+        *,
+        preimage: tuple[object, ...] | None = None,
+    ) -> ContentHash:
+        """Reuse hashes across chain reads and unchanged name inputs."""
         if label in (SOURCE_CHAIN_HASH_LABEL, CONTENT_HASH_LABEL):
             if self._identity_source_hashes is None:
                 self._identity_source_hashes = {}
@@ -373,11 +365,21 @@ class IdentityChainsMixin(ABC):
             if self._identity_name_hashes is None:
                 self._identity_name_hashes = {}
             hashes = self._identity_name_hashes
-        key = (label, preimage)
+        key = (label, key_parts)
         cached = hashes.get(key)
         if cached is None:
-            cached = hashes[key] = _hash(label, preimage)
+            cached = hashes[key] = _hash(
+                label, key_parts if preimage is None else preimage
+            )
         return cached
+
+    def _identity_chain_hash(
+        self, label: str, entry: _ChainEntry, children: tuple[ContentHash, ...]
+    ) -> ContentHash:
+        """Hash the entry and ordered children of a node or symmetry group."""
+        return self._identity_hash(
+            label, (entry, children), preimage=(entry, list(children))
+        )
 
     def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
         """Use the legacy structure, evaluated only when a consumer needs it."""
@@ -414,8 +416,8 @@ class IdentityChainsMixin(ABC):
         """Return a leaf's slot name and binding identity, if this is a leaf."""
         return None
 
-    def _identity_terms(self) -> tuple[object | None, object | None]:
-        """Return any terms this element contributes to the source and name chains."""
+    def _identity_entries(self) -> tuple[_ChainEntry, _ChainEntry]:
+        """Return this element's tagged source and name entries, if any."""
         return None, None
 
     def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
@@ -435,44 +437,45 @@ class IdentityChainsMixin(ABC):
         return self._identity_cache[key]
 
     def _compute_identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
-        """Compute this element's chains from its leaf or upstream terms."""
+        """Compute this element's chains from its entries and upstream chains."""
         leaf = self._identity_leaf(walk)
         if leaf is not None:
             name, source = leaf
             return IdentityChains(
                 self._identity_pipeline_hash,
-                source,
-                self._identity_hash(SLOT_NAME_HASH_LABEL, ("slot", name)),
+                self._identity_chain_hash(
+                    SOURCE_CHAIN_HASH_LABEL, ("source", source), ()
+                )
+                if source is not None
+                else None,
+                self._identity_chain_hash(NAME_CHAIN_HASH_LABEL, ("slot", name), ()),
                 frozenset((name,))
                 if walk.include_sources and name is not None and source is None
                 else frozenset(),
                 self._identity_node_pipeline_hash,
+                leaf_source=source,
             )
 
         inputs = self._identity_inputs()
-        source_term, name_term = self._identity_terms()
+        source_entry, name_entry = self._identity_entries()
+        if (
+            name_entry is not None
+            and name_entry[0] == "name"
+            and isinstance(name_entry[1], str)
+            and not name_entry[1]
+        ):
+            raise ValueError("A node name cannot be empty.")
+
+        def hash_chain(
+            label: str, entry: _ChainEntry, children: tuple[ContentHash, ...]
+        ) -> ContentHash:
+            if entry is None:
+                return self._identity_chain_hash(label, entry, children)
+            # Extension payloads can be unhashable or compare equal in Python while
+            # encoding differently. The node memo caches the result of this walk.
+            return _hash(label, (entry, list(children)))
+
         upstreams = tuple(walk.visit(stream) for stream in inputs)
-        if len(upstreams) == 1:
-            upstream = upstreams[0]
-            return IdentityChains(
-                self._identity_pipeline_hash,
-                _pool(
-                    self._identity_hash,
-                    SOURCE_CHAIN_HASH_LABEL,
-                    (upstream.sources,),
-                    source_term,
-                )
-                if upstream.sources is not None
-                else None,
-                _pool(
-                    self._identity_hash,
-                    NAME_CHAIN_HASH_LABEL,
-                    (upstream.names,),
-                    name_term,
-                ),
-                upstream.unbound_slots,
-                collapsed_input_symmetry=upstream.collapsed_input_symmetry,
-            )
 
         # Symmetric groups use structural ordering. Occurrences keep repeats.
         group, collapsed = encode_input_symmetry(inputs, self._identity_symmetry)
@@ -500,7 +503,7 @@ class IdentityChainsMixin(ABC):
                 )
             )
         pooled = _pool_group(
-            group, tuple(children), self._identity_hash, source_term, name_term
+            group, tuple(children), hash_chain, source_entry, name_entry
         )
         return IdentityChains(
             self._identity_pipeline_hash,
@@ -513,14 +516,25 @@ class IdentityChainsMixin(ABC):
             or any(upstream.collapsed_input_symmetry for upstream in upstreams),
         )
 
-    def source_chain(self) -> ContentHash | None:
-        """Return the source chain, absent if any contributing slot is unbound."""
+    def source_chain(self) -> ContentHash:
+        """Return the source chain.
+
+        Raises:
+            UnboundSourceError: If any contributing source slot is unbound.
+        """
         with self._identity_lock, _identity_read():
-            return (
-                IdentityWalk(self._identity_hasher, include_sources=True)
-                .visit(self)
-                .sources
+            chains = IdentityWalk(self._identity_hasher, include_sources=True).visit(
+                self
             )
+            if chains.sources is None:
+                names = ", ".join(repr(name) for name in sorted(chains.unbound_slots))
+                detail = (
+                    f"source slots {names} are unbound"
+                    if names
+                    else "an upstream source is unbound"
+                )
+                raise UnboundSourceError(f"Source chain is undefined because {detail}.")
+            return chains.sources
 
     def name_chain(self) -> ContentHash:
         """Return the chain of source-slot names.

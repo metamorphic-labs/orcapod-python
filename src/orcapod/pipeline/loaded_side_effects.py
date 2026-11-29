@@ -16,7 +16,12 @@ from typing import TYPE_CHECKING, Any
 from typing_extensions import override
 
 from orcapod.core.nodes.function_node import run_job_node
-from orcapod.side_effects import SideEffectJobNode, SideEffectNode
+from orcapod.core.provisional_pods import warn_provisional_pod
+from orcapod.side_effects import (
+    SideEffectJobNode,
+    SideEffectNode,
+    SideEffectPod,
+)
 
 if TYPE_CHECKING:
     from orcapod.channels import ReadableChannel, WritableChannel
@@ -29,7 +34,6 @@ if TYPE_CHECKING:
         TagProtocol,
     )
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
-    from orcapod.side_effects import SideEffectPod
     from orcapod.types import ContentHash
 
 
@@ -75,6 +79,7 @@ class SavedSideEffectNode:
         self.orcapod_config: OrcapodConfig = OrcapodConfig.from_node_descriptor(
             descriptor
         )
+        warn_provisional_pod(SideEffectPod.__name__)
 
 
 def cannot_deliver_error(label: str | None) -> RuntimeError:
