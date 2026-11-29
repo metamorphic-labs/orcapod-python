@@ -53,7 +53,10 @@ from orcapod.config import OrcapodConfig
 from orcapod.core.cached_function_pod import CachedFunctionPod
 from orcapod.core.data_function import PYTHON_FUNCTION, declaration_for
 from orcapod.core.result_cache import with_recorded_output_keys
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -3553,7 +3556,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tags_as_data: Maps a tag column of this node to the name of a data
                 column that receives a copy of it. When given, the result is a
                 new root source with its own provenance, which needs a
-                ``source_id``; see ``DerivedSource``.
+                ``source_id``.
+
+                :::caution[Provisional]
+                `tags_as_data` may change or be removed in a later version. Start
+                with a data-tag at the source, or start with data and promote it
+                to a data-tag if needed.
+                :::
             source_id: The source's name. Required with ``tags_as_data``, which
                 has no default (ITL-1313).
 
@@ -3577,6 +3586,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tags_as_data=tags_as_data,
             data_context=self.data_context_key,
             config=self.orcapod_config,
+            _tags_as_data_route="node.as_source()",
         )
 
     # ------------------------------------------------------------------
@@ -4078,7 +4088,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # A fall-through column is the stored tag column in its data role (ITL-1023):
         # the table states which (ITL-1019). In the stream the binding is the shared
         # name, so the marker stays with the stored table.
-        stream = ArrowTableStream(
+        stream = stream_from_derived_table(
             without_tag_kind_marks(joined.drop(drop_cols)),
             tag_columns=self._stored_tag_keys(fetched),
             data_tags=fetched.data_tags,

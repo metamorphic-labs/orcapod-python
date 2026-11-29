@@ -46,7 +46,10 @@ from orcapod.core.operators.static_output_pod import (
     produced_stream,
     rows_on_read,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -474,7 +477,7 @@ class OperatorNodeBase(StreamBase):
         saved = self._saved_zero_row_table()
         if saved is None:
             return None
-        return ArrowTableStream(
+        return stream_from_derived_table(
             saved,
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),
@@ -1316,7 +1319,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
                 pa.array([self.data_context_key] * rows.num_rows, pa.large_string()),
             )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             rows,
             tag_columns=self.keys()[0],
             data_tags=self.declared_data_tags(),
@@ -2217,7 +2220,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return current.as_table(columns=columns, all_info=all_info)
         # Every node, one with an operator or one rebuilt without it, from the one
         # builder of its zero-row table (``_make_empty_table``).
-        empty_stream = ArrowTableStream(
+        empty_stream = stream_from_derived_table(
             self._make_empty_table(),
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),
@@ -2346,7 +2349,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             tags_as_data: Maps a tag column of this node to the name of a data
                 column that receives a copy of it. When given, the result is a
                 new root source with its own provenance, which needs a
-                ``source_id``; see ``DerivedSource``.
+                ``source_id``.
+
+                :::caution[Provisional]
+                `tags_as_data` may change or be removed in a later version. Start
+                with a data-tag at the source, or start with data and promote it
+                to a data-tag if needed.
+                :::
             source_id: The source's name. Required with ``tags_as_data``, which
                 has no default (ITL-1313).
 
@@ -2370,6 +2379,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             tags_as_data=tags_as_data,
             data_context=self.data_context_key,
             config=self.orcapod_config,
+            _tags_as_data_route="node.as_source()",
         )
 
     # ------------------------------------------------------------------
