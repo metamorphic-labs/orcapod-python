@@ -26,6 +26,11 @@ import pyarrow as pa
 
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
+from orcapod.core.identity_chains import (
+    IdentityChainsMixin,
+    reading_identity_chains,
+    require_builtin_operator_identity,
+)
 from orcapod.core.streams.record_batch_input import SOURCE_BATCH_ROWS, InputChannel
 from orcapod.core.streams.view import (
     SCHEMA_NEEDS_POLL_NOTE,
@@ -35,6 +40,7 @@ from orcapod.core.streams.view import (
     preview_html,
 )
 from orcapod.protocols.core_protocols import (
+    ArgumentGroup,
     DataProtocol,
     PodProtocol,
     StreamProtocol,
@@ -42,11 +48,15 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.core_protocols.streams import RecordBatchInput
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Condition, Schema
+from orcapod.types import ColumnConfig, Condition, ContentHash, Schema
 from orcapod.utils import arrow_utils
 
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import TrackerManagerProtocol, TrackerProtocol
+    from orcapod.protocols.hashing_protocols import (
+        IdentityWalkProtocol,
+        SemanticHasherProtocol,
+    )
     from orcapod.types.explanation import Explanation
 
 # TODO: consider using this instead of making copy of dicts
@@ -702,7 +712,7 @@ def _rename_map(
     return {str(old): str(new) for old, new in pairs.items()}
 
 
-class StreamBase(TraceableBase):
+class StreamBase(TraceableBase, IdentityChainsMixin):
     _recording_trackers: tuple[ReferenceType[TrackerProtocol], ...] = ()
 
     def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
@@ -723,6 +733,46 @@ class StreamBase(TraceableBase):
         return any(recording() is tracker for recording in self._recording_trackers)
 
     @property
+    def _identity_hasher(self) -> SemanticHasherProtocol:
+        """Use the stream's structural hasher for the walk."""
+        return self.data_context.semantic_hasher
+
+    def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
+        """Return the stream's upstreams in argument order."""
+        return self.upstreams
+
+    def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
+        """Respect the producer's symmetry, or the input order with no producer."""
+        producer = self.producer
+        return inputs if producer is None else producer.argument_symmetry(inputs)
+
+    def _identity_leaf(
+        self, walk: IdentityWalkProtocol
+    ) -> tuple[str | None, ContentHash | None] | None:
+        """A named source stands for its slot; a raw input has no slot name."""
+        producer = self.producer
+        if producer is not None:
+            from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
+
+            if isinstance(producer, StaticOutputOperatorPod):
+                require_builtin_operator_identity(producer)
+            return None
+        if self._identity_inputs():
+            return None
+        from orcapod.core.sources.base import RootSource
+
+        name = None
+        if isinstance(self, RootSource):
+            try:
+                name = self.source_name
+            except ValueError:
+                # The saved-source fallback already names an anonymous source.
+                if self.source_id != "unknown":
+                    raise
+                name = "unknown"
+        return name, walk.binding_hash(self) if walk.include_sources else None
+
+    @property
     @abstractmethod
     def producer(self) -> PodProtocol | None: ...
 
@@ -731,8 +781,16 @@ class StreamBase(TraceableBase):
     def upstreams(self) -> tuple[StreamProtocol, ...]: ...
 
     def identity_structure(self) -> Any:
-        if self.producer is not None:
-            return (self.producer, self.producer.argument_symmetry(self.upstreams))
+        producer = self.producer
+        if producer is not None:
+            if reading_identity_chains():
+                from orcapod.core.operators.static_output_pod import (
+                    StaticOutputOperatorPod,
+                )
+
+                if isinstance(producer, StaticOutputOperatorPod):
+                    require_builtin_operator_identity(producer)
+            return (producer, producer.argument_symmetry(self.upstreams))
 
         raise NotImplementedError("StreamBase.identity_structure")
 
