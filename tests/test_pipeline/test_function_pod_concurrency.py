@@ -33,6 +33,10 @@ from orcapod.types import (
     PodConfig,
 )
 
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:A function pod with a context argument is provisional:orcapod.errors.ProvisionalHashWarning"
+)
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path

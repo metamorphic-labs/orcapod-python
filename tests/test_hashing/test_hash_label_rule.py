@@ -826,7 +826,6 @@ LABEL_DEFINITIONS = {
     "torch_tensor_v1": "logical_types/torch_type.py",
     "group_v1": "core/operators/group_by.py",
     "batch_v1": "core/operators/batch.py",
-    "slot_name_v1": "core/identity_chains.py",
     "source_chain_v1": "core/identity_chains.py",
     "name_chain_v1": "core/identity_chains.py",
     "content_hash_v1": "core/identity_chains.py",

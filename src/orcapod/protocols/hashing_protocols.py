@@ -17,7 +17,7 @@ class IdentityChains:
     """The three chains of one element.
 
     An unbound slot leaves sources absent. Collapsed symmetry invalidates the
-    combined hashes.
+    combined hashes. A source leaf also holds its binding digest before chain hashing.
     """
 
     pipeline_hash: Callable[[SemanticHasherProtocol], ContentHash]
@@ -26,6 +26,7 @@ class IdentityChains:
     unbound_slots: frozenset[str] = frozenset()
     node_pipeline_hash: Callable[[SemanticHasherProtocol], ContentHash] | None = None
     collapsed_input_symmetry: bool = False
+    leaf_source: ContentHash | None = None
 
 
 class IdentityWalkProtocol(Protocol):
@@ -46,8 +47,8 @@ class IdentityWalkProtocol(Protocol):
 class IdentityChainProtocol(Protocol):
     """Identity accessors shared by streams, nodes and recorded invocations."""
 
-    def source_chain(self) -> ContentHash | None:
-        """Return the source chain, absent if any contributing slot is unbound."""
+    def source_chain(self) -> ContentHash:
+        """Return the source chain or raise if a contributing slot is unbound."""
         ...
 
     def name_chain(self) -> ContentHash:

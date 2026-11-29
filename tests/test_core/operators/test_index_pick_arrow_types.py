@@ -43,6 +43,7 @@ from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import ArrowTableSource, DictSource
 from orcapod.core.streams import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import InputValidationError
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
@@ -325,7 +326,7 @@ def test_empty_result_keeps_arrow_types(
 ) -> None:
     """When every row misses, the empty result still carries the input's types."""
     source = case.make_source(False)
-    result = case.make_op(out=out)(source).as_table()
+    result = case.make_op(out=out, fail_on_miss=False)(source).as_table()
     assert result.num_rows == 0
     assert _types(result)[column] == _input_types(source)[column]
 
@@ -337,7 +338,7 @@ def test_empty_result_extracted_type_and_prediction(
 ) -> None:
     """The empty result has the derived extracted type and matches ``output_schema()``."""
     source = case.make_source(False)
-    op = case.make_op(out=out)
+    op = case.make_op(out=out, fail_on_miss=False)
     op.validate_inputs(source)
     predicted = op.output_schema(source)
     materialized = op.unary_static_process(source)
@@ -354,7 +355,7 @@ def test_empty_and_non_empty_results_share_schema(
 ) -> None:
     """An all-skipped result has the same tag and data Arrow types as a non-empty one."""
     hit = case.make_op(out=out)(case.make_source(True)).as_table()
-    miss = case.make_op(out=out)(case.make_source(False)).as_table()
+    miss = case.make_op(out=out, fail_on_miss=False)(case.make_source(False)).as_table()
     assert _types(miss) == _types(hit)
     assert miss.column_names == hit.column_names
 
@@ -362,9 +363,15 @@ def test_empty_and_non_empty_results_share_schema(
 @OP
 @OUT
 def test_fail_on_miss_raises(case: OpCase, out: str | None) -> None:
-    """``fail_on_miss=True`` raises instead of producing an empty result."""
-    with pytest.raises(RuntimeError, match="fail_on_miss=True"):
-        _ = case.make_op(out=out, fail_on_miss=True)(case.make_source(False)).as_table()
+    """Explicitly raising has the default identity and reports the source column."""
+    op = case.make_op(out=out, fail_on_miss=True)
+    assert op.identity_structure() == case.make_op(out=out).identity_structure()
+    assert (
+        op.identity_structure()
+        != case.make_op(out=out, fail_on_miss=False).identity_structure()
+    )
+    with pytest.raises(InputValidationError, match=f"column {case.target!r}"):
+        _ = op(case.make_source(False)).as_table()
 
 
 # ── extracted nullability: stable per column, equal to the prediction ──────
@@ -467,7 +474,7 @@ def test_extracted_column_nullability_matches_prediction(
     source = case.make_source(True)
     assert type(None) not in typing.get_args(op.output_schema(source)[1][target])
     hit = op(source).as_table()
-    miss = case.make_op(out=out)(case.make_source(False)).as_table()
+    miss = case.make_op(out=out, fail_on_miss=False)(case.make_source(False)).as_table()
     assert not hit.schema.field(target).nullable
     assert not miss.schema.field(target).nullable
     for _, data in op(source).iter_data():
