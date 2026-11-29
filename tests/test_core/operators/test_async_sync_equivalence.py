@@ -35,7 +35,7 @@ from orcapod.contexts import (
 )
 from orcapod.core.cached_function_pod import CachedFunctionPod
 from orcapod.core.data_function import PythonDataFunction
-from orcapod.core.datagrams import Tag
+from orcapod.core.datagrams import Data, Tag
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes import OperatorJobNode
 from orcapod.core.operators import (
@@ -68,7 +68,6 @@ from orcapod.core.record_batch_channels import OutputChannel
 from orcapod.core.row_ids import ENTRY_ID_COL, entry_id
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.streams import ArrowTableStream
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
@@ -1095,10 +1094,9 @@ def test_tied_join_table_keeps_declared_identifier_fields(
     reverse_columns: bool,
     metadata: str,
 ) -> None:
-    """Keep the same declared identifier fields on every matched row."""
-    seed = "a" * 64
-    source_id = f"_tag_source_id::{seed}"
-    record_id = f"_tag_record_id::{seed}"
+    """Keep table identifier flags and infer tied identifiers when reading rows."""
+    source_id = "_tag_source_id::seed"
+    record_id = "_tag_record_id::seed"
     schema = pa.schema(
         [
             pa.field("k", pa.int64(), False),
@@ -1166,9 +1164,13 @@ def test_tied_join_table_keeps_declared_identifier_fields(
             for tag, data in rows:
                 tag_table = tag.as_table(columns=columns)
                 for field in tag_table.schema:
-                    assert field.equals(
-                        table.schema.field(field.name), check_metadata=True
-                    )
+                    if field.name.startswith(record_id):
+                        assert field.nullable == (tag_table[field.name].null_count > 0)
+                        assert field.metadata is None
+                    else:
+                        assert field.equals(
+                            table.schema.field(field.name), check_metadata=True
+                        )
                 data_table = data.as_table()
                 assert data_table.schema.equals(
                     table.select(data_table.column_names).schema, check_metadata=True
@@ -1276,8 +1278,9 @@ def _tied_join_outputs(
     # The kernel returns Arrow batches. Use Join's row reader to calculate the
     # entry IDs corresponding to those tables, and check the emitted fields as-is.
     tag_schema, data_schema = join.output_schema(*inputs)
-    stream = stream_from_derived_table(
+    stream = join._join_result_stream(  # pyright: ignore[reportPrivateUsage]  # match the Join stream row reader
         table,
+        inputs,
         tag_columns=tuple(tag_schema),
         data_tags=tuple(tag_schema.keys() & data_schema.keys()),
     )
@@ -1417,67 +1420,66 @@ def test_non_tied_join_keeps_aggregated_custom_tag_name(
             )
 
 
-@pytest.mark.parametrize(("custom_names", "same_source"), CUSTOM_ID_TAG_CASES)
-@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
-@pytest.mark.parametrize("reverse", [False, True])
-def test_tied_join_orders_custom_id_tags_after_provenance(
-    custom_names: tuple[str, ...], same_source: bool, mode: str, reverse: bool
-) -> None:
-    """All routes keep custom values with the IDs that determine their position."""
-    inputs, expected = tied_join_custom_id_sources(
-        custom_names, same_source=same_source
-    )
-    join = Join()
-    sync_table, sync_rows = _tied_join_outputs("sync", join, inputs)
-    table, rows = _tied_join_outputs(mode, join, inputs[::-1] if reverse else inputs)
-    assert table.sort_by("k").to_pylist() == expected
-    assert table.schema.equals(sync_table.schema, check_metadata=True)
-    assert_equivalent(sync_rows, rows)
-    assert_same_provenance(sync_rows, rows)
-    hasher = get_default_context().arrow_hasher
-    assert sorted(entry_id(hasher, tag, data).to_hex() for tag, data in rows) == sorted(
-        entry_id(hasher, tag, data).to_hex() for tag, data in sync_rows
-    )
-
-
-@pytest.mark.parametrize(("custom_names", "same_source"), CUSTOM_ID_TAG_CASES)
 @pytest.mark.parametrize("projection", TIED_JOIN_PROJECTIONS)
-@pytest.mark.parametrize("project_both", [False, True])
-def test_projected_join_entries_agree_across_modes(
-    custom_names: tuple[str, ...],
-    same_source: bool,
-    projection: str,
-    project_both: bool,
+@pytest.mark.parametrize("reverse", [False, True])
+def test_projected_tied_provenance_bundles_agree(
+    projection: str, reverse: bool
 ) -> None:
-    """The same operands keep their provenance, declarations and IDs in all modes."""
+    """Select, drop and map preserve a generated pair on all three paths."""
     inputs, expected = tied_join_custom_id_sources(
-        custom_names,
-        same_source=same_source,
-        projection=projection,
-        project_both=project_both,
+        (), same_source=False, projection=projection
     )
     join = Join()
-    _, baseline_rows = _tied_join_outputs("sync", join, inputs)
+    order = inputs[::-1] if reverse else inputs
+    table, baseline = _tied_join_outputs("sync", join, order)
+    assert table.select(list(expected[0])).sort_by("k").to_pylist() == expected
+    for mode in ("rows", "batches"):
+        actual, rows = _tied_join_outputs(mode, join, order, projected=True)
+        assert actual.sort_by("k").equals(table.sort_by("k"), check_metadata=True)
+        assert_equivalent(baseline, rows)
+        assert_same_provenance(baseline, rows)
+        hasher = get_default_arrow_hasher()
+        assert {entry_id(hasher, tag, data) for tag, data in rows} == {
+            entry_id(hasher, tag, data) for tag, data in baseline
+        }
+
+
+def _custom_tag_tie_snapshot(mode: str) -> str:
+    """Fingerprint the historical positions, field declarations and entry IDs."""
     hasher = get_default_arrow_hasher()
-    expected_ids = sorted(
-        entry_id(hasher, tag, data).to_hex() for tag, data in baseline_rows
-    )
-    for order in itertools.permutations(inputs):
-        for mode in ("sync", "rows", "batches"):
-            table, rows = _tied_join_outputs(mode, join, order, projected=True)
-            assert table.select(list(expected[0])).sort_by("k").to_pylist() == expected
-            for (tag, data), (sync_tag, sync_data) in _paired(baseline_rows, rows):
-                columns = {"system_tags": True, "source": True}
-                for item, reference in ((tag, sync_tag), (data, sync_data)):
-                    actual = item.as_table(columns=columns)
-                    wanted = reference.as_table(columns=columns)
-                    assert actual.select(sorted(actual.column_names)).equals(
-                        wanted.select(sorted(wanted.column_names)), check_metadata=True
+    digest = sha256()
+    for names, same_source in CUSTOM_ID_TAG_CASES:
+        for projection in (None, *TIED_JOIN_PROJECTIONS):
+            for project_both in (True,) if projection is None else (True, False):
+                inputs, _ = tied_join_custom_id_sources(
+                    names,
+                    same_source=same_source,
+                    projection=projection,
+                    project_both=project_both,
+                )
+                for order in (inputs, inputs[::-1]):
+                    table, rows = _tied_join_outputs(
+                        mode, Join(), order, projected=True
                     )
-            assert (
-                sorted(entry_id(hasher, tag, data).to_hex() for tag, data in rows)
-                == expected_ids
-            )
+                    digest.update(_ipc_bytes(table.sort_by("k")))
+                    for tag, data in sorted(
+                        rows, key=lambda row: cast(int, row[0].as_dict()["k"])
+                    ):
+                        digest.update(entry_id(hasher, tag, data).to_prefixed_digest())
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("sync", "60149105c8bab17b2802884eb941dda8258d94676304fc83d814a05650651779"),
+        ("rows", "050a5e7ec8b0b8c0185c953df087a13852bc2b60f07add2d0176ca37f344ea93"),
+        ("batches", "60149105c8bab17b2802884eb941dda8258d94676304fc83d814a05650651779"),
+    ],
+)
+def test_tied_custom_id_tags_keep_main_behavior(mode: str, expected: str) -> None:
+    """Pin current main's handling of custom tags across projections and orders."""
+    assert _custom_tag_tie_snapshot(mode) == expected
 
 
 def _symmetric_tie_snapshot(arity: int, mode: str) -> tuple[str, ...]:
@@ -1544,50 +1546,8 @@ def test_standalone_tied_join_keeps_custom_tags_with_ids(arity: int) -> None:
             expected[f"{name}::{suffix}:{position}"] = value
 
     for order in itertools.permutations(inputs):
-        for mode in ("sync", "rows", "batches"):
-            table, [(tag, _)] = _tied_join_outputs(mode, Join(), order)
-            assert tag.system_tags() == expected
-            assert {name: table[name][0].as_py() for name in expected} == expected
-
-
-@pytest.mark.parametrize("arity", [2, 3, 4])
-def test_sparse_tied_join_bundles_agree_in_all_modes(arity: int) -> None:
-    """A missing revision moves with its source and record IDs."""
-    inputs = _tied_join_inputs(arity, distinct_revisions=True)
-    columns = {"system_tags": True}
-    table = inputs[-1].as_table(columns=columns).drop(["_tag_rev"])
-    inputs[-1] = ArrowTableStream(table, tag_columns=["k"], data_tags=["k"])
-    digest = inputs[0].pipeline_hash().to_hex()
-    join = Join()
-    expected_table, expected_rows = _tied_join_outputs("sync", join, inputs)
-    hasher = get_default_arrow_hasher()
-    [(expected_tag, expected_data)] = expected_rows
-    expected_id = entry_id(hasher, expected_tag, expected_data)
-    bundles = []
-    for operand in inputs:
-        [values] = operand.as_table(columns=columns).to_pylist()
-        bundles.append(
-            (values["_tag_source_id"], values["_tag_record_id"], values.get("_tag_rev"))
-        )
-    for order in itertools.permutations(inputs):
-        prediction, _ = join.output_schema(*order, columns=columns)
-        for mode in ("sync", "rows", "batches"):
-            actual, [(tag, data)] = _tied_join_outputs(mode, join, order)
-            assert actual.equals(expected_table, check_metadata=True)
-            assert entry_id(hasher, tag, data) == expected_id
-            assert data.source_info_table().equals(
-                expected_data.source_info_table(), check_metadata=True
-            )
-            for position, (source_id, record_id, revision) in enumerate(
-                sorted(bundles)
-            ):
-                suffix = f"::{digest}:{position}"
-                assert actual[f"_tag_source_id{suffix}"][0].as_py() == source_id
-                assert actual[f"_tag_record_id{suffix}"][0].as_py() == record_id
-                name = f"_tag_rev{suffix}"
-                assert actual[name][0].as_py() == revision
-                assert actual.schema.field(name).nullable
-                assert prediction[name] == (str | None)
+        [(tag, _)] = async_rows(Join(), *order)
+        assert tag.system_tags() == expected
 
 
 def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
@@ -1656,37 +1616,6 @@ def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
     return inputs
 
 
-@pytest.mark.parametrize("arity", [2, 3, 4])
-def test_required_source_system_tags_follow_their_tied_inputs(arity: int) -> None:
-    """A required source revision stays with its IDs and fields in all modes."""
-    inputs = _tied_declaration_inputs(arity, "source")
-    columns = {"system_tags": True}
-    join = Join()
-    expected, _ = _tied_join_outputs("sync", join, inputs)
-    bundles = []
-    for operand in inputs:
-        [(tag, _)] = operand.iter_data()
-        bundles.append(tag.system_tags())
-    source_col = next(name for name in bundles[0] if name.startswith("_tag_source_id"))
-    digest = inputs[0].pipeline_hash().to_hex()
-    hasher = get_default_arrow_hasher()
-    for order in itertools.permutations(inputs):
-        ids = set()
-        for mode in ("sync", "rows", "batches"):
-            table, [(tag, data)] = _tied_join_outputs(mode, join, order)
-            assert table.equals(expected, check_metadata=True)
-            ids.add(entry_id(hasher, tag, data))
-            for position, bundle in enumerate(
-                sorted(bundles, key=lambda values: str(values[source_col]))
-            ):
-                for name, value in bundle.items():
-                    joined = f"{name}::{digest}:{position}"
-                    assert table[joined][0].as_py() == value
-                    assert not table.schema.field(joined).nullable
-        assert len(ids) == 1
-    assert join.output_schema(*inputs, columns=columns)[0]["k"] is int
-
-
 def _ipc_bytes(table: pa.Table) -> bytes:
     """Serialize a table with rebuilt buffers for a stable snapshot."""
     output = pa.BufferOutputStream()
@@ -1709,20 +1638,38 @@ def _tied_declaration_snapshot(arity: int, variant: str, mode: str) -> str:
     return snapshot.hexdigest()
 
 
-# Each arity has one fingerprint for the table, row and record-batch paths.
+# Captured from origin/main at 37f78431. Normalize IPC array buffers before
+# hashing so representation details such as buffer padding cannot affect this.
 @pytest.mark.parametrize(
-    ("arity", "expected"),
+    ("arity", "mode", "expected"),
     [
-        (2, "acbe06d3e9e002a89b9894ae036e43d1f76796c29a42950c88537f159f6dacfd"),
-        (3, "cba9879b87c23713f6871f931632384d46e5a6ff62e97668d82b2a1a7bc1291a"),
-        (4, "3fc3a769415cf08b007f1d05bfd1606a07ceb126a80ab47d2555f84821a9a4e8"),
+        (2, "sync", "280a42832ee7f60b55ad196d02b9cfaf1e2c85d7d0503db828ab303ebb1320c0"),
+        (2, "rows", "9314587b25beec1a7584b1d1591aba5897a4f0d31e6a281582160153931764a2"),
+        (
+            2,
+            "batches",
+            "26d1cbeaa025d775dedb3f0d961c40d15cd958c7684d9c616d1ceced779545dd",
+        ),
+        (3, "sync", "cd68e71f26e095b30152cf7957d282c6aa5d136e0975098c327566e75e83f87b"),
+        (3, "rows", "f0845a9b6838c6fe841f070cdf2c488395132e8da736e5356c73e7fa64997ee2"),
+        (
+            3,
+            "batches",
+            "033fe0d17906706f270dac8d17123d4f97e88b661fe7c2c0f692e3fdd087e0b8",
+        ),
+        (4, "sync", "fb5f218d39d728d6f2f5d30baa0858ae72964208b0a66c99d6886d94ba90b5ae"),
+        (4, "rows", "a5c00b4f0b7b1e63c687bb0f08cf4a6adfddf652aebf5534773b0f1dc5869454"),
+        (
+            4,
+            "batches",
+            "2e1e2be35f60e429a95c62526db88cdee44912e1d65fe5b1afd825d4132e5c56",
+        ),
     ],
 )
-@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
-def test_tied_join_declarations_and_entry_ids_agree(
+def test_tied_join_declarations_and_entry_ids_match_main(
     arity: int, mode: str, expected: str
 ) -> None:
-    """Pin one set of table declarations and entry IDs across all modes."""
+    """Pin main's per-mode table and row declarations and entry IDs."""
     fingerprints = [
         _tied_declaration_snapshot(arity, variant, mode)
         for variant in ("nullable", "extension", "owner", "distinct", "source")
@@ -1732,7 +1679,7 @@ def test_tied_join_declarations_and_entry_ids_agree(
 
 @pytest.mark.parametrize("variant", ["nullable", "extension", "owner"])
 @pytest.mark.parametrize("mode", ["run", "sync", "async"])
-def test_tied_join_direct_log_keeps_declared_entry_ids(variant: str, mode: str) -> None:
+def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
     """Pin the stored system-tag fields and entry IDs of all direct LOG routes."""
     operands = _tied_declaration_inputs(2, variant)
     store = InMemoryArrowDatabase()
@@ -1763,18 +1710,10 @@ def test_tied_join_direct_log_keeps_declared_entry_ids(variant: str, mode: str) 
     columns = {"system_tags": True}
     hasher = get_default_arrow_hasher()
     ids = [entry_id(hasher, tag, data) for tag, data in rows]
-    expected = (
-        [
-            "arrow_v1:0000022986d62fd23020b7d41388ea51ebe52035a18fb91260c183f79c7ba66c62a03f",
-            "arrow_v1:00000278c4d1b74aac3765f19cbbd332b3d7e73ef6e44430f9ff292d19af056a02fc7c",
-        ]
-        if variant == "nullable"
-        else [
-            "arrow_v1:00000237bf6d56a4fbd90a304813372028248268b9561e94a279986a92d83506c6b1d6",
-            "arrow_v1:0000023c89fc6badf559f658c77af9ee84b5a1d3644995eb9a6c24d0b9e0193e958ce1",
-        ]
-    )
-    assert sorted(digest.to_string() for digest in ids) == expected
+    assert sorted(digest.to_string() for digest in ids) == [
+        "arrow_v1:00000237bf6d56a4fbd90a304813372028248268b9561e94a279986a92d83506c6b1d6",
+        "arrow_v1:0000023c89fc6badf559f658c77af9ee84b5a1d3644995eb9a6c24d0b9e0193e958ce1",
+    ]
     store.flush()
     (path,) = store.list_table_paths()
     stored = store.get_all_records(path, record_id_column="_record_hash")
@@ -1792,8 +1731,10 @@ def test_tied_join_direct_log_keeps_declared_entry_ids(variant: str, mode: str) 
 
 @pytest.mark.parametrize("arity", [2, 3, 4])
 @pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
-def test_tied_join_with_asymmetric_empty_input(arity: int, mode: str) -> None:
-    """Declare optional record IDs at every tied position, even with zero rows."""
+def test_tied_join_with_asymmetric_empty_input_matches_main(
+    arity: int, mode: str
+) -> None:
+    """Keep the zero-row layout when a tied input omits its identifier pair."""
     inputs = _tied_join_inputs(arity)
     columns = {"system_tags": True}
     empty_table = (
@@ -1806,9 +1747,8 @@ def test_tied_join_with_asymmetric_empty_input(arity: int, mode: str) -> None:
     for order in itertools.permutations(inputs):
         join = Join()
         tags, _ = join.output_schema(*order, columns=columns)
-        ids = [name for name in tags if name.startswith("_tag_record_id")]
-        assert len(ids) == arity
-        assert all(tags[name] == (str | None) for name in ids)
+        for prefix in ("_tag_source_id", "_tag_record_id"):
+            assert sum(name.startswith(prefix) for name in tags) == arity - 1
         table, rows = _tied_join_outputs(mode, join, order)
         assert not rows and not table.num_rows
         if mode != "rows":
@@ -3612,3 +3552,239 @@ def test_tied_join_diamond_keeps_branch_provenance(
         "arrow_v1:0000028a9b6e40369d0350a8b84ec071cd267d2ea581c8055bfa1e0ed55bc914af175d",
         "arrow_v1:000002b6ad095086966d207ea3cef12b1a3cf55f699ab2ad59a19a5d3f2c2bf8bd3019",
     ]
+
+
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("project", "expected_ids"),
+    [
+        (
+            False,
+            (
+                "arrow_v1:0000020a47eacf58a7a37caf8874c190dfe2980dfb0c9b7d7a42b2ce4802b2319126a9",
+                "arrow_v1:0000024e180f9f35b1de2e02b372f336fc7ca7eec6414d96c261189e6765c4fdd7b0c0",
+            ),
+        ),
+        (
+            True,
+            (
+                "arrow_v1:00000237297c60cf4150825547b98bb04296edd83dde80f50e459c1dc3f333b2c6727d",
+                "arrow_v1:000002286a03bed0181fd1dafb9490f9f80b9b0d6702944a5b3560cab8c6079adb6d4c",
+            ),
+        ),
+    ],
+)
+def test_tied_source_with_one_custom_tag_keeps_main_positions(
+    mode: str, reverse: bool, project: bool, expected_ids: tuple[str, str]
+) -> None:
+    """A sole custom tag keeps its input position, including through projection."""
+    base = pa.Table.from_arrays(
+        [pa.array([1, 2]), pa.array([3, 4])],
+        schema=pa.schema(
+            [pa.field("k", pa.int64(), False), pa.field("l", pa.int64(), False)]
+        ),
+    )
+    with_revision = base.append_column(
+        pa.field("revision", pa.large_string(), False),
+        pa.array(["the revision"] * 2, type=pa.large_string()),
+    )
+    z = ArrowTableSource(
+        with_revision,
+        tag_columns=["k", "l"],
+        system_tag_columns=["revision"],
+        source_id="z",
+    )
+    az = ArrowTableSource(base, tag_columns=["k", "l"], source_id="az")
+    operands: list[StreamProtocol] = [
+        operand.select_data_columns(["k", "l"]) if project else operand
+        for operand in (z, az)
+    ]
+    assert operands[0].pipeline_hash() == operands[1].pipeline_hash()
+    digest = operands[0].pipeline_hash().to_hex()
+    actual, rows = _tied_join_outputs(
+        mode, Join(), operands[::-1] if reverse else operands, projected=project
+    )
+    assert [
+        name for name in actual.column_names if name.startswith("_tag_revision")
+    ] == [f"_tag_revision::{digest}:{int(reverse)}"]
+    tag, data = next(row for row in rows if row[0]["k"] == 1)
+    assert (
+        entry_id(get_default_arrow_hasher(), tag, data).to_string()
+        == expected_ids[reverse]
+    )
+
+
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("suffix", ["", "::alias", "::" + "a" * 64])
+def test_tied_raw_ids_with_quotes_keep_main_lexical_order(
+    mode: str, reverse: bool, suffix: str
+) -> None:
+    """Bare and raw qualified IDs sort lexically even when repr uses different quotes."""
+    source_name, record_name = "_tag_source_id" + suffix, "_tag_record_id" + suffix
+    inputs = []
+    for source in ("a", "a'"):
+        table = pa.Table.from_arrays(
+            [
+                pa.array([1, 2]),
+                pa.array([3, 4]),
+                pa.array([source] * 2, pa.large_string()),
+                pa.array(["r1", "r2"], pa.large_string()),
+            ],
+            schema=pa.schema(
+                [
+                    pa.field("k", pa.int64(), False),
+                    pa.field("l", pa.int64(), False),
+                    pa.field(source_name, pa.large_string(), False),
+                    pa.field(record_name, pa.large_string(), False),
+                ]
+            ),
+        )
+        inputs.append(
+            ArrowTableStream(table, tag_columns=["k", "l"], data_tags=["k", "l"])
+        )
+    assert inputs[0].pipeline_hash() == inputs[1].pipeline_hash()
+    digest = inputs[0].pipeline_hash().to_hex()
+    table, rows = _tied_join_outputs(mode, Join(), inputs[::-1] if reverse else inputs)
+    assert table[f"{source_name}::{digest}:0"].to_pylist() == ["a"] * 2
+    assert table[f"{source_name}::{digest}:1"].to_pylist() == ["a'"] * 2
+    if not suffix:
+        tag, data = next(row for row in rows if row[0]["k"] == 2)
+        assert entry_id(get_default_arrow_hasher(), tag, data).to_string() == (
+            "arrow_v1:000002645ec44505dfa9f3f944e50db4db74d0b91a155fc4af600995d44c414ac3b414"
+        )
+
+
+@pytest.mark.parametrize("operator", ["group", "batch"])
+@pytest.mark.parametrize("value", [None, "r"])
+@pytest.mark.parametrize("suffix", ["abcd:0", "ordinary"])
+def test_aggregate_channel_validates_custom_system_tag(
+    operator: str, value: str | None, suffix: str
+) -> None:
+    """Keep main's validation for public datagrams passed through row channels."""
+
+    async def run() -> list[Row]:
+        name = f"_tag_revision::{suffix}"
+        tag = Tag(
+            pa.Table.from_arrays(
+                [pa.array([1]), pa.array([value], pa.large_string())],
+                schema=pa.schema(
+                    [
+                        pa.field("k", pa.int64(), False),
+                        pa.field(name, pa.large_string()),
+                    ]
+                ),
+            )
+        )
+        incoming: Channel[Row] = Channel(buffer_size=2)
+        outgoing: Channel[Row] = Channel(buffer_size=2)
+        await incoming.writer.send((tag, Data({"x": 7})))
+        await incoming.writer.close()
+        aggregation = GroupBy(by=["k"]) if operator == "group" else Batch(batch_size=1)
+        digest = ArrowTableStream(
+            pa.table({"k": [1], "x": [7]}), tag_columns=["k"]
+        ).pipeline_hash()
+        await aggregation.async_execute(
+            [incoming.reader],
+            outgoing.writer,
+            input_pipeline_hashes=[digest],
+        )
+        return await outgoing.reader.collect()
+
+    if value is None:
+        with pytest.raises(InputValidationError) as error:
+            asyncio.run(run())
+        assert (
+            str(error.value)
+            == f"System-tag column '_tag_revision::{suffix}' contains null values."
+        )
+    else:
+        [(tag, data)] = asyncio.run(run())
+        folded = tag.system_tags()
+        assert len(folded) == 1
+        assert next(iter(folded)).startswith(f"_tag_revision::{suffix}::")
+        assert isinstance(next(iter(folded.values())), str)
+        assert data["x"] == [7]
+
+
+@pytest.mark.parametrize("aggregate", ["none", "group", "batch"])
+def test_three_tied_join_bundles_keep_nested_and_folded_ids(aggregate: str) -> None:
+    """Sort the three intact branches even when two are joined before the third."""
+    from tests.test_hashing.golden.cases import tied_join_sources
+
+    shared, a, b, c, z = tied_join_sources()
+    branches: list[StreamProtocol] = [
+        Join()(shared, a, z),
+        Join()(shared, b, c),
+        Join()(shared, a, c),
+    ]
+    inputs: list[StreamProtocol] = branches
+    if aggregate == "group":
+        inputs = [GroupBy(by=["k", "l"])(stream) for stream in branches]
+    elif aggregate == "batch":
+        inputs = [Batch(batch_size=1)(stream) for stream in branches]
+    columns = {"system_tags": True}
+    digest = inputs[0].pipeline_hash().to_hex()
+    assert all(stream.pipeline_hash().to_hex() == digest for stream in inputs)
+
+    def sorted_rows(table: pa.Table) -> list[dict[str, Any]]:
+        """Sort scalar and list-valued keys for the test's comparable rows."""
+        return sorted(table.to_pylist(), key=lambda row: row["k"])
+
+    tables = [stream.as_table(columns=columns) for stream in inputs]
+    pairs = [
+        (name, name.replace("_tag_source_id", "_tag_record_id", 1))
+        for name in sorted(tables[0].column_names)
+        if name.startswith("_tag_source_id")
+    ]
+    provenance = [name for pair in pairs for name in pair]
+    input_rows = [
+        [tuple(row[name] for name in provenance) for row in sorted_rows(table)]
+        for table in tables
+    ]
+    output_names = [
+        f"{name}::{digest}:{position}"
+        for position in range(len(inputs))
+        for name in provenance
+    ]
+    expected = [
+        dict(zip(output_names, itertools.chain.from_iterable(sorted(row)), strict=True))
+        for row in zip(*input_rows, strict=True)
+    ]
+    hasher = get_default_arrow_hasher()
+    _, reference = _tied_join_outputs("sync", Join(), inputs)
+    expected_ids = {entry_id(hasher, tag, data) for tag, data in reference}
+    for order in itertools.permutations(inputs):
+        for mode in ("sync", "rows", "batches"):
+            table, rows = _tied_join_outputs(mode, Join(), order, projected=True)
+            assert [
+                {name: row[name] for name in output_names} for row in sorted_rows(table)
+            ] == expected
+            assert {entry_id(hasher, tag, data) for tag, data in rows} == expected_ids
+
+
+def test_tied_join_row_channel_refuses_incompatible_custom_types() -> None:
+    """A shared custom tag with incompatible Arrow types is refused before matching."""
+
+    async def run() -> None:
+        incoming: list[Channel[Row]] = [Channel(buffer_size=2), Channel(buffer_size=2)]
+        outgoing: Channel[Row] = Channel(buffer_size=2)
+        for k, value, channel in zip((1, 2), ("r", 7), incoming, strict=True):
+            tag = Tag(pa.table({"k": [k], "l": [k], "_tag_revision": [value]}))
+            await channel.writer.send((tag, Data({"x": 7})))
+            await channel.writer.close()
+        digest = ArrowTableStream(
+            pa.table({"k": [1], "l": [1], "x": [7]}), tag_columns=["k", "l"]
+        ).pipeline_hash()
+        await Join().async_execute(
+            [channel.reader for channel in incoming],
+            outgoing.writer,
+            input_pipeline_hashes=[digest, digest],
+        )
+
+    with pytest.raises(
+        InputValidationError,
+        match=r"_tag_revision.*incompatible Arrow types.*int64.*large_string",
+    ):
+        asyncio.run(run())

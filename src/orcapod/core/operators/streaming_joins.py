@@ -95,6 +95,7 @@ from orcapod.core.operators.join import (
     _with_common_key,  # pyright: ignore[reportPrivateUsage]  # Join's one rule
     null_token_list_error,
     repeated_system_tag_suffixes,
+    sort_join_system_tag_values,
 )
 from orcapod.core.operators.base import require_shared_arrow_type
 from orcapod.core.operators.merge_join import (
@@ -687,6 +688,7 @@ class StreamingJoin(StreamingJoinKernel):
     """
 
     def __init__(self, operator: Join, inputs: Sequence[StreamProtocol]) -> None:
+        operator.validate_tied_system_tag_types(inputs)
         hashes = [stream.pipeline_hash() for stream in inputs]
         self._suffixes = operator._compute_system_tag_suffixes(hashes)  # pyright: ignore[reportPrivateUsage]  # Join's naming rule
         repeated = repeated_system_tag_suffixes(self._suffixes)
@@ -767,7 +769,7 @@ class StreamingJoin(StreamingJoinKernel):
                 return table
             for name in sorted(self._merged_source):
                 table = Join._fold_source_column(table, name)  # pyright: ignore[reportPrivateUsage]  # Join's one rule
-            return arrow_utils.sort_system_tag_values(table, self._suffixes)
+            return sort_join_system_tag_values(table, self._suffixes)
 
         return finish
 

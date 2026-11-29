@@ -943,7 +943,6 @@ class SourceStreamBuilder:
             tag_columns=tag_columns,
             system_tag_columns=system_tag_columns,
             data_tags=data_tags,
-            allow_sparse_join_tags=False,
         )
 
 

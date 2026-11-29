@@ -1651,7 +1651,6 @@ class _RowsOfStream(ArrowTableStream):
             upstreams=upstreams,
             data_context=data_context,
             _system_tags_are_derived=True,
-            _allow_sparse_join_tags=True,
         )
         self._input_pipeline_hash: ContentHash = pipeline_hash
 

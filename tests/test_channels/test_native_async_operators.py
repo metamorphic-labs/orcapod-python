@@ -2343,6 +2343,48 @@ class TestJoinSystemTagEquivalence:
         assert sync_sys == async_sys
 
 
+class TestSortMergedSystemTags:
+    """Unit tests for Join._sort_merged_system_tags."""
+
+    def test_sorts_same_provenance_path_by_value(self):
+        """System tag values at different positions within the same provenance
+        path should be sorted by (source_id, record_id) tuple."""
+        merged_sys = {
+            # Provenance path "abc123", position 0 — higher values
+            "_tag_source_id::abc123:0": "z_source",
+            "_tag_record_id::abc123:0": "z_record",
+            # Provenance path "abc123", position 1 — lower values
+            "_tag_source_id::abc123:1": "a_source",
+            "_tag_record_id::abc123:1": "a_record",
+        }
+        result = Join._sort_merged_system_tags(merged_sys)
+
+        # After sorting, position 0 should have the smaller values
+        assert result["_tag_source_id::abc123:0"] == "a_source"
+        assert result["_tag_record_id::abc123:0"] == "a_record"
+        assert result["_tag_source_id::abc123:1"] == "z_source"
+        assert result["_tag_record_id::abc123:1"] == "z_record"
+
+    def test_single_position_unchanged(self):
+        """Groups with only one position should not be modified."""
+        merged_sys = {
+            "_tag_source_id::abc123:0": "only_source",
+            "_tag_record_id::abc123:0": "only_record",
+        }
+        result = Join._sort_merged_system_tags(merged_sys)
+        assert result == merged_sys
+
+    def test_non_system_tag_keys_ignored(self):
+        """Non-system-tag keys should pass through unchanged."""
+        merged_sys = {
+            "regular_key": "value",
+            "_tag_source_id::abc123:0": "src0",
+            "_tag_record_id::abc123:0": "rec0",
+        }
+        result = Join._sort_merged_system_tags(merged_sys)
+        assert result["regular_key"] == "value"
+
+
 class TestSemiJoinSystemTagEquivalence:
     """Verify SemiJoin system-tag handling matches between sync and async."""
 

@@ -460,7 +460,7 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |
 | in-memory topological sort of compiled and restored nodes, using the pipeline hash to order ready invocations | `pipeline/base.py:AbstractPipelineBase._ordered_node_map.<locals>.order_key` |
-| canonical input order by pipeline digest | `types/argument_groups.py:pipeline_order.<locals>.<lambda>` |
+| canonical input order by pipeline digest and shared type validation in tied positions | `types/argument_groups.py:pipeline_order.<locals>.<lambda>`, `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>`, `core/operators/join.py:Join.validate_tied_system_tag_types` |
 | canonical input order for source and name chains (pipeline inputs' canonical JSON, then each chain's labelled hash within a tie) | `core/identity_chains.py:_pool_group` |
 | in-memory identity and repr | `core/base.py:ContentIdentifiableBase.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__eq__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__repr__` |
 | comparing a stored hash with the computed one; comparing two schema hashes (bind, a stored read, a polled batch); error text | `core/nodes/source_node.py:SourceNodeBase._arrow_type_issue`, `core/sources/derived_source.py:DerivedSource._require_origin_types`, `core/sources/polling_source.py:PollingSource._require_declared_types`, `core/nodes/operator_node.py:OperatorJobNode._read_run_records`, `core/sources/source_proxy.py:SourceProxy.bind`, `core/data_function_proxy.py:DataFunctionProxy.bind`, `pipeline/job.py:PipelineJob.bind`, `errors.py:EphemeralResultMissingError.__init__` |
@@ -750,13 +750,12 @@ order, keeping every occurrence (ITL-1590). It retains the existing tagged repre
 of the sorted items. The source and name chains each sort their own values inside a
 structural tie.
 
-Each joined row assigns a tied group's positions by sorting complete system-tag bundles
-by source and record IDs. Other system tags break ID ties in field-name order. An input's
-tags move together, including tags that carry inner provenance paths. A missing field
-contributes a null value. Each position declares the union of the fields it can receive,
-with nullable declarations for fields that can be absent or null and no top-level metadata
-on moved fields. A custom field shared by tied inputs must have one Arrow type after layout
-normalization. Tables, row channels and record batches share this rule.
+For ties whose operands carry only matching library provenance pairs, tables,
+row channels and record batches sort whole bundles by source and record IDs.
+This keeps every inner provenance path with its original operand. Ties with
+custom tags or uncertified provenance use the historical ordering for their
+execution path. A system tag shared by tied operands must have one normalized
+Arrow type.
 
 **`MergeJoin` is ordered** (developer decision, November 19, 2026, ITL-1281). Its identity
 holds its inputs as a tuple, in argument order. So `MergeJoin()(a, b)` and `MergeJoin()(b, a)`
@@ -1229,9 +1228,11 @@ and `k` such stages stacked carry each one `2 ** k` times (ITL-1114). The table 
 `head()` and the notebook preview of a stream that has not run are built from carries the system
 tag columns too, so those calls are as wide as the joins make them (ITL-1132).
 
-For inputs with the same pipeline hash, each row sorts complete operand bundles by their
-source and record IDs. Custom tags and the inner provenance paths move with their input.
-All three execution paths keep the same declarations for these tied columns.
+For tied operands with only matching library provenance pairs, Join sorts
+complete bundles by source and record IDs. Other ties use per-path ordering.
+Tables keep custom system tags in their input positions. Standalone row channels
+sort custom tags on the same path with the ID pair and infer tied fields from
+the values.
 
 ---
 

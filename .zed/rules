@@ -1294,11 +1294,9 @@ these preimages anywhere else.
 1. Name-preserving — single-stream ops. Column name/value pass through unchanged.
 2. Name-extending — multi-input ops. System tag column name gets
    ::{pipeline_hash}:{canonical_position} appended. Commutative operators sort by pipeline
-   hash. Within a tie with distinguishable ID roles, each row sorts complete system-tag
-   bundles by source and record IDs. Custom tags travel with their operand and a missing
-   field appears as null. Competing provenance-shaped names or complete pairs with
-   non-hex paths retain historical per-path ordering. MergeJoin uses argument positions
-   (ITL-1281).
+   hash. Join sorts each tied operand as a complete bundle when all tied inputs carry
+   only certified library provenance. Other ties use the historical per-path sort.
+   MergeJoin uses argument positions (ITL-1281).
 3. Reducing — many→one ops (Batch, GroupBy). Data columns become list[T]; Batch makes every
    user tag list[T] and keeps it a tag, while GroupBy keeps its scalar keys and drops every
    other user tag (ITL-1070). No tag ever moves to the data group. Source-info columns become
@@ -1508,16 +1506,12 @@ data. The rules:
   building the source. This restriction is a stopgap pending ITL-1561. System-tag fields on
   a raw ArrowTableStream keep their metadata. DataFrameSource uses an explicit schema for
   custom system-tag nullability and validates the raw values, types and metadata before casting.
-  Among Join inputs with one pipeline hash (tied) and distinguishable ID roles, each row sorts the whole
-  system-tag bundles by source and record IDs, and custom tags and inner
-  provenance paths move with their input, on the sync, row-channel and
-  record-batch paths alike (ITL-1590). A tied position's field is nullable when
-  any input can give a null or lacks the field. A custom system tag shared by
-  tied inputs must have one Arrow type: a disagreement raises
-  `InputValidationError` at validation and on every execution path. Non-tied
-  system-tag fields keep their Arrow declarations. A job refuses two captures
-  told apart only by a commutative input's repeat count (`Join()(a, b)` beside
-  `Join()(a, b, b)`) until node identity counts repeats (ITL-1559 steps 3, 5).
+  Join sorts complete bundles by source and record IDs when tied operands carry only
+  certified library provenance (ITL-1590). Other ties keep the historical per-path
+  sorting and row inference. A shared system tag with incompatible normalized Arrow
+  types raises `InputValidationError` (ITL-1690). A job refuses two captures told apart
+  only by a commutative input’s repeat count (`Join()(a, b)` beside `Join()(a, b, b)`)
+  until node identity counts repeats (ITL-1559 steps 3, 5).
   A raw `ArrowTableStream` preserves the system-tag fields in its table and
   rows, including the Arrow Null type (ITL-1543).
   Streams, rows and record batches declare every `_source_*` token field nullable (ITL-1557).

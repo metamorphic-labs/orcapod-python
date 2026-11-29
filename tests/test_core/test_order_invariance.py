@@ -130,7 +130,6 @@ from orcapod.sources import (
 from orcapod.types import CacheMode, Cursor
 
 from .operators.several_items import (
-    CUSTOM_ID_TAG_CASES,
     DATA_FIRST_REVERSED,
     DATA_TAGS,
     INTERLEAVED,
@@ -683,52 +682,10 @@ def test_the_order_of_the_inputs_of_a_commutative_operator_changes_nothing(
     )
 
 
-@pytest.mark.parametrize("arity", [2, 3, 4])
-def test_tied_join_permutations_keep_optional_revision_with_its_ids(arity: int) -> None:
-    """A sparse custom field follows its operand into the canonical position."""
-    identifiers = ("b", "a", "0", "z")[:arity]
-    expected = dict(zip(identifiers, ("A", "B", None, "D")[:arity], strict=True))
-    inputs = []
-    for source_id, revision in expected.items():
-        table = pa.table(
-            {
-                "k": pa.array([1], type=pa.int64()),
-                "_tag_source_id": pa.array([source_id], type=pa.large_string()),
-                "_tag_record_id": pa.array(
-                    [f"record-{source_id}"], type=pa.large_string()
-                ),
-            }
-        )
-        if revision is not None:
-            table = table.append_column(
-                pa.field("_tag_revision", pa.large_string(), nullable=False),
-                pa.array([revision], type=pa.large_string()),
-            )
-        inputs.append(ArrowTableStream(table, tag_columns=["k"], data_tags=["k"]))
-    hashes = {stream.pipeline_hash().to_hex() for stream in inputs}
-    (digest,) = hashes
-    results = {}
-    for permutation in itertools.permutations(range(arity)):
-        stream = Join()(*(inputs[index] for index in permutation))
-        [(tag, _)] = stream.iter_data()
-        system_tags = tag.system_tags()
-        for position, source_id in enumerate(sorted(identifiers)):
-            suffix = f"::{digest}:{position}"
-            assert system_tags[f"_tag_source_id{suffix}"] == source_id
-            assert system_tags[f"_tag_record_id{suffix}"] == f"record-{source_id}"
-            assert system_tags[f"_tag_revision{suffix}"] == expected[source_id]
-        results[repr(permutation)] = with_async(stream)
-    assert_all_equal(results)
-
-
-@pytest.mark.parametrize(("custom_names", "same_source"), CUSTOM_ID_TAG_CASES)
-def test_tied_join_permutations_use_provenance_ids(
-    custom_names: tuple[str, ...], same_source: bool
-) -> None:
-    """A custom tag with an ID-like name follows its actual provenance IDs."""
-    inputs, expected = tied_join_custom_id_sources(
-        custom_names, same_source=same_source
-    )
+@pytest.mark.parametrize("same_source", [False, True])
+def test_tied_join_permutations_use_provenance_ids(same_source: bool) -> None:
+    """Generated provenance IDs give tied operands one order."""
+    inputs, expected = tied_join_custom_id_sources((), same_source=same_source)
     results = {}
     for permutation, order in enumerate(itertools.permutations(inputs)):
         stream = Join()(*order)
@@ -745,7 +702,7 @@ def test_projected_join_permutations_keep_provenance(
 ) -> None:
     """Join preserves operand identity through public projections and permutations."""
     inputs, expected = tied_join_custom_id_sources(
-        ("source_id",),
+        (),
         same_source=False,
         projection=projection,
         project_both=project_both,

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import itertools
 import logging
-import re
 from collections.abc import Collection, Iterator
 from typing import Any
 
@@ -30,7 +29,6 @@ from orcapod.types import ColumnConfig, Schema, SourceInfoValue
 from orcapod.utils import arrow_utils, schema_utils
 
 logger = logging.getLogger(__name__)
-_JOIN_POSITION = re.compile(r"[0-9a-f]+:[0-9]+")
 
 
 class ArrowTableStream(StreamBase):
@@ -51,8 +49,9 @@ class ArrowTableStream(StreamBase):
     too) and every operator result presents large types. Width, nullability, field
     metadata and logical types are kept; large and non-large variants hash identically.
 
-    Raw system tags contain only non-null strings. A source-id or record-id
-    column must be paired with its counterpart at the same provenance path.
+    System tags contain only non-null strings. In a raw table a source-id or
+    record-id column must be paired with its counterpart at the same provenance
+    path.
     """
 
     # The table's rows are held, not computed: a run() view says "all N rows", as
@@ -70,7 +69,6 @@ class ArrowTableStream(StreamBase):
         data_tags: Collection[str] = (),
         *,
         _system_tags_are_derived: bool = False,
-        _allow_sparse_join_tags: bool = False,
         **kwargs: Any,
     ) -> None:
         """Wrap ``table`` as a stream.
@@ -88,8 +86,6 @@ class ArrowTableStream(StreamBase):
             _system_tags_are_derived: The library built the table and established
                 the system-tag roles. Custom tags can have names indistinguishable
                 from provenance IDs.
-            _allow_sparse_join_tags: A derived result can carry the missing values
-                declared by a tied Join.
             **kwargs: Passed to ``StreamBase``.
 
         Raises:
@@ -130,10 +126,7 @@ class ArrowTableStream(StreamBase):
         # Check validity before a large-variant cast can reject a null under a
         # non-nullable field with an Arrow error that omits the column name.
         self._require_valid_system_tags(
-            table,
-            system_tag_renames,
-            require_pairs=not _system_tags_are_derived,
-            allow_sparse_join_tags=_system_tags_are_derived and _allow_sparse_join_tags,
+            table, system_tag_renames, require_pairs=not _system_tags_are_derived
         )
         # Every table Orcapod presents is in its large variants (ITL-1122).
         table = arrow_utils.normalize_table_to_large_types(table, keep_null=True)
@@ -262,11 +255,7 @@ class ArrowTableStream(StreamBase):
 
     @staticmethod
     def _require_valid_system_tags(
-        table: pa.Table,
-        renames: dict[str, str],
-        *,
-        require_pairs: bool,
-        allow_sparse_join_tags: bool = False,
+        table: pa.Table, renames: dict[str, str], *, require_pairs: bool
     ) -> None:
         """Require non-null string values and complete provenance pairs.
 
@@ -274,7 +263,6 @@ class ArrowTableStream(StreamBase):
             table: The input table, before normalization.
             renames: The final names of nominated system-tag columns.
             require_pairs: Infer provenance IDs from their names in a raw table.
-            allow_sparse_join_tags: Accept nullable fields at derived tied positions.
 
         Raises:
             InputValidationError: Naming a non-string, null or unpaired system tag.
@@ -307,14 +295,7 @@ class ArrowTableStream(StreamBase):
                 raise InputValidationError(
                     f"System-tag column {name!r} must be a string, got {field.type}."
                 )
-            if table.column(index).null_count and not (
-                allow_sparse_join_tags
-                and field.nullable
-                and any(
-                    _JOIN_POSITION.fullmatch(part)
-                    for part in name.split(constants.BLOCK_SEPARATOR)[1:]
-                )
-            ):
+            if table.column(index).null_count:
                 raise InputValidationError(
                     f"System-tag column {name!r} contains null values."
                 )
@@ -639,7 +620,6 @@ def stream_from_derived_table(
     producer: PodProtocol | None = None,
     upstreams: tuple[StreamProtocol, ...] = (),
     data_context: str | contexts.DataContext | None = None,
-    allow_sparse_join_tags: bool = True,
 ) -> ArrowTableStream:
     """Wrap a source, operator, row transport or store table built by the library.
 
@@ -647,8 +627,6 @@ def stream_from_derived_table(
     derived table carries existing system tags, possibly with added suffixes.
     In both cases a custom tag may have the same prefix and path as an ID.
     Validate the text while retaining the roles established by the caller.
-    Generated nullable Join columns may represent a missing value. Source
-    builders disable that allowance when validating new input.
     """
     return ArrowTableStream(
         table,
@@ -659,5 +637,4 @@ def stream_from_derived_table(
         upstreams=upstreams,
         data_context=data_context,
         _system_tags_are_derived=True,
-        _allow_sparse_join_tags=allow_sparse_join_tags,
     )

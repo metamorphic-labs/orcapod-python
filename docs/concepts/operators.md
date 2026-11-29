@@ -103,14 +103,12 @@ order, so `Join()(a, b)` and `Join()(b, a)` have the same columns in the same or
 ordered operators such as `SemiJoin` and `MergeJoin` keep operand order; either way, address
 columns by name rather than by position.
 
-When inputs have the same pipeline hash and their ID roles are distinguishable,
-Join sorts their system-tag bundles by source and record IDs and moves each
-bundle together. Each shared custom system tag must have the same Arrow type
-across those inputs, after normalizing layouts
-such as `string` to `large_string`. Join raises `InputValidationError` if their
-types differ (ITL-1690). A tag that some inputs omit becomes nullable at every
-tied position. Competing provenance-shaped names and complete pairs with non-hex
-paths retain historical ordering by individual provenance path.
+When tied inputs carry only matching library provenance pairs, Join orders their
+complete bundles by source and record IDs. Ties with custom system tags or raw
+provenance names use the historical ordering for their execution path. A system
+tag shared by tied inputs must have one Arrow type after normalizing layouts
+such as `string` to `large_string`. Join raises `InputValidationError` if the
+types differ (ITL-1690).
 
 A job or pipeline cannot yet hold two Joins that differ only in how many times an
 input is repeated, such as `Join()(a, b)` and `Join()(a, b, b)`: capturing the
