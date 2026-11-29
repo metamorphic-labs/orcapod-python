@@ -84,9 +84,6 @@ selects rows by it today.
 _CHANGED_ROWS_NAMED = 5
 """How many record ids a ``CachedSourceChangedRowError`` names before the count."""
 
-_CUSTOM_PROVENANCE_ONLY = "__custom_provenance_only"
-"""Stored-only marker column for writers with system tags but no generated pair."""
-
 
 @dataclass
 class _PreparedCacheRead:
@@ -605,26 +602,6 @@ class CachedSource(RootSource):
                 recorded_at.type,
             ),
         )
-        if live_with_hash.num_rows and any(
-            name.startswith(constants.SYSTEM_TAG_PREFIX)
-            for name in live_with_hash.column_names
-        ):
-            # Keep the writer's declaration on later appends. Use a column so
-            # it survives stores that discard Arrow field metadata.
-            schema = self._cache_database.get_table_schema(self.cache_path)
-            if schema is None:
-                source = self._source
-                custom_only = (
-                    not isinstance(source, RootSource)
-                    or source._generated_record_id_column is None
-                )
-            else:
-                custom_only = _CUSTOM_PROVENANCE_ONLY in schema.names
-            if custom_only:
-                to_store = to_store.append_column(
-                    pa.field(_CUSTOM_PROVENANCE_ONLY, pa.bool_(), nullable=False),
-                    pa.repeat(True, to_store.num_rows),
-                )
         self._cache_database.add_records(
             self.cache_path,
             with_data_context(to_store, self.data_context_key),
@@ -729,7 +706,7 @@ class CachedSource(RootSource):
         )
 
     def _stored_record_id_column(self, schema: pa.Schema | None = None) -> str | None:
-        """Read the generated column's name when the writer's schema identifies it."""
+        """Read the generated column's name from the writer's storage field order."""
         if schema is None:
             schema = self._cache_database.get_table_schema(self.cache_path)
         if schema is None:
@@ -741,8 +718,6 @@ class CachedSource(RootSource):
         # tag roles. The shared prefix identifies the system-tag group only.
         recorded_at_index = schema.get_field_index(SOURCE_RECORDED_AT_COL)
         if recorded_at_index < 0:
-            return None
-        if _CUSTOM_PROVENANCE_ONLY in schema.names:
             return None
         system_tags = [
             (index, field)
@@ -762,8 +737,14 @@ class CachedSource(RootSource):
         ):
             return None
         prefix = constants.SYSTEM_TAG_RECORD_ID_PREFIX + constants.BLOCK_SEPARATOR
-        if second.name.startswith(prefix) and (first.name, second.name) == (
-            arrow_utils.system_tag_column_names(second.name.removeprefix(prefix))
+        suffix = second.name.removeprefix(prefix)
+        # Generated names end in a schema digest, while custom pairs can use
+        # arbitrary names. A non-hex suffix cannot identify a generated pair.
+        if (
+            suffix
+            and len(suffix) % 2 == 0
+            and all(char in "0123456789abcdef" for char in suffix)
+            and (first.name, second.name) == arrow_utils.system_tag_column_names(suffix)
         ):
             return second.name
         # A reordered write can be recognized only with the declaration's
@@ -1006,8 +987,6 @@ class CachedSource(RootSource):
         records = self._read_cache_table()
         if records is None:
             return None
-        if _CUSTOM_PROVENANCE_ONLY in records.column_names:
-            records = records.drop([_CUSTOM_PROVENANCE_ONLY])
         stored_rows = records.num_rows
         records = keep_rows_of_data_context(records, self.data_context_key)
         if records.num_rows < stored_rows and not self._skipped_rows_reported:

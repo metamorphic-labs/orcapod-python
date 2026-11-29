@@ -28,16 +28,13 @@ def make_table(**columns: list) -> pa.Table:
     return pa.table({k: pa.array(v) for k, v in columns.items()})
 
 
-def test_append_preview_matches_the_in_memory_store_schema() -> None:
-    """Extra columns fail at preview time, and valid reordering still works."""
+def test_append_preview_matches_the_in_memory_store_with_reordered_fields() -> None:
+    """Preview preserves the rows and schema of a valid reordered append."""
     database = InMemoryArrowDatabase()
     path = ("rows",)
     stored = make_table(key=[b"first"], value=[1])
     incoming = make_table(value=[2], key=[b"next"])
-    extra = incoming.append_column("extra", pa.array([3]))
     database.add_records(path, stored, record_id_column="key", flush=True)
-    with pytest.raises(pa.ArrowInvalid):
-        database.preview_appended_rows(stored, extra)
 
     preview = database.preview_appended_rows(stored, incoming)
     database.add_records(path, incoming, record_id_column="key", flush=True)

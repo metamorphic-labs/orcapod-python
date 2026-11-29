@@ -3524,8 +3524,8 @@ class DeltaTableDatabase:
                     if name not in fields and name not in pending_schema.names:
                         raise KeyError(f"Column {name!r} does not exist in the table")
                 scan_columns = [name for name in required if name in fields]
-                # Delta uses the dataset schema to decode partition values even
-                # when their columns are absent from the scan.
+                # Delta decodes partition values from the dataset schema even
+                # when the scanner does not request those columns.
                 dataset_columns = dict.fromkeys(
                     [*scan_columns, *delta_table.metadata().partition_columns]
                 )

@@ -725,6 +725,42 @@ def test_a_source_adapter_can_cache_custom_provenance_without_a_generated_id(
     assert not any(name.startswith(constants.META_PREFIX) for name in held.column_names)
 
 
+@pytest.mark.parametrize("store", ["memory", "delta"])
+@pytest.mark.parametrize("adapter_writes_first", [True, False])
+def test_a_transparent_adapter_preserves_the_generated_cache_id(
+    tmp_path: Path, store: str, adapter_writes_first: bool
+) -> None:
+    """Redelivering through an adapter preserves refusal of later changed rows."""
+
+    def source(value: int) -> ArrowTableSource:
+        return ArrowTableSource(
+            pa.table({"id": [1], "value": [value]}),
+            record_id_columns="id",
+            source_id="readings",
+        )
+
+    original = source(10)
+
+    class TransparentSource:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(original, name)
+
+    adapter = cast(SourceProtocol, cast(object, TransparentSource()))
+    database = (
+        InMemoryArrowDatabase() if store == "memory" else DeltaTableDatabase(tmp_path)
+    )
+    first, second = (adapter, original) if adapter_writes_first else (original, adapter)
+    seeded = CachedSource(first, database)
+    assert seeded.as_table().num_rows == 1
+    assert CachedSource(second, database).as_table().num_rows == 1
+    before = _stored_cache(seeded, database)
+    changed = source(11).cached(database)
+    assert changed.cache_path == seeded.cache_path
+    with pytest.raises(CachedSourceChangedRowError, match="the source delivered"):
+        _ = changed.as_table()
+    assert _stored_cache(seeded, database).equals(before)
+
+
 @pytest.mark.parametrize("reordered", ["stored", "delivered", "both"])
 def test_a_changed_row_is_refused_with_reordered_fields(reordered: str) -> None:
     database = (
