@@ -14,6 +14,7 @@ from pathlib import Path
 from textwrap import dedent
 from types import UnionType
 from typing import Annotated, Any, NewType, Optional, cast
+from re import escape
 
 import polars as pl
 import pydantic
@@ -29,7 +30,7 @@ from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.datagrams.datagram import Datagram
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import OutputTypeError, RowFailuresWarning
+from orcapod.errors import OutputTypeError, RowFailuresWarning, UnsupportedValueError
 from orcapod.logical_types.dataclass_logical_type_factory import (
     DataclassLogicalTypeFactory,
 )
@@ -163,14 +164,14 @@ class LegacyPoll:
 
 
 @contextmanager
-def guard_calls() -> Iterator[list[type]]:
-    """Record when a refusing set converter is first used for a write."""
-    calls: list[type] = []
+def guard_calls() -> Iterator[list[Any]]:
+    """Record the actual refusal predicate, including unsuccessful checks."""
+    calls: list[Any] = []
     check = UniversalTypeConverter._check_set_write
 
-    def record(element: type) -> str:
-        calls.append(element)
-        return check(element)
+    def record(annotation: Any, arrow_type: pa.DataType) -> str | None:
+        calls.append(annotation)
+        return check(annotation, arrow_type)
 
     with patch.object(UniversalTypeConverter, "_check_set_write", staticmethod(record)):
         yield calls
@@ -337,7 +338,7 @@ def test_struct_set_write_uses_resolved_deferred_type(
                         [{"points": {PlainPoint(0)}}], schema, arrow_schema
                     )
         load.assert_called_once()
-    assert calls == [PlainPoint]
+    assert calls == [set[PlainPoint]]
 
 
 def test_a_cold_struct_factory_registered_by_python_base_is_refused() -> None:
@@ -438,7 +439,9 @@ def test_converter_refuses_wrapped_user_class_set_elements(
                 "version; use list[Point]."
             )
             assert _METADATA not in str(error.value)
-    assert calls == [Point]
+    # Valid plans cache their decision. Failed plans are retried without caching
+    # a fallback that could suppress validation on a later non-write request.
+    assert calls in ([set[element]], [set[element], set[element]])
 
 
 @pytest.mark.parametrize("element", [Point, int, Word])
@@ -512,7 +515,7 @@ def test_nested_sets_refused_at_the_same_conversion_boundary(
     with guard_calls() as calls:
         with pytest.raises(NestedTypeNotStorableError, match=r"use list\[Point\]"):
             converter.python_dicts_to_arrow_table([{"v": value}], {"v": annotation})
-    assert calls == [Point]
+    assert len(calls) == 1
 
 
 def test_dict_values_follow_the_existing_nested_storage_rule() -> None:
@@ -546,7 +549,7 @@ def test_a_failed_job_checks_the_set_once_and_writes_no_tables() -> None:
         points_sync.pod(DictSource([{"x": x} for x in range(20)]), label="points")
     with guard_calls() as calls, pytest.warns(RowFailuresWarning, match="20 rows"):
         job.run()
-    assert calls == [Point]
+    assert calls == [set[Point]]
     assert list(database.list_table_paths(())) == []
 
 
@@ -653,6 +656,69 @@ def test_zero_width_lists_keep_the_original_converter_validation() -> None:
         SemanticSchemaConverter(converter, arrow_schema=table.schema)
     with pytest.raises(ValueError, match="^Empty tuple type not supported$"):
         converter.python_dicts_to_arrow_table([], arrow_schema=table.schema)
+
+
+@pytest.mark.parametrize(
+    ("element", "message"),
+    [
+        (PlainPoint, f"Unsupported Python type: {PlainPoint}."),
+        (
+            Annotated[PlainPoint, _METADATA],
+            "Unsupported generic type: <class 'typing.Annotated'>",
+        ),
+        (PlainPoint | None, f"Unsupported Python type: {PlainPoint}."),
+    ],
+)
+def test_empty_table_with_both_schemas_retains_eager_validation(
+    element: Any, message: str
+) -> None:
+    maker = create_registry().get_context().type_converter
+    declared = Schema({"points": set[PlainPoint]})
+    maker.ensure_types_registered_for_schemas(declared)
+    arrow_schema = maker.python_schema_to_arrow_schema(declared)
+
+    converter = create_registry().get_context().type_converter
+    with pytest.raises(ValueError, match=f"^{escape(message)}$"):
+        _ = converter.python_dicts_to_arrow_table(
+            [], {"points": set[element]}, arrow_schema
+        )
+
+
+def test_required_set_null_keeps_the_existing_error() -> None:
+    converter = create_registry().get_context().type_converter
+    with pytest.raises(UnsupportedValueError) as error:
+        _ = converter.python_dicts_to_arrow_table(
+            [{"points": None}], {"points": set[Point]}
+        )
+    assert str(error.value) == (
+        f"Column 'points': a None is given where set[{Point.__module__}.Point] is declared, "
+        "which does not admit None (it would be stored as an empty container or a wrong "
+        "value). Give a value of that type, or declare the column's own type '| None' "
+        "if a missing value is meant."
+    )
+
+
+def test_empty_declaration_and_precomputed_read_skip_classification() -> None:
+    context = create_registry().get_context()
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    with guard_calls() as calls:
+        source = DictSource(
+            [],
+            data_schema={"points": set[Point]},
+            source_id="empty",
+            data_context=context,
+        )
+        assert source.source_id == "dict_v1:empty"
+        table = _legacy_table()
+        read_converter = create_registry().get_context().type_converter
+        assert isinstance(read_converter, UniversalTypeConverter)
+        read_converter.ensure_types_registered_for_schemas(
+            Schema({"points": set[Point]})
+        )
+        reader = SemanticSchemaConverter(read_converter, arrow_schema=table.schema)
+        assert reader.arrow_table_to_python_dicts(table) == [{"points": {Point(1)}}]
+    assert calls == []
 
 
 def test_precomputed_set_write_refusal_names_the_column() -> None:
@@ -803,7 +869,7 @@ def test_custom_restore_that_builds_python_rows_is_a_write(
             NestedTypeNotStorableError, match=r"Column 'points'.*use list\[Point\]"
         ):
             resolve_source_from_config(source.to_config())
-    assert calls == [Point]
+    assert calls == [set[Point]]
 
     job = op.PipelineJob(name="legacy", database=InMemoryArrowDatabase())
     with job:
