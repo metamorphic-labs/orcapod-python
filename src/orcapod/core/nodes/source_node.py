@@ -2342,9 +2342,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=data_schema,
                     arrow_schemas=typed_arrow_schemas(stream),
                     bound_source=stream,
-                    data_context=getattr(
-                        stream, "data_context", stream.data_context_key
-                    ),
                 )
 
     @classmethod

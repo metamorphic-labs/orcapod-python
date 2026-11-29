@@ -39,7 +39,6 @@ from orcapod.system_constants import (
 )
 
 if TYPE_CHECKING:
-    from orcapod.contexts import DataContext
     from orcapod.protocols.core_protocols.datagrams import DatagramProtocol
 
 logger = logging.getLogger(__name__)
@@ -370,7 +369,6 @@ class ResultCache:
         additional_constraints: dict[str, Any] | None = None,
         *,
         data_context_key: str,
-        data_context: DataContext | None = None,
     ) -> DataProtocol | None:
         """Look up a cached output data for *input_data*.
 
@@ -392,8 +390,6 @@ class ResultCache:
                 for ``function_name``).
             data_context_key: Key of the caller's data context. Only rows written
                 under it are matched, and the returned data carries it.
-            data_context: The caller's live context, if available, for decoding
-                the cached data without resolving its key through the registry.
 
         Returns:
             The cached output data with ``RESULT_COMPUTED_FLAG: False``
@@ -458,7 +454,7 @@ class ResultCache:
             result_table,
             record_uuid=record_uuid,
             meta_info={self.RESULT_COMPUTED_FLAG: False},
-            data_context=data_context if data_context is not None else data_context_key,
+            data_context=data_context_key,
         )
 
     def store(

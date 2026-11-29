@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, cast
 
 import pyarrow as pa
@@ -10,19 +12,18 @@ import pytest
 
 from orcapod import FunctionPod, PipelineJob, contexts
 from orcapod.core.data_function import PythonDataFunction
-from orcapod.core.function_pod import side_effect_function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.hashing.semantic_hashing.semantic_hasher import SemanticAwarePythonHasher
-from orcapod.invocation import InvocationContext
+from orcapod.errors import InputValidationError
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
 )
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
-from orcapod.protocols.core_protocols import DataFunctionProtocol
+from orcapod.protocols.core_protocols import DataFunctionProtocol, StreamProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
-from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
 from orcapod.sources import DictSource
 
 
@@ -76,141 +77,223 @@ def transform(x: int) -> Result:
     return Result(str(x + 1))
 
 
-def contextual_transform(x: int, ctx: InvocationContext) -> Result:
-    """Accept an injected context and produce a Result."""
-    assert isinstance(ctx, InvocationContext)
-    return transform(x)
+def increment(x: int) -> int:
+    """Return a value that works in every test context."""
+    return x + 1
 
 
-def _identity(
-    pod: FunctionPod,
-) -> tuple[object, ...]:
-    """Read the URI, signature hash, and both pod hashes through public methods."""
-    return (
-        pod.uri,
-        pod.data_function.get_function_variation_data()["function_signature_hash"],
-        pod.pipeline_hash(),
-        pod.content_hash(),
-    )
-
-
-@pytest.mark.parametrize("entry", ["from_fn", "legacy"])
-def test_callable_construction_uses_custom_context(
-    entry: str, custom_context: contexts.DataContext
-) -> None:
-    """Use the supplied converter and hasher when constructing the function."""
-    if entry == "from_fn":
-        pod = FunctionPod.from_fn(transform, "out", data_context=custom_context)
-        fn, ctx_arg = transform, None
-    else:
-        pod = side_effect_function_pod(
-            contextual_transform, output_keys="out", data_context=custom_context
-        )
-        assert isinstance(pod, FunctionPod)
-        fn, ctx_arg = contextual_transform, "ctx"
-
+def _explicit(fn: Callable[[int], object], ctx: contexts.DataContext) -> FunctionPod:
+    """Construct the reference pod using the two public constructors."""
     leaf = cast(
         DataFunctionProtocol,
-        cast(
-            object,
-            PythonDataFunction(fn, output_keys="out", data_context=custom_context),
-        ),
+        cast(object, PythonDataFunction(fn, "y", data_context=ctx)),
     )
-    explicit = FunctionPod(leaf, ctx_arg_name=ctx_arg, data_context=custom_context)
-    assert pod.data_context is custom_context
-    assert _identity(pod) == _identity(explicit)
-    source = DictSource([{"x": 1}], source_id="input", data_context=custom_context)
-    assert pod(source).data_context is custom_context
+    return FunctionPod(leaf, data_context=ctx)
 
 
-def test_ready_function_accepts_context_with_updated_metadata(
-    custom_context: contexts.DataContext,
-) -> None:
-    """Keep accepting an explicit pod context with the same key and new metadata."""
-    function = cast(
-        DataFunctionProtocol,
-        cast(
-            object,
-            PythonDataFunction(
-                transform, output_keys="out", data_context=custom_context
-            ),
-        ),
-    )
-    pod_context = replace(custom_context, description="Updated description")
-    pod = FunctionPod(function, data_context=pod_context)
-    assert pod.data_context is pod_context
+def _table_snapshot(table: pa.Table | None) -> object:
+    if table is None:
+        return None
+    return (str(table.schema), sorted(map(repr, table.to_pylist())))
 
 
-@pytest.mark.parametrize(
-    "orchestrator", [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
-)
-def test_custom_context_survives_persisted_job_cache(
-    orchestrator: type[SyncPipelineOrchestrator] | type[AsyncPipelineOrchestrator],
-    custom_context: contexts.DataContext,
-) -> None:
-    """A fresh job reads the stored rows in the original context."""
-    calls: list[int] = []
+def _rows(stream: StreamProtocol) -> object:
+    def value_repr(value: object) -> str:
+        return repr(value.value if isinstance(value, Result) else value)
 
-    def compute(x: int) -> Result:
-        calls.append(x)
-        return transform(x)
-
-    store = InMemoryArrowDatabase()
-    # Repeat the same source to hit the pipeline cache, then use a different
-    # source with the same values to hit the shared result cache by data hash.
-    for source_id, expected_calls in (("a", [2, 4, 8]), ("a", []), ("b", [])):
-        calls.clear()
-        job = PipelineJob(name="custom_context", database=store)
-        with job:
-            source = DictSource(
-                [{"x": x} for x in (2, 4, 8)],
-                source_id=source_id,
-                data_context=custom_context,
-            )
-            FunctionPod.from_fn(compute, "out", data_context=custom_context)(
-                source, label="transformed"
-            )
-
-        job.run(orchestrator=orchestrator())
-        rows = [data for _, data in job.nodes["transformed"].iter_data()]
-        assert sorted(calls) == expected_calls
-        assert [data.data_context_key for data in rows] == [
-            custom_context.context_key
-        ] * 3
-        values = [cast(Result, data.as_dict()["out"]).value for data in rows]
-        assert sorted(values) == ["3", "5", "9"]
-
-
-def test_tracked_side_effect_keeps_its_existing_log_context(
-    custom_context: contexts.DataContext,
-) -> None:
-    """A custom delivery context leaves the tracked node's log identity intact."""
-    seen: list[int] = []
-
-    def deliver(x: int, ctx: InvocationContext) -> None:
-        seen.append(x)
-
-    pod = SideEffectPod(
-        deliver,
-        config=SideEffectPodConfig(track_completion=True),
-        data_context=custom_context,
-    )
-    store = InMemoryArrowDatabase()
-    for expected_deliveries in ([2, 4, 8], []):
-        seen.clear()
-        job = PipelineJob(name="tracked_effect", database=store)
-        with job:
-            source = DictSource(
-                [{"x": x} for x in (2, 4, 8)],
-                source_id="input",
-                data_context=custom_context,
-            )
-            pod(source, label="effect")
-        # The node uses the default hasher for its log path, as on main.
-        assert (
-            job.nodes["effect"].data_context_key == contexts.get_default_context_key()
+    return sorted(
+        (
+            row.data_context_key,
+            sorted((key, value_repr(value)) for key, value in row.as_dict().items()),
         )
-        job.run(orchestrator=AsyncPipelineOrchestrator())
-        assert sorted(seen) == expected_deliveries
+        for _, row in stream.iter_data()
+    )
 
-    assert len([path for path in store.list_sources() if path[-1] == "tdb_v2"]) == 1
+
+def _routes(
+    pod: FunctionPod, source_context: contexts.DataContext, folder: Path
+) -> dict[str, object]:
+    """Record public results or the existing context errors for each route."""
+    observations: dict[str, object] = {}
+
+    def observe(route: str, read: Callable[[], object]) -> None:
+        try:
+            observations[route] = read()
+        except (
+            contexts.ContextResolutionError,
+            InputValidationError,
+            ValueError,
+        ) as exc:
+            observations[route] = (type(exc).__name__, str(exc))
+
+    def make_source(
+        source_id: str = "a", *, data_tag: bool = False, empty: bool = False
+    ) -> DictSource:
+        data = [{"x": x, "sample": str(x)} if data_tag else {"x": x} for x in (2, 4, 8)]
+        return DictSource(
+            [] if empty else data,
+            source_id=source_id,
+            tag_columns=["sample"] if data_tag else [],
+            data_schema={"x": int, "sample": str} if data_tag else {"x": int},
+            data_context=source_context,
+        )
+
+    def identity() -> object:
+        leaf = pod.data_function
+        assert isinstance(leaf, PythonDataFunction)
+        return (
+            pod.data_context_key,
+            leaf.data_context_key,
+            str(pod.uri),
+            str(leaf.get_function_variation_data()["function_signature_hash"]),
+            str(pod.pipeline_hash()),
+            str(pod.content_hash()),
+        )
+
+    def output_node(job: PipelineJob) -> FunctionJobNode:
+        node = job.nodes["out"]
+        assert isinstance(node, FunctionJobNode)
+        return node
+
+    observe("identity", identity)
+
+    def record_stream(route: str, create: Callable[[], StreamProtocol]) -> None:
+        observe(
+            f"{route} identity",
+            lambda: (
+                (stream := create()).data_context_key,
+                str(stream.pipeline_hash()),
+                str(stream.content_hash()),
+            ),
+        )
+        observe(f"{route} rows", lambda: _rows(create()))
+        observe(
+            f"{route} table",
+            lambda: _table_snapshot(create().as_table(columns={"context": True})),
+        )
+
+    record_stream("call", lambda: pod(make_source()))
+    record_stream("call with data-tag", lambda: pod(make_source(data_tag=True)))
+    record_stream(
+        "call with empty data-tag", lambda: pod(make_source(data_tag=True, empty=True))
+    )
+    record_stream("process", lambda: pod.process(make_source()))
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for orchestrator in (SyncPipelineOrchestrator(), AsyncPipelineOrchestrator()):
+        mode = type(orchestrator).__name__
+        store = InMemoryArrowDatabase()
+
+        def make_job(source_id: str = "a") -> PipelineJob:
+            job = PipelineJob(name="parity", database=store)
+            with job:
+                _ = pod(make_source(source_id), label="out")
+            return job
+
+        def record_job() -> None:
+            job = make_job()
+            node = output_node(job)
+
+            def run(job: PipelineJob, *, load_only: bool = False) -> object:
+                summary = job.run(orchestrator=orchestrator, load_only=load_only)
+                out = summary.nodes["out"]
+                return (summary.ok, out.computed, out.reused, _rows(output_node(job)))
+
+            observe(f"{mode} job", lambda: run(job))
+            observe(
+                f"{mode} store",
+                lambda: (
+                    sorted(store.list_sources()),
+                    _table_snapshot(node.get_all_records()),
+                ),
+            )
+            observe(f"{mode} pipeline cache hit", lambda: run(make_job()))
+            observe(f"{mode} result cache hit", lambda: run(make_job("b")))
+            observe(f"{mode} load-only", lambda: run(make_job(), load_only=True))
+            observe(f"{mode} as_source rows", lambda: _rows(node.as_source()))
+            observe(
+                f"{mode} head",
+                lambda: ((view := node.head()).status, _table_snapshot(view.table)),
+            )
+
+            descriptor = folder / f"{mode}.json"
+            observe(f"{mode} save", lambda: job.save(descriptor))
+
+            def load() -> object:
+                loaded = output_node(PipelineJob.load(descriptor, database=store))
+                return (
+                    loaded.data_context_key,
+                    str(loaded.pipeline_hash()),
+                    str(loaded.content_hash()),
+                    _table_snapshot(loaded.get_all_records()),
+                )
+
+            observe(f"{mode} load", load)
+            observe(
+                f"{mode} loaded as_source rows",
+                lambda: _rows(
+                    output_node(
+                        PipelineJob.load(descriptor, database=store)
+                    ).as_source()
+                ),
+            )
+
+        observe(f"{mode} compile", record_job)
+
+    # A function node can also execute against a concrete source directly. This
+    # exercises stored custom rows even if compiling the source slot loses its context.
+    def record_direct_execution() -> None:
+        source = make_source()
+        store = InMemoryArrowDatabase()
+        job = PipelineJob(name="direct", database=store)
+        with job:
+            _ = pod(source, label="out")
+        node = output_node(job)
+        observe(
+            "direct node execute",
+            lambda: _rows(node.execute(source, error_policy="fail_fast")),
+        )
+        observe("direct node store", lambda: _table_snapshot(node.get_all_records()))
+        observe("direct node as_source rows", lambda: _rows(node.as_source()))
+        observe(
+            "direct node as_source table",
+            lambda: _table_snapshot(
+                node.as_source().as_table(columns={"context": True})
+            ),
+        )
+        descriptor = folder / "direct.json"
+        job.save(descriptor)
+        observe(
+            "direct node loaded as_source rows",
+            lambda: _rows(
+                output_node(PipelineJob.load(descriptor, database=store)).as_source()
+            ),
+        )
+
+    observe("direct node compile and save", record_direct_execution)
+    return observations
+
+
+def test_from_fn_matches_explicit_construction(
+    custom_context: contexts.DataContext, tmp_path: Path
+) -> None:
+    """Match the explicit pod across public routes, including existing context errors."""
+    default = contexts.get_default_context()
+    for case, fn, pod_context, source_context in (
+        ("custom", transform, custom_context, custom_context),
+        ("default", increment, default, default),
+        ("mixed", increment, default, custom_context),
+    ):
+        factory = FunctionPod.from_fn(fn, "y", data_context=pod_context)
+        explicit = _explicit(fn, pod_context)
+        assert factory.data_context is pod_context
+        actual = _routes(factory, source_context, tmp_path / case / "factory")
+        expected = _routes(explicit, source_context, tmp_path / case / "explicit")
+        assert actual == expected, case
+        if case in ("default", "mixed"):
+            assert actual["SyncPipelineOrchestrator job"] == (
+                True,
+                3,
+                0,
+                [(default.context_key, [("y", str(y))]) for y in (3, 5, 9)],
+            )

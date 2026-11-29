@@ -978,7 +978,7 @@ class FunctionPod(_FunctionPodBase):
             version: Version string (default ``"v0.0"``, as for every entry point).
             pod_config: Optional per-pod config.
             label: Optional display label.
-            data_context: Context for the pod and its data function.
+            data_context: Context for both the pod and its data function.
             **kwargs: Forwarded to ``_FunctionPodBase.__init__``.
 
         Returns:
@@ -1033,7 +1033,6 @@ class FunctionPod(_FunctionPodBase):
             function_pod=self,
             input_stream=input_stream,
             label=label,
-            data_context=self.data_context,
         )
         return output_stream._mark_recorded(self.tracker_manager)
 
@@ -2069,9 +2068,7 @@ class WrappedFunctionPod(_FunctionPodBase):
     ) -> None:
         # if data_context is not explicitly given, use that of the contained pod
         if data_context is None:
-            data_context = getattr(
-                function_pod, "data_context", function_pod.data_context_key
-            )
+            data_context = function_pod.data_context_key
         super().__init__(
             data_function=function_pod.data_function,
             data_context=data_context,
@@ -2471,7 +2468,6 @@ def side_effect_function_pod(
     name: str | None = None,
     version: str = "v0.0",
     pod_config: PodConfig | None = None,
-    data_context: str | contexts.DataContext | None = None,
 ) -> "FunctionPod | Callable":
     """Decorator wrapping a callable as a ctx-aware ``FunctionPod``.
 
@@ -2513,7 +2509,6 @@ def side_effect_function_pod(
         name: Optional canonical function name override.
         version: Version string for the data function (default ``"v0.0"``, as for every entry point).
         pod_config: Optional per-pod configuration.
-        data_context: Context for the pod and its data function.
 
     Returns:
         A ``FunctionPod`` with ``ctx_arg_name`` set, or a decorator if ``fn``
@@ -2531,7 +2526,6 @@ def side_effect_function_pod(
             name=name,
             version=version,
             pod_config=pod_config,
-            data_context=data_context,
         )
         update_wrapper(pod, func)
         return pod

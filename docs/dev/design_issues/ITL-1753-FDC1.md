@@ -8,6 +8,5 @@
 `FunctionPod.from_fn` passed its context only to the pod. The resulting data function
 used the default type converter and hashers for signatures, schemas, and result identities.
 
-**Fix:** Forward the context when building the data function, including through
-`side_effect_function_pod`. Preserve the live context through job compilation,
-execution, and cached result reads.
+**Fix:** Give the pod and its data function the same context in `FunctionPod.from_fn`,
+matching explicit construction with `PythonDataFunction`.

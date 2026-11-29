@@ -279,7 +279,7 @@ def _with_datagram_id(data: Data, datagram_id: uuid.UUID) -> Data:
     return Data(
         data.as_table(columns={"source": True}),
         record_uuid=datagram_id,
-        data_context=data.data_context,
+        data_context=data.data_context_key,
     )
 
 
@@ -554,10 +554,6 @@ class FunctionNodeBase(StreamBase):
 
     @property
     def data_context(self) -> contexts.DataContext:
-        if self._function_pod is not None:
-            context = getattr(self._function_pod, "data_context", None)
-            if context is not None:
-                return context
         return contexts.resolve_context(self.data_context_key)
 
     @property
@@ -4167,7 +4163,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             without_tag_kind_marks(joined.drop(drop_cols)),
             tag_columns=self._stored_tag_keys(fetched),
             data_tags=fetched.data_tags,
-            data_context=self.data_context,
         )
         return instance_ids, stream, data_ids
 
