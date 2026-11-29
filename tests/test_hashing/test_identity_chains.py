@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import Counter
 from itertools import permutations
 from pathlib import Path
@@ -634,11 +635,16 @@ def test_loaded_commutative_stub_requires_unsaved_symmetry(
     original = job.nodes_by_label["joined"]
     path = tmp_path / "job.json"
     job.save(path)
+    saved_nodes = json.loads(path.read_text())["pipeline"]["nodes"]
+    (saved_key,) = (
+        key for key, node in saved_nodes.items() if node["label"] == "joined"
+    )
     if missing_builtin:
         monkeypatch.delitem(OPERATOR_REGISTRY, "Join")
     for _ in range(2):
         loaded = PipelineJob.load(path, database=job.database)
         node = loaded.nodes_by_label["joined"]
+        assert loaded.nodes[f"legacy:{saved_key}"] is node
         assert node.producer is None
         assert node.pipeline_hash() == original.pipeline_hash()
         assert node.content_hash() == original.content_hash()

@@ -52,6 +52,7 @@ class NodeRunSummary:
             the rows those results would have given (a group may be partial).
         held: The rows of a node the run did not run because it held a current run
             from its previous run (ITL-1095): it computed, read and wrote nothing.
+        node_key: The graph key of the executing node.
     """
 
     label: str
@@ -83,7 +84,8 @@ class RunSummary:
 
     Attributes:
         job_name: The job's name.
-        nodes: Per function node, in run order, keyed by label.
+        nodes: Per function node, in run order, keyed by graph identity.
+        nodes_by_label: The same summaries indexed by display label.
         load_only: Whether the run was a load-only run (``job.run(load_only=True)``):
             it computed nothing; ``reused`` counts the rows it loaded.
         target: For the run of one node and the nodes it depends on

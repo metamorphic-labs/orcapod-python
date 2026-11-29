@@ -69,6 +69,7 @@ def test_unbound_graph_keys_survive_bind_rebind_and_reload(
     assert job.is_runnable(address(job.result))
     left = source("replacement", "x", 5)
     job.bind(sources={"left": left, "right": right})
+    job.compile()
     assert set(job.nodes) == keys
     summary = job.run() if mode == "sync" else asyncio.run(job.run_async())
     assert summary.nodes[address(job.result)].rows == 2

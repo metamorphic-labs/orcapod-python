@@ -539,7 +539,7 @@ _PRECISE_SCRIPT = textwrap.dedent(
         # Copies of the unresolved slot, made before the class is registered.
         from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
 
-        slot = load().nodes["s"]
+        slot = load().nodes_by_label["s"]
         copies = {
             "SourceNode.from_stream": SourceNode.from_stream(slot, name="s"),
             "SourceNode.from_stream renamed": SourceNode.from_stream(slot, name="t2"),

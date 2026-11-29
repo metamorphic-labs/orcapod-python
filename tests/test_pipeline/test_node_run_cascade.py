@@ -144,7 +144,7 @@ class TestCascade:
                 job.nodes_by_label[label]
                 .as_table()
                 .sort_by("g")
-                .equals(expected.nodes[label].as_table().sort_by("g"))
+                .equals(expected.nodes_by_label[label].as_table().sort_by("g"))
             ), label
 
     def test_the_cascade_reports_its_counts_on_the_node(self) -> None:

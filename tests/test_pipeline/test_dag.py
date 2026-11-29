@@ -543,8 +543,8 @@ class TestPipelineDagProperty:
         pipeline = self._make_simple_pipeline()
         source = next(n for n in pipeline.dag.nodes() if isinstance(n, SourceNode))
         fn_node = next(n for n in pipeline.dag.nodes() if isinstance(n, FunctionNode))
-        assert pipeline.dag.successors(source) == {fn_node}
-        assert pipeline.dag.predecessors(fn_node) == {source}
+        assert set(pipeline.dag.successors(source)) == {fn_node}
+        assert set(pipeline.dag.predecessors(fn_node)) == {source}
 
     def test_dag_raises_before_compile(self):
         """Accessing dag before compile() raises RuntimeError."""

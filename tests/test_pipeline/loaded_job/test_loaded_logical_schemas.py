@@ -309,7 +309,7 @@ def test_a_loaded_file_with_an_unregistered_type_saves_again_unchanged(
     def statuses(pipeline: Any) -> dict[str, Any]:
         return {
             label: node.load_status
-            for label, node in pipeline.nodes.items()
+            for label, node in pipeline.nodes_by_label.items()
             if hasattr(node, "load_status")
         }
 

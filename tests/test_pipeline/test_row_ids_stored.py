@@ -684,7 +684,7 @@ def check_pipeline_record_timestamp_tie(
         )
     reader = make_job(database, result_db)
     run(reader, load_only=available_results == "lesser")
-    node = reader.nodes["compute"]
+    node = reader.nodes_by_label["compute"]
     ((_, selected),) = node.iter_data()
     assert selected.datagram_uuid.bytes == winner
     expected = dict(

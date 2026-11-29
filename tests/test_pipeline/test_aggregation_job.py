@@ -145,7 +145,7 @@ class TestGroupByMemoization:
         )
         assert _CALLS["path"] == [], "second identical run must not recompute"
         # A cache hit must still surface the results, not an empty stream.
-        table = result.nodes["counter"].as_table()
+        table = result.nodes_by_label["counter"].as_table()
         assert table.num_rows == 2
         assert sorted(table.column("n").to_pylist()) == [2, 2]
 
@@ -189,7 +189,7 @@ class TestGroupByMemoization:
         )
         # Both groups must still be present in the output — the recomputed one
         # and the one served from cache.
-        table = result.nodes["counter"].as_table()
+        table = result.nodes_by_label["counter"].as_table()
         assert table.num_rows == 2
         assert sorted(table.column("n").to_pylist()) == [2, 2]
 

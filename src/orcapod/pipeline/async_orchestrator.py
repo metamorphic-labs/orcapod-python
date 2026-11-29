@@ -234,8 +234,8 @@ class AsyncPipelineOrchestrator:
                 in_edges.setdefault(downstream_node, []).append(upstream_node)
 
             # Create channels for each edge
-            node_output_channels: NodeMap[Any, Channel | BroadcastChannel] = NodeMap(
-                graph
+            node_output_channels: NodeMap[Any, Channel[Any] | BroadcastChannel[Any]] = (
+                NodeMap(graph)
             )
             edge_readers: dict[tuple[Any, Any], Any] = {}
 
