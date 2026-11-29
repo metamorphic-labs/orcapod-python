@@ -9,7 +9,7 @@ from orcapod.core.operators.column_selection import (
     require_a_data_column,
 )
 from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.system_constants import constants
@@ -228,7 +228,7 @@ class MapData(UnaryOperator):
                 ]
             )
 
-        return ArrowTableStream(
+        return stream_from_derived_table(
             renamed_table,
             tag_columns=tag_columns,
             data_tags=[
@@ -511,7 +511,7 @@ class MapTags(UnaryOperator):
             new_data_tags = [self.name_map.get(c, c) for c in data_tags]
         if self.drop_unmapped:
             new_data_tags = [c for c in new_data_tags if c in new_tag_columns]
-        return ArrowTableStream(
+        return stream_from_derived_table(
             renamed_table,
             tag_columns=new_tag_columns,
             data_tags=new_data_tags,
@@ -828,7 +828,7 @@ class MapColumns(UnaryOperator):
                 for c, t in data_renames.items()
             },
         }
-        return ArrowTableStream(
+        return stream_from_derived_table(
             table.rename_columns([renames.get(c, c) for c in table.column_names]),
             tag_columns=[
                 tag_renames.get(c, c) for c in tag_columns if c not in tags_dropped

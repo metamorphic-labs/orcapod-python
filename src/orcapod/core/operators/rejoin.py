@@ -39,7 +39,7 @@ from orcapod.core.operators.meta_columns import (
     without_meta_columns,
 )
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.errors import InputValidationError, RejoinDifferingColumnWarning
 from orcapod.protocols.core_protocols import (
     DataProtocol,
@@ -467,7 +467,7 @@ class Rejoin(Join):
             + data_order
             + [name for name in table.column_names if name not in listed]
         )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             result_table,
             tag_columns=tuple(tag_order),
             data_tags=data_tag_names(tag_schema, data_schema),
