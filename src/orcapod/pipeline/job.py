@@ -320,6 +320,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._unresolved_sources: dict[str, dict[str, Any]] = {}
         self._rebound_source_keys: set[str] = set()
         self._sources_as_captured: dict[str, cp.StreamProtocol | None] = {}
+        self._pending_source_slots: dict[str, SourceJobNode] = {}
         self._has_run: bool = False
         # True only while the last run started has finished and committed its writes:
         # what the database then holds for each node is what that run left (ITL-1043).
@@ -362,7 +363,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         changed = sorted(
             {
                 node.name
-                for key, node in self._persistent_node_map.items()
+                for key, node in chain(
+                    self._persistent_node_map.items(),
+                    self._pending_source_slots.items(),
+                )
                 if isinstance(node, SourceJobNode)
                 and key in self._sources_as_captured
                 and node.bound_source is not self._sources_as_captured[key]
@@ -397,7 +401,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if key in self._invocation_lut:
                 continue
             compiled_key = key
-            slot = self._persistent_node_map.get(compiled_key)
+            slot = self._pending_source_slots.get(
+                compiled_key, self._persistent_node_map.get(compiled_key)
+            )
             if compiled_key in self._rebound_source_keys and isinstance(
                 slot, SourceJobNode
             ):
@@ -412,7 +418,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         stream = self._source_streams[key]
         compiled_key = key
         if compiled_key in self._rebound_source_keys:
-            slot = self._persistent_node_map.get(compiled_key)
+            slot = self._pending_source_slots.get(
+                compiled_key, self._persistent_node_map.get(compiled_key)
+            )
             if isinstance(slot, SourceJobNode):
                 stream = slot
         source = stream.bound_source if isinstance(stream, SourceJobNode) else stream
@@ -450,6 +458,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, SourceJobNode)
         ]
         super().compile()
+        self._pending_source_slots.clear()
 
         for slot in previous_slots:
             slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
@@ -685,8 +694,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             UnstorableColumnError: If *database* or *result_database* cannot store
                 a table of a node (ITL-1162); the job is left as it was.
         """
-        from orcapod.core.nodes.source_node import SourceNodeBase
-
         result_database_given = not isinstance(result_database, _Unchanged)
         database_changed = (
             database is not None and database is not self._database
@@ -698,18 +705,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
         )
 
+        slots = self._binding_slots()
         if sources is not None:
-            source_names = {
-                node.name
-                for node in (self._persistent_node_map or {}).values()
-                if isinstance(node, SourceNodeBase)
-            }
-            unknown = set(sources.keys()) - source_names
+            unknown = sources.keys() - slots.keys()
             if unknown:
                 raise ValueError(
                     f"bind() received source keys with no matching source slot "
                     f"(SourceJobNode): {sorted(unknown)}. "
-                    f"Known slot names: {sorted(source_names)}"
+                    f"Known slot names: {sorted(slots)}"
                 )
 
         # A database that cannot store a node's tables is refused before anything
@@ -720,30 +723,29 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # being bound may itself be a slot of another job with the same name.
         to_bind = sources or {}
         rebinding = [
-            (node, to_bind[node.name])
-            for node in (self._persistent_node_map or {}).values()
-            if isinstance(node, SourceJobNode) and node.name in to_bind
+            (slot, to_bind[name]) for name, slot in slots.items() if name in to_bind
         ]
-        prepared = self._prepare_source_bindings(rebinding)
         new_database = database if database is not None else self._database
         new_result_database = (
             self._result_database
             if isinstance(result_database, _Unchanged)
             else result_database
         )
-        if database_changed and new_database is not None:
-            self._require_storable_tables(new_database, new_result_database)
-
         # Every source is validated before anything changes: a refused source leaves
         # the job as it was, its database included (ITL-1112).
+        self._bind_sources(
+            rebinding,
+            slots.values(),
+            database_change=(new_database, new_result_database)
+            if database_changed and new_database is not None
+            else None,
+        )
         self._database = new_database
         self._result_database = new_result_database
         if database is not None:
             self._unresolved_database = None
         if result_database_given:
             self._unresolved_result_database = None
-
-        self._apply_source_bindings(prepared)
 
         if execution_context is not None:
             self._execution_context = execution_context
@@ -755,24 +757,46 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, slot: SourceJobNode, source: cp.StreamProtocol | None
     ) -> None:
         """Apply a setter change through the same transaction as bind()."""
-        self._apply_source_bindings(self._prepare_source_bindings([(slot, source)]))
+        self._bind_sources([(slot, source)], self._binding_slots().values())
+
+    def _binding_slots(self) -> dict[str, SourceJobNode]:
+        """Resolve active slots and materialize any leaves still awaiting compile."""
+        slots = {
+            node.name: node
+            for node in self._persistent_node_map.values()
+            if isinstance(node, SourceJobNode)
+        }
+        for name, (key, _) in self._capture_leaves.items():
+            if name in slots:
+                continue
+            node = self._pending_source_slots.get(key)
+            if node is None:
+                node = self._source_node_from_recording(key)
+                assign_graph_key(node, key)
+            slots[name] = node
+        return slots
 
     def _prepare_source_bindings(
-        self, rebinding: Rebinding
+        self, rebinding: Rebinding, slots: Iterable[SourceJobNode]
     ) -> list[tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]]:
         """Validate the prospective job and prepare each changed slot's row form."""
         nodes = self._persistent_node_map.values()
         # Walk the proposed bindings in input order so a refused batch names the
         # same receiving slot as a single bind, then check the rest of the graph.
+        all_nodes = tuple(
+            chain(
+                slots, (node for node in nodes if not isinstance(node, SourceJobNode))
+            )
+        )
         require_live_source_bindings(
-            chain((slot for slot, _ in rebinding), nodes),
+            chain((slot for slot, _ in rebinding), all_nodes),
             rebinding=rebinding,
         )
         for _, source in rebinding:
             if source is not None:
                 self._capture_input_key(source, {}, binding=True)
         require_consistent_sources(
-            ((f"node {node.label!r}", node) for node in nodes), rebinding
+            ((f"node {node.label!r}", node) for node in all_nodes), rebinding
         )
         prepared = [
             (
@@ -784,14 +808,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         ]
         refuse_restriction_conflicts(nodes, rebinding=rebinding)
         replacements = {id(slot): source for slot, source in rebinding}
-        slots = {
-            node.name: replacements.get(id(node), node.bound_source)
-            for node in nodes
-            if isinstance(node, SourceJobNode)
-        }
-        require_distinct_slot_bindings(slots.items())
-        with live_content_hashes():
-            self._validate_bound_execution_roles(prepared)
+        require_distinct_slot_bindings(
+            (slot.name, replacements.get(id(slot), slot.bound_source)) for slot in slots
+        )
         return prepared
 
     def _validate_bound_execution_roles(
@@ -799,6 +818,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         prepared: Sequence[
             tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]
         ],
+        binding_slots: Iterable[SourceJobNode],
     ) -> None:
         """Check live execution identities with the proposed bindings in isolation."""
         # Use fresh copies for changed slots and affected steps. Inspecting the
@@ -812,15 +832,26 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         steps: list[ContentIdentifiableProtocol] = []
         slots: list[tuple[str, cp.StreamProtocol]] = []
+        # A loaded step uses its saved identity even when a formerly bound
+        # upstream source could not be rebuilt in this process.
+        saved_unbound = (
+            self._saved_run.get("unbound_sources") if self._saved_run else None
+        )
+        for slot in binding_slots:
+            candidate = shadow.get(id(slot), slot)
+            slots.append((slot.name, candidate))
+            if (
+                not _has_execution_binding(candidate)
+                if saved_unbound is None
+                else slot.name in saved_unbound
+            ):
+                unbound.add(id(slot))
+
         nodes = cast(
             "Iterable[JobNode | SideEffectJobNode]", self._persistent_node_map.values()
         )
         for node in nodes:
             if isinstance(node, SourceJobNode):
-                slot = cast("SourceJobNode", shadow.get(id(node), node))
-                slots.append((slot.name, slot))
-                if not _has_execution_binding(slot):
-                    unbound.add(id(node))
                 continue
             candidate: ContentIdentifiableProtocol = node
             upstreams = node.upstreams
@@ -843,21 +874,62 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 shadow[id(node)] = replacement
                 candidate = replacement
             steps.append(candidate)
+
+        if self._invocation_lut.keys() - self._persistent_node_map.keys():
+            import networkx as nx
+
+            # Newly captured branches can use existing nodes or introduce their own
+            # leaves. Resolve both against the proposed bindings before publishing.
+            resolved: dict[str, cp.StreamProtocol] = {}
+            unbound_keys: set[str] = set()
+            for node in chain(nodes, binding_slots):
+                key = graph_key(node)
+                resolved[key] = shadow.get(id(node), cast("cp.StreamProtocol", node))
+                if id(node) in unbound:
+                    unbound_keys.add(key)
+            for key in nx.topological_sort(self._capture_graph):
+                if key in resolved:
+                    continue
+                input_keys = self._invocation_input_keys[key]
+                if any(up in unbound_keys for up in input_keys):
+                    unbound_keys.add(key)
+                    continue
+                inputs = tuple(resolved[up] for up in input_keys)
+                step: cp.StreamProtocol = self._node_from_invocation(
+                    self._invocation_lut[key], inputs
+                )
+                resolved[key] = step
+                steps.append(step)
         require_distinct_execution_roles(slots, steps)
 
-    def _apply_source_bindings(
+    def _bind_sources(
         self,
-        prepared: Sequence[
-            tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]
-        ],
+        rebinding: Rebinding,
+        slots: Iterable[SourceJobNode],
+        *,
+        restoring: bool = False,
+        database_change: tuple[ArrowDatabaseProtocol, ArrowDatabaseProtocol | None]
+        | None = None,
     ) -> None:
-        """Commit validated slot replacements and invalidate dependent predictions."""
+        """Validate and install a batch of job bindings as one transaction."""
+        slots = tuple(slots)
+        prepared = self._prepare_source_bindings(rebinding, slots)
+        if prepared:
+            with live_content_hashes():
+                self._validate_bound_execution_roles(prepared, slots)
+        if database_change is not None:
+            self._require_storable_tables(*database_change)
         if not prepared:
             return
         for slot, source, form in prepared:
+            key = graph_key(slot)
+            if key not in self._persistent_node_map:
+                self._sources_as_captured.setdefault(key, slot.bound_source)
+                self._pending_source_slots[key] = slot
             slot._apply_binding(source, form)  # pyright: ignore[reportPrivateUsage]  # install the validated row form
-            slot._update_modified_time()  # pyright: ignore[reportPrivateUsage]  # the job owns the slot's binding
-            self._rebound_source_keys.add(graph_key(slot))
+            if not restoring:
+                slot._update_modified_time()  # pyright: ignore[reportPrivateUsage]  # the job owns the slot's binding
+                self._rebound_source_keys.add(key)
             self._unresolved_sources.pop(slot.name, None)
             if source is None:
                 self._sources.pop(slot.name, None)
@@ -2545,7 +2617,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         from orcapod.core.nodes.source_node import SourceNode as _SourceNode
         from orcapod.pipeline.loaded_side_effects import LoadedSideEffectJobNode
 
-        job._sources = dict(sources)
+        job._sources = {
+            name: source for name, source in sources.items() if name not in slots
+        }
         job._unresolved_sources = unresolved_sources
 
         # Extract the live (data-inclusive) content hashes saved at run time.
@@ -2586,9 +2660,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for node_hash, bp_node in pipeline._persistent_node_map.items():
             if isinstance(bp_node, _SourceNode):
                 # Keeps the loaded slot's saved hashes and saved type texts (ITL-1138).
-                sjn = SourceJobNode._from_loaded_slot(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
-                    bp_node, bound_source=sources.get(bp_node.name)
-                )
+                sjn = SourceJobNode.from_stream(bp_node)
                 sjn._set_binding_owner(job)  # pyright: ignore[reportPrivateUsage]  # loading assigns the job's active slots
                 job._persistent_node_map[node_hash] = sjn
 
@@ -2672,6 +2744,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if u_node is not None and v_node is not None:
                 job_dag.add_edge(u_node, v_node)
         job._node_graph = job_dag
+
+        restored_slots = job._binding_slots()
+        job._bind_sources(
+            [
+                (slot, sources[name])
+                for name, slot in restored_slots.items()
+                if name in sources
+            ],
+            restored_slots.values(),
+            restoring=True,
+        )
 
         if effective_database is not None:
             job._distribute_databases()

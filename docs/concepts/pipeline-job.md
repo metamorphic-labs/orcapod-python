@@ -459,6 +459,8 @@ Every job also carries its blueprint as `job.pipeline`.
 
 ## Seeing the graph
 
+Use the pipeline API to make changes because `Pipeline.graph` and `PipelineJob.graph` are read-only NetworkX views.
+
 !!! caution "In development"
     `Pipeline.diagram()`, `PipelineJob.diagram()`, `PipelineDiagram` and its methods and
     arguments, the look of the picture and the notebook display may change in any release

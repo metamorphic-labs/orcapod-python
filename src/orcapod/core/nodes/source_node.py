@@ -2371,34 +2371,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     bound_source=stream,
                 )
 
-    @classmethod
-    def _from_loaded_slot(
-        cls, slot: SourceNode, bound_source: StreamProtocol | None
-    ) -> "SourceJobNode":
-        """Build the job node of a slot rebuilt from a saved job (``PipelineJob.load``).
-
-        The node takes the slot's saved hashes and saved type texts before *bound_source*
-        is checked, so a column saved with a class this process registers only now
-        (by building the source) is restored for the check (ITL-1138).
-
-        Args:
-            slot: The slot ``Pipeline.load`` rebuilt from the job file.
-            bound_source: The source rebuilt from the saved config, if any.
-
-        Raises:
-            SourceSpecMismatchError: If *bound_source* does not fit the slot.
-        """
-        node = cls(
-            name=slot.name,
-            tag_schema=slot.tag_schema,
-            data_schema=slot.data_schema,
-            arrow_schemas=slot._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
-        )
-        node._take_saved_state_of(slot)
-        if bound_source is not None:
-            node._bind(bound_source)
-        return node
-
     def as_node(self) -> SourceNode:
         """Return the lightweight ``SourceNode`` equivalent of this job node.
 

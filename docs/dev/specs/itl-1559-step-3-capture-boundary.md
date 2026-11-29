@@ -345,6 +345,7 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 75 | Capture a declaration made from a stream with the same digest as a recorded step. Also try a declaration made from schemas alone. Instantiate the blueprint unbound and supply distinct bindings. | Both branches run with outputs `[7, 9]` and `[17, 19]` | Same | Explicit `declared`, implicit `left` | Independent slots after bind | Main's wire keys | **Accept** either capture order and bind route |
 | 76 | Inspect `graph` before and after compile in a blueprint and a job | Legacy vertices, edges and attributes | Same | As on main | As on main | As on main | **Preserve** the public view |
 | 77 | Capture independent branches in one graph | Legacy capture checks | Each new slot and retained step visits the execution-role index once | Distinct | Distinct | As on main | **Check incrementally** |
+| 78 | Edit vertices, edges or attributes through `Pipeline.graph` or `PipelineJob.graph` | Edits change the public graph | Edits raise | As on main | As on main | As on main | **Expose a live read-only view**. Use the pipeline API to change a pipeline. |
 
 Rows 1–52 retain their earlier decisions. Rows 53–74 record additional capture and binding
 cases. Section 7.2 lists the three public membership and adjacency exceptions.
@@ -503,7 +504,7 @@ The follow-up examples use the same notation:
 | 64 | Read a stored result through `as_source(source_id="derived", tags_as_data={"id": "tag_copy"})` and add one to `tag_copy`. | `[2,3]`. |
 | 65 | Capture distinct steps under `d`, one over `a` and one over a projection of `b`. | Both run and are indexed under their original content-hash-ordered labels `d_1` and `d_2`. |
 | 66 | Repeat 53 or 54 with `name="alias"`. | Both graph types refuse, naming both slot names. |
-| 67 | Use a projection outside the graph and the equivalent step inside it. Create the alias at capture or make them equal by binding the inside input to the same source. | The legacy-identity error precedes recording or binding. |
+| 67 | Use a projection outside the graph and the equivalent step inside it. Create the alias at capture, while binding before or after compile, or while restoring a saved job. | The legacy-identity error precedes recording or binding, inside or outside a recording block. |
 | 68 | Declare the same leaf as `a` and `alias`, then pass the leaf directly as `a`. | Refuses with the two-slot diagnostic before adding the third branch. |
 | 69 | Try each foreign form through instantiation, bind and the setter. | Refuses before changing bindings. |
 | 70 | Capture inside `job.pipeline` from a separate root or its own slot. | Refuses and keeps the original branch on compile. |
@@ -514,6 +515,7 @@ The follow-up examples use the same notation:
 | 75 | Use a matching schema example or schemas alone, capture in either order, and bind distinct inputs together or separately to an unbound instance. | Both branches return main's rows in sync and async. |
 | 76 | Inspect public graph vertices, edges and attributes before and after compile. | The raw graph exposes legacy content keys, node attributes and plain edges as on main. |
 | 77 | Count the slot and step records offered by successive captures. | One slot and one step per branch. |
+| 78 | Edit the public NetworkX graph or an attribute dictionary. | Edits raise. NetworkX reads use the live legacy topology and read-only attribute snapshots. `graph.copy()` gives an independent, editable graph. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -697,7 +699,7 @@ sync and async where the graph runs.
 | 64 | `test_r64_stored_source_with_promoted_tags` | Accept, both rows |
 | 65 | `test_r65_duplicate_explicit_labels_and_public_lifecycle_match_main` | Main's labels, listings, rows and observer addresses |
 | 66 | `test_r66_same_leaf_different_mixed_slot_names_refused` | Refused in both orders |
-| 67 | `test_r67_slot_and_step_legacy_alias_refused`, `test_bind_namespace_cross_product`, `test_r67_rebind_checks_current_step_identity` | Both capture orders and receivers, all binding routes and a warmed step identity after rebinding |
+| 67 | `test_r67_slot_and_step_legacy_alias_refused`, `test_bind_namespace_cross_product`, `test_r67_rebind_checks_current_step_identity`, `test_r67_binding_checks_pending_capture`, `test_r67_instantiation_checks_bound_execution_roles`, `test_r67_load_checks_restored_execution_roles` | Both capture orders and receivers, pending and compiled binding routes, and a warmed step identity after rebinding |
 | 68 | `test_r68_implicit_name_matches_one_of_two_explicit_slots` | Refused before a third branch |
 | 69 | `test_r69_foreign_live_binding_refused` | Refused through all three binding entry points |
 | 70 | `test_r70_capture_into_job_derived_blueprint_refused` | Refused and compiled blueprint preserved |
@@ -708,6 +710,7 @@ sync and async where the graph runs.
 | 75 | `test_r75_schema_only_slot_binds_independently` | Main's rows with a matching example or schemas alone, both capture orders and both binding routes |
 | 76 | `test_r76_public_graph_preserves_capture_keys_and_attributes` | Main's public vertices, edges and attributes, before and after compile |
 | 77 | `test_r77_capture_reads_each_invocation_a_constant_number_of_times` | Linear execution-role record visits during capture |
+| 78 | `test_r76_public_graph_preserves_capture_keys_and_attributes` | NetworkX traversal, refused structural and attribute edits, and independent copies |
 
 Property tests:
 

@@ -6,10 +6,13 @@ import asyncio
 import json
 import re
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import networkx as nx
 import pytest
 
 import orcapod
@@ -1846,6 +1849,108 @@ def test_r67_rebind_checks_current_step_identity(entry: str, mode: str) -> None:
     ].to_pylist() == [23, 25]
 
 
+@pytest.mark.parametrize("recording", [False, True], ids=["outside", "inside"])
+@pytest.mark.parametrize(
+    ("entry", "compiled"),
+    [
+        pytest.param("bind", False, id="uncompiled-bind"),
+        ("bind", True),
+        ("setter", True),
+    ],
+)
+def test_r67_binding_checks_pending_capture(
+    entry: str, recording: bool, compiled: bool
+) -> None:
+    left, right = src("left", 3), src("right", 8)
+    outside = double.pod(left)
+    job = PipelineJob("pending", database=InMemoryArrowDatabase(), auto_compile=False)
+    with job:
+        _ = plus.pod(double.pod(SourceNode.from_stream(right, name="root")))
+    if compiled:
+        job.compile()
+    slot = job.source_pods.get("root")
+    database = job.database
+    modified = slot.last_modified if slot is not None else None
+    with job:
+        _ = plus.pod(outside, label="after_outside")
+
+    def change() -> None:
+        if entry == "bind":
+            job.bind(sources={"root": left}, database=InMemoryArrowDatabase())
+        else:
+            assert slot is not None
+            slot.bound_source = left
+
+    with job if recording else nullcontext():
+        roles = deepcopy(vars(vars(job)["_execution_roles"]))
+        refused(
+            job,
+            change,
+            f"Slot {slot_name_for(outside)!r} and an in-graph step share a legacy execution identity. "
+            "Capture the step inside the graph and reuse its output (ITL-1559).",
+        )
+        if slot is not None:
+            assert slot.bound_source is None
+            assert slot.last_modified == modified
+        assert job.database is database
+        assert vars(vars(job)["_execution_roles"]) == roles
+        assert vars(job)["_pending_source_slots"] == {}
+        assert vars(job)["_rebound_source_keys"] == set()
+    job.bind(sources={"root": right})
+    job.compile()
+    assert job.source_pods["root"].bound_source is right
+
+
+@pytest.mark.parametrize("recording", [False, True], ids=["outside", "inside"])
+def test_r67_instantiation_checks_bound_execution_roles(recording: bool) -> None:
+    left, right = src("left", 3), src("right", 8)
+    example = double.pod(right)
+    with Pipeline("instantiate") as blueprint:
+        root = SourceNode.from_stream(right, name="root")
+        outside = SourceNode.from_stream(example, name="outside")
+        _ = plus.pod(double.pod(root))
+        _ = plus.pod(outside, label="after_outside")
+    alias = double.pod(left)
+    with new_job() if recording else nullcontext() as receiver:
+        before = snapshot(receiver) if receiver is not None else None
+        refused(
+            blueprint,
+            lambda: PipelineJob.from_pipeline(
+                blueprint, sources={"root": left, "outside": alias}
+            ),
+            "Slot 'outside' and an in-graph step share a legacy execution identity. "
+            "Capture the step inside the graph and reuse its output (ITL-1559).",
+        )
+        if receiver is not None:
+            assert snapshot(receiver) == before
+
+
+@pytest.mark.parametrize("recording", [False, True], ids=["outside", "inside"])
+def test_r67_load_checks_restored_execution_roles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recording: bool
+) -> None:
+    from orcapod.pipeline import serialization
+
+    source = src()
+    with new_job() as job:
+        _ = double.pod(source, label="result")
+    path = tmp_path / "job.json"
+    job.save(path)
+    saved = json.loads(path.read_text())
+    saved["run"]["node_job_content_hashes"]["result"] = (
+        source.content_hash().to_string()
+    )
+    _ = path.write_text(json.dumps(saved))
+    monkeypatch.setattr(serialization, "resolve_source_from_config", lambda _: source)
+    with job if recording else nullcontext():
+        refused(
+            job,
+            lambda: PipelineJob.load(path),
+            "Slot 'a' and an in-graph step share a legacy execution identity. "
+            "Capture the step inside the graph and reuse its output (ITL-1559).",
+        )
+
+
 @pytest.mark.parametrize(
     ("receiver_kind", "entry"),
     [
@@ -2042,16 +2147,40 @@ def test_r76_public_graph_preserves_capture_keys_and_attributes(graph_type) -> N
     keys = (output.content_hash().to_string(), source.content_hash().to_string())
     assert tuple(graph.graph.nodes(data=True)) == tuple((key, {}) for key in keys)
     assert tuple(graph.graph.edges(data=True)) == ((keys[1], keys[0], {}),)
+    view = graph.graph
     graph.compile()
     assert tuple(graph.graph.nodes) == keys
     assert tuple(graph.graph.edges(data=True)) == ((keys[1], keys[0], {}),)
     for key, label in zip(keys, ("output", "a"), strict=True):
         node = graph.nodes[label]
-        assert graph.graph.nodes[key] == {
+        assert view.nodes[key] == {
             "label": label,
             "node_type": node.node_type,
             "pipeline_hash": node.pipeline_hash().to_string(),
         }
+    assert list(nx.topological_sort(view)) == [keys[1], keys[0]]
+    assert nx.ancestors(view, keys[0]) == {keys[1]}
+    assert tuple(view.reverse().edges(data=True)) == ((keys[0], keys[1], {}),)
+    encoded = json.loads(json.dumps(nx.node_link_data(view)))
+    assert encoded.get("edges", encoded.get("links")) == [
+        {"source": keys[1], "target": keys[0]}
+    ]
+    for edit in (
+        lambda: view.remove_edge(keys[1], keys[0]),
+        lambda: view.update(edges=[(keys[0], keys[1])]),
+        view.clear_edges,
+    ):
+        with pytest.raises(nx.NetworkXError):
+            edit()
+    with pytest.raises(TypeError):
+        view.nodes[keys[0]]["label"] = "changed"
+    with pytest.raises(TypeError):
+        view.edges[keys[1], keys[0]]["changed"] = True
+    copy = view.copy()
+    copy.remove_edge(keys[1], keys[0])
+    copy.nodes[keys[0]]["label"] = "changed"
+    assert view.has_edge(keys[1], keys[0])
+    assert view.nodes[keys[0]]["label"] == "output"
 
 
 @pytest.mark.parametrize("branches", [32, 64])
