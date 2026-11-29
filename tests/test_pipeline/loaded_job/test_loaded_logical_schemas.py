@@ -17,7 +17,11 @@ import pytest
 
 from orcapod.core.operators import Join
 from orcapod.databases import DeltaTableDatabase
-from orcapod.pipeline.serialization import LoadStatus
+from orcapod.pipeline.serialization import (
+    LoadStatus,
+    SavedSchemaVersionError,
+    deserialize_schema,
+)
 from orcapod.sources import DictSource
 from orcapod.logical_types.identifier import (
     LogicalTypeIdentifierError,
@@ -180,6 +184,48 @@ def test_name_only_saved_type_is_rejected(tmp_path: Path) -> None:
     )
     path.write_text(json.dumps(saved))
     with pytest.raises(ValueError, match="earlier version"):
+        op.PipelineJob.load(path)
+
+
+@pytest.mark.parametrize(
+    ("name", "metadata", "error", "guidance"),
+    [
+        (
+            "orcapod.path",
+            b'{"version":1}',
+            LogicalTypeIdentifierError,
+            "read it with a version that supports that identifier",
+        ),
+        (
+            "ArrayField@bd9faec8897568851259f6246886e938b4f4e91e14468bb7392006c58c5dddc3",
+            b'{"category":"orcapod.structural","identity":{"fields":[["x",'
+            b'{"logical":"orcapod.numpy.ndarray;7b2269676e6f7265223a5b5d2c2276657273696f6e223a317d"}]],'
+            b'"kind":"structural","name":"ArrayField"}}',
+            SavedSchemaVersionError,
+            "predates the value_hash declaration.*rebuild the job or schema",
+        ),
+    ],
+)
+def test_pre_value_hash_schema_refuses_load(
+    tmp_path: Path,
+    name: str,
+    metadata: bytes,
+    error: type[ValueError],
+    guidance: str,
+) -> None:
+    """Identifiers written by main before value_hash fail with recovery guidance."""
+    saved_type = f"extension<{name};{metadata.hex()}>"
+    with pytest.raises(error, match=f"Column 'value'.*{guidance}"):
+        deserialize_schema({"value": saved_type})
+
+    path = _save_logical_job(tmp_path, path_value, with_join=False)
+    saved = json.loads(path.read_text())
+    descriptor = next(
+        d for d in saved["pipeline"]["nodes"].values() if d["label"] == "value"
+    )
+    descriptor["output_schema"]["data"]["value"] = saved_type
+    path.write_text(json.dumps(saved))
+    with pytest.raises(error, match=f"node 'value'.*Column 'value'.*{guidance}"):
         op.PipelineJob.load(path)
 
 

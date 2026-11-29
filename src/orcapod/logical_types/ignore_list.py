@@ -402,12 +402,20 @@ class IgnoreListLogicalType(BaseLogicalType):
         return self._ignore
 
     def _extension_family(self) -> _ExtensionFamily:
+        try:
+            value_hash = self.VALUE_HASH
+        except AttributeError as exc:
+            raise ValueError(
+                f"Ignore-list logical type {self.EXTENSION_NAME!r} is missing "
+                "the VALUE_HASH declaration. Set VALUE_HASH to the same algorithm "
+                "label constant as its IgnoreListHandler.HASH_LABEL."
+            ) from exc
         return _family(
             self.EXTENSION_NAME,
             self.STORAGE_TYPE,
             self.VERSION,
             self.OPTIONS,
-            self.VALUE_HASH,
+            value_hash,
         )
 
     def get_arrow_extension_type(self) -> "pa.ExtensionType":

@@ -20,10 +20,12 @@ from orcapod.errors import TypeIdentityError
 from orcapod.hashing.arrow_hashers import StarfixArrowHasher
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.logical_types.ignore_list import (
+    IgnoreListLogicalType,
     checked_ignore,
     ignore_metadata,
     parse_ignore_metadata,
 )
+from orcapod.logical_types.registry import LogicalTypeRegistry
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from tests.test_logical_types.ignore_list_toy import (
     EXTENSION_NAME,
@@ -35,6 +37,27 @@ from tests.test_logical_types.ignore_list_toy import (
 TOY_MODULE = "tests.test_logical_types.ignore_list_toy"
 STRICT = b'{"ignore":[],"value_hash":"labelled_v1","version":1}'
 LENIENT = b'{"ignore":["label"],"value_hash":"labelled_v1","version":1}'
+
+
+def test_registration_refuses_legacy_ignore_list_subclass() -> None:
+    """An old subclass must declare the handler's label before it can register."""
+
+    class OldLabelled(IgnoreListLogicalType):
+        EXTENSION_NAME = EXTENSION_NAME
+        STORAGE_TYPE = LogicalLabelled.STORAGE_TYPE
+        VERSION = LogicalLabelled.VERSION
+        OPTIONS = LogicalLabelled.OPTIONS
+        python_type = Labelled
+        python_to_storage = LogicalLabelled.python_to_storage
+        storage_to_python = LogicalLabelled.storage_to_python
+
+    registry = LogicalTypeRegistry()
+    with pytest.raises(
+        ValueError,
+        match=r"orcapod\.test\.labelled.*missing the VALUE_HASH.*IgnoreListHandler\.HASH_LABEL",
+    ):
+        registry.register_logical_type(OldLabelled())
+    assert registry.registered_extension_names() == ()
 
 
 def _context(tmp_path: Path, ignore: Any) -> DataContext:
