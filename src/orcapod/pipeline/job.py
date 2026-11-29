@@ -2049,6 +2049,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_connector_kind,
             saved_database_kind,
             saved_source_kind,
+            warn_saved_tags_as_data,
         )
 
         path = _Path(path)
@@ -2131,6 +2132,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
             failure: Exception | None = None
+            source: cp.StreamProtocol | None = None
             try:
                 # Slots with equal saved configs share a rebuild. Storage credentials
                 # are outside source identity: two live objects that differ only in
@@ -2143,9 +2145,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         deepcopy(src_config)
                     )
                 source = sources_by_config[config_key]
+            except Warning:
+                # A warning treated as an error propagates (ITL-1331).
+                raise
             except Exception as exc:
                 failure = exc
-            else:
+            # A failed rebuild can leave a source or a nested source unbound.
+            # Check what the saved config uses regardless of what was rebuilt.
+            warn_saved_tags_as_data(src_config)
+            if failure is None:
                 if source is None:
                     unresolved_sources[spec_name] = src_config
                     continue
@@ -2176,9 +2184,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     spec_name,
                 )
             elif isinstance(failure, Warning):
-                # A warning turned into an error (a ProvisionalHashWarning under an
-                # error filter) is the caller's request: it propagates, never read as a
-                # source that could not be rebuilt (ITL-1331).
                 raise failure
             elif failure is not None:
                 logger.warning(
