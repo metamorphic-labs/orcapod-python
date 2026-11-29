@@ -535,6 +535,8 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
   candidate is not guaranteed valid under the final release. A version withdrawn in any
   data context is never released again.
 - Provisional operators are outside the freeze (developer, November 18, 2026, ITL-1266):
+  a provisional operator's behaviour and arguments may change in a later version, not only
+  its identity and hashes.
   `orcapod.operators.PROVISIONAL_OPERATORS` (`core/operators/provisional.py`) is the one
   list (name to the issue deciding its identity), and each listed class sets
   `PROVISIONAL = True` (a test checks they agree, and that every exported operator is either
