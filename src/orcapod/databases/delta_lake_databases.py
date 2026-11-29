@@ -3691,7 +3691,13 @@ class DeltaTableDatabase:
         )
 
     def to_config(self, db_registry: Any = None) -> dict[str, Any]:
-        """Serialize database configuration with credential values omitted."""
+        """Serialize the database with listed secret storage options omitted.
+
+        Option names are matched case-insensitively against the table in
+        `docs/concepts/pipeline-job.md` (Delta storage options omitted on save).
+        The root URI and all other option values are saved verbatim, including
+        any credentials embedded in URL or path values.
+        """
         config: dict[str, Any] = {
             "type": "delta_table",
             "root_uri": self._root_uri,  # renamed from "base_path"

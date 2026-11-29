@@ -1105,7 +1105,13 @@ class PostgreSQLConnector:
     # ── Serialization ─────────────────────────────────────────────────────────
 
     def to_config(self) -> dict[str, Any]:
-        """Serialize libpq connection settings with secret parameters omitted."""
+        """Serialize libpq connection settings.
+
+        When psycopg parses the full DSN and finds a top-level `password`,
+        `sslpassword`, or `oauth_client_secret`, serialize the remaining settings.
+        Save the original DSN verbatim if psycopg is unavailable, the full DSN
+        cannot be parsed, or none of those parameters is present.
+        """
         return self.config_for_resave(
             {"connector_type": "postgresql", "dsn": self._dsn}
         )

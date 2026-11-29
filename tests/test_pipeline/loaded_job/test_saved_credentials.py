@@ -833,15 +833,6 @@ def test_resaving_clean_retained_blocks_preserves_settings(
     loaded.save(target)
     field = "database" if binding == "delta" else "sources"
     saved = json.loads(target.read_text())["bindings"]
-    if binding == "postgresql":
-        (config,) = saved["sources"].values()
-        assert conninfo_to_dict(config["dsn"]) == conninfo_to_dict(CLEAN_DSN)
-        source_config["dsn"] = config["dsn"]
-    elif binding == "nested":
-        (config,) = saved["sources"].values()
-        dsn = config["inner_source"]["origin"]["dsn"]
-        assert conninfo_to_dict(dsn) == conninfo_to_dict(CLEAN_DSN)
-        source_config["inner_source"]["origin"]["dsn"] = dsn
     assert json.dumps(saved[field], indent=2) == json.dumps(bindings[field], indent=2)
 
 

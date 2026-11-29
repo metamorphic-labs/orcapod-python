@@ -558,9 +558,10 @@ the **Nodes** table below the picture for each node's columns and status.
 
 `job.save(path)` writes the graph, database locations and source settings to a JSON file.
 For an access-key pair, Delta saves the access-key ID and omits the secret access key.
-It also omits other recognized secret values, such as tokens and inline service-account
-keys. It saves all other values verbatim, including account names, client and tenant
-IDs, usernames, credential-file paths, role ARNs, and AWS external IDs.
+It also omits the other secret values listed in
+[Delta storage options omitted on save](#delta-storage-options-omitted-on-save).
+It saves all other values verbatim, including account names, client and tenant IDs,
+usernames, credential-file paths, role ARNs, and AWS external IDs.
 For PostgreSQL, when psycopg parses the connection string and finds `password`,
 `sslpassword`, or `oauth_client_secret`, it serializes the remaining settings. This
 includes omitting a URI password that psycopg returns as the `password` keyword.
@@ -578,8 +579,11 @@ Supply omitted credentials again through the backend's environment or its usual
 credential provider, such as a PostgreSQL password file. Supply a
 database explicitly with `PipelineJob.load(path, database=...)` or
 `PipelineJob.load(path, result_database=...)` when it needs explicit credentials or has
-moved. For a connector database (SQLite, PostgreSQL, SpiralDB), always pass the database
-built over your connector. If a source cannot be rebuilt, bind it after loading with
+moved. When a reloaded S3 Delta database has a saved access-key ID and no matching secret
+in its storage options, `list_table_paths()` raises `TableListingNotSupportedError` with
+a missing-secret cause, so pass a database configured with both credential options to
+`PipelineJob.load()`. For a connector database (SQLite, PostgreSQL, SpiralDB), always
+pass the database built over your connector. If a source cannot be rebuilt, bind it after loading with
 `job.bind(sources={...})`. Saving a loaded job writes the bound database's settings when
 available and otherwise keeps the recorded settings.
 
@@ -635,6 +639,22 @@ comes first, so loading it raises `ValueError` when it holds an operator over tw
 inputs that is not known to be commutative (`MergeJoin`, `SemiJoin`, or an operator that
 cannot be rebuilt in this process); build the job from its code and save it again. A file
 whose multi-input operators are all commutative (`Join`, `Rejoin`) loads as before.
+
+### Delta storage options omitted on save
+
+Delta matches these option names case-insensitively.
+
+| Options | Names omitted |
+| --- | --- |
+| AWS | `aws_secret_access_key`, `aws_secret_access_key_dynamodb`, `aws_session_token`, `aws_session_token_dynamodb`, `aws_sse_customer_key_base64`, `aws_token` |
+| Azure | `azure_client_secret`, `azure_fabric_session_token`, `azure_storage_access_key`, `azure_storage_account_key`, `azure_storage_client_secret`, `azure_storage_master_key`, `azure_storage_sas_key`, `azure_storage_sas_token`, `azure_storage_token` |
+| Google Cloud | `google_bearer_token`, `google_service_account_key` |
+| Databricks and Unity Catalog | `databricks_access_token`, `databricks_client_secret`, `databricks_token`, `unity_access_token`, `unity_client_secret` |
+| Unprefixed names | `access_key`, `access_token`, `account_key`, `bearer_token`, `certificate_password`, `client_secret`, `fabric_session_token`, `master_key`, `sas_key`, `sas_token`, `secret_access_key`, `service_account_key`, `session_token`, `sse_customer_key_base64`, `token` |
+| OpenDAL AWS and S3 options | `opendal.aws_secret_access_key`, `opendal.aws_session_token`, `opendal.aws_sse_customer_key_base64`, `opendal.aws_token`, `opendal.server_side_encryption_customer_key` |
+| OpenDAL Azure options | `opendal.azure_storage_access_key`, `opendal.azure_storage_account_key`, `opendal.azure_storage_master_key`, `opendal.azure_storage_sas_key`, `opendal.azure_storage_sas_token` |
+| OpenDAL Google Cloud and TOS options | `opendal.google_service_account_key`, `opendal.tos_secret_access_key`, `opendal.tos_security_token`, `opendal.volcengine_secret_access_key`, `opendal.volcengine_session_token` |
+| Other OpenDAL names | `opendal.access_key`, `opendal.access_key_secret`, `opendal.account_key`, `opendal.application_key`, `opendal.client_secret`, `opendal.credential`, `opendal.delegation`, `opendal.encryption_key`, `opendal.master_key`, `opendal.password`, `opendal.sas_key`, `opendal.sas_token`, `opendal.secret_access_key`, `opendal.secret_key`, `opendal.security_token`, `opendal.service_account_key`, `opendal.session_token`, `opendal.temp_url_key`, `opendal.token` |
 
 ## How it connects to other concepts
 
