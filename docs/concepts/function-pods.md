@@ -285,28 +285,16 @@ output (ITL-1150). The same types are faithful as a column, inside a list, and a
 dataclass, an `orcapod.dataclass` or a pydantic model: hold such a value in a dataclass
 field, or declare the plain type (`dict[str, list[int]]`).
 
-A dictionary key and a set element cannot be `np.float32` or `np.float16`
-(`dict[np.float32, int]`, `set[np.float32]`, at any depth): a float stored under such a type
-is narrowed, two distinct floats can become one stored value, and the dictionary or set would
-lose an entry. Such a parameter or output raises `NarrowFloatKeyError` when the pod is
-defined (ITL-1591). Declare the key or element as `float`. `np.float32` remains valid as a
-plain value, a list element and a dictionary value.
+A Python declaration of a dictionary key or set element as `np.float32` or
+`np.float16` raises `NarrowFloatKeyError` when the pod is defined (ITL-1591).
+The check follows nested Python types, including the stored fields of user classes.
+Two distinct values can narrow to the same stored value and lose an entry. Declare
+the key or element as `float` to retain double precision. Narrow floats are supported
+as plain values, list elements and dictionary values.
 
-#### What counts as a dict here
-
-At a declared Arrow input, an Arrow map or a bare list of structs with exactly the
-fields `key` and `value` counts as a dict regardless of intent. This includes plain,
-large and fixed-size lists. Custom logical types own their storage, whether Arrow
-carries the extension type directly or records it in field metadata. A registered
-class that exposes `set[str]` or `dict[str, int]` can therefore use float32-backed
-storage. The check follows the element type of Orcapod's native lists and sets and
-the declared fields of its user classes.
-
-The check runs when a type is declared and enters the pipeline. For example, a source
-that supplies a bare `large_list<struct<key: float32, value: int64>>` is refused.
-`Batch` can produce that same type by collecting a source's plain `key`/`value` struct
-column. The already-built result and its cached rows remain usable. Reading a saved
-schema also preserves the types it records.
+The same check applies when a source, stream input slot or `Data` declares a Python
+schema. Arrow tables and Arrow schemas use the existing Arrow conversion path.
+A narrow-float key or set element arriving as Arrow data can still lose an entry.
 
 Outputs are validated against the declared storage schema immediately, and accepted numeric
 exceptions are normalized so downstream pods, hashes and stored rows see the same value.

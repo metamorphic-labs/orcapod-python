@@ -8,13 +8,6 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 
-from orcapod.semantic_types.narrow_float_keys import (
-    require_schema_without_narrow_float_keys,
-)
-from orcapod.core.sources.polars_input import (
-    dataframe_with_input_schema,
-    require_polars_input_types,
-)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.stream_builder import SourceStreamBuilder
@@ -80,13 +73,7 @@ class DataFrameSource(RootSource):
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
 
-        if schema is not None:
-            require_schema_without_narrow_float_keys(
-                schema, converter=self.data_context.type_converter
-            )
-
         arrow_input_schema = None
-        input_schema = None
         # Keep pandas and Polars on their native paths even if they export Arrow.
         # For Arrow inputs, materialize once before Polars drops field metadata.
         if not isinstance(data, (pd.DataFrame, pl.DataFrame, pl.Series)) and (
@@ -106,20 +93,13 @@ class DataFrameSource(RootSource):
                     arrow_input, system_tag_columns, schema=schema
                 )
             arrow_input_schema = arrow_input.schema
-            require_schema_without_narrow_float_keys(
-                arrow_input_schema,
-                source_input=True,
-                converter=self.data_context.type_converter,
-            )
             # Polars rechunks native tables but preserves chunks on exporter inputs.
             df = cast(
                 pl.DataFrame,
                 pl.from_arrow(arrow_input, rechunk=isinstance(data, pa.Table)),
             )
         else:
-            df, input_schema = dataframe_with_input_schema(
-                data, self.data_context.type_converter
-            )
+            df = pl.DataFrame(data)
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
@@ -151,10 +131,6 @@ class DataFrameSource(RootSource):
             raise ValueError(f"TagProtocol column(s) not found in data: {missing}")
 
         arrow_table = df.to_arrow()
-        if arrow_input_schema is None:
-            require_polars_input_types(
-                arrow_table.schema, input_schema, self.data_context.type_converter
-            )
         if schema is not None:
             require_supported_nullable_types(schema)
             if arrow_input_schema is None:
@@ -182,7 +158,6 @@ class DataFrameSource(RootSource):
         builder = SourceStreamBuilder(self.data_context)
         result = builder.build(
             arrow_table,
-            input_types_checked=True,
             tag_columns=tag_columns,
             data_tags=source_data_tags(tag_columns, tag_only_columns),
             source_name=self._source_name,

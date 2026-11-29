@@ -38,13 +38,12 @@ from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.semantic_types.canonical_order import canonical_python_value
 from orcapod.semantic_types.narrow_float_keys import (
-    converting_existing_types,
-    require_schema_without_narrow_float_keys,
+    materializing_inferred_schema,
+    require_python_schema_without_narrow_float_keys,
 )
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, DataType, DataValue, Schema, SchemaLike
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import require_python_schema_without_narrow_float_keys
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +192,7 @@ class Datagram(ContentIdentifiableBase):
             if python_schema
             else inferred
         )
-        if python_schema:
+        if python_schema is not None:
             require_python_schema_without_narrow_float_keys(
                 python_schema, self.converter
             )
@@ -246,6 +245,7 @@ class Datagram(ContentIdentifiableBase):
             )
 
         table = arrow_utils.normalize_table_to_large_types(table)
+
         # Extract context from table if not provided externally
         if constants.CONTEXT_KEY in table.column_names and data_context is None:
             data_context = table[constants.CONTEXT_KEY].to_pylist()[0]
@@ -420,8 +420,7 @@ class Datagram(ContentIdentifiableBase):
         """
         if self._data_table is None:
             assert self._data_dict is not None
-            # Explicit Python types were checked when the datagram was built.
-            with converting_existing_types():
+            with materializing_inferred_schema():
                 self._data_table = self.converter.python_dicts_to_arrow_table(
                     [self._data_dict],
                     self._data_python_schema,
@@ -451,12 +450,9 @@ class Datagram(ContentIdentifiableBase):
             if self._data_table is not None:
                 self._data_arrow_schema = self._data_table.schema
             else:
-                with converting_existing_types():
-                    self._data_arrow_schema = (
-                        self.converter.python_schema_to_arrow_schema(
-                            self._ensure_python_schema()
-                        )
-                    )
+                self._data_arrow_schema = self.converter.python_schema_to_arrow_schema(
+                    self._ensure_python_schema()
+                )
         return self._data_arrow_schema
 
     def _ensure_context_table(self) -> pa.Table:
@@ -478,7 +474,7 @@ class Datagram(ContentIdentifiableBase):
         if not self._meta:
             return None
         if self._meta_table is None:
-            with converting_existing_types():
+            with materializing_inferred_schema():
                 self._meta_table = self.converter.python_dicts_to_arrow_table(
                     [self._meta], python_schema=self._meta_python_schema
                 )
@@ -775,11 +771,11 @@ class Datagram(ContentIdentifiableBase):
                 )
             )
         if prefixed:
-            with converting_existing_types():
+            with materializing_inferred_schema():
                 tables.append(
                     self.converter.python_dicts_to_arrow_table(
                         [prefixed],
-                        python_schema=new_inferred,
+                        python_schema=Schema({k: merged[k] for k in prefixed}),
                     )
                 )
         meta_names = list(new_d.meta_columns)
@@ -1025,14 +1021,9 @@ class Datagram(ContentIdentifiableBase):
             sub_schema = arrow_utils.schema_select(
                 self._data_table.schema, list(updates.keys())
             )
-            # This schema came from the held table. Only convert values for its
-            # existing fields, which can also represent operator-built types.
-            converter = self.converter
-            storage_rows = converter.python_dicts_to_struct_dicts(
-                [updates],
-                python_schema=converter.arrow_schema_to_python_schema(sub_schema),
+            update_table = self.converter.python_dicts_to_arrow_table(
+                [updates], arrow_schema=sub_schema
             )
-            update_table = pa.Table.from_pylist(storage_rows, schema=sub_schema)
             new_d = self.copy(include_cache=False)
             new_d._data_table = arrow_utils.hstack_tables(
                 self._data_table.drop_columns(list(updates.keys())), update_table
@@ -1087,6 +1078,11 @@ class Datagram(ContentIdentifiableBase):
             if name not in updates:
                 continue
             if isinstance(declared, pa.Field):
+                if updates[name] is None and not declared.nullable:
+                    raise ValueError(
+                        f"Column {name!r} is declared non-nullable"
+                        + f" ({declared}) but its value is None"
+                    )
                 arrow_fields[name] = declared.with_name(name)
             elif isinstance(declared, pa.DataType):
                 arrow_fields[name] = pa.field(
@@ -1094,30 +1090,28 @@ class Datagram(ContentIdentifiableBase):
                 )
             else:
                 python_schema[name] = declared
-        arrow_schema = pa.schema(list(arrow_fields.values()))
-        require_schema_without_narrow_float_keys(arrow_schema, converter=self.converter)
-        for name, field in arrow_fields.items():
-            if updates[name] is None and not field.nullable:
-                raise ValueError(
-                    f"Column {name!r} is declared non-nullable"
-                    f" ({column_types[name]}) but its value is None"
-                )
-        inferred = {n: value for n, value in updates.items() if n not in column_types}
-        tables: list[pa.Table] = []
-        if inferred:
-            tables.append(self.converter.python_dicts_to_arrow_table([inferred]))
-        if python_schema:
-            tables.append(
-                self.converter.python_dicts_to_arrow_table(
-                    [{n: updates[n] for n in python_schema}],
-                    python_schema=python_schema,
+        inferred_names = [n for n in updates if n not in column_types]
+        if inferred_names:
+            python_schema.update(
+                infer_python_schema_from_pylist_data(
+                    [{n: updates[n] for n in inferred_names}]
                 )
             )
+
+        tables: list[pa.Table] = []
+        if python_schema:
+            with materializing_inferred_schema():
+                tables.append(
+                    self.converter.python_dicts_to_arrow_table(
+                        [{n: updates[n] for n in python_schema}],
+                        python_schema=python_schema,
+                    )
+                )
         if arrow_fields:
             tables.append(
                 self.converter.python_dicts_to_arrow_table(
                     [{n: updates[n] for n in arrow_fields}],
-                    arrow_schema=arrow_schema,
+                    arrow_schema=pa.schema(list(arrow_fields.values())),
                 )
             )
         return arrow_utils.hstack_tables(*tables).select(list(updates))
@@ -1189,10 +1183,10 @@ class Datagram(ContentIdentifiableBase):
             # Arrow type. Existing columns keep their Arrow fields (converted
             # from the Python schema if the table was not loaded); only the new
             # columns are typed (declared) or inferred (undeclared).
-            new_columns = self._new_columns_table(updates, column_types or {})
             new_d = self.copy(include_cache=False)
             new_d._data_table = arrow_utils.hstack_tables(
-                self._ensure_data_table(), new_columns
+                self._ensure_data_table(),
+                self._new_columns_table(updates, column_types or {}),
             )
             new_d._data_dict = None
             new_d._data_python_schema = None

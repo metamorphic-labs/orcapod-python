@@ -19,6 +19,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import pyarrow as pa
 
 from orcapod import contexts
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
 import orcapod.core.row_ids as row_ids
@@ -146,6 +149,13 @@ class _FunctionPodBase(TraceableBase):
                 f"(schema keys: {list(data_function.input_data_schema.keys())})"
             )
         self._ctx_arg_name: str | None = ctx_arg_name
+        converter = self.data_context.type_converter
+        require_python_schema_without_narrow_float_keys(
+            self.input_data_schema, converter
+        )
+        require_python_schema_without_narrow_float_keys(
+            data_function.output_data_schema, converter
+        )
         # Register types for schema validation, excluding ctx (not a data column).
         self.data_context.type_converter.ensure_types_registered_for_schemas(
             self.input_data_schema,

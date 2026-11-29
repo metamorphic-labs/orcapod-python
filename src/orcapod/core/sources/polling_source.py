@@ -16,7 +16,7 @@ import logging
 import threading
 from collections.abc import Collection
 from math import floor
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
+from typing import Any, ClassVar, Generic, TYPE_CHECKING, TypeVar, cast
 
 import polars as pl
 import pyarrow as pa
@@ -24,24 +24,21 @@ from typing_extensions import override
 
 from orcapod.core.identity_chains import refuse_identity_io
 from orcapod.core.sources.base import RootSource
-from orcapod.core.sources.polars_input import (
-    dataframe_with_input_schema,
-    require_polars_input_types,
-)
 from orcapod.core.sources.source_ids import hash_source_name
+from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
     require_supported_nullable_types,
     validate_source_table,
 )
+from orcapod.core.streams.view import (
+    ViewStatus,
+    StreamView,
+)
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
-)
-from orcapod.core.streams.view import (
-    StreamView,
-    ViewStatus,
 )
 from orcapod.errors import (
     CursorInvalidatedError,
@@ -49,14 +46,13 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
-from orcapod.logical_types.canonical_form import declaration_form_schema
-from orcapod.semantic_types.narrow_float_keys import (
-    require_schema_without_narrow_float_keys,
-)
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
+from orcapod.types import ContentHash, ColumnConfig, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
     compute_schema_hash,
@@ -64,12 +60,11 @@ from orcapod.utils.schema_utils import (
 )
 
 if TYPE_CHECKING:
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from polars._typing import FrameInitTypes
 
-    from orcapod.core.sources.polars_input import PolarsInputSchema
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
-    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import Schema
 
 T = TypeVar("T")
@@ -341,9 +336,6 @@ class PollingSource(RootSource, Generic[T]):
         self._declared_arrow: pa.Schema | None = None
         unified_schema = self._impl.schema()
         if isinstance(unified_schema, pa.Schema):
-            require_schema_without_narrow_float_keys(
-                unified_schema, converter=self.data_context.type_converter
-            )
             require_supported_nullable_types(unified_schema)
             # Logical types in one form first: a field declared with its identifier
             # in ARROW:extension:* metadata is that logical type (ITL-640).
@@ -379,6 +371,9 @@ class PollingSource(RootSource, Generic[T]):
                 {k: v for k, v in unified_schema.items() if k not in tag_cols_set}
             )
             if self._declared_arrow is None:
+                require_python_schema_without_narrow_float_keys(
+                    unified_schema, self.data_context.type_converter
+                )
                 self._declared_arrow = declared_arrow_schema(
                     unified_schema, self.data_context.type_converter
                 )
@@ -914,20 +909,16 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
-        df, input_schema = dataframe_with_input_schema(
-            data, self.data_context.type_converter
-        )
+        df = pl.DataFrame(data)
         if len(df.columns) == 0:
             logger.debug(
                 "PollingSource %r: fetch returned data with no columns — skipping stream build",
                 self.source_id,
             )
             return None
-        return self._build_stream_from_df(df, input_schema)
+        return self._build_stream_from_df(df)
 
-    def _build_stream_from_df(
-        self, df: pl.DataFrame, input_schema: PolarsInputSchema
-    ) -> ArrowTableStream | None:
+    def _build_stream_from_df(self, df: pl.DataFrame) -> ArrowTableStream | None:
         """Build an ``ArrowTableStream`` from a Polars DataFrame.
 
         Returns ``None`` on the infer-once path when the batch has zero rows and
@@ -944,9 +935,6 @@ class PollingSource(RootSource, Generic[T]):
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
         raw = df.to_arrow()
-        require_polars_input_types(
-            raw.schema, input_schema, self.data_context.type_converter
-        )
         require_supported_nullable_types(raw.schema)
         arrow_table = arrow_utils.drop_system_columns(raw)
 
@@ -993,7 +981,6 @@ class PollingSource(RootSource, Generic[T]):
         builder = SourceStreamBuilder(self.data_context)
         result = builder.build(
             arrow_table,
-            input_types_checked=True,
             tag_columns=self._tag_columns,
             source_name=self._source_name,
             kind_part=self.kind_part(),

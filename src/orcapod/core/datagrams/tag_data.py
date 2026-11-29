@@ -26,6 +26,7 @@ import pyarrow as pa
 from orcapod import contexts
 from orcapod.core.datagrams.datagram import Datagram, context_key_field
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
+from orcapod.semantic_types.narrow_float_keys import materializing_inferred_schema
 from orcapod.system_constants import constants
 from orcapod.types import (
     ColumnConfig,
@@ -165,12 +166,13 @@ class Tag(Datagram):
                 table.drop_columns(list(replacements)), updated
             ).select(table.column_names)
         if additions:
-            added = self.converter.python_dicts_to_arrow_table(
-                [additions],
-                python_schema=infer_python_schema_from_pylist_data(
-                    [additions], default_type=str
-                ),
-            )
+            with materializing_inferred_schema():
+                added = self.converter.python_dicts_to_arrow_table(
+                    [additions],
+                    python_schema=infer_python_schema_from_pylist_data(
+                        [additions], default_type=str
+                    ),
+                )
             table = arrow_utils.hstack_tables(table, added)
         return table
 
@@ -251,12 +253,13 @@ class Tag(Datagram):
 
     def _ensure_system_tags_table(self) -> "pa.Table":
         if self._system_tags_table is None:
-            self._system_tags_table = (
-                self._data_context.type_converter.python_dicts_to_arrow_table(
-                    [self._system_tags],
-                    python_schema=self._system_tags_python_schema,
+            with materializing_inferred_schema():
+                self._system_tags_table = (
+                    self._data_context.type_converter.python_dicts_to_arrow_table(
+                        [self._system_tags],
+                        python_schema=self._system_tags_python_schema,
+                    )
                 )
-            )
         return self._system_tags_table
 
     # ------------------------------------------------------------------

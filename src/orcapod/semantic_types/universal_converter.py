@@ -17,7 +17,6 @@ import logging
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import nullcontext
 from datetime import date, datetime, timezone
 
 # Handle generic types
@@ -46,22 +45,15 @@ from orcapod.semantic_types.nested_none import (
     with_context,
 )
 from orcapod.semantic_types.narrow_float_keys import (
-    NarrowFloatKeyError,
-    checking_python_declarations,
-    converting_existing_types,
-    require_python_declaration_without_narrow_float_keys,
-    require_schema_without_narrow_float_keys,
-    require_supported_python_float_key,
+    require_python_schema_without_narrow_float_keys,
 )
 from orcapod.semantic_types.nested_storage import (
-    dict_entry_fields,
     NestedTypeNotStorableError,
     require_storable_in_struct_field,
 )
 from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
 from orcapod.types import DataType, Schema, SchemaLike
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import require_python_schema_without_narrow_float_keys
 
 if TYPE_CHECKING:
     from orcapod.logical_types.registry import LogicalTypeRegistry
@@ -310,7 +302,7 @@ class UniversalTypeConverter:
             ) | {type(None)}
         return _ARROW_NATIVE_TYPE_KEYS
 
-    def ensure_types_registered_for_schemas(self, *schemas: SchemaLike) -> None:
+    def ensure_types_registered_for_schemas(self, *schemas: Schema) -> None:
         """Ensure a LogicalType is registered for every annotation in schemas.
 
         Calls ``register_python_class`` for each annotation, which recursively
@@ -349,7 +341,6 @@ class UniversalTypeConverter:
                 except (
                     NestedNoneNotRestorableError,
                     NestedTypeNotStorableError,
-                    NarrowFloatKeyError,
                 ) as exc:
                     raise with_context(f"Column {name!r} ({annotation})", exc) from exc
 
@@ -495,7 +486,6 @@ class UniversalTypeConverter:
                     "Unparameterized 'set' is not supported. Use 'set[T]' with a concrete "
                     "element type (e.g. set[int], set[str])."
                 )
-            require_supported_python_float_key(args[0], is_set=True)
             inner = self.register_python_class(args[0])
             require_restorable_none(args[0], inner, self._is_user_class_extension)
             if self._logical_type_registry is not None and hasattr(
@@ -521,7 +511,6 @@ class UniversalTypeConverter:
                     "Unparameterized 'dict' is not supported. Use 'dict[K, V]' with concrete "
                     "key and value types (e.g. dict[str, int])."
                 )
-            require_supported_python_float_key(args[0], is_set=False)
             key_arrow = self.register_python_class(args[0])
             val_arrow = self.register_python_class(args[1])
             require_storable_in_struct_field(key_arrow)
@@ -543,10 +532,6 @@ class UniversalTypeConverter:
             # Registry hit (already synthesised)
             lt = self._logical_type_registry.get_by_python_type(annotation)
             if lt is not None:
-                if checking_python_declarations():
-                    require_python_declaration_without_narrow_float_keys(
-                        annotation, self
-                    )
                 return lt.get_arrow_extension_type()
 
             # Cycle detection (via the shared ContextVar-backed in_progress set)
@@ -971,10 +956,9 @@ class UniversalTypeConverter:
             )
 
         # Reconstruct and register
-        with converting_existing_types():
-            logical_type = factory.reconstruct_from_arrow(
-                arrow_extension_name, storage_type, metadata_dict, converter=self
-            )
+        logical_type = factory.reconstruct_from_arrow(
+            arrow_extension_name, storage_type, metadata_dict, converter=self
+        )
         require_readable(logical_type, extension_metadata)
         self._logical_type_registry.register_logical_type(logical_type)
         return logical_type.get_arrow_extension_type()
@@ -1012,8 +996,7 @@ class UniversalTypeConverter:
                 decodes nested positions (list elements, class fields); a column's own
                 null never reaches it.
         """
-        with converting_existing_types():
-            arrow_type = self.python_type_to_arrow_type(annotation)
+        arrow_type = self.python_type_to_arrow_type(annotation)
         if storage_value is None and not none_is_restorable(
             arrow_type, self._is_user_class_extension
         ):
@@ -1086,8 +1069,7 @@ class UniversalTypeConverter:
 
         # Convert and cache result
         arrow_type = self._convert_python_to_arrow(python_type)
-        if checking_python_declarations():
-            self._python_to_arrow_types[python_type] = arrow_type
+        self._python_to_arrow_types[python_type] = arrow_type
 
         return arrow_type
 
@@ -1103,11 +1085,7 @@ class UniversalTypeConverter:
         for field_name, python_type in python_schema.items():
             try:
                 arrow_type = self.python_type_to_arrow_type(python_type)
-            except (
-                NestedNoneNotRestorableError,
-                NestedTypeNotStorableError,
-                NarrowFloatKeyError,
-            ) as exc:
+            except (NestedNoneNotRestorableError, NestedTypeNotStorableError) as exc:
                 raise with_context(
                     f"Column {field_name!r} ({python_type})", exc
                 ) from exc
@@ -1388,36 +1366,33 @@ class UniversalTypeConverter:
                 * ``python_schema`` omitted — the Python schema is derived from
                   ``arrow_schema`` for value-conversion purposes; no type
                   registration is performed.
-                * ``python_schema`` supplied — it controls value conversion, and
-                  the Arrow schema controls the table layout. The converter logs
-                  a warning about possible incompatibility.
+                * ``python_schema`` supplied — both schemas are used as-is and a
+                  warning is logged if they are incompatible; no type
+                  registration is performed in either case.
 
         Returns:
             A PyArrow ``Table`` containing the converted data.
-
-        Raises:
-            NarrowFloatKeyError: If either declaration uses a narrow float as
-                a dict key or set element.
         """
-        if arrow_schema is not None:
-            require_schema_without_narrow_float_keys(arrow_schema, converter=self)
-            if python_schema is not None:
-                require_python_schema_without_narrow_float_keys(python_schema, self)
-                logger.warning(
-                    "Both Python and Arrow schemas are provided. If they are not compatible, this may lead to unexpected behavior."
-                )
-        if arrow_schema is None:
-            scope = (
-                nullcontext()
-                if python_schema is not None
-                else converting_existing_types()
+        if python_schema is not None:
+            require_python_schema_without_narrow_float_keys(python_schema, self)
+        if python_schema is not None and arrow_schema is not None:
+            logger.warning(
+                "Both Python and Arrow schemas are provided. If they are not compatible, this may lead to unexpected behavior."
             )
-            with scope:
-                if python_schema is None:
-                    python_schema = infer_python_schema_from_pylist_data(python_dicts)
-                # Auto-register types covered by a semantic-type factory.
-                self.ensure_types_registered_for_schemas(python_schema)
-                arrow_schema = self.python_schema_to_arrow_schema(python_schema)
+        if python_schema is None and arrow_schema is None:
+            # Infer schema from data if not provided
+            python_schema = infer_python_schema_from_pylist_data(python_dicts)
+
+        if arrow_schema is None:
+            # Convert to Arrow schema — auto-register any types that have a registered
+            # factory in the semantic-type system (e.g. Pydantic BaseModel subclasses,
+            # @dataclass classes, or any custom factory). This means DictSource users
+            # do not need to pre-register types via a function pod.
+            # ensure_types_registered_for_schemas is idempotent and thread-safe; it is
+            # a no-op for primitives and already-registered types.
+            assert python_schema is not None, "Python schema should not be None here"
+            self.ensure_types_registered_for_schemas(python_schema)
+            arrow_schema = self.python_schema_to_arrow_schema(python_schema)
 
         if python_schema is None:
             assert arrow_schema is not None, (
@@ -1425,10 +1400,9 @@ class UniversalTypeConverter:
             )
             python_schema = self.arrow_schema_to_python_schema(arrow_schema)
 
-        with converting_existing_types():
-            struct_dicts = self.python_dicts_to_struct_dicts(
-                python_dicts, python_schema=python_schema
-            )
+        struct_dicts = self.python_dicts_to_struct_dicts(
+            python_dicts, python_schema=python_schema
+        )
 
         # TODO: add more helpful message here
         return pa.Table.from_pylist(struct_dicts, schema=arrow_schema)
@@ -1526,10 +1500,6 @@ class UniversalTypeConverter:
         if self._logical_type_registry is not None:
             lt = self._logical_type_registry.get_by_python_type(python_type)
             if lt is not None:
-                if checking_python_declarations():
-                    require_python_declaration_without_narrow_float_keys(
-                        python_type, self
-                    )
                 return lt.get_arrow_extension_type()
 
         # Handle typeddict look up
@@ -1593,7 +1563,6 @@ class UniversalTypeConverter:
                 raise ValueError(
                     f"dict type must have exactly two type arguments, got: {args}"
                 )
-            require_supported_python_float_key(args[0], is_set=False)
             key_type = self.python_type_to_arrow_type(args[0])
             value_type = self.python_type_to_arrow_type(args[1])
             require_storable_in_struct_field(key_type)
@@ -1640,7 +1609,6 @@ class UniversalTypeConverter:
                 raise ValueError(
                     f"set type must have exactly one type argument, got: {args}"
                 )
-            require_supported_python_float_key(args[0], is_set=True)
             element_type = self.python_type_to_arrow_type(args[0])
             require_restorable_none(
                 args[0], element_type, self._is_user_class_extension
@@ -1739,12 +1707,17 @@ class UniversalTypeConverter:
             element_type = arrow_type.value_type
 
             # Check if this is a dict representation: list<struct<key, value>>
-            if (entry_fields := dict_entry_fields(arrow_type)) is not None:
-                key_field, value_field = entry_fields
-                key_python_type = self.arrow_type_to_python_type(key_field.type)
-                value_python_type = self.arrow_type_to_python_type(value_field.type)
+            if pa.types.is_struct(element_type):
+                field_names = [field.name for field in element_type]
+                if set(field_names) == {"key", "value"}:
+                    # This is a dict
+                    key_field = next(f for f in element_type if f.name == "key")
+                    value_field = next(f for f in element_type if f.name == "value")
 
-                return dict[key_python_type, value_python_type]
+                    key_python_type = self.arrow_type_to_python_type(key_field.type)
+                    value_python_type = self.arrow_type_to_python_type(value_field.type)
+
+                    return dict[key_python_type, value_python_type]
 
             # Regular list
             element_python_type = self.arrow_type_to_python_type(element_type)
@@ -1905,8 +1878,7 @@ class UniversalTypeConverter:
 
         # Get the Arrow type for this Python type
         # TODO: check if this step is necessary
-        with converting_existing_types():
-            _ = self.python_type_to_arrow_type(python_type)
+        _ = self.python_type_to_arrow_type(python_type)
 
         # Create conversion function based on type
 
@@ -2062,25 +2034,30 @@ class UniversalTypeConverter:
             element_type = arrow_type.value_type
 
             # Check if this is a dict representation
-            if (entry_fields := dict_entry_fields(arrow_type)) is not None:
-                key_field, value_field = entry_fields
-                key_converter = self.get_arrow_to_python_converter(key_field.type)
-                value_converter = self._nested_value_converter(value_field.type)
+            if pa.types.is_struct(element_type):
+                field_names = [field.name for field in element_type]
+                if set(field_names) == {"key", "value"}:
+                    # Dict representation
+                    key_field = next(f for f in element_type if f.name == "key")
+                    value_field = next(f for f in element_type if f.name == "value")
 
-                def convert_entries(value: Any) -> dict[Any, Any]:
-                    if not value:
-                        return {}
-                    converted = {}
-                    for item in value:
-                        # A null entry is not a key/value pair: never drop it.
-                        if item is None:
-                            raise unrestorable_none_error(element_type)
-                        converted[key_converter(item["key"])] = value_converter(
-                            item["value"]
-                        )
-                    return converted
+                    key_converter = self.get_arrow_to_python_converter(key_field.type)
+                    value_converter = self._nested_value_converter(value_field.type)
 
-                return convert_entries
+                    def convert_entries(value: Any) -> dict[Any, Any]:
+                        if not value:
+                            return {}
+                        converted = {}
+                        for item in value:
+                            # A null entry is not a key/value pair: never drop it.
+                            if item is None:
+                                raise unrestorable_none_error(element_type)
+                            converted[key_converter(item["key"])] = value_converter(
+                                item["value"]
+                            )
+                        return converted
+
+                    return convert_entries
 
             # Regular list
             element_converter = self._nested_value_converter(element_type)

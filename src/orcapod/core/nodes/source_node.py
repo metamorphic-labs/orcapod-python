@@ -23,8 +23,7 @@ import pyarrow as pa
 
 from orcapod import contexts
 from orcapod.semantic_types.narrow_float_keys import (
-    NarrowFloatKeyError,
-    require_schema_without_narrow_float_keys,
+    require_python_schema_without_narrow_float_keys,
 )
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
@@ -72,7 +71,6 @@ from orcapod.utils.schema_utils import (
     arrow_schema_identity,
     compute_schema_hash,
     declared_arrow_schema,
-    require_python_schema_without_narrow_float_keys,
 )
 
 if TYPE_CHECKING:
@@ -418,8 +416,6 @@ def _columns_without_arrow_type(
             seen.add(name)
             try:
                 declared_arrow_schema({name: python_type}, converter)
-            except NarrowFloatKeyError:
-                raise
             except (ValueError, TypeError):
                 missing.append((name, python_type))
     return missing
@@ -579,8 +575,6 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                     "arrow_schemas is given by tag_schema and data_schema already"
                 )
             converter = self.data_context.type_converter
-            require_schema_without_narrow_float_keys(tag_schema, converter=converter)
-            require_schema_without_narrow_float_keys(data_schema, converter=converter)
             # Logical types in one form first: a field declared with its identifier
             # in ARROW:extension:* metadata is that logical type (ITL-640).
             tag_schema = declaration_form_schema(tag_schema, converter)
@@ -588,12 +582,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             arrow_schemas = (tag_schema, data_schema)
             tag_schema = Schema(converter.arrow_schema_to_python_schema(tag_schema))
             data_schema = Schema(converter.arrow_schema_to_python_schema(data_schema))
-        elif arrow_schemas is not None and not _inherited_types:
+        elif not _inherited_types:
             converter = self.data_context.type_converter
-            for schema in arrow_schemas:
-                require_schema_without_narrow_float_keys(schema, converter=converter)
-            # A supplied Arrow mapping may cover Python types the converter does
-            # not know. Still check both roles for prohibited Python declarations.
             require_python_schema_without_narrow_float_keys(tag_schema, converter)
             require_python_schema_without_narrow_float_keys(data_schema, converter)
         self._name = name
@@ -1692,6 +1682,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     "SourceJobNode requires either explicit tag_schema/data_schema "
                     "or a bound_source to derive schemas from."
                 )
+            if not _inherited_types:
+                converter = contexts.resolve_context(data_context).type_converter
+                for schema in (tag_schema, data_schema):
+                    if schema is not None:
+                        require_python_schema_without_narrow_float_keys(
+                            schema, converter
+                        )
             derived_tag, derived_data = bound_source.output_schema()
             if arrow_schemas is None:
                 # Each role's Arrow schema from where that role comes from: an omitted
@@ -1708,19 +1705,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     if data_schema is None
                     else declared_arrow_schema(data_schema, converter),
                 )
-            elif not _inherited_types:
-                # Both Arrow schemas were supplied by the caller. Only the Python
-                # roles that were supplied are declarations.
-                converter = contexts.resolve_context(data_context).type_converter
-                for schema in arrow_schemas:
-                    require_schema_without_narrow_float_keys(
-                        schema, converter=converter
-                    )
-                for python_schema in (tag_schema, data_schema):
-                    if python_schema is not None:
-                        require_python_schema_without_narrow_float_keys(
-                            python_schema, converter
-                        )
             if tag_schema is None:
                 tag_schema = derived_tag
             if data_schema is None:

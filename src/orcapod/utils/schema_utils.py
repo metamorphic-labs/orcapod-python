@@ -10,11 +10,6 @@ from typing import Any, Union, get_args, get_origin, get_type_hints
 import pyarrow as pa
 
 from orcapod.errors import InputValidationError
-from orcapod.semantic_types.narrow_float_keys import (
-    NarrowFloatKeyError,
-    require_python_declaration_without_narrow_float_keys,
-)
-from orcapod.semantic_types.nested_none import with_context
 from orcapod.types import ContentHash, Schema, SchemaLike
 from orcapod.utils.output_containers import EXCLUDED_OUTPUT_CONTAINERS
 
@@ -628,8 +623,6 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
     """
     try:
         return converter.python_schema_to_arrow_schema(schema)
-    except NarrowFloatKeyError:
-        raise
     except (TypeError, ValueError):
         pass
     optional = getattr(schema, "optional_fields", frozenset())
@@ -640,36 +633,11 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
         )
         try:
             converted = converter.python_schema_to_arrow_schema(single)
-        except NarrowFloatKeyError:
-            raise
         except (TypeError, ValueError):
             converter.ensure_types_registered_for_schemas(single)
             converted = converter.python_schema_to_arrow_schema(single)
         fields.append(converted.field(name))
     return pa.schema(fields)
-
-
-def require_python_schema_without_narrow_float_keys(
-    schema: SchemaLike, converter: Any
-) -> None:
-    """Check a Python declaration when its Arrow conversion is deferred or optional.
-
-    Use the converter's narrow key and element check. Other conversion errors
-    belong to the path that requires the converter to produce an Arrow type.
-    """
-    for name, python_type in schema.items():
-        try:
-            require_python_declaration_without_narrow_float_keys(python_type, converter)
-        except NarrowFloatKeyError as exc:
-            raise with_context(f"Column {name!r} ({python_type})", exc) from exc
-        except (NameError, TypeError, ValueError):
-            pass
-        try:
-            declared_arrow_schema({name: python_type}, converter)
-        except NarrowFloatKeyError:
-            raise
-        except Exception:  # noqa: BLE001 - conversion is optional here
-            continue
 
 
 def compute_schema_hash(

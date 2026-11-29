@@ -25,9 +25,6 @@ from orcapod.core.sources.source_ids import (
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError, RowIdentifierError
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
-from orcapod.semantic_types.narrow_float_keys import (
-    require_schema_without_narrow_float_keys,
-)
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash
 from orcapod.utils import arrow_utils, schema_utils
@@ -573,8 +570,6 @@ class SourceStreamBuilder:
         data_tags: Collection[str] = (),
         *,
         hash_in_key_order: bool = False,
-        inherited_types: bool = False,
-        input_types_checked: bool = False,
     ) -> SourceStreamResult:
         """Run the full enrichment pipeline.
 
@@ -594,10 +589,6 @@ class SourceStreamBuilder:
                 which changes when rows are reordered unless ``hash_in_key_order`` is
                 given; pass an explicit value when the source id must survive
                 reordering.
-            inherited_types: The table retains already-built upstream types, as
-                when a derived source copies a tag into data.
-            input_types_checked: The source handled validation of any declarations
-                before passing the table to the builder.
             record_id_columns: The key columns whose values identify a row, in key
                 order: the row identifier is their canonical JSON
                 (``key_row_identifier``), which follows the row regardless of its
@@ -670,14 +661,6 @@ class SourceStreamBuilder:
         if found := schema_utils.schema_hash_rejected_columns(table.schema):
             raise schema_utils.schema_hash_rejected_columns_error(
                 found, tag_columns_tuple, data_tags_tuple, system_tag_columns_tuple
-            )
-        # Nor is a dict keyed by, or a set of, float32 or float16 (ITL-1591): refused
-        # here first, as the stream refuses it, before any key column or hash.
-        if not inherited_types and not input_types_checked:
-            require_schema_without_narrow_float_keys(
-                table.schema,
-                source_input=True,
-                converter=self._data_context.type_converter,
             )
 
         # 1. Drop system columns from raw input.

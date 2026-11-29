@@ -97,7 +97,7 @@ class DeltaTableSource(RootSource):
         self._tag_only_columns: tuple[str, ...] = tuple(
             c for c in self._tag_columns if c not in data_tags
         )
-        result = self._build(table, inherited_types=False)
+        result = self._build(table)
         self._stream = result.stream
         self._tag_columns = result.tag_columns
         self._system_tag_columns = result.system_tag_columns
@@ -112,7 +112,7 @@ class DeltaTableSource(RootSource):
             self._delta_table, as_large_types=True
         ).to_table()
 
-    def _build(self, table: "pa.Table", *, inherited_types: bool) -> SourceStreamResult:
+    def _build(self, table: "pa.Table") -> SourceStreamResult:
         """Enrich ``table`` as this source's stream (source info, system tags)."""
         builder = SourceStreamBuilder(self.data_context)
         return builder.build(
@@ -123,7 +123,6 @@ class DeltaTableSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns or (),
             system_tag_columns=self._system_tag_columns,
-            inherited_types=inherited_types,
         )
 
     @override
@@ -159,7 +158,7 @@ class DeltaTableSource(RootSource):
         if same_rows(self._table, table, ordered=not self._record_id_columns):
             self._version = version
             return False
-        stream = self._build(table, inherited_types=True).stream
+        stream = self._build(table).stream
         self._version = version
         self._stream = stream
         self._table = table

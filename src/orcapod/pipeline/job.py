@@ -2043,7 +2043,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_database_kind,
             saved_source_kind,
         )
-        from orcapod.semantic_types.narrow_float_keys import NarrowFloatKeyError
 
         path = _Path(path)
         with open(path) as f:
@@ -2167,9 +2166,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     spec_name,
                     spec_name,
                 )
-            elif isinstance(failure, NarrowFloatKeyError):
-                failure.add_note(f"{path}: source {spec_name!r}")
-                raise failure
             elif isinstance(failure, Warning):
                 # A warning turned into an error (a ProvisionalHashWarning under an
                 # error filter) is the caller's request: it propagates, never read as a

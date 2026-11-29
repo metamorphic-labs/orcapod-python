@@ -11,6 +11,7 @@ from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
+from orcapod.types import Schema
 from orcapod.logical_types.canonical_form import (
     declaration_form_field,
     declaration_form_schema,
@@ -22,11 +23,6 @@ from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     require_readable,
 )
-from orcapod.semantic_types.narrow_float_keys import (
-    NarrowFloatKeyError,
-    saved_source_schema_errors,
-)
-from orcapod.types import Schema
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -691,22 +687,12 @@ def resolve_source_from_config(
         )
     cls = SOURCE_REGISTRY[source_type]
     try:
-        # Let the input schema reach the identity check even if it contains a
-        # legacy narrow key. This checks live input, independently of saved schemas.
-        schema_errors: list[NarrowFloatKeyError] = []
-        token = saved_source_schema_errors.set(schema_errors)
-        try:
-            source = cls.from_config(config, db_registry=db_registry)
-        finally:
-            saved_source_schema_errors.reset(token)
-        if schema_errors:
-            saved_hash = config.get("pipeline_hash")
-            if saved_hash is None or source.pipeline_hash().to_string() != saved_hash:
-                raise schema_errors[0]
-        return source
-    except (NarrowFloatKeyError, Warning):
-        # A changed input schema and a warning turned into an error propagate
-        # instead of becoming a proxy for a source that could not be rebuilt.
+        # All sources accept db_registry — always forward it.
+        # Sources that don't embed database references simply ignore it.
+        return cls.from_config(config, db_registry=db_registry)
+    except Warning:
+        # A warning turned into an error (a ProvisionalHashWarning under an error
+        # filter) propagates; it is not a source that could not be rebuilt (ITL-1331).
         raise
     except Exception:
         if fallback_to_proxy:
@@ -1569,11 +1555,7 @@ def deserialize_arrow_schema(
 
 
 def parse_arrow_type_string(type_str: str, type_converter: Any | None = None) -> Any:
-    """Restore a saved Arrow type string as a ``pa.DataType``.
-
-    Saved types describe schemas that already existed. Declaration checks belong
-    at the points where callers introduce a type, so reading the text preserves
-    legacy types, including narrow float dict keys and set elements.
+    """Parse an Arrow type string into a ``pa.DataType``.
 
     Handles both primitive types (``"int64"``, ``"large_string"``) and
     nested types (``"list<item: int64>"``, ``"struct<a: int64, b: string>"``,
