@@ -373,9 +373,9 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 
 | Location | What is hashed | Algorithm / label | Used as | Call sites |
 |---|---|---|---|---|
-| structure hasher | a Python value as a tagged JSON tree | SHA-256 of canonical JSON, `semantic_v1` | `pipeline_hash()`, structure-based `content_hash()` for root sources, datagrams and standalone pods, type and function hashes, and names built on schema hashes | `hashing/semantic_hashing/semantic_hasher.py:SemanticAwarePythonHasher._hash_to_content_hash` |
+| structure hasher | a Python value as a tagged JSON tree | SHA-256 of canonical JSON, `semantic_v1` | `pipeline_hash()`, structure-based `content_hash()` for root sources and standalone pods, type and function hashes, and names built on schema hashes | `hashing/semantic_hashing/semantic_hasher.py:SemanticAwarePythonHasher._hash_to_content_hash` |
 | three-chain hashes | a typed entry with its list of upstream chains, or the pipeline hash paired with one chain | SHA-256 of canonical JSON, labelled `source_chain_v1`, `name_chain_v1`, `content_hash_v1` or `node_hash_v1` | chain inputs and outputs of the chain and combined identity accessors | `core/identity_chains.py:_hash`, `core/identity_chains.py:_pool_group`, `core/identity_chains.py:IdentityChainsMixin._identity_hash`, `core/identity_chains.py:IdentityChainsMixin._identity_chain_hash`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.hash_chain`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.<genexpr>`, `core/identity_chains.py:IdentityChainsMixin.content_hash`, `core/identity_chains.py:IdentityChainsMixin.node_hash`, `core/sources/polling_source.py:PollingSource._identity_node_pipeline_hash` |
-| Arrow hasher | a table after the semantic visitor | starfix, `arrow_v1` (a table Orcapod built: float rule on); `hash_table_strict`: `arrow_strict_v1` (a pyarrow table given as a value: every bit counts); `hash_table_ordered`: `arrow_ordered_v1` (a library value's digest: every bit counts); `hash_schema`: `arrow_schema_v1` | row data hashes, entry ids, row keys, default source ids, table values; every schema in an identity | `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_strict`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_ordered`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_schema`, `hashing/arrow_hashers.py:StarfixArrowHasher._digest`, `hashing/starfix_digest.py:_digest_table`, `hashing/starfix_digest.py:digest_schema` |
+| Arrow hasher | a table after the semantic visitor | starfix, `arrow_v1` (a table Orcapod built: float rule on); `hash_table_strict`: `arrow_strict_v1` (a pyarrow table given as a value: every bit counts); `hash_table_ordered`: `arrow_ordered_v1` (a library value's digest: every bit counts); `hash_schema`: `arrow_schema_v1` | datagram hashes, raw-stream identity table inputs, entry ids, row keys, default source ids, table values; every schema in an identity | `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_strict`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_ordered`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_schema`, `hashing/arrow_hashers.py:StarfixArrowHasher._digest`, `hashing/starfix_digest.py:_digest_table`, `hashing/starfix_digest.py:digest_schema` |
 | file hasher | a file's bytes | SHA-256 of the bytes, label `sha256`. Hashers, cache writes, and data context loading reject other algorithms. Direct cache lookups for other labels miss (ITL-1155). Custom file hasher results are verified against SHA-256 of the file bytes. | `File` value hash | `hashing/hash_utils.py:hash_file`, `hashing/semantic_hashing/builtin_handlers.py:FileHandler.handle`, `hashing/file_hashers.py:verified_file_hash`, `hashing/file_hashers.py:canonical_file_hash`, `hashing/file_hashers.py:_validated_file_digest`, `hashing/hash_cachers.py:InMemoryHashCacher.put`, `hashing/hash_cachers.py:SqliteHashCacher.get`, `hashing/hash_cachers.py:SqliteHashCacher.put`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.get`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.put` |
 | directory hasher | a directory tree | Merkle tree of SHA-256 entries, `directory_v1`; file leaves taken with their label. The handler verifies custom directory hashes against the library Merkle procedure. | `Directory` value hash | `hashing/directory_hashers.py:BasicDirectoryHasher.hash_directory`, `hashing/directory_hashers.py:_hash_dir`, `hashing/semantic_hashing/builtin_handlers.py:DirectoryHandler.handle`, `hashing/directory_hashers.py:verified_directory_hash`, `hashing/directory_hashers.py:canonical_directory_hash` |
 | array value hash | an array: element digest, then order, byte order, struct layout | SHA-256, `ndarray_v1` (the element digest is a step of the same algorithm) | `numpy.ndarray` value hash | `logical_types/numpy_type.py:array_value_digest`, `logical_types/array_format.py:array_digest_v1` |
@@ -1279,9 +1279,10 @@ Join rows on these tied paths infer their system-tag fields from values.
 > in member order (the procedure `group_v1` names for its system tags), and
 > `join_v1:<hex>` for a key that is a data-tag on several inputs of a `Join`, over the members'
 > tokens sorted (a missing token last), because a join meets its inputs in an order that
-> is not canonical. The token holds no `::`, so it never reads as a row's token. Source
-> info enters no content or pipeline hash; an operator node's record hash, which includes
-> the source-info columns (ITL-1019), takes a merged token as it takes any token.
+> is not canonical. The token holds no `::`, so it never reads as a row's token. An
+> operator node's source chain follows its inputs. Its record hash includes the
+> source-info columns (ITL-1019) and takes a merged token like any other token. A raw
+> stream also includes source info in its identity table.
 
 > **Why fold rather than list-wrap.** A many-to-one operator turns user tag and data columns
 > into `list[T]`, but system tag columns must stay scalar: `entry_id_preimage`
@@ -2018,12 +2019,11 @@ What a schema must therefore agree on to be one identity:
 
 ## 9. Arrow Table Hash (`arrow_v1`)
 
-Every Arrow-derived hash in the sites above (row data hashes, `record_id`s built from a
-default `source_id`, the entry, instance and record ids of §3, operator and cached-source
-record hashes,
-datagram and stream hashes) comes from `StarfixArrowHasher.hash_table`, which returns
-`ContentHash(method="arrow_v1", digest=D)` (a pyarrow table given as a value takes
-`hash_table_strict` instead, below). `D` is 35 bytes: the starfix hash format number
+`StarfixArrowHasher.hash_table` hashes datagram payloads, tables for default in-memory
+source ids, entry, instance and pipeline record preimages, and operator and cached-source
+records. It also hashes the identity table that contributes to a raw stream's source
+chain. It returns `ContentHash(method="arrow_v1", digest=D)`. A pyarrow table given as a
+value uses `hash_table_strict` (below). `D` is 35 bytes: the starfix hash format number
 `00 00 02` followed by a SHA-256 digest (hash format 2), computed by `starfix` 0.6.0 or
 newer, the Rust implementation. With the float options off it is byte-identical to the
 pure-Python starfix-python 0.5.0 that Orcapod used before (ITL-1179), except for two
