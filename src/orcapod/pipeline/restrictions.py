@@ -190,13 +190,15 @@ def sources_read(
     from orcapod.core.sources.base import RootSource
 
     found: list[tuple[str, str, Restriction | None]] = []
-    visited: list[StreamProtocol] = []
+    # Hold each visited object so its identity stays unique throughout the walk.
+    visited: dict[int, StreamProtocol] = {}
     pending = list(streams)
     while pending:
         current = pending.pop()
-        if any(current is seen for seen in visited):
+        identity = id(current)
+        if identity in visited:
             continue
-        visited.append(current)
+        visited[identity] = current
         if isinstance(current, RootSource) and current.live_source_inputs is None:
             found.append(
                 (

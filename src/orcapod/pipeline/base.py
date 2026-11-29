@@ -299,6 +299,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._capture_leaves: dict[str, tuple[str, StreamProtocol]] = {}
         self._execution_roles = ExecutionRoles()
         self._unbound_keys: set[str] = set()
+        # Public callers see capture-time content keys and plain edges.
         self._public_graph: "nx.DiGraph[str]" = nx.DiGraph()
         self._public_keys: dict[str, str] = {}
         self._capture_names: dict[str, dict[str, _CaptureName]] = {}
@@ -334,7 +335,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     @property
     def graph(self) -> "nx.DiGraph":
-        """Directed hash graph of accumulated pipeline structure."""
+        """Directed graph of accumulated pipeline structure keyed by legacy hashes."""
         return self._public_graph
 
     @property

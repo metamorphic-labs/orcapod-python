@@ -112,7 +112,8 @@ class TestRecordFunctionPodInvocation:
             pod(stream, label="out")
         (source_node,) = pipeline.source_pods.values()
         assert isinstance(source_node, SourceNode)
-        assert graph_key(source_node) in pipeline.graph
+        assert stream.content_hash().to_string() in pipeline.graph
+        assert graph_key(source_node) in pipeline._hash_graph
 
 
 class TestSourceNodeNaming:
