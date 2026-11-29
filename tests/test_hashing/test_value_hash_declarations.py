@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+import numpy as np
 import pyarrow as pa
 import pytest
 
 import orcapod.contexts as contexts
-from orcapod import function_pod
+from orcapod import File, function_pod
 from orcapod.contexts.core import DataContext
 from orcapod.core.sources import ArrowTableSource, DictSource
 from orcapod.hashing.semantic_hashing.type_handler_registry import (
@@ -312,3 +313,117 @@ def test_deferred_logical_type_checks_configured_value_handler(tmp_path: Path) -
     with pytest.raises(ValueHashMismatchError, match="no handler") as error:
         context.type_converter.python_type_to_arrow_type(torch.Tensor)
     assert error.value.stored.name == "orcapod.torch.tensor"
+
+
+@pytest.mark.parametrize("kind", ["list", "nested_list", "set", "deferred"])
+def test_cold_native_container_hashes_by_element(kind: str, tmp_path: Path) -> None:
+    writer = contexts.get_default_context()
+    reader = contexts.create_registry().get_context()
+    if kind == "list":
+        value = [np.arange(3)]
+    elif kind == "nested_list":
+        value = [[np.arange(3)], []]
+    elif kind == "set":
+        path = tmp_path / "value.txt"
+        path.write_text("contents")
+        value = {File(path)}
+    else:
+        torch = pytest.importorskip("torch")
+        value = [[torch.arange(3)]]
+    table = writer.type_converter.python_dicts_to_arrow_table(
+        [{"key": 1, "value": value, "other": 2}]
+    )
+
+    def source_hash(context: DataContext) -> str:
+        return ArrowTableSource(
+            table, tag_columns=["key"], tag_only_columns=True, data_context=context
+        ).source_id
+
+    assert source_hash(reader) == source_hash(writer)
+    assert reader.arrow_hasher.hash_table(table) == writer.arrow_hasher.hash_table(
+        table
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cold_native_container_rejects_handler_for_stored_element(
+    reverse: bool,
+) -> None:
+    writer = contexts.get_default_context()
+    reader = contexts.create_registry().get_context()
+    reader.semantic_hasher.type_handler_registry.register(Path, DifferentDeclaration())
+    fields = {"key": 1, "bad": [Path("example")], "other": 2}
+    table = writer.type_converter.python_dicts_to_arrow_table(
+        [dict(reversed(fields.items())) if reverse else fields]
+    )
+    identifier = table.schema.field("bad").type
+    assert isinstance(identifier, pa.ExtensionType)
+    with pytest.raises(ValueHashMismatchError) as error:
+        ArrowTableSource(
+            table, tag_columns=["key"], tag_only_columns=True, data_context=reader
+        )
+    _assert_mismatch(error.value, "bad", identifier, "stored", OTHER_LABEL)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_runtime_tensor_handler_is_checked_when_hashing_column(deferred: bool) -> None:
+    torch = pytest.importorskip("torch")
+    context = contexts.create_registry().get_context()
+    handlers = context.semantic_hasher.type_handler_registry
+    assert isinstance(handlers, PythonTypeHandlerRegistry)
+    if deferred:
+        handlers.register_deferred("torch.Tensor", f"{__name__}.DifferentDeclaration")
+    else:
+        handlers.register(torch.Tensor, DifferentDeclaration())
+
+    identifier = context.type_converter.python_type_to_arrow_type(torch.Tensor)
+    assert isinstance(identifier, pa.ExtensionType)
+    with pytest.raises(ValueHashMismatchError) as error:
+        DictSource(
+            [{"key": 1, "bad": torch.arange(3)}],
+            tag_columns=["key"],
+            tag_only_columns=True,
+            data_context=context,
+        )
+    _assert_mismatch(error.value, "bad", identifier, "torch_tensor_v1", OTHER_LABEL)
+
+
+@pytest.mark.parametrize("nested_field", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_storage_form_tensor_mismatch_names_faulting_field(
+    tmp_path: Path, nested_field: bool, reverse: bool
+) -> None:
+    torch = pytest.importorskip("torch")
+    registry = contexts.create_registry()
+    registration = json.loads(registry.logical_types_file.read_text())
+    registration["deferred_value_handlers"].clear()
+    config = tmp_path / "logical_types.json"
+    config.write_text(json.dumps(registration))
+    reader = contexts.create_registry(logical_types_file=str(config)).get_context()
+    writer = contexts.get_default_context()
+    table = writer.type_converter.python_dicts_to_arrow_table(
+        [{"key": 1, "bad": [[torch.arange(3)]], "other": 2}]
+    )
+    identifier = table.schema.field("bad").type
+    assert isinstance(identifier, pa.ExtensionType)
+    stored = normalize_extension_columns(table)
+    if nested_field:
+        payload = pa.StructArray.from_arrays(
+            [stored["bad"].combine_chunks(), stored["other"].combine_chunks()],
+            fields=[stored.schema.field("bad"), stored.schema.field("other")],
+        )
+        stored = pa.table(
+            [stored["key"].combine_chunks(), payload], names=["key", "payload"]
+        )
+    if reverse:
+        stored = stored.select(list(reversed(stored.column_names)))
+    column = "payload.bad" if nested_field else "bad"
+
+    with pytest.raises(ValueHashMismatchError) as source_error:
+        ArrowTableSource(
+            stored, tag_columns=["key"], tag_only_columns=True, data_context=reader
+        )
+    with pytest.raises(ValueHashMismatchError) as semantic_error:
+        reader.semantic_hasher.hash_object(stored)
+    for error in (source_error.value, semantic_error.value):
+        _assert_mismatch(error, column, identifier, "torch_tensor_v1", "storage type")

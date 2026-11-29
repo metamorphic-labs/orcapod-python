@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import struct
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
@@ -18,6 +18,7 @@ from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     container_element_identifier,
     declared_value_hash,
+    require_readable,
     require_value_hash_handler,
 )
 from orcapod.types import ContentHash
@@ -252,19 +253,23 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         Returns:
             The Arrow field of the values ``visit`` produces for ``field.type``.
         """
-        arrow_type = field.type
-        if isinstance(arrow_type, pa.ExtensionType):
-            if not self._hashes_extension(arrow_type):
-                return field
-            identifier = arrow_type_identifier(arrow_type)
-            metadata: dict[bytes | str, bytes | str] = {
-                key: value for key, value in (field.metadata or {}).items()
-            }
-            metadata[b"ARROW:extension:name"] = identifier.name.encode("utf-8")
-            metadata[b"ARROW:extension:metadata"] = identifier.metadata
-            return field.with_type(pa.large_binary()).with_metadata(metadata)
-        self._check_metadata_field(field)
-        return field.with_type(self.hashed_type(arrow_type))
+        try:
+            arrow_type = field.type
+            if isinstance(arrow_type, pa.ExtensionType):
+                if not self._hashes_extension(arrow_type):
+                    return field
+                identifier = arrow_type_identifier(arrow_type)
+                metadata: dict[bytes | str, bytes | str] = {
+                    key: value for key, value in (field.metadata or {}).items()
+                }
+                metadata[b"ARROW:extension:name"] = identifier.name.encode("utf-8")
+                metadata[b"ARROW:extension:metadata"] = identifier.metadata
+                return field.with_type(pa.large_binary()).with_metadata(metadata)
+            self._check_metadata_field(field)
+            return field.with_type(self.hashed_type(arrow_type))
+        except ValueHashMismatchError as exc:
+            path = field.name if exc.column is None else f"{field.name}.{exc.column}"
+            raise exc.for_column(path) from exc
 
     def hashed_type(self, arrow_type: "pa.DataType") -> "pa.DataType":
         """Return the type the members of ``arrow_type`` are hashed under.
@@ -302,26 +307,36 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         identifier = arrow_type_identifier(extension_type)
         if identifier in self._column_handlers:
             return self._column_handlers[identifier]
-        python_type = self._type_converter.arrow_type_to_python_type(extension_type)
         element = identifier
         while (inner := container_element_identifier(element)) is not None:
             element = inner
-            args = get_args(python_type)
-            python_type = args[0] if args else None
 
+        # Containers may be foreign to this context even when the element is
+        # registered. Resolve their Python type only from the embedded element.
+        python_type = (
+            self._type_converter.arrow_type_to_python_type(extension_type)
+            if element == identifier
+            else None
+        )
         declaration = declared_value_hash(element)
-        if declaration is None and element.metadata == b"":
-            # A live built-in type with readable empty metadata keeps its current
-            # value hash declaration.
+        if (declaration is not None and element != identifier) or (
+            declaration is None and element.metadata == b""
+        ):
             logical_type = (
                 self._type_converter.get_logical_type_by_arrow_extension_name(
                     element.name
                 )
             )
             if logical_type is not None:
-                declaration = declared_value_hash(
-                    arrow_type_identifier(logical_type.get_arrow_extension_type())
-                )
+                if element != identifier:
+                    require_readable(logical_type, element.metadata)
+                    python_type = logical_type.python_type
+                if declaration is None:
+                    # A live built-in type with readable empty metadata keeps
+                    # its current declaration.
+                    declaration = declared_value_hash(
+                        arrow_type_identifier(logical_type.get_arrow_extension_type())
+                    )
 
         concrete_type = (
             python_type
@@ -363,9 +378,18 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
             return
         # This lookup also preserves MissingOptionalDependencyError for a known
         # optional type.
-        logical_type = self._type_converter.get_logical_type_by_arrow_extension_name(
-            element.name
-        )
+        try:
+            logical_type = (
+                self._type_converter.get_logical_type_by_arrow_extension_name(
+                    element.name
+                )
+            )
+        except ValueHashMismatchError as exc:
+            if declaration == "stored":
+                raise ValueHashMismatchError(
+                    identifier, declaration, exc.found
+                ) from exc
+            logical_type = None
         if declaration != "stored":
             raise ValueHashMismatchError(
                 identifier, declaration, "only the Arrow storage type for this field"
@@ -404,11 +428,19 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
                     element.name
                 )
             )
-            if logical_type is None:
+            if logical_type is not None:
+                template = logical_type.get_arrow_extension_type()
+            elif container_element_identifier(element) is not None:
+                template = (
+                    self._type_converter.register_logical_type_from_arrow_metadata(
+                        element.name, element.metadata, storage_type.value_type
+                    )
+                )
+                assert isinstance(template, pa.ExtensionType)
+            else:
                 raise ValueHashMismatchError(
                     identifier, declaration, "no loaded logical type for the element"
                 )
-            template = logical_type.get_arrow_extension_type()
             element_type = template.__arrow_ext_deserialize__(
                 storage_type.value_type, element.metadata
             )

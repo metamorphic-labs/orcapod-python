@@ -191,6 +191,8 @@ class StarfixArrowHasher:
             except LogicalTypeIdentifierError as exc:
                 # An identifier this installation cannot read: raised as itself,
                 # naming the column (met here first, as above).
+                if exc.column is not None:
+                    raise
                 raise exc.for_column(field.name) from exc
             except Exception as exc:
                 raise RuntimeError(

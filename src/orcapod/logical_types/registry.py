@@ -348,7 +348,7 @@ class LogicalTypeRegistry:
         """Check configured types now and configured deferred types on first load."""
         for logical_type in self._by_arrow_name.values():
             self._validate_value_handler(logical_type, handlers)
-        self._configured_value_handlers = handlers
+        self._configured_value_handlers = handlers.snapshot()
 
     @staticmethod
     def _validate_value_handler(
