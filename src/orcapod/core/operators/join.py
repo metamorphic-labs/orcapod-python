@@ -38,7 +38,7 @@ from orcapod.core.operators.key_nullability import (
     reconcile_key_nullability,
 )
 from orcapod.core.datagrams import Tag
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.core.streams.base import shared_zero_row_memo
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
@@ -786,7 +786,7 @@ class Join(NonZeroInputOperator):
             + data_order
             + [col for col in table.column_names if col not in listed]
         )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             result_table,
             tag_columns=tuple(tag_order),
             data_tags=data_tag_names(tag_schema, data_schema),

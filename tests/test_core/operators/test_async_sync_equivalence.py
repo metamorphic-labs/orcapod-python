@@ -67,7 +67,7 @@ from orcapod.core.operators.streaming_joins import TRANSPORT_COLUMNS, StreamingJ
 from orcapod.core.row_ids import ENTRY_ID_COL, entry_id
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.streams import ArrowTableStream
-from orcapod import PipelineJob
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
@@ -515,10 +515,7 @@ def _float_tag_branch(values: Sequence[float], data: str) -> ArrowTableStream:
 
 CASES = [
     # Rejoin leaves out rows of one origin row that differ in a shared column; equal
-    # floats of different bits match (ITL-1355). A null system tag is not here: rows
-    # holding one cannot be rebuilt into a table by the barrier of any operator (their
-    # system-tag field is nullable, the other rows' is not), before Rejoin sees them;
-    # the sync path is tested in test_rejoin.
+    # floats of different bits match (ITL-1355).
     Case(
         "rejoin_differing_tag",
         Rejoin,
@@ -1099,7 +1096,7 @@ def test_tied_join_table_keeps_declared_identifier_fields(
     )
     inputs = []
     empty_inputs = []
-    for source, records in (("a", [None, "q"]), ("b", ["r", "t"]), ("c", ["s", "u"])):
+    for source, records in (("a", ["p", "q"]), ("b", ["r", "t"]), ("c", ["s", "u"])):
         field_metadata: dict[bytes | str, bytes | str] | None = (
             None
             if metadata == "none"
@@ -1228,7 +1225,9 @@ def _tied_join_outputs(
     # The kernel returns Arrow batches. Use Join's row reader to calculate the
     # entry IDs corresponding to those tables, and check the emitted fields as-is.
     tag_names = inputs[0].keys()[0]
-    stream = ArrowTableStream(table, tag_columns=tag_names, data_tags=tag_names)
+    stream = stream_from_derived_table(
+        table, tag_columns=tag_names, data_tags=tag_names
+    )
     layout = stream.as_table(columns=columns).column_names
     return table.select(layout), list(stream.iter_data())
 
@@ -1550,7 +1549,10 @@ def test_tied_join_with_asymmetric_empty_input(arity: int, mode: str) -> None:
     inputs = _tied_join_inputs(arity)
     columns = {"system_tags": True}
     empty_table = (
-        inputs[-1].as_table(columns=columns).drop(["_tag_record_id"]).slice(0, 0)
+        inputs[-1]
+        .as_table(columns=columns)
+        .drop(["_tag_source_id", "_tag_record_id"])
+        .slice(0, 0)
     )
     inputs[-1] = ArrowTableStream(empty_table, tag_columns=["k"], data_tags=["k"])
     for order in itertools.permutations(inputs):
@@ -1621,7 +1623,7 @@ def test_join_suffixes_distinguish_hashes_with_the_same_prefix(reverse: bool) ->
 
 
 @pytest.mark.parametrize("reverse_columns", [False, True])
-def test_raw_stream_rows_keep_system_tag_width_flags_and_metadata(
+def test_raw_stream_rows_keep_system_tag_flags_and_metadata(
     reverse_columns: bool,
 ) -> None:
     """Keep both system tags and their Arrow fields through a cache-free copy."""
@@ -1631,14 +1633,16 @@ def test_raw_stream_rows_keep_system_tag_width_flags_and_metadata(
             pa.field("g", pa.large_string(), False),
             pa.field("x", pa.int16(), False),
             pa.field("y", pa.large_string(), True),
-            pa.field("_tag_rank", pa.int8(), False, metadata={b"purpose": b"rank"}),
+            pa.field(
+                "_tag_rank", pa.large_string(), False, metadata={b"purpose": b"rank"}
+            ),
             pa.field("_tag_label", pa.large_string(), True),
         ]
     )
     table = pa.Table.from_pylist(
         [
-            {"k": 1, "g": "a", "x": 4, "y": "x", "_tag_rank": 7, "_tag_label": "a"},
-            {"k": 2, "g": "b", "x": 5, "y": None, "_tag_rank": 8, "_tag_label": None},
+            {"k": 1, "g": "a", "x": 4, "y": "x", "_tag_rank": "7", "_tag_label": "a"},
+            {"k": 2, "g": "b", "x": 5, "y": None, "_tag_rank": "8", "_tag_label": "b"},
         ],
         schema=schema,
     )
@@ -3260,11 +3264,11 @@ def test_tag_order_changes_no_token_of_a_row(operator: str, layout: str) -> None
 
 
 def _revision_type_stream(
-    source: str, revision: pa.Array[Any], *, distinct: bool = False, match: bool = True
+    source: str, revision: pa.Array[Any], *, distinct: bool = False
 ) -> ArrowTableStream:
     """A raw stream with two data-tags and a custom system-tag declaration."""
     columns = {
-        "k": pa.array([1, 2] if match else [5, 6]),
+        "k": pa.array([1, 2]),
         "l": pa.array([3, 4]),
         "_tag_source_id": pa.array([source, source], pa.large_string()),
         "_tag_record_id": pa.array(["r1", "r2"], pa.large_string()),
@@ -3283,43 +3287,18 @@ def _revision_type_stream(
     return ArrowTableStream(table, tag_columns=tags, data_tags=["k", "l"])
 
 
-@pytest.mark.parametrize("mode", ["graph", "schema", "table", "rows", "batches"])
-@pytest.mark.parametrize("arity", [2, 3])
-@pytest.mark.parametrize("match", [True, False])
-def test_tied_join_refuses_disagreeing_custom_system_tag_types(
-    mode: str, arity: int, match: bool
-) -> None:
-    """Shared custom tags need one Arrow declaration, even without matching rows."""
-    left = _revision_type_stream("a", pa.array(["v", "v"], pa.large_string()))
-    right = _revision_type_stream("b", pa.array([7, 7], pa.int64()), match=match)
-    inputs = (left, right)
-    if arity == 3:
-        inputs += (_revision_type_stream("c", pa.array(["w", "w"], pa.large_string())),)
-    assert len({operand.pipeline_hash() for operand in inputs}) == 1
-    for order in (inputs, inputs[::-1]):
-        join = Join()
-        with pytest.raises(InputValidationError, match="_tag_revision") as error:
-            if mode == "graph":
-                with PipelineJob(
-                    name="mixed_revision", database=InMemoryArrowDatabase()
-                ):
-                    _ = join(*order, label="joined")
-            elif mode == "schema":
-                _ = join.output_schema(*order, columns={"system_tags": True})
-            elif mode == "table":
-                _ = join.static_process(*order).as_table()
-            elif mode == "rows":
-                _ = async_rows(join, *order)
-            else:
-                _ = StreamingJoin(join, order)
-        assert "large_string" in str(error.value)
-        assert "int64" in str(error.value)
+def test_raw_stream_refuses_non_string_custom_system_tags() -> None:
+    """An invalid custom tag is refused before its stream can reach a Join."""
+    with pytest.raises(InputValidationError, match=r"_tag_revision.*string.*int64"):
+        _ = _revision_type_stream("b", pa.array([7, 7], pa.int64()))
 
 
-def test_non_tied_join_keeps_differently_typed_custom_system_tags() -> None:
-    """Independent positions retain each source's value and Arrow type."""
+def test_non_tied_join_keeps_normalized_custom_system_tags() -> None:
+    """Independent positions retain each source's values after string normalization."""
     left = _revision_type_stream("a", pa.array(["v", "v"], pa.large_string()))
-    right = _revision_type_stream("b", pa.array([7, 7], pa.int64()), distinct=True)
+    right = _revision_type_stream(
+        "b", pa.array(["w", "w"], pa.string_view()), distinct=True
+    )
     assert left.pipeline_hash() != right.pipeline_hash()
     for inputs in ((left, right), (right, left)):
         join = Join()
@@ -3328,10 +3307,12 @@ def test_non_tied_join_keeps_differently_typed_custom_system_tags() -> None:
         fields = [
             field for field in table.schema if field.name.startswith("_tag_revision::")
         ]
-        assert {field.type: table[field.name].to_pylist() for field in fields} == {
-            pa.large_string(): ["v", "v"],
-            pa.int64(): [7, 7],
-        }
+        assert len(fields) == 2
+        assert all(field.type == pa.large_string() for field in fields)
+        assert sorted(table[field.name].to_pylist() for field in fields) == [
+            ["v", "v"],
+            ["w", "w"],
+        ]
         assert_equivalent(list(result.iter_data()), async_rows(join, *inputs))
         kernel = StreamingJoin(join, inputs)
         emitted = [

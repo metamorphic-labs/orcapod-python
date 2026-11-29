@@ -1790,12 +1790,12 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             The table, or ``None`` when the stream cannot type it without rows.
         """
         from orcapod.core.data_tags import stream_data_tags
-        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+        from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 
         typed = typed_zero_row_table(self)
         if typed is None:
             return None
-        return ArrowTableStream(
+        return stream_from_derived_table(
             typed,
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),

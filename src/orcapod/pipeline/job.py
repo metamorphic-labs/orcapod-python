@@ -425,6 +425,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Wire databases if a database is already set.
         if self._database is not None:
             self._distribute_databases()
+            # Attachment invalidates the hashes of job nodes. Restore them in
+            # dependency order so a first read of the sink only hashes that node.
+            for node in self._persistent_node_map.values():
+                _ = node.content_hash()
+                _ = node.pipeline_hash()
 
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache

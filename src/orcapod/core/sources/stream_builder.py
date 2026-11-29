@@ -22,7 +22,7 @@ from orcapod.core.sources.source_ids import (
     parse_kind_part,
     require_source_name,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.errors import InputValidationError, RowIdentifierError
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.system_constants import constants
@@ -32,6 +32,7 @@ from orcapod.utils.schema_utils import compute_schema_hash
 
 if TYPE_CHECKING:
     from orcapod.contexts import DataContext
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
 
 
@@ -816,9 +817,10 @@ class SourceStreamBuilder:
             row_identifiers,
         )
         # Nullable flags are already correct — the caller set them.
-        return ArrowTableStream(
+        return stream_from_derived_table(
             table=table,
             tag_columns=tag_columns,
             system_tag_columns=system_tag_columns,
             data_tags=data_tags,
+            allow_sparse_join_tags=False,
         )
