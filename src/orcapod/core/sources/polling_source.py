@@ -16,7 +16,7 @@ import logging
 import threading
 from collections.abc import Collection
 from math import floor
-from typing import Any, ClassVar, Generic, TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
 import polars as pl
 import pyarrow as pa
@@ -25,21 +25,22 @@ from typing_extensions import override
 from orcapod.core.identity_chains import refuse_identity_io
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import hash_source_name
-from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    read_arrow_frame_input,
+    require_live_logical_types,
     require_supported_nullable_types,
     validate_source_table,
 )
 from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
-from orcapod.core.streams.view import (
-    ViewStatus,
-    StreamView,
-)
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
+)
+from orcapod.core.streams.view import (
+    StreamView,
+    ViewStatus,
 )
 from orcapod.errors import (
     CursorInvalidatedError,
@@ -47,13 +48,9 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
-from orcapod.semantic_types.declarations import (
-    build_from_existing,
-    checking_declarations,
-)
-from orcapod.semantic_types.nested_storage import require_supported_sets
+from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.system_constants import constants
-from orcapod.types import ContentHash, ColumnConfig, Cursor, PollingConfig, Schema
+from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.utils.schema_utils import (
@@ -63,11 +60,11 @@ from orcapod.utils.schema_utils import (
 )
 
 if TYPE_CHECKING:
-    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from polars._typing import FrameInitTypes
 
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import Schema
 
 T = TypeVar("T")
@@ -340,8 +337,8 @@ class PollingSource(RootSource, Generic[T]):
         unified_schema = self._impl.schema()
         if isinstance(unified_schema, pa.Schema):
             require_supported_nullable_types(unified_schema)
-            # Logical types in one form first: a field declared with its identifier
-            # in ARROW:extension:* metadata is that logical type (ITL-640).
+            require_live_logical_types(unified_schema)
+            # Canonicalize the declaration for comparison to batch schemas (ITL-640).
             self._declared_arrow = declaration_form_schema(
                 pa.schema(
                     [
@@ -374,11 +371,6 @@ class PollingSource(RootSource, Generic[T]):
                 {k: v for k, v in unified_schema.items() if k not in tag_cols_set}
             )
             if self._declared_arrow is None:
-                if checking_declarations():
-                    require_supported_sets(
-                        self.data_context.type_converter.get_logical_type_for_python_type,
-                        unified_schema,
-                    )
                 self._declared_arrow = declared_arrow_schema(
                     unified_schema, self.data_context.type_converter
                 )
@@ -761,7 +753,7 @@ class PollingSource(RootSource, Generic[T]):
         """
         import importlib
 
-        module = build_from_existing(importlib.import_module, config["impl_module"])
+        module = importlib.import_module(config["impl_module"])
         # Walk dotted qualname to support nested classes (e.g. "Outer.Inner")
         impl_class: Any = module
         for part in config["impl_class"].split("."):
@@ -769,15 +761,14 @@ class PollingSource(RootSource, Generic[T]):
 
         impl_config = config.get("impl_config")
         if impl_config is None:
-            impl = build_from_existing(impl_class)
+            impl = impl_class()
         else:
-            impl = build_from_existing(impl_class.from_config, impl_config)
+            impl = impl_class.from_config(impl_config)
 
         polling_config = PollingConfig(**config.get("polling_config", {}))
         return cls._from_saved_name(
             config,
-            lambda name: build_from_existing(
-                cls,
+            lambda name: cls(
                 impl=impl,
                 tag_columns=config["tag_columns"],
                 polling_config=polling_config,
@@ -913,6 +904,10 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
+        arrow_frame = read_arrow_frame_input(data)
+        input_schema = None
+        if arrow_frame is not None:
+            data, input_schema = arrow_frame
         df = pl.DataFrame(data)
         if len(df.columns) == 0:
             logger.debug(
@@ -920,9 +915,11 @@ class PollingSource(RootSource, Generic[T]):
                 self.source_id,
             )
             return None
-        return self._build_stream_from_df(df)
+        return self._build_stream_from_df(df, input_schema=input_schema)
 
-    def _build_stream_from_df(self, df: pl.DataFrame) -> ArrowTableStream | None:
+    def _build_stream_from_df(
+        self, df: pl.DataFrame, *, input_schema: pa.Schema | None
+    ) -> ArrowTableStream | None:
         """Build an ``ArrowTableStream`` from a Polars DataFrame.
 
         Returns ``None`` on the infer-once path when the batch has zero rows and
@@ -940,6 +937,11 @@ class PollingSource(RootSource, Generic[T]):
 
         raw = df.to_arrow()
         require_supported_nullable_types(raw.schema)
+        # An Arrow input has already been checked against its authoritative schema.
+        # Polars conversion can export a live, unregistered extension as storage.
+        if input_schema is None:
+            input_schema = raw.schema
+            require_live_logical_types(input_schema)
         arrow_table = arrow_utils.drop_system_columns(raw)
 
         # Establish canonical schema on first call; apply it on every call.
@@ -989,6 +991,7 @@ class PollingSource(RootSource, Generic[T]):
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns,
+            input_schema=input_schema,
         )
         return result.stream
 

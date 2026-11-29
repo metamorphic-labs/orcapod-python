@@ -34,7 +34,7 @@ HASH_LABEL = "ndarray_v1"
 def ignore_metadata(names: list[str]) -> bytes:
     """Return the extension metadata for an ignore list (open decision 4: key order)."""
     return json.dumps(
-        {"ignore": sorted(names), "version": 1},
+        {"ignore": sorted(names), "value_hash": HASH_LABEL, "version": 1},
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,

@@ -20,6 +20,9 @@ from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 # ---------------------------------------------------------------------------
 
 
+_STORED_METADATA = b'{"value_hash":"stored"}'
+
+
 def _unique_name() -> str:
     return f"test.eadb.{uuid.uuid4().hex[:8]}"
 
@@ -31,7 +34,7 @@ def _make_converter_with_type(
     """Return a (converter, ext_type_instance) pair with one registered type."""
     import polars as pl
 
-    ExtCls = make_arrow_extension_type(arrow_name, storage)
+    ExtCls = make_arrow_extension_type(arrow_name, storage, _STORED_METADATA)
     ext_type = ExtCls()
     pl_storage = pl.from_arrow(pa.array([], type=storage)).dtype
 
@@ -86,7 +89,7 @@ def _degraded_table(arrow_name: str, storage: pa.DataType, values: list) -> pa.T
     field = pa.field("col", storage).with_metadata(
         {
             b"ARROW:extension:name": arrow_name.encode(),
-            b"ARROW:extension:metadata": b"",
+            b"ARROW:extension:metadata": _STORED_METADATA,
         }
     )
     return pa.table({"col": col}, schema=pa.schema([field]))

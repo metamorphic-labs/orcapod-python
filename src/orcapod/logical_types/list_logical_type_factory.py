@@ -32,8 +32,8 @@ of a logical type ``T`` are the *native containers*, and the only ones. They are
 logical types only because Arrow cannot hold an extension type inside a list value
 field; conceptually they are an ordinary list or set of ``T``. Therefore:
 
-- A native container has **no version of its own**: its extension metadata carries no
-  ``"version"`` key. Its identifier is the container kind (``list`` / ``set``) plus the
+- A native container takes its value hash from its innermost element. Its metadata has
+  no ``"version"`` or ``"value_hash"`` key. Its identifier is the container kind (``list`` / ``set``) plus the
   element's identifier (extension name and metadata), so it changes exactly when the
   element's identifier does.
 - In the type and schema hash a native container is hashed like any generic alias, as

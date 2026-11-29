@@ -1,10 +1,10 @@
 {
   "Schema({x: int})": "semantic_v1:f43aad3ca316514c11361103aa8775caefc6d90451ba12a06fd4805053b07851",
   "Schema({x: int, y: str})": "semantic_v1:a2bd3b2c46e9aba59d7ec9dff6c36267b4e3d30f8e185355e50059adfd11775d",
-  "Schema({f: op.File})": "semantic_v1:1acc61cf1ad931a14f755165db0be908627ffa3b78606e799ad25bff2dbe47e0",
-  "Schema({d: op.Directory})": "semantic_v1:4b0c62a48b2b0dcee9070d2643393ad0992ac233c8a378ece6177b8cf69bbb58",
-  "Schema({p: op.Path})": "semantic_v1:19a8a693a2f139bac72da4fe17a0acb8a48764bc214b4e83932caa07c1aff287",
-  "Schema({x: int, f: op.File})": "semantic_v1:e3e2093e3a765ac54bec2e884affa5be492db62b51f396983975f19cb7a9b121",
-  "Schema({f: op.File, d: op.Directory})": "semantic_v1:54e5795b23db4f116c2c35f8ba4bff10a5237ed3784631d9c4ad9f50548c469f",
-  "Schema({f: op.File | None})": "semantic_v1:30649ee47fb123786d7980ad53228571394f77834ccd92546c91e576d54338e4"
+  "Schema({f: op.File})": "semantic_v1:dd6676690a8c71e0cf59cb50f83526c9cf63837f0c0f2fb6607856b93e37d1da",
+  "Schema({d: op.Directory})": "semantic_v1:1f48a39221f5b5ebb1975ce8dc90166134f2eabd702b17e2f82374cf5f5bc9d3",
+  "Schema({p: op.Path})": "semantic_v1:a47a513df7cd621700e5f179067d38f973f1a10f83525e90c45ae30b1e599ee7",
+  "Schema({x: int, f: op.File})": "semantic_v1:4cb2fcdfb673d8bb3839d67f997e8f69b757f946812e76bc5de030b6e2d50e4d",
+  "Schema({f: op.File, d: op.Directory})": "semantic_v1:5b73de0fa26776a69c759baeb5bcefa285622bf3882cba8a7c391143af33a172",
+  "Schema({f: op.File | None})": "semantic_v1:6d68a3e731890235234c223c265cba1dab6a947487e74ef48ade984be9b2717a"
 }

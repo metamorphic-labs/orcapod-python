@@ -23,6 +23,7 @@ import pyarrow as pa
 from upath import UPath
 from upath.extensions import ProxyUPath
 
+from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.identifier import version_metadata
 from orcapod.logical_types.registry import (
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
 
-_IDENTIFIER_METADATA = version_metadata(1)
+_IDENTIFIER_METADATA = version_metadata(1, DIRECTORY_HASH_LABEL)
 """Extension metadata of the types in this module: version 1 of their stored layout."""
 
 _LEGACY_METADATA = (b"",)

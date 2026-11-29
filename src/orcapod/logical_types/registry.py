@@ -18,6 +18,7 @@ from orcapod.errors import MissingOptionalDependencyError
 from orcapod.logical_types.arrow_lifetime import KeptInstances
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.logical_types.identifier import LogicalTypeIdentifier
+from orcapod.logical_types.identifier import read_value_hash
 from orcapod.logical_types.provisional import warn_provisional
 from orcapod.logical_types.protocols import (
     LogicalTypeProtocol,
@@ -371,8 +372,11 @@ class LogicalTypeRegistry:
                 ``python_type`` only for a logical type that binds it, see
                 ``binds_python_type`` on ``ListLogicalType``), or if the
                 Arrow extension name contains ``;`` (the separator between name
-                and metadata in the identifier text that is hashed).
+                and metadata in the identifier text that is hashed), or if a
+                non-container type lacks a valid value hash declaration.
         """
+        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+
         arrow_ext = logical_type.get_arrow_extension_type()
         arrow_ext_name = arrow_ext.extension_name
         if ";" in arrow_ext_name:
@@ -380,6 +384,13 @@ class LogicalTypeRegistry:
                 f"Cannot register logical type with Arrow extension name "
                 f"{arrow_ext_name!r}: an extension name must not contain ';'."
             )
+        if not isinstance(logical_type, ListLogicalType):
+            try:
+                read_value_hash(arrow_ext.__arrow_ext_serialize__())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Cannot register logical type {arrow_ext_name!r}: {exc}"
+                ) from exc
         py_type = logical_type.python_type
         logical_name = logical_type.logical_type_name
         # A logical type whose Python type is shared by other logical types (a set

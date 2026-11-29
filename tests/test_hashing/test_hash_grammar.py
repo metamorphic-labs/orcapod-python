@@ -107,7 +107,11 @@ def test_the_registry_refuses_a_semicolon_in_an_extension_name() -> None:
 
 @pytest.mark.parametrize(
     ("name", "metadata"),
-    [("orcapod.path", b'{"version":1}'), ("x.y", b""), ("a::b", b"::;")],
+    [
+        ("orcapod.path", b'{"value_hash":"stored","version":1}'),
+        ("x.y", b""),
+        ("a::b", b"::;"),
+    ],
 )
 def test_identifier_text_has_one_semicolon_and_hex_metadata(
     name: str, metadata: bytes
