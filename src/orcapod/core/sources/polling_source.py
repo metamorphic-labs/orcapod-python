@@ -334,8 +334,14 @@ class PollingSource(RootSource, Generic[T]):
         # schema of the declared Python types; it fixes the source's identity.
         self._declared_arrow: pa.Schema | None = None
         unified_schema = self._impl.schema()
+        if unified_schema is not None:
+            names = (
+                unified_schema.names
+                if isinstance(unified_schema, pa.Schema)
+                else tuple(unified_schema.keys())
+            )
+            schema_utils.require_names_not_system_tags(names)
         if isinstance(unified_schema, pa.Schema):
-            schema_utils.require_names_not_system_tags(unified_schema.names)
             require_supported_nullable_types(unified_schema)
             require_live_logical_types(unified_schema)
             # Canonicalize the declaration for comparison to batch schemas (ITL-640).

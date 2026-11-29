@@ -55,7 +55,7 @@ from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagPr
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import RootSource
 from orcapod.system_constants import constants
-from orcapod.types import CacheMode, ColumnInfo, Cursor, DataValue
+from orcapod.types import CacheMode, ColumnInfo, Cursor, DataValue, Schema
 from orcapod.utils.arrow_utils import (
     normalize_extension_columns,
     normalize_to_large_types,
@@ -631,12 +631,14 @@ def test_no_declared_type_for_python_none_still_infers_a_string() -> None:
 class _Poll:
     """Minimal impl for testing schema validation before the first fetch."""
 
-    def __init__(self, schema: pa.Schema | None, batch: FrameInitTypes) -> None:
+    def __init__(
+        self, schema: Schema | pa.Schema | None, batch: FrameInitTypes
+    ) -> None:
         self._schema = schema
         self._batch = batch
 
-    def schema(self) -> pa.Schema | None:
-        """Return the optional Arrow schema."""
+    def schema(self) -> Schema | pa.Schema | None:
+        """Return the optional schema declaration."""
         return self._schema
 
     def identity(self) -> str:
@@ -663,6 +665,17 @@ class _Poll:
 
     async def close(self) -> None:
         """There is no connection to close."""
+
+
+@pytest.mark.parametrize("name", ["_tag_application", "_tag::application"])
+@pytest.mark.parametrize("arrow", [False, True], ids=["python", "arrow"])
+def test_polling_refuses_system_tags_in_the_declared_schema(
+    name: str, arrow: bool
+) -> None:
+    table = pa.table({"k": [1], name: ["a"]})
+    schema = table.schema if arrow else Schema({"k": int, name: str})
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        PollingSource(_Poll(schema, table), ["k"], record_id_columns="k")
 
 
 @pytest.mark.parametrize("values", [[], [[None], []]])
