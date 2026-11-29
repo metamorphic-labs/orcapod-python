@@ -1016,7 +1016,7 @@ current data context are the current entries.
   2026, ITL-1471; below, "Row ids"). A change to the common
   bookkeeping columns of a table kind moves its layout version, so the table gets a new path.
   Never add, rename or retype a stored column without it.
-- A function result table is at
+- A plain function's result table is at
   `<function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1`, three
   components with three owners (`docs/reference/data-function-types.md`):
   - `python.function.v1`, the data function type and its MAJOR (what a function means and how
@@ -1035,6 +1035,10 @@ current data context are the current entries.
   - Pipeline tables carry no revision (`.../python.function.v1/schema:<pipeline hash>/pdb_v2`).
     A saved job names the type and major only (`data_function_type_id`); the revision comes
     from the installed library's declaration (`declaration_for(type id)`).
+- Context-taking result tables start with `side_effect_function`. They group the
+  output schema hash, function major and `ctx:<parameter>` in one component to
+  preserve the path depth available to callers (ITL-1559). Live jobs can repeat
+  actions recorded at the previous paths. Saved jobs can read their original results.
 - A data function type's declaration (`PYTHON_FUNCTION`, beside its class in
   `core/data_function.py`; the classes in `core/data_function_types.py`, a leaf module) is
   the source of truth: type name, major, revision, identity recipe, run rules, and its record
