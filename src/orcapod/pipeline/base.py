@@ -644,7 +644,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             namespace,
             node.label,
             _CaptureName(key, node, step=True, explicit=invocation.label is not None),
-            input_keys,
+            input_keys
+            if imported is not None
+            else tuple(
+                key
+                for name, (key, _, _) in new_leaves.items()
+                if name not in self._capture_leaves
+            ),
         )
         self._validate_legacy_roles(invocation, new_leaves)
         return key, input_keys, node, new_leaves
@@ -668,7 +674,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         namespace: dict[str, list[_CaptureName]],
         name: str,
         incoming: _CaptureName,
-        input_keys: tuple[str, ...] = (),
+        introduced_slots: tuple[str, ...] = (),
     ) -> None:
         """Validate one slot name or step label against every existing owner."""
         owners = namespace.get(name, ())
@@ -684,9 +690,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if not held.step and not incoming.step:
                 self._check_leaf(name, held.stream, incoming.stream)
                 return
-            if incoming.step and incoming.explicit and held.key in input_keys:
-                # Row 39: the step names its own input slot. The slot keeps its
-                # binding name and main gives its display label a suffix.
+            if incoming.step and incoming.explicit and held.key in introduced_slots:
+                # Row 39: the step introduces its own input slot. The slot keeps
+                # its binding name and main gives its display label a suffix.
                 continue
             self._taken_capture_name(name, held, incoming)
 

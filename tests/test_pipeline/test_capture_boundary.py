@@ -1310,6 +1310,20 @@ def test_r72_generated_step_name_is_reserved(receiver) -> None:
     assert {"shared_1", "shared_2"} <= set(graph.nodes)
 
 
+def test_r72_step_cannot_take_previously_captured_input_name(receiver) -> None:
+    graph, _ = receiver
+    source = src("taken")
+    with graph:
+        double.pod(source, label="output")
+        refused(
+            graph,
+            lambda: triple.pod(source, label="taken"),
+            "Name 'taken' already holds source 'dict_v1:taken'; step 'taken' is "
+            "another object under the same name. Use the original object or "
+            "choose a distinct name (ITL-1559).",
+        )
+
+
 CAPTURE_NAME = echo.pod.label
 CAPTURE_KINDS = (
     "root",

@@ -882,8 +882,8 @@ class TestIdentityPaths:
         """Every slot form, sync and async, before and after a save and load."""
         table = _table(kind, tmp_path / "values")
         seen: dict[tuple[str, str], tuple[Any, ...]] = {}
-        for label, slot in self._slots(kind, tmp_path).items():
-            for path in ("sync", "async"):
+        for path in ("sync", "async"):
+            for label, slot in self._slots(kind, tmp_path).items():
                 root = tmp_path / _safe(label) / path
                 database = DeltaTableDatabase(root / "db")
                 job = PipelineJob(name="forms", database=database)
