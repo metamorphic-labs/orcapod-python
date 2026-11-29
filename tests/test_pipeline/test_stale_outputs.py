@@ -21,7 +21,7 @@ from orcapod.errors import StaleOutputError
 from orcapod.operators import Join, SelectDataColumns
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.result import OrchestratorResult
-from orcapod.sources import DictSource
+from orcapod.sources import CachedSource, DictSource
 from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION
 from orcapod.types import CacheMode
 
@@ -265,3 +265,127 @@ def test_output_tracks_each_contributing_slot(changed: str) -> None:
     current = join.execute(left_input.execute(), right_input.execute())
     assert current.as_table() == original
     assert current.content_hash() == original_hash
+
+
+@function_pod(output_keys=("doubled",))
+def double(value: int) -> int:
+    """Use the job node's selected data in a standalone function pod."""
+    return 2 * value
+
+
+def _run(job: PipelineJob, run_async: bool) -> None:
+    if run_async:
+        _ = asyncio.run(job.run_async())
+    else:
+        _ = job.run()
+
+
+def _write_or_replay(
+    node: StreamProtocol,
+    rows: StreamProtocol,
+    db: InMemoryArrowDatabase,
+    mode: CacheMode,
+    run_async: bool,
+) -> int:
+    assert isinstance(node, OperatorJobNode)
+    node.attach_databases(db, cache_mode=mode)
+    if run_async:
+        return len(asyncio.run(_execute_async(node, rows)))
+    return node.execute(rows).as_table().num_rows
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("form", ["operator", "method", "function"])
+def test_lazy_stream_over_job_node_refreshes_after_rebind(
+    run_async: bool, warm: bool, form: str
+) -> None:
+    a, b = _source("a", 5), _source("b", 105)
+    with Pipeline(name="lazy") as pipeline:
+        step = add.pod(SourceNode.from_stream(a, name="input"), label="step")
+        selected = SelectDataColumns(["value"])(step, label="selected")
+        mid = double.pod(selected, label="mid") if form == "function" else selected
+        key = "doubled" if form == "function" else "value"
+        SelectDataColumns([key])(mid, label="final")
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"input": a}
+    )
+    _run(job, run_async)
+    first = cast("StreamWithOperationsProtocol", job.nodes["step"])
+    lazy = (
+        SelectDataColumns(["value"])(first)
+        if form == "operator"
+        else first.select_data_columns(["value"])
+    )
+    if form == "function":
+        lazy = double.pod(lazy)
+    if warm:
+        assert lazy.as_table()[key].to_pylist() == [24 if form == "function" else 12]
+
+    job.bind(sources={"input": b})
+    db = InMemoryArrowDatabase()
+    assert _write_or_replay(job.nodes["final"], lazy, db, CacheMode.LOG, run_async) == 0
+    db.flush()
+    reader = PipelineJob.from_pipeline(pipeline, database=db, sources={"input": b})
+    assert (
+        lazy.content_hash()
+        == reader.nodes["mid" if form == "function" else "selected"].content_hash()
+    )
+    assert (
+        _write_or_replay(reader.nodes["final"], lazy, db, CacheMode.REPLAY, run_async)
+        == 0
+    )
+    assert lazy.as_table()[key].to_pylist() == []
+
+    _run(job, run_async)
+    assert lazy.as_table()[key].to_pylist() == [224 if form == "function" else 112]
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+@pytest.mark.parametrize("cache", ["none", "default", "fixed_path"])
+def test_job_over_stored_results_refreshes_after_origin_rebind(
+    run_async: bool, cache: str
+) -> None:
+    _, j1, _, b, _, _ = _job(as_function=True)
+    _run(j1, run_async)
+    origin = j1.nodes["step"]
+    assert isinstance(origin, FunctionJobNode)
+    stored = origin.as_source()
+    if cache == "none":
+        source = stored
+    else:
+        path = ("derived",) if cache == "fixed_path" else None
+        source = CachedSource(stored, InMemoryArrowDatabase(), cache_path=path)
+    old_hash = source.content_hash()
+    with Pipeline(name="stored") as pipeline:
+        slot = SourceNode.from_stream(source, name="stored")
+        selected = SelectDataColumns(["value", "other"])(slot, label="selected")
+        SelectDataColumns(["value"])(selected, label="final")
+    j2 = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"stored": source}
+    )
+    _run(j2, run_async)
+    node = j2.nodes["selected"]
+    assert node.as_table()["value"].to_pylist() == [12]
+
+    j1.bind(sources={"input": b})
+    assert node.is_stale
+    assert source.content_hash() != old_hash
+    fresh: StreamProtocol = origin.as_source()
+    if cache != "none":
+        fresh = CachedSource(origin.as_source(), InMemoryArrowDatabase())
+    db = InMemoryArrowDatabase()
+    j3 = PipelineJob.from_pipeline(pipeline, database=db, sources={"stored": fresh})
+    assert node.content_hash() == j3.nodes["selected"].content_hash()
+    assert _write_or_replay(j2.nodes["final"], node, db, CacheMode.LOG, run_async) == 0
+    db.flush()
+    assert (
+        _write_or_replay(j3.nodes["final"], fresh, db, CacheMode.REPLAY, run_async) == 0
+    )
+    assert source.as_table()["value"].to_pylist() == []
+    _run(j2, run_async)
+    assert node.as_table()["value"].to_pylist() == []
+
+    _run(j1, run_async)
+    _run(j2, run_async)
+    assert node.as_table()["value"].to_pylist() == [112]

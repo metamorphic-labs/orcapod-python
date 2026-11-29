@@ -43,6 +43,7 @@ from orcapod.config import OrcapodConfig
 from orcapod.core.identity_chains import require_builtin_operator_identity
 from orcapod.core.output_bindings import (
     capture_output_bindings,
+    invalidate_output_lineage,
     require_current_outputs,
 )
 from orcapod.core.operators.static_output_pod import (
@@ -410,8 +411,10 @@ class OperatorNodeBase(StreamBase):
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
-        self._input_streams = value
-        self._invalidate_identity_chains(names=True)
+        with self._identity_lock:
+            self._input_streams = value
+            invalidate_output_lineage()
+            self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 
     @property

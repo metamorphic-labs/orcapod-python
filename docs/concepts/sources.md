@@ -108,6 +108,18 @@ rebinding. A stale output raises `StaleOutputError` when you read its rows, requ
 its identity, or call `head()`. The notebook preview shows the error message.
 Read the node again to get an output for the current binding.
 
+Standalone lazy operators and function pods over a job node discard their
+cached rows after a contributing slot is rebound. The next read uses the
+node's current rows. Run the job again to produce rows for the new binding.
+
+A source created with `node.as_source()` reads the stored results for the
+origin's current binding, including when wrapped in a `CachedSource`. The
+rebind makes any job that uses this source stale so it recomputes on the next
+run. If the origin has no stored results for its current binding, the source
+returns an empty table with the origin's columns. A cache whose path was
+used for an earlier binding reads the origin directly when that path would
+otherwise mix bindings.
+
 As a stopgap pending ITL-1559, a job refuses bindable source slots
 (`SourceJobNode`) from another job or created standalone, including through a
 stream built from one. Pass the source itself, or use `node.as_source()` to read
