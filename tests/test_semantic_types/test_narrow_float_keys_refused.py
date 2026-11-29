@@ -360,11 +360,19 @@ def test_explicit_arrow_checks_declared_fields_of_user_classes(
             require_schema_without_narrow_float_keys(declaration)
 
 
-@pytest.mark.parametrize("value", [np.float32(0.5), 0.5])
-def test_arrow_user_class_retains_literal_key_width(value: np.float32 | float) -> None:
+@pytest.mark.parametrize(
+    ("value", "is_narrow"),
+    [
+        pytest.param(np.float32(0.5), True, id="float32"),
+        pytest.param(0.5, False, id="float64"),
+    ],
+)
+def test_arrow_user_class_retains_literal_key_width(
+    value: np.float32 | float, is_narrow: bool
+) -> None:
     from orcapod.logical_types.canonical_form import storage_form_schema
 
-    if isinstance(value, np.float32) and not repr(value).startswith("np.float32("):
+    if is_narrow and not repr(value).startswith("np.float32("):
         pytest.skip("NumPy's legacy repr omits the scalar type from the identity token")
 
     annotation = Literal[value, None]  # pyright: ignore[reportInvalidTypeForm]
@@ -379,7 +387,7 @@ def test_arrow_user_class_retains_literal_key_width(value: np.float32 | float) -
             [{"k": cls({value: 4})}], python_schema={"k": cls}
         )
     for schema in (table.schema, storage_form_schema(table.schema)):
-        if isinstance(value, np.float32):
+        if is_narrow:
             with pytest.raises(NarrowFloatKeyError, match="dict key type float"):
                 require_schema_without_narrow_float_keys(schema)
         else:
