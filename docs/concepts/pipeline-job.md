@@ -368,6 +368,17 @@ it with `job.bind(sources=...)`. See
 [Running again: what a run runs](function-pods.md#running-again-what-a-run-runs) and
 [What a source does at a run](sources.md#what-a-source-does-at-a-run).
 
+After committing its own databases, the job flushes each supported attachment that
+received a new row from a node during the run. A successful side-effect delivery can
+enroll its receipt attachment even when completion tracking is disabled and the same
+receipt already exists. The flush publishes anything else pending in that database
+object. Scoped views sharing pending writes share one flush. A transaction
+failure leaves a tracked delivery receipt in the queue, so the next run can
+retry its commit without performing the delivery again.
+Automatic attachment flushing covers the built-in Delta, connector, and in-memory
+databases and their library-provided views. With a separate opaque third-party
+attachment, flush any remaining buffered writes explicitly.
+
 ## `Pipeline`: a blueprint without data
 
 A `Pipeline` records steps the same way, but has no database and never runs. It is a

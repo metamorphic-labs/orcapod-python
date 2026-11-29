@@ -439,6 +439,35 @@ class PostgreSQLConnector:
             raise RuntimeError("PostgreSQLConnector is closed")
         return self._conn
 
+    def _receipt_store_identity(self) -> tuple[str, int, str]:
+        """Group connections that report the same endpoint and database name."""
+        with self._lock:
+            conn = cast("psycopg.Connection[tuple[object, ...]]", self._require_open())
+            info = conn.info
+            return info.hostaddr or info.host, info.port, info.dbname
+
+    def _has_committed_record(
+        self, table: tuple[str | None, str], id_column: str, record_id: bytes
+    ) -> bool:
+        """Confirm a peer's commit on this writer's session using the record ID."""
+        from psycopg import sql as pg_sql
+
+        schema, name = table
+        assert schema is not None
+        query = pg_sql.SQL("SELECT 1 FROM {} WHERE {} = %s LIMIT 1").format(
+            pg_sql.Identifier(schema.replace("%", "%%"), name.replace("%", "%%")),
+            pg_sql.Identifier(id_column.replace("%", "%%")),
+        )
+        with self._lock:
+            conn = cast("psycopg.Connection[tuple[object, ...]]", self._require_open())
+            try:
+                with conn.transaction(force_rollback=True), conn.cursor() as cur:
+                    _ = cur.execute(query, (record_id,))
+                    return cur.fetchone() is not None
+            except psycopg.Error:
+                # Without confirmation the job can still retry its ordinary flush.
+                return False
+
     @staticmethod
     def _validate_table_name(table_name: str) -> None:
         """Raise ValueError if table_name contains a double-quote character."""

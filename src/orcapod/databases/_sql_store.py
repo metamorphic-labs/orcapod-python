@@ -73,6 +73,18 @@ class SQLStoreConnector(Protocol):
         """Return the supplied record IDs currently present in the verified table."""
         ...
 
+    def upsert_records(
+        self,
+        table_name: str,
+        records: pa.Table,
+        id_column: str,
+        skip_existing: bool = False,
+        *,
+        schema: str | None = None,
+    ) -> None:
+        """Write rows to the record table in the verified schema."""
+        ...
+
     def insert_store_records(
         self,
         table_name: str,

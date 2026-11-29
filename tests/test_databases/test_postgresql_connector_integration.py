@@ -25,7 +25,7 @@ import datetime
 import os
 import uuid
 from collections.abc import Iterator
-from typing import cast
+from typing import Any, cast
 from unittest.mock import DEFAULT, patch
 
 import psycopg
@@ -33,9 +33,17 @@ import pyarrow as pa
 import pytest
 from psycopg import sql
 
-from orcapod.databases import ConnectorArrowDatabase, PostgreSQLConnector
+from orcapod import PipelineJob
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    InMemoryArrowDatabase,
+    PostgreSQLConnector,
+)
 from orcapod.databases._sql_store import STORE_PATH_CATALOG
-from orcapod.errors import OrcapodDatabaseError
+from orcapod.errors import OrcapodDatabaseError, OrcapodDatabaseWriteError
+from orcapod.invocation import InvocationContext
+from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
+from orcapod.sources import DictSource
 from orcapod.types import ColumnInfo
 from tests.test_databases.test_sqlite_connector_integration import (
     _check_catalog_operation,
@@ -47,6 +55,7 @@ from tests.test_core.test_result_cache import (
     TIE_ORDERS,
     check_result_lookup_timestamp_tie,
 )
+from tests.test_pipeline.test_job_attached_database_commit import JOB_RUNNERS, _run
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +553,382 @@ class TestConnectorArrowDatabaseWithPostgreSQL:
 # ---------------------------------------------------------------------------
 # What the connector states it stores reads back as written (ITL-1162)
 # ---------------------------------------------------------------------------
+
+
+def _attachment_job(attached: ConnectorArrowDatabase) -> PipelineJob:
+    """Log each delivery, including repeats, using the connector attachment."""
+
+    def deliver(ctx: InvocationContext, value: int) -> None:
+        pass
+
+    source = DictSource(
+        data=[{"tag": 1, "value": 2}],
+        tag_columns=["tag"],
+        tag_only_columns=True,
+        source_id="input",
+    )
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    with job:
+        _ = SideEffectPod(deliver, config=SideEffectPodConfig(track_completion=False))(
+            source, label="sink"
+        )
+    job.nodes["sink"].attach_databases(pipeline_database=attached)
+    return job
+
+
+@pytest.mark.postgres
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_delivery_appends_receipt_without_reading_history(
+    connector: PostgreSQLConnector, monkeypatch: pytest.MonkeyPatch, runner: str
+) -> None:
+    """A warm untracked delivery needs only insert and record-ID privileges."""
+    attached = ConnectorArrowDatabase(connector)
+    job = _attachment_job(attached)
+    await _run(job, runner)
+    attached.flush()
+    (path,) = attached.list_table_paths()
+    _, _, _, schema = connector.current_location()
+    role_name = f"writer_{uuid.uuid4().hex[:12]}"
+    role = sql.Identifier(role_name)
+    reads: list[str] = []
+    fetched_rows = 0
+    with psycopg.connect(_base_dsn(), autocommit=True) as admin:
+        (name,) = admin.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = %s AND tablename <> %s",
+            (schema, STORE_PATH_CATALOG),
+        ).fetchone() or ("",)
+        assert name
+        table = sql.Identifier(schema, name)
+        catalog = sql.Identifier(schema, STORE_PATH_CATALOG)
+
+        _ = admin.execute(sql.SQL("CREATE ROLE {}").format(role))
+        try:
+            _ = admin.execute(
+                sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(
+                    sql.Identifier(schema), role
+                )
+            )
+            _ = admin.execute(
+                sql.SQL("GRANT SELECT, INSERT ON {}, {} TO {}").format(
+                    catalog, table, role
+                )
+            )
+            dsn = f"{_base_dsn()} options='-csearch_path={schema} -crole={role_name}'"
+            with PostgreSQLConnector(dsn) as writer:
+                store = ConnectorArrowDatabase(writer)
+                warmed = _attachment_job(store)
+                await _run(warmed, runner)
+                store.flush()
+                warmed.nodes["sink"].clear_cache()
+                warmed.bind(
+                    sources={
+                        next(iter(warmed.sources)): DictSource(
+                            data=[{"tag": 2, "value": 3}],
+                            tag_columns=["tag"],
+                            tag_only_columns=True,
+                            source_id="input",
+                        )
+                    }
+                )
+                _ = admin.execute(
+                    sql.SQL("REVOKE SELECT ON {} FROM {}").format(table, role)
+                )
+                _ = admin.execute(
+                    sql.SQL('GRANT SELECT ("__record_id") ON {} TO {}').format(
+                        table, role
+                    )
+                )
+                read = writer.iter_batches
+
+                def observe_read(
+                    query: str, params: Any = None, batch_size: int = 1000
+                ) -> Iterator[pa.RecordBatch]:
+                    nonlocal fetched_rows
+                    if name in query:
+                        reads.append(query)
+                    for batch in read(query, params, batch_size):
+                        if name in query:
+                            fetched_rows += batch.num_rows
+                        yield batch
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(writer, "iter_batches", observe_read)
+                    await _run(warmed, runner)
+                assert reads == []
+                assert fetched_rows == 0
+            (count,) = admin.execute(
+                sql.SQL("SELECT count(*) FROM {}").format(table)
+            ).fetchone() or (0,)
+            assert count == 2
+        finally:
+            _ = admin.execute(sql.SQL("DROP OWNED BY {}").format(role))
+            _ = admin.execute(sql.SQL("DROP ROLE {}").format(role))
+    assert attached.get_all_records(path) is not None
+
+
+@pytest.mark.postgres
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("failure", ["missing_create", "one_connection"])
+async def test_postgresql_attachment_receipt_retry(
+    connector: PostgreSQLConnector,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: str,
+    failure: str,
+) -> None:
+    """A rolled-back flush keeps the receipt, and a durable replay needs no probe."""
+    delivered: list[int] = []
+
+    def deliver(ctx: InvocationContext, value: int) -> None:
+        delivered.append(value)
+
+    def job_for(store: ConnectorArrowDatabase, *values: int) -> PipelineJob:
+        source = DictSource(
+            data=[{"tag": value, "value": value} for value in values],
+            tag_columns=["tag"],
+            tag_only_columns=True,
+            source_id="input",
+        )
+        job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+        with job:
+            _ = SideEffectPod(deliver)(source, label="sink")
+        job.nodes["sink"].attach_databases(pipeline_database=store)
+        return job
+
+    def fail_flush() -> None:
+        raise OSError("temporary flush failure")
+
+    _, _, _, schema = connector.current_location()
+    schema_name = sql.Identifier(schema)
+    role = f"writer_{uuid.uuid4().hex[:12]}"
+    role_name = sql.Identifier(role)
+    peer = ConnectorArrowDatabase(connector)
+    base_dsn = _base_dsn()
+    one_connection = failure == "one_connection"
+    with psycopg.connect(base_dsn, autocommit=True) as admin:
+        _ = admin.execute(
+            sql.SQL(
+                "CREATE ROLE {} LOGIN PASSWORD 'test_writer' CONNECTION LIMIT {}"
+            ).format(role_name, sql.Literal(1 if one_connection else -1))
+        )
+        try:
+            if not one_connection:
+                await _run(job_for(peer, 0), runner)
+            delivered.clear()
+            _ = admin.execute(
+                sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema_name, role_name)
+            )
+            _ = admin.execute(
+                sql.SQL("GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA {} TO {}").format(
+                    schema_name, role_name
+                )
+            )
+            if one_connection:
+                _ = admin.execute(
+                    sql.SQL("GRANT CREATE ON SCHEMA {} TO {}").format(
+                        schema_name, role_name
+                    )
+                )
+
+            dsn = f"{base_dsn} user={role} password=test_writer options=-csearch_path={schema}"
+            with PostgreSQLConnector(dsn) as writer:
+                attached = ConnectorArrowDatabase(writer)
+                job = job_for(attached, 1, 2)
+                with monkeypatch.context() as scoped:
+                    if one_connection:
+                        scoped.setattr(attached, "flush", fail_flush)
+                    with pytest.raises(OrcapodDatabaseWriteError) as error:
+                        await _run(job, runner)
+                expected_error = (
+                    OSError if one_connection else psycopg.errors.InsufficientPrivilege
+                )
+                assert isinstance(error.value.__cause__, expected_error)
+                assert delivered == [1, 2]
+                (path,) = attached.list_table_paths()
+                receipts = attached.get_all_records(path, record_id_column="receipt_id")
+                expected_count = 2 if one_connection else 3
+                assert receipts is not None and receipts.num_rows == expected_count
+
+                if one_connection:
+                    peer.add_records(
+                        path,
+                        receipts,
+                        record_id_column="receipt_id",
+                        skip_duplicates=True,
+                        flush=True,
+                    )
+                    _ = admin.execute(
+                        sql.SQL(
+                            "GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA {} TO {}"
+                        ).format(schema_name, role_name)
+                    )
+                    attached.add_record(
+                        ("unrelated",), b"extra", pa.table({"value": [10]})
+                    )
+                else:
+                    committed = peer.get_all_records(path)
+                    assert committed is not None and committed.num_rows == 1
+                    _ = admin.execute(
+                        sql.SQL("GRANT CREATE ON SCHEMA {} TO {}").format(
+                            schema_name, role_name
+                        )
+                    )
+
+                job.nodes["sink"].clear_cache()
+                await _run(job, runner)
+                assert delivered == [1, 2]
+                committed = peer.get_all_records(path)
+                assert committed is not None and committed.num_rows == expected_count
+                if one_connection:
+                    assert not peer.table_exists(("unrelated",))
+                    attached.flush()
+                    assert peer.table_exists(("unrelated",))
+        finally:
+            _ = admin.execute(sql.SQL("DROP OWNED BY {}").format(role_name))
+            _ = admin.execute(sql.SQL("DROP ROLE {}").format(role_name))
+
+
+@pytest.mark.postgres
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_attachment_receipt_replay_checks_the_writer_backend(
+    connector: PostgreSQLConnector,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: str,
+) -> None:
+    """A proxy endpoint can route two open connections to different backends."""
+    delivered: list[int] = []
+
+    def deliver(ctx: InvocationContext, value: int) -> None:
+        delivered.append(value)
+
+    def job_for(value: int) -> PipelineJob:
+        source = DictSource(
+            data=[{"tag": value, "value": value}],
+            tag_columns=["tag"],
+            tag_only_columns=True,
+            source_id="input",
+        )
+        job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+        with job:
+            _ = SideEffectPod(deliver)(source, label="sink")
+        job.nodes["sink"].attach_databases(pipeline_database=attached)
+        return job
+
+    # Model the libpq endpoint reported by a routing proxy. The actual
+    # connectors still have independent tables and transactions.
+    monkeypatch.setattr(
+        PostgreSQLConnector, "_receipt_store_identity", lambda _: ("proxy", 5432, "db")
+    )
+    attached = ConnectorArrowDatabase(connector)
+    await _run(job_for(0), runner)
+    (path,) = attached.list_table_paths()
+    job = job_for(1)
+    with patch.object(
+        attached, "flush", side_effect=OSError("temporary flush failure")
+    ):
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+    receipts = attached.get_all_records(path, record_id_column="receipt_id")
+    assert receipts is not None and receipts.num_rows == 2
+
+    _, _, _, schema = connector.current_location()
+    other_name = f"test_{uuid.uuid4().hex[:12]}"
+    other_database = sql.Identifier(other_name)
+    base_dsn = _base_dsn()
+    other_dsn = f"{base_dsn} dbname={other_name} options=-csearch_path={schema}"
+    with psycopg.connect(base_dsn, autocommit=True) as admin:
+        _ = admin.execute(sql.SQL("CREATE DATABASE {}").format(other_database))
+        try:
+            with psycopg.connect(other_dsn, autocommit=True) as other_admin:
+                _ = other_admin.execute(
+                    sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema))
+                )
+            with PostgreSQLConnector(other_dsn) as other_connector:
+                peer = ConnectorArrowDatabase(other_connector)
+                peer.add_records(
+                    path, receipts, record_id_column="receipt_id", flush=True
+                )
+
+            # Use a fresh queue to verify what is actually durable on the writer.
+            committed = ConnectorArrowDatabase(connector)
+            rows = committed.get_all_records(path)
+            assert rows is not None and rows.num_rows == 1
+            job.nodes["sink"].clear_cache()
+            await _run(job, runner)
+            rows = committed.get_all_records(path)
+            assert rows is not None and rows.num_rows == 2
+            assert delivered == [0, 1]
+        finally:
+            _ = admin.execute(sql.SQL("DROP DATABASE {}").format(other_database))
+
+
+@pytest.mark.postgres
+def test_attachment_retry_survives_replay_in_a_different_schema(
+    connector: PostgreSQLConnector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Durable IDs in the new schema do not publish the same IDs in the old one."""
+    _, _, _, original = connector.current_location()
+    alternate = f"test_{uuid.uuid4().hex[:12]}"
+    base_dsn = _base_dsn()
+    attached = ConnectorArrowDatabase(connector)
+    job = _attachment_job(attached)
+    sink = job.nodes["sink"]
+
+    def fail_flush() -> None:
+        raise OSError("temporary attachment flush failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attached, "flush", fail_flush)
+        with pytest.raises(OrcapodDatabaseWriteError) as first_error:
+            _ = job.run()
+        assert isinstance(first_error.value.__cause__, OSError), repr(
+            first_error.value.__cause__
+        )
+    (path,) = attached.list_table_paths()
+
+    with psycopg.connect(base_dsn, autocommit=True) as admin:
+        _ = admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(alternate)))
+        try:
+            with PostgreSQLConnector(
+                f"{base_dsn} options=-csearch_path={alternate}"
+            ) as other:
+                sink.attach_databases(
+                    pipeline_database=ConnectorArrowDatabase(other),
+                )
+                sink.run()
+            connection = connector._require_open()
+            _ = connection.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(alternate))
+            )
+            connection.commit()
+            sink.attach_databases(pipeline_database=attached)
+            sink.clear_cache()
+            with pytest.raises(OrcapodDatabaseWriteError, match="switch back"):
+                _ = job.run()
+            _ = connection.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(original))
+            )
+            connection.commit()
+            # The original batch commits first. The connector may also be
+            # holding a duplicate upsert under the alternate schema.
+            with pytest.raises(OrcapodDatabaseWriteError, match="switch back"):
+                _ = job.run()
+            with PostgreSQLConnector(
+                f"{base_dsn} options=-csearch_path={original}"
+            ) as reopened:
+                committed = ConnectorArrowDatabase(reopened).get_all_records(path)
+                assert committed is not None and committed.num_rows == 1
+        finally:
+            connection = connector._require_open()
+            _ = connection.execute(
+                sql.SQL("SET search_path TO {}").format(sql.Identifier(original))
+            )
+            connection.commit()
+            _ = admin.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(alternate))
+            )
 
 
 @pytest.mark.postgres
