@@ -372,7 +372,16 @@ class JSONDataContextRegistry:
             return context
 
         except Exception as e:
-            if isinstance(e, (ContextResolutionError, ContextValidationError)):
+            from orcapod.logical_types.identifier import ValueHashMismatchError
+
+            if isinstance(
+                e,
+                (
+                    ContextResolutionError,
+                    ContextValidationError,
+                    ValueHashMismatchError,
+                ),
+            ):
                 raise
             else:
                 raise ContextResolutionError(
@@ -448,6 +457,7 @@ class JSONDataContextRegistry:
         from orcapod.hashing.hash_utils import require_file_hash_algorithm
         from orcapod.logical_types.directory_type import Directory
         from orcapod.logical_types.file_type import File
+        from orcapod.logical_types.identifier import ValueHashMismatchError
 
         try:
             context_key = spec["context_key"]
@@ -545,6 +555,11 @@ class JSONDataContextRegistry:
                     )
                 handler_registry.declare_provisional(ref_lut[self._PROVISIONAL_REF])
 
+            if "logical_type_registry" in ref_lut:
+                ref_lut["logical_type_registry"].validate_configured_value_handlers(
+                    ref_lut["python_type_handler_registry"]
+                )
+
             return DataContext(
                 context_key=context_key,
                 version=version,
@@ -554,6 +569,8 @@ class JSONDataContextRegistry:
                 semantic_hasher=ref_lut["semantic_hasher"],
             )
 
+        except ValueHashMismatchError:
+            raise
         except Exception as e:
             raise ContextValidationError(
                 f"Failed to create context from spec: {e}"

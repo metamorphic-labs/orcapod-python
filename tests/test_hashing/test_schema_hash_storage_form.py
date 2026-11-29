@@ -47,6 +47,7 @@ from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
 from orcapod.databases.sqlite_connector import SQLiteConnector
 from orcapod.errors import UnstorableColumnError
+from orcapod.logical_types.identifier import arrow_type_identifier, declared_value_hash
 from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
 from orcapod.sources import ArrowTableSource
 from orcapod.system_constants import constants
@@ -198,10 +199,10 @@ def _python_type(name: str) -> Any:
 
 def _value_hashed(arrow_type: pa.ExtensionType) -> bool:
     """Whether ``hash_table`` replaces the type's cells by their value hashes."""
-    python_type = _converter().arrow_type_to_python_type(arrow_type)
-    registry = get_default_context().semantic_hasher.type_handler_registry
-    handler = registry.get_handler_for_type(python_type)
-    return handler is not None and getattr(handler, "COLUMN_VALUE_HANDLER", True)
+    return declared_value_hash(arrow_type_identifier(arrow_type)) not in (
+        None,
+        "stored",
+    )
 
 
 # ── the three forms, built independently of the code under test ──────────────

@@ -41,12 +41,14 @@ from orcapod.hashing import directory_hashers, pandas_value_hash
 from orcapod.hashing.file_hashers import FileHasher
 from orcapod.hashing.semantic_hashing import polars_expr
 from orcapod.hashing.semantic_hashing.builtin_handlers import (
+    DirectoryHandler,
     NumpyArrayHandler,
     PandasDataFrameHandler,
     PandasSeriesHandler,
     PolarsDataFrameHandler,
     PolarsSeriesHandler,
 )
+from orcapod.logical_types import ValueHashMismatchError
 from orcapod.operators import Batch, GroupBy, Join
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.sources import DictSource
@@ -250,6 +252,7 @@ def renamed_labels() -> Iterator[dict[str, str]]:
     saved: list[tuple[object, str, object]] = [
         (context.semantic_hasher, "_hasher_id", context.semantic_hasher.hasher_id),
         (context.arrow_hasher, "_hasher_id", context.arrow_hasher.hasher_id),
+        (DirectoryHandler, "HASH_LABEL", DirectoryHandler.HASH_LABEL),
         (NumpyArrayHandler, "HASH_LABEL", NumpyArrayHandler.HASH_LABEL),
         (PandasDataFrameHandler, "HASH_LABEL", PandasDataFrameHandler.HASH_LABEL),
         (PandasSeriesHandler, "HASH_LABEL", PandasSeriesHandler.HASH_LABEL),
@@ -410,10 +413,10 @@ class TestRenamingALabelMovesEveryHashItFeeds:
         hasher = get_default_context().semantic_hasher
         assert hasher.hash_object(op.Directory(tmp_path)).digest == expected
 
-    def test_logical_type_cell_moves_with_the_value_label(
+    def test_renaming_only_the_handler_refuses_the_column(
         self, request: pytest.FixtureRequest
     ) -> None:
-        """A table with an array column moves when ``ndarray_v1`` is renamed."""
+        """The algorithm and the identifier must agree on the label."""
         context = get_default_context()
         stream = DictSource(
             data=[{"id": "a", "arr": np.arange(3)}],
@@ -422,10 +425,9 @@ class TestRenamingALabelMovesEveryHashItFeeds:
             tag_only_columns=True,
         )
         table = stream.as_table()
-        before = context.arrow_hasher.hash_table(table)
         _ = request.getfixturevalue("renamed_labels")
-        after = context.arrow_hasher.hash_table(table)
-        assert after.digest != before.digest
+        with pytest.raises(ValueHashMismatchError, match="renamedndarray_v9"):
+            context.arrow_hasher.hash_table(table)
 
     @pytest.mark.parametrize(
         "value",

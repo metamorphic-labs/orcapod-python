@@ -75,11 +75,9 @@ class StarfixArrowHasher:
     Pipeline
     --------
     1. **Semantic pre-processing** — the ``SemanticHashingVisitor`` traverses
-       every column. Extension-typed columns whose Python type has a registered
-       semantic hasher are replaced with ``pa.large_binary()`` hash tokens
-       (e.g. ``Path`` columns are replaced by their file-content hash).
-       Extension-typed columns without a registered hasher pass through with
-       their full extension metadata intact.
+       every column. A column declaring a value hash label is replaced with
+       ``pa.large_binary()`` hash tokens. A column declaring ``stored`` passes
+       through with its stored values and extension metadata intact.
     2. **Starfix hashing** — ``ArrowDigester.hash_table`` produces a 35-byte
        digest: the starfix hash format number ``00 00 02`` (hash format 2,
        starfix 0.5 and later) followed by a SHA-256 digest. starfix 0.6 computes
@@ -135,13 +133,9 @@ class StarfixArrowHasher:
     def _process_table_columns(self, table: "pa.Table | pa.RecordBatch") -> "pa.Table":
         """Replace semantic-typed columns with content-hash bytes; normalize extension columns.
 
-        For columns whose Python type has a registered semantic handler (e.g. ``Path``),
-        the extension-typed column is replaced by a ``pa.large_binary()`` column of
-        content-hash tokens.  For all other extension-typed columns (visitor passthrough),
-        the column is normalized to IPC storage representation via
-        ``normalize_extension_columns`` — storage type for the data, extension identity
-        in field metadata — so that ``ArrowDigester`` can hash them without encountering
-        a live ``pa.ExtensionType``, which is unhashable.
+        A labelled logical type becomes a binary column of hash tokens. For
+        other extension columns, keep the stored values and put their identifier
+        on the field for starfix.
         """
         new_columns: list[pa.Array | pa.ChunkedArray] = []
         new_fields: list[pa.Field] = []
@@ -157,6 +151,7 @@ class StarfixArrowHasher:
                 or pa.types.is_large_list(field.type)
                 or pa.types.is_fixed_size_list(field.type)
                 or pa.types.is_map(field.type)
+                or b"ARROW:extension:name" in (field.metadata or {})
             ):
                 new_columns.append(table.column(i))
                 new_fields.append(field)
@@ -202,8 +197,7 @@ class StarfixArrowHasher:
         )
         # Normalize any remaining extension-typed columns to their IPC storage
         # representation (storage type + ARROW:extension:* field metadata).
-        # This handles the visitor passthrough case — extension types with no
-        # registered semantic handler — so that ArrowDigester never receives a
+        # This handles the visitor passthrough case so ArrowDigester never receives a
         # live pa.ExtensionType, which is unhashable and would crash starfix.
         return normalize_extension_columns(intermediate)
 

@@ -28,6 +28,19 @@ procedure. The type declares the procedure in its metadata as `value_hash`. The 
 is the value hash label or `stored` when the stored bytes are the value's identity.
 Orcapod stores and hashes the whole identifier and compares its metadata byte for byte.
 
+When hashing a column, Orcapod reads the declaration from the identifier. A labelled
+column requires a registered handler that exposes that label as `HASH_LABEL` and returns
+a `ContentHash` with the same label. A column declaring `stored` uses its stored values.
+Registering a column handler for that type is a mismatch. A handler that only describes
+bare values as tagged data, such as the UUID handler, can coexist with `stored`.
+
+Configured handlers are checked at context construction or when a deferred type loads.
+Runtime registrations are checked when a value-bearing table is hashed, including tables
+with zero rows or all-null columns. A labelled field supplied as an Arrow storage type
+with extension metadata must be loaded as a live extension type before it can be hashed.
+These mismatches raise `ValueHashMismatchError`, a subclass of
+`LogicalTypeIdentifierError`. Schema hashing uses the identifier directly in either form.
+
 ## Where the identifier goes
 
 - **Stored with the column.** The name and metadata are written as the column's
