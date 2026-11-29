@@ -337,6 +337,7 @@ class DerivedSource(RootSource):
         # its stored rows again only after it ran again (ITL-1102).
         self._origin_seen: datetime | None = None
         self._origin_bindings = capture_output_bindings(origin)
+        self._origin_rebound = False
 
     # -------------------------------------------------------------------------
     # Identity
@@ -558,6 +559,7 @@ class DerivedSource(RootSource):
             if not bindings_changed(self._origin_bindings):
                 return False
             self._origin_bindings = capture_output_bindings(self._origin)
+            self._origin_rebound = True
             self._cached_table = None
             self._cached_stream = None
             self._origin_seen = None
@@ -572,7 +574,12 @@ class DerivedSource(RootSource):
     def last_modified(self) -> datetime | None:
         """When this source's rows or its origin's binding last changed."""
         self._refresh_origin_bindings()
-        return super().last_modified
+        own_time = super().last_modified
+        if self._origin_rebound:
+            origin_time = self._origin.last_modified
+            if origin_time is not None and (own_time is None or origin_time > own_time):
+                return origin_time
+        return own_time
 
     def _origin_records(self) -> "pa.Table | None":
         """Return the origin's rows, or ``None`` when a job node has none stored.
@@ -752,28 +759,28 @@ class DerivedSource(RootSource):
         self._note_provisional_identity_use()
         self._refresh_origin_bindings()
         bindings = self._origin_bindings
-        if self._cached_stream is not None:
+        if self._cached_stream is not None and (
+            not self._origin_rebound or self._origin.last_modified == self._origin_seen
+        ):
             return self._cached_stream
         if self._tags_as_data is not None:
             seen = self._origin.last_modified
             stream, has_rows = self._build_derived_stream(self._tags_as_data)
             require_current_bindings(bindings)
             self._origin_seen = seen
-            if has_rows:
-                # An origin node that has not run yet is not cached, so the rows
-                # appear on this object once it has.
-                self._cached_stream = stream
+            # An origin node that has not run yet is not cached, so the rows
+            # appear on this object once it has.
+            self._cached_stream = stream if has_rows else None
             return stream
 
         seen = self._origin.last_modified
         records = self._origin_records()
         table = self._empty_origin_table() if records is None else records
         stream = self._stream_over(table)
-        self._origin_seen = seen
         require_current_bindings(bindings)
-        if records is not None or not bindings:
-            self._cached_table = table
-            self._cached_stream = stream
+        self._origin_seen = seen
+        self._cached_table = table
+        self._cached_stream = stream
         return stream
 
     def _held_rows(self) -> "pa.Table | None":

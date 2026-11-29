@@ -79,6 +79,7 @@ class _FixedLineage:
 _EMPTY = _FixedLineage()
 _topology_version = 0
 _MEMO_KEY = "_output_binding_lineage"
+_CAPTURE_KEY = "_output_binding_capture"
 
 
 def invalidate_output_lineage() -> None:
@@ -169,9 +170,9 @@ def _fixed_lineage(stream: _UpstreamElement) -> _FixedLineage:
     return results[id(stream)]
 
 
-def _slot_lineage(*streams: _UpstreamElement) -> Iterator[_BindingSlot]:
+def _slot_lineage(stream: _UpstreamElement) -> Iterator[_BindingSlot]:
     """Check retained rows and follow live bindings between cached fixed subgraphs."""
-    pending = list(reversed(streams))
+    pending = [stream]
     seen: set[int] = set()
     materialized: dict[int, _BindingSlot] = {}
     while pending:
@@ -192,16 +193,35 @@ def _slot_lineage(*streams: _UpstreamElement) -> Iterator[_BindingSlot]:
             yield slot
 
 
+def _capture(stream: _UpstreamElement) -> OutputBindings:
+    """Reuse the full dependency snapshot until its topology or a generation changes."""
+    state = cast("dict[str, object] | None", getattr(stream, "__dict__", None))
+    if state is not None and (memo := state.get(_CAPTURE_KEY)) is not None:
+        version, bindings = cast("tuple[int, OutputBindings]", memo)
+        if version == _topology_version and not bindings_changed(bindings):
+            return bindings
+    bindings = tuple((slot, slot.binding_generation) for slot in _slot_lineage(stream))
+    if state is not None:
+        state[_CAPTURE_KEY] = (_topology_version, bindings)
+    return bindings
+
+
 def require_current_outputs(*streams: _UpstreamElement) -> None:
     """Refuse stale inputs before consulting live identities or reading rows."""
     with identity_lock:
-        for _ in _slot_lineage(*streams):
-            pass
+        for stream in streams:
+            _capture(stream)
 
 
 def capture_output_bindings(*streams: _UpstreamElement) -> OutputBindings:
     """Record every slot involved in producing the rows, independent of its hash."""
     with identity_lock:
+        if len(streams) == 1:
+            return _capture(streams[0])
         return tuple(
-            (slot, slot.binding_generation) for slot in _slot_lineage(*streams)
+            {
+                id(slot): (slot, generation)
+                for stream in streams
+                for slot, generation in _capture(stream)
+            }.values()
         )
