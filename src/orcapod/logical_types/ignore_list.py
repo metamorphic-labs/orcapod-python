@@ -335,12 +335,13 @@ def _family(
     """Return the one extension family of ``extension_name`` in this process.
 
     Raises:
-        ValueError: If the name was already declared with another storage type,
-            version, set of options or value hash.
+        ValueError: If the value hash declaration is invalid or the name was already
+            declared with another storage type, version, set of options or value hash.
     """
     with _LOCK:
         family = _FAMILIES.get(extension_name)
         if family is None:
+            validate_value_hash(value_hash)
             family = _ExtensionFamily(
                 extension_name, storage_type, version, options, value_hash
             )

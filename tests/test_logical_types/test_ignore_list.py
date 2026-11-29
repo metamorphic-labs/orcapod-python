@@ -60,6 +60,38 @@ def test_registration_refuses_legacy_ignore_list_subclass() -> None:
     assert registry.registered_extension_names() == ()
 
 
+def test_invalid_value_hash_does_not_reserve_ignore_list_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A corrected declaration can register in the same process."""
+
+    class CorrectedLabelled(LogicalLabelled):
+        EXTENSION_NAME = "orcapod.test.corrected_labelled"
+
+    class InvalidLabelled(CorrectedLabelled):
+        VALUE_HASH = "labelled"
+
+    monkeypatch.setattr(contexts_package, "_registry", JSONDataContextRegistry())
+    default = _converter(contexts_package.get_default_context())
+    invalid = InvalidLabelled()
+    original = LogicalTypeRegistry()
+    with pytest.raises(ValueError, match=r"value_hash must be .*got 'labelled'"):
+        original.register_logical_type(invalid)
+    with pytest.raises(ValueError, match=r"value_hash must be .*got 'labelled'"):
+        default.register_logical_type(invalid)
+    assert original.registered_extension_names() == ()
+    assert default.get_logical_type(Labelled) is None
+    with pytest.raises(pa.ArrowKeyError):
+        pa.unregister_extension_type(invalid.EXTENSION_NAME)
+
+    corrected = CorrectedLabelled()
+    fresh = LogicalTypeRegistry()
+    fresh.register_logical_type(corrected)
+    default.register_logical_type(corrected)
+    assert fresh.get_by_python_type(Labelled) is corrected
+    assert default.get_logical_type(Labelled) is corrected
+
+
 def _context(tmp_path: Path, ignore: Any) -> DataContext:
     """Build a data context that registers the toy type with ``ignore``."""
     shipped = Path(contexts_package.__file__).parent / "logical_types.json"
