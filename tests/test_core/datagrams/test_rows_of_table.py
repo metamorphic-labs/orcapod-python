@@ -577,7 +577,7 @@ def test_rows_of_a_table_built_from_rows_are_the_constructors() -> None:
         ]
     )
     assert table.column("x").num_chunks == table.num_rows > 1
-    rebuilt: Any = ArrowTableStream(table, tag_columns=["k", "g"])
+    rebuilt: Any = ArrowTableStream._from_derived_table(table, tag_columns=["k", "g"])
 
     rows = list(rebuilt.iter_data())
 
