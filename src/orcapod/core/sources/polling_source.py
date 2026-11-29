@@ -31,6 +31,7 @@ from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
     validate_source_table,
 )
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.core.streams.view import (
     ViewStatus,
     StreamView,
@@ -548,8 +549,6 @@ class PollingSource(RootSource, Generic[T]):
         knows only the Python schema ``impl.schema()`` declares, which cannot say an
         Arrow type such as ``int8`` (a known limitation, ITL-912).
         """
-        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
-
         batches = list(self._batches)  # snapshot, as in ``_get_combined_stream``
         if not batches:
             return None
@@ -560,7 +559,7 @@ class PollingSource(RootSource, Generic[T]):
             table = typed_zero_row_table(batch)
             if table is None:
                 return None
-            zero_rows = ArrowTableStream(
+            zero_rows = stream_from_derived_table(
                 table=validate_source_table(table), tag_columns=self._tag_columns
             )
             result = zero_rows if result is None else self._combine(result, zero_rows)
@@ -1073,8 +1072,6 @@ class PollingSource(RootSource, Generic[T]):
             SchemaInconsistencyError: If the schemas are incompatible (see
                 ``_validate_combining_schemas``).
         """
-        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
-
         self._validate_combining_schemas(existing, new_stream)
 
         combined = pa.concat_tables(
@@ -1084,7 +1081,7 @@ class PollingSource(RootSource, Generic[T]):
             ],
             promote_options="default",
         )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             table=validate_source_table(combined), tag_columns=self._tag_columns
         )
 

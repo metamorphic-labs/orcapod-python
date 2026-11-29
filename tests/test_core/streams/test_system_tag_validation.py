@@ -11,6 +11,7 @@ import pytest
 from orcapod.core.operators import Join
 from orcapod.core.streams import ArrowTableStream
 from orcapod.errors import InputValidationError
+from orcapod.sources import ArrowTableSource, DataFrameSource, DictSource
 from orcapod.system_constants import constants
 from orcapod.utils.arrow_utils import add_system_tag_columns, system_tag_column_names
 
@@ -73,6 +74,34 @@ def test_nullable_string_field_is_preserved_when_values_are_present() -> None:
     assert result.schema.field(name).equals(pa.field(name, pa.large_string()))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_type", [ArrowTableSource, DataFrameSource, DictSource])
+@pytest.mark.parametrize("name", ["source_id::external", "record_id::external"])
+async def test_source_preserves_nominated_custom_id_tag(
+    source_type: type[ArrowTableSource] | type[DataFrameSource] | type[DictSource],
+    name: str,
+) -> None:
+    """Sources nominate custom tags separately from the pair they generate."""
+    table = pa.table({"k": [1, 2], "x": [3, 4]}).append_column(
+        pa.field(name, pa.string(), nullable=False), pa.array(["a", "b"])
+    )
+    if issubclass(source_type, DictSource):
+        source = source_type(
+            table.to_pylist(), tag_columns=["k"], system_tag_columns=[name]
+        )
+    else:
+        source = source_type(table, tag_columns=["k"], system_tag_columns=[name])
+
+    expected_name = f"{constants.SYSTEM_TAG_PREFIX}{name}"
+    sync = source.as_table(columns={"system_tags": True})
+    asynchronous = pa.Table.from_batches(await source.open_channel().collect())
+    for result in (sync, asynchronous):
+        assert result[expected_name].to_pylist() == ["a", "b"]
+        assert result.schema.field(expected_name).equals(
+            pa.field(expected_name, pa.large_string(), nullable=False)
+        )
+
+
 def test_join_extends_complete_pairs_and_custom_system_tags() -> None:
     """Joined output can carry multiple valid pairs and preserve custom tags."""
     left_table = add_system_tag_columns(pa.table({"x": [1]}), "left", "l", ["row"])
@@ -112,7 +141,6 @@ async def test_extended_custom_id_tags_survive_operator_log(
         StreamProtocol,
         TagProtocol,
     )
-    from orcapod.sources import ArrowTableSource
     from orcapod.types import CacheMode
 
     table = pa.table({"k": [1, 2], "x": [3, 4]}).append_column(

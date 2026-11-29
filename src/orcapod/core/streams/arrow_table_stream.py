@@ -78,9 +78,9 @@ class ArrowTableStream(StreamBase):
             data_tags: The tag columns that are data-tags: each is also a data
                 column of the same name, stored once (specification "Referential
                 Tags", section 4). Must be a subset of ``tag_columns``.
-            _system_tags_are_derived: Internal stream-to-stream conversion. The
-                operation carries forward its input system tags, which can now
-                have names indistinguishable from provenance IDs.
+            _system_tags_are_derived: The library built the table and established
+                the system-tag roles. Custom tags can have names indistinguishable
+                from provenance IDs.
             **kwargs: Passed to ``StreamBase``.
 
         Raises:
@@ -592,20 +592,23 @@ def stream_from_derived_table(
     table: pa.Table,
     *,
     tag_columns: Collection[str] = (),
+    system_tag_columns: Collection[str] = (),
     data_tags: Collection[str] = (),
     producer: PodProtocol | None = None,
     upstreams: tuple[StreamProtocol, ...] = (),
     data_context: str | contexts.DataContext | None = None,
 ) -> ArrowTableStream:
-    """Wrap existing stream tags after an operator, row transport or store read.
+    """Wrap a source, operator, row transport or store table built by the library.
 
-    Operations retain the input tag roles. A custom tag may acquire the same
-    printed prefix and path as an ID when the operation adds its suffix.
-    Validate the text on this path without inferring a new role from its name.
+    A source nominates its custom tags and adds its own provenance pair. A
+    derived table carries existing system tags, possibly with added suffixes.
+    In both cases a custom tag may have the same prefix and path as an ID.
+    Validate the text while retaining the roles established by the caller.
     """
     return ArrowTableStream(
         table,
         tag_columns=tag_columns,
+        system_tag_columns=system_tag_columns,
         data_tags=data_tags,
         producer=producer,
         upstreams=upstreams,
