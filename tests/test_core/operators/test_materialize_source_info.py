@@ -629,15 +629,15 @@ class TestIdentityPinned:
         # Moved once for ITL-1425 (the source id gained its kind part and the class
         # name left the source identity); the pipeline hash did not move.
         assert node.content_hash().to_string() == (
-            "semantic_v1:b71ffc40650c9e66af9dfd03a1372bc9394bf3cbc8bb43c55619e8de60f5afa8"
+            "content_hash_v1:0600a518097bcd41bd5c0d67a2bc6bd380e33b35270bd1e988cae5aa52799f2a"
         )
         assert {
             key: value.removeprefix(b"arrow_v1:").hex()
             for key, value in _record_ids(node).items()
         } == {
-            "a": "0000025dd9e2da1f622ebca89649103ae5c822867d8014311edd90e7f56532df3b0bdd",
-            "b": "00000204792f33a68601ba00ba21fe2664bf8ad8d6909722356e2f155cd159eb7b4c2a",
-            "c": "0000029d6c37ac47859e7700b1822a7519fd21ace6b644343df719c69257ad995aae53",
+            "a": "000002714a9d371265fd62efd944a22a22927be8eaac7405b116e90e6cfee4ff90d20f",
+            "b": "000002d02b8d08fb37cac711d38340e4a049331a2c45c98129f2a96d484d216d609db8",
+            "c": "0000024196e163ca94bac72f1954dd686b5276b0c005d1da9912e5c0a7e5b42b78a39e",
         }
 
         records = node.get_all_records(columns={"source": True})

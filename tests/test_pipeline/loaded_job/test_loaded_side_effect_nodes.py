@@ -21,7 +21,7 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import ProvisionalHashWarning
+from orcapod.errors import ProvisionalHashWarning, UnboundSourceError
 from orcapod.invocation import InvocationContext
 from orcapod.pipeline import Pipeline
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
@@ -233,7 +233,12 @@ def test_saving_a_loaded_job_keeps_its_side_effect_nodes(
 def test_pipeline_load_restores_side_effect_nodes(
     saved: tuple[PipelineJob, list[int], pathlib.Path], tmp_path: pathlib.Path
 ) -> None:
-    """The pipeline blueprint lists them too, with the saved identity."""
+    """The pipeline blueprint lists them too, with the saved identity.
+
+    The blueprint's slot is unbound, so a node's content hash is undefined: the
+    descriptor's ``content_hash`` is the graph key and never stands in for it
+    (ITL-1559).
+    """
     job, sent, _ = saved
     delivered_before = list(sent)
     blueprint = tmp_path / "pipeline.json"
@@ -244,7 +249,8 @@ def test_pipeline_load_restores_side_effect_nodes(
     assert set(loaded.nodes) == {"s", "delivered", "down", "tail"}
     for label in SIDE_EFFECT_NODES:
         node = loaded.nodes[label]
-        assert node.content_hash().to_string() == by_label[label]["content_hash"]
+        with pytest.raises(UnboundSourceError, match="unbound source slots 's'"):
+            _ = node.content_hash()
         assert node.pipeline_hash().to_string() == by_label[label]["pipeline_hash"]
         with pytest.raises(RuntimeError, match="cannot deliver"):
             _ = node.as_table()

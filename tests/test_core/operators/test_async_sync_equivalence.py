@@ -2175,7 +2175,7 @@ PINNED_ROW_HASHES = {
 # Moved once for ITL-1425 (source ids gained their kind part; the class name left the
 # source identity); the pipeline hash did not move.
 PINNED_STREAM_CONTENT_HASH = (
-    "semantic_v1:b4523fe14f07e020689bd56f149c34e8ad1184e47d67425d47880472c1336862"
+    "content_hash_v1:fdd5edc80e644dde105ebf519e015e8901478edb1fca145bb86a33b3408f4308"
 )
 PINNED_STREAM_PIPELINE_HASH = (
     "semantic_v1:6d8e7c5123d673755b71714a7159774d4c76bad30a6291dc8d3e6051a71dcd39"

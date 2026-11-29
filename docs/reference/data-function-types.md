@@ -204,6 +204,7 @@ for the entry, including:
 
 | Column | Arrow type | Nullable | Meaning |
 |---|---|---|---|
+| `_input_source_<column>` | the input token's Arrow type | yes | The token of an input data column. The instance id hashes these fields under their stored names. |
 | `__pipeline_instance_id` | `large_binary` | yes | The row's instance id: the hash of its entry id (tags, system tags, input data hash) and the input's source-info tokens. The node looks a row up by it. |
 | `__pipeline_record_id` | `large_binary` | yes | The row's record id: the hash of the node's content hash (`__node_content_hash`), its instance id and the id of its result. It is the table's key. |
 | `__pipeline_run_id` | `large_string` | yes | The ID of the job run that recorded the entry. A node run outside a job stores null. |
@@ -263,7 +264,9 @@ print([name for name in joined.column_names if name.startswith("__pipeline_")])
 ```
 
 Pipeline tables written by a release candidate before the three ids are at the
-layout `pdb_v1`: they are reported as tables of another layout and are not read.
+layout `pdb_v1`. Orcapod reports and preserves them. A pre-release `pdb_v2`
+table with the older `_source_<column>` input-token names raises
+`StoredTableSchemaError` and must be rebuilt with the current version.
 
 ## Where it is declared, and how a released declaration is kept
 

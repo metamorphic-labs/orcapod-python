@@ -279,7 +279,7 @@ def run_scenario() -> None:
         for name in ("chain-left", "chain-right")
     )
     joined = Join()(left, right)
-    _ = joined._chain_content_hash()
+    _ = joined.content_hash()
     _ = joined.node_hash()
     pending = PollingSource(NoArgSource(), tag_columns=["id"], record_id_columns=["id"])
     _ = pending.node_hash()

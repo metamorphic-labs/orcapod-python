@@ -15,6 +15,14 @@ from orcapod.core.data_tags import (
 from typing_extensions import override
 
 from orcapod.core.identity_chains import require_bound_identity_origin
+from orcapod.core.output_bindings import (
+    binding_checked_rows,
+    bindings_changed,
+    capture_output_bindings,
+    identity_lock,
+    output_lineage_version,
+    require_current_bindings,
+)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.provisional import (
     TagsAsDataRoute,
@@ -51,6 +59,8 @@ if TYPE_CHECKING:
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
+    from orcapod.types import ContentHash
 
 
 def validate_tags_as_data(
@@ -328,10 +338,31 @@ class DerivedSource(RootSource):
         # The origin job node's modified time when its rows were cached: a check reads
         # its stored rows again only after it ran again (ITL-1102).
         self._origin_seen: datetime | None = None
+        with identity_lock:
+            self._origin_bindings = capture_output_bindings(origin)
+            self._origin_lineage_version = output_lineage_version()
+        self._origin_rebound = False
 
     # -------------------------------------------------------------------------
     # Identity
     # -------------------------------------------------------------------------
+
+    @property
+    @override
+    def source_name(self) -> str:
+        """Resolve an automatic name against the current stored-result identity."""
+        with identity_lock:
+            self._refresh_origin_bindings()
+            if self._source_name is None:
+                self._source_name = hash_source_name(self._origin.content_hash())
+            return super().source_name
+
+    @override
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Resolve the stored-result identity afresh after its origin is rebound."""
+        with identity_lock:
+            self._refresh_origin_bindings()
+            return super().content_hash(hasher)
 
     def identity_structure(self) -> Any:
         """Return what the content hash is built from.
@@ -524,6 +555,54 @@ class DerivedSource(RootSource):
 
         require_live_source_bindings((self,))
 
+    def _refresh_origin_bindings(self) -> bool:
+        """Drop rows from the previous binding and notify this source's readers."""
+        if self._origin_lineage_version == output_lineage_version() and not (
+            bindings_changed(self._origin_bindings)
+        ):
+            return False
+        with identity_lock:
+            version = output_lineage_version()
+            previous = self._origin_bindings
+            if self._origin_lineage_version == version and not bindings_changed(
+                previous
+            ):
+                return False
+            current = capture_output_bindings(self._origin)
+            # Another graph may have changed. Only discard rows when this
+            # origin's contributing slots or their generations changed.
+            if len(current) == len(previous) and all(
+                slot is old_slot and generation == old_generation
+                for (slot, generation), (old_slot, old_generation) in zip(
+                    current, previous
+                )
+            ):
+                self._origin_lineage_version = version
+                return False
+            self._origin_rebound = True
+            self._cached_table = None
+            self._cached_stream = None
+            self._origin_seen = None
+            self._invalidate_content_hash_cache()
+            if self._explicit_source_id is None:
+                self._source_name = None
+            self._update_modified_time()
+            self._origin_bindings = current
+            self._origin_lineage_version = version
+            return True
+
+    @property
+    @override
+    def last_modified(self) -> datetime | None:
+        """When this source's rows or its origin's binding last changed."""
+        self._refresh_origin_bindings()
+        own_time = super().last_modified
+        if self._origin_rebound:
+            origin_time = self._origin.last_modified
+            if origin_time is not None and (own_time is None or origin_time > own_time):
+                return origin_time
+        return own_time
+
     def _origin_records(self) -> "pa.Table | None":
         """Return the origin's rows, or ``None`` when a job node has none stored.
 
@@ -546,6 +625,7 @@ class DerivedSource(RootSource):
             (
                 constants.META_PREFIX,
                 constants.SOURCE_PREFIX,
+                constants.INPUT_SOURCE_PREFIX,
                 constants.SYSTEM_TAG_PREFIX,
             ),
         )
@@ -695,26 +775,38 @@ class DerivedSource(RootSource):
         )
         return result.stream
 
+    def _current_cached_stream(self) -> ArrowTableStream | None:
+        """Return cached rows if they reflect the origin's latest run after rebinding."""
+        if self._cached_stream is not None and (
+            not self._origin_rebound or self._origin.last_modified == self._origin_seen
+        ):
+            return self._cached_stream
+        return None
+
     def _get_stream(self) -> ArrowTableStream:
         # Every read of rows notes the provisional use, also of rows kept from an
         # earlier read (ITL-1331), as a provisional operator's stream does.
         self._require_origin_bindings()
         self._note_provisional_identity_use()
-        if self._cached_stream is not None:
-            return self._cached_stream
+        self._refresh_origin_bindings()
+        bindings = self._origin_bindings
+        if (cached := self._current_cached_stream()) is not None:
+            return cached
         if self._tags_as_data is not None:
-            self._origin_seen = self._origin.last_modified
+            seen = self._origin.last_modified
             stream, has_rows = self._build_derived_stream(self._tags_as_data)
-            if has_rows:
-                # An origin node that has not run yet is not cached, so the rows
-                # appear on this object once it has.
-                self._cached_stream = stream
+            require_current_bindings(bindings)
+            self._origin_seen = seen
+            # An origin node that has not run yet is not cached, so the rows
+            # appear on this object once it has.
+            self._cached_stream = stream if has_rows else None
             return stream
 
         seen = self._origin.last_modified
         records = self._origin_records()
         table = self._empty_origin_table() if records is None else records
         stream = self._stream_over(table)
+        require_current_bindings(bindings)
         self._origin_seen = seen
         self._cached_table = table
         self._cached_stream = stream
@@ -750,11 +842,12 @@ class DerivedSource(RootSource):
             none and its origin changed.
         """
         self._require_origin_bindings()
+        rebound = self._refresh_origin_bindings()
         if isinstance(self._origin, RootSource):
             _ = self._origin.check_for_new_data()
         seen = self._origin.last_modified
         if seen == self._origin_seen:
-            return False
+            return rebound
         held = self._held_rows()
         if held is None:
             self._origin_seen = seen
@@ -813,10 +906,9 @@ class DerivedSource(RootSource):
         self._note_provisional_identity_use()
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         origin_kind = "held" if isinstance(self._origin, RootSource) else "stored"
-        if self._cached_stream is not None:
-            return self._cached_stream.head(n, columns=config).for_stream(
-                self, origin=origin_kind
-            )
+        self._refresh_origin_bindings()
+        if (cached := self._current_cached_stream()) is not None:
+            return cached.head(n, columns=config).for_stream(self, origin=origin_kind)
         if isinstance(self._origin, RootSource):
             origin_head = self._origin.head(n)
             if (
@@ -889,7 +981,8 @@ class DerivedSource(RootSource):
         )
 
     def iter_data(self):
-        return self._get_stream().iter_data()
+        stream = self._get_stream()
+        return binding_checked_rows(stream.iter_data(), self._origin_bindings)
 
     def as_table(
         self,

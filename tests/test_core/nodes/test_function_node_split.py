@@ -43,15 +43,15 @@ class TestThinFunctionNode:
         with pytest.raises(PipelineJobRequiredError):
             list(fn.iter_data())
 
-    def test_content_hash_is_stable(self, simple_setup):
+    def test_node_hash_is_stable(self, simple_setup):
         from orcapod.core.nodes.function_node import FunctionNode
 
         fn = FunctionNode(
             function_pod=simple_setup["pod"],
             input_stream=simple_setup["source_node"],
         )
-        h1 = fn.content_hash()
-        h2 = fn.content_hash()
+        h1 = fn.node_hash()
+        h2 = fn.node_hash()
         assert h1 == h2
 
     def test_node_type(self, simple_setup):
@@ -87,7 +87,7 @@ class TestThinFunctionNode:
 class TestFunctionJobNodeHashParity:
     """FunctionJobNode must have identical content_hash / pipeline_hash to FunctionNode."""
 
-    def test_content_hash_matches_function_node(self, simple_setup):
+    def test_node_hash_matches_function_node(self, simple_setup):
         from orcapod.core.nodes.function_node import FunctionJobNode, FunctionNode
 
         fn = FunctionNode(
@@ -98,7 +98,7 @@ class TestFunctionJobNodeHashParity:
             function_pod=simple_setup["pod"],
             input_stream=simple_setup["source_node"],
         )
-        assert fn.content_hash() == fjn.content_hash()
+        assert fn.node_hash() == fjn.node_hash()
 
     def test_pipeline_hash_matches_function_node(self, simple_setup):
         from orcapod.core.nodes.function_node import FunctionJobNode, FunctionNode
@@ -122,7 +122,7 @@ class TestFunctionJobNodeHashParity:
         )
         fn = fjn.as_node()
         assert isinstance(fn, FunctionNode)
-        assert fn.content_hash() == fjn.content_hash()
+        assert fn.node_hash() == fjn.node_hash()
 
 
 class TestSiblingHierarchy:

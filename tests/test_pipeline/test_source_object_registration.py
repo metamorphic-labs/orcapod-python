@@ -1742,8 +1742,15 @@ def test_own_stored_results_introduced_by_proxy_rebind_are_refused(
 
     job = _stored_result_job(kind, copy=True)
     foreign = _stored_result_job(kind, offset=10, copy=True)
-    foreign_results = foreign.nodes["result"].as_source()
-    own_results = job.nodes["result"].as_source()
+    # Give the two sources a shared, explicit identity so both pass the proxy's
+    # identity check even after the jobs change bindings.
+    foreign_results = foreign.nodes["result"].as_source(
+        {"t1": "copy"}, source_id="stored_results"
+    )
+    own_results = job.nodes["result"].as_source(
+        {"t1": "copy"}, source_id="stored_results"
+    )
+    assert own_results.content_hash() == foreign_results.content_hash()
     proxy = SourceProxy(
         foreign_results.source_id,
         foreign_results.content_hash().to_string(),
@@ -1753,7 +1760,7 @@ def test_own_stored_results_introduced_by_proxy_rebind_are_refused(
     proxy.bind(foreign_results)
     slot = job.nodes["a"]
     result = job.nodes["result"]
-    wrapped = DerivedSource(proxy, source_id="bridged", tags_as_data={"t1": "copy"})
+    wrapped = DerivedSource(proxy, source_id="bridged", tags_as_data={})
     job.bind(sources={"a": wrapped})
     _ = job.run()
     assert sorted(result.as_table()["x"].to_pylist()) == [11, 13]
@@ -1940,14 +1947,17 @@ def test_cold_side_effect_held_reads_refuse_rebound_stored_results(
         _ = same_columns.pod(root, label="result")
         _ = deliver.process(root, label="deliver")
     foreign = _feedback_job("a", copy=True)
-    own_rows = job.nodes["result"].as_source()
-    foreign_rows = foreign.nodes["result"].as_source()
+    own_rows = job.nodes["result"].as_source({"t1": "copy"}, source_id="stored_rows")
+    foreign_rows = foreign.nodes["result"].as_source(
+        {"t1": "copy"}, source_id="stored_rows"
+    )
+    assert own_rows.content_hash() == foreign_rows.content_hash()
     disk = foreign_rows.cached(DeltaTableDatabase(tmp_path / "cache"))
     restored = CachedSource.from_config(disk.to_config())
     proxy = restored.cached_source
     assert isinstance(proxy, SourceProxy)
     proxy.bind(foreign_rows)
-    source = DerivedSource(proxy, source_id="outer", tags_as_data={"t1": "copy"})
+    source = DerivedSource(proxy, source_id="outer", tags_as_data={})
     job.bind(sources={"a": source})
     node = job.nodes["deliver"]
     assert node.held_row_count() == 0
@@ -2021,9 +2031,14 @@ def test_reads_refuse_stored_result_feedback_introduced_by_proxy(entry: str) -> 
         _feedback_job(name, copy=True) for name in ("left", "right", "left")
     )
     result = left.nodes["result"]
-    left_rows = result.as_source()
-    independent_rows = independent.nodes["result"].as_source()
-    right_rows = right.nodes["result"].as_source()
+    left_rows = result.as_source({"t1": "copy"}, source_id="left_results")
+    independent_rows = independent.nodes["result"].as_source(
+        {"t1": "copy"}, source_id="left_results"
+    )
+    assert left_rows.content_hash() == independent_rows.content_hash()
+    right_rows = right.nodes["result"].as_source(
+        {"t1": "copy"}, source_id="right_results"
+    )
     proxy = SourceProxy(
         independent_rows.source_id,
         independent_rows.content_hash().to_string(),
@@ -2033,17 +2048,11 @@ def test_reads_refuse_stored_result_feedback_introduced_by_proxy(entry: str) -> 
     proxy.bind(independent_rows)
     left.bind(
         sources={
-            "left": DerivedSource(
-                right_rows, source_id="read_right", tags_as_data={"t1": "copy"}
-            )
+            "left": DerivedSource(right_rows, source_id="read_right", tags_as_data={})
         }
     )
     right.bind(
-        sources={
-            "right": DerivedSource(
-                proxy, source_id="read_left", tags_as_data={"t1": "copy"}
-            )
-        }
+        sources={"right": DerivedSource(proxy, source_id="read_left", tags_as_data={})}
     )
     proxy.bind(left_rows)
 
