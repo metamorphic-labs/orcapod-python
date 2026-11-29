@@ -18,6 +18,7 @@ import types
 import typing
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timezone
+from functools import cache
 
 # Handle generic types
 from typing import TYPE_CHECKING, Any, TypedDict, cast, get_args, get_origin
@@ -311,8 +312,8 @@ class UniversalTypeConverter:
         self._typeddict_to_struct_signature: dict[DataType, pa.StructType] = {}
         self._created_type_names: set[str] = set()
 
-        # A string records the message of a refused write converter.
-        self._python_to_arrow_converters: dict[DataType, Callable | str] = {}
+        # Cache for conversion functions
+        self._python_to_arrow_converters: dict[DataType, Callable] = {}
         self._arrow_to_python_converters: dict[pa.DataType, Callable] = {}
 
         # Cache for type mappings
@@ -1329,14 +1330,10 @@ class UniversalTypeConverter:
             python_schema = infer_python_schema_from_pylist_data(python_dicts)
 
         # prepare a LUT of converters from Python to Arrow-compatible data type
-        converters = {}
-        for field_name, python_type in python_schema.items():
-            try:
-                converters[field_name] = self.get_python_to_arrow_converter(python_type)
-            except UserClassSetNotStorableError as exc:
-                raise UserClassSetNotStorableError(
-                    f"Column {field_name!r}: {exc}"
-                ) from exc
+        converters = {
+            field_name: self.get_python_to_arrow_converter(python_type)
+            for field_name, python_type in python_schema.items()
+        }
 
         converted_data = []
         for record in python_dicts:
@@ -1450,10 +1447,6 @@ class UniversalTypeConverter:
             )
             python_schema = self.arrow_schema_to_python_schema(arrow_schema)
 
-        if not python_dicts:
-            # A declared schema with no rows needs no value converters.
-            return pa.Table.from_pylist([], schema=arrow_schema)
-
         struct_dicts = self.python_dicts_to_struct_dicts(
             python_dicts, python_schema=python_schema
         )
@@ -1502,17 +1495,13 @@ class UniversalTypeConverter:
         This creates and caches conversion functions for optimal performance
         during data conversion operations.
         """
-        converter = self._python_to_arrow_converters.get(python_type)
-        if converter is None:
-            try:
-                converter = self._create_python_to_arrow_converter(python_type)
-            except UserClassSetNotStorableError as exc:
-                self._python_to_arrow_converters[python_type] = str(exc)
-                raise
-            self._python_to_arrow_converters[python_type] = converter
-        if isinstance(converter, str):
-            # Raise a fresh exception to keep each row's traceback independent.
-            raise UserClassSetNotStorableError(converter)
+        if python_type in self._python_to_arrow_converters:
+            return self._python_to_arrow_converters[python_type]
+
+        # Create conversion function
+        converter = self._create_python_to_arrow_converter(python_type)
+        self._python_to_arrow_converters[python_type] = converter
+
         return converter
 
     def get_arrow_to_python_converter(
@@ -1922,10 +1911,11 @@ class UniversalTypeConverter:
             set_type = set_type.storage_type
         if isinstance(set_type, (pa.ListType, pa.LargeListType)):
             return pa.types.is_struct(cast(pa.DataType, set_type.value_type))
+        if set_type is not None:
+            return False
 
-        # An explicit Arrow schema can send a wrapped annotation here even when
-        # the converter cannot derive its Arrow type. Keep the existing refusal
-        # for those annotations without resolving a type just for the diagnostic.
+        # With an explicit Arrow schema, a wrapped annotation can reach the
+        # builder even if the normal Arrow type lookup cannot resolve it.
         from orcapod.logical_types.dataclass_logical_type_factory import (
             DataclassLogicalTypeFactory,
         )
@@ -1935,72 +1925,110 @@ class UniversalTypeConverter:
         from orcapod.logical_types.structural_logical_type_factory import (
             StructuralLogicalTypeFactory,
         )
+        from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
 
         registry = self._logical_type_registry
-        logical_type = registry._by_python_type.get(element)
-        if logical_type is None and not any(
-            qualified_name(base) in registry._deferred_by_python_name
-            for base in element.__mro__
-        ):
-            logical_type = registry._find_by_python_type(element)
-            if logical_type is None:
-                # For a wrapper the schema cannot derive, the standard factories
-                # always produce structs. Leave arbitrary factories to registration.
-                return type(self._find_factory_for_class(element)) in (
-                    DataclassLogicalTypeFactory,
-                    PydanticLogicalTypeFactory,
-                    StructuralLogicalTypeFactory,
-                )
-        return logical_type is not None and pa.types.is_struct(
-            logical_type.get_arrow_extension_type().storage_type
-        )
+        cached = self._python_to_arrow_types.get(element)
+        if isinstance(cached, pa.ExtensionType):
+            return pa.types.is_struct(cached.storage_type)
 
-    def _check_set_write(
-        self, python_type: DataType, logical_type: LogicalTypeProtocol | None
-    ) -> None:
-        """Check the element storage when the converter uses a native set."""
+        for base in element.__mro__:
+            registered = registry._by_python_type.get(base)
+            if registered is not None and (
+                base is element
+                or not getattr(registered, "exact_python_type_only", False)
+            ):
+                return isinstance(registered, UserClassLogicalType)
+            if qualified_name(base) in registry._deferred_by_python_name:
+                # Only the normal resolution path may load a deferred encoder.
+                return False
+
+        class_factories = (
+            DataclassLogicalTypeFactory,
+            PydanticLogicalTypeFactory,
+            StructuralLogicalTypeFactory,
+        )
+        for base in element.__mro__:
+            factory = registry._python_class_factories.get(base)
+            if factory is not None:
+                if type(factory) not in class_factories:
+                    # Do not invoke an arbitrary factory to classify a refusal.
+                    return False
+                if factory.supports_class(element):
+                    return True
+        return False
+
+    def _struct_set_element(
+        self,
+        python_type: DataType,
+        logical_type: LogicalTypeProtocol | None,
+        arrow_type: pa.DataType | None,
+    ) -> type | None:
+        """Identify the prohibited element using the native set's resolved storage."""
         from orcapod.logical_types.list_logical_type_factory import ListLogicalType
 
-        set_type = None
-        resolution_error = None
-        if logical_type is None:
-            # This is the type resolution the fallback converter already performs.
-            try:
-                set_type = self.python_type_to_arrow_type(python_type)
-            except ValueError as exc:
-                resolution_error = exc
-        elif type(logical_type) is ListLogicalType:
-            set_type = logical_type.get_arrow_extension_type()
-        else:
-            # A logical type selected for the whole set owns its storage.
-            return
-
+        if logical_type is not None:
+            if type(logical_type) is not ListLogicalType:
+                # A whole-set encoder owns its storage.
+                return None
+            arrow_type = logical_type._storage_type
         element = _unwrapped_set_element(python_type)
-        if element is not None and self._is_set_of_struct_user_class(element, set_type):
-            raise UserClassSetNotStorableError(
-                f"a set of {qualified_name(element)} values cannot be stored in this "
-                f"version; use list[{element.__name__}]."
-            )
-        if resolution_error is not None:
-            raise resolution_error
+        if element is not None and self._is_set_of_struct_user_class(
+            element, arrow_type
+        ):
+            return element
+        return None
+
+    @staticmethod
+    def _check_set_write(element: type) -> str:
+        """Describe the refusal for a set whose resolved element is a user struct."""
+        return (
+            f"a set of {qualified_name(element)} values cannot be stored in this "
+            f"version; use list[{element.__name__}]."
+        )
 
     def _create_python_to_arrow_converter(
         self, python_type: DataType
     ) -> Callable[[Any], Any]:
         """Create a cached conversion function for Python → Arrow values."""
 
-        origin = get_origin(python_type)
         # Check LogicalTypeRegistry first — extension-type identity takes priority.
         # GenericAlias instances like list[UUID] or set[UUID] may be registered as
         # ListLogicalType entries, so we must not guard this check with isinstance(python_type, type).
-        registry = self._logical_type_registry
         lt = (
-            registry.get_by_python_type(cast(type, python_type))
-            if registry is not None
+            self._logical_type_registry.get_by_python_type(cast(type, python_type))
+            if self._logical_type_registry is not None
             else None
         )
+        origin = get_origin(python_type)
+        arrow_type = None
+        resolution_error = None
+        if lt is None:
+            # Get the Arrow type for this Python type
+            # TODO: check if this step is necessary
+            try:
+                arrow_type = self.python_type_to_arrow_type(python_type)
+            except ValueError as exc:
+                if origin is not set:
+                    raise
+                resolution_error = exc
+
         if origin is set:
-            self._check_set_write(python_type, lt)
+            element = self._struct_set_element(python_type, lt, arrow_type)
+            if element is not None:
+                # This is a write converter even when a reader or empty table
+                # eagerly builds it. Report the refusal only on a value write.
+                @cache
+                def refusal_message() -> str:
+                    return self._check_set_write(element)
+
+                def refuse_set(value: Any) -> Any:
+                    raise UserClassSetNotStorableError(refusal_message())
+
+                return refuse_set
+        if resolution_error is not None:
+            raise resolution_error
+
         if lt is not None:
             _lt = lt
             _self = self
@@ -2014,9 +2042,6 @@ class UniversalTypeConverter:
                 return _lt.python_to_storage(value, _self)
 
             return convert_logical
-
-        if origin is not set:
-            _ = self.python_type_to_arrow_type(python_type)
 
         # Create conversion function based on type
 

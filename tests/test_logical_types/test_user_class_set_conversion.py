@@ -34,7 +34,7 @@ from orcapod.logical_types.dataclass_logical_type_factory import (
     DataclassLogicalTypeFactory,
 )
 from orcapod.logical_types.identifier import version_metadata
-from orcapod.logical_types.protocols import LogicalTypeProtocol, TypeConverterProtocol
+from orcapod.logical_types.protocols import TypeConverterProtocol
 from orcapod.logical_types.registry import (
     LogicalTypeRegistry,
     make_arrow_extension_type,
@@ -49,7 +49,7 @@ from orcapod.semantic_types.nested_storage import (
 from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import DataFrameSource, DictSource, ListSource, PollingSource
-from orcapod.types import DataType, DataValue, Schema
+from orcapod.types import DataValue, Schema
 from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
 
 _METADATA = "private-annotation-sentinel-itl922"
@@ -163,20 +163,16 @@ class LegacyPoll:
 
 
 @contextmanager
-def guard_calls() -> Iterator[list[str]]:
-    """Record the immediate caller of every invocation of the write check."""
-    calls: list[str] = []
+def guard_calls() -> Iterator[list[type]]:
+    """Record when a refusing set converter is first used for a write."""
+    calls: list[type] = []
     check = UniversalTypeConverter._check_set_write
 
-    def record(
-        converter: UniversalTypeConverter,
-        python_type: DataType,
-        logical_type: LogicalTypeProtocol | None,
-    ) -> None:
-        calls.append(sys._getframe(1).f_code.co_name)
-        check(converter, python_type, logical_type)
+    def record(element: type) -> str:
+        calls.append(element)
+        return check(element)
 
-    with patch.object(UniversalTypeConverter, "_check_set_write", record):
+    with patch.object(UniversalTypeConverter, "_check_set_write", staticmethod(record)):
         yield calls
 
 
@@ -341,7 +337,7 @@ def test_struct_set_write_uses_resolved_deferred_type(
                         [{"points": {PlainPoint(0)}}], schema, arrow_schema
                     )
         load.assert_called_once()
-    assert calls == ["_create_python_to_arrow_converter"]
+    assert calls == [PlainPoint]
 
 
 def test_a_cold_struct_factory_registered_by_python_base_is_refused() -> None:
@@ -442,7 +438,7 @@ def test_converter_refuses_wrapped_user_class_set_elements(
                 "version; use list[Point]."
             )
             assert _METADATA not in str(error.value)
-    assert calls == ["_create_python_to_arrow_converter"]
+    assert calls == [Point]
 
 
 @pytest.mark.parametrize("element", [Point, int, Word])
@@ -516,7 +512,7 @@ def test_nested_sets_refused_at_the_same_conversion_boundary(
     with guard_calls() as calls:
         with pytest.raises(NestedTypeNotStorableError, match=r"use list\[Point\]"):
             converter.python_dicts_to_arrow_table([{"v": value}], {"v": annotation})
-    assert calls == ["_create_python_to_arrow_converter"]
+    assert calls == [Point]
 
 
 def test_dict_values_follow_the_existing_nested_storage_rule() -> None:
@@ -550,7 +546,7 @@ def test_a_failed_job_checks_the_set_once_and_writes_no_tables() -> None:
         points_sync.pod(DictSource([{"x": x} for x in range(20)]), label="points")
     with guard_calls() as calls, pytest.warns(RowFailuresWarning, match="20 rows"):
         job.run()
-    assert calls == ["_create_python_to_arrow_converter"]
+    assert calls == [Point]
     assert list(database.list_table_paths(())) == []
 
 
@@ -597,6 +593,66 @@ def test_precomputed_write_retains_schema_after_caller_mutation() -> None:
     schema.clear()
 
     assert precomputed.python_dicts_to_arrow_table([{"x": 1}]).to_pylist() == [{"x": 1}]
+
+
+@typing.final
+class ReverseIntSet(BaseLogicalType):
+    """An alternate encoder for the complete primitive set."""
+
+    logical_type_name = "test.itl922.reverse_int_set"
+    python_type = set[int]
+    _storage = pa.large_list(pa.int64())
+    _metadata = version_metadata(1, "stored")
+    _extension = make_arrow_extension_type(logical_type_name, _storage, _metadata)
+
+    @override
+    def get_arrow_extension_type(self) -> pa.ExtensionType:
+        return cast("Callable[[], pa.ExtensionType]", self._extension)()
+
+    def get_polars_extension_type(self) -> pl.BaseExtension:
+        factory = cast(
+            "Callable[[], pl.BaseExtension]",
+            make_polars_extension_type(
+                self.logical_type_name, self._storage, self._metadata.decode()
+            ),
+        )
+        return factory()
+
+    def python_to_storage(
+        self, value: set[int], converter: TypeConverterProtocol | None = None
+    ) -> list[int]:
+        return sorted(value, reverse=True)
+
+    def storage_to_python(
+        self, storage_value: list[int], converter: TypeConverterProtocol | None = None
+    ) -> set[int]:
+        return set(storage_value)
+
+
+def test_precomputed_set_keeps_the_encoder_after_public_registration() -> None:
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    precomputed = SemanticSchemaConverter(converter, python_schema={"x": set[int]})
+
+    converter.register_logical_type(ReverseIntSet())
+    table = precomputed.python_dicts_to_arrow_table([{"x": {1, 2, 3}}])
+
+    assert table.schema.equals(precomputed.arrow_schema, check_metadata=True)
+    assert table.to_pylist() == [{"x": [1, 2, 3]}]
+    assert precomputed.arrow_table_to_python_dicts(table) == [{"x": {1, 2, 3}}]
+
+
+def test_zero_width_lists_keep_the_original_converter_validation() -> None:
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    array = pa.array([[]], type=pa.list_(pa.int64(), 0))
+    table = pa.Table.from_arrays([array], names=["x"])
+    table.validate(full=True)
+
+    with pytest.raises(ValueError, match="^Empty tuple type not supported$"):
+        SemanticSchemaConverter(converter, arrow_schema=table.schema)
+    with pytest.raises(ValueError, match="^Empty tuple type not supported$"):
+        converter.python_dicts_to_arrow_table([], arrow_schema=table.schema)
 
 
 def test_precomputed_set_write_refusal_names_the_column() -> None:
@@ -719,14 +775,14 @@ def test_source_construction_config_and_saved_job_skip_the_check(
     assert calls == []
 
 
-def test_a_set_converter_is_checked_once_for_many_rows_and_reuses_its_cache() -> None:
+def test_primitive_set_writes_skip_the_refusal() -> None:
     converter = create_registry().get_context().type_converter
     rows = [{"values": {3, 1, 2}}] * 1000
     schema = {"values": set[int]}
     with guard_calls() as calls:
         first = converter.python_dicts_to_arrow_table(rows, schema)
         second = converter.python_dicts_to_arrow_table(rows, schema)
-    assert calls == ["_create_python_to_arrow_converter"]
+    assert calls == []
     assert first.equals(second)
 
 
@@ -747,7 +803,7 @@ def test_custom_restore_that_builds_python_rows_is_a_write(
             NestedTypeNotStorableError, match=r"Column 'points'.*use list\[Point\]"
         ):
             resolve_source_from_config(source.to_config())
-    assert calls == ["_create_python_to_arrow_converter"]
+    assert calls == [Point]
 
     job = op.PipelineJob(name="legacy", database=InMemoryArrowDatabase())
     with job:
