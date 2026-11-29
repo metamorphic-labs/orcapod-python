@@ -11,7 +11,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import psycopg
 import pyarrow as pa
@@ -31,6 +31,7 @@ from orcapod.errors import OrcapodDatabaseWriteError
 from orcapod.invocation import InvocationContext
 from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.db_connector_protocol import DBConnectorProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
 from orcapod.sources import DictSource
@@ -217,7 +218,11 @@ class CountingConnection:
 
 @contextmanager
 def _measured_store(
-    backend: str, log: StoreIO, monkeypatch: pytest.MonkeyPatch
+    backend: str,
+    log: StoreIO,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    generic: bool = False,
 ) -> Iterator[ArrowDatabaseProtocol]:
     """Use real SQL drivers and count public in-memory lookups."""
     for method in (
@@ -254,7 +259,11 @@ def _measured_store(
 
         monkeypatch.setattr(sqlite3, "connect", sqlite_connect)
         with SQLiteConnector() as connector:
-            yield ConnectorArrowDatabase(connector)
+            yield ConnectorArrowDatabase(
+                Mock(spec=DBConnectorProtocol, wraps=connector)
+                if generic
+                else connector
+            )
     else:
         schema = f"io_{uuid.uuid4().hex[:12]}"
         dsn = _base_dsn()
@@ -283,7 +292,11 @@ def _measured_store(
                     with PostgreSQLConnector(
                         f"{dsn} options=-csearch_path={schema}"
                     ) as connector:
-                        yield ConnectorArrowDatabase(connector)
+                        yield ConnectorArrowDatabase(
+                            Mock(spec=DBConnectorProtocol, wraps=connector)
+                            if generic
+                            else connector
+                        )
             finally:
                 _ = admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
 
@@ -491,3 +504,73 @@ async def test_attachment_runs_stay_within_main_store_io(
         if scenario in ATTACHMENT_FLUSHES:
             budget.update(flush[kind])
         assert not (extra := Counter(actual[kind]) - budget), (kind, dict(extra))
+
+
+@pytest.mark.parametrize(
+    ("backend", "generic"),
+    (
+        ("memory", False),
+        ("sqlite", False),
+        ("sqlite", True),
+        pytest.param("postgres", False, marks=pytest.mark.postgres),
+        pytest.param("postgres", True, marks=pytest.mark.postgres),
+    ),
+)
+def test_strict_append_io_is_bounded_by_incoming_ids(
+    backend: str, generic: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read no data rows for new keys, then fetch only the existing duplicates."""
+    path = ("records",)
+    ids = [i.to_bytes(4, "big") for i in range(40)]
+    log = StoreIO()
+    with _measured_store(backend, log, monkeypatch, generic=generic) as store:
+        table_name = (
+            store._path_to_table_name(path)  # pyright: ignore[reportPrivateUsage]  # match the physical SQL relation
+            if isinstance(store, ConnectorArrowDatabase)
+            else path[0]
+        )
+        log.reset()
+        for record_id in ids:
+            store.add_record(path, record_id, pa.table({"payload": [1]}), flush=True)
+        distinct = log.snapshot()
+
+        duplicate_ids = [ids[0], ids[-1]]
+        fresh = b"new"
+        log.reset()
+        with pytest.raises(ValueError, match="already exist.*stored") as exc:
+            store.add_records(
+                path,
+                pa.table({"id": [*duplicate_ids, fresh], "payload": [2, 3, 4]}),
+                flush=True,
+            )
+        duplicates = log.snapshot()
+        for record_id in duplicate_ids:
+            assert repr(record_id) in str(exc.value)
+        assert repr(fresh) not in str(exc.value)
+        stored = store.get_all_records(path)
+        assert stored is not None and stored["payload"].to_pylist() == [1] * len(ids)
+
+    if backend == "memory":
+        assert distinct == duplicates == {"statements": {}, "rows": {}}
+        return
+
+    relation = f'"{table_name}"'
+    if not generic:
+        relation = ('"main".' if backend == "sqlite" else '"schema".') + relation
+    lookup = f'SELECT "__record_id" FROM {relation} WHERE "__record_id"'
+    if backend == "sqlite":
+        one_key, three_keys = f"{lookup} IN (?)", f"{lookup} IN (?, ?, ?)"
+    else:
+        one_key = three_keys = f"{lookup} = ANY(%s::bytea[])"
+
+    for phase, query, calls, rows in (
+        (distinct, one_key, len(ids) - 1, 0),
+        (duplicates, three_keys, 1, len(duplicate_ids)),
+    ):
+        data_reads = {
+            statement: count
+            for statement, count in phase["statements"].items()
+            if statement.startswith("SELECT ") and f"FROM {relation}" in statement
+        }
+        assert data_reads == {query: calls}
+        assert phase["rows"].get(query, 0) == rows

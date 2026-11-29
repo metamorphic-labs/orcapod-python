@@ -1866,10 +1866,10 @@ def test_polling_chain_reads_do_not_call_user_code(
         assert stream.content_hash()
 
 
-def test_join_name_and_node_hashes_use_warm_polling_digest(
+def test_join_name_and_node_hashes_do_not_need_polling_digest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A cold Join refuses legacy symmetry, but job binding warms the digest."""
+    """A cold Join uses only the polling stream's declared structure."""
     from orcapod import PipelineJob, SourceNode
     from orcapod.databases import InMemoryArrowDatabase
     from orcapod.operators import Join
@@ -1902,9 +1902,8 @@ def test_join_name_and_node_hashes_use_warm_polling_digest(
     with monkeypatch.context() as guard:
         for method in ("identity", "schema", "poll", "fetch"):
             guard.setattr(impl, method, unexpected_callback)
-        for accessor in (direct.name_chain, direct.node_hash):
-            with pytest.raises(ValueError, match="undefined.*polling.*identity"):
-                _ = accessor()
+        assert direct.name_chain()
+        assert direct.node_hash()
 
     job.bind(sources={"left": source})
     for method in ("identity", "schema", "poll", "fetch"):

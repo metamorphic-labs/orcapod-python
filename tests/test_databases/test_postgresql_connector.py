@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import psycopg
 import pyarrow as pa
 import pytest
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from orcapod.databases.postgresql_connector import (
     PostgreSQLConnector,
@@ -197,26 +198,70 @@ class TestPostgreSQLConnectorScaffold:
 
 
 class TestConfig:
-    def test_to_config(self) -> None:
+    @pytest.mark.parametrize(
+        "dsn",
+        [
+            "postgresql://u%3Aser:s%40fe@localhost:5432/mydb?"
+            "application_name=my%20app&%73slpassword=ssl-marker&password =query%26secret"
+            "&passfile=%2Ftmp%2Ftest.pgpass",
+            "  sslpassword=ssl\\ marker dbname = mydb password='s\\' afe' port=5432 "
+            "passfile=/tmp/test.pgpass user=user host=localhost  ",
+            "postgres://user:@localhost?password=",
+            "postgres://localhost/mydb?application_name=my%20app",
+            "  host = localhost application_name='password=public label'  ",
+        ],
+    )
+    def test_to_config(self, dsn: str) -> None:
         with patch("psycopg.connect") as mock_connect:
             mock_connect.return_value = MagicMock()
-            connector = PostgreSQLConnector(
-                "postgresql://user:pass@localhost:5432/mydb"
-            )
+            connector = PostgreSQLConnector(dsn)
             config = connector.to_config()
             assert config["connector_type"] == "postgresql"
-            assert config["dsn"] == "postgresql://user:pass@localhost:5432/mydb"
+            options = conninfo_to_dict(dsn)
+            public = {
+                key: value
+                for key, value in options.items()
+                if key not in {"password", "sslpassword"}
+            }
+            assert config["dsn"] == (
+                make_conninfo("", **public) if public != options else dsn
+            )
+            mock_connect.assert_called_once_with(dsn, autocommit=False)
+            mock_connect.reset_mock()
+            rebuilt = PostgreSQLConnector.from_config(config)
+            mock_connect.assert_called_once_with(config["dsn"], autocommit=False)
+            assert rebuilt.to_config() == config
             connector._conn = None
+            rebuilt._conn = None
 
-    def test_from_config_roundtrip(self) -> None:
+    @pytest.mark.skipif(psycopg.pq.version() < 180000, reason="libpq 18 adds OAuth")
+    def test_to_config_omits_oauth_client_secret(self) -> None:
+        dsn = "host=localhost oauth_client_id=client oauth_client_secret=oauth-marker"
+        with patch("psycopg.connect"):
+            with PostgreSQLConnector(dsn) as connector:
+                assert conninfo_to_dict(connector.to_config()["dsn"]) == {
+                    "host": "localhost",
+                    "oauth_client_id": "client",
+                }
+
+    def test_invalid_dsn_error_omits_the_input(self) -> None:
+        with pytest.raises(
+            psycopg.ProgrammingError, match="Invalid PostgreSQL"
+        ) as failure:
+            PostgreSQLConnector("postgresq://user:password-marker@localhost/db")
+        assert "password-marker" not in str(failure.value)
+        assert failure.value.__context__ is None
+
+    def test_from_config_reads_legacy_password(self) -> None:
         with patch("psycopg.connect") as mock_connect:
             mock_connect.return_value = MagicMock()
             config = {
                 "connector_type": "postgresql",
-                "dsn": "postgresql://localhost/test",
+                "dsn": "postgresql://user:legacy-marker@localhost/test",
             }
             connector = PostgreSQLConnector.from_config(config)
             assert isinstance(connector, PostgreSQLConnector)
+            mock_connect.assert_called_once_with(config["dsn"], autocommit=False)
             connector._conn = None
 
     def test_from_config_wrong_type_raises(self) -> None:

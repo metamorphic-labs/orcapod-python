@@ -24,6 +24,10 @@ class NestedTypeNotStorableError(ValueError):
     """A logical type is declared where storage cannot keep it (ITL-1150)."""
 
 
+class UserClassSetNotStorableError(NestedTypeNotStorableError):
+    """A set of struct-stored user classes has no canonical storage order (ITL-922)."""
+
+
 def require_storable_in_struct_field(arrow_type: pa.DataType) -> None:
     """Refuse a logical type or native container as a dict key or value or a tuple field.
 

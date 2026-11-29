@@ -652,12 +652,12 @@ class Sample:
     note: str | None
     file: Path
     history: list[Point]
-    keys: set[Key]
+    keys: list[Key]
 
 
 @function_pod(output_keys="sample")
 def make(x: int) -> Sample:
-    return Sample(f"s{x}", Point(x, x / 2), ["a", "b"], None, Path("/tmp/f"), [Point(0, 0.0)], {Key(1), Key(2)})
+    return Sample(f"s{x}", Point(x, x / 2), ["a", "b"], None, Path("/tmp/f"), [Point(0, 0.0)], [Key(2), Key(1)])
 
 
 job = PipelineJob(name="w", database=DeltaTableDatabase(Path(os.environ["WS_DB"])))
@@ -696,8 +696,7 @@ for row in converter.arrow_table_to_python_dicts(table.select(["sample"])):
         "note": value.note,
         "file_is_path": isinstance(value.file, Path),
         "history": [dataclasses.asdict(p) for p in value.history],
-        "keys_is_set": isinstance(value.keys, set),
-        "keys": sorted(key.n for key in value.keys),
+        "keys": [key.n for key in value.keys],
     })
 report(out)
 """
@@ -725,8 +724,7 @@ def test_stored_values_are_read_without_the_class(tmp_path: Path) -> None:
             "note": None,
             "file_is_path": True,
             "history": [{"x": 0, "y": 0.0}],
-            "keys_is_set": True,
-            "keys": [1, 2],
+            "keys": [2, 1],
         }
     ]
 

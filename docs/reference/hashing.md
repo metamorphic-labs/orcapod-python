@@ -17,7 +17,7 @@ appended, because it is a variant of the same system tag mechanism.)
 
 | # | Site | Algorithm | Output format | One-line guarantee |
 |---|------|-----------|---------------|--------------------|
-| 1 | `content_hash()` | `SemanticAwarePythonHasher` → JSON + SHA-256 | `ContentHash` | Unique per semantic content of the object; data-inclusive |
+| 1 | `content_hash()` | Streams, invocations and nodes combine the pipeline hash and source chain (`content_hash_v1`). Root sources, datagrams and standalone pods use their own identity rules (§1a) | `ContentHash` | Identifies the computation and its bound sources, or the object's own semantic identity |
 | 2 | `pipeline_hash()` | `SemanticAwarePythonHasher` → JSON + SHA-256 | `ContentHash` | Unique per pipeline topology + schema; data-exclusive |
 | 3 | Schema hash (system tag column naming) | `SemanticAwarePythonHasher.hash_object((hash_schema(tag), hash_schema(data))).to_hex()` over the Arrow schemas | Full hex digest (`str`) | Unique per Arrow `(tag, data)` schema pair; embedded in system tag column names |
 | 4 | Default `source_id` of an in-memory source | `"<kind part>:" + StarfixArrowHasher.hash_table(table).to_string()` | `str`, `<kind>_v<N>:<algorithm label>:<hex>` | Unique per kind, implementation version and raw table content; the hash is the source's name when none is given |
@@ -52,7 +52,7 @@ Orcapod computes (developer, November 15, 2026; ITL-1154, revising ITL-945):
 | 4 | **A hash fed into another hash carries its label.** A nested hash in a structure is `{"__type__": "hash", "label": "<label>", "digest": "<hex>"}`; a value-hashed cell in a table is `<identifier>::<label>:<digest>`; the entry-id preimage, the operator-cache row, the pandas value hash and a directory's file entries take `b"<label>:" + digest`; the run snapshot takes `"<label>:<hex>"`. So two algorithms that happen to produce the same digest never feed the same input (a `File` whose bytes are some value's canonical JSON, and that value's `semantic_v1` hash), and renaming a label moves every hash it feeds. (This reverses ITL-945's rule 6, "a label never enters a hash computation".) |
 | 5 | A hash stored as a value in its own column or field carries its label: `"<label>:<hex>"` as text, `b"<label>:" + digest` in a binary column. |
 | 6 | A hash inside a name is the bare hex digest: path components, column names, the function `uri`, operator identity, source-node slot names, the run URI. The name's grammar fixes which algorithm produced the digest. A name that is later fed into a hash (the function `uri` in a pod's identity, system-tag column names in an entry-id table) is still a name: its digest moves whenever what it was computed from moves. |
-| 7 | **Source ids.** Every source id is `<kind>_v<N>:<name>` (ITL-1425): the kind part names the kind and implementation version that read the data, and Orcapod always adds it. The name is the given `source_id`, used exactly as given (`csv_v1:units`), or a default: `<label>:<hex>` when built from a hash (`dict_v1:arrow_v1:<hex>`, `derived_v1:semantic_v1:<hex>`), the location when built from where the data lives (`csv_v1:<path>`). A source id is split at its first `:`; the kind part never holds one. A value folded by an operation is `<operation label>:<hex>` (`batch_v1:<hex>`, `group_v1:<hex>`). A `DerivedSource` with `tags_as_data` has no default and needs a `source_id` (ITL-1313). See "Default source ids and row identifiers". |
+| 7 | **Source ids.** Every source id is `<kind>_v<N>:<name>` (ITL-1425): the kind part names the kind and implementation version that read the data, and Orcapod always adds it. The name is the given `source_id`, used exactly as given (`csv_v1:units`), or a default: `<label>:<hex>` when built from a hash (`dict_v1:arrow_v1:<hex>`, `derived_v1:content_hash_v1:<hex>`), the location when built from where the data lives (`csv_v1:<path>`). A source id is split at its first `:`; the kind part never holds one. A value folded by an operation is `<operation label>:<hex>` (`batch_v1:<hex>`, `group_v1:<hex>`). A `DerivedSource` with `tags_as_data` has no default and needs a `source_id` (ITL-1313). See "Default source ids and row identifiers". |
 | 8 | **Record ids.** A record id is the row identifier itself, as text: `row_<n>` (the position) or the canonical JSON of the key columns (`{"unit":"u1","time":1700000000}`). It is not a hash and holds no source id; the source id is the other system tag. A folded record id is `<operation label>:<hex>`, like a folded source id. A source-info token is `<source id>::<record id>::<column>`. A record id holds key values, which may contain `::`; a source id and a column name never do (both are refused), so a token is split at its first and its last `::` only. |
 | 9 | A random identifier (`uuid7`, `uuid4`: datagram and result ids, run ids) is not a hash and carries no label. |
 | 10 | **Handler routes.** A value handler describes its value as tagged data (`Encoded`), hashed by `semantic_v1`: `bytes` / `bytearray` as `{"__type__": "bytes", "hex": ...}`, `uuid.UUID` as `{"__type__": "uuid", "hex": ...}`. It returns a labelled hash of its own only when the identity needs a dedicated algorithm: external content (`File`, `Directory`) or a library value's canonical form (`numpy.ndarray`, torch, pandas, Polars, `pa.Table`, a Polars expression). |
@@ -92,7 +92,7 @@ Hash labels:
 | `join_v1` | the merged source-info token of a key that is a data-tag on several inputs of a `Join` (site 6b) | `JOIN_FOLD_LABEL`, `core/operators/join.py` |
 | `source_chain_v1` | SHA-256 of the canonical tuple `(entry, [upstream source chains])` | `SOURCE_CHAIN_HASH_LABEL`, `core/identity_chains.py` |
 | `name_chain_v1` | SHA-256 of the canonical tuple `(entry, [upstream name chains])` | `NAME_CHAIN_HASH_LABEL`, `core/identity_chains.py` |
-| `content_hash_v1` | SHA-256 of the canonical tuple of the pipeline hash and source chain | `CONTENT_HASH_LABEL`, `core/identity_chains.py` |
+| `content_hash_v1` | SHA-256 of the canonical tuple `(pipeline_hash, source_chain)` for a stream, invocation or node, with both hashes labelled | `CONTENT_HASH_LABEL`, `core/identity_chains.py` |
 | `node_hash_v1` | SHA-256 of the canonical tuple of the pipeline hash and name chain | `NODE_HASH_LABEL`, `core/identity_chains.py` |
 | `sha256` | the file content hash: SHA-256 of the file's bytes | `SHA256_ALGORITHM`, `hashing/hash_utils.py` |
 
@@ -312,11 +312,13 @@ upstream is hashed once per chain.
 
 `node_hash()` combines the pipeline hash and the name chain. `content_hash()`
 combines the pipeline hash and the source chain for streams, invocations and nodes.
-A root source's own content hash remains its address. Reading the source chain or
+The combined hash carries the label `content_hash_v1`. A root source's own
+content hash remains its address. Reading the source chain or
 the combined content hash raises `UnboundSourceError` while a contributing slot is
 unbound. Orcapod uses the combined hash for stored node rows and bound graph keys.
-Unbound graph declarations use their node hashes. ITL-1590 tracks cases where the
-existing pipeline hash depends on source equality within a commutative input tie.
+Unbound graph declarations use their node hashes. Pipeline hashes and capture keys
+include every commutative input occurrence (ITL-1590). Stored table paths use the
+pipeline hash.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
 input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
@@ -372,9 +374,9 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 
 | Location | What is hashed | Algorithm / label | Used as | Call sites |
 |---|---|---|---|---|
-| structure hasher | a Python value as a tagged JSON tree | SHA-256 of canonical JSON, `semantic_v1` | every `content_hash()` / `pipeline_hash()`, type and function hash; the names built on schema hashes | `hashing/semantic_hashing/semantic_hasher.py:SemanticAwarePythonHasher._hash_to_content_hash` |
-| three-chain hashes | a typed entry with its list of upstream chains, or the pipeline hash paired with one chain | SHA-256 of canonical JSON, with the corresponding chain or combined-hash label | into a hash for chain construction and combining, or returned by an identity accessor | `core/identity_chains.py:_hash`, `core/identity_chains.py:_pool_group`, `core/identity_chains.py:IdentityChainsMixin._identity_hash`, `core/identity_chains.py:IdentityChainsMixin._identity_chain_hash`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.hash_chain`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.<genexpr>`, `core/identity_chains.py:IdentityChainsMixin.content_hash`, `core/identity_chains.py:IdentityChainsMixin.node_hash`, `core/sources/polling_source.py:PollingSource._identity_node_pipeline_hash` |
-| Arrow hasher | a table after the semantic visitor | starfix, `arrow_v1` (a table Orcapod built: float rule on); `hash_table_strict`: `arrow_strict_v1` (a pyarrow table given as a value: every bit counts); `hash_table_ordered`: `arrow_ordered_v1` (a library value's digest: every bit counts); `hash_schema`: `arrow_schema_v1` | row data hashes, entry ids, row keys, default source ids, table values; every schema in an identity | `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_strict`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_ordered`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_schema`, `hashing/arrow_hashers.py:StarfixArrowHasher._digest`, `hashing/starfix_digest.py:_digest_table`, `hashing/starfix_digest.py:digest_schema` |
+| structure hasher | a Python value as a tagged JSON tree | SHA-256 of canonical JSON, `semantic_v1` | `pipeline_hash()`, structure-based `content_hash()` for root sources and standalone pods, type and function hashes, and names built on schema hashes | `hashing/semantic_hashing/semantic_hasher.py:SemanticAwarePythonHasher._hash_to_content_hash` |
+| three-chain hashes | a typed entry with its list of upstream chains, or the pipeline hash paired with one chain | SHA-256 of canonical JSON, labelled `source_chain_v1`, `name_chain_v1`, `content_hash_v1` or `node_hash_v1` | chain inputs and outputs of the chain and combined identity accessors | `core/identity_chains.py:_hash`, `core/identity_chains.py:_pool_group`, `core/identity_chains.py:IdentityChainsMixin._identity_hash`, `core/identity_chains.py:IdentityChainsMixin._identity_chain_hash`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.hash_chain`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.<genexpr>`, `core/identity_chains.py:IdentityChainsMixin.content_hash`, `core/identity_chains.py:IdentityChainsMixin.node_hash`, `core/sources/polling_source.py:PollingSource._identity_node_pipeline_hash` |
+| Arrow hasher | a table after the semantic visitor | starfix, `arrow_v1` (a table Orcapod built: float rule on); `hash_table_strict`: `arrow_strict_v1` (a pyarrow table given as a value: every bit counts); `hash_table_ordered`: `arrow_ordered_v1` (a library value's digest: every bit counts); `hash_schema`: `arrow_schema_v1` | datagram hashes, raw-stream identity table inputs, entry ids, row keys, default source ids, table values; every schema in an identity | `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_strict`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_ordered`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_schema`, `hashing/arrow_hashers.py:StarfixArrowHasher._digest`, `hashing/starfix_digest.py:_digest_table`, `hashing/starfix_digest.py:digest_schema` |
 | file hasher | a file's bytes | SHA-256 of the bytes, label `sha256`. Hashers, cache writes, and data context loading reject other algorithms. Direct cache lookups for other labels miss (ITL-1155). Custom file hasher results are verified against SHA-256 of the file bytes. | `File` value hash | `hashing/hash_utils.py:hash_file`, `hashing/semantic_hashing/builtin_handlers.py:FileHandler.handle`, `hashing/file_hashers.py:verified_file_hash`, `hashing/file_hashers.py:canonical_file_hash`, `hashing/file_hashers.py:_validated_file_digest`, `hashing/hash_cachers.py:InMemoryHashCacher.put`, `hashing/hash_cachers.py:SqliteHashCacher.get`, `hashing/hash_cachers.py:SqliteHashCacher.put`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.get`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.put` |
 | directory hasher | a directory tree | Merkle tree of SHA-256 entries, `directory_v1`; file leaves taken with their label. The handler verifies custom directory hashes against the library Merkle procedure. | `Directory` value hash | `hashing/directory_hashers.py:BasicDirectoryHasher.hash_directory`, `hashing/directory_hashers.py:_hash_dir`, `hashing/semantic_hashing/builtin_handlers.py:DirectoryHandler.handle`, `hashing/directory_hashers.py:verified_directory_hash`, `hashing/directory_hashers.py:canonical_directory_hash` |
 | array value hash | an array: element digest, then order, byte order, struct layout | SHA-256, `ndarray_v1` (the element digest is a step of the same algorithm) | `numpy.ndarray` value hash | `logical_types/numpy_type.py:array_value_digest`, `logical_types/array_format.py:array_digest_v1` |
@@ -406,7 +408,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | entry-id preimage | the input row's data hash | the entry id, and through it the instance id, the record id and the side-effect log key | `b"<label>:" + digest` | `core/row_ids.py:entry_id_preimage` |
 | instance-id preimage | the row's entry id | the instance id | `b"<label>:" + digest` | `core/row_ids.py:instance_id_preimage` |
 | record-id preimage | the recording node's content hash, the row's instance id | the pipeline record id | `b"<label>:" + digest` | `core/row_ids.py:record_id_preimage` |
-| operator-cache row | the node content hash | `_record_hash` | `b"<label>:" + digest` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream` |
+| operator-cache row | the node content hash (`content_hash_v1`) | `_record_hash` | `b"<label>:" + digest` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream` |
 | raw-stream tie-break | the Arrow hash (`arrow_v1`) of each row of a tie group | the canonical row order of a raw stream's identity table (compared as bytes, then the table is hashed whole) | `b"<label>:" + digest` | `utils/arrow_utils.py:canonical_identity_row_order` |
 | run snapshot | sink nodes' content hashes | the snapshot | `"<label>:<hex>"` | `pipeline/job.py:PipelineJob._prepare_run.<locals>.<genexpr>` |
 | pandas value hash | the ordered Arrow digest | the pandas value hash | `b"arrow_ordered_v1:" + digest` | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash` |
@@ -418,7 +420,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | Value | Call sites |
 |---|---|
 | `__input_data_hash`, `__output_data_hash` | `core/result_cache.py:ResultCache.store`, `core/result_cache.py:ResultCache.lookup`, `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record` |
-| `__node_content_hash` | `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._fetch_joined_records`, `core/nodes/function_node.py:FunctionJobNode._stored_record_count`, `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/nodes/operator_node.py:OperatorJobNode._filter_by_content_hash` |
+| `__node_content_hash` (`content_hash_v1` for bound function and operator nodes) | `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record`, `core/nodes/function_node.py:FunctionJobNode._fetch_joined_records`, `core/nodes/function_node.py:FunctionJobNode._stored_record_count`, `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/nodes/operator_node.py:OperatorJobNode._filter_by_content_hash` |
 | `__pipeline_instance_id`, the pipeline record id | `core/nodes/function_node.py:FunctionJobNode.compute_instance_id`, `core/nodes/function_node.py:FunctionJobNode._add_pipeline_record` |
 | `_record_hash` of operator-cache and cached-source tables; the operator cache's `__pipeline_entry_id` | `core/nodes/operator_node.py:OperatorJobNode._store_output_stream`, `core/sources/cached_source.py:CachedSource._live_records` |
 | side-effect log key and `entry_id` | `side_effects.py:_execute_side_effect_row` |
@@ -448,8 +450,9 @@ from moves.
 
 ### Row identifiers
 
-A record id is the row identifier (rule 8), built from row positions or key values by
-`stream_builder.row_identifiers`, never from a digest, so it is not a hash site.
+A source's record-id system tag holds the row identifier (rule 8), built from row
+positions or key values by `stream_builder.row_identifiers`. The pipeline table's record
+id is a hash (site 8b).
 
 ### Display only
 
@@ -457,12 +460,13 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 |---|---|
 | observer events (`node_hash`) | `core/nodes/function_node.py:FunctionJobNode.execute`, `core/nodes/function_node.py:FunctionJobNode.async_execute`, `core/nodes/function_node.py:FunctionJobNode._execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_cache_only`, `core/nodes/operator_node.py:OperatorJobNode.execute`, `core/nodes/operator_node.py:OperatorJobNode.async_execute`, `core/nodes/source_node.py:SourceNodeBase.execute`, `core/nodes/source_node.py:SourceNodeBase.async_execute` |
 | hooks (`pod_hash`) | `core/function_pod.py:_FunctionPodBase._build_post_run_payload` |
-| in-memory graph keys and sort keys | `pipeline/base.py:AbstractPipelineBase.compile`, `pipeline/base.py:AbstractPipelineBase.compile.<locals>.<lambda>`, `pipeline/base.py:AbstractPipelineBase._validate_invocation`, `pipeline/base.py:AbstractPipelineBase._input_graph_key`, `pipeline/base.py:AbstractPipelineBase.to_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations.<locals>.<genexpr>`, `pipeline/job.py:PipelineJob.compile`, `pipeline/restrictions.py:sources_read` (the source identity a restriction is kept under, ITL-1218) |
+| in-memory graph keys and sort keys | `pipeline/base.py:AbstractPipelineBase.compile`, `pipeline/base.py:AbstractPipelineBase.compile.<locals>.<lambda>`, `pipeline/base.py:AbstractPipelineBase._validate_invocation`, `pipeline/base.py:AbstractPipelineBase._input_graph_key`, `pipeline/base.py:AbstractPipelineBase.to_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations`, `pipeline/job.py:PipelineJob.compile`, `pipeline/restrictions.py:sources_read` (the source identity a restriction is kept under, ITL-1218) |
+| in-memory capture keys (ITL-1590) | `pipeline/pod_invocation.py:PodInvocation.capture_keys` |
 | in-memory source registration keys | `pipeline/source_consistency.py:require_consistent_sources` |
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |
 | in-memory topological sort of compiled and restored nodes, using the pipeline hash to order ready invocations | `pipeline/base.py:AbstractPipelineBase._ordered_node_map.<locals>.order_key` |
-| canonical input order (sort by digest). Inputs with equal pipeline hashes (developer decision, November 16, 2026, ITL-1154: kept as it is): system-tag column names follow the stable pipeline-hash sort; each row's values are sorted by (source id, record id) by `sort_system_tag_values`, so the result does not depend on argument order; the operator's identity holds its inputs as a frozenset | `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>` |
+| canonical input order (sort by digest). Inputs with equal pipeline hashes (developer decision, November 16, 2026, ITL-1154: kept as it is): system-tag column names follow the stable pipeline-hash sort; each row's values are sorted by (source id, record id) by `sort_system_tag_values`, so the result does not depend on argument order; the operator's structural identity counts all input positions | `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>` |
 | canonical input order for source and name chains (pipeline inputs' canonical JSON, then each chain's labelled hash within a tie) | `core/identity_chains.py:_pool_group` |
 | in-memory identity and repr | `core/base.py:ContentIdentifiableBase.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__eq__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__repr__` |
 | comparing a stored hash with the computed one; comparing two schema hashes (bind, a stored read, a polled batch); error text | `core/nodes/source_node.py:SourceNodeBase._arrow_type_issue`, `core/sources/derived_source.py:DerivedSource._require_origin_types`, `core/sources/polling_source.py:PollingSource._require_declared_types`, `core/nodes/operator_node.py:OperatorJobNode._read_run_records`, `core/sources/source_proxy.py:SourceProxy.bind`, `core/data_function_proxy.py:DataFunctionProxy.bind`, `pipeline/job.py:PipelineJob.bind`, `errors.py:EphemeralResultMissingError.__init__` |
@@ -515,23 +519,39 @@ captured: list[InvocationContext] = []
 def _log_fn(ctx: InvocationContext, **kwargs) -> None:
     captured.append(ctx)
 
-side_pod = SideEffectPod(_log_fn, ctx_arg_name="ctx")
+side_pod = SideEffectPod(_log_fn, name="audit_logger", ctx_arg_name="ctx")
 ```
 
 ### Concrete hash values
 
 #### §1 — Framework Object Identity
 
-| Object | `content_hash()` | `pipeline_hash()` |
-|--------|-----------------|-------------------|
-| `scores` | `semantic_v1:80462569849407b33efc33ecc0381cd0858643c31d9349a350eb5fbc71e9208f` | `semantic_v1:a19744e791fb1f4c5431daad4380327d8c45f52d4f9353ce944b287265097650` |
-| `attendance` | `semantic_v1:48795b2977ca4fb5cadc4d8f57436a593555a36d69d1b39126b8a6f177847106` | `semantic_v1:eb2bdc439e8a48f8246b2ea8d52227418571f43c998be577b5a1c0794ca4d749` |
-| `joined` | `semantic_v1:792d218f5fcbceab6d8012bf35ef49c663c04b4e04e8c06d34e5879150a04964` | `semantic_v1:a308714c9fb11116c31a493dd1a09be8b43654b8b8e07acbfbd9fbfb72998571` |
-| `pod` | `semantic_v1:781abfcf2b8637daa3393e0e94e4b9b5b9709c7869cf44049819a2946f9d18ec` | `semantic_v1:781abfcf2b8637daa3393e0e94e4b9b5b9709c7869cf44049819a2946f9d18ec` |
-| `node` | `semantic_v1:e51bb0b27c83974fa4bd5f92d2144036e4ccb71f40448bec72f0edced01391d7` | `semantic_v1:0ae6bcf82d5a5e52b4ba8de2bc389335d448ad5dc2703ab8e3149199b77c2ba0` |
+```python
+for name, obj in (
+    ("scores", scores),
+    ("attendance", attendance),
+    ("joined", joined),
+    ("pod", pod),
+    ("node", node),
+):
+    print(f"{name}.content_hash(): {obj.content_hash()}")
+    print(f"{name}.pipeline_hash(): {obj.pipeline_hash()}")
 
-> `pod.content_hash() == pod.pipeline_hash()` because `grade` has no `ctx_arg_name`, so
-> `identity_structure()` and `pipeline_identity_structure()` return the same value.
+# scores.content_hash(): semantic_v1:d01d850d9a633a442002b2daaebbac769017556f46c9e7e76f9887756934dc08
+# scores.pipeline_hash(): semantic_v1:688307229b8767cfe17f3ff62c25989e5b46cda1880abda1f0b2472eb4e584c9
+# attendance.content_hash(): semantic_v1:c8371b8f502cbe216edff849888afd45b5c2443e61d1e28fd1df4cb0c691b7ce
+# attendance.pipeline_hash(): semantic_v1:062f29c1d89ef4b9f15accca3b34ef4e94b095e87622b533a701564dad44d0f6
+# joined.content_hash(): content_hash_v1:afa34eaa506b72ce9b989c3a2fd81c861985f0fe706b3a531d922a79647a3e95
+# joined.pipeline_hash(): semantic_v1:2dd307380419f27651b228a5fa265bbf460c1e23f697ccaef6cd1c43db0bea59
+# pod.content_hash(): semantic_v1:21a97bd0500b2102b6ebe9053683a5e24b6f88968cdc4cb28f23c19a11d7e85a
+# pod.pipeline_hash(): semantic_v1:21a97bd0500b2102b6ebe9053683a5e24b6f88968cdc4cb28f23c19a11d7e85a
+# node.content_hash(): content_hash_v1:dbe31ec84089ba65bb87851182777a8aa270ceae904f92b0126877ca7839454b
+# node.pipeline_hash(): semantic_v1:549c8952a63f106e3b1e2718ac26c6483a645c0727f51ea2715fdbcc6255b2d7
+```
+
+> `pod.content_hash() == pod.pipeline_hash()` because the standalone pod's two identity
+> structures both resolve to the data function's URI. The bound node combines its pipeline
+> hash with its source chain.
 >
 > `scores.pipeline_hash() ≠ attendance.pipeline_hash()` even though both sources have
 > `tag_columns=["student"]` — their data schemas differ (`{math: int}` vs `{days: int}`).
@@ -540,30 +560,30 @@ side_pod = SideEffectPod(_log_fn, ctx_arg_name="ctx")
 
 | Site | Item | Value |
 |------|------|-------|
-| 3 | Schema hash (scores) | `a19744e791fb1f4c5431daad4380327d8c45f52d4f9353ce944b287265097650` |
-| 4 | `scores.source_id` | `"scores_v1"` (explicit; no Arrow hash computed) |
+| 3 | Schema hash (scores) | `688307229b8767cfe17f3ff62c25989e5b46cda1880abda1f0b2472eb4e584c9` |
+| 4 | `scores.source_id` | `"dict_v1:scores_v1"` (the kind prefix and the explicit name) |
 | 5 | `alice` `record_id` | `row_0` (its position: `scores` names no key columns) |
 | 5 | `bob` `record_id` | `row_1` |
 
 System tag column names on `scores` (sites 3 + 5):
 
 ```
-_tag_source_id::a19744e791fb1f4c5431daad4380327d8c45f52d4f9353ce944b287265097650
-_tag_record_id::a19744e791fb1f4c5431daad4380327d8c45f52d4f9353ce944b287265097650
+_tag_source_id::688307229b8767cfe17f3ff62c25989e5b46cda1880abda1f0b2472eb4e584c9
+_tag_record_id::688307229b8767cfe17f3ff62c25989e5b46cda1880abda1f0b2472eb4e584c9
 ```
 
 Post-join system tag column names (site 6):
 
 ```
-_tag_source_id::a19744e791fb1f4c5431daad4380327d8c45f52d4f9353ce944b287265097650::a19744e791fb1f4c5431daad4380327d8c45f52d4f9353ce944b287265097650:0
-_tag_record_id::a19744e791fb1f4c5431daad4380327d8c45f52d4f9353ce944b287265097650::a19744e791fb1f4c5431daad4380327d8c45f52d4f9353ce944b287265097650:0
-_tag_source_id::eb2bdc439e8a48f8246b2ea8d52227418571f43c998be577b5a1c0794ca4d749::eb2bdc439e8a48f8246b2ea8d52227418571f43c998be577b5a1c0794ca4d749:1
-_tag_record_id::eb2bdc439e8a48f8246b2ea8d52227418571f43c998be577b5a1c0794ca4d749::eb2bdc439e8a48f8246b2ea8d52227418571f43c998be577b5a1c0794ca4d749:1
+_tag_source_id::062f29c1d89ef4b9f15accca3b34ef4e94b095e87622b533a701564dad44d0f6::062f29c1d89ef4b9f15accca3b34ef4e94b095e87622b533a701564dad44d0f6:0
+_tag_record_id::062f29c1d89ef4b9f15accca3b34ef4e94b095e87622b533a701564dad44d0f6::062f29c1d89ef4b9f15accca3b34ef4e94b095e87622b533a701564dad44d0f6:0
+_tag_source_id::688307229b8767cfe17f3ff62c25989e5b46cda1880abda1f0b2472eb4e584c9::688307229b8767cfe17f3ff62c25989e5b46cda1880abda1f0b2472eb4e584c9:1
+_tag_record_id::688307229b8767cfe17f3ff62c25989e5b46cda1880abda1f0b2472eb4e584c9::688307229b8767cfe17f3ff62c25989e5b46cda1880abda1f0b2472eb4e584c9:1
 ```
 
-The suffix `::a19744e...:0` on `scores` columns encodes the canonical join position (`0`); the
-suffix `::eb2bdc4...:1` on `attendance` columns encodes position `1`. The pipeline hash in
-each suffix is the stream's `pipeline_hash()` (sites 1b and 6).
+The suffix `::062f29c...:0` on `attendance` columns encodes the canonical join position
+(`0`), and `::6883072...:1` on `scores` columns encodes position `1`. The pipeline hash
+in each suffix is the stream's `pipeline_hash()` (sites 1b and 6).
 
 #### §3 — Pipeline DB Entry Keys
 
@@ -571,8 +591,8 @@ each suffix is the stream's `pipeline_hash()` (sites 1b and 6).
 |------|-----|-------------|
 | 7 | `alice` entry id | `6172726f775f76313a000002b2c4dab9ec35d8b2ca236985ab270eeea925894edb55ba37ce6a12321929667c` |
 | 7 | `bob` entry id | `6172726f775f76313a0000029729ca8b7278a10b991bb9ca6d0cb5d0bf207da06fecc7130c3ae4d34a4d55ee` |
-| 8 | `alice` instance id | `6172726f775f76313a0000025d309ba35bcfa8c47f96f8131b565fe3090f26873513d7aab4022192bd68c45a` |
-| 8 | `bob` instance id | `6172726f775f76313a000002c2f60a9279aed09fcb0cfefd07639efbc231c0acc8dc269d9c47b4420910d774` |
+| 8 | `alice` instance id | `6172726f775f76313a000002c62e6f147b21488bbb708df133ff0258d6be8d534996f197bbaf6a34f14d1348` |
+| 8 | `bob` instance id | `6172726f775f76313a000002141ef1d422719784e62afb22beb02c57587c75f6dcb05e9e7e4cd7aaacc8166b` |
 
 A record id (site 8b) is not shown: it holds the result id. A result computed anew has a new
 id (a UUID), so its record id is new; a warm repeat that reuses the stored result reuses its
@@ -597,8 +617,8 @@ id, and with it the record id.
 
 | Site | Item | Value |
 |------|------|-------|
-| 11 | `data_function.uri` | `('grade', '6dfe7b63d41fec2df9e9fe6e7581428678c88866f4927b45dd48a44df73dfe3d', 'v0', 'python.function.v1')` |
-| 11 | `output_schema_hash` (uri[1]) | `6dfe7b63d41fec2df9e9fe6e7581428678c88866f4927b45dd48a44df73dfe3d` (bare digest: it is part of a name) |
+| 11 | `data_function.uri` | `('grade', 'f935107356f3d83024f0cd7aa336a9ab0d1ce39d9f427f0d8c9880f50bc57003', 'v0', 'python.function.v1')` |
+| 11 | `output_schema_hash` (uri[1]) | `f935107356f3d83024f0cd7aa336a9ab0d1ce39d9f427f0d8c9880f50bc57003` (bare digest: it is part of a name) |
 
 #### §6 — Pipeline Run Identity
 
@@ -618,14 +638,16 @@ id, and with it the record id.
 
 ## 1. Framework Object Identity
 
-Every class that inherits from `TraceableBase` carries both a `content_hash()` and a
-`pipeline_hash()`. Both use `SemanticAwarePythonHasher`, which recursively expands the
-object's identity structure into a JSON-serialisable representation and takes its
-SHA-256 digest.
+The default structure hasher produces `semantic_v1` for `pipeline_hash()` and for
+identities that hash their own structures, such as a root source or a standalone pod.
+For streams, recorded invocations and bound nodes, `content_hash()` hashes the canonical
+pair `(pipeline_hash, source_chain)` with both input labels and returns `content_hash_v1`.
+The chain algorithm uses the same canonical JSON encoding and SHA-256 under its own
+labels. See [Structure, source and name chains](#structure-source-and-name-chains).
 
 ### Algorithm — `SemanticAwarePythonHasher`
 
-1. Use the object’s identity structure, its pipeline identity structure, or the pair of pipeline hash and source chain for a stream’s or node’s content hash.
+1. Select the input structure for the hash being computed.
 2. Recursively expand the structure: `ContentIdentifiable` objects are replaced by their hash via a **resolver callback** (see below); containers (list, dict, tuple, set) are serialised to nested JSON. A nested hash (of a type, a schema, a pod, a stream, a value with its own hasher) enters as `{"__type__": "hash", "label": "<label>", "digest": "<hex digest>"}`: with its label (see [The hash label rule](#the-hash-label-rule)).
 3. JSON-serialise the expanded structure and compute `hashlib.sha256(json_bytes).digest()` → `ContentHash`.
 
@@ -637,6 +659,7 @@ How containers expand (canonical JSON: sorted object keys, no whitespace, UTF-8)
 | `tuple` | `{"__type__": "tuple", "items": [...]}` | order |
 | `set` | `{"__type__": "set", "items": [...]}`, items sorted by their canonical JSON text | membership only; never iteration order or `PYTHONHASHSEED` (ITL-942: before v0.3, items were sorted by `str()`, so `{1, "1"}` hashed differently per process) |
 | `frozenset` | `{"__type__": "frozenset", "items": [...]}`, items sorted as for `set` | membership, and that it is a `frozenset`: a frozenset and a set of the same items differ (ITL-1154) |
+| `SymmetricGroup` | the historical `frozenset` encoding with all members sorted and repeats preserved | every commutative argument occurrence (ITL-1590) |
 | `dict` with only `str` keys, none of them `"__type__"` | JSON object | keys and values, not insertion order |
 | any other `dict` | `{"__type__": "dict", "items": [[key, value], ...]}`, pairs sorted by canonical JSON | key types: `{1: "x"}` and `{"1": "x"}` differ (ITL-942: before v0.3, keys went through `str()` and could collapse) |
 | namedtuple | `{"__type__": "namedtuple", "name": ..., "fields": [[name, value], ...]}` | class name, field names and values, in declared order (ITL-942: before v0.3 fields were sorted by name, so `Point(x=1, y=2)` and a `Point` declared `(y, x)` holding `y=2, x=1` shared a hash) |
@@ -656,16 +679,20 @@ own tags and a `"__type__"` field, and is trusted only as a handler's return val
 
 **Resolver pattern:** The resolver callback is threaded through the entire recursive hash computation to ensure one consistent context per call:
 
-- **`content_resolver`** (used by `content_hash()`): routes every `ContentIdentifiable` leaf through `leaf.content_hash(hasher)`.
+- **`content_resolver`** (used by structure-based `content_hash()`): routes every `ContentIdentifiable` leaf through `leaf.content_hash(hasher)`.
 - **`pipeline_resolver`** (used by `pipeline_hash()`): routes `PipelineElementProtocol` objects through `leaf.pipeline_hash(hasher)`; routes all other `ContentIdentifiable` objects (e.g. raw data values) through `leaf.content_hash(hasher)`.
 
-Both hashes are **cached by `hasher_id`** on each object, so repeated calls are free.
+Structure-based results are cached by `hasher_id`. Chain-based results are cached
+against their inputs and invalidated when a contributing binding changes.
 
 ---
 
 ### 1a. `content_hash()` — data-inclusive identity
 
-The table below shows what each class returns from `identity_structure()`.
+The table shows what each class returns from `identity_structure()`. Root sources,
+datagrams and standalone pods use this structure for their own content hashes. For
+streams, invocations and nodes, the public content hash uses the pipeline hash and
+source chain. Some structures below also contribute to the inputs of those chains.
 
 | Class | `identity_structure()` return value | Notes |
 |-------|--------------------------------------|-------|
@@ -676,9 +703,9 @@ The table below shows what each class returns from `identity_structure()`.
 | `DataFunctionBase` | `self.uri` — `(canonical_function_name, output_schema_hash, major_version, data_function_type_id)` | `output_schema_hash` is site 11; see §5 |
 | `FunctionPod` | `self.data_function` when no context argument is configured, otherwise `(self.data_function, self._ctx_arg_name)` | Both identities include the name of the parameter that receives the invocation context when configured |
 | `FallThroughPod` (`pod(stream)` over data-tags) | `(plain_pod, ("fall_through_tags", sorted names))` | The data-tags that fall through are a set: sorted by name, so the order of the input's tag columns never moves the pod's hashes or its node's table paths (ITL-1246). The pod's config and a saved job's `fall_through_tags` list them sorted too |
-| `ArrowTableStream` | `(producer, argument_symmetry(upstreams))` | With no producer (a raw stream), or a producer that is not a `PipelineElementProtocol`: `(class_name, identity table in canonical row order, sorted tag columns)`, plus `("data_tags", sorted names)` when it has any. See "The identity of a raw stream" below |
+| `ArrowTableStream` | `(producer, argument_symmetry(upstreams))` | With no producer (a raw stream): `(class_name, identity table in canonical row order, sorted tag columns)`, plus `("data_tags", sorted names)` when present. Its structure digest supplies its source-chain entry |
 | `RootSource` (`ArrowTableSource`, `ListSource` and every other root source without its own rule) | `(source_id, (hash_schema(tag), hash_schema(data)), record ID key tuple)`, the Arrow schemas of its rows (ITL-640) | `source_id` is `<kind>_v<N>:<name>`, the name being the explicit user-supplied value; when not provided it defaults to `<kind part>:<algorithm label>:<hex>` of the Arrow hash of the raw table (site 4). The class name is not part of it (ITL-1425): the kind part names the kind and implementation version, and the kind enters a datum's identity there only. `PollingSource` is `(source_id, impl.identity(), sorted tag columns, record ID key tuple)` (provisional, ITL-1316). The record ID key tuple lists the columns used to identify rows, in key order (`record_id_columns`, or a database or SpiralDB table's primary key), `()` for the position: two sources that differ only in how they name their rows are two sources (developer decision, November 16, 2026, ITL-1154). Data-inclusive base case of the Merkle chain. A `ListSource` has no rule of its own (developer, November 21, 2026, ITL-1272): its elements and tags enter its identity only through its default source id and its Arrow schema (their types), and with a given `source_id` it is an address like every other source (other elements of the same types leave its content hash unchanged); it used to hold its elements and a hash of its tag function (and took `tag_function_hash_mode`), and with a given `source_id` its content hash did not depend on that id at all. A review of every built-in source's identity is ITL-1311 |
-| `DerivedSource` | Origin node's `content_hash` | Inherits its generating node's identity |
+| `DerivedSource` | One-element tuple containing the origin node's labelled `content_hash()` | Hashes that tuple as its own source identity. Its default source name uses the origin hash directly |
 | `DerivedSource` with `tags_as_data` | `(source_id, Arrow schema identity, record ID key tuple, ("tags_as_data", sorted items))`; a `source_id` is required (ITL-1313), and the full id is `derived_v1:<name>` | The rule of every root source plus the mapping, which enters the `content_hash` directly (two mappings can give one schema and one `source_id`); the origin enters only through the output schema, so the source is an address like every other source with a given `source_id` |
 | `PollingSource` | `(source_id, impl.identity(), sorted tag_columns, record ID key tuple)` | The source id (`polling_source_v1:<name>`) first, as for every root source (ITL-1425), so a given `source_id` tells two polling sources apart; then the implementer's identity; the tag columns in name order, so their declared order changes nothing; the record ID key tuple (required for a polling source) as for every root source. Provisional (`PROVISIONAL_SOURCES`, ITL-1314): this identity may change in a later release (ITL-1316) |
 | `SpiralDBTableSource` | `(source_id, Arrow schema identity, record ID key tuple)`, the rule of every root source (no class name, ITL-1425), then the sorted `tags_as_data` items when given | A restriction (`where`, `limit`, `asof`) chooses rows of the same table and adds nothing |
@@ -704,10 +731,11 @@ entirety of the arrow table"):
   commits to its columns. A row that occurs twice counts twice.
 - The tag columns and the data-tags are sets of names: sorted tuples.
 
-So the same rows in any order, under any order of `tag_columns`, `data_tags` or system-tag
-columns, in any table layout, have one content hash; a changed, missing or duplicated row, or
-another column, is another stream. Operator results and node outputs have a producer and
-hash through it, so this applies only to raw streams. Until ITL-1227 the rows were sorted by
+The digest of this structure supplies the raw stream's source-chain entry. Its public
+`content_hash()` combines that chain with the pipeline hash from its schema. Reordering
+rows or columns keeps the content hash. Changing, dropping or duplicating a row, or adding
+a column, changes the table digest. Operator results and node outputs get their source
+chains from their upstreams. Until ITL-1227 the rows were sorted by
 the tags in tag order and the system tags in column order: a stream with nothing to sort by
 could not be hashed, and rows tied on every tag, or with a list tag, hashed in their given
 order.
@@ -1114,6 +1142,10 @@ of affected inputs, and changing storage order would move row hashes and what a 
 `set[T]` of a logical type (`set[Path]`, `set[UUID]`) is ordered by `ListLogicalType`, not
 by this rule.
 
+Orcapod 0.4.0 refuses to convert Python `set[T]` values to native set storage when `T` is a
+user class stored as a struct. Use `list[T]` and choose the element order before handing
+the list to Orcapod. ITL-1691 tracks canonical storage ordering for those sets.
+
 **The set's identity is part of the row hash** (ITL-611). A set of a primitive is stored
 under its native container type, and the Arrow hasher hashes an extension column's
 identifier (extension name and metadata) with its stored values. So `{1, 2, 3}` as
@@ -1254,9 +1286,10 @@ Join rows on these tied paths infer their system-tag fields from values.
 > in member order (the procedure `group_v1` names for its system tags), and
 > `join_v1:<hex>` for a key that is a data-tag on several inputs of a `Join`, over the members'
 > tokens sorted (a missing token last), because a join meets its inputs in an order that
-> is not canonical. The token holds no `::`, so it never reads as a row's token. Source
-> info enters no content or pipeline hash; an operator node's record hash, which includes
-> the source-info columns (ITL-1019), takes a merged token as it takes any token.
+> is not canonical. The token holds no `::`, so it never reads as a row's token. An
+> operator node's source chain follows its inputs. Its record hash includes the
+> source-info columns (ITL-1019) and takes a merged token like any other token. A raw
+> stream also includes source info in its identity table.
 
 > **Why fold rather than list-wrap.** A many-to-one operator turns user tag and data columns
 > into `list[T]`, but system tag columns must stay scalar: `entry_id_preimage`
@@ -1287,7 +1320,7 @@ next preimage with its label (`to_prefixed_digest()`).
 |---|---|---|---|
 | **entry id** | the row's user tags, its system tags and its labelled input data hash | side-effect pods: hit or miss; functions that take the invocation context: `invocation_hash` | the side-effect log (its row key and its `entry_id` column); the operator cache's `__pipeline_entry_id` column |
 | **instance id** | the entry id and the source-info tokens of the row's data, in name order | a function node's lookup: is this instance stored? | the pipeline table's plain column `__pipeline_instance_id` |
-| **record id** | the recording node's content hash (`__node_content_hash`), the instance id and the result id (`__data_id`) | names a pipeline table row | the pipeline table's key and its column `__pipeline_record_id` |
+| **record id** | the recording node's `content_hash_v1` hash (`__node_content_hash`), the instance id and the result id (`__data_id`) | names a pipeline table row | the pipeline table's key and its column `__pipeline_record_id` |
 
 An entry is what arrived: tags and data. An instance is an entry arriving with one provenance:
 when an upstream result is computed again, the same values arrive with new tokens, and that
@@ -1347,7 +1380,7 @@ preimage = tag.as_table(columns={"system_tags": True})
 
 | Field | Value |
 |---|---|
-| **Inputs** | `__pipeline_entry_id` (the entry id's labelled digest, `pa.large_binary()`), then the `_source_*` columns of the input data in name order (`data.source_info_table()`): one per data column, a data column with no token having a null token, each with the type the pipeline determines for it (below, "The type of a source-info token column"), a null token being a `large_string` null. A row built from values and the same row read from a table give the same columns when the values' own types are the table's (always for string and null tokens; a list token built by hand that shows fewer list levels than the table declares, such as `[[]]` in a three-level column, is typed from its value and gives another id). So the id is a function of the row alone, never of the order sessions ran in. The pipeline row stores this same table (`FunctionJobNode._add_pipeline_record`), so a stored row gives its instance id again from its own columns |
+| **Inputs** | `__pipeline_entry_id` (the entry id's labelled digest, `pa.large_binary()`), then the `_input_source_*` columns of the input data in name order (`row_ids.input_source_info_table`, built from `data.source_info_table()`): one per data column, a data column with no token having a null token, each with the type the pipeline determines for it (below, "The type of a source-info token column"), a null token being a `large_string` null. A row built from values and the same row read from a table give the same columns when the values' own types are the table's (always for string and null tokens; a list token built by hand that shows fewer list levels than the table declares, such as `[[]]` in a three-level column, is typed from its value and gives another id). So the id is a function of the row alone, never of the order sessions ran in. The pipeline row stores this same table (`FunctionJobNode._add_pipeline_record`), so a stored row gives its instance id again from its own columns |
 | **Algorithm** | `StarfixArrowHasher.hash_table(preimage)` |
 | **Output format** | `ContentHash`; stored in `__pipeline_instance_id` as `b"{method}:{digest}"` |
 | **Uniqueness guarantee** | Unique per `(entry, source-info tokens)`; the in-memory cache key and the lookup column of the pipeline table |
@@ -1478,6 +1511,16 @@ compares it with every other input's as it arrives. An input that sends no row o
 row channel (`Join().async_execute(...)` called directly, outside a job) declares nothing
 there; in a job the node knows its inputs' types, and both orchestrators refuse. Carrying the declared types over row channels is ITL-1527.
 
+When calling an operator with raw row channels, pass one `stream.pipeline_hash()`
+per input occurrence in `input_pipeline_hashes`. A Join with two or more operands
+appends `::<pipeline_hash>:<canonical_position>` to each operand's system-tag
+column names. Recorded jobs feed each declared operand in both orchestrators.
+For example, a recorded `Join(a, a)` yields the same system-tag columns as
+`Join(a, b)` when `a` and `b` have the same pipeline hash.
+For a self-join written before both positions were retained, load-only replay
+skips affected rows, a normal run recomputes them, and the saved node's
+`as_source()` can still read the original rows.
+
 Item fields that differ only in name or metadata between two inputs' declarations are not
 refused: both paths give the first input's type (in the join's canonical input order).
 
@@ -1510,7 +1553,7 @@ November 26, 2026; to be reconsidered in ITL-1475).
 
 | Field | Value |
 |---|---|
-| **Inputs** | `__node_content_hash` (the labelled digest of the content hash of the node that records the row, `pa.large_binary()`), `__pipeline_instance_id` (the instance id's labelled digest, `pa.large_binary()`) and `__data_id` (the bytes of the result id, `pa.large_binary()`). A pipeline row stores the three columns, so it gives its record id again from its own columns |
+| **Inputs** | `__node_content_hash` (the recording node's `content_hash_v1` digest with its label, `pa.large_binary()`), `__pipeline_instance_id` (the instance id's labelled digest, `pa.large_binary()`) and `__data_id` (the bytes of the result id, `pa.large_binary()`). A pipeline row stores the three columns, so it gives its record id again from its own columns |
 | **Algorithm** | `StarfixArrowHasher.hash_table(preimage)` |
 | **Output format** | `bytes` in `b"{method}:{digest}"` format, stored in `__pipeline_record_id`, and the table's key. One table holds the rows of every node with one pipeline hash, and two of them can record one instance with one stored result: the node's content hash in the preimage gives each its own record id, so each keeps its row (developer, November 26, 2026) |
 | **Uniqueness guarantee** | Unique per `(node, instance, result)` |
@@ -1993,12 +2036,11 @@ What a schema must therefore agree on to be one identity:
 
 ## 9. Arrow Table Hash (`arrow_v1`)
 
-Every Arrow-derived hash in the sites above (row data hashes, `record_id`s built from a
-default `source_id`, the entry, instance and record ids of §3, operator and cached-source
-record hashes,
-datagram and stream hashes) comes from `StarfixArrowHasher.hash_table`, which returns
-`ContentHash(method="arrow_v1", digest=D)` (a pyarrow table given as a value takes
-`hash_table_strict` instead, below). `D` is 35 bytes: the starfix hash format number
+`StarfixArrowHasher.hash_table` hashes datagram payloads, tables for default in-memory
+source ids, entry, instance and pipeline record preimages, and operator and cached-source
+records. It also hashes the identity table that contributes to a raw stream's source
+chain. It returns `ContentHash(method="arrow_v1", digest=D)`. A pyarrow table given as a
+value uses `hash_table_strict` (below). `D` is 35 bytes: the starfix hash format number
 `00 00 02` followed by a SHA-256 digest (hash format 2), computed by `starfix` 0.6.0 or
 newer, the Rust implementation. With the float options off it is byte-identical to the
 pure-Python starfix-python 0.5.0 that Orcapod used before (ITL-1179), except for two
