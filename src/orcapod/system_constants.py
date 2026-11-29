@@ -2,6 +2,7 @@
 SYSTEM_COLUMN_PREFIX = "__"
 DATAGRAM_PREFIX = "_"
 SOURCE_INFO_PREFIX = "source_"
+INPUT_SOURCE_INFO_PREFIX = "input_source_"
 POD_ID_PREFIX = "pod_id_"
 PF_VARIATION_PREFIX = "pf_var_"
 PF_EXECUTION_PREFIX = "pf_exec_"
@@ -63,6 +64,11 @@ class SystemConstant:
     @property
     def SOURCE_PREFIX(self) -> str:
         return f"{self._global_prefix}{DATAGRAM_PREFIX}{SOURCE_INFO_PREFIX}"
+
+    @property
+    def INPUT_SOURCE_PREFIX(self) -> str:
+        """Prefix of a function pipeline row's stored and hashed input tokens."""
+        return f"{self._global_prefix}{DATAGRAM_PREFIX}{INPUT_SOURCE_INFO_PREFIX}"
 
     @property
     def CONTEXT_KEY(self) -> str:

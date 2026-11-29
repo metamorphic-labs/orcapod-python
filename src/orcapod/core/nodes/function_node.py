@@ -33,6 +33,11 @@ import polars as pl
 import pyarrow as pa
 
 from orcapod import contexts
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    capture_output_bindings,
+    invalidate_output_lineage,
+)
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.function_pod import (
     fall_through_tags,
@@ -281,7 +286,10 @@ def _with_datagram_id(data: Data, datagram_id: uuid.UUID) -> Data:
 
 
 def rows_as_output_stream(
-    rows: Sequence[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
+    rows: Sequence[tuple[TagProtocol, DataProtocol]],
+    node: StreamProtocol,
+    *,
+    bindings: OutputBindings | None = None,
 ) -> StreamProtocol:
     """Return ``rows`` as ``node``'s output stream: the rows, built when read.
 
@@ -292,13 +300,14 @@ def rows_as_output_stream(
     Args:
         rows: The node's output rows, in order.
         node: The node.
+        bindings: The bindings at production, when already captured.
 
     Returns:
         The node's output stream.
     """
     from orcapod.core.operators.static_output_pod import rows_on_read
 
-    return rows_on_read(rows, node)
+    return rows_on_read(rows, node, bindings=bindings)
 
 
 def _executor_supports_concurrent(
@@ -460,9 +469,12 @@ class FunctionNodeBase(StreamBase):
                     f"{expected_data_schema}: {reason}"
                 )
 
+            output_keys = function_pod.data_function.output_data_schema.keys()
+            schema_utils.require_names_not_system(
+                {*incoming_tag_types, *incoming_data_types, *output_keys}
+            )
             schema_utils.require_output_keys_not_tags(
-                incoming_tag_types.keys(),
-                function_pod.data_function.output_data_schema.keys(),
+                incoming_tag_types.keys(), output_keys
             )
 
         self._input_stream = input_stream
@@ -575,8 +587,10 @@ class FunctionNodeBase(StreamBase):
     def upstreams(self, value: tuple[StreamProtocol, ...]) -> None:
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
-        self._input_stream = value[0]
-        self._invalidate_identity_chains(names=True)
+        with self._identity_lock:
+            self._input_stream = value[0]
+            invalidate_output_lineage()
+            self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 
     # ------------------------------------------------------------------
@@ -680,6 +694,13 @@ class FunctionNodeBase(StreamBase):
         deserialized descriptor is returned (empty tuple when absent).
         """
         if self._data_function is None:
+            if (
+                isinstance(self, FunctionJobNode)
+                and self._table_scope == "content_hash"
+            ):
+                return self._stored_pipeline_path + (
+                    f"instance:{self.content_hash().to_hex()}",
+                )
             return self._stored_pipeline_path
         if self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
@@ -687,7 +708,7 @@ class FunctionNodeBase(StreamBase):
         # Hashes inside a path are bare hex digests: a label never enters a name.
         path = pf.uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope != "pipeline_hash":
-            path += (f"instance:{self.content_hash().to_hex()}",)
+            return path + (f"instance:{self.content_hash().to_hex()}",)
         self._node_identity_path_cache = path
         return path
 
@@ -1011,6 +1032,12 @@ class FunctionNode(FunctionNodeBase):
 
     _saved_identity_inputs: tuple[StreamProtocol, ...] | None = None
 
+    def _object_hash(self) -> ContentHash:
+        """Key a read-only blueprint object by its recorded graph identity."""
+        if self._function_pod is None:
+            return ContentHash.from_string(self._descriptor["content_hash"])
+        return super()._object_hash()
+
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """Retain a restored blueprint node's input for its identity walk."""
         if self._saved_identity_inputs is not None:
@@ -1152,9 +1179,9 @@ class FunctionNode(FunctionNodeBase):
         node._cached_content_hash_column = None
 
         # Descriptor metadata for read-only access
+        node._stored_content_hash = None
         node._descriptor = descriptor
         node._stored_schema = descriptor.get("output_schema", {})
-        node._stored_content_hash = descriptor.get("content_hash")
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_pipeline_path = tuple(descriptor.get("pipeline_path", ()))
         node._stored_node_uri = tuple(descriptor.get("node_uri") or [])
@@ -1354,10 +1381,10 @@ def _joined_from_stored(
 ) -> "pa.Table":
     """Build the joined records from the stored tables, by the rows Polars matched.
 
-    The layout is the one Polars' join and diagonal concatenation gave: every
-    pipeline-table column, then each result column other than the record id (a name
-    the pipeline table also has takes the suffix ``_right``), in order of first
-    appearance across ``parts``; a column a part lacks is null in that part's rows.
+    Pipeline columns come first, followed by result columns in order of first
+    appearance across ``parts``. The result's copy of the record id is skipped.
+    Overlaps take the suffix ``_right``. Input and output tokens already have
+    distinct names. A column a part lacks is null in that part's rows.
 
     Args:
         matched: The matched rows, in output order: a ``_TAGINFO_ROW`` column and,
@@ -1379,7 +1406,7 @@ def _joined_from_stored(
         for name in results.column_names:
             if name == constants.DATA_RECORD_ID:
                 continue
-            out = f"{name}_right" if name in taginfo.column_names else name
+            out = f"{name}_right" if name in names else name
             result_names.setdefault(out, name)
     part_rows = []
     for row_column, _ in parts:
@@ -1899,14 +1926,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         # FunctionNodeBase descriptor fields (normally set by __init__)
         node._load_status = LoadStatus.UNAVAILABLE
-        # Restore the live content hash from the serialised descriptor so that
-        # ``content_hash()`` on the deserialised node matches the hash that was
-        # computed when the original node ran.
-        node._stored_content_hash = (
-            job_content_hash
-            if job_content_hash is not None
-            else descriptor.get("content_hash")
-        )
+        # A run hash names historical rows. An unbound branch has no run hash.
+        node._stored_content_hash = job_content_hash
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_schema = descriptor.get("output_schema", {})
         node._stored_node_uri = tuple(descriptor.get("node_uri") or ())
@@ -1933,15 +1954,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._stored_pipeline_path = pod_uri + (
             f"schema:{_bare_digest(pipeline_hash_str)}",
         )
-        if raw_table_scope != "pipeline_hash":
-            # Use _stored_content_hash (already set to job_content_hash when
-            # provided, otherwise falls back to the blueprint hash from the
-            # descriptor) so the instance fragment matches the DB path written
-            # during the original run for table_scope="content_hash".
-            content_hash_str = node._stored_content_hash or ""
-            node._stored_pipeline_path += (
-                f"instance:{_bare_digest(content_hash_str)}",
-            )
 
         # FunctionJobNode — stream-level caching state
         node._cached_output_datas = {}
@@ -2601,7 +2613,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # ------------------------------------------------------------------
 
     def _output_stream(
-        self, rows: list[tuple[TagProtocol, DataProtocol]]
+        self, rows: list[tuple[TagProtocol, DataProtocol]], bindings: OutputBindings
     ) -> StreamProtocol:
         """The output stream of a run whose output rows are ``rows``.
 
@@ -2609,7 +2621,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         (``RowsOnRead``): the sync orchestrator builds it where a successor reads it,
         as ``main`` rebuilt the rows there, and a leaf's is never built (ITL-1347).
         """
-        return rows_as_output_stream(rows, self)
+        return rows_as_output_stream(rows, self, bindings=bindings)
 
     def execute_data(
         self,
@@ -2680,8 +2692,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         from orcapod.pipeline.observer import NoOpObserver
 
+        try:
+            bindings = capture_output_bindings(self, input_stream)
+        except BaseException:
+            self.clear_cache()
+            raise
         if load_only:
-            return self._output_stream(self._execute_load_only(input_stream, observer))
+            return self._output_stream(
+                self._execute_load_only(input_stream, observer), bindings
+            )
         if self._function_pod is None:
             raise self._cannot_compute_error()
 
@@ -2809,7 +2828,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.clear_cache()
             raise
 
-        return self._output_stream(output)
+        return self._output_stream(output, bindings)
 
     def _persistent_result_in_ephemeral_mode(
         self, data: DataProtocol
@@ -3311,7 +3330,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # (``row_ids.instance_id_preimage`` takes the same table): a stored row
         # gives its instance id again from its own columns, whatever their types
         # (ITL-1471). Never typed again from the token values.
-        input_source_table = input_data.source_info_table()
+        input_source_table = row_ids.input_source_info_table(input_data)
 
         # Build the meta columns table.
         meta_table = pa.Table.from_pydict(
@@ -3417,15 +3436,35 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         path = self._versioned_pipeline_path
         existing = database.get_table_schema(path)
         if existing is not None:
+            self._check_pipeline_source_columns(database, path, existing)
             self._check_pipeline_write_schema(database, path, existing)
         # The type of each token column the table holds, for
         # ``_require_one_type_per_token_column``.
         self._token_column_types = {
             field.name: arrow_utils.normalize_to_large_types(field.type, keep_null=True)
             for field in existing or ()
-            if field.name.startswith(constants.SOURCE_PREFIX)
+            if field.name.startswith(constants.INPUT_SOURCE_PREFIX)
         }
         self._pipeline_preflight_checked = True
+
+    def _check_pipeline_source_columns(
+        self,
+        database: ArrowDatabaseProtocol,
+        path: tuple[str, ...],
+        schema: pa.Schema,
+    ) -> None:
+        """Refuse pre-rename input tokens stored at the same layout path."""
+        old_columns = [
+            name for name in schema.names if name.startswith(constants.SOURCE_PREFIX)
+        ]
+        if old_columns:
+            raise StoredTableSchemaError(
+                f"Incompatible input source-info columns in the "
+                f"{describe_database_table(database, path)}: {old_columns}. "
+                f"Expected {constants.INPUT_SOURCE_PREFIX}<column>. "
+                "Rebuild the pipeline table with the current version of Orcapod.",
+                node_label=self.label,
+            )
 
     def _check_pipeline_write_schema(
         self,
@@ -3478,7 +3517,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Calls ``_fetch_joined_records`` to obtain the raw joined table, then
         applies ``ColumnConfig``-driven column dropping to produce a
-        user-facing result. ``NODE_CONTENT_HASH_COL``, ``RECORD_ID_COL``,
+        user-facing result. When source info is requested, input tokens use
+        ``_input_source_`` and output tokens and fall-through data-tags use
+        ``_source_``. ``NODE_CONTENT_HASH_COL``, ``RECORD_ID_COL``,
         and ``INSTANCE_ID_COL``
         are always dropped — they are internal discriminator columns, not
         user-facing data. These columns are listed explicitly to ensure they are
@@ -3532,7 +3573,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
         if not column_config.source and not column_config.all_info:
             drop_columns.extend(
-                c for c in joined.column_names if c.startswith(constants.SOURCE_PREFIX)
+                c
+                for c in joined.column_names
+                if c.startswith(
+                    (constants.SOURCE_PREFIX, constants.INPUT_SOURCE_PREFIX)
+                )
             )
         if not column_config.system_tags and not column_config.all_info:
             drop_columns.extend(
@@ -3639,6 +3684,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         context_key = self._stored_data_context_key
         entries = self._pipeline_database.get_all_records(self._versioned_pipeline_path)
         if entries is not None:
+            self._check_pipeline_source_columns(
+                self._pipeline_database, self._versioned_pipeline_path, entries.schema
+            )
             entries = keep_rows_of_data_context(entries, context_key)
             if self._table_scope == "pipeline_hash":
                 own_hash = self.content_hash().to_prefixed_digest()
@@ -3726,6 +3774,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         if taginfo is None:
             return None
+
+        self._check_pipeline_source_columns(
+            self._pipeline_database, self._versioned_pipeline_path, taginfo.schema
+        )
 
         # Rows written under another data context are not this node's current
         # entries: they stay in the table untouched (ITL-944). Result rows are
@@ -3943,6 +3995,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 else (taginfo_schema, results_schema)
             ),
         )
+        # A fall-through data-tag uses its input token as its output token.
+        # Other input tokens keep their distinct names for the joined record view.
+        fall_through_tokens = {
+            constants.INPUT_SOURCE_PREFIX + name: constants.SOURCE_PREFIX + name
+            for name in data_tags
+        }
+        joined = joined.rename_columns(
+            [fall_through_tokens.get(name, name) for name in joined.column_names]
+        )
         # In memory, each row names its data context in the datagram context column.
         joined = joined.append_column(
             pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
@@ -3985,7 +4046,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         return {
             key: gone[key]
             if key in gone
-            else row.get(f"{constants.SOURCE_PREFIX}{key}")
+            else row.get(f"{constants.INPUT_SOURCE_PREFIX}{key}")
             for key in data_keys
         }
 
@@ -4040,7 +4101,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             c
             for c in fetched.taginfo_columns
             if not c.startswith(constants.META_PREFIX)
-            and not c.startswith(constants.SOURCE_PREFIX)
+            and not c.startswith(constants.INPUT_SOURCE_PREFIX)
             and not c.startswith(constants.SYSTEM_TAG_PREFIX)
             and c != RECORD_ID_COL
             and c != constants.NODE_CONTENT_HASH_COL
@@ -4094,7 +4155,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         drop_cols = [
             c
             for c in joined.column_names
-            if c.startswith(constants.META_PREFIX)
+            if c.startswith((constants.META_PREFIX, constants.INPUT_SOURCE_PREFIX))
             or c == constants.NODE_CONTENT_HASH_COL
         ]
         data_ids = [uuid.UUID(bytes=result_ids[row]) for row in chosen_row.values()]

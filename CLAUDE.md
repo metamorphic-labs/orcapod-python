@@ -676,9 +676,13 @@ algorithm produced it.**
   identity needs a dedicated algorithm: external content (`File`, `Directory`) or a library
   value's canonical form (arrays, tensors, pandas, Polars, Arrow tables, Polars
   expressions). `frozenset` is its own type (`{"__type__": "frozenset", ...}`), never `set`.
-- Column value handlers: a logical type's column is hashed through a value handler only when
-  its stored form is not its identity. A handler that hashes bare values only declares
-  `COLUMN_VALUE_HANDLER = False` (`UUIDHandler`: a UUID column is hashed as stored).
+- Column value handlers: the column identifier's `value_hash` selects the algorithm.
+  `stored` hashes the stored representation, and native containers follow their innermost
+  element. A column handler exposes `HASH_LABEL` and returns a `ContentHash` with that label.
+  Configured handlers are checked when the context or deferred type loads, and runtime
+  registrations are checked when the column is hashed. A missing or mismatched handler,
+  a column handler registered for a `stored` type, or a labelled column in Arrow storage
+  form raises `ValueHashMismatchError`. The bare UUID handler has no column hash label.
 - Grammar restrictions the encodings rest on: no label contains `:`; the registry refuses `;`
   in an extension name; extension metadata enters the identifier text as hex
   (`tests/test_hashing/test_hash_grammar.py`).
@@ -947,9 +951,9 @@ keeps its old identity; do not change it (ITL-956).
 The `tags_as_data` argument is provisional and may be removed (ITL-1020), so when in
 doubt start with a data-tag, or start with data and promote it to a data-tag if needed.
 
-### Two identity chains
+### Three identity chains
 
-Every pipeline element has two parallel hashes:
+Pipeline structure, bound sources, and slot names contribute to three hashes:
 
 1. **`content_hash()`** — the pipeline bound to its named sources: schema, topology and source
    identity. For a source it is a stable *address*, not a digest of its rows (developer,
@@ -966,9 +970,9 @@ Every pipeline element has two parallel hashes:
    in the order given, or sorted by the key columns with `hash_in_key_order=True`, ITL-1272). A
    `ListSource` has no rule of its own (developer, November 21, 2026, ITL-1272): its elements
    and tag function enter only through that default and its output schema (their types), and
-   with a given `source_id` it is an address like every other source (the review of every source's identity is ITL-1311). A downstream stream or node hashes its
-   pod's identity plus its upstreams' content hashes; a function pod's identity is its uri,
-   not its body. The uri holds the hash of the output schema, a set of named, typed outputs
+   with a given `source_id` it is an address like every other source (the review of every source's identity is ITL-1311). A downstream stream or node hashes the pair of its pipeline hash and
+   source chain under the label defined in `core/identity_chains.py`. A function pod's
+   identity is its uri, not its body. The uri holds the hash of the output schema, a set of named, typed outputs
    in no order (developer, November 17, 2026, ITL-1244): reordering `output_keys` changes it
    only when a key's type changes; when a name now receives another value (same-typed keys
    reordered without the returned values, or the reverse), what the function computes
@@ -980,6 +984,9 @@ Every pipeline element has two parallel hashes:
    pipelines bound to different sources (`__node_content_hash`).
 2. **`pipeline_hash()`** — schema + topology only. Ignores data content. Used for DB path
    scoping so that different sources with identical Arrow schemas share database tables.
+3. **`node_hash()`** — the pipeline hash with its name chain. The name chain still
+   exists when a contributing slot is unbound. Bound graph keys use content identity
+   while unbound graph declarations use name-based identity.
 
 Base case: `RootSource.pipeline_identity_structure()` returns the Arrow schema identity of
 its tag and data schemas (below, "Schemas are hashed as Arrow schemas").
@@ -1013,6 +1020,7 @@ of its identity (GroupBy's `member_order`), never the input's column order.
 |--------|---------|---------|---------------|
 | `__` | System metadata | `__data_id`, `__pod_version` | `ColumnConfig(meta=True)` |
 | `_source_` | Source info provenance | `_source_age` | `ColumnConfig(source=True)` |
+| `_input_source_` | Source-info provenance of an input data column as stored by a function node | `_input_source_age` | `ColumnConfig(source=True)` |
 | `_tag::` | System tag | `_tag::source:abc123` | `ColumnConfig(system_tags=True)` |
 | `_context_key` | Data context | `_context_key` | `ColumnConfig(context=True)` |
 
@@ -1041,9 +1049,11 @@ are also provisional and will be designed alongside the side-effect log (ITL-947
 - Every layout marker started at `v1` for the first release, 0.4.0 (developer, November 18,
   2026, ITL-1259; 0.3.0 was withdrawn). The pipeline, side-effect log and operator cache
   layouts moved to `v2` before that release, with the three row ids (developer, November 25,
-  2026, ITL-1471; below, "Row ids"). A change to the common
-  bookkeeping columns of a table kind moves its layout version, so the table gets a new path.
-  Never add, rename or retype a stored column without it.
+  2026, ITL-1471; below, "Row ids"). Before the first release, changes to stored
+  columns may keep the layout marker (decision D33, November 29, 2026). Function pipeline
+  tables keep `pdb_v2` when their input-token columns become `_input_source_<column>`
+  (ITL-1524). Once released, a change to the common bookkeeping columns moves the
+  layout version, so the table gets a new path.
 - A plain function's result table is at
   `<function>/<output schema hash>/v<function major>/python.function.v1/rev1/rdb_v1`, three
   components with three owners (`docs/reference/data-function-types.md`):
@@ -1287,8 +1297,10 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
   metadata included); the first batch settles a token column's type only where the stream
   declares none for it. A token column may carry metadata on a list's item field,
   as its stream declares it.
-- The instance id reads a row's tokens through `DataProtocol.source_info_table()`: the typed
-  columns the row carries, every field nullable; a null token is a `large_string` null, for
+- The instance id and the pipeline table use the same `_input_source_<column>` fields from
+  `row_ids.input_source_info_table`. The helper takes the typed columns from
+  `DataProtocol.source_info_table()`. Result tables and streams use `_source_<column>`
+  (ITL-1524). Every field is nullable; a null token is a `large_string` null, for
   the id and for the stored column (developer decision of November 26, 2026). A stream's
   rows have a null token only in a `large_string` column (the token-shape rule); the
   rewrite of a null in a column declared otherwise matters only for a `Data` built by hand

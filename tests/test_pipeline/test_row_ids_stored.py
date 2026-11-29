@@ -182,7 +182,7 @@ def _instance_id_of_stored_row(row: pa.Table) -> ContentHash:
             )
         }
     )
-    for name in sorted(n for n in row.column_names if n.startswith("_source_")):
+    for name in sorted(n for n in row.column_names if n.startswith("_input_source_")):
         preimage = preimage.append_column(row.schema.field(name), row.column(name))
     return HASHER.hash_table(preimage)
 
@@ -223,12 +223,13 @@ def test_every_pipeline_row_gives_its_instance_and_record_id_again(
     assert "__pipeline_entry_id" not in stored.column_names
     assert "__pipeline_recomputation_index" not in stored.column_names
     assert "__pipeline_base_entry_id" not in stored.column_names
-    tokens = sorted(n for n in stored.column_names if n.startswith("_source_"))
+    tokens = sorted(n for n in stored.column_names if n.startswith("_input_source_"))
     assert (
         tokens
-        == {"inc": ["_source_w", "_source_x"], "add": ["_source_v", "_source_y"]}[
-            function
-        ]
+        == {
+            "inc": ["_input_source_w", "_input_source_x"],
+            "add": ["_input_source_v", "_input_source_y"],
+        }[function]
     )
     for row in _rows(stored):
         (instance,) = _values(row, "__pipeline_instance_id")
@@ -1083,12 +1084,12 @@ def test_a_stored_row_keeps_the_token_columns_its_instance_id_was_made_from(
     assert stored.num_rows == 3
     # The stored token columns have the stream's types, in every row.
     token_a, token_b = TOKEN_COLUMNS[tokens]
-    assert stored.schema.field("_source_a").type == token_a.type
-    assert stored.schema.field("_source_b").type == token_b.type
-    assert sorted(map(repr, _values(stored, "_source_a"))) == sorted(
+    assert stored.schema.field("_input_source_a").type == token_a.type
+    assert stored.schema.field("_input_source_b").type == token_b.type
+    assert sorted(map(repr, _values(stored, "_input_source_a"))) == sorted(
         map(repr, token_a.to_pylist())
     )
-    assert sorted(map(repr, _values(stored, "_source_b"))) == sorted(
+    assert sorted(map(repr, _values(stored, "_input_source_b"))) == sorted(
         map(repr, token_b.to_pylist())
     )
     given = {node.compute_instance_id(tag, data) for tag, data in rows}
@@ -1171,7 +1172,11 @@ def test_an_ordinary_rows_stored_token_columns_are_what_they_were(kind: str) -> 
     for tag, data in rows:
         as_stored_before = data.as_table(columns={"source": True})
         as_stored_before = as_stored_before.select(
-            [n for n in as_stored_before.column_names if n.startswith("_source_")]
+            [
+                n
+                for n in as_stored_before.column_names
+                if n.startswith(constants.SOURCE_PREFIX)
+            ]
         )
         now = data.source_info_table()
         assert now.num_columns >= 2
@@ -1187,8 +1192,12 @@ def test_an_ordinary_rows_stored_token_columns_are_what_they_were(kind: str) -> 
             }
         )
         for name in sorted(as_stored_before.column_names):
+            stored_name = constants.INPUT_SOURCE_PREFIX + name.removeprefix(
+                constants.SOURCE_PREFIX
+            )
             by_hand = by_hand.append_column(
-                as_stored_before.schema.field(name), as_stored_before.column(name)
+                as_stored_before.schema.field(name).with_name(stored_name),
+                as_stored_before.column(name),
             )
         assert row_ids.instance_id(HASHER, tag, data) == HASHER.hash_table(by_hand)
 
@@ -1201,7 +1210,7 @@ def test_rows_with_no_token_store_null_tokens_and_recompute_their_ids(
 
     A data column with no token has a null token, as the same row read from an
     Arrow table has (review of PR #583): the stored row has one ``large_string``
-    null ``_source_*`` column per data column, and its ids are recomputed from them.
+    null ``_input_source_*`` column per data column, and its ids are recomputed from them.
     """
     from orcapod.core.datagrams import Data, Tag
 
@@ -1222,8 +1231,8 @@ def test_rows_with_no_token_store_null_tokens_and_recompute_their_ids(
     database.flush()
     stored = _table(database, "combine_nested_lists", "pdb_v2")
     assert stored.num_rows == 3
-    tokens = [n for n in stored.column_names if n.startswith("_source_")]
-    assert tokens == ["_source_a", "_source_b"]
+    tokens = [n for n in stored.column_names if n.startswith("_input_source_")]
+    assert tokens == ["_input_source_a", "_input_source_b"]
     for name in tokens:
         assert stored.schema.field(name).type == pa.large_string()
         assert stored.column(name).null_count == 3
@@ -1233,8 +1242,11 @@ def test_rows_with_no_token_store_null_tokens_and_recompute_their_ids(
     for tag, data in rows:
         table = data.as_table()
         for name in tokens:
+            stream_name = constants.SOURCE_PREFIX + name.removeprefix(
+                constants.INPUT_SOURCE_PREFIX
+            )
             table = table.append_column(
-                pa.field(name, pa.large_string()), pa.nulls(1, pa.large_string())
+                pa.field(stream_name, pa.large_string()), pa.nulls(1, pa.large_string())
             )
         read_from_tables.add(
             row_ids.instance_id(HASHER, tag, Data(table)).to_prefixed_digest()

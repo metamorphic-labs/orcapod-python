@@ -60,13 +60,11 @@ class IdentityChainProtocol(Protocol):
         """
         ...
 
-    def _chain_content_hash(self) -> ContentHash:
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
         """Combine structure and sources.
 
         Raises:
             UnboundSourceError: If any contributing source slot is unbound.
-            ValueError: If a commutative group dropped content-equal inputs
-                (ITL-1590), such as a Join given the same stream twice.
         """
         ...
 
@@ -145,6 +143,10 @@ class PythonTypeHandlerProtocol(Protocol):
         a ``ContentHash`` short-circuits the process: the caller returns it as-is
         without re-hashing.  This is useful for handlers that compute content-based
         hashes from external data (e.g. file content, Arrow tables).
+
+        A handler used for a logical type's column exposes ``HASH_LABEL`` and
+        returns a ``ContentHash`` with that label. The column's ``value_hash``
+        declaration selects the algorithm.
 
         Args:
             obj:    The object to hash. Always matches the registered type.

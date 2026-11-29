@@ -30,6 +30,9 @@ import sys
 import warnings
 from typing import Any
 
+from orcapod.core import identity_chains
+from orcapod.core.row_ids import ENTRY_ID_COL
+
 RENAMED: dict[str, str] = {
     "semantic_v1": "renamedsemantic_v9",
     "arrow_v1": "renamedarrow_v9",
@@ -44,13 +47,15 @@ RENAMED: dict[str, str] = {
     "polars_series_v1": "renamedpolarsseries_v9",
     "directory_v1": "renameddirectory_v9",
     "torch_tensor_v1": "renamedtorchtensor_v9",
+    identity_chains.SOURCE_CHAIN_HASH_LABEL: "renamedsourcechain_v9",
+    identity_chains.CONTENT_HASH_LABEL: "renamedcontenthash_v9",
 }
 """Every label a test renames, with its stand-in. The file hash's ``sha256`` names the
 digest function and is not renamed."""
 
 _PREFIXED = re.compile(rb"^([a-z][a-z0-9_]*):")
 _IDENTIFIER_METADATA = re.compile(r";([a-f0-9]{2,})")
-_HASH_COLUMNS = ("__input_data_hash", "__node_content_hash")
+_HASH_COLUMNS = ("__input_data_hash", "__node_content_hash", ENTRY_ID_COL)
 
 
 def rename_labels() -> None:
@@ -63,9 +68,6 @@ def rename_labels() -> None:
     from orcapod.hashing import arrow_hashers, directory_hashers, pandas_value_hash
     from orcapod.hashing.semantic_hashing import builtin_handlers, polars_expr
 
-    context = get_default_context()
-    context.semantic_hasher._hasher_id = RENAMED["semantic_v1"]  # pyright: ignore[reportAttributeAccessIssue]
-    context.arrow_hasher._hasher_id = RENAMED["arrow_v1"]  # pyright: ignore[reportAttributeAccessIssue]
     if hasattr(arrow_hashers, "ARROW_ORDERED_HASH_LABEL"):
         arrow_hashers.ARROW_ORDERED_HASH_LABEL = RENAMED["arrow_ordered_v1"]  # pyright: ignore[reportConstantRedefinition]
     if hasattr(arrow_hashers, "ARROW_STRICT_HASH_LABEL"):
@@ -80,11 +82,20 @@ def rename_labels() -> None:
     builtin_handlers.PolarsDataFrameHandler.HASH_LABEL = RENAMED["polars_dataframe_v1"]
     builtin_handlers.PolarsSeriesHandler.HASH_LABEL = RENAMED["polars_series_v1"]
     directory_hashers.DIRECTORY_HASH_LABEL = RENAMED["directory_v1"]  # pyright: ignore[reportConstantRedefinition]
+    identity_chains.SOURCE_CHAIN_HASH_LABEL = RENAMED[
+        identity_chains.SOURCE_CHAIN_HASH_LABEL
+    ]  # pyright: ignore[reportConstantRedefinition]
+    identity_chains.CONTENT_HASH_LABEL = RENAMED[identity_chains.CONTENT_HASH_LABEL]  # pyright: ignore[reportConstantRedefinition]
+    builtin_handlers.DirectoryHandler.HASH_LABEL = RENAMED["directory_v1"]
     try:  # torch is optional: its label is renamed only where it is installed
         from orcapod.hashing.semantic_hashing.torch_handler import TorchTensorHandler
     except ImportError:
-        return
-    TorchTensorHandler.HASH_LABEL = RENAMED["torch_tensor_v1"]
+        pass
+    else:
+        TorchTensorHandler.HASH_LABEL = RENAMED["torch_tensor_v1"]
+    context = get_default_context()
+    context.semantic_hasher._hasher_id = RENAMED["semantic_v1"]  # pyright: ignore[reportAttributeAccessIssue]
+    context.arrow_hasher._hasher_id = RENAMED["arrow_v1"]  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def _tree_hashes(tree: Any, out: list[tuple[str, str]]) -> None:
@@ -236,6 +247,7 @@ def _rename_value_hash_declarations() -> None:
     """Rebuild declarations under renamed labels before the context registers them."""
     import pyarrow as pa
 
+    from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
     from orcapod.logical_types import directory_type
     from orcapod.logical_types.identifier import version_metadata
     from orcapod.logical_types.numpy_type import LogicalNumpyArray
@@ -263,7 +275,7 @@ def _rename_value_hash_declarations() -> None:
 
     # Directory's extension classes are built at import time, before registration.
     cls = directory_type.LogicalDirectory
-    metadata = version_metadata(1, RENAMED[directory_type.DIRECTORY_HASH_LABEL])
+    metadata = version_metadata(1, RENAMED[DIRECTORY_HASH_LABEL])
     cls._arrow_ext_class = make_arrow_extension_type(  # pyright: ignore[reportPrivateUsage]
         cls.logical_type_name, pa.large_string(), metadata, also_reads=(b"",)
     )

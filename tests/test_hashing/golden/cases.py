@@ -2350,6 +2350,85 @@ def pipeline_job() -> dict[str, Any]:
     return out
 
 
+def _data_tag_source() -> Any:
+    """A source with two data-tags, one plain tag and a composite record key."""
+    from orcapod.sources import DictSource
+
+    return DictSource(
+        data=[
+            {"trial": 2, "subject": "s2", "age": 4, "weight": 22.25},
+            {"trial": 1, "subject": "s1", "age": 3, "weight": 20.5},
+        ],
+        tag_columns=["trial", "subject", "age"],
+        tag_only_columns=["subject"],
+        record_id_columns=["subject", "trial"],
+        source_id="golden_data_tags",
+    )
+
+
+def _data_tag_summary(stream: Any) -> dict[str, Any]:
+    """Pin ordered keys and both halves of a data-tag stream's Arrow schema."""
+    from orcapod.utils.schema_utils import arrow_schema_identity
+
+    tag_keys, data_keys = stream.keys()
+    schema = stream.arrow_schema()
+    tag_hash, data_hash = arrow_schema_identity(
+        pa.schema([schema.field(name) for name in tag_keys]),
+        pa.schema([schema.field(name) for name in data_keys]),
+        _ctx(),
+    )
+    return {
+        **stream_summary(stream),
+        "tag_keys": list(tag_keys),
+        "data_keys": list(data_keys),
+        "tag_schema_hash": tag_hash.to_string(),
+        "data_schema_hash": data_hash.to_string(),
+    }
+
+
+@case("pipeline", "data_tag_stream")
+def pipeline_data_tag_stream() -> dict[str, Any]:
+    """Pin a stream's identity with plain tags alongside data-tags."""
+    return _data_tag_summary(_data_tag_source())
+
+
+@case("pipeline", "data_tag_job")
+def pipeline_data_tag_job() -> dict[str, Any]:
+    """Pin a function node's fall-through data-tags and their stored markers."""
+    from orcapod import PipelineJob
+    from orcapod.core.data_tags import TAG_KIND_METADATA_KEY
+    from orcapod.core.row_ids import INSTANCE_ID_COL
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.system_constants import PIPELINE_DB_SCHEMA_VERSION
+
+    db = InMemoryArrowDatabase()
+    job = PipelineJob(name="golden_data_tag_job", database=db)
+    with job:
+        golden_ratio.pod(_data_tag_source(), label="ratio")
+    job.run()
+
+    paths = sorted(db.list_sources())
+    (path,) = [path for path in paths if path[-1] == PIPELINE_DB_SCHEMA_VERSION]
+    records = db.get_all_records(path)
+    assert records is not None
+    return {
+        **_data_tag_summary(job.nodes["ratio"]),
+        "table_paths": ["/".join(path) for path in paths],
+        "stored_tag_markers": {
+            field.name: {
+                key.decode("ascii"): value.decode("ascii")
+                for key, value in (field.metadata or {}).items()
+                if key == TAG_KIND_METADATA_KEY
+            }
+            for field in records.schema
+            if TAG_KIND_METADATA_KEY in (field.metadata or {})
+        },
+        "stored_instance_ids": sorted(
+            _jsonable(value) for value in records[INSTANCE_ID_COL].to_pylist()
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Polars values (ITL-578) — semantic, schema and datagram entries
 # ---------------------------------------------------------------------------

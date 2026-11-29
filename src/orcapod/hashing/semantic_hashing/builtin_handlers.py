@@ -25,14 +25,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from typing_extensions import override
 
-from orcapod.hashing.directory_hashers import verified_directory_hash
+from orcapod.hashing.directory_hashers import (
+    DIRECTORY_HASH_LABEL,
+    verified_directory_hash,
+)
 from orcapod.hashing.file_hashers import verified_file_hash
-from orcapod.hashing.hash_utils import require_file_hash_algorithm
+from orcapod.hashing.hash_utils import SHA256_ALGORITHM, require_file_hash_algorithm
 from orcapod.hashing.pandas_value_hash import (
     PANDAS_DATAFRAME_HASH_LABEL,
     PANDAS_DATAFRAME_OPTIONS,
@@ -80,13 +83,8 @@ class UUIDHandler:
     A value handler describes its value as tagged data (ITL-1154, rule 2), so a UUID
     never shares a hash with its 16 bytes or with the text of its hex digits.
 
-    A UUID column is not hashed through this handler (``COLUMN_VALUE_HANDLER``): its
-    stored 16 bytes are its identity, so the Arrow hasher hashes the column as stored
-    (rule 3).
+    The logical UUID type declares stored for its columns.
     """
-
-    COLUMN_VALUE_HANDLER: ClassVar[bool] = False
-    """A column of ``orcapod.uuid`` is hashed as stored, never through this handler."""
 
     def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> Encoded:
         """Encode ``obj`` as its 32 lowercase hex digits under the tag ``uuid``.
@@ -373,6 +371,11 @@ class ArrowTableHandler:
     def __init__(self, arrow_hasher: "ArrowHasherProtocol | None" = None) -> None:
         self._arrow_hasher = arrow_hasher
 
+    def bind_arrow_hasher(self, arrow_hasher: ArrowHasherProtocol) -> None:
+        """Use the owning data context's Arrow hasher when none was supplied."""
+        if self._arrow_hasher is None:
+            self._arrow_hasher = arrow_hasher
+
     def _get_arrow_hasher(self) -> "ArrowHasherProtocol":
         if self._arrow_hasher is not None:
             return self._arrow_hasher
@@ -406,6 +409,11 @@ class OrcapodTableHandler:
 
     def __init__(self, arrow_hasher: "ArrowHasherProtocol | None" = None) -> None:
         self._arrow_hasher = arrow_hasher
+
+    def bind_arrow_hasher(self, arrow_hasher: ArrowHasherProtocol) -> None:
+        """Use the owning data context's Arrow hasher when none was supplied."""
+        if self._arrow_hasher is None:
+            self._arrow_hasher = arrow_hasher
 
     def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> ContentHash:
         from orcapod.hashing.orcapod_table import OrcapodTable
@@ -507,6 +515,8 @@ class FileHandler:
         file_hasher: File content hasher reporting the ``sha256`` algorithm.
     """
 
+    HASH_LABEL = SHA256_ALGORITHM
+
     def __init__(self, file_hasher: "FileContentHasherProtocol") -> None:
         require_file_hash_algorithm(file_hasher.hash_algorithm)
         self.file_hasher = file_hasher
@@ -536,6 +546,8 @@ class DirectoryHandler:
         directory_hasher: Directory tree hasher reporting the ``sha256`` algorithm
             and returning a ``directory_v1`` digest.
     """
+
+    HASH_LABEL: str = DIRECTORY_HASH_LABEL
 
     def __init__(self, directory_hasher: "DirectoryHasherProtocol") -> None:
         self.directory_hasher = directory_hasher

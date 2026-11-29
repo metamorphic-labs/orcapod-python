@@ -66,7 +66,7 @@ class SavedSideEffectNode:
             )
         self.descriptor: dict[str, Any] = descriptor
         self.label: str | None = descriptor.get("label")
-        self.content_hash: ContentHash = ContentHash.from_string(
+        self.graph_hash: ContentHash = ContentHash.from_string(
             descriptor["content_hash"]
         )
         self.pipeline_hash: ContentHash = ContentHash.from_string(
@@ -131,8 +131,8 @@ class LoadedSideEffectNode(SideEffectNode):
 
     @override
     def identity_structure(self) -> Any:
-        """The saved content hash."""
-        return self._saved.content_hash
+        """Return the equality preimage available from the saved graph."""
+        return self._saved.graph_hash
 
     @override
     def pipeline_identity_structure(self) -> Any:
@@ -140,9 +140,9 @@ class LoadedSideEffectNode(SideEffectNode):
         return self._saved.pipeline_hash
 
     @override
-    def content_hash(self, hasher: Any = None) -> ContentHash:
-        """The saved content hash."""
-        return self._saved.content_hash
+    def _object_hash(self) -> ContentHash:
+        """Key a restored graph object by its recorded graph identity."""
+        return self._saved.graph_hash
 
     @override
     def pipeline_hash(self, hasher: Any = None) -> ContentHash:
@@ -184,9 +184,7 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
     Args:
         descriptor: The node's entry in the saved file.
         input_stream: The restored job node upstream of it.
-        job_content_hash: The content hash the saved job's node had (the file's
-            ``run.node_job_content_hashes``), as a loaded function node takes it. A
-            file that does not record it leaves the descriptor's (blueprint) hash.
+        job_content_hash: The saved run hash, or ``None`` for an unbound branch.
 
     Raises:
         ValueError: As for ``SavedSideEffectNode``.
@@ -208,10 +206,10 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
             label=saved.label,
         )
         self._saved: SavedSideEffectNode = saved
-        self._content_hash: ContentHash = (
+        self._run_content_hash = (
             ContentHash.from_string(job_content_hash)
             if job_content_hash is not None
-            else saved.content_hash
+            else None
         )
         self._descriptor: dict[str, Any] = descriptor
         self._data_context = saved.data_context
@@ -225,8 +223,8 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
 
     @override
     def identity_structure(self) -> Any:
-        """The saved job's content hash."""
-        return self._content_hash
+        """Return an equality preimage that can be read from the saved graph."""
+        return self._saved.graph_hash
 
     @override
     def pipeline_identity_structure(self) -> Any:
@@ -235,8 +233,15 @@ class LoadedSideEffectJobNode(SideEffectJobNode):
 
     @override
     def content_hash(self, hasher: Any = None) -> ContentHash:
-        """The saved job's content hash (``job_content_hash``, else the descriptor's)."""
-        return self._content_hash
+        """Return the recorded run hash or compute it from the current inputs."""
+        if self._run_content_hash is not None:
+            return self._run_content_hash
+        return super().content_hash(hasher)
+
+    @override
+    def _object_hash(self) -> ContentHash:
+        """Key a restored graph object by its recorded graph identity."""
+        return self._saved.graph_hash
 
     @override
     def pipeline_hash(self, hasher: Any = None) -> ContentHash:
