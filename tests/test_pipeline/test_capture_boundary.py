@@ -1602,7 +1602,9 @@ def test_r39_automatic_step_shares_its_new_slot_name(
         else graph
     )
     run(job, mode)
-    assert job.nodes[step].as_table()["doubled"].to_pylist() == [6, 8]
+    assert job.nodes[step].as_table(columns={"sort_by_tags": True})[
+        "doubled"
+    ].to_pylist() == [6, 8]
 
 
 @pytest.mark.parametrize("outer_kind", [Pipeline, PipelineJob])
@@ -1719,15 +1721,17 @@ def test_bind_namespace_cross_product(entry: str, collision: str, mode: str) -> 
             assert job.database is not db
 
     run(job, mode)
-    assert job.after_inside.as_table()["plus"].to_pylist() == (
-        [7, 9] if distinct else [17, 19]
-    )
+    assert job.after_inside.as_table(columns={"sort_by_tags": True})[
+        "plus"
+    ].to_pylist() == ([7, 9] if distinct else [17, 19])
     if collision == "slot_step":
-        assert job.after_outside.as_table()["plus"].to_pylist() == [7, 9]
+        assert job.after_outside.as_table(columns={"sort_by_tags": True})[
+            "plus"
+        ].to_pylist() == [7, 9]
     else:
-        assert job.after_outside.as_table()["tripled"].to_pylist() == (
-            [33, 36] if distinct else [9, 12]
-        )
+        assert job.after_outside.as_table(columns={"sort_by_tags": True})[
+            "tripled"
+        ].to_pylist() == ([33, 36] if distinct else [9, 12])
 
 
 @pytest.mark.parametrize("entry", ["bind", "setter"])
@@ -1759,5 +1763,9 @@ def test_r67_rebind_checks_current_step_identity(entry: str, mode: str) -> None:
         "Capture the step inside the graph and reuse its output (ITL-1559).",
     )
     run(job, mode)
-    assert job.after_inside.as_table()["plus"].to_pylist() == [7, 9]
-    assert job.after_outside.as_table()["plus"].to_pylist() == [23, 25]
+    assert job.after_inside.as_table(columns={"sort_by_tags": True})[
+        "plus"
+    ].to_pylist() == [7, 9]
+    assert job.after_outside.as_table(columns={"sort_by_tags": True})[
+        "plus"
+    ].to_pylist() == [23, 25]
