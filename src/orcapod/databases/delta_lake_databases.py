@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
-from urllib.parse import unquote_plus
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 import polars as pl
 import pyarrow as pa
@@ -1923,28 +1923,21 @@ _CREDENTIAL_QUERY_KEYS = frozenset(
         "x-goog-signature",
     }
 )
-_URL_SCHEME = re.compile(r"^(?:https?:[/\\]*|[a-z][a-z0-9+.-]*://)", re.IGNORECASE)
 
 
-def _has_url_credentials(value: object, *, endpoint: bool = False) -> bool:
-    """Check only for password-bearing userinfo and known credential query keys."""
+def _has_url_credentials(value: object) -> bool:
+    """Detect non-empty URL credentials and refuse unparseable URLs with credential markers."""
     if not isinstance(value, str):
         return False
 
-    address, _, query = value.lstrip().partition("#")[0].partition("?")
-    scheme = _URL_SCHEME.match(address)
-    if scheme is None and not endpoint:
-        return False  # A local storage path can contain literal URL punctuation.
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        decoded = unquote_plus(value).lower()
+        return "@" in value or any(key in decoded for key in _CREDENTIAL_QUERY_KEYS)
 
-    if scheme is not None:
-        address = address[scheme.end() :]
-    elif address.startswith("//"):
-        address = address[2:]
-    authority = address.partition("/")[0].partition("\\")[0]
-    userinfo, at, _ = authority.rpartition("@")
-    return bool(at and ":" in userinfo) or any(
-        unquote_plus(field.partition("=")[0]).lower() in _CREDENTIAL_QUERY_KEYS
-        for field in query.split("&")
+    return bool(parsed.password) or any(
+        key.lower() in _CREDENTIAL_QUERY_KEYS for key, _ in parse_qsl(parsed.query)
     )
 
 
@@ -3741,9 +3734,7 @@ class DeltaTableDatabase:
                 key = name.lower()
                 if key in _CREDENTIAL_STORAGE_OPTION_KEYS:
                     continue
-                if key in _URL_STORAGE_OPTION_KEYS and _has_url_credentials(
-                    value, endpoint=True
-                ):
+                if key in _URL_STORAGE_OPTION_KEYS and _has_url_credentials(value):
                     raise ValueError(
                         f"Cannot save Delta storage option {name!r} with embedded "
                         "credentials. Supply credentials through the environment or "
