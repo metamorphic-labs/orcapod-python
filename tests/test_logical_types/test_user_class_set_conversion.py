@@ -275,6 +275,20 @@ class CustomEmptySource(DictSource):
         )
 
 
+class CustomRebuiltSource(DictSource):
+    SOURCE_KIND = "test_itl922_rebuilt"
+
+    @classmethod
+    def from_config(
+        cls, config: dict[str, Any], db_registry: Any = None
+    ) -> CustomRebuiltSource:
+        return cls(
+            [{"points": {Point(1)}}],
+            data_schema={"points": set[Point]},
+            source_id=config["source_name"],
+        )
+
+
 def test_declarations_inference_and_arrow_reads_skip_the_check() -> None:
     with guard_calls() as calls:
         pod = op.function_pod(output_keys="points")(points_sync)
@@ -391,3 +405,33 @@ def test_a_set_converter_is_checked_once_for_many_rows_and_reuses_its_cache() ->
         second = converter.python_dicts_to_arrow_table(rows, schema)
     assert len(calls) == 1
     assert first.equals(second)
+
+
+def test_custom_restore_that_builds_python_rows_is_a_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setitem(
+        SOURCE_REGISTRY, CustomRebuiltSource.SOURCE_KIND, CustomRebuiltSource
+    )
+    source = CustomRebuiltSource(
+        [], data_schema={"points": set[Point]}, source_id="legacy"
+    )
+    with guard_calls() as calls:
+        with pytest.raises(
+            NestedTypeNotStorableError, match=r"Column 'points'.*Use list\[Point\]"
+        ):
+            resolve_source_from_config(source.to_config())
+    assert len(calls) == 1
+
+    job = op.PipelineJob(name="legacy", database=InMemoryArrowDatabase())
+    with job:
+        op.operators.MapData({"points": "renamed"})(source, label="mapped")
+    path = tmp_path / "job.json"
+    job.save(path)
+
+    restored = op.PipelineJob.load(path, database=InMemoryArrowDatabase())
+    assert restored.unbound_sources == ["legacy"]
+    assert not restored.sources
+    assert restored.nodes["mapped"].output_schema()[1]["renamed"] == set[Point]
+    assert "Could not reconstruct source 'legacy'" in caplog.text
+    assert "NestedTypeNotStorableError" in caplog.text

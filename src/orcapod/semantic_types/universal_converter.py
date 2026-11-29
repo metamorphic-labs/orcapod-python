@@ -1282,10 +1282,14 @@ class UniversalTypeConverter:
             python_schema = infer_python_schema_from_pylist_data(python_dicts)
 
         # prepare a LUT of converters from Python to Arrow-compatible data type
-        converters = {
-            field_name: self.get_python_to_arrow_converter(python_type)
-            for field_name, python_type in python_schema.items()
-        }
+        converters = {}
+        for field_name, python_type in python_schema.items():
+            try:
+                converters[field_name] = self.get_python_to_arrow_converter(python_type)
+            except NestedTypeNotStorableError as exc:
+                raise with_context(
+                    f"Column {field_name!r} ({python_type})", exc
+                ) from exc
 
         converted_data = []
         for record in python_dicts:
