@@ -33,6 +33,7 @@ import polars as pl
 import pyarrow as pa
 
 from orcapod import contexts
+from orcapod.core.output_bindings import OutputBindings, capture_output_bindings
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.function_pod import (
     fall_through_tags,
@@ -279,7 +280,10 @@ def _with_datagram_id(data: Data, datagram_id: uuid.UUID) -> Data:
 
 
 def rows_as_output_stream(
-    rows: Sequence[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
+    rows: Sequence[tuple[TagProtocol, DataProtocol]],
+    node: StreamProtocol,
+    *,
+    bindings: OutputBindings | None = None,
 ) -> StreamProtocol:
     """Return ``rows`` as ``node``'s output stream: the rows, built when read.
 
@@ -290,13 +294,14 @@ def rows_as_output_stream(
     Args:
         rows: The node's output rows, in order.
         node: The node.
+        bindings: The bindings at production, when already captured.
 
     Returns:
         The node's output stream.
     """
     from orcapod.core.operators.static_output_pod import rows_on_read
 
-    return rows_on_read(rows, node)
+    return rows_on_read(rows, node, bindings=bindings)
 
 
 def _executor_supports_concurrent(
@@ -2596,7 +2601,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # ------------------------------------------------------------------
 
     def _output_stream(
-        self, rows: list[tuple[TagProtocol, DataProtocol]]
+        self, rows: list[tuple[TagProtocol, DataProtocol]], bindings: OutputBindings
     ) -> StreamProtocol:
         """The output stream of a run whose output rows are ``rows``.
 
@@ -2604,7 +2609,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         (``RowsOnRead``): the sync orchestrator builds it where a successor reads it,
         as ``main`` rebuilt the rows there, and a leaf's is never built (ITL-1347).
         """
-        return rows_as_output_stream(rows, self)
+        return rows_as_output_stream(rows, self, bindings=bindings)
 
     def execute_data(
         self,
@@ -2675,8 +2680,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         from orcapod.pipeline.observer import NoOpObserver
 
+        bindings = capture_output_bindings(self, input_stream)
         if load_only:
-            return self._output_stream(self._execute_load_only(input_stream, observer))
+            return self._output_stream(
+                self._execute_load_only(input_stream, observer), bindings
+            )
         if self._function_pod is None:
             raise self._cannot_compute_error()
 
@@ -2804,7 +2812,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.clear_cache()
             raise
 
-        return self._output_stream(output)
+        return self._output_stream(output, bindings)
 
     def _persistent_result_in_ephemeral_mode(
         self, data: DataProtocol

@@ -1407,12 +1407,14 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
+        from orcapod.core.output_bindings import capture_output_bindings
         from orcapod.core.operators.static_output_pod import (
             RowBuiltFormUnavailable,
             StaticOutputOperatorPod,
             rows_on_read,
         )
 
+        bindings = capture_output_bindings(self)
         node_label = self.label
         node_hash = graph_hash(self).to_string()
         if observer is not None:
@@ -1422,14 +1424,16 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         rows_table = self._rows_table()
         result: StreamProtocol
         if rows_table is None:
-            result = rows_on_read(self.iter_data(), self)
+            result = rows_on_read(self.iter_data(), self, bindings=bindings)
         else:
             table, keys = rows_table
             try:
-                result = StaticOutputOperatorPod._output_stream(table, keys, self)
+                result = StaticOutputOperatorPod._output_stream(
+                    table, keys, self, bindings=bindings
+                )
             except RowBuiltFormUnavailable:
                 # The rows decide (read once, here), built when read, as on main.
-                result = rows_on_read(self.iter_data(), self)
+                result = rows_on_read(self.iter_data(), self, bindings=bindings)
         if observer is not None:
             observer.on_node_end(node_label, node_hash)
         return result
@@ -1694,6 +1698,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             arrow_schemas=arrow_schemas,
         )
         self._bound_source: StreamProtocol | None = None
+        self._binding_generation = 0
         self._declared_form: _DeclaredForm | None = None
         self._binding_owner: weakref.ReferenceType[PipelineJob] | None = None
         if bound_source is not None:
@@ -1775,6 +1780,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         else:
             owner._replace_source_binding(self, value)  # pyright: ignore[reportPrivateUsage]  # the setter uses the job's binding transaction
 
+    @property
+    def binding_generation(self) -> int:
+        """In-memory revision of this slot's binding, independent of identity."""
+        return self._binding_generation
+
     def _set_binding_owner(self, owner: PipelineJob | None) -> None:
         """Route changes to a job while this is one of its active slots."""
         self._binding_owner = weakref.ref(owner) if owner is not None else None
@@ -1816,6 +1826,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         with self._identity_lock:
             self._invalidate_identity_chains()
             self._bound_source = value
+            self._binding_generation += 1
             self._declared_form = form
             self._invalidate_content_hash_cache()
             self._invalidate_pipeline_hash_cache()

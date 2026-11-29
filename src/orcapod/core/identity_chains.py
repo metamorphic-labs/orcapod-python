@@ -9,10 +9,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import groupby
-from threading import RLock
 from typing import TYPE_CHECKING, ClassVar, final
 from weakref import WeakValueDictionary
 
+from orcapod.core.output_bindings import identity_lock, require_current_outputs
 from orcapod.errors import UnboundSourceError
 from orcapod.protocols.hashing_protocols import IdentityChains
 from orcapod.types import ContentHash
@@ -129,6 +129,14 @@ class IdentityWalk:
         """Reuse the node's cached chains, recording dependencies through wrappers."""
         if not isinstance(element, IdentityChainsMixin):
             return element._identity_chains(self)  # pyright: ignore[reportPrivateUsage]  # Transparent stream wrapper.
+
+        if self._consumer is None:
+            from orcapod.core.streams.base import StreamBase
+
+            if isinstance(element, StreamBase):
+                require_current_outputs(element)
+            else:
+                require_current_outputs(*element._identity_inputs())
 
         self.depend_on(element)
         consumer = self._consumer
@@ -308,7 +316,7 @@ class IdentityChainsMixin(ABC):
 
     # A walk spans arbitrary slots and wrappers, including bindings between jobs.
     # Guard its reverse edges and memo publication with the same lock as binding.
-    _identity_lock: ClassVar[AbstractContextManager[object]] = RLock()
+    _identity_lock: ClassVar[AbstractContextManager[object]] = identity_lock
 
     # Defaults cover loaded stubs constructed without __init__.
     _identity_cache: dict[tuple[str, bool, bool], IdentityChains] | None = None

@@ -30,6 +30,7 @@ from orcapod.core.data_tags import (
     data_tag_names,
     stream_data_tags,
 )
+from orcapod.core.output_bindings import require_current_outputs
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -674,6 +675,7 @@ class _FunctionPodBase(TraceableBase):
             *streams: Input streams to handle.
         """
         # handle multiple input streams
+        require_current_outputs(*streams)
         if len(streams) == 0:
             raise ValueError("At least one input stream is required")
         elif len(streams) > 1:
@@ -1283,6 +1285,7 @@ class FunctionPodStream(StreamBase):
         return (self._input_stream,)
 
     def identity_structure(self) -> Any:
+        require_current_outputs(self._input_stream)
         return (
             self._function_pod,
             self._function_pod.argument_symmetry((self._input_stream,)),
@@ -1346,6 +1349,7 @@ class FunctionPodStream(StreamBase):
         may mix two states of its input. A stream reading this one then sees an unknown
         time and is stale as well, however far down the chain it is.
         """
+        require_current_outputs(self._input_stream)
         own_time = self._modified_time
         if own_time is None:
             return None
@@ -1434,6 +1438,7 @@ class FunctionPodStream(StreamBase):
         return self.iter_data()
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        require_current_outputs(self._input_stream)
         if self.is_stale:
             self.clear_cache()
         self._ensure_iterator()
@@ -1705,6 +1710,7 @@ class FunctionPodStream(StreamBase):
         columns: ColumnConfig | dict[str, Any] | None = None,
         all_info: bool = False,
     ) -> pa.Table:
+        require_current_outputs(self._input_stream)
         # A stale cache is cleared before any of it is used: the table and the content
         # hashes are then built from the same rows, and they are the current ones
         # (ITL-1045). ``iter_data`` clears a stale cache too, but only after the
@@ -1752,6 +1758,7 @@ class FunctionPodStream(StreamBase):
         tag order ("the rows it has", not the first ``n`` of the whole result in tag
         order). See ``StreamBase.head``.
         """
+        require_current_outputs(self._input_stream)
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         # Sorting needs every row held, not only the first n: read them all (in memory).

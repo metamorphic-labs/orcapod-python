@@ -41,6 +41,10 @@ from orcapod.core.data_tags import (
 from orcapod.channels import Channel, ChannelClosed, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
 from orcapod.core.identity_chains import require_builtin_operator_identity
+from orcapod.core.output_bindings import (
+    capture_output_bindings,
+    require_current_outputs,
+)
 from orcapod.core.operators.static_output_pod import (
     StaticOutputOperatorPod,
     produced_stream,
@@ -330,6 +334,7 @@ class OperatorNodeBase(StreamBase):
         )
 
     def pipeline_identity_structure(self) -> Any:
+        require_current_outputs(*self._identity_inputs())
         require_builtin_operator_identity(self._operator)
         return (self._operator, self._operator.argument_symmetry(self._input_streams))
 
@@ -1823,6 +1828,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # A loaded node runs only in a load-only run, with its rebuilt operator.
         if self._loaded and (not load_only or self._operator is None):
             raise self._cannot_compute_error()
+        bindings = capture_output_bindings(self, *input_streams)
         refuse_restricted_operator_cache(self, self._cache_mode, streams=input_streams)
 
         node_label = self.label
@@ -1845,9 +1851,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                         cached_output.keys()[0],
                         stream_data_tags(cached_output),
                         self,
+                        bindings=bindings,
                     )
                 else:
-                    output = rows_on_read([], self)
+                    output = rows_on_read([], self, bindings=bindings)
                 ctx_obs.on_node_end(node_label, node_hash)
                 return output
 
@@ -1881,7 +1888,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 self._cached_output_stream = StaticOutputOperatorPod._kept_output(
                     result_stream, rows
                 )
-                output = rows_on_read(rows, self)
+                output = rows_on_read(rows, self, bindings=bindings)
             else:
                 # An exact ``ArrowTableStream``'s ``keys()`` are the keys its rows are
                 # read with (``iter_data``), so they are the order of the result's
@@ -1904,7 +1911,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     # sync orchestrator built a successor's input after ``execute``
                     # returned).
                     output = StaticOutputOperatorPod._as_upstream_stream(
-                        kept_table, tag_keys, data_tags, self
+                        kept_table, tag_keys, data_tags, self, bindings=bindings
                     )
                 else:
                     self._cached_output_stream = (
@@ -1912,7 +1919,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     )
                     # Its zero-row form is derived where a successor reads it, as on
                     # main: the operator is not called again here (``RowsOnRead``).
-                    output = rows_on_read([], self)
+                    output = rows_on_read([], self, bindings=bindings)
 
             self._update_modified_time()
 
@@ -2420,8 +2427,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             await output.close()
             raise self._cannot_compute_error()
         try:
+            require_current_outputs(self)
             refuse_restricted_operator_cache(self, self._cache_mode)
-        except ValueError:
+        except (InputValidationError, ValueError):
             await output.close()
             raise
 
