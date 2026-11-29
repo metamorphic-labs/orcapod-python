@@ -209,7 +209,7 @@ def total_present(counts: list[int]) -> int:
 list_frame = pl_units.head(1).select(
     "unit", pl.concat_list("n_spikes", pl.lit(None, dtype=pl.Int64)).alias("counts")
 )
-for frame in (list_frame, pd.DataFrame(list_frame.to_dicts())):
+for frame in (list_frame, list_frame.to_pandas(use_pyarrow_extension_array=True)):
     source = DataFrameSource(frame, tag_columns=["unit"], tag_only_columns=True)
     print(source.output_schema()[1]["counts"] == list[int])
     print(total_present.pod(source).as_table()["total"].to_pylist() == pl_units["n_spikes"].head(1).to_list())

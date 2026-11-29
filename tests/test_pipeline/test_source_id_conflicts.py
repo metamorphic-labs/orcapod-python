@@ -6,6 +6,7 @@ import itertools
 import json
 from pathlib import Path
 
+import polars as pl
 import pyarrow as pa
 import pytest
 
@@ -119,9 +120,15 @@ def test_in_memory_sources_register_by_object(
                 tag_only_columns=tag_only,
                 source_id="shared",
             )
-        cls = DictSource if kind == "dict" else DataFrameSource
-        return cls(
-            data=table.to_pylist(),
+        if kind == "dict":
+            return DictSource(
+                data=table.to_pylist(),
+                tag_columns=arrangement.tag_order,
+                tag_only_columns=tag_only,
+                source_id="shared",
+            )
+        return DataFrameSource(
+            data=pl.from_arrow(table),
             tag_columns=arrangement.tag_order,
             tag_only_columns=tag_only,
             source_id="shared",
