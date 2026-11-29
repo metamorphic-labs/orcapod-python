@@ -477,9 +477,10 @@ A class a user defines is one of two kinds (developer, November 12, 2026, ITL-97
   only conversion, and Orcapod never calls it.
 - A declared class stores its own instances and subclasses (`UserClassLogicalType.accepts_instance`);
   only the declared class fields enter storage. Unrelated look-alike classes are refused.
-- For 0.4.0, refuse `set[T]` of a struct-stored user class when building its Python-to-Arrow
-  value converter (developer decision D47, ITL-922). Inspect the element storage
-  from the converter's normal type resolution, including deferred types.
+- For 0.4.0, refuse `set[T]` of a struct-stored user class when building its native
+  Python-to-Arrow value converter (developer decision D47, ITL-922). Inspect the element
+  storage from the converter's normal type resolution, including deferred types.
+  A logical type selected for the whole set owns its storage.
   Declarations and Arrow reads use their existing paths.
   Direct writers to `list[T]`. ITL-1691 tracks canonical ordering.
 - The identity record (`logical_types/user_class_identity.py`) is `{kind, name, fields}`

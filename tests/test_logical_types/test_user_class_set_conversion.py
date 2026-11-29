@@ -78,6 +78,59 @@ class PlainPoint:
     x: int
 
 
+@typing.final
+class PackedPoints(BaseLogicalType):
+    """A registered encoding for the complete set of points."""
+
+    logical_type_name = "test.itl922.packed_points"
+    python_type = set[PlainPoint]
+    _storage = pa.large_list(pa.int64())
+    _metadata = version_metadata(1, "stored")
+    _extension = make_arrow_extension_type(logical_type_name, _storage, _metadata)
+
+    @override
+    def get_arrow_extension_type(self) -> pa.ExtensionType:
+        return cast("Callable[[], pa.ExtensionType]", self._extension)()
+
+    def get_polars_extension_type(self) -> pl.BaseExtension:
+        factory = cast(
+            "Callable[[], pl.BaseExtension]",
+            make_polars_extension_type(
+                self.logical_type_name, self._storage, self._metadata.decode()
+            ),
+        )
+        return factory()
+
+    def python_to_storage(
+        self, value: set[PlainPoint], converter: TypeConverterProtocol | None = None
+    ) -> list[int]:
+        return sorted(point.x for point in value)
+
+    def storage_to_python(
+        self, storage_value: list[int], converter: TypeConverterProtocol | None = None
+    ) -> set[PlainPoint]:
+        return {PlainPoint(x) for x in storage_value}
+
+
+def test_registered_whole_set_encoder_round_trips() -> None:
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(PackedPoints())
+    arrow_schema = converter.python_schema_to_arrow_schema({"points": set[PlainPoint]})
+    rows = [{"points": {PlainPoint(2), PlainPoint(1)}}]
+
+    table = converter.python_dicts_to_arrow_table(rows, arrow_schema=arrow_schema)
+    database = InMemoryArrowDatabase()
+    database.add_record(("points",), b"row", table, flush=True)
+    records = database.get_all_records(("points",))
+    assert records is not None
+    saved = records.select(["points"])
+
+    assert saved.to_pylist() == [{"points": [1, 2]}]
+    assert converter.arrow_table_to_python_dicts(saved) == rows
+    assert converter.get_logical_type(PlainPoint) is None
+
+
 class LegacyPoll:
     """Write an Arrow declaration and restore the equivalent legacy Python one."""
 
@@ -336,6 +389,7 @@ def test_dict_source_refuses_each_struct_stored_class_kind(value: Any) -> None:
 @pytest.mark.parametrize(
     ("element", "values"),
     [
+        (Point, {Point(1)}),
         (Point | None, {Point(1), None}),
         (Optional[Point], {Point(1)}),
         (NamedPoint, {Point(1)}),
@@ -346,22 +400,27 @@ def test_dict_source_refuses_each_struct_stored_class_kind(value: Any) -> None:
         (Annotated[NamedPointAlias | None, _METADATA], {Point(1)}),
     ],
 )
-@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    ("nested", "warm"), [(False, False), (False, True), (True, True)]
+)
 def test_converter_refuses_wrapped_user_class_set_elements(
-    element: Any, values: Any, nested: bool
+    element: Any, values: Any, nested: bool, warm: bool
 ) -> None:
     annotation = list[set[element]] if nested else set[element]
     value = [values] if nested else values
-    converter = create_registry().get_context().type_converter
-    assert isinstance(converter, UniversalTypeConverter)
     # Provide the compatible Arrow schema so every wrapper reaches the builder,
     # including annotations the Python schema registration does not accept.
     plain = list[set[Point]] if nested else set[Point]
     declared = Schema({"points": plain})
-    converter.ensure_types_registered_for_schemas(declared)
-    arrow_schema = converter.python_schema_to_arrow_schema(declared)
+    schema_converter = create_registry().get_context().type_converter
+    schema_converter.ensure_types_registered_for_schemas(declared)
+    arrow_schema = schema_converter.python_schema_to_arrow_schema(declared)
+    converter = (
+        schema_converter if warm else create_registry().get_context().type_converter
+    )
+    origin = typing.get_origin(element)
     with guard_calls() as calls:
-        if nested and typing.get_origin(element) not in (typing.Union, UnionType):
+        if nested and element is not Point and origin not in (typing.Union, UnionType):
             # The outer list derives its storage type before building the child
             # converter, so this path still reports the existing schema error.
             with pytest.raises(ValueError, match="Unsupported"):

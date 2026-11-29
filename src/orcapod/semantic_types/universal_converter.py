@@ -1948,19 +1948,22 @@ class UniversalTypeConverter:
     def _check_set_write(
         self, python_type: DataType, logical_type: LogicalTypeProtocol | None
     ) -> None:
-        """Resolve the set's existing storage path and check its element."""
+        """Check the element storage when the converter uses a native set."""
         from orcapod.logical_types.list_logical_type_factory import ListLogicalType
 
         set_type = None
         resolution_error = None
-        if isinstance(logical_type, ListLogicalType):
-            set_type = logical_type.get_arrow_extension_type()
-        elif logical_type is None:
+        if logical_type is None:
             # This is the type resolution the fallback converter already performs.
             try:
                 set_type = self.python_type_to_arrow_type(python_type)
             except ValueError as exc:
                 resolution_error = exc
+        elif type(logical_type) is ListLogicalType:
+            set_type = logical_type.get_arrow_extension_type()
+        else:
+            # A logical type selected for the whole set owns its storage.
+            return
 
         element = _unwrapped_set_element(python_type)
         if element is not None and self._is_set_of_struct_user_class(element, set_type):
