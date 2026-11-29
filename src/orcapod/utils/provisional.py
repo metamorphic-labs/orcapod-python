@@ -1,9 +1,10 @@
 """Warnings for provisional features and tracking of provisional identities (ITL-1266).
 
 A feature whose identity is not frozen with the current data context can be a
-provisional operator (``core/operators/provisional.py``) or a provisional source
-(``core/sources/provisional.py``). Its hashes may change in a later release, so the golden
-values that depend on it are kept outside the frozen golden files.
+provisional operator (``core/operators/provisional.py``), a provisional source
+(``core/sources/provisional.py``) or a provisional pod (``core/provisional_pods.py``). Its hashes
+may change in a later release, so the golden values that depend on it are kept outside
+the frozen golden files.
 Each such feature calls ``note_provisional_use`` with its name whenever it is used,
 before its once-per-process warning; ``recording_provisional_uses`` collects those names
 for a block of code. The golden hash tool runs each golden case inside one, so a case that
@@ -65,7 +66,7 @@ def provisional_class_name(cls: type) -> str | None:
     """The provisional class ``cls`` is, or derives from.
 
     Args:
-        cls: A class that may set ``PROVISIONAL = True`` (an operator or a source).
+        cls: A class that may set ``PROVISIONAL = True`` (an operator, source or pod).
 
     Returns:
         The name of the nearest class in ``cls``'s method resolution order that sets

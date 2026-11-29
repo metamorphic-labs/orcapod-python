@@ -24,7 +24,7 @@ wanted on purpose starts a new data context version. It never edits a released v
     entries that move, each explained. 0.4.0 freezes `v1`. See
     [Withdrawing a release](#withdrawing-a-release).
 
-!!! note "Provisional operators, sources and library value types are outside the freeze"
+!!! note "Provisional features are outside the freeze"
     A provisional operator (`orcapod.operators.PROVISIONAL_OPERATORS`; ITL-1266, ITL-1279)
     has an identity that no release freezes yet, and so have a provisional source
     (`orcapod.sources.PROVISIONAL_SOURCES`: `DerivedSource` in both forms, plain from
@@ -41,6 +41,26 @@ wanted on purpose starts a new data context version. It never edits a released v
 !!! warning "Provisional"
     The [`tags_as_data` argument](../concepts/sources.md#provisional-sources) may
     change or be removed in a later version.
+
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade. Constructing the pod or loading a saved job or blueprint that
+    contains it issues one shared `ProvisionalHashWarning` per process. Golden cases
+    that use either route declare `provisional=("SideEffectPod",)`.
+
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
+    Building the pod or loading a saved job or blueprint that contains it issues one
+    shared `ProvisionalHashWarning` per process. Golden cases declare
+    `provisional=("FunctionPod with a context argument",)`.
+
+    Ordinary function pods retain their 0.4.0 freeze.
 
 ## The pieces at a glance
 
@@ -158,12 +178,12 @@ tests/test_hashing/golden/data/
 ### Provisional files
 
 `tests/test_hashing/golden/data/v1/provisional/<group>.json` holds the values of the cases
-that depend on a provisional operator (ITL-1266, ITL-1279), a provisional source (ITL-1331) or
-a provisional library value type (ITL-1324), one file per group and no counter: such a file is never frozen, and the generator
-rewrites it in place.
+that depend on a provisional operator (ITL-1266, ITL-1279), source (ITL-1331), pod (ITL-555),
+or library value type (ITL-1324). There is one file per group and no counter. The generator
+rewrites these files in place.
 
-- **Which entries.** A case declares the provisional features it depends on, operators and
-  sources by class name and library value types by extension name:
+- **Which entries.** A case declares the provisional features it depends on. It uses the
+  class name for an operator, source or pod and the extension name for a library value type:
   `@case("pipeline", "group_by", provisional=("GroupBy",))`,
   `@case("schema", "derived_source_tags_as_data", provisional=("DerivedSource",))`,
   `@case("datagram", "ndarray", provisional=("orcapod.numpy.ndarray",))`. The generator runs
@@ -176,8 +196,9 @@ rewrites it in place.
   `static_process`), and when a stream it produced is hashed, read or previewed (`head`); a
   source when it is built and when its source id, content or pipeline hash or identity
   structure is read (a `DerivedSource` also when its rows are read or previewed, and when a
-  saved one is loaded, also over a job node it cannot rebuild); a library value type when it
-  is resolved. So an operator or source built before the case, at module level, is still
+  saved one is loaded, also over a job node it cannot rebuild); a pod when it is built,
+  applied or its identity structure is read; a library value type when it is resolved.
+  So an operator or source built before the case, at module level, is still
   recorded when the case reads its identity or applies it, and a step built in the case
   downstream of it reaches it while its own hash is computed.
 - **What the guard sees, and the convention that makes it enough.** The guard sees a
