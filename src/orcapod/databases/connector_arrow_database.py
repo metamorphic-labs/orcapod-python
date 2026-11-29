@@ -397,11 +397,15 @@ class ConnectorArrowDatabase:
             return self._sql_store.existing_store_ids(
                 name, column, input_ids, schema=schema
             )
-        query = f"SELECT * FROM {sql_table_identifier(name, schema)}"
-        conflicts: set[bytes] = set()
+        query = (
+            f"SELECT {sql_table_identifier(column)} FROM "
+            f"{sql_table_identifier(name, schema)}"
+        )
         for batch in self._connector.iter_batches(query):
-            conflicts.update(input_ids.intersection(batch[column].to_pylist()))
-        return conflicts
+            conflicts = input_ids.intersection(batch[column].to_pylist())
+            if conflicts:
+                return conflicts
+        return set()
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
@@ -717,7 +721,12 @@ class ConnectorArrowDatabase:
                     table_name, full_path, schema=None
                 )
             if committed_table is not None:
-                conflicts = self._stored_conflicts(committed_table, input_ids)
+                try:
+                    conflicts = self._stored_conflicts(committed_table, input_ids)
+                except OrcapodDatabaseError:
+                    raise
+                except Exception as exc:
+                    raise OrcapodDatabaseReadError(table_name, full_path) from exc
                 if conflicts:
                     raise ValueError(
                         f"Records with IDs {conflicts} already exist in the stored "

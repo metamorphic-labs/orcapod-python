@@ -3321,6 +3321,14 @@ class DeltaTableDatabase:
             # too. An add with no stored id costs no reload.
             self._delta_table_cache.pop(record_key, None)
             existing_in_delta = input_ids.intersection(self._stored_ids(record_path))
+            if (
+                existing_in_delta
+                and pa.types.is_nested(ids.type)
+                and isinstance(
+                    table.schema.field(self.RECORD_ID_COLUMN).type, pa.BaseExtensionType
+                )
+            ):
+                self._require_compatible_stored_extension_id(record_path, ids.type)
         all_existing = existing_in_pending.union(existing_in_delta)
         # Pipeline receipts use bytes IDs; the duplicate index also holds other keys.
         durable = cast("set[bytes]", existing_in_delta)
@@ -3360,6 +3368,26 @@ class DeltaTableDatabase:
 
         logger.debug(f"Skipped {len(all_existing)} duplicate records")
         return filtered, durable
+
+    def _require_compatible_stored_extension_id(
+        self, record_path: tuple[str, ...], incoming_type: pa.DataType
+    ) -> None:
+        """Check storage types before a matching nested extension ID is dropped."""
+        delta_table = self._get_delta_table(record_path)
+        assert delta_table is not None  # The duplicate scan just loaded this table.
+        column = self.RECORD_ID_COLUMN
+        stored_type = _stored_arrow_schema(delta_table).field(column).type
+        # Delta can normalize an extension's storage when writing it, for example
+        # changing timestamps to microseconds. Compare in that same layout.
+        written = _as_delta_writer_stores(pa.schema([pa.field(column, incoming_type)]))
+        if _types_conflict(
+            _comparable_storage_type(stored_type),
+            _comparable_storage_type(written.field(column).type),
+        ):
+            raise InputValidationError(
+                f"Record ID storage type {incoming_type} differs from the "
+                f"stored table's record ID storage type {stored_type}."
+            )
 
     def _require_matching_nested_id_type(
         self, record_path: tuple[str, ...], incoming_type: pa.DataType

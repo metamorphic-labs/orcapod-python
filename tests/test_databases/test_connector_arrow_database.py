@@ -516,6 +516,29 @@ class TestAddRecordsRoundTrip:
 # ===========================================================================
 
 
+def test_strict_append_reads_only_ids_until_first_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use a projected query and stop streaming when the add must be refused."""
+    connector = MockDBConnector()
+    db = ConnectorArrowDatabase(connector)
+    path = ("records",)
+    db.add_record(path, b"first", pa.table({"payload": ["stored"]}), flush=True)
+
+    batches_read = []
+
+    def iter_batches(query: str) -> Iterator[pa.RecordBatch]:
+        assert query == 'SELECT "__record_id" FROM "records"'
+        for record_id in (b"first", b"second"):
+            batches_read.append(record_id)
+            yield pa.record_batch({"__record_id": [record_id]})
+
+    monkeypatch.setattr(connector, "iter_batches", iter_batches)
+    with pytest.raises(ValueError, match="already exist.*stored"):
+        db.add_record(path, b"first", pa.table({"payload": ["replacement"]}))
+    assert batches_read == [b"first"]
+
+
 class TestDuplicateHandling:
     PATH = ("dup", "v1")
 

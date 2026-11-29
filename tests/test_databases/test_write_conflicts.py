@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from sqlite3 import IntegrityError
+from sqlite3 import SQLITE_DENY, SQLITE_OK, SQLITE_READ, DatabaseError, IntegrityError
 from typing import Any, Literal, cast
 
 import pyarrow as pa
@@ -18,7 +18,7 @@ from orcapod.databases import (
     InMemoryArrowDatabase,
     SQLiteConnector,
 )
-from orcapod.errors import InputValidationError
+from orcapod.errors import InputValidationError, OrcapodDatabaseReadError
 from tests.test_databases.test_connector_arrow_database import MockDBConnector
 
 PATH = ("records",)
@@ -713,6 +713,70 @@ def test_delta_refuses_changed_nested_id_type_against_stored(
     stored = reopened.get_all_records(PATH, record_id_column="id")
     assert stored is not None
     assert stored.sort_by("v")["v"].to_pylist() == [1, 3]
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_delta_does_not_skip_a_different_nested_extension_id(
+    tmp_path: Path, reopen: bool
+) -> None:
+    """Timestamp ticks and integer IDs with the same encoding denote different keys."""
+    timestamp = _CompositeKeyType(pa.struct([("x", pa.timestamp("us", "UTC"))]))
+    milliseconds = _CompositeKeyType(pa.struct([("x", pa.timestamp("ms", "UTC"))]))
+    integer = _CompositeKeyType(pa.struct([("x", pa.int64())]))
+
+    def row(extension: _CompositeKeyType, tick: int, label: str) -> pa.Table:
+        storage = pa.array([{"x": tick}], type=extension.storage_type)
+        return pa.table(
+            {"id": pa.ExtensionArray.from_storage(extension, storage), "v": [label]}
+        )
+
+    pa.register_extension_type(cast(Any, timestamp))
+    try:
+        writer = DeltaTableDatabase(tmp_path)
+        writer.add_records(PATH, row(timestamp, 1000, "first"), flush=True)
+        db = DeltaTableDatabase(tmp_path) if reopen else writer
+        with pytest.raises(InputValidationError, match="Record ID storage type"):
+            db.add_records(
+                PATH, row(integer, 1_000_000, "different"), skip_duplicates=True
+            )
+        db.add_records(PATH, row(milliseconds, 1, "repeat"), skip_duplicates=True)
+        db.flush()
+        stored = DeltaTableDatabase(tmp_path).get_all_records(PATH)
+        assert stored is not None
+        assert stored["v"].to_pylist() == ["first"]
+    finally:
+        pa.unregister_extension_type(timestamp.extension_name)
+
+
+def test_sqlite_strict_add_reports_a_stored_id_read_error() -> None:
+    """A failed lookup reports the backend read error before queueing the row."""
+    with SQLiteConnector(":memory:") as sqlite:
+        db = ConnectorArrowDatabase(sqlite)
+        db.add_record(PATH, b"x", pa.table({"v": [1]}), flush=True)
+        conn = sqlite._require_open()  # pyright: ignore[reportPrivateUsage]
+
+        def authorize(
+            action: int,
+            _table: str | None,
+            column: str | None,
+            _database: str | None,
+            _trigger: str | None,
+        ) -> int:
+            if action == SQLITE_READ and column == "__record_id":
+                return SQLITE_DENY
+            return SQLITE_OK
+
+        conn.set_authorizer(authorize)
+        try:
+            with pytest.raises(OrcapodDatabaseReadError) as info:
+                db.add_record(PATH, b"y", pa.table({"v": [2]}))
+        finally:
+            conn.set_authorizer(None)
+        assert info.value.record_path == PATH
+        assert isinstance(info.value.__cause__, DatabaseError)
+        db.flush()
+        stored = db.get_all_records(PATH)
+        assert stored is not None and stored["v"].to_pylist() == [1]
 
 
 @pytest.mark.parametrize("committed", [False, True])
