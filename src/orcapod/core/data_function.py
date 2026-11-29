@@ -1154,7 +1154,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
     def _resolve_output_table_converter(
         self, converter: TypeConverterProtocol
     ) -> _OutputTableConverter:
-        """Use eager set validation when the standard writer owns the storage policy."""
+        """Use eager set validation when the standard writer owns storage."""
         writer = converter.python_dicts_to_arrow_table
         if (
             isinstance(converter, UniversalTypeConverter)

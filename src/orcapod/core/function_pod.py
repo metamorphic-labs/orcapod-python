@@ -1208,7 +1208,6 @@ def _token_rows(rows: "Sequence[pa.Table]") -> pa.Table:
             tables.append(row)
             continue
         columns = dict(zip(row.column_names, row.columns, strict=True))
-        # A tokenless table can have zero rows, but still represents one output.
         tables.append(
             pa.Table.from_arrays(
                 [

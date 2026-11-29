@@ -43,6 +43,16 @@ def _ordinal_column(keys: list[Any]) -> pa.Array[Any]:
     return pa.array([ranks.get(key) for key in keys], type=pa.int64())
 
 
+def _flatten_list(array: "_ListArray") -> pa.Array[Any]:
+    """Flatten valid list slots, including fixed-size lists with null children."""
+    if isinstance(array, pa.FixedSizeListArray) and pa.types.is_null(
+        array.type.value_type
+    ):
+        # Arrow's flatten kernel can abort on null slots with a null child type.
+        return pa.nulls((len(array) - array.null_count) * array.type.list_size)
+    return array.flatten()
+
+
 def _list_sort_column(
     array: pa.ListArray[Any]
     | pa.LargeListArray[Any]
@@ -51,7 +61,7 @@ def _list_sort_column(
     | pa.LargeListViewArray[Any],
 ) -> pa.Array[Any]:
     """Use one lexicographic key per stored list, comparing only its own children."""
-    children = _sort_columns(array.flatten())
+    children = _sort_columns(_flatten_list(array))
     # Polars ranks lists of native scalar keys. Use Arrow dense ranks for
     # child types whose representation Polars cannot rank inside a list.
     children = [
@@ -456,7 +466,7 @@ def _list_keys(
             collect(children[start - first : end - first])
             for start, end in pairwise(offsets)
         ]
-    children = child_keys(cast("_ListArray", array).flatten())
+    children = child_keys(_flatten_list(cast("_ListArray", array)))
     offset = 0
     rows: list[Any] = []
     for length in pc.list_value_length(array).to_pylist():

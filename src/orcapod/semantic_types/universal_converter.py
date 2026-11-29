@@ -138,30 +138,34 @@ def _override_plan_type(declared: pa.DataType, target: pa.DataType) -> pa.DataTy
     return target
 
 
-def _set_storage_builder_value(value: pa.Scalar[Any] | None) -> Any:
-    """Retain typed temporal ticks when the Arrow builder must rebuild a set."""
+def _override_builder_value(value: pa.Scalar[Any] | None) -> Any:
+    """Expose coerced values to the Arrow builder without losing temporal bits."""
     if value is None or not value.is_valid:
         return None
-    if isinstance(value, (pa.Time64Scalar, pa.TimestampScalar, pa.DurationScalar)):
+    if isinstance(
+        value,
+        (
+            pa.Date32Scalar,
+            pa.Date64Scalar,
+            pa.Time64Scalar,
+            pa.TimestampScalar,
+            pa.DurationScalar,
+        ),
+    ):
         return value.value
     if isinstance(value, pa.StructScalar):
-        return {
-            name: _set_storage_builder_value(child) for name, child in value.items()
-        }
+        return {name: _override_builder_value(child) for name, child in value.items()}
     if isinstance(value, pa.ListScalar):
         children = value.values
         assert children is not None
         if isinstance(value, pa.MapScalar):
             return [
-                (
-                    _set_storage_builder_value(entry[0]),
-                    _set_storage_builder_value(entry[1]),
-                )
+                (_override_builder_value(entry[0]), _override_builder_value(entry[1]))
                 for entry in children
             ]
-        return [_set_storage_builder_value(child) for child in children]
+        return [_override_builder_value(child) for child in children]
     if isinstance(value, (pa.DictionaryScalar, pa.ExtensionScalar, pa.UnionScalar)):
-        return _set_storage_builder_value(value.value)
+        return _override_builder_value(value.value)
     return value.as_py()
 
 
@@ -1782,13 +1786,15 @@ class UniversalTypeConverter:
             field_type = field.type
             if override_type is not None:
                 try:
-                    storage = storage.cast(override_type)
+                    projected = storage.cast(override_type)
+                    projected.validate()
                 except pa.ArrowException:
-                    # Some builders accept shapes Arrow has no cast kernel for.
-                    storage = pa.array(
-                        [_set_storage_builder_value(value) for value in storage],
+                    # Arrow's builder also handles projections the cast cannot produce.
+                    projected = pa.array(
+                        [_override_builder_value(value) for value in storage],
                         type=override_type,
                     )
+                storage = projected
             encoded_columns[index] = (
                 pa.ExtensionArray.from_storage(field_type, storage)
                 if isinstance(field_type, pa.ExtensionType)

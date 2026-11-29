@@ -20,15 +20,11 @@ Small sets with flat exact keys compare the coerced Arrow values without
 constructing a sort table. Direct structural-dictionary reads pass Python
 storage values to each logical decoder.
 Function iteration checks the coerced storage keys for NaNs and duplicates
-without sorting the row, including when a list or class wraps the set. Both
-function iteration and table assembly compare Arrow map storage as entry lists.
+without sorting the row, including when a list or class wraps the set.
 Function table assembly carries the typed source-info columns directly from
-the rows so it can encode and order the payload once per column. Rows without
-tokens stay aligned with rows that carry them. A custom table writer still
-validates function output through the supplied writer.
+the rows so it can encode and order the payload once per column.
 An explicit Arrow schema override compares its retained fields in the user
-class's declared order after coercing them to their target Arrow types. Nested list-view and map overrides retain stored temporal
-precision when the Arrow builder rebuilds the projection.
+class's declared order after coercing them to their target Arrow types.
 Columns omitted by an Arrow schema override are skipped during checked-set
 writes, including when the override has no fields.
 Explicit native writes reuse converters by Python type, even when Arrow

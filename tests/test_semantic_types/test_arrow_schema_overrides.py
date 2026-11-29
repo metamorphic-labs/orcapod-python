@@ -126,6 +126,77 @@ def test_precomputed_native_empty_override_uses_default_schema() -> None:
     assert table.to_pylist() == [{"n": 7}]
 
 
+@pytest.mark.parametrize("precomputed", [False, True])
+@pytest.mark.parametrize(
+    "outer,inner,first,second",
+    [
+        pytest.param(
+            pa.large_list,
+            pa.map_(pa.string(), pa.list_(pa.null(), 2)),
+            [("b", [None, None]), ("a", None)],
+            [("b", [None, None]), ("a", None)],
+            id="map-fixed-size-list-of-null",
+        ),
+        pytest.param(
+            pa.large_list,
+            pa.list_(pa.null()),
+            [None, None],
+            [None, None],
+            id="list-of-null",
+        ),
+        pytest.param(
+            pa.list_view,
+            pa.list_view(pa.list_(pa.null(), 2)),
+            [[None, None], None],
+            [[None, None], None],
+            id="list-view-fixed-size-list-of-null",
+        ),
+        pytest.param(
+            pa.list_view,
+            pa.list_view(pa.date32()),
+            [9_999_999],
+            [10_000_000],
+            id="raw-date32",
+        ),
+        pytest.param(
+            pa.list_view,
+            pa.list_view(pa.date64()),
+            [9_999_999 * 86_400_000],
+            [10_000_000 * 86_400_000],
+            id="raw-date64",
+        ),
+    ],
+)
+def test_reordered_set_override_matches_arrow_builder(
+    precomputed: bool,
+    outer: Callable[[pa.DataType], pa.DataType],
+    inner: pa.DataType,
+    first: Any,
+    second: Any,
+) -> None:
+    """Both public writers retain the valid storage built by main."""
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    python_schema = {"data": set[OverrideValue]}
+    converter.ensure_types_registered_for_schemas(Schema(python_schema))
+    target = pa.schema(
+        [("data", outer(pa.struct([("value", inner), ("order", pa.int16())])))]
+    )
+    rows = [{"data": {OverrideValue(11, first), OverrideValue(12, second)}}]
+    expected = pa.Table.from_pylist(
+        [{"data": [{"order": 11, "value": first}, {"order": 12, "value": second}]}],
+        schema=target,
+    )
+    if precomputed:
+        table = SemanticSchemaConverter(
+            converter, python_schema
+        ).python_dicts_to_arrow_table(rows, target)
+    else:
+        table = converter.python_dicts_to_arrow_table(rows, python_schema, target)
+    table.validate(full=True)
+    assert table.equals(expected, check_metadata=True)
+
+
 @dataclass(frozen=True)
 class Reading:
     """The time component can survive an explicit timestamp override."""
