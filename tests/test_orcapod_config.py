@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import UserDict
 from dataclasses import make_dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -190,7 +191,6 @@ class TestOrcapodConfigFromDict:
 
     def test_source_path_appears_in_warning(self, caplog):
         import logging
-        from pathlib import Path
 
         from orcapod.config import OrcapodConfig
 
@@ -200,7 +200,9 @@ class TestOrcapodConfigFromDict:
             )
         assert "/some/config.toml" in caplog.text
 
-    def test_removed_datetime_section_warns_and_uses_defaults(self, caplog):
+    def test_removed_datetime_section_warns_and_uses_defaults(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
 
         cfg = OrcapodConfig.from_dict({"datetime": {"timezone_policy": "coerce_utc"}})
@@ -229,7 +231,9 @@ class TestOrcapodConfigFromDict:
 
 
 class TestLoadConfig:
-    def test_removed_datetime_section_warns_and_uses_defaults(self, tmp_path, caplog):
+    def test_removed_datetime_section_warns_and_uses_defaults(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from orcapod.config import DEFAULT_CONFIG, load_config
 
         project_cfg = tmp_path / "orcapod_config.toml"
