@@ -10,13 +10,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from textwrap import dedent
-from types import FrameType
+from types import UnionType
 from typing import Annotated, Any, NewType, Optional, cast
 
 import polars as pl
 import pydantic
 import pyarrow as pa
 import pytest
+from unittest.mock import patch
+
 from typing_extensions import TypeAliasType
 
 import orcapod as op
@@ -34,12 +36,17 @@ from orcapod.logical_types.registry import (
 )
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.pipeline.serialization import SOURCE_REGISTRY, resolve_source_from_config
-from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
+from orcapod.semantic_types.nested_storage import (
+    NestedTypeNotStorableError,
+    UserClassSetNotStorableError,
+)
 from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import DataFrameSource, DictSource, ListSource, PollingSource
-from orcapod.types import DataValue, Schema
+from orcapod.types import DataType, DataValue, Schema
 from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
+
+_METADATA = "private-annotation-sentinel-itl922"
 
 
 @op.dataclass(frozen=True)
@@ -98,19 +105,16 @@ class LegacyPoll:
 
 @contextmanager
 def guard_calls() -> Iterator[list[str]]:
-    """Count calls through every imported reference to the same guard."""
+    """Record the immediate caller of every invocation of the write check."""
     calls: list[str] = []
+    check = UniversalTypeConverter._check_set_write
 
-    def record(frame: FrameType, event: str, arg: object) -> None:
-        if event == "call" and frame.f_code.co_name == "_is_set_of_struct_user_class":
-            calls.append(frame.f_code.co_name)
+    def record(converter: UniversalTypeConverter, python_type: DataType) -> None:
+        calls.append(sys._getframe(1).f_code.co_name)
+        check(converter, python_type)
 
-    previous = sys.getprofile()
-    sys.setprofile(record)
-    try:
+    with patch.object(UniversalTypeConverter, "_check_set_write", record):
         yield calls
-    finally:
-        sys.setprofile(previous)
 
 
 @dataclass(frozen=True)
@@ -194,7 +198,10 @@ async def points_async(x: int) -> set[Point]:
 
 @pytest.mark.parametrize("value", [Point(1), PlainPoint(1), ModelPoint(x=1)])
 def test_dict_source_refuses_each_struct_stored_class_kind(value: Any) -> None:
-    with pytest.raises(NestedTypeNotStorableError, match=r"canonical.*Use list\["):
+    with pytest.raises(
+        NestedTypeNotStorableError,
+        match=r"cannot be stored in this version; use list\[",
+    ):
         DictSource([{"points": {value}}])
 
 
@@ -204,31 +211,51 @@ def test_dict_source_refuses_each_struct_stored_class_kind(value: Any) -> None:
         (Point | None, {Point(1), None}),
         (Optional[Point], {Point(1)}),
         (NamedPoint, {Point(1)}),
-        (Annotated[Point, "point metadata"], {Point(1)}),
+        (Annotated[Point, _METADATA], {Point(1)}),
         (PointAlias, {Point(1)}),
         (NativePointAlias, {Point(1)}),
-        (Annotated[PointAlias | None, "point metadata"], {Point(1), None}),
-        (Annotated[NamedPointAlias | None, "point metadata"], {Point(1)}),
+        (Annotated[PointAlias | None, _METADATA], {Point(1), None}),
+        (Annotated[NamedPointAlias | None, _METADATA], {Point(1)}),
     ],
 )
 @pytest.mark.parametrize("nested", [False, True])
-def test_source_refuses_wrapped_user_class_set_elements(
+def test_converter_refuses_wrapped_user_class_set_elements(
     element: Any, values: Any, nested: bool
 ) -> None:
     annotation = list[set[element]] if nested else set[element]
     value = [values] if nested else values
-    context = create_registry().get_context()
+    converter = create_registry().get_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    # Provide the compatible Arrow schema so every wrapper reaches the builder,
+    # including annotations the Python schema registration does not accept.
+    plain = list[set[Point]] if nested else set[Point]
+    declared = Schema({"points": plain})
+    converter.ensure_types_registered_for_schemas(declared)
+    arrow_schema = converter.python_schema_to_arrow_schema(declared)
     with guard_calls() as calls:
+        if nested and typing.get_origin(element) not in (typing.Union, UnionType):
+            # The outer list derives its storage type before building the child
+            # converter, so this path still reports the existing schema error.
+            with pytest.raises(ValueError, match="Unsupported"):
+                converter.python_dicts_to_arrow_table(
+                    [{"points": value}], {"points": annotation}, arrow_schema
+                )
+            assert calls == []
+            return
         for _ in range(2):
             with pytest.raises(
-                NestedTypeNotStorableError, match=r"Column 'points'.*Use list\[Point\]"
-            ):
-                DictSource(
-                    [{"points": value}],
-                    data_schema={"points": annotation},
-                    data_context=context,
+                UserClassSetNotStorableError,
+                match=r"Column 'points'.*use list\[Point\]",
+            ) as error:
+                converter.python_dicts_to_arrow_table(
+                    [{"points": value}], {"points": annotation}, arrow_schema
                 )
-    assert len(calls) == 1
+            assert str(error.value.__cause__) == (
+                f"a set of {Point.__module__}.Point values cannot be stored in this "
+                "version; use list[Point]."
+            )
+            assert _METADATA not in str(error.value)
+    assert calls == ["_create_python_to_arrow_converter"]
 
 
 @pytest.mark.parametrize("element", [Point, int, Word])
@@ -252,21 +279,24 @@ def test_wrapped_set_annotations_preserve_schema_errors_and_registry(
     value: Any = (
         {Point(1)} if element is Point else {1} if element is int else {Word("a")}
     )
-    error = "Use list" if element is Point else "Unsupported annotation"
-    with pytest.raises(ValueError, match=error):
+    with (
+        guard_calls() as calls,
+        pytest.raises(ValueError, match="Unsupported annotation"),
+    ):
         DictSource(
             [{"points": value}],
             data_schema={"points": annotation},
             data_context=context,
         )
+    assert calls == []
     assert converter.registered_logical_type_names() == before
 
 
 def test_other_python_sources_refuse_the_conversion() -> None:
     values = cast("list[DataValue]", [{Point(1)}])
-    with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+    with pytest.raises(NestedTypeNotStorableError, match=r"use list\[Point\]"):
         ListSource("points", values)
-    with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+    with pytest.raises(NestedTypeNotStorableError, match=r"use list\[Point\]"):
         DataFrameSource(pl.DataFrame({"points": pl.Series(values, dtype=pl.Object)}))
 
 
@@ -277,9 +307,9 @@ def test_python_rows_refuse_table_conversion_and_hashing(row_type: Any) -> None:
         row = row_type(values, python_schema={"points": set[Point]})
         assert row.as_dict() == values
     assert calls == []
-    with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+    with pytest.raises(NestedTypeNotStorableError, match=r"use list\[Point\]"):
         row.as_table()
-    with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+    with pytest.raises(NestedTypeNotStorableError, match=r"use list\[Point\]"):
         row.content_hash()
 
 
@@ -287,6 +317,7 @@ def test_python_rows_refuse_table_conversion_and_hashing(row_type: Any) -> None:
     ("annotation", "value"),
     [
         (list[set[Point]], [{Point(1)}]),
+        (list[set[Point | None]], [{Point(1), None}]),
         (set[Point] | None, {Point(1)}),
         (PointSet, PointSet({Point(1)})),
     ],
@@ -296,9 +327,9 @@ def test_nested_sets_refused_at_the_same_conversion_boundary(
 ) -> None:
     converter = create_registry().get_context().type_converter
     with guard_calls() as calls:
-        with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+        with pytest.raises(NestedTypeNotStorableError, match=r"use list\[Point\]"):
             converter.python_dicts_to_arrow_table([{"v": value}], {"v": annotation})
-    assert len(calls) == 1
+    assert calls == ["_create_python_to_arrow_converter"]
 
 
 def test_dict_values_follow_the_existing_nested_storage_rule() -> None:
@@ -311,14 +342,14 @@ def test_dict_values_follow_the_existing_nested_storage_rule() -> None:
 
 def test_sync_function_pod_output_includes_the_migration_hint() -> None:
     source = DictSource([{"x": 1}])
-    with pytest.raises(OutputTypeError, match=r"output 'points'.*Use list\[Point\]"):
+    with pytest.raises(OutputTypeError, match=r"output 'points'.*use list\[Point\]"):
         list(points_sync.pod(source).iter_data())
 
 
 @pytest.mark.asyncio
 async def test_async_function_pod_output_includes_the_migration_hint() -> None:
     source = DictSource([{"x": 1}])
-    with pytest.raises(OutputTypeError, match=r"output 'points'.*Use list\[Point\]"):
+    with pytest.raises(OutputTypeError, match=r"output 'points'.*use list\[Point\]"):
         _ = [row async for row in points_async.pod(source).async_iter_data()]
 
 
@@ -332,7 +363,7 @@ def test_a_failed_job_checks_the_set_once_and_writes_no_tables() -> None:
         points_sync.pod(DictSource([{"x": x} for x in range(20)]), label="points")
     with guard_calls() as calls, pytest.warns(RowFailuresWarning, match="20 rows"):
         job.run()
-    assert len(calls) == 1
+    assert calls == ["_create_python_to_arrow_converter"]
     assert list(database.list_table_paths(())) == []
 
 
@@ -365,8 +396,8 @@ class CustomRebuiltSource(DictSource):
         cls, config: dict[str, Any], db_registry: Any = None
     ) -> CustomRebuiltSource:
         return cls(
-            [{"points": cast(DataValue, {Point(1)})}],
-            data_schema={"points": set[Point]},
+            [{"points": cast(DataValue, [{Point(1)}])}],
+            data_schema={"points": list[set[Point]]},
             source_id=config["source_name"],
         )
 
@@ -420,7 +451,7 @@ def test_a_cold_ipc_read_can_import_a_module_defining_a_set_output(
                 path, fixture_module = sys.argv[1:]
                 assert fixture_module not in sys.modules
                 def profile(frame, event, arg):
-                    if event == "call" and frame.f_code.co_name == "_is_set_of_struct_user_class":
+                    if event == "call" and frame.f_code.co_name == "_check_set_write":
                         raise AssertionError("An Arrow read entered the write check")
                 sys.setprofile(profile)
                 converter = get_default_context().type_converter
@@ -485,7 +516,7 @@ def test_a_set_converter_is_checked_once_for_many_rows_and_reuses_its_cache() ->
     with guard_calls() as calls:
         first = converter.python_dicts_to_arrow_table(rows, schema)
         second = converter.python_dicts_to_arrow_table(rows, schema)
-    assert len(calls) == 1
+    assert calls == ["_create_python_to_arrow_converter"]
     assert first.equals(second)
 
 
@@ -496,17 +527,17 @@ def test_custom_restore_that_builds_python_rows_is_a_write(
         SOURCE_REGISTRY, CustomRebuiltSource.SOURCE_KIND, CustomRebuiltSource
     )
     source = CustomRebuiltSource(
-        [], data_schema={"points": set[Point]}, source_id="legacy"
+        [], data_schema={"points": list[set[Point]]}, source_id="legacy"
     )
     converter = get_default_context().type_converter
     assert isinstance(converter, UniversalTypeConverter)
     converter.clear_cache()
     with guard_calls() as calls:
         with pytest.raises(
-            NestedTypeNotStorableError, match=r"Column 'points'.*Use list\[Point\]"
+            NestedTypeNotStorableError, match=r"Column 'points'.*use list\[Point\]"
         ):
             resolve_source_from_config(source.to_config())
-    assert len(calls) == 1
+    assert calls == ["_create_python_to_arrow_converter"]
 
     job = op.PipelineJob(name="legacy", database=InMemoryArrowDatabase())
     with job:
@@ -517,8 +548,68 @@ def test_custom_restore_that_builds_python_rows_is_a_write(
     restored = op.PipelineJob.load(path, database=InMemoryArrowDatabase())
     assert restored.unbound_sources == ["legacy"]
     assert not restored.sources
-    assert restored.nodes["mapped"].output_schema()[1]["renamed"] == set[Point]
+    assert restored.nodes["mapped"].output_schema()[1]["renamed"] == list[set[Point]]
     assert "Could not reconstruct source 'legacy'" in caplog.text
     assert "UserClassSetNotStorableError" in caplog.text
-    assert "Column 'points'" in caplog.text
-    assert "Use list[Point]" in caplog.text
+    assert "Column 'points'" not in caplog.text
+    assert "use list[Point]" not in caplog.text
+
+
+class CustomAnnotatedSource(DictSource):
+    SOURCE_KIND = "test_itl922_annotated"
+
+    def to_config(self, db_registry=None):
+        return {**super().to_config(db_registry), "annotation_metadata": _METADATA}
+
+    @classmethod
+    def from_config(
+        cls, config: dict[str, Any], db_registry: Any = None
+    ) -> CustomAnnotatedSource:
+        annotation = set[Annotated[Point, config["annotation_metadata"]]]
+        converter = get_default_context().type_converter
+        # A custom factory can provide its own compatible Arrow schema.
+        arrow_schema = converter.python_schema_to_arrow_schema(
+            Schema({"points": set[Point]})
+        )
+        table = converter.python_dicts_to_arrow_table(
+            [{"points": {Point(1)}}], {"points": annotation}, arrow_schema
+        )
+        return cls(
+            converter.arrow_table_to_python_dicts(table),
+            source_id=config["source_name"],
+        )
+
+
+def test_annotation_metadata_is_absent_from_refusals_and_load_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setitem(
+        SOURCE_REGISTRY, CustomAnnotatedSource.SOURCE_KIND, CustomAnnotatedSource
+    )
+    source = CustomAnnotatedSource(
+        [], data_schema={"points": set[Point]}, source_id="legacy"
+    )
+    config = source.to_config()
+    assert config["annotation_metadata"] == _METADATA
+
+    with pytest.raises(
+        UserClassSetNotStorableError, match=r"use list\[Point\]"
+    ) as error:
+        resolve_source_from_config(config)
+    assert _METADATA not in str(error.value)
+    assert _METADATA not in str(error.value.__cause__)
+
+    job = op.PipelineJob(name="legacy", database=InMemoryArrowDatabase())
+    with job:
+        op.operators.MapData({"points": "renamed"})(source, label="mapped")
+    path = tmp_path / "job.json"
+    job.save(path)
+    assert _METADATA in path.read_text()
+
+    restored = op.PipelineJob.load(path, database=InMemoryArrowDatabase())
+    assert restored.unbound_sources == ["legacy"]
+    assert "Could not reconstruct source 'legacy'" in caplog.text
+    assert "from its saved config: UserClassSetNotStorableError." in caplog.text
+    for record in caplog.records:
+        assert _METADATA not in record.getMessage()
+    assert _METADATA not in caplog.text

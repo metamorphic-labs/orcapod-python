@@ -27,17 +27,6 @@ class NestedTypeNotStorableError(ValueError):
 class UserClassSetNotStorableError(NestedTypeNotStorableError):
     """A set of struct-stored user classes has no canonical storage order (ITL-922)."""
 
-    reason = (
-        "A set of user-class values cannot be stored in this version because "
-        "its element order would not be canonical"
-    )
-
-    def __init__(self, hint: str, *, context: str | None = None) -> None:
-        """Keep the migration hint available to callers that wrap this error."""
-        self.hint = hint
-        prefix = f"{context}: " if context else ""
-        super().__init__(f"{prefix}{self.reason}. {hint}.")
-
 
 def require_storable_in_struct_field(arrow_type: pa.DataType) -> None:
     """Refuse a logical type or native container as a dict key or value or a tuple field.

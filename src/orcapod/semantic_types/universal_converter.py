@@ -54,6 +54,7 @@ from orcapod.semantic_types.nested_storage import (
 from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
 from orcapod.types import DataType, Schema, SchemaLike
 from orcapod.utils import arrow_utils
+from orcapod.utils.deferred_types import qualified_name
 
 if TYPE_CHECKING:
     from orcapod.logical_types.registry import LogicalTypeRegistry
@@ -208,16 +209,6 @@ def _unwrapped_set_element(annotation: DataType) -> type | None:
     return element
 
 
-def _nested_set_annotations(annotation: DataType) -> Iterable[DataType]:
-    """Find set converters a failed write schema may have prevented us building."""
-    origin = get_origin(annotation)
-    if origin is set:
-        yield annotation
-    elif origin in (list, tuple) or _is_optional_type(annotation):
-        for arg in get_args(annotation):
-            yield from _nested_set_annotations(arg)
-
-
 def storable_instant(value: object, timezone_policy: str) -> datetime:
     """Return ``value`` as a ``datetime`` column holds it, or refuse it (ITL-1268).
 
@@ -317,7 +308,7 @@ class UniversalTypeConverter:
         self._typeddict_to_struct_signature: dict[DataType, pa.StructType] = {}
         self._created_type_names: set[str] = set()
 
-        # A string records the migration hint of a refused write converter.
+        # A string records the message of a refused write converter.
         self._python_to_arrow_converters: dict[DataType, Callable | str] = {}
         self._arrow_to_python_converters: dict[pa.DataType, Callable] = {}
 
@@ -1334,7 +1325,7 @@ class UniversalTypeConverter:
                 converters[field_name] = self.get_python_to_arrow_converter(python_type)
             except UserClassSetNotStorableError as exc:
                 raise UserClassSetNotStorableError(
-                    exc.hint, context=f"Column {field_name!r} ({python_type})"
+                    f"Column {field_name!r}: {exc}"
                 ) from exc
 
         converted_data = []
@@ -1347,6 +1338,10 @@ class UniversalTypeConverter:
                     except CanonicalOrderError as exc:
                         # The ordering rule cannot say which column it was in.
                         raise CanonicalOrderError(
+                            f"Column {field_name!r}: {exc}"
+                        ) from exc
+                    except UserClassSetNotStorableError as exc:
+                        raise UserClassSetNotStorableError(
                             f"Column {field_name!r}: {exc}"
                         ) from exc
                     except UnsupportedValueError as exc:
@@ -1436,15 +1431,8 @@ class UniversalTypeConverter:
             # ensure_types_registered_for_schemas is idempotent and thread-safe; it is
             # a no-op for primitives and already-registered types.
             assert python_schema is not None, "Python schema should not be None here"
-            try:
-                self.ensure_types_registered_for_schemas(cast(Schema, python_schema))
-                arrow_schema = self.python_schema_to_arrow_schema(python_schema)
-            except (NestedNoneNotRestorableError, NestedTypeNotStorableError):
-                raise
-            except ValueError:
-                if python_dicts:
-                    self._diagnose_set_write(python_schema)
-                raise
+            self.ensure_types_registered_for_schemas(python_schema)
+            arrow_schema = self.python_schema_to_arrow_schema(python_schema)
 
         if python_schema is None:
             assert arrow_schema is not None, (
@@ -1509,7 +1497,7 @@ class UniversalTypeConverter:
             try:
                 converter = self._create_python_to_arrow_converter(python_type)
             except UserClassSetNotStorableError as exc:
-                self._python_to_arrow_converters[python_type] = exc.hint
+                self._python_to_arrow_converters[python_type] = str(exc)
                 raise
             self._python_to_arrow_converters[python_type] = converter
         if isinstance(converter, str):
@@ -1911,7 +1899,7 @@ class UniversalTypeConverter:
         self._created_type_names.add(base_name)
         return base_name
 
-    def _is_set_of_struct_user_class(self, python_type: DataType) -> bool:
+    def _is_set_of_struct_user_class(self, element: type) -> bool:
         """Check how a set's element would be stored without registering any types."""
         from orcapod.logical_types.dataclass_logical_type_factory import (
             DataclassLogicalTypeFactory,
@@ -1923,11 +1911,9 @@ class UniversalTypeConverter:
             StructuralLogicalTypeFactory,
         )
         from orcapod.logical_types.user_class_identity import class_kind
-        from orcapod.utils.deferred_types import qualified_name
 
         registry = self._logical_type_registry
-        element = _unwrapped_set_element(python_type)
-        if registry is None or element is None or class_kind(element) is None:
+        if registry is None or class_kind(element) is None:
             return False
 
         logical_type = registry._by_python_type.get(element)
@@ -1949,27 +1935,13 @@ class UniversalTypeConverter:
         )
 
     def _check_set_write(self, python_type: DataType) -> None:
-        """Check a set converter once and cache the diagnostic if it is refused."""
-        cached = self._python_to_arrow_converters.get(python_type)
-        if isinstance(cached, str):
-            raise UserClassSetNotStorableError(cached)
-        if cached is None and self._is_set_of_struct_user_class(python_type):
-            element = _unwrapped_set_element(python_type)
-            assert element is not None
-            hint = f"Use list[{element.__qualname__}]"
-            self._python_to_arrow_converters[python_type] = hint
-            raise UserClassSetNotStorableError(hint)
-
-    def _diagnose_set_write(self, python_schema: SchemaLike) -> None:
-        """Recover the write diagnostic if schema derivation failed first."""
-        for name, annotation in python_schema.items():
-            for set_type in _nested_set_annotations(annotation):
-                try:
-                    self._check_set_write(set_type)
-                except UserClassSetNotStorableError as exc:
-                    raise UserClassSetNotStorableError(
-                        exc.hint, context=f"Column {name!r} ({annotation})"
-                    ) from exc
+        """Refuse a set whose elements are user classes stored as structs."""
+        element = _unwrapped_set_element(python_type)
+        if element is not None and self._is_set_of_struct_user_class(element):
+            raise UserClassSetNotStorableError(
+                f"a set of {qualified_name(element)} values cannot be stored in this "
+                f"version; use list[{element.__name__}]."
+            )
 
     def _create_python_to_arrow_converter(
         self, python_type: DataType

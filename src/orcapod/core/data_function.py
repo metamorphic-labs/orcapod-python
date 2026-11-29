@@ -1179,13 +1179,10 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                     _ = converter.python_dicts_to_arrow_table(
                         [{key: value}], python_schema={key: output_schema[key]}
                     )
-                except (
-                    UnstorableDatetimeError,
-                    UserClassSetNotStorableError,
-                ) as failure:
+                except UnstorableDatetimeError as failure:
                     # The datetime rule says what is wrong and how to convert,
                     # without the value (ITL-1268); its own message names the value,
-                    # so it is not chained. A refused set also has a specific remedy.
+                    # so it is not chained.
                     raise OutputTypeError(
                         self.canonical_function_name,
                         key,
@@ -1194,13 +1191,15 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                         failure.reason,
                         failure.hint,
                     ) from None
-                except Exception:
+                except Exception as failure:
                     raise OutputTypeError(
                         self.canonical_function_name,
                         key,
                         output_schema[key],
                         value,
-                        type(exc).__name__,
+                        str(failure).removesuffix(".")
+                        if isinstance(failure, UserClassSetNotStorableError)
+                        else type(exc).__name__,
                     ) from None
             raise
 

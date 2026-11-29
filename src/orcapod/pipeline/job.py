@@ -64,7 +64,6 @@ from orcapod.pipeline.source_consistency import (
     require_live_source_bindings,
 )
 from orcapod.protocols import core_protocols as cp
-from orcapod.semantic_types.nested_storage import UserClassSetNotStorableError
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.types import NodeConfig
 from orcapod.utils.database_errors import (
@@ -2346,11 +2345,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             elif isinstance(failure, Warning):
                 raise failure
             elif failure is not None:
-                diagnostic = type(failure).__name__
-                # This library-generated refusal describes the column and remedy.
-                # Other exception text may expose source configuration (ITL-1391).
-                if isinstance(failure, UserClassSetNotStorableError):
-                    diagnostic = f"{diagnostic}: {str(failure).removesuffix('.')}"
                 logger.warning(
                     "Could not reconstruct source %r (%s) from its saved config: %s. "
                     "Stored function-node results are still readable from the database. "
@@ -2358,7 +2352,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     "job.bind(sources={%r: <source>}).",
                     spec_name,
                     saved_source_kind(src_config),
-                    diagnostic,
+                    # Its type, never its text (ITL-1391).
+                    type(failure).__name__,
                     spec_name,
                     spec_name,
                 )
