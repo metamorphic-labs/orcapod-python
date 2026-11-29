@@ -8,6 +8,7 @@ The capture registry retains argument occurrences independently of that hash.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from weakref import ReferenceType
 
 from orcapod.contexts import resolve_context
 from orcapod.core.base import ContentIdentifiableBase, PipelineElementBase
@@ -33,7 +34,9 @@ if TYPE_CHECKING:
     from orcapod.types import ContentHash
 
 
-CaptureStreamKeys = tuple["StreamProtocol", "ContentHash", "ContentHash"]
+CaptureStreamKeys = tuple[
+    "StreamProtocol | ReferenceType[StreamProtocol]", "ContentHash", "ContentHash"
+]
 
 
 class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both hash bases use cooperative super().__init__.
@@ -170,8 +173,10 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         while pending:
             stream, expanded = pending.pop()
             stream_id = id(stream)
-            if stream_id in streams:
-                continue
+            if (previous := streams.get(stream_id)) is not None:
+                owner = previous[0]
+                if (owner() if isinstance(owner, ReferenceType) else owner) is stream:
+                    continue
             if expanded is None:
                 pod = stream.producer
                 if pod is not None and (inputs := stream.upstreams):

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+from weakref import ReferenceType, ref
 
 from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.nodes.function_node import FunctionNodeBase
@@ -413,7 +414,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_one_restriction(stream for _, stream in uses)
 
         if remember_streams:
-            self._capture_stream_keys.update(capture_streams.maps[0])
+            self._remember_capture_stream_keys(capture_streams.maps[0])
         return key, input_keys
 
     def _capture_key_memo(self) -> ChainMap[int, CaptureStreamKeys]:
@@ -424,6 +425,31 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             self._capture_key_generation = generation
         # Stage new entries until validation succeeds.
         return ChainMap({}, self._capture_stream_keys)
+
+    def _remember_capture_stream_keys(self, keys: dict[int, CaptureStreamKeys]) -> None:
+        """Memoize keys without holding on to streams that coalesced at capture."""
+        owner = ref(self)
+        for identity, (stream, legacy, key) in keys.items():
+            if isinstance(stream, ReferenceType):
+                continue
+
+            def discard(
+                dead: ReferenceType[StreamProtocol], *, identity: int = identity
+            ) -> None:
+                graph = owner()
+                if graph is not None:
+                    memo = graph._capture_stream_keys
+                    if (current := memo.get(identity)) is not None and current[
+                        0
+                    ] is dead:
+                        del memo[identity]
+
+            try:
+                stream_ref = ref(stream, discard)
+            except TypeError:
+                # A third-party stream can implement the protocol without weak refs.
+                continue
+            self._capture_stream_keys[identity] = (stream_ref, legacy, key)
 
     def _refuse_shared_legacy_identity(
         self, key: str, invocation: PodInvocation
@@ -927,7 +953,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             instance._hash_graph.add_node(key)
             for input_key in input_keys:
                 instance._hash_graph.add_edge(input_key, key)
-        instance._capture_stream_keys.update(capture_streams.maps[0])
+        instance._remember_capture_stream_keys(capture_streams.maps[0])
         # Also add source hashes as isolated nodes (no incoming edges)
         for h in graph.source_streams:
             if h not in instance._hash_graph:
