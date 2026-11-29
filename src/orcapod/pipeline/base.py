@@ -1232,9 +1232,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if len(nodes) > 1:
                 automatic = [node for node in nodes if not node.has_assigned_label]
                 candidates = automatic if len(nodes) - len(automatic) == 1 else nodes
-                candidates = sorted(
-                    candidates, key=lambda node: _legacy_key(node) or graph_key(node)
-                )
+                if len(nodes) - len(automatic) <= 1 and all(
+                    not isinstance(node, SourceNodeBase) for node in nodes
+                ):
+                    candidates = sorted(candidates, key=graph_key)
+                else:
+                    candidates = sorted(
+                        candidates,
+                        key=lambda node: _legacy_key(node) or graph_key(node),
+                    )
                 i = 1
                 for node in candidates:
                     key = f"{label}_{i}"

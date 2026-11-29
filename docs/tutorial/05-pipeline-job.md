@@ -139,14 +139,14 @@ with the nodes it reads from:
 print(job.diagram())
 # Job 'workshop': 9 nodes
 #   sessions (source · CSVSource · bound)
-#   SelectDataColumns_1 (operator · current) <- sessions
+#   SelectDataColumns_3 (operator · current) <- sessions
 #   units (source · CSVSource · bound)
-#   SelectDataColumns_3 (operator · current) <- units
-#   Join (operator · current) <- SelectDataColumns_1, SelectDataColumns_3
+#   SelectDataColumns_2 (operator · current) <- units
+#   Join (operator · current) <- SelectDataColumns_3, SelectDataColumns_2
 #   rates (function pod · firing_rate · current) <- Join
 #   GroupBy (operator · current) <- rates
-#   SelectDataColumns_2 (operator · current) <- GroupBy
-#   session_means (function pod · mean_rate · current) <- SelectDataColumns_2
+#   SelectDataColumns_1 (operator · current) <- GroupBy
+#   session_means (function pod · mean_rate · current) <- SelectDataColumns_1
 ```
 
 The `Join` is there because the pod joins the two streams given to `firing_rate`. `current`

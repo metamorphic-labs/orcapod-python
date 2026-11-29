@@ -79,7 +79,10 @@ def test_unbound_graph_keys_survive_bind_rebind_and_reload(
     path = tmp_path / "run.json"
     job.save(path)
     saved = json.loads(path.read_text())["pipeline"]
-    assert keys.isdisjoint(saved["nodes"])
+    # Main writes the declaration hashes for the unbound blueprint.
+    assert set(saved["nodes"]) == {
+        address(node) for node in job.pipeline.nodes.values()
+    }
     loaded = PipelineJob.load(path, database=db)
     assert set(loaded._hash_graph.nodes) == keys
     loaded.bind(sources={"left": left, "right": right})

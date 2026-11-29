@@ -274,7 +274,7 @@ def test_load_refuses_repeated_configs_written_by_main(
 
 @pytest.mark.parametrize("orchestrator", ORCHESTRATORS)
 def test_status_keeps_main_run_uri(tmp_path: Path, orchestrator: Orchestrator) -> None:
-    """Persist the URI measured on main (208ce487)."""
+    """Persist the URI measured on main (39be606a)."""
     slots = ("a",)
     db = InMemoryArrowDatabase()
     with PipelineJob("check", database=db) as job:
@@ -288,7 +288,7 @@ def test_status_keeps_main_run_uri(tmp_path: Path, orchestrator: Orchestrator) -
 
     status = observer.get_status()
     assert status is not None
-    assert set(status["_status_pipeline_uri"].to_pylist()) == {"check@96d2b8dd9a7400ff"}
+    assert set(status["_status_pipeline_uri"].to_pylist()) == {"check@3f66b63aa7f119f8"}
 
 
 def test_itl_1554_shared_slots_feeding_the_same_pod_are_refused(tmp_path: Path) -> None:
