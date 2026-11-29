@@ -424,6 +424,11 @@ take it from that column: as in v0.3, the value must also be a data column of it
 example a copy in the source's data under another name, or
 `DerivedSource(origin, tags_as_data={...})`.
 
+!!! warning "Provisional"
+    `tags_as_data` may change or be removed in a later version. When in doubt, start
+    with a data-tag at the source, or start with data and promote it to a data-tag
+    if needed. How to promote a plain tag to a data-tag is still being designed.
+
 ## Errors that name a data-tag
 
 - `pod.process(stream)` and `pod(stream, strict_columns=True)` are exact: they hand every data

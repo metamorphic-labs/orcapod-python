@@ -3557,7 +3557,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tags_as_data: Maps a tag column of this node to the name of a data
                 column that receives a copy of it. When given, the result is a
                 new root source with its own provenance, which needs a
-                ``source_id``; see ``DerivedSource``.
+                ``source_id``.
+
+                :::caution[Provisional]
+                `tags_as_data` may change or be removed in a later version. Start
+                with a data-tag at the source, or start with data and promote it
+                to a data-tag if needed.
+                :::
             source_id: The source's name. Required with ``tags_as_data``, which
                 has no default (ITL-1313).
 
@@ -3581,6 +3587,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tags_as_data=tags_as_data,
             data_context=self.data_context_key,
             config=self.orcapod_config,
+            _tags_as_data_route="node.as_source()",
         )
 
     # ------------------------------------------------------------------
