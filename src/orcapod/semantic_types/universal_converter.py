@@ -54,6 +54,9 @@ from orcapod.types import DataType, Schema, SchemaLike
 from orcapod.utils import arrow_utils
 
 if TYPE_CHECKING:
+    from orcapod.hashing.semantic_hashing.type_handler_registry import (
+        PythonTypeHandlerRegistry,
+    )
     from orcapod.logical_types.registry import LogicalTypeRegistry
     from orcapod.logical_types.protocols import (
         LogicalTypeFactoryProtocol,
@@ -279,6 +282,13 @@ class UniversalTypeConverter:
         # Cache for type mappings
         self._python_to_arrow_types: dict[DataType, pa.DataType] = {}
         self._arrow_to_python_types: dict[pa.DataType, DataType] = {}
+
+    def validate_configured_value_handlers(
+        self, handlers: PythonTypeHandlerRegistry
+    ) -> None:
+        """Check this converter's configured logical types against the handlers."""
+        if self._logical_type_registry is not None:
+            self._logical_type_registry.validate_configured_value_handlers(handlers)
 
     @classmethod
     def get_native_python_types(cls) -> frozenset[type]:

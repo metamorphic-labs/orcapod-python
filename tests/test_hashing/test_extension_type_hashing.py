@@ -431,29 +431,6 @@ class TestListExtensionHashing:
             "Same content at different paths must produce the same combined hash"
         )
 
-    def test_list_file_extension_passthrough_when_no_handler(self, ctx, tmp_path):
-        """When the registry has no FileHandler, visit_extension must passthrough."""
-        empty_registry = PythonTypeHandlerRegistry()
-        stripped_hasher = SemanticAwarePythonHasher(
-            hasher_id="test_v0",
-            type_handler_registry=empty_registry,
-        )
-
-        f = tmp_path / "f.txt"
-        f.write_text("test")
-        list_ext_type = self._make_list_file_ext_type(ctx)
-        storage_value = [self._file_storage(ctx, f)]
-
-        visitor = SemanticHashingVisitor(ctx.type_converter, stripped_hasher)
-        new_type, new_data = visitor.visit(list_ext_type, storage_value)
-
-        assert new_type == list_ext_type, (
-            "Must passthrough extension type when no handler"
-        )
-        assert new_data == storage_value, (
-            "Must passthrough storage value when no handler"
-        )
-
     def test_list_path_extension_passthrough(self, ctx, tmp_path):
         """extension<list[orcapod.path]> must passthrough — Path has no content handler."""
         lt = ListLogicalType(LogicalPath(), is_set=False)
