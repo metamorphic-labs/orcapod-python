@@ -1264,7 +1264,7 @@ def test_tied_join_keeps_nullable_record_id_declarations(arity: int, mode: str) 
         assert stored.select(records).schema.equals(
             table.select(records).schema, check_metadata=True
         )
-        assert sorted(stored[ENTRY_ID_COL].to_pylist()) == sorted(
+        assert sorted(cast(list[bytes], stored[ENTRY_ID_COL].to_pylist())) == sorted(
             entry_id(get_default_arrow_hasher(), tag, data).to_prefixed_digest()
             for tag, data in rows
         )
