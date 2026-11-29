@@ -409,11 +409,12 @@ def _dsn_for_save(dsn: object) -> str:
             try:
                 options = conninfo_to_dict(dsn)
                 return make_conninfo(
+                    "",
                     **{
                         key: value
                         for key, value in options.items()
                         if key not in _DSN_SECRET_KEYS
-                    }
+                    },
                 )
             except (Error, UnicodeError):
                 pass
