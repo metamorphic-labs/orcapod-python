@@ -854,7 +854,7 @@ class TestIdentityPaths:
         expected = typed_arrow_schemas(slots["python types"])
         for label, slot in slots.items():
             assert slot.pipeline_hash() == slots["python types"].pipeline_hash(), label
-            assert slot.content_hash() == slots["python types"].content_hash(), label
+            assert slot.node_hash() == slots["python types"].node_hash(), label
             assert slot.output_schema() == slots["python types"].output_schema(), label
             assert typed_arrow_schemas(slot) == expected, label
 
