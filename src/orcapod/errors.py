@@ -920,8 +920,8 @@ class CachedSourceChangedRowError(InputValidationError):
     before that cache writes any of the delivery or presents rows.
     The same row delivered again is the normal case and writes nothing; a row under a
     new record id is added. A source without key columns names a row by its position,
-    so a reorder or a row inserted before the last one is refused too; rows appended at
-    the end are added.
+    so an edit, reorder, insertion or removal that changes the content delivered at a
+    cached position is refused.
 
     Use a new ``cache_path`` or cache database for changed data. With an automatic
     cache path, giving the source a new ``source_id`` also selects a new cache.
