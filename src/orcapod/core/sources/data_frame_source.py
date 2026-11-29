@@ -75,6 +75,10 @@ def _non_frame_error(data: object) -> TypeError:
         "Build a pyarrow.Table with named columns of supported column types "
         "and pass it to ArrowTableSource."
     )
+    series_columns_remedy = (
+        "For Polars Series with distinct names and supported Arrow types, use "
+        "ArrowTableSource(pa.table({series.name: series for series in data}))."
+    )
     if isinstance(data, (pl.Series, pd.Series)):
         remedy = "Pass series.to_frame() to DataFrameSource."
     elif isinstance(data, pl.LazyFrame):
@@ -112,16 +116,23 @@ def _non_frame_error(data: object) -> TypeError:
         ):
             remedy = "Pass pyarrow.Table.from_batches(data) to ArrowTableSource."
         elif item_types and all(issubclass(kind, pl.Series) for kind in item_types):
-            remedy = "Pass pl.DataFrame(data) to DataFrameSource."
+            remedy = (
+                f"{series_columns_remedy} Or use DataFrameSource(pl.DataFrame(data))."
+            )
         else:
             remedy = (
                 'Use ListSource("value", list(data)) to store one value per row. '
                 "Or pass pl.DataFrame(data) to DataFrameSource to infer columns."
             )
     elif isinstance(data, Iterable) and not isinstance(data, (str, bytes, bytearray)):
+        # Describe the alternatives without inspecting or advancing the iterable.
         remedy = (
-            'Use ListSource("value", list(data)) for values '
-            "or DictSource(list(data)) for row dictionaries."
+            'For one supported value per row, use ListSource("value", list(data)). '
+            "For row dictionaries, use DictSource(list(data)). "
+            "For positional rows that Polars can infer as supported Arrow columns, "
+            "including mixed NumPy and Python rows, use "
+            "ArrowTableSource(pl.DataFrame(data).to_arrow()). "
+            f"{series_columns_remedy}"
         )
     else:
         remedy = 'To store one Python value, use ListSource("value", [data]).'

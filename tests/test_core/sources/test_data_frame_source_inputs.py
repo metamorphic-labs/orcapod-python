@@ -20,7 +20,12 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
-from orcapod.core.sources import ArrowTableSource, DataFrameSource, DictSource
+from orcapod.core.sources import (
+    ArrowTableSource,
+    DataFrameSource,
+    DictSource,
+    ListSource,
+)
 from orcapod.errors import (
     InputValidationError,
     NaiveDatetimeError,
@@ -194,6 +199,24 @@ def test_numpy_inputs_are_refused_with_a_named_source(
         assert "DictSource" in message
         if any(isinstance(item, list) for item in data):
             assert "Sequence item types: list, numpy.ndarray." in message
+            names = ["x", "y"]
+            expected = [{"x": 1, "y": 3}, {"x": 2, "y": 4}]
+            arrow_source = ArrowTableSource(
+                pa.table(dict(zip(names, data, strict=True)))
+            )
+            assert arrow_source.as_table().select(names).to_pylist() == expected
+
+            columns = [
+                item.tolist() if isinstance(item, np.ndarray) else item for item in data
+            ]
+            rows = [
+                dict(zip(names, row, strict=True)) for row in zip(*columns, strict=True)
+            ]
+            dict_source = DictSource(rows)
+            assert dict_source.as_table().select(names).to_pylist() == expected
+
+            frame_source = DataFrameSource(pl.DataFrame(data, schema=names))
+            assert frame_source.as_table().select(names).to_pylist() == expected
     if isinstance(data, (dict, UserDict)):
         assert "row dictionaries" in message
         assert "DictSource" in message
@@ -223,9 +246,72 @@ def test_an_input_that_is_not_a_data_frame_is_refused(
 def test_a_generator_is_refused_without_being_read() -> None:
     """Refusing reads nothing: a generator given by mistake is still whole."""
     rows: Any = (row for row in _ROWS)
-    with pytest.raises(TypeError, match="got generator"):
+    with pytest.raises(TypeError, match="got generator") as info:
         DataFrameSource(rows, tag_columns=["g", "k"])
-    assert list(rows) == _ROWS
+    assert "DictSource(list(data))" in str(info.value)
+    migrated = DictSource(list(rows))
+    assert migrated.as_table().select(list(_COLUMNS)).to_pylist() == _ROWS
+
+
+def test_a_value_iterator_can_migrate_to_list_source() -> None:
+    """The value recipe stores the remaining iterator values in order."""
+    data: Any = iter([1, 2])
+    with pytest.raises(TypeError, match="got list_iterator") as info:
+        DataFrameSource(data)
+    assert 'ListSource("value", list(data))' in str(info.value)
+    migrated = ListSource("value", list(data))
+    assert migrated.as_table().select(["value"]).to_pylist() == [
+        {"value": 1},
+        {"value": 2},
+    ]
+
+
+@pytest.mark.parametrize("container", ["generator", "iterator"])
+@pytest.mark.parametrize(
+    "array_first", [True, False], ids=["array_first", "array_last"]
+)
+def test_mixed_row_iterators_can_migrate_to_arrow_table_source(
+    container: str, array_first: bool
+) -> None:
+    """The named migration reads the original iterator and preserves its row layout."""
+    rows = [np.array([1, 2]), [3, 4]] if array_first else [[1, 2], np.array([3, 4])]
+    data: Any = (row for row in rows) if container == "generator" else iter(rows)
+    type_name = "generator" if container == "generator" else "list_iterator"
+    with pytest.raises(TypeError, match=rf"got {type_name}\.") as info:
+        DataFrameSource(data)
+
+    assert "ArrowTableSource(pl.DataFrame(data).to_arrow())" in str(info.value)
+    migrated = ArrowTableSource(pl.DataFrame(data).to_arrow())
+    assert migrated.as_table().select(["column_0", "column_1"]).to_pylist() == [
+        {"column_0": 1, "column_1": 2},
+        {"column_0": 3, "column_1": 4},
+    ]
+
+
+@pytest.mark.parametrize("container", ["list", "tuple", "generator"])
+def test_named_polars_series_can_migrate_to_arrow_table_source(container: str) -> None:
+    """The named migration keeps the names and values of the original columns."""
+    series = [pl.Series("x", [1, 2]), pl.Series("y", [3, 4])]
+    containers = {
+        "list": series,
+        "tuple": tuple(series),
+        "generator": (s for s in series),
+    }
+    data: Any = containers[container]
+    with pytest.raises(TypeError, match=rf"got {container}\.") as info:
+        DataFrameSource(data)
+
+    assert (
+        "ArrowTableSource(pa.table({series.name: series for series in data}))"
+        in str(info.value)
+    )
+    expected = [{"x": 1, "y": 3}, {"x": 2, "y": 4}]
+    migrated = ArrowTableSource(pa.table({column.name: column for column in data}))
+    assert migrated.as_table().select(["x", "y"]).to_pylist() == expected
+    if container != "generator":
+        assert "DataFrameSource(pl.DataFrame(data))" in str(info.value)
+        frame_source = DataFrameSource(pl.DataFrame(data))
+        assert frame_source.as_table().select(["x", "y"]).to_pylist() == expected
 
 
 @pytest.mark.parametrize(
