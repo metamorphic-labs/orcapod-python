@@ -1524,7 +1524,7 @@ class RowsOnRead:
         """Use the stream this output describes without building its rows."""
         return walk.visit(self._node)
 
-    def source_chain(self) -> ContentHash | None:
+    def source_chain(self) -> ContentHash:
         """Return the underlying node's source chain."""
         return self._node.source_chain()
 
