@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 from threading import RLock
 from typing import Protocol, TypeAlias, cast
 
@@ -42,12 +43,17 @@ class MaterializedOutput:
     _output_bindings: OutputBindings = ()
 
     def _require_current_output(self) -> None:
-        for slot, generation in self._output_bindings:
-            if slot.binding_generation != generation:
-                raise StaleOutputError(
-                    f"This output was computed before slot {slot.name!r} was rebound. "
-                    "Please read the node again."
-                )
+        require_current_bindings(self._output_bindings)
+
+
+def require_current_bindings(bindings: OutputBindings) -> None:
+    """Refuse rows whose producing bindings have changed."""
+    for slot, generation in bindings:
+        if slot.binding_generation != generation:
+            raise StaleOutputError(
+                f"This output was computed before slot {slot.name!r} was rebound. "
+                "Please read the node again."
+            )
 
 
 def _binding_slot(stream: _UpstreamElement) -> _BindingSlot | None:
@@ -57,63 +63,145 @@ def _binding_slot(stream: _UpstreamElement) -> _BindingSlot | None:
     return None
 
 
-def _lineage(*streams: _UpstreamElement) -> Iterator[_UpstreamElement]:
-    """Walk slot bindings, wrapper inputs, and upstreams without reading rows."""
+def bindings_changed(bindings: OutputBindings) -> bool:
+    """Whether any recorded source slot has since been rebound."""
+    return any(slot.binding_generation != generation for slot, generation in bindings)
+
+
+@dataclass(frozen=True, slots=True)
+class _FixedLineage:
+    """Dependencies along fixed edges, ending at each mutable source slot."""
+
+    slots: tuple[_BindingSlot, ...] = ()
+    outputs: OutputBindings = ()
+
+
+_EMPTY = _FixedLineage()
+_topology_version = 0
+_MEMO_KEY = "_output_binding_lineage"
+
+
+def invalidate_output_lineage() -> None:
+    """Forget cached lineage when an existing node's upstream edges are replaced."""
+    global _topology_version
+    _topology_version += 1
+
+
+def _fixed_inputs(stream: _UpstreamElement) -> tuple[_UpstreamElement | None, ...]:
+    # Inspect the class first so lazy row wrappers cannot build on getattr.
+    if getattr(type(stream), "live_source_inputs", None) is not None:
+        stored = cast(
+            "_UpstreamElement | None", getattr(stream, "stored_result_origin", None)
+        )
+        if stored is not None:
+            return (stored,)
+        return (
+            cast(
+                "tuple[_UpstreamElement, ...] | None",
+                getattr(stream, "live_source_inputs"),
+            )
+            or ()
+        )
+    # Loaded nodes can have missing inputs; a table feed can use a schema-only reader.
+    return cast("tuple[_UpstreamElement | None, ...]", getattr(stream, "upstreams", ()))
+
+
+def _fixed_lineage(stream: _UpstreamElement) -> _FixedLineage:
+    """Memoize each fixed subgraph once, including those first visited from a deep leaf."""
+    state = cast("dict[str, object] | None", getattr(stream, "__dict__", None))
+    if state is not None and (memo := state.get(_MEMO_KEY)) is not None:
+        version, lineage = cast("tuple[int, _FixedLineage]", memo)
+        if version == _topology_version:
+            return lineage
+
+    results: dict[int, _FixedLineage] = {}
+    pending: list[tuple[_UpstreamElement, tuple[_UpstreamElement, ...] | None]] = [
+        (stream, None)
+    ]
+    active: set[int] = set()
+    while pending:
+        obj, children = pending.pop()
+        key = id(obj)
+        if key in results:
+            continue
+        state = cast("dict[str, object] | None", getattr(obj, "__dict__", None))
+        memo = state.get(_MEMO_KEY) if state is not None else None
+        if memo is not None:
+            version, lineage = cast("tuple[int, _FixedLineage]", memo)
+            if version == _topology_version:
+                results[key] = lineage
+                continue
+
+        if (slot := _binding_slot(obj)) is not None:
+            lineage = _FixedLineage(slots=(slot,))
+        elif children is None:
+            if key in active:
+                from orcapod.errors import live_input_cycle_error
+
+                raise live_input_cycle_error()
+            active.add(key)
+            if isinstance(obj, MaterializedOutput):
+                obj._require_current_output()
+            inputs = tuple(child for child in _fixed_inputs(obj) if child is not None)
+            pending.append((obj, inputs))
+            pending.extend((child, None) for child in reversed(inputs))
+            continue
+        else:
+            upstreams = [results[id(child)] for child in children]
+            own = obj._output_bindings if isinstance(obj, MaterializedOutput) else ()
+            if own or len(upstreams) > 1:
+                slots = {
+                    id(slot): slot for upstream in upstreams for slot in upstream.slots
+                }
+                outputs = {(id(slot), gen): (slot, gen) for slot, gen in own}
+                for upstream in upstreams:
+                    outputs.update(
+                        ((id(slot), gen), (slot, gen)) for slot, gen in upstream.outputs
+                    )
+                lineage = _FixedLineage(tuple(slots.values()), tuple(outputs.values()))
+            else:
+                lineage = upstreams[0] if upstreams else _EMPTY
+            active.remove(key)
+
+        results[key] = lineage
+        if state is not None:
+            state[_MEMO_KEY] = (_topology_version, lineage)
+    return results[id(stream)]
+
+
+def _slot_lineage(*streams: _UpstreamElement) -> Iterator[_BindingSlot]:
+    """Check retained rows and follow live bindings between cached fixed subgraphs."""
     pending = list(reversed(streams))
     seen: set[int] = set()
+    materialized: dict[int, _BindingSlot] = {}
     while pending:
-        stream = pending.pop()
-        key = id(stream)
-        if key in seen:
-            continue
-        seen.add(key)
-        yield stream
-        if (slot := _binding_slot(stream)) is not None:
-            if slot.bound_source is not None:
-                pending.append(slot.bound_source)
-        elif getattr(type(stream), "live_source_inputs", None) is not None:
-            # Inspect the class first so lazy row wrappers cannot build on getattr.
-            stored = cast(
-                "_UpstreamElement | None", getattr(stream, "stored_result_origin", None)
-            )
-            if stored is not None:
-                # A derived source still uses its stored origin for identity and schema.
-                pending.append(stored)
-            else:
-                inputs = cast(
-                    "tuple[_UpstreamElement, ...] | None",
-                    getattr(stream, "live_source_inputs"),
-                )
-                pending.extend(reversed(inputs or ()))
-        else:
-            # A loaded node can have a missing input, and a table feed may
-            # be backed by a reader that supplies only the table and its keys.
-            inputs = cast(
-                "tuple[_UpstreamElement | None, ...]", getattr(stream, "upstreams", ())
-            )
-            pending.extend(
-                upstream for upstream in reversed(inputs) if upstream is not None
-            )
+        lineage = _fixed_lineage(pending.pop())
+        require_current_bindings(lineage.outputs)
+        for slot in lineage.slots:
+            key = id(slot)
+            if key in seen:
+                continue
+            seen.add(key)
+            yield slot
+            if (source := slot.bound_source) is not None:
+                pending.append(source)
+        for slot, _ in lineage.outputs:
+            materialized[id(slot)] = slot
+    for key, slot in materialized.items():
+        if key not in seen:
+            yield slot
 
 
 def require_current_outputs(*streams: _UpstreamElement) -> None:
     """Refuse stale inputs before consulting live identities or reading rows."""
-    for stream in _lineage(*streams):
-        if isinstance(stream, MaterializedOutput):
-            stream._require_current_output()
+    with identity_lock:
+        for _ in _slot_lineage(*streams):
+            pass
 
 
 def capture_output_bindings(*streams: _UpstreamElement) -> OutputBindings:
     """Record every slot involved in producing the rows, independent of its hash."""
-    bindings: dict[int, tuple[_BindingSlot, int]] = {}
     with identity_lock:
-        for stream in _lineage(*streams):
-            if isinstance(stream, MaterializedOutput):
-                stream._require_current_output()
-                bindings.update(
-                    (id(slot), (slot, generation))
-                    for slot, generation in stream._output_bindings
-                )
-            if (slot := _binding_slot(stream)) is not None:
-                bindings[id(slot)] = slot, slot.binding_generation
-    return tuple(bindings.values())
+        return tuple(
+            (slot, slot.binding_generation) for slot in _slot_lineage(*streams)
+        )

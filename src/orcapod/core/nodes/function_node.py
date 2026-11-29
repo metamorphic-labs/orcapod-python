@@ -33,7 +33,11 @@ import polars as pl
 import pyarrow as pa
 
 from orcapod import contexts
-from orcapod.core.output_bindings import OutputBindings, capture_output_bindings
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    capture_output_bindings,
+    invalidate_output_lineage,
+)
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.function_pod import (
     fall_through_tags,
@@ -581,8 +585,10 @@ class FunctionNodeBase(StreamBase):
     def upstreams(self, value: tuple[StreamProtocol, ...]) -> None:
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
-        self._input_stream = value[0]
-        self._invalidate_identity_chains(names=True)
+        with self._identity_lock:
+            self._input_stream = value[0]
+            invalidate_output_lineage()
+            self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 
     # ------------------------------------------------------------------

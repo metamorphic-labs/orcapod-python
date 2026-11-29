@@ -82,11 +82,11 @@ def rename_labels() -> None:
     builtin_handlers.PolarsDataFrameHandler.HASH_LABEL = RENAMED["polars_dataframe_v1"]
     builtin_handlers.PolarsSeriesHandler.HASH_LABEL = RENAMED["polars_series_v1"]
     directory_hashers.DIRECTORY_HASH_LABEL = RENAMED["directory_v1"]  # pyright: ignore[reportConstantRedefinition]
-    builtin_handlers.DirectoryHandler.HASH_LABEL = RENAMED["directory_v1"]
     identity_chains.SOURCE_CHAIN_HASH_LABEL = RENAMED[
         identity_chains.SOURCE_CHAIN_HASH_LABEL
     ]  # pyright: ignore[reportConstantRedefinition]
     identity_chains.CONTENT_HASH_LABEL = RENAMED[identity_chains.CONTENT_HASH_LABEL]  # pyright: ignore[reportConstantRedefinition]
+    builtin_handlers.DirectoryHandler.HASH_LABEL = RENAMED["directory_v1"]
     try:  # torch is optional: its label is renamed only where it is installed
         from orcapod.hashing.semantic_hashing.torch_handler import TorchTensorHandler
     except ImportError:
@@ -247,8 +247,8 @@ def _rename_value_hash_declarations() -> None:
     """Rebuild declarations under renamed labels before the context registers them."""
     import pyarrow as pa
 
-    from orcapod.logical_types import directory_type
     from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
+    from orcapod.logical_types import directory_type
     from orcapod.logical_types.identifier import version_metadata
     from orcapod.logical_types.numpy_type import LogicalNumpyArray
     from orcapod.logical_types.pandas_type import (

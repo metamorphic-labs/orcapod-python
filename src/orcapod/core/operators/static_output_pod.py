@@ -47,7 +47,9 @@ from orcapod.utils.provisional import note_provisional_use, provisional_class_na
 from orcapod.core.output_bindings import (
     MaterializedOutput,
     OutputBindings,
+    bindings_changed,
     capture_output_bindings,
+    require_current_bindings,
     require_current_outputs,
     identity_lock,
 )
@@ -1796,6 +1798,7 @@ class DynamicPodStream(StreamBase):
         # count of the kept results discarded, which tells a downstream operator stream
         # that this one changed (ITL-1083).
         self._kept_states: tuple[tuple[str, object], ...] | None = None
+        self._kept_bindings: OutputBindings = ()
         self._reset_generation: int = 0
 
     def content_hash(self, hasher=None) -> ContentHash:
@@ -1856,6 +1859,7 @@ class DynamicPodStream(StreamBase):
         self._cached_stream = None
         self._cached_time = None
         self._kept_states = None
+        self._kept_bindings = ()
         self._reset_generation += 1
 
     def _typed_zero_row_table(self) -> pa.Table | None:
@@ -1961,7 +1965,11 @@ class DynamicPodStream(StreamBase):
             return
 
         newest = max(cast(list[datetime], times))
-        if states != self._kept_states or newest > self._cached_time:
+        if (
+            bindings_changed(self._kept_bindings)
+            or states != self._kept_states
+            or newest > self._cached_time
+        ):
             self._discard_result()
             # Noted so that the next check finds a change only if there is a new one.
             self._kept_states = states
@@ -1997,9 +2005,11 @@ class DynamicPodStream(StreamBase):
             # Noted before the operator reads its inputs, so that a change made while it
             # reads them is seen by the next check.
             kept_states = _upstream_states(self.upstreams)
-            self._cached_stream = self._pod.static_process(
-                *self.upstreams,
-            )
+            bindings = capture_output_bindings(*self.upstreams)
+            stream = self._pod.static_process(*self.upstreams)
+            require_current_bindings(bindings)
+            self._cached_stream = stream
+            self._kept_bindings = bindings
             self._cached_time = datetime.now(timezone.utc)
             self._kept_states = kept_states
 

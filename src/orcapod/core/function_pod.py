@@ -30,7 +30,13 @@ from orcapod.core.data_tags import (
     data_tag_names,
     stream_data_tags,
 )
-from orcapod.core.output_bindings import require_current_outputs
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    bindings_changed,
+    capture_output_bindings,
+    require_current_bindings,
+    require_current_outputs,
+)
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -1265,6 +1271,7 @@ class FunctionPodStream(StreamBase):
         # arrived is compared at the end.
         self._reset_generation = 0
         self._input_state: tuple[object, ...] | None = None
+        self._input_bindings: OutputBindings = ()
 
     @property
     def producer(self) -> PodProtocol:
@@ -1329,6 +1336,7 @@ class FunctionPodStream(StreamBase):
         is not a change of this stream's content, so its modified time stays.
         """
         if self._needs_iterator:
+            self._input_bindings = capture_output_bindings(self._input_stream)
             self._cached_input_iterator = enumerate(self._input_stream.iter_data())
             self._needs_iterator = False
         elif self._input_interrupted:
@@ -1351,7 +1359,7 @@ class FunctionPodStream(StreamBase):
         """
         require_current_outputs(self._input_stream)
         own_time = self._modified_time
-        if own_time is None:
+        if own_time is None or bindings_changed(self._input_bindings):
             return None
         for upstream_time in (
             self._input_stream.last_modified,
@@ -1410,6 +1418,8 @@ class FunctionPodStream(StreamBase):
         stale when it, an upstream or its pod has no modified time or an upstream or its
         pod is newer (``StreamBase.is_stale``).
         """
+        if bindings_changed(self._input_bindings):
+            return True
         if self._input_state is None:
             return super().is_stale
         current = self._current_input_state()
@@ -1425,6 +1435,7 @@ class FunctionPodStream(StreamBase):
     def clear_cache(self) -> None:
         """Discard all in-memory cached state."""
         self._reset_generation += 1
+        self._input_bindings = ()
         self._input_state = None
         self._cached_input_iterator = None
         self._needs_iterator = True
@@ -1442,6 +1453,18 @@ class FunctionPodStream(StreamBase):
         if self.is_stale:
             self.clear_cache()
         self._ensure_iterator()
+        bindings = self._input_bindings
+        rows = self._iter_cached_and_pending()
+        if not bindings:
+            yield from rows
+            return
+        for row in rows:
+            require_current_bindings(bindings)
+            yield row
+        require_current_bindings(bindings)
+
+    def _iter_cached_and_pending(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        """Compute any pending input or read the complete cache."""
         if self._cached_input_iterator is not None:
             if _executor_supports_concurrent(self._function_pod.data_function):
                 yield from self._iter_data_concurrent()
