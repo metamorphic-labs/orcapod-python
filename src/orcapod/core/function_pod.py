@@ -5,7 +5,14 @@ import itertools
 import dataclasses
 import logging
 from abc import abstractmethod
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from functools import update_wrapper, wraps
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -83,6 +90,19 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+
+
+class AsyncRowInvoker(Protocol):
+    """Call a pod for one row of a streaming async execution."""
+
+    def __call__(
+        self,
+        tag: TagProtocol,
+        data: DataProtocol,
+        *,
+        logger: DataExecutionLoggerProtocol | None,
+        run_id: str | None,
+    ) -> Awaitable[tuple[TagProtocol, DataProtocol | None]]: ...
 
 
 def _executor_supports_concurrent(
@@ -186,6 +206,9 @@ class _FunctionPodBase(TraceableBase):
         return self.data_function
 
     def pipeline_identity_structure(self) -> Any:
+        """Include the parameter that receives the invocation context, when set."""
+        if self._ctx_arg_name is not None:
+            return (self.data_function, self._ctx_arg_name)
         return self.data_function
 
     def _build_invocation_context(
@@ -654,6 +677,10 @@ class _FunctionPodBase(TraceableBase):
             return joined_stream
         return streams[0]
 
+    def _async_row_invoker(self) -> AsyncRowInvoker:
+        """Create the per-row invoker for one streaming async execution."""
+        return self._async_invoke_with_hooks
+
     async def async_execute(
         self,
         inputs: Sequence[ReadableChannel[tuple[TagProtocol, DataProtocol]]],
@@ -695,6 +722,7 @@ class _FunctionPodBase(TraceableBase):
             max_concurrency = resolve_concurrency(self.pod_config, pipeline_config)
             obs = observer if observer is not None else NoOpObserver()
             pod_label = self.label
+            invoke = self._async_row_invoker()
 
             sem = (
                 asyncio.Semaphore(max_concurrency)
@@ -706,7 +734,7 @@ class _FunctionPodBase(TraceableBase):
                 obs.on_data_start(pod_label, tag, data)
                 pkt_logger = obs.create_data_logger(tag, data)
                 try:
-                    out_tag, result_data = await self._async_invoke_with_hooks(
+                    out_tag, result_data = await invoke(
                         tag, data, logger=pkt_logger, run_id=run_id
                     )
                 except OrcapodDatabaseError as exc:
@@ -1918,6 +1946,8 @@ def function_pod(
         function_name: Name of the function pod; defaults to ``func.__name__``.
         version: Version string for the data function.
         label: Optional label for tracking.
+        ctx_arg: Name of the invocation context parameter. The pod uses this
+            name for injection and the decorator cache uses it to scope results.
         result_database: Optional database for data-level caching
             (wraps the data function in ``CachedDataFunction``).
         pod_cache_database: Optional database for pod-level caching
@@ -1934,6 +1964,7 @@ def function_pod(
     """
 
     def decorator(func: Callable) -> CallableWithPodProtocol:
+        """Build the pod and give its decorator cache the same context parameter."""
         if func.__name__ == "<lambda>":
             raise ValueError("Lambda functions cannot be used with function_pod")
 
@@ -1952,6 +1983,7 @@ def function_pod(
             data_function = CachedDataFunction(
                 data_function,
                 result_database=result_database,
+                context_parameter=ctx_arg,
             )
 
         # Create a simple typed function pod
