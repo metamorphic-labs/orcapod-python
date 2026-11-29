@@ -649,6 +649,8 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
                     yield row
             else:
                 yield from self._cached_elements
+        if self._output_bindings:
+            self._require_current_output()
 
     def __repr__(self) -> str:
         refs = f", data_tags={self._data_tags}" if self._data_tags else ""

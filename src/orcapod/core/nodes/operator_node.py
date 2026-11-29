@@ -1831,7 +1831,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # A loaded node runs only in a load-only run, with its rebuilt operator.
         if self._loaded and (not load_only or self._operator is None):
             raise self._cannot_compute_error()
-        bindings = capture_output_bindings(self, *input_streams)
+        try:
+            bindings = capture_output_bindings(self, *input_streams)
+        except BaseException:
+            self.clear_cache()
+            raise
         refuse_restricted_operator_cache(self, self._cache_mode, streams=input_streams)
 
         node_label = self.label
@@ -2430,18 +2434,18 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             await output.close()
             raise self._cannot_compute_error()
         try:
-            require_current_outputs(self)
             refuse_restricted_operator_cache(self, self._cache_mode)
         except (InputValidationError, ValueError):
             await output.close()
             raise
 
         obs = observer if observer is not None else NoOpObserver()
-        node_label = self.label
-        node_hash = self.content_hash().to_string()
-        ctx_obs = obs.contextualize(*self.node_identity_path)
 
         try:
+            require_current_outputs(self)
+            node_label = self.label
+            node_hash = self.content_hash().to_string()
+            ctx_obs = obs.contextualize(*self.node_identity_path)
             ctx_obs.on_node_start(node_label, node_hash)
             self._run_load_only = load_only
 

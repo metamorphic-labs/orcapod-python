@@ -14,13 +14,17 @@ from orcapod.channels import Channel
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
-from orcapod.core.operators.static_output_pod import RowsOnRead
+from orcapod.core.operators.static_output_pod import RowsOnRead, rows_on_read
+from orcapod.core.record_batch_channels import OutputChannel
+from orcapod.core.streams.base import CompleteStreamFeed
 from orcapod.core.streams.view import preview_html
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import StaleOutputError
+from orcapod.invocation import InvocationContext
 from orcapod.operators import Join, SelectDataColumns
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.result import OrchestratorResult
+from orcapod.side_effects import SideEffectJobNode, SideEffectPod
 from orcapod.sources import CachedSource, DictSource
 from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION
 from orcapod.types import CacheMode
@@ -390,3 +394,215 @@ def test_job_over_stored_results_refreshes_after_origin_rebind(
     assert source.as_table()["value"].to_pylist() == [112]
     _run(j2, run_async)
     assert node.as_table()["value"].to_pylist() == [112]
+
+
+@pytest.mark.asyncio
+async def test_complete_feed_rejects_buffered_batches_after_rebind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, job, _, b, _, _ = _job(as_function=False)
+    slot = job.nodes["input"]
+    assert isinstance(slot, SourceJobNode)
+    source = DictSource(
+        [{"region": "north", "item": i, "x": i, "y": 7} for i in range(2)],
+        tag_columns=["region", "item"],
+        tag_only_columns=True,
+        source_id="feed",
+    )
+    job.bind(sources={"input": source})
+    monkeypatch.setattr("orcapod.core.streams.base.SOURCE_BATCH_ROWS", 1)
+    feed = CompleteStreamFeed(slot)
+    first = await feed.next()
+    assert first is not None and first["x"].to_pylist() == [0]
+
+    job.bind(sources={"input": b})
+
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        _ = await feed.next()
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+def test_cached_head_after_rebind_discards_warm_view(run_async: bool) -> None:
+    _, job, _, b, _, _ = _job(as_function=True)
+    _run(job, run_async)
+    origin = job.nodes["step"]
+    assert isinstance(origin, FunctionJobNode)
+    stored = origin.as_source()
+    cached = CachedSource(stored, InMemoryArrowDatabase())
+    assert cached.as_table()["value"].to_pylist() == [12]
+    assert cached.head().table["value"].to_pylist() == [12]
+
+    job.bind(sources={"input": b})
+    _run(job, run_async)
+    _ = stored.last_modified
+
+    assert cached.head().table["value"].to_pylist() == []
+    assert cached.as_table()["value"].to_pylist() == [112]
+    assert cached.head().table["value"].to_pylist() == [112]
+
+
+@pytest.mark.parametrize("load_only", [False, True])
+@pytest.mark.parametrize("kind", ["function", "operator", "side_effect"])
+def test_rejected_stale_input_clears_held_rows(kind: str, load_only: bool) -> None:
+    a, b = _source("a", 5), _source("b", 105)
+    deliveries: list[tuple[int, int]] = []
+
+    def deliver(ctx: InvocationContext, x: int, y: int) -> None:
+        """Record which rows were delivered."""
+        del ctx
+        deliveries.append((x, y))
+
+    with Pipeline(name="failed_run") as pipeline:
+        source = SourceNode.from_stream(a, name="input")
+        if kind == "function":
+            _ = add.pod(source, label="consumer")
+        elif kind == "operator":
+            _ = SelectDataColumns(["x", "y"])(source, label="consumer")
+        else:
+            _ = SideEffectPod(deliver)(source, label="consumer")
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"input": a}
+    )
+    slot = job.nodes["input"]
+    node = job.nodes["consumer"]
+    assert isinstance(slot, SourceJobNode)
+    assert isinstance(node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode))
+    retained = slot.execute()
+    job.bind(sources={"input": b})
+    _run(job, run_async=False)
+    assert node.as_table().num_rows == 1
+
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        _ = node.execute(retained, load_only=load_only)
+
+    assert list(node.iter_data()) == []
+    assert node.as_table().num_rows == 0
+    assert node.head().table.num_rows == 0
+    if kind == "side_effect":
+        assert deliveries == [(105, 7)]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("built", [False, True])
+def test_retained_iterator_checks_binding_at_exhaustion(
+    empty: bool, built: bool
+) -> None:
+    _, job, _, b, _, _ = _job(as_function=True)
+    slot = job.nodes["input"]
+    held = rows_on_read(slot.iter_data() if not empty else (), slot)
+    assert isinstance(held, RowsOnRead)
+    output = held.built() if built else held
+    rows = output.iter_data()
+    if not empty:
+        _ = next(rows)
+
+    job.bind(sources={"input": b})
+
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        _ = next(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("built", [False, True])
+@pytest.mark.parametrize("warm", [False, True])
+async def test_retained_async_iterator_checks_binding_at_exhaustion(
+    built: bool, warm: bool
+) -> None:
+    _, job, _, b, _, _ = _job(as_function=True)
+    slot = job.nodes["input"]
+    output: StreamProtocol = rows_on_read(slot.iter_data(), slot)
+    if built:
+        assert isinstance(output, RowsOnRead)
+        output = output.built()
+    if warm:
+        assert len(list(output.iter_data())) == 1
+    rows = output.async_iter_data()
+    _ = await anext(rows)
+
+    job.bind(sources={"input": b})
+
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        _ = await anext(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["retaining_reader", "streaming_reader", "result"])
+async def test_output_channel_refuses_batches_sent_before_rebind(read: str) -> None:
+    _, job, _, b, _, _ = _job(as_function=False)
+    slot = job.nodes["input"]
+    assert isinstance(slot, SourceJobNode)
+    channel = OutputChannel(slot, retain=read != "streaming_reader")
+    reader = channel.open_reader()
+    batch = await CompleteStreamFeed(slot).next()
+    assert batch is not None
+    await channel.send(batch)
+    await channel.close()
+
+    job.bind(sources={"input": b})
+
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        if read.endswith("reader"):
+            _ = await reader.to_stream()
+        else:
+            _ = channel.result()
+
+
+def _buffered_stream(job: PipelineJob, kind: str) -> StreamProtocol:
+    _run(job, run_async=False)
+    origin = job.nodes["step"]
+    assert isinstance(origin, FunctionJobNode)
+    stream: StreamProtocol = origin.as_source()
+    if kind == "cached":
+        return CachedSource(stream, InMemoryArrowDatabase())
+    if kind == "dynamic":
+        return SelectDataColumns(["value"])(origin)
+    return stream
+
+
+@pytest.mark.parametrize("kind", ["cached", "derived", "dynamic"])
+def test_buffered_source_iterator_checks_producing_binding(kind: str) -> None:
+    _, job, _, b, _, _ = _job(as_function=True)
+    stream = _buffered_stream(job, kind)
+    rows = stream.iter_data()
+    job.bind(sources={"input": b})
+
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        _ = next(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["cached", "derived", "dynamic"])
+async def test_buffered_async_iterator_checks_binding_at_exhaustion(kind: str) -> None:
+    _, job, _, b, _, _ = _job(as_function=True)
+    stream = _buffered_stream(job, kind)
+    rows = stream.async_iter_data()
+    _ = await anext(rows)
+    job.bind(sources={"input": b})
+
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        _ = await anext(rows)
+
+
+@pytest.mark.asyncio
+async def test_operator_async_preflight_rejection_clears_held_rows() -> None:
+    _, job, _, _, _, _ = _job(as_function=False)
+    _, other_job, _, b, _, _ = _job(as_function=False)
+    consumer = job.nodes["step"]
+    external = other_job.nodes["input"]
+    assert isinstance(consumer, OperatorJobNode)
+    assert isinstance(external, SourceJobNode)
+    _run(job, run_async=False)
+    assert consumer.as_table().num_rows == 1
+
+    upstreams = consumer.upstreams
+    consumer.upstreams = (external.execute(),)
+    other_job.bind(sources={"input": b})
+    inputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel()
+    outputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel()
+    await inputs.writer.close()
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        await consumer.async_execute([inputs.reader], outputs.writer)
+    assert await outputs.reader.collect() == []
+
+    consumer.upstreams = upstreams
+    assert consumer.as_table().num_rows == 0

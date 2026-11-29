@@ -16,6 +16,7 @@ from typing_extensions import override
 
 from orcapod.core.identity_chains import require_bound_identity_origin
 from orcapod.core.output_bindings import (
+    binding_checked_rows,
     bindings_changed,
     capture_output_bindings,
     identity_lock,
@@ -954,7 +955,8 @@ class DerivedSource(RootSource):
         )
 
     def iter_data(self):
-        return self._get_stream().iter_data()
+        stream = self._get_stream()
+        return binding_checked_rows(stream.iter_data(), self._origin_bindings)
 
     def as_table(
         self,
