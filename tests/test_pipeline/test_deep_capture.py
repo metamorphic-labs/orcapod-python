@@ -15,13 +15,14 @@ from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.sources import ArrowTableSource
 
 
-@pytest.mark.parametrize("job", [False, True], ids=["pipeline", "job"])
-def test_capture_and_hash_2000_node_unary_chain(job: bool) -> None:
-    graph = (
-        PipelineJob("depth", database=InMemoryArrowDatabase())
-        if job
-        else Pipeline("depth")
-    )
+@pytest.mark.parametrize("kind", ["pipeline", "job", "job_with_database"])
+def test_capture_and_hash_2000_node_unary_chain(kind: str) -> None:
+    graph: Pipeline | PipelineJob
+    if kind == "pipeline":
+        graph = Pipeline("depth")
+    else:
+        database = InMemoryArrowDatabase() if kind == "job_with_database" else None
+        graph = PipelineJob("depth", database=database)
     stream: StreamProtocol = ArrowTableSource(
         pa.table({"k": [1, 2], "l": [3, 4]}),
         tag_columns=["k", "l"],
@@ -36,9 +37,9 @@ def test_capture_and_hash_2000_node_unary_chain(job: bool) -> None:
     assert last.pipeline_hash().to_hex() == (
         "467403fa55f2abc2bb2ca628b0b698cd031574628f4709fd1fa6fe9a0489aed8"
     )
-    if job:
+    if kind == "job":
         assert last.content_hash() == stream.content_hash()
-    else:
+    elif kind == "pipeline":
         assert last.content_hash().to_hex() == (
             "ccabed19cd60c87e205224340c17630a8f1ee4e522de0604b262a0b175068b07"
         )
