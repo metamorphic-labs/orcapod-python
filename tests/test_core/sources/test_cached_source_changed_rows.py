@@ -1170,9 +1170,10 @@ def test_a_nested_cache_over_a_wrapped_delta_store_preserves_schema_evolution(
     assert inner.as_table().sort_by("id").equals(result)
 
 
-def test_a_refused_positional_derivation_uses_the_delta_caches_readback(
+def test_a_positional_derivation_uses_the_delta_caches_readback(
     tmp_path: Path,
 ) -> None:
+    """Assign positions from the origin cache's actual readback order."""
     inner_db = DeltaTableDatabase(tmp_path / "inner")
     outer_db = InMemoryArrowDatabase()
 
@@ -1193,10 +1194,16 @@ def test_a_refused_positional_derivation_uses_the_delta_caches_readback(
     _ = initial_outer.as_table()
     assert _stored_cache(initial_inner, inner_db).num_rows == 1
 
-    # Delta reads the appended row first, so the derivation now gives row_0 to ID 2.
     updated_inner, updated_outer = nested([1, 2])
-    with pytest.raises(CachedSourceChangedRowError, match="row_0"):
-        _ = updated_outer.as_table()
+    try:
+        presented = updated_outer.as_table()
+    except CachedSourceChangedRowError as error:
+        assert "row_0" in str(error)
+        assert updated_inner.as_table()["id"].to_pylist() == [2, 1]
+        assert _stored_cache(updated_outer, outer_db).num_rows == 1
+    else:
+        assert updated_inner.as_table()["id"].to_pylist() == [1, 2]
+        assert presented.sort_by("copied_id")["copied_id"].to_pylist() == [1, 2]
     assert _stored_cache(updated_inner, inner_db).num_rows == 2
 
 

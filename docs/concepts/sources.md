@@ -1023,8 +1023,9 @@ record IDs and the count. The check runs on sync and async jobs, `as_table()`,
 IDs and hashes for this check, and the notebook preview displays the error. Rebuild a
 conflicted cache from the source in a new cache. Identical duplicate rows are accepted.
 If the writer's field order is unavailable, the read continues without the conflict
-check. A source object that already read its rows keeps showing them on a full read and
-on `head()` until it reads the cache again.
+check. A physical read such as `get_all_records()` refuses a conflicting snapshot.
+Calls such as `as_table()` and `head()` can still reuse rows the source already holds
+while its wrapped source is unchanged.
 
 The caches of one job are checked one by one. When two cached sources feed a job and one
 is refused, the other may already have added its own new rows to its cache; the run fails
@@ -1035,7 +1036,7 @@ The rule is the same for every wrapped source, whatever its record ids are made 
 | Record ids | Accepted | Refused |
 |---|---|---|
 | Key columns (`record_id_columns=["subject", "session"]`) | the same rows in any order, a row under a new key, a missing row | another value under a key the cache holds |
-| Position (no key columns) | the same rows in the same order, rows appended at the end, rows missing from the end | a changed row, a reorder, a row inserted or removed before the last one (each gives a position another row) |
+| Position (no key columns) | unchanged content at every delivered position the cache holds, plus any rows at new positions | an edit, reorder, insertion or removal that changes the content delivered at a cached position |
 
 Each cached row also records when the cache wrote it, in the stored column
 `__recorded_at` (a UTC timestamp). It is bookkeeping of the cache table only: no read of the
