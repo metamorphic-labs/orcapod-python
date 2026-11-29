@@ -10,8 +10,6 @@ import pytest
 from typing_extensions import override
 
 from orcapod import contexts
-from orcapod.core.data_function import PythonDataFunction
-from orcapod.core.function_pod import FunctionPod
 from orcapod.logical_types import make_arrow_extension_type, make_polars_extension_type
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.protocols import TypeConverterProtocol
@@ -110,20 +108,3 @@ def test_first_python_declaration_respects_custom_factory(route: str) -> None:
     assert isinstance(arrow_type, pa.ExtensionType)
     assert arrow_type.storage_type == _STORAGE
     assert converter.arrow_table_to_python_dicts(table) == rows
-
-
-def test_function_pod_from_fn_respects_custom_factory() -> None:
-    context = contexts.create_registry().get_context("v1")
-    converter = context.type_converter
-    assert isinstance(converter, UniversalTypeConverter)
-    converter.register_logical_type_factory(PayloadFactory(), python_bases=(Payload,))
-    assert converter.get_logical_type(Payload) is None
-
-    def count_entries(payload: Payload) -> int:
-        return len(payload.entries)
-
-    pod = FunctionPod.from_fn(count_entries, "count", data_context=context)
-    assert pod.input_data_schema["payload"] is Payload
-    data_function = pod.data_function
-    assert isinstance(data_function, PythonDataFunction)
-    assert data_function.data_context is context

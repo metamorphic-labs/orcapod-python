@@ -982,7 +982,6 @@ class FunctionPod(_FunctionPodBase):
             function_name=name or getattr(fn, "__name__", "unknown"),
             version=version,
             label=label,
-            data_context=kwargs.get("data_context"),
             _ctx_arg_name=ctx_arg_name,
         )
         return cls(
