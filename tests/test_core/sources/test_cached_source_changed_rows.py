@@ -305,7 +305,7 @@ def test_several_changed_keys_are_named_up_to_five_with_their_count(
 def test_a_changed_non_key_cell_is_a_changed_row(
     column: str, tag_only_columns: bool
 ) -> None:
-    """Changing a non-key tag, data cell or data tag is refused before writing."""
+    """Changing a non-key tag, data cell or data-tag is refused before writing."""
     cache = InMemoryArrowDatabase()
 
     def cached(site: str, count: int) -> CachedSource:
