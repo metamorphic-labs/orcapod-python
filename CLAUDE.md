@@ -1618,7 +1618,9 @@ data. The rules:
   Arrow-held datagrams carry already-built schemas, including operator and cached results.
   A list of structs produced by aggregation can have the same Arrow shape as a dict.
   A dict declaration uses the converter's one dict shape (`nested_storage.dict_entry_fields`; never write a second shape test) or an
-  Arrow map; a set is the native set container, live or in its storage form. `float32` and
+  Arrow map; a set is the native set container, live or in its storage form. The check
+  follows native container elements and user-class field declarations. Custom logical
+  types interpret their own storage. `float32` and
   `float16` stay valid as a plain column, a list element, a struct field and a dict value;
   the silent narrowing of such plain values from an Arrow declaration is ITL-1613.
 - The type converter keys synthesized struct classes by the large-normalized struct, so

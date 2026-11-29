@@ -36,7 +36,10 @@ blueprints, including legacy narrow float keys and elements. Public slot declara
 check any Arrow override and each explicitly declared Python role, including when the
 other Python role comes from a bound stream.
 A dict declaration uses the converter's dict shape
-(`nested_storage.dict_entry_fields`) or an Arrow map. Plain narrow-float columns, list
+(`nested_storage.dict_entry_fields`) or an Arrow map. The check follows native container
+elements and declared user-class fields. A custom logical type defines the meaning of
+its own storage, including a sequence of structs with `key` and `value` fields.
+Plain narrow-float columns, list
 elements, struct fields and dict values remain accepted.
 
 Open points: an Arrow-held datagram can still narrow two keys to one when updated with

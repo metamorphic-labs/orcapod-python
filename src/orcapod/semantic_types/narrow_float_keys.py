@@ -9,14 +9,16 @@ set element is ``float32`` or ``float16`` is refused where it is declared, in a 
 schema or annotation and in an Arrow schema or table alike. The refusal reads types
 only, never a value.
 
-What counts, at the top of a type and at any depth inside it (a list item, a struct
-child, a dict or map key or value, a logical type's storage):
+What counts, at the top of a type and inside its declared containers and fields:
 
 - the key of a dict: the type converter's dict shape (``nested_storage.dict_entry_fields``,
   a list of ``{key, value}`` structs) or an Arrow ``map``;
 - the element of a set: the native ``set[T]`` container (a ``ListLogicalType`` of the
   set category), as a live extension type or as its storage with the identifier in
   ``ARROW:extension:*`` field metadata.
+
+Custom logical types own the interpretation of their storage. Native containers
+declare an element type, and user-class types declare fields in their identity record.
 
 A ``float32`` or ``float16`` plain column, list element, struct field or dict VALUE is
 accepted, and so is a ``float64`` key or element.
@@ -90,36 +92,7 @@ def require_supported_python_float_key(annotation: object, *, is_set: bool) -> N
 def _is_narrow_float(arrow_type: pa.DataType) -> bool:
     import pyarrow as pa
 
-    if isinstance(arrow_type, pa.BaseExtensionType):
-        arrow_type = arrow_type.storage_type
     return pa.types.is_float32(arrow_type) or pa.types.is_float16(arrow_type)
-
-
-def _native_container_metadata(
-    name: bytes | None, raw: bytes | None
-) -> dict[str, object]:
-    """Read metadata only when the extension identifier names a native container."""
-    if not name or not raw:
-        return {}
-
-    from orcapod.logical_types.list_logical_type_factory import (
-        LIST_CATEGORY,
-        SET_CATEGORY,
-    )
-
-    try:
-        metadata: object = json.loads(raw)
-    except ValueError:
-        return {}
-    if not isinstance(metadata, dict):
-        return {}
-    fields = cast("dict[str, object]", metadata)
-    category = fields.get("category")
-    if category not in (LIST_CATEGORY, SET_CATEGORY):
-        return {}
-    if not name.startswith(f"{category}[".encode()) or not name.endswith(b"]"):
-        return {}
-    return fields
 
 
 def _dict_key(arrow_type: pa.DataType) -> str | None:
@@ -127,12 +100,127 @@ def _dict_key(arrow_type: pa.DataType) -> str | None:
     import pyarrow as pa
 
     if pa.types.is_map(arrow_type):
-        key_type = arrow_type.key_type
+        key = arrow_type.key_field
     elif (entry_fields := dict_entry_fields(arrow_type)) is not None:
-        key_type = entry_fields[0].type
+        key = entry_fields[0]
     else:
         return None
-    return f"dict key type {key_type}" if _is_narrow_float(key_type) else None
+    if _EXTENSION_NAME_KEY not in (key.metadata or {}) and _is_narrow_float(key.type):
+        return f"dict key type {key.type}"
+    return None
+
+
+def _declared_fields(arrow_type: pa.DataType, record: dict[str, object]) -> set[str]:
+    """Check user-class fields using the declared tokens alongside their Arrow types."""
+    import pyarrow as pa
+
+    if not pa.types.is_struct(arrow_type):
+        return set()
+    found: set[str] = set()
+    for name, token in cast("list[tuple[str, object]]", record["fields"]):
+        if arrow_type.get_field_index(name) != -1:
+            found.update(_declared_field(arrow_type.field(name).type, token))
+    return found
+
+
+def _non_null_token(token: object) -> object:
+    """Return the value type of an optional field or element."""
+    if isinstance(token, dict) and "union" in token:
+        members = cast("list[object]", token["union"])
+        non_null = [member for member in members if member != "None"]
+        if len(non_null) == 1:
+            return non_null[0]
+    return token
+
+
+def _declared_field(arrow_type: pa.DataType, token: object) -> set[str]:
+    """Follow a field declaration whose extension wrappers were stripped for storage."""
+    import pyarrow as pa
+
+    unwrapped = _non_null_token(token)
+    if not isinstance(unwrapped, dict):
+        return set()
+    declaration = cast("dict[str, object]", unwrapped)
+    if "class" in declaration:
+        return _declared_fields(
+            arrow_type, cast("dict[str, object]", declaration["class"])
+        )
+    generic = declaration.get("generic")
+    if generic == "dict":
+        return set(narrow_float_keys(arrow_type))
+    if generic in ("list", "set") and (
+        pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type)
+    ):
+        item = cast("pa.DataType", arrow_type.value_type)
+        element = _non_null_token(cast("list[object]", declaration["args"])[0])
+        if (
+            generic == "set"
+            and _is_narrow_float(item)
+            and (
+                isinstance(element, str)
+                or (isinstance(element, dict) and "literal" in element)
+            )
+        ):
+            return {f"set element type {item}"}
+        return _declared_field(item, element)
+    return set()
+
+
+def _logical_keys(arrow_type: pa.DataType, name: bytes, raw: bytes) -> set[str]:
+    """Check Orcapod containers and user classes, using their extension declarations."""
+    import pyarrow as pa
+
+    from orcapod.logical_types import user_class_identity as uci
+    from orcapod.logical_types.list_logical_type_factory import (
+        LIST_CATEGORY,
+        SET_CATEGORY,
+    )
+
+    if not raw:
+        return set()
+    try:
+        decoded: object = json.loads(raw)
+    except ValueError:
+        return set()
+    if not isinstance(decoded, dict):
+        return set()
+
+    metadata = cast("dict[str, object]", decoded)
+    category = metadata.get("category")
+    if category in (LIST_CATEGORY, SET_CATEGORY) and (
+        name.startswith(f"{category}[".encode())
+        and name.endswith(b"]")
+        and (pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type))
+    ):
+        item = cast("pa.Field[pa.DataType]", arrow_type.value_field)
+        element_name = metadata.get("element_ext_name")
+        if isinstance(element_name, str):
+            if name != f"{category}[{element_name}]".encode():
+                return set()
+            element_raw = metadata.get("element_ext_metadata")
+            return _logical_keys(
+                item.type,
+                element_name.encode(),
+                element_raw.encode() if isinstance(element_raw, str) else b"",
+            )
+        if category == SET_CATEGORY and _is_narrow_float(item.type):
+            return {f"set element type {item.type}"}
+        return set(narrow_float_keys(item.type, item.metadata))
+
+    identity = metadata.get("identity")
+    if not isinstance(identity, dict):
+        return set()
+    record = cast("dict[str, object]", identity)
+    if (
+        record.get("kind")
+        in (uci.KIND_DATACLASS, uci.KIND_PYDANTIC, uci.KIND_STRUCTURAL)
+        and category == f"orcapod.{record['kind']}"
+        and isinstance(record.get("name"), str)
+        and isinstance(record.get("fields"), list)
+        and name == uci.identity_string(record).encode()
+    ):
+        return _declared_fields(arrow_type, record)
+    return set()
 
 
 def narrow_float_keys(
@@ -143,8 +231,8 @@ def narrow_float_keys(
     Args:
         arrow_type: A declared Arrow type, or the Arrow type a declared Python type
             maps to.
-        field_metadata: The metadata of the field that holds the type, when it has
-            one: a set in its storage form is known by it.
+        field_metadata: The metadata of the field that holds the type, which can
+            identify a logical type in its storage form.
 
     Returns:
         A description of each refused part (``"dict key type float"``,
@@ -153,37 +241,21 @@ def narrow_float_keys(
     """
     import pyarrow as pa
 
-    metadata = field_metadata or {}
-    if isinstance(arrow_type, pa.BaseExtensionType):
-        if isinstance(arrow_type, pa.ExtensionType):
-            metadata = {
-                _EXTENSION_NAME_KEY: arrow_type.extension_name.encode(),
-                _EXTENSION_METADATA_KEY: arrow_type.__arrow_ext_serialize__(),
-            }
-        else:
-            metadata = {}
-        arrow_type = arrow_type.storage_type
-
-    native = _native_container_metadata(
-        metadata.get(_EXTENSION_NAME_KEY), metadata.get(_EXTENSION_METADATA_KEY)
-    )
-    if native and (pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type)):
-        from orcapod.logical_types.list_logical_type_factory import SET_CATEGORY
-
-        item = arrow_type.value_field
-        found: set[str] = set()
-        if native["category"] == SET_CATEGORY and _is_narrow_float(item.type):
-            found.add(f"set element type {item.type}")
-        element_name = native.get("element_ext_name")
-        element_raw = native.get("element_ext_metadata")
-        item_metadata = dict(item.metadata or {})
-        if isinstance(element_name, str):
-            item_metadata[_EXTENSION_NAME_KEY] = element_name.encode()
-            item_metadata[_EXTENSION_METADATA_KEY] = (
-                element_raw.encode() if isinstance(element_raw, str) else b""
+    if isinstance(arrow_type, pa.ExtensionType):
+        return sorted(
+            _logical_keys(
+                arrow_type.storage_type,
+                arrow_type.extension_name.encode(),
+                arrow_type.__arrow_ext_serialize__(),
             )
-        found.update(narrow_float_keys(item.type, item_metadata))
-        return sorted(found)
+        )
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        return []
+    metadata = field_metadata or {}
+    if name := metadata.get(_EXTENSION_NAME_KEY):
+        return sorted(
+            _logical_keys(arrow_type, name, metadata.get(_EXTENSION_METADATA_KEY, b""))
+        )
 
     if pa.types.is_dictionary(arrow_type):
         return narrow_float_keys(arrow_type.value_type)

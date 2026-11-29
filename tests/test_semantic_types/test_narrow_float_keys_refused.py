@@ -31,7 +31,7 @@ import pyarrow as pa
 import pytest
 from typing_extensions import override
 
-from orcapod import contexts, function_pod
+from orcapod import contexts, dataclass as structural_dataclass, function_pod
 from orcapod.core.datagrams import Data, Datagram, Tag
 from orcapod.core.operators import Index
 from orcapod.core.sources import (
@@ -173,6 +173,162 @@ def test_set_of_logical_sequences_preserves_repeated_coordinates() -> None:
     rows = [{"v": {Frames(((0.5, 1), (0.5, 2)))}}]
     table = converter.python_dicts_to_arrow_table(rows, {"v": set[Frames]})
     assert converter.arrow_table_to_python_dicts(table) == rows
+
+
+@dataclasses.dataclass(frozen=True)
+class _Frames:
+    events: tuple[tuple[float, int], ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrameBox:
+    frames: _Frames
+    sequence: list[_Frames]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Pair:
+    key: np.float32
+    value: int
+
+
+@structural_dataclass(name="NarrowFloatKeyPair")
+class _StructuralPair:
+    key: np.float32
+    value: int
+
+
+@dataclasses.dataclass
+class _LegacyDictField:
+    entries: list[dict[np.float32, int]]
+
+
+@structural_dataclass(name="NarrowFloatLegacySetField")
+class _LegacySetField:
+    entries: list[set[np.float32]]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "description"),
+    [
+        (list[_LegacyDictField], "dict key type float"),
+        (list[_LegacySetField], "set element type float"),
+    ],
+)
+def test_explicit_arrow_checks_declared_fields_of_user_classes(
+    annotation: Any, description: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orcapod.logical_types.canonical_form import storage_form_schema
+    from orcapod.semantic_types import universal_converter
+
+    converter = contexts.create_registry().get_context("v1").type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    with pytest.raises(NarrowFloatKeyError, match=description):
+        converter.register_python_class(annotation)
+
+    def allow_legacy_keys(
+        arrow_type: pa.DataType, *, is_set_element: bool = False
+    ) -> None:
+        pass
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            universal_converter,
+            "require_no_narrow_float_keys",
+            allow_legacy_keys,
+        )
+        arrow_type = converter.register_python_class(annotation)
+    schema = pa.schema([("legacy", arrow_type)])
+    for declaration in (schema, storage_form_schema(schema)):
+        with pytest.raises(NarrowFloatKeyError, match=description):
+            require_schema_without_narrow_float_keys(declaration)
+
+
+_FRAMES = _Frames(((0.5, 1), (0.5, 2)))
+_PAIR_ROWS = [{"key": 0.5, "value": 1}, {"key": 0.5, "value": 2}]
+
+
+@pytest.fixture(scope="module")
+def frames_converter() -> UniversalTypeConverter:
+    converter = contexts.resolve_context(None).type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(
+        _make_logical_type(
+            "test.source.frames",
+            _Frames,
+            _dict_of(pa.float32()),
+            lambda frames: [
+                {"key": key, "value": value} for key, value in frames.events
+            ],
+            lambda rows: _Frames(tuple((row["key"], row["value"]) for row in rows)),
+        )
+    )
+    return converter
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "storage"),
+    [
+        pytest.param(_Frames, _FRAMES, _PAIR_ROWS, id="opaque-sequence"),
+        pytest.param(list[_Frames], [_FRAMES], [_PAIR_ROWS], id="list"),
+        pytest.param(set[_Frames], {_FRAMES}, [_PAIR_ROWS], id="set"),
+        pytest.param(
+            list[_FrameBox],
+            [_FrameBox(_FRAMES, [_FRAMES])],
+            [{"frames": _PAIR_ROWS, "sequence": [_PAIR_ROWS]}],
+            id="declared-fields-under-list",
+        ),
+        pytest.param(
+            list[_Pair],
+            [_Pair(np.float32(0.5), 1), _Pair(np.float32(0.5), 2)],
+            _PAIR_ROWS,
+            id="declared-pair-fields",
+        ),
+        pytest.param(
+            list[_StructuralPair],
+            [_StructuralPair(np.float32(0.5), 1), _StructuralPair(np.float32(0.5), 2)],
+            _PAIR_ROWS,
+            id="structural-pair-fields",
+        ),
+    ],
+)
+@pytest.mark.parametrize("route", ["dict", "arrow", "storage", "dataframe", "pod"])
+def test_public_ingestion_preserves_logical_sequences(
+    frames_converter: UniversalTypeConverter,
+    annotation: Any,
+    value: Any,
+    storage: Any,
+    route: str,
+) -> None:
+    from orcapod.logical_types.canonical_form import storage_form_schema
+
+    converter = frames_converter
+    rows = [{"id": 1, "frames": value}]
+    schema = {"id": int, "frames": annotation}
+    if route == "pod":
+
+        def produce(x: int) -> Any:
+            return value
+
+        produce.__annotations__["return"] = annotation
+        pod = function_pod(output_keys="frames")(produce)
+        source = pod.pod(ListSource("x", [1]))
+    elif route == "dict":
+        source = DictSource(
+            rows, data_schema=schema, tag_columns="id", tag_only_columns=True
+        )
+    else:
+        table = converter.python_dicts_to_arrow_table(rows, python_schema=schema)
+        if route == "storage":
+            table = table.cast(storage_form_schema(table.schema))
+        source_type = (
+            DataFrameSource if route in {"dataframe", "storage"} else ArrowTableSource
+        )
+        source = source_type(table, tag_columns="id", tag_only_columns=True)
+    output = source.as_table()
+    assert output["frames"].to_pylist() == [storage]
+    if route not in {"dataframe", "storage"}:
+        assert converter.arrow_table_to_python_dicts(output)[0]["frames"] == value
 
 
 @pytest.mark.parametrize("storage_type", [pa.float16(), pa.float32()], ids=str)
