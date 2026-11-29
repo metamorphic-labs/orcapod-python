@@ -6,7 +6,7 @@ from .executor import DataFunctionExecutorProtocol, PythonFunctionExecutorProtoc
 from .function_pod import FunctionPodProtocol
 from .operator_pod import OperatorPodProtocol
 from .data_function import DataFunctionProtocol
-from .pod import ArgumentGroup, PodProtocol, SymmetricGroup
+from .pod import ArgumentGroup, PodProtocol
 from .sources import DynamicSourceProtocol, SourceProtocol
 from .streams import (
     RecordBatchInput,
@@ -30,7 +30,6 @@ __all__ = [
     "RecordBatchOutput",
     "PodProtocol",
     "ArgumentGroup",
-    "SymmetricGroup",
     "PipelineElementProtocol",
     "FunctionPodProtocol",
     "OperatorPodProtocol",

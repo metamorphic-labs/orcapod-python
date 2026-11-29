@@ -463,6 +463,32 @@ def key_row_identifier(key: Sequence[tuple[str, object]]) -> str:
     return json.dumps(dict(key), separators=(",", ":"), ensure_ascii=False)
 
 
+def is_source_row_identifier(value: str) -> bool:
+    """Recognize the exact positional and keyed row ID formats a source writes."""
+    try:
+        if value.startswith("row_"):
+            position = int(value.removeprefix("row_"))
+            return position >= 0 and positional_row_identifier(position) == value
+        if not value.startswith("{"):
+            return False
+        decoded: object = json.loads(value)
+        if not isinstance(decoded, dict) or not decoded:
+            return False
+        # Arrow integer keys span signed int64 and unsigned uint64. Re-encoding
+        # also rules out alternate JSON spellings and duplicate columns.
+        key = cast("dict[str, object]", decoded)
+        return (
+            all(
+                isinstance(item, (str, bool))
+                or (isinstance(item, int) and -(2**63) <= item < 2**64)
+                for item in key.values()
+            )
+            and key_row_identifier(tuple(key.items())) == value
+        )
+    except (ValueError, RecursionError):
+        return False
+
+
 def key_column_type_allowed(arrow_type: pa.DataType) -> bool:
     """Whether a column of ``arrow_type`` may be a key column (ITL-1154).
 

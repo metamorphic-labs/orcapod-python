@@ -38,6 +38,7 @@ from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes import OperatorJobNode
+from orcapod.core.nodes.operator_node import _InputTap  # pyright: ignore[reportPrivateUsage]  # Exercise the actual job channel declaration.
 from orcapod.core.operators import (
     AddTags,
     Batch,
@@ -3516,6 +3517,153 @@ def test_non_tied_join_keeps_normalized_custom_system_tags() -> None:
         assert batched.sort_by("k").equals(table.sort_by("k"))
 
 
+def _imported_record_id_diamond(
+    record_format: str, *, nominated: bool, mixed: bool = False
+) -> tuple[StreamProtocol, StreamProtocol]:
+    """Build structurally tied branches carrying imported source and record IDs."""
+    from tests.test_hashing.golden.cases import tied_join_sources
+
+    root = cast(StreamProtocol, tied_join_sources()[0])
+    source_name = next(
+        name
+        for name in root.keys(columns={"system_tags": True})[0]
+        if name.startswith("_tag_source_id::")
+    )
+    prefix = "" if nominated else "_tag_"
+    digest = source_name.split("::")[1]
+    names = (f"{prefix}source_id::{digest}", f"{prefix}record_id::{digest}")
+    inputs = []
+    for index, owner in enumerate("0abcz", 1):
+        record = record_format.format(
+            s=index if record_format.startswith("row_0") else owner
+        )
+        values = [
+            {"k": 1, "l": 3, names[0]: f"arrow_table_v1:{owner}", names[1]: record}
+        ]
+        if mixed:
+            values.append(
+                {"k": 2, "l": 4, names[0]: f"arrow_table_v1:{owner}", names[1]: "row_1"}
+            )
+        table = pa.Table.from_pylist(
+            values,
+            schema=pa.schema(
+                [
+                    pa.field("k", pa.int64(), False),
+                    pa.field("l", pa.int64(), False),
+                    *(pa.field(name, pa.large_string(), False) for name in names),
+                ]
+            ),
+        )
+        inputs.append(
+            ArrowTableStream(
+                table,
+                tag_columns=["k", "l"],
+                data_tags=["k", "l"],
+                system_tag_columns=names if nominated else (),
+            )
+        )
+    shared, a, b, c, z = inputs
+    tied = (Join()(shared, a, z), Join()(shared, b, c))
+    assert tied[0].pipeline_hash() == tied[1].pipeline_hash()
+    return tied
+
+
+# Entry IDs from origin/main at 813c5110 in both orders and all three modes.
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("nominated", [False, True])
+@pytest.mark.parametrize(
+    ("record_format", "expected_id"),
+    [
+        (
+            "upstream-key-{s}",
+            "arrow_v1:000002619602fadbc4e9c4f8876d076490eff254d36eaf2bd14b7a69a231ee8eeaad67",
+        ),
+        (
+            "row_0{s}",
+            "arrow_v1:000002ee4ce206b1fc95d1a6d7938a7f333d9a35e6e74f499edc66fa6f68ce3a996a16",
+        ),
+        (
+            "row_-1",
+            "arrow_v1:000002757017d33839deb8fe4e02ee767b6b6cc9a2f049cb265f553c815a3c71647d17",
+        ),
+        (
+            '{{"key": "{s}"}}',
+            "arrow_v1:0000028300a6d3627e01f4c9ce6357d14fc974496c3b956fa103e3e98163b5d96da02f",
+        ),
+        (
+            '{{"key":"{s}","key":"{s}"}}',
+            "arrow_v1:000002aa6a7a9c9bb9919247d777b3e0bb3d5e21d9f1c45efc703ebcaabb7c3bac28ff",
+        ),
+        (
+            '["{s}"]',
+            "arrow_v1:000002b0b5d25b34e387ae370701538ff41cb0f825e2f1d52b4f8923fe75b29bf14a80",
+        ),
+        (
+            '{{"key":["{s}"]}}',
+            "arrow_v1:0000020ec7e92d7fd91dd2271949afff62a74207b96d414cc605491f0ddb10d183e17c",
+        ),
+        (
+            '{{"key":null}}',
+            "arrow_v1:00000280b9520e5f3709d374665909c01b47ee5a89fda7813b23f951ebca280cf1261c",
+        ),
+        (
+            '{{"key":1.5}}',
+            "arrow_v1:0000026fe73022d88a32a6d3e989c97262b1175dcbb74fafa0a0893186180e526cfc69",
+        ),
+        (
+            '{{"key":18446744073709551616}}',
+            "arrow_v1:00000255079a7005ff26346e80791eef68ef4995f9f1ea8794ddc5d52f58ead1013bc6",
+        ),
+        (
+            "{{}}",
+            "arrow_v1:00000280ad810da61ecfccefdeeaed1b53fc20d8547d6f86a3c9fbcfedb470804c0ec7",
+        ),
+        (
+            "",
+            "arrow_v1:000002fcb499f2bbed7282b89ba7b55279b975fd7983de52e9d7c3e4eb9f973a41517b",
+        ),
+    ],
+)
+def test_tied_imported_record_ids_keep_main_order(
+    mode: str, reverse: bool, nominated: bool, record_format: str, expected_id: str
+) -> None:
+    """A real root digest in imported field names cannot certify foreign row IDs."""
+    tied = _imported_record_id_diamond(record_format, nominated=nominated)
+    table, rows = _tied_join_outputs(mode, Join(), tied[::-1] if reverse else tied)
+    for position, owners in enumerate(("0ac", "0bz")):
+        source_names = sorted(
+            name
+            for name in table.column_names
+            if name.startswith("_tag_source_id::") and name.endswith(f":{position}")
+        )
+        assert [table[name][0].as_py() for name in source_names] == [
+            f"arrow_table_v1:{owner}" for owner in owners
+        ]
+    hasher = get_default_arrow_hasher()
+    assert [entry_id(hasher, tag, data).to_string() for tag, data in rows] == [
+        expected_id
+    ]
+
+
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tied_imported_record_ids_are_checked_per_row(mode: str, reverse: bool) -> None:
+    """A foreign ID uses legacy ordering regardless of the rows sent beside it."""
+    tied = _imported_record_id_diamond("upstream-key-{s}", nominated=True, mixed=True)
+    _, rows = _tied_join_outputs(mode, Join(), tied[::-1] if reverse else tied)
+    hasher = get_default_arrow_hasher()
+    # The first row keeps its main entry ID. The second has canonical positional IDs
+    # and keeps the certified branch ordering pinned by the generated diamond.
+    assert {
+        tag.as_dict()["k"]: entry_id(hasher, tag, data).to_string()
+        for tag, data in rows
+    } == {
+        1: "arrow_v1:000002619602fadbc4e9c4f8876d076490eff254d36eaf2bd14b7a69a231ee8eeaad67",
+        2: "arrow_v1:0000028a9b6e40369d0350a8b84ec071cd267d2ea581c8055bfa1e0ed55bc914af175d",
+    }
+
+
 @pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
 @pytest.mark.parametrize("reverse_inner", [False, True])
 @pytest.mark.parametrize("reverse_outer", [False, True])
@@ -3764,7 +3912,10 @@ def test_three_tied_join_bundles_keep_nested_and_folded_ids(aggregate: str) -> N
             assert {entry_id(hasher, tag, data) for tag, data in rows} == expected_ids
 
 
-def test_tied_join_row_channel_refuses_incompatible_custom_types() -> None:
+@pytest.mark.parametrize("empty_third", [False, True])
+def test_tied_join_row_channel_refuses_incompatible_custom_types(
+    empty_third: bool,
+) -> None:
     """A shared custom tag with incompatible Arrow types is refused before matching."""
 
     async def run() -> None:
@@ -3774,13 +3925,17 @@ def test_tied_join_row_channel_refuses_incompatible_custom_types() -> None:
             tag = Tag(pa.table({"k": [k], "l": [k], "_tag_revision": [value]}))
             await channel.writer.send((tag, Data({"x": 7})))
             await channel.writer.close()
+        if empty_third:
+            empty: Channel[Row] = Channel(buffer_size=2)
+            await empty.writer.close()
+            incoming.append(empty)
         digest = ArrowTableStream(
             pa.table({"k": [1], "l": [1], "x": [7]}), tag_columns=["k", "l"]
         ).pipeline_hash()
         await Join().async_execute(
             [channel.reader for channel in incoming],
             outgoing.writer,
-            input_pipeline_hashes=[digest, digest],
+            input_pipeline_hashes=[digest] * len(incoming),
         )
 
     with pytest.raises(
@@ -3788,3 +3943,45 @@ def test_tied_join_row_channel_refuses_incompatible_custom_types() -> None:
         match=r"_tag_revision.*incompatible Arrow types.*int64.*large_string",
     ):
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+def test_tied_join_checks_empty_input_system_tag_declarations(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared tag's type is checked even when the operand declaring it is empty."""
+    populated = _revision_type_stream("a", pa.array(["v", "v"], pa.large_string()))
+    table = populated.as_table(columns={"system_tags": True}).slice(0, 0)
+    empty = ArrowTableStream(table, tag_columns=["k", "l"], data_tags=["k", "l"])
+    schema = empty.arrow_schema()
+    declared = schema.set(
+        schema.get_field_index("_tag_revision"), pa.field("_tag_revision", pa.int64())
+    )
+    # Raw table streams require text tags. Emulate the Arrow schema handed in by a
+    # channel producer that declares a different type and has no rows to sample.
+    monkeypatch.setattr(empty, "arrow_schema", lambda: declared)
+    other = _revision_type_stream("b", pa.array(["w", "w"], pa.large_string()))
+    digest = populated.pipeline_hash()
+    assert empty.pipeline_hash() == other.pipeline_hash() == digest
+
+    async def run_rows(inputs: Sequence[StreamProtocol]) -> None:
+        incoming: list[Channel[Row]] = [Channel(buffer_size=2) for _ in inputs]
+        outgoing: Channel[Row] = Channel(buffer_size=2)
+        await Join().async_execute(
+            [
+                _InputTap(channel.reader, stream)
+                for channel, stream in zip(incoming, inputs, strict=True)
+            ],
+            outgoing.writer,
+            input_pipeline_hashes=[digest] * len(inputs),
+        )
+
+    for inputs in itertools.permutations((populated, empty, other)):
+        with pytest.raises(
+            InputValidationError,
+            match=r"_tag_revision.*incompatible Arrow types.*int64.*large_string",
+        ):
+            if mode == "rows":
+                asyncio.run(asyncio.wait_for(run_rows(inputs), timeout=4))
+            else:
+                _ = _tied_join_outputs(mode, Join(), inputs)

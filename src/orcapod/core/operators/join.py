@@ -4,11 +4,19 @@ import itertools
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Collection,
+    Iterator,
+    Sequence,
+)
 from typing import Any, ClassVar, get_args
 
 import polars as pl
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from orcapod.types.explanation import plain_repr
 from orcapod.core.operators.meta_columns import (
@@ -47,6 +55,7 @@ from orcapod.core.streams.base import shared_zero_row_memo
 from orcapod.core.operators.batch import BATCH_FOLD_LABEL
 from orcapod.core.operators.group_by import GROUP_BY_FOLD_LABEL
 from orcapod.core.sources.source_ids import parse_source_id
+from orcapod.core.sources.stream_builder import is_source_row_identifier
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
@@ -171,7 +180,7 @@ def _provenance_value_pair(source: object, record: object, *, folded: bool) -> b
         _ = parse_source_id(source)
     except ValueError:
         return False
-    return bool(record)
+    return is_source_row_identifier(record)
 
 
 def _order_provenance_bundles(
@@ -195,6 +204,9 @@ def _order_provenance_bundles(
             if (names := by_suffix.get(constants.BLOCK_SEPARATOR + suffix)) is not None:
                 names.add(base)
 
+    original = table
+    custom_rows: set[int] = set()
+    moved_columns: list[str] = []
     for suffixes in groups.values():
         suffixes.sort(
             key=lambda suffix: int(suffix.rsplit(constants.FIELD_SEPARATOR, 1)[1])
@@ -227,19 +239,24 @@ def _order_provenance_bundles(
             for source, _ in pairs[0]
         ]
         ordered = []
-        for row in zip(*values, strict=True):
-            if any(
+        for index, row in enumerate(zip(*values, strict=True)):
+            if index in custom_rows or any(
                 not _provenance_value_pair(source, record, folded=is_folded)
                 for bundle in row
                 for source, record, is_folded in zip(
                     bundle[::2], bundle[1::2], folded, strict=True
                 )
             ):
-                return None
+                custom_rows.add(index)
+                ordered.append(row)
+                continue
             # The paired source and record IDs are plain strings. A joined
             # operand has one pair per leaf, in the same order in every operand.
             ordered.append(sorted(row))
+        if custom_rows and len(custom_rows) == table.num_rows:
+            return None
         for position, bundle in enumerate(bundles):
+            moved_columns.extend(bundle)
             for index, name in enumerate(bundle):
                 field = pa.field(name, pa.large_string(), nullable=False)
                 table = table.set_column(
@@ -249,6 +266,18 @@ def _order_provenance_bundles(
                         [row[position][index] for row in ordered], type=field.type
                     ),
                 )
+    if custom_rows:
+        # Certification must yield the same answer for a row on its own or in
+        # a batch. Use the historical ordering only for its custom rows.
+        legacy = arrow_utils.sort_system_tag_values(original)
+        custom = pa.array([index in custom_rows for index in range(table.num_rows)])
+        for name in moved_columns:
+            index = table.schema.get_field_index(name)
+            table = table.set_column(
+                index,
+                table.schema.field(index),
+                pc.if_else(custom, legacy[name], table[name]),
+            )
     return table
 
 
@@ -1204,7 +1233,10 @@ class Join(NonZeroInputOperator):
                 return
 
             suffixes = self._compute_system_tag_suffixes(input_pipeline_hashes)
-            await self._streaming_join(inputs, output, suffixes)
+            checked_inputs = self._validate_tied_row_inputs(
+                inputs, input_pipeline_hashes
+            )
+            await self._streaming_join(checked_inputs, output, suffixes)
         except BaseExceptionGroup as group:
             errors, rest = group.split(_TiedSystemTagTypeError)
             if errors is None or rest is not None:
@@ -1216,9 +1248,51 @@ class Join(NonZeroInputOperator):
         finally:
             await output.close()
 
+    @staticmethod
+    def _validate_tied_row_inputs(
+        inputs: Sequence[ReadableChannel[tuple[TagProtocol, DataProtocol]]],
+        hashes: Sequence[ContentHash],
+    ) -> list[AsyncIterable[tuple[TagProtocol, DataProtocol]]]:
+        """Check tied channel declarations before reading, using rows for bare channels."""
+        from orcapod.core.nodes.operator_node import job_input_stream
+
+        async def check_first(
+            reader: ReadableChannel[tuple[TagProtocol, DataProtocol]],
+            schemas: list[pa.Schema],
+        ) -> AsyncIterator[tuple[TagProtocol, DataProtocol]]:
+            rows = aiter(reader)
+            first = await anext(rows, None)
+            if first is None:
+                return
+            if (table := Join._system_tag_table(first[0])) is not None:
+                _check_tied_system_tag_types([*schemas, table.schema])
+                schemas.append(table.schema)
+            yield first
+            async for row in rows:
+                yield row
+
+        groups: dict[ContentHash, list[int]] = {}
+        for index, digest in enumerate(hashes):
+            groups.setdefault(digest, []).append(index)
+        checked: list[AsyncIterable[tuple[TagProtocol, DataProtocol]]] = list(inputs)
+        with shared_zero_row_memo():
+            for positions in groups.values():
+                if len(positions) < 2:
+                    continue
+                schemas: list[pa.Schema] = []
+                for index in positions:
+                    stream = job_input_stream(inputs[index])
+                    schema = stream.arrow_schema() if stream is not None else None
+                    if schema is None:
+                        checked[index] = check_first(inputs[index], schemas)
+                    else:
+                        schemas.append(schema)
+                _check_tied_system_tag_types(schemas)
+        return checked
+
     async def _streaming_join(
         self,
-        inputs: Sequence[ReadableChannel[tuple[TagProtocol, DataProtocol]]],
+        inputs: Sequence[AsyncIterable[tuple[TagProtocol, DataProtocol]]],
         output: WritableChannel[tuple[TagProtocol, DataProtocol]],
         suffixes: list[str],
     ) -> None:
@@ -1252,16 +1326,6 @@ class Join(NonZeroInputOperator):
                 inputs[right_idx],
                 output,
                 merge_fn,
-                check_first_pair=(
-                    (
-                        lambda left, right: self._check_tied_system_tag_types(
-                            (left, right)
-                        )
-                    )
-                    if pair_suffixes[0].rsplit(":", 1)[0]
-                    == pair_suffixes[1].rsplit(":", 1)[0]
-                    else None
-                ),
             )
             return
 
@@ -1291,7 +1355,7 @@ class Join(NonZeroInputOperator):
 
     async def _staggered_join(
         self,
-        inputs: Sequence[ReadableChannel[tuple[TagProtocol, DataProtocol]]],
+        inputs: Sequence[AsyncIterable[tuple[TagProtocol, DataProtocol]]],
         output: WritableChannel[tuple[TagProtocol, DataProtocol]],
         suffixes: list[str],
     ) -> None:
@@ -1325,16 +1389,6 @@ class Join(NonZeroInputOperator):
         first_rows: dict[int, tuple[TagProtocol, DataProtocol]] = {}
 
         repeated_suffixes = repeated_system_tag_suffixes(suffixes)
-        positions_by_digest: dict[str, set[int]] = {}
-        for position, input_index in enumerate(canon_order):
-            digest = suffixes[input_index].rsplit(":", 1)[0]
-            positions_by_digest.setdefault(digest, set()).add(position)
-        ties = {
-            position: positions
-            for positions in positions_by_digest.values()
-            if len(positions) > 1
-            for position in positions
-        }
 
         def declare(position: int, tag: TagProtocol, data: DataProtocol) -> None:
             for other, (other_tag, other_data) in sorted(first_rows.items()):
@@ -1343,10 +1397,6 @@ class Join(NonZeroInputOperator):
                 else:
                     self._check_merged_token_types(tag, data, other_tag, other_data)
             first_rows[position] = (tag, data)
-            if (tied := ties.get(position)) and tied <= first_rows.keys():
-                self._check_tied_system_tag_types(
-                    [first_rows[i][0] for i in sorted(tied)]
-                )
 
         async with asyncio.TaskGroup() as tg:
             # Pre-rename system tags for each input so binary joins
@@ -1398,15 +1448,13 @@ class Join(NonZeroInputOperator):
 
     async def _binary_streaming_join(
         self,
-        left: ReadableChannel[tuple[TagProtocol, DataProtocol]],
-        right: ReadableChannel[tuple[TagProtocol, DataProtocol]],
+        left: AsyncIterable[tuple[TagProtocol, DataProtocol]],
+        right: AsyncIterable[tuple[TagProtocol, DataProtocol]],
         output: WritableChannel[tuple[TagProtocol, DataProtocol]],
         merge_fn: Callable[
             [TagProtocol, DataProtocol, TagProtocol, DataProtocol],
             tuple[TagProtocol, DataProtocol],
         ],
-        *,
-        check_first_pair: Callable[[TagProtocol, TagProtocol], None] | None = None,
     ) -> None:
         """Binary symmetric hash join.
 
@@ -1427,7 +1475,7 @@ class Join(NonZeroInputOperator):
         queue: asyncio.Queue = asyncio.Queue(maxsize=64)
 
         async def _drain(
-            ch: ReadableChannel[tuple[TagProtocol, DataProtocol]],
+            ch: AsyncIterable[tuple[TagProtocol, DataProtocol]],
             side: int,
         ) -> None:
             async for item in ch:
@@ -1466,8 +1514,6 @@ class Join(NonZeroInputOperator):
                             continue
                         this_keys = set(tag.keys())
                         other_keys = set(buffers[other][0][0].keys())
-                        if check_first_pair is not None:
-                            check_first_pair(tag, buffers[other][0][0])
                         shared_keys = tuple(sorted(this_keys & other_keys))
                         # Check the key types once, on the first row of each side,
                         # so the error does not depend on whether any values match.
@@ -1583,7 +1629,7 @@ class Join(NonZeroInputOperator):
 
     @staticmethod
     async def _rename_sys_tags(
-        ch_in: ReadableChannel[tuple[TagProtocol, DataProtocol]],
+        ch_in: AsyncIterable[tuple[TagProtocol, DataProtocol]],
         ch_out: WritableChannel[tuple[TagProtocol, DataProtocol]],
         suffix: str,
         repeated_suffixes: Collection[str],
@@ -1694,17 +1740,6 @@ class Join(NonZeroInputOperator):
             if name.startswith(constants.SYSTEM_TAG_PREFIX)
         ]
         return tag.as_table(columns=columns).select(names) if names else None
-
-    @staticmethod
-    def _check_tied_system_tag_types(tags: Collection[TagProtocol]) -> None:
-        """Check shared system-tag declarations before matching tied rows."""
-        _check_tied_system_tag_types(
-            [
-                table.schema
-                for tag in tags
-                if (table := Join._system_tag_table(tag)) is not None
-            ]
-        )
 
     @staticmethod
     def _build_legacy_tag(

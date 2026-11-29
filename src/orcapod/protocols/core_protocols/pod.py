@@ -71,19 +71,19 @@ class PodProtocol(TraceableProtocol, Protocol):
         Describe symmetry/ordering constraints on input arguments.
 
         Returns a structure encoding which arguments can be reordered:
-        - SymmetricGroup: Arguments commute (order doesn't matter)
+        - frozenset: Arguments commute (order doesn't matter)
         - OrderedGroup (tuple): Arguments have fixed positions
         - Nesting expresses partial symmetry
 
         Examples:
             Full symmetry (Join):
-                return SymmetricGroup((a, b, c))
+                return frozenset([a, b, c])
 
             No symmetry (Concatenate):
                 return (a, b, c)
 
             Partial symmetry:
-                return (SymmetricGroup((a, b)), c)
+                return (frozenset([a, b]), c)
                 # a,b are interchangeable, c has fixed position
         """
         ...
