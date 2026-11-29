@@ -928,6 +928,8 @@ tokens, ITL-1425), and with the sorted mapping the source id is the source's ide
 origin enters only through the schema). The
 config type key stays derived. DerivedSource without tags_as_data (a job node's stored records)
 keeps its old identity; do not change it (ITL-956).
+The tags_as_data argument is provisional and may be removed (ITL-1020), so when in
+doubt start with a data-tag, or start with data and promote it to a data-tag if needed.
 
 ### Two identity chains
 

@@ -226,7 +226,6 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
     ) -> None:
         self._type_converter = type_converter
         self._python_hasher = python_hasher
-        self._current_field_path: list[str] = []
         self._column_handlers: dict[
             LogicalTypeIdentifier,
             tuple[str | None, type | None, PythonTypeHandlerProtocol | None],
@@ -268,8 +267,7 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
             self._check_metadata_field(field)
             return field.with_type(self.hashed_type(arrow_type))
         except ValueHashMismatchError as exc:
-            path = (field.name, *exc.field_path)
-            raise exc.for_column(field.name, field_path=path) from exc
+            raise exc.at_location(field.name, column=field.name) from exc
 
     def hashed_type(self, arrow_type: "pa.DataType") -> "pa.DataType":
         """Return the type the members of ``arrow_type`` are hashed under.
@@ -307,6 +305,17 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         identifier = arrow_type_identifier(extension_type)
         if identifier in self._column_handlers:
             return self._column_handlers[identifier]
+        try:
+            resolution = self._resolve_column_handler(extension_type, identifier)
+        except ValueHashMismatchError as exc:
+            raise exc.at_location(identifier=identifier) from exc
+        self._column_handlers[identifier] = resolution
+        return resolution
+
+    def _resolve_column_handler(
+        self, extension_type: pa.ExtensionType, identifier: LogicalTypeIdentifier
+    ) -> tuple[str | None, type | None, PythonTypeHandlerProtocol | None]:
+        """Resolve the handler for the scalar logical type of a column."""
         element = identifier
         while (inner := container_element_identifier(element)) is not None:
             element = inner
@@ -351,10 +360,8 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
                         concrete_type
                     )
                 )
-            require_value_hash_handler(identifier, declaration, handler)
-        resolution = (declaration, concrete_type, handler)
-        self._column_handlers[identifier] = resolution
-        return resolution
+            require_value_hash_handler(element, declaration, handler)
+        return declaration, concrete_type, handler
 
     def _hashes_extension(self, extension_type: pa.ExtensionType) -> bool:
         """Return whether the validated declaration calls for a handler."""
@@ -370,6 +377,13 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         identifier = LogicalTypeIdentifier(
             name.decode("utf-8"), metadata.get(b"ARROW:extension:metadata", b"")
         )
+        try:
+            self._validate_storage_identifier(identifier)
+        except ValueHashMismatchError as exc:
+            raise exc.at_location(identifier=identifier) from exc
+
+    def _validate_storage_identifier(self, identifier: LogicalTypeIdentifier) -> None:
+        """Check whether a logical identifier permits hashing its stored field."""
         element = identifier
         while (inner := container_element_identifier(element)) is not None:
             element = inner
@@ -386,19 +400,17 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
             )
         except ValueHashMismatchError as exc:
             if declaration == "stored":
-                raise ValueHashMismatchError(
-                    identifier, declaration, exc.found
-                ) from exc
+                raise ValueHashMismatchError(element, declaration, exc.found) from exc
             logical_type = None
         if declaration != "stored":
             raise ValueHashMismatchError(
-                identifier, declaration, "only the Arrow storage type for this field"
+                element, declaration, "only the Arrow storage type for this field"
             )
         if logical_type is not None and isinstance(logical_type.python_type, type):
             handler = self._python_hasher.type_handler_registry.get_handler_for_type(
                 logical_type.python_type
             )
-            require_value_hash_handler(identifier, declaration, handler)
+            require_value_hash_handler(element, declaration, handler)
 
     def visit_extension(
         self,
@@ -423,33 +435,31 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
                     declaration,
                     f"incompatible container storage {storage_type}",
                 )
-            logical_type = (
-                self._type_converter.get_logical_type_by_arrow_extension_name(
-                    element.name
-                )
-            )
-            if logical_type is not None:
-                template = logical_type.get_arrow_extension_type()
-            elif container_element_identifier(element) is not None:
-                template = (
-                    self._type_converter.register_logical_type_from_arrow_metadata(
-                        element.name, element.metadata, storage_type.value_type
+            try:
+                logical_type = (
+                    self._type_converter.get_logical_type_by_arrow_extension_name(
+                        element.name
                     )
                 )
-                assert isinstance(template, pa.ExtensionType)
-            else:
-                raise ValueHashMismatchError(
-                    identifier, declaration, "no loaded logical type for the element"
+                if logical_type is not None:
+                    template = logical_type.get_arrow_extension_type()
+                elif container_element_identifier(element) is not None:
+                    template = (
+                        self._type_converter.register_logical_type_from_arrow_metadata(
+                            element.name, element.metadata, storage_type.value_type
+                        )
+                    )
+                    assert isinstance(template, pa.ExtensionType)
+                else:
+                    raise ValueHashMismatchError(
+                        element, declaration, "no loaded logical type for the element"
+                    )
+                element_type = template.__arrow_ext_deserialize__(
+                    storage_type.value_type, element.metadata
                 )
-            element_type = template.__arrow_ext_deserialize__(
-                storage_type.value_type, element.metadata
-            )
-            try:
                 values = [self.visit(element_type, value)[1] for value in storage_value]
             except ValueHashMismatchError as exc:
-                raise ValueHashMismatchError(
-                    identifier, declaration, exc.found
-                ) from exc
+                raise exc.at_location("[*]", identifier=identifier) from exc
             return pa.large_binary(), prefix + _encode_container_elements(values)
 
         assert python_type is not None and handler is not None
@@ -489,11 +499,10 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         """Recurse into list elements."""
         if data is None:
             return list_type, None
-        self._current_field_path.append("[*]")
         try:
             return self._visit_list_elements(list_type, data)
-        finally:
-            self._current_field_path.pop()
+        except ValueHashMismatchError as exc:
+            raise exc.at_location(list_type.value_field.name) from exc
 
     def visit_map(
         self, map_type: "pa.MapType", data: dict | None
@@ -518,13 +527,12 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
         new_data = {}
 
         for field in struct_type:
-            self._current_field_path.append(field.name)
             try:
                 field_data = data.get(field.name)
                 new_field_type, new_field_data = self.visit(field.type, field_data)
                 new_fields.append(pa.field(field.name, new_field_type))
                 new_data[field.name] = new_field_data
-            finally:
-                self._current_field_path.pop()
+            except ValueHashMismatchError as exc:
+                raise exc.at_location(field.name) from exc
 
         return pa.struct(new_fields), new_data

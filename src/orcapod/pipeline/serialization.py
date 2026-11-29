@@ -2158,6 +2158,28 @@ def saved_fall_through_tags(descriptor: dict[str, Any]) -> tuple[str, ...]:
 NESTED_SOURCE_CONFIG_KEYS = ("inner_source", "origin")
 
 
+def warn_saved_tags_as_data(config: dict[str, Any]) -> None:
+    """Warn from saved source configs, including any source that cannot be rebuilt."""
+    from orcapod.core.sources.derived_source import DerivedSource
+    from orcapod.core.sources.provisional import warn_provisional_tags_as_data
+    from orcapod.core.sources.spiraldb_table_source import SpiralDBTableSource
+
+    if config.get("tags_as_data"):
+        kind = config.get("source_type")
+        if kind == DerivedSource.SOURCE_KIND:
+            # A node-backed config has no embedded origin and does not distinguish
+            # as_source() from an explicit DerivedSource over the same node.
+            warn_provisional_tags_as_data(
+                "node.as_source()" if config.get("origin") is None else "DerivedSource"
+            )
+        elif kind == SpiralDBTableSource.SOURCE_KIND:
+            warn_provisional_tags_as_data("SpiralDBTableSource")
+    for key in NESTED_SOURCE_CONFIG_KEYS:
+        nested = config.get(key)
+        if isinstance(nested, dict):
+            warn_saved_tags_as_data(cast("dict[str, Any]", nested))
+
+
 def check_saved_source_config(config: dict[str, Any]) -> None:
     """Refuse a saved source config whose own entries are malformed.
 

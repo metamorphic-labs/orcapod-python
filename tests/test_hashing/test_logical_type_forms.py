@@ -41,10 +41,12 @@ from orcapod.contexts import get_default_context
 from orcapod.core.nodes.source_node import SourceNode
 from orcapod.core.operators import Index, MapData, Pick
 from orcapod.core.sources import ArrowTableSource, PollingSource
+from orcapod.core.sources.stream_builder import SourceStreamBuilder
+from orcapod.core.streams import ArrowTableStream
 from orcapod.core.streams.base import typed_arrow_schemas, typed_zero_row_table
 
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import SourceSpecMismatchError
+from orcapod.errors import InputValidationError, SourceSpecMismatchError
 from orcapod.pipeline import (
     AsyncPipelineOrchestrator,
     Pipeline,
@@ -298,19 +300,29 @@ class _TableImpl:
 
 
 @pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
-@pytest.mark.parametrize("form", ["live", "metadata"])
-def test_a_polling_source_declared_in_metadata_form_takes_its_rows(form: str) -> None:
-    """A metadata-form ``Path`` declares ``Path`` and takes its rows."""
+def test_a_polling_source_declared_in_live_form_takes_its_rows() -> None:
+    """A live Path declaration supplies Path rows."""
     table = _path_table()
-    declared = table.schema if form == "live" else _metadata_form(table.schema)
     source = PollingSource(
-        _TableImpl(table, declared),
+        _TableImpl(table, table.schema),
         tag_columns=["k", "g"],
         record_id_columns=["k", "g"],
         source_id="forms",
     )
     assert source.output_schema()[1]["x"] is Path
     assert source.as_table().num_rows == 2
+
+
+def test_a_polling_source_refuses_a_stored_form_declaration() -> None:
+    """Even with live rows, an external source declaration needs live fields."""
+    table = _path_table()
+    with pytest.raises(InputValidationError, match=r"'w'.*'x'.*stored form"):
+        _ = PollingSource(
+            _TableImpl(table, _metadata_form(table.schema)),
+            tag_columns=["k", "g"],
+            record_id_columns=["k", "g"],
+            source_id="forms",
+        )
 
 
 @pytest.mark.parametrize("form", ["live", "metadata"])
@@ -610,17 +622,19 @@ NESTED_CASES = [
 
 @pytest.mark.parametrize("container", SOURCE_CONTAINERS)
 def test_a_nested_labelled_field_in_storage_form_is_refused(container: str) -> None:
-    """A source must not hash a File as a path inside a plain Arrow container."""
+    """A source read refuses to hash a File stored inside a plain Arrow container."""
     _, _, table = _nested(container, "File")
     for data_names in (["x", "w"], ["w", "x"]):
         with pytest.raises(ValueHashMismatchError) as raised:
-            ArrowTableSource(
+            SourceStreamBuilder(get_default_context()).build(
                 table.select(["k", "g", *data_names]),
                 tag_columns=["g", "k"],
-                tag_only_columns=True,
+                kind_part="arrow_table_v1",
+                from_origin=True,
             )
         assert raised.value.column == data_names[0]
-        assert raised.value.field_path == (data_names[0], "p")
+        assert raised.value.field_path[0] == data_names[0]
+        assert raised.value.field_path[-1] == "p"
         assert raised.value.stored.name == "orcapod.file"
         assert raised.value.declared == "sha256"
 
@@ -655,39 +669,47 @@ def test_an_arrow_declared_slot_with_a_nested_identifier_works(
 
 @pytest.mark.parametrize(("container", "identifier"), NESTED_CASES)
 class TestNestedIdentifier:
-    """An identifier nested in a plain struct or list: the source, its slots, a save and load."""
+    """Nested stored identifiers in an internal stream, its slots, and its saved form."""
 
-    def _source(self, table: pa.Table) -> ArrowTableSource:
-        """An in-memory source of ``table`` with tags ``k``, ``g``."""
-        return ArrowTableSource(
-            table, tag_columns=["k", "g"], tag_only_columns=True, source_id="nested"
+    def _stream(self, table: pa.Table) -> ArrowTableStream:
+        """Build a stream like an internal read, with provenance for pipeline binding."""
+        return (
+            SourceStreamBuilder(get_default_context())
+            .build(
+                table,
+                tag_columns=["k", "g"],
+                source_name="nested",
+                kind_part="arrow_table_v1",
+                from_origin=True,
+            )
+            .stream
         )
 
     @pytest.mark.parametrize("live", [False, True], ids=["storage child", "live child"])
-    def test_an_arrow_declared_slot_is_the_source_and_its_stream_slot(
+    def test_an_arrow_declared_slot_matches_the_stream_slot(
         self, container: str, identifier: str, live: bool
     ) -> None:
-        """Declared slot, stream slot and source: one Python schema, Arrow schema and hash."""
+        """Declared slot and internal stream slot have the same schemas and hash."""
         tags, data, table = _nested(container, identifier, live=live)
-        source = self._source(table)
+        stream = self._stream(table)
         declared = SourceNode(name="src", tag_schema=tags, data_schema=data)
-        from_stream = SourceNode.from_stream(source, name="src")
+        from_stream = SourceNode.from_stream(stream, name="src")
         # One Python schema, one Arrow schema, one pipeline hash (coordinator's
         # condition on the declaration form, PR 454).
         assert declared.pipeline_hash() == from_stream.pipeline_hash()
-        assert declared.pipeline_hash() == source.pipeline_hash()
+        assert declared.pipeline_hash() == stream.pipeline_hash()
         assert declared.output_schema() == from_stream.output_schema()
-        assert declared.output_schema() == source.output_schema()
+        assert declared.output_schema() == stream.output_schema()
         assert typed_arrow_schemas(declared) == typed_arrow_schemas(from_stream)
-        assert typed_arrow_schemas(declared) == typed_arrow_schemas(source)
+        assert typed_arrow_schemas(declared) == typed_arrow_schemas(stream)
         for tags_or_data in typed_arrow_schemas(declared):
             assert tags_or_data.empty_table().num_rows == 0
 
     def test_the_identifier_is_part_of_the_hash(
         self, container: str, identifier: str
     ) -> None:
-        """Without its nested identifier, the source is another identity."""
-        tags, data, table = _nested(container, identifier)
+        """Without its nested identifier, the stream has another identity."""
+        _, _, table = _nested(container, identifier)
         plain = table.cast(
             pa.schema(
                 [
@@ -697,7 +719,7 @@ class TestNestedIdentifier:
             )
         )
         assert (
-            self._source(plain).pipeline_hash() != self._source(table).pipeline_hash()
+            self._stream(plain).pipeline_hash() != self._stream(table).pipeline_hash()
         )
 
     @pytest.mark.parametrize("live", [False, True], ids=["storage child", "live child"])
@@ -713,16 +735,16 @@ class TestNestedIdentifier:
         assert restored.empty_table().num_rows == 0
         assert restored == _data_schema(table.schema)
         assert _hasher().hash_schema(restored) == _hasher().hash_schema(data)
-        source_types = self._source(table).output_schema()[1]
+        source_types = self._stream(table).output_schema()[1]
         restored_types = _converter().arrow_schema_to_python_schema(restored)
         assert dict(restored_types) == dict(source_types)
 
     def test_a_saved_slot_loads_and_binds(
         self, container: str, identifier: str, tmp_path: Path
     ) -> None:
-        """Both slot forms save and load to the source's identity, and the loaded slot runs."""
+        """Both slot forms save and load to the stream's identity, and the slot runs."""
         tags, data, table = _nested(container, identifier)
-        source = self._source(table)
+        source = self._stream(table)
         slots = {
             "declared": SourceNode(name="src", tag_schema=tags, data_schema=data),
             "from a stream": SourceNode.from_stream(source, name="src"),
@@ -749,7 +771,7 @@ class TestNestedIdentifier:
             job = PipelineJob(name="nested", database=InMemoryArrowDatabase())
             with job:
                 MapData({"x": "z"})(loaded_slot, label="renamed")
-            job.bind(sources={"src": self._source(table)})
+            job.bind(sources={"src": self._stream(table)})
             job.run()
             assert job.nodes["renamed"].as_table().num_rows == 2, label
 

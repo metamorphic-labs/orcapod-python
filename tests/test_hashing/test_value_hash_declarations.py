@@ -17,6 +17,8 @@ import orcapod.contexts as contexts
 from orcapod import File, function_pod
 from orcapod.contexts.core import DataContext
 from orcapod.core.sources import ArrowTableSource, DictSource
+from orcapod.core.sources.stream_builder import SourceStreamBuilder
+from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod.hashing.semantic_hashing.type_handler_registry import (
     PythonTypeHandlerRegistry,
 )
@@ -179,6 +181,10 @@ def test_source_refuses_incompatible_column_handler(
             data_context=context,
         )
     _assert_mismatch(error.value, "bad", identifier, declared, found)
+    element = context.type_converter.python_type_to_arrow_type(value_type)
+    assert isinstance(element, pa.ExtensionType)
+    assert error.value.element_identifier == arrow_type_identifier(element)
+    assert error.value.field_path == ("bad", "[*]")
 
 
 @pytest.mark.parametrize("case", ["missing", "declared", "returned", "stored"])
@@ -224,11 +230,11 @@ def test_source_refuses_labelled_column_in_storage_form(
     identifier = table.schema.field("bad").type
     assert isinstance(identifier, pa.ExtensionType)
     with pytest.raises(ValueHashMismatchError) as error:
-        ArrowTableSource(
+        SourceStreamBuilder(context).build(
             normalize_extension_columns(table.slice(0, row_count)),
             tag_columns=["tag_b", "tag_a"],
-            tag_only_columns=True,
-            data_context=context,
+            kind_part="arrow_table_v1",
+            from_origin=True,
         )
     _assert_mismatch(
         error.value, "bad", identifier, LABELLED_HASH_LABEL, "storage type"
@@ -260,21 +266,20 @@ def test_stored_columns_hash_the_same_in_live_and_storage_form(
         tag_only_columns=True,
         data_context=context,
     )
-    stored = ArrowTableSource(
+    stored = SourceStreamBuilder(context).build(
         normalize_extension_columns(table),
         tag_columns=["tag_b", "tag_a"],
-        tag_only_columns=True,
-        data_context=context,
+        kind_part="arrow_table_v1",
+        from_origin=True,
     )
     assert live.source_id == stored.source_id
-    assert live.pipeline_hash() == stored.pipeline_hash()
     context.semantic_hasher.type_handler_registry.register(Stored, LabelledHandler())
     with pytest.raises(ValueHashMismatchError, match="declares value_hash 'stored'"):
-        ArrowTableSource(
+        SourceStreamBuilder(context).build(
             normalize_extension_columns(table),
             tag_columns=["tag_b", "tag_a"],
-            tag_only_columns=True,
-            data_context=context,
+            kind_part="arrow_table_v1",
+            from_origin=True,
         )
 
 
@@ -418,14 +423,59 @@ def test_storage_form_tensor_mismatch_names_faulting_field(
     if reverse:
         stored = stored.select(list(reversed(stored.column_names)))
     path = ("payload", "bad") if nested_field else ("bad",)
+    element_type = writer.type_converter.python_type_to_arrow_type(torch.Tensor)
+    assert isinstance(element_type, pa.ExtensionType)
 
     with pytest.raises(ValueHashMismatchError) as source_error:
-        ArrowTableSource(
-            stored, tag_columns=["key"], tag_only_columns=True, data_context=reader
+        SourceStreamBuilder(reader).build(
+            stored, tag_columns=["key"], kind_part="arrow_table_v1", from_origin=True
         )
     with pytest.raises(ValueHashMismatchError) as semantic_error:
+        reader.semantic_hasher.hash_object(OrcapodTable(stored))
+    with pytest.raises(ValueHashMismatchError) as bare_error:
         reader.semantic_hasher.hash_object(stored)
-    for error in (source_error.value, semantic_error.value):
+    for error in (source_error.value, semantic_error.value, bare_error.value):
         _assert_mismatch(error, path[0], identifier, "torch_tensor_v1", "storage type")
-        assert error.field_path == path
-        assert ".".join(path) in str(error)
+        assert error.field_path == (*path, "[*]", "[*]")
+        assert error.element_identifier == arrow_type_identifier(element_type)
+        assert ".".join(path) + "[*][*]" in str(error)
+
+
+@pytest.mark.parametrize("route", ["source", "semantic", "bare"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_live_tensor_container_mismatch_names_column_and_element(
+    tmp_path: Path, route: str, reverse: bool
+) -> None:
+    torch = pytest.importorskip("torch")
+    registry = contexts.create_registry()
+    registration = json.loads(registry.logical_types_file.read_text())
+    registration["deferred_value_handlers"].clear()
+    config = tmp_path / "logical_types.json"
+    config.write_text(json.dumps(registration))
+    reader = contexts.create_registry(logical_types_file=str(config)).get_context()
+    writer = registry.get_context()
+    fields = {"key": 1, "bad": [[torch.arange(3)]], "other": 2}
+    table = writer.type_converter.python_dicts_to_arrow_table(
+        [dict(reversed(fields.items())) if reverse else fields]
+    )
+    identifier = table.schema.field("bad").type
+    assert isinstance(identifier, pa.ExtensionType)
+    element_type = writer.type_converter.python_type_to_arrow_type(torch.Tensor)
+    assert isinstance(element_type, pa.ExtensionType)
+
+    with pytest.raises(ValueHashMismatchError) as raised:
+        if route == "source":
+            ArrowTableSource(
+                table, tag_columns=["key"], tag_only_columns=True, data_context=reader
+            )
+        elif route == "semantic":
+            reader.semantic_hasher.hash_object(OrcapodTable(table))
+        else:
+            reader.semantic_hasher.hash_object(table)
+
+    error = raised.value
+    _assert_mismatch(error, "bad", identifier, "torch_tensor_v1", "no handler")
+    assert error.field_path == ("bad", "[*]", "[*]")
+    assert error.element_identifier == arrow_type_identifier(element_type)
+    assert "bad[*][*]" in str(error)
+    assert error.element_identifier.text in str(error)

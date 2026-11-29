@@ -119,8 +119,9 @@ class LogicalTypeIdentifierError(ValueError):
 class ValueHashMismatchError(LogicalTypeIdentifierError):
     """A logical type's column value hash cannot be honored in this context.
 
-    `column` names the top-level column. `field_path` includes that column and
-    each nested Arrow field leading to the identifier.
+    `stored` is the enclosing logical identifier. `element_identifier` identifies
+    the type whose declaration failed. `field_path` leads from the column to that
+    type, using `[*]` for a container element.
     """
 
     def __init__(
@@ -131,6 +132,7 @@ class ValueHashMismatchError(LogicalTypeIdentifierError):
         column: str | None = None,
         *,
         field_path: tuple[str, ...] = (),
+        element_identifier: LogicalTypeIdentifier | None = None,
     ) -> None:
         self.stored = identifier
         self.readable = ()
@@ -140,27 +142,55 @@ class ValueHashMismatchError(LogicalTypeIdentifierError):
         )
         self.declared = declared
         self.found = found
+        self.element_identifier = element_identifier or identifier
         subject = f"Column {column!r}" if column is not None else "Logical type"
         if len(self.field_path) > 1:
-            subject = f"Field {'.'.join(self.field_path)!r}"
+            path = ".".join(self.field_path).replace(".[*]", "[*]")
+            subject += f" at {path!r}"
+        detail = f"{subject} {identifier.text!r}"
+        if self.element_identifier != identifier:
+            detail += f", element {self.element_identifier.text!r},"
         ValueError.__init__(
             self,
-            f"{subject} {identifier.text!r} declares value_hash {declared!r}, "
+            f"{detail} declares value_hash {declared!r}, "
             f"but the data context has {found}.",
         )
 
-    def for_column(
-        self, column: str, *, field_path: tuple[str, ...] = ()
+    def at_location(
+        self,
+        *path: str,
+        identifier: LogicalTypeIdentifier | None = None,
+        column: str | None = None,
     ) -> ValueHashMismatchError:
-        """Return the mismatch with the column name, field path and existing notes."""
-        if not field_path:
-            field_path = (column, *self.field_path[1:])
+        """Add an enclosing field or container to a mismatch, preserving its cause."""
+        if identifier is not None and not path:
+            element = identifier
+            while (
+                element.name != self.stored.name
+                and (inner := container_element_identifier(element)) is not None
+            ):
+                path += ("[*]",)
+                element = inner
+            # Use the identifier declared at this location, even if a deferred
+            # lookup failed against a different readable metadata variant.
+            element_identifier = element
+        else:
+            element_identifier = self.element_identifier
         error = ValueHashMismatchError(
-            self.stored, self.declared, self.found, column, field_path=field_path
+            identifier or self.stored,
+            self.declared,
+            self.found,
+            column,
+            field_path=(*path, *self.field_path),
+            element_identifier=element_identifier,
         )
         for note in getattr(self, "__notes__", ()):
             error.add_note(note)
         return error
+
+    def for_column(self, column: str) -> ValueHashMismatchError:
+        """Attach the top-level column name to an error raised while visiting values."""
+        return self.at_location(column, column=column)
 
 
 def require_value_hash_handler(

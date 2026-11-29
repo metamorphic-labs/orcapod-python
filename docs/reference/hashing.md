@@ -159,6 +159,10 @@ renaming a label moves every hash it feeds, and with it the paths and keys built
 
 ### Default source ids and row identifiers
 
+!!! warning "Provisional"
+    The [`tags_as_data` argument](../concepts/sources.md#provisional-sources) may
+    change or be removed in a later version.
+
 A source id is the source's name (rule 7), and every source id is `<kind>_v<N>:<name>`
 (developer, November 23, 2026, ITL-1425). The kind part, `<kind>_v<N>`, is the class's
 `SOURCE_KIND` (also its config type key: one vocabulary) and its `SOURCE_VERSION`, the
@@ -376,7 +380,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | directory hasher | a directory tree | Merkle tree of SHA-256 entries, `directory_v1`; file leaves taken with their label. The handler verifies custom directory hashes against the library Merkle procedure. | `Directory` value hash | `hashing/directory_hashers.py:BasicDirectoryHasher.hash_directory`, `hashing/directory_hashers.py:_hash_dir`, `hashing/semantic_hashing/builtin_handlers.py:DirectoryHandler.handle`, `hashing/directory_hashers.py:verified_directory_hash`, `hashing/directory_hashers.py:canonical_directory_hash` |
 | array value hash | an array: element digest, then order, byte order, struct layout | SHA-256, `ndarray_v1` (the element digest is a step of the same algorithm) | `numpy.ndarray` value hash | `logical_types/numpy_type.py:array_value_digest`, `logical_types/array_format.py:array_digest_v1` |
 | tensor value hash | element digest, flags, strides, class | SHA-256, `torch_tensor_v1` | `torch.Tensor` value hash | `logical_types/torch_type.py:tensor_digest` |
-| pandas value hash | descriptor, `\0`, `b"arrow_ordered_v1:" + D` | SHA-256, `pandas_dataframe_v1` / `pandas_series_v1` | pandas value hash | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash`, `hashing/labelled_hash.py:labelled_content_hash`, `hashing/semantic_hashing/builtin_handlers.py:PandasDataFrameHandler.digest`, `hashing/semantic_hashing/builtin_handlers.py:PandasSeriesHandler.digest` |
+| pandas value hash | descriptor, `\0`, `b"arrow_ordered_v1:" + D`; inferred struct fields in `object` columns are sorted by name at every depth before computing `D` | SHA-256, `pandas_dataframe_v1` / `pandas_series_v1` | pandas value hash | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash`, `hashing/labelled_hash.py:labelled_content_hash`, `hashing/semantic_hashing/builtin_handlers.py:PandasDataFrameHandler.digest`, `hashing/semantic_hashing/builtin_handlers.py:PandasSeriesHandler.digest` |
 | Polars value hash | descriptor, `\0`, starfix digest called directly (a step of this algorithm) | SHA-256, `polars_dataframe_v1` / `polars_series_v1` | Polars value hash | `logical_types/polars_type.py:_digest`, `logical_types/polars_type.py:_values_digest` |
 | Polars expression hash | the expression's canonical tree | SHA-256 of canonical JSON, `polars_expr_v1` | `PolarsFilter` identity (an operator that is not recommended) | `hashing/semantic_hashing/polars_expr.py:polars_expr_content_hash` |
 | value handlers with an ignore list | wrap the value digests above | the type's label | top level, nested, Arrow cell | `logical_types/ignore_list.py:IgnoreListHandler.handle`, `logical_types/ignore_list.py:IgnoreListHandler.hash_ignoring` |
@@ -1957,9 +1961,9 @@ The same walker gives the form of every other place a schema is compared or save
   type at the top of a column becomes the live type, which is what a source holds and what
   gives the column its Python type. Arrow cannot build an empty table with an extension type
   inside a list, struct or map, so an identifier nested in a plain container is never made
-  live: it stays in the storage form, and the slot, a source of the same table and the
-  slot made from that source have one Python schema, one Arrow schema and one pipeline
-  hash.
+  live. Blueprint slots, saved schemas and raw Arrow streams can still carry the stored
+  identifier. Sources, including a polling implementation's Arrow declaration, require
+  incoming logical fields to be live extension types.
 
 Python declarations produce implicitly nullable nested fields in data context v1.
 For example, `list[int]` and `list[int | None]` convert to the same Arrow type
@@ -2087,8 +2091,10 @@ first non-null value, which dropped nested nullability for a column with data).
 
 **Hash declaration errors.** A missing or mismatched column handler, a column handler for
 a type declaring `stored`, or a labelled column supplied in Arrow storage form raises
-`ValueHashMismatchError`. The error names the column identifier, the declaration and what
-the context found. Configured handlers are validated at context construction, or when a
+`ValueHashMismatchError`. The error names the column identifier, the failing element's
+path and identifier, the declaration and what the context found. A path such as
+`samples[*][*]` identifies the elements of a nested native container. Configured handlers
+are validated at context construction or when a
 deferred logical type first loads. Runtime registrations are checked when a column is
 hashed. An Arrow storage-form field declaring `stored` has the same hash as the live type.
 A missing optional package raises `MissingOptionalDependencyError`.
@@ -2259,7 +2265,8 @@ ContentHash("pandas_dataframe_v1" | "pandas_series_v1",
   renamed by position, `c0 .. cN-1` for the columns in frame order, then `i0 .. iM-1` for
   the index levels in order. A Series is digested as its one-column frame. `D` covers the
   values, the Arrow types, row order, the row count, **column order, index level order and
-  struct field order**.
+  struct field order** in the prepared table. Struct fields inferred from an `object`
+  column are sorted by name at every depth.
 - `descriptor` is canonical JSON (sorted keys, `,` and `:` separators, UTF-8) in a grammar
   Orcapod owns, built from the pandas objects themselves. It carries what the Arrow values
   do not show: `attrs`, typed labels, `columns.names`, the dtype of the column axis, index
@@ -2344,8 +2351,10 @@ level whose values are not strings does not read back as `object`: `[1, 2]` read
 Such a column is described and digested in the form it reads back in, so it hashes like the
 typed column it becomes. An `object` column of lists or dicts stays `object`, but its
 elements can change (a list `[1, None]` reads back `[1.0, nan]`), so the Arrow form of what
-is read back is digested. Any other `object` column that reads back as `object` (strings,
-bytes, decimals, dates) is hashed as it is.
+is read back is digested. The hash sorts inferred struct fields by name at every depth,
+including inside lists, so dictionary insertion order gives the same hash across PyArrow
+versions. Any other `object` column that reads back as `object` (strings, bytes, decimals,
+dates) is hashed as it is.
 
 **The axes are described as storage restores them.** Storage writes the name of an index
 level as text. The index names `1` and `"1"` are therefore one name once read back, and
