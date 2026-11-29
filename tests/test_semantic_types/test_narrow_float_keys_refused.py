@@ -22,7 +22,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast, final
+from typing import Any, Literal, cast, final
 
 import numpy as np
 import pandas as pd
@@ -53,6 +53,7 @@ from orcapod.logical_types.registry import (
 from orcapod.semantic_types.narrow_float_keys import (
     NARROW_FLOAT_KEYS_NOT_SUPPORTED,
     NarrowFloatKeyError,
+    converting_existing_types,
     narrow_float_keys,
     require_schema_without_narrow_float_keys,
 )
@@ -357,6 +358,32 @@ def test_explicit_arrow_checks_declared_fields_of_user_classes(
     for declaration in (schema, storage_form_schema(schema)):
         with pytest.raises(NarrowFloatKeyError, match=description):
             require_schema_without_narrow_float_keys(declaration)
+
+
+@pytest.mark.parametrize("value", [np.float32(0.5), 0.5])
+def test_arrow_user_class_retains_literal_key_width(value: np.float32 | float) -> None:
+    from orcapod.logical_types.canonical_form import storage_form_schema
+
+    if isinstance(value, np.float32) and not repr(value).startswith("np.float32("):
+        pytest.skip("NumPy's legacy repr omits the scalar type from the identity token")
+
+    annotation = Literal[value, None]  # pyright: ignore[reportInvalidTypeForm]
+    cls = dataclasses.make_dataclass(
+        "LegacyLiteralKey",
+        [("entries", dict[annotation, int])],
+        namespace={"__module__": __name__},
+    )
+    converter = contexts.create_registry().get_context("v1").type_converter
+    with converting_existing_types():
+        table = converter.python_dicts_to_arrow_table(
+            [{"k": cls({value: 4})}], python_schema={"k": cls}
+        )
+    for schema in (table.schema, storage_form_schema(table.schema)):
+        if isinstance(value, np.float32):
+            with pytest.raises(NarrowFloatKeyError, match="dict key type float"):
+                require_schema_without_narrow_float_keys(schema)
+        else:
+            require_schema_without_narrow_float_keys(schema)
 
 
 _FRAMES = _Frames(((0.5, 1), (0.5, 2)))

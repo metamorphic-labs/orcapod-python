@@ -189,10 +189,23 @@ def _python_class_fields(
 
 def _token_float_width(token: object) -> str | None:
     """Read a narrow float's Arrow type name from its canonical type token."""
-    if isinstance(token, dict) and isinstance(members := token.get("union"), list):
-        non_none = [member for member in members if member != "None"]
-        if len(non_none) == 1:
-            return _token_float_width(non_none[0])
+    if isinstance(token, dict):
+        if isinstance(members := token.get("union"), list):
+            non_none = [member for member in members if member != "None"]
+            if len(non_none) == 1:
+                return _token_float_width(non_none[0])
+        if isinstance(members := token.get("literal"), list):
+            # Identity records store literal reprs. NumPy 2 spells out the scalar
+            # type, while older NumPy reprs cannot distinguish its float widths.
+            non_none = [member for member in members if member != "None"]
+            for scalar, arrow_type in (("float32", "float"), ("float16", "halffloat")):
+                if non_none and all(
+                    isinstance(member, str)
+                    and member.startswith(f"np.{scalar}(")
+                    and member.endswith(")")
+                    for member in non_none
+                ):
+                    return arrow_type
     if token == "numpy.float32":
         return "float"
     if token == "numpy.float16":
