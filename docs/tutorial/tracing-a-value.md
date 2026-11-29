@@ -195,14 +195,14 @@ print(job.diagram(highlight=trace.highlight()))
 # Job 'workshop': 9 nodes
 #   highlight (*): trace of mean_rate_hz at node session_means, for subject_id='mouse_03', session='s2': 1 row matches
 #  * sessions (source · CSVSource)
-#  * SelectDataColumns_2 (operator) <- sessions
+#  * SelectDataColumns_3 (operator) <- sessions
 #  * units (source · CSVSource)
-#  * SelectDataColumns_1 (operator) <- units
-#  * Join (operator) <- SelectDataColumns_2, SelectDataColumns_1
+#  * SelectDataColumns_2 (operator) <- units
+#  * Join (operator) <- SelectDataColumns_3, SelectDataColumns_2
 #  * rates (function pod · firing_rate) [computed] <- Join
 #  * GroupBy (operator) <- rates
-#  * SelectDataColumns_3 (operator) <- GroupBy
-# >* session_means (function pod · mean_rate) [computed] [traced from here] <- SelectDataColumns_3
+#  * SelectDataColumns_1 (operator) <- GroupBy
+# >* session_means (function pod · mean_rate) [computed] [traced from here] <- SelectDataColumns_1
 ```
 
 A mean is made through every step of the job, so its path covers the whole diagram. The trace
@@ -217,14 +217,14 @@ print(job.diagram(highlight=rate.highlight()))
 # Job 'workshop': 9 nodes
 #   highlight (*): trace of rate_hz at node rates, for subject_id='mouse_02', session='s1', probe='imec1', unit=2: 1 row matches
 #  * sessions (source · CSVSource)
-#  * SelectDataColumns_2 (operator) <- sessions
+#  * SelectDataColumns_3 (operator) <- sessions
 #  * units (source · CSVSource)
-#  * SelectDataColumns_1 (operator) <- units
-#  * Join (operator) <- SelectDataColumns_2, SelectDataColumns_1
+#  * SelectDataColumns_2 (operator) <- units
+#  * Join (operator) <- SelectDataColumns_3, SelectDataColumns_2
 # >* rates (function pod · firing_rate) [reused] [traced from here] <- Join
 #    GroupBy (operator) <- rates
-#    SelectDataColumns_3 (operator) <- GroupBy
-#    session_means (function pod · mean_rate) <- SelectDataColumns_3
+#    SelectDataColumns_1 (operator) <- GroupBy
+#    session_means (function pod · mean_rate) <- SelectDataColumns_1
 ```
 
 In a notebook the same call draws the picture. The caption is the question. The path is
@@ -324,7 +324,7 @@ ends at the filter on `probe`:
 `units row_48` passes the filter and its column selection and ends at the Join, which has no
 session `s1` of `mouse_04` to match it with:
 
-![The diagram of the imec0 job, captioned "highlighted: why record row_48 of units is missing at node imec0_rates: ...": the source units, Filter_2, SelectDataColumns_1 and the Join outlined in a dark line; the sessions branch dimmed; the function pod imec0_rates with a second outline and the bold line "asked here"](provenance-diagram-missing-join.svg)
+![The diagram of the imec0 job, captioned "highlighted: why record row_48 of units is missing at node imec0_rates: ...": the source units, Filter_2, SelectDataColumns_2 and the Join outlined in a dark line; the sessions branch dimmed; the function pod imec0_rates with a second outline and the bold line "asked here"](provenance-diagram-missing-join.svg)
 
 ## Key points
 

@@ -303,7 +303,7 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
     old_database.flush()
 
     loaded = PipelineJob.load(path, database=old_database)
-    records = loaded.nodes["fn"].get_all_records(columns={"meta": True})
+    records = loaded.nodes_by_label["fn"].get_all_records(columns={"meta": True})
     assert records is not None
     assert records.schema.field(OUTPUT_KEYS) == pa.field(
         OUTPUT_KEYS, pa.large_list(pa.large_string())
@@ -313,7 +313,7 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
         (12, "3-4"),
         (30, "5-6"),
     ]
-    derived = loaded.nodes["fn"].as_source().as_table(all_info=True)
+    derived = loaded.nodes_by_label["fn"].as_source().as_table(all_info=True)
     assert sorted(
         zip(derived["product"].to_pylist(), derived["label"].to_pylist())
     ) == [
@@ -322,7 +322,7 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
     ]
 
     replay = build_job(old_database)
-    counts = replay.run(orchestrator=orchestrator()).nodes["fn"]
+    counts = replay.run(orchestrator=orchestrator()).nodes_by_label["fn"]
     assert (counts.computed, counts.reused) == (0, 2)
 
 

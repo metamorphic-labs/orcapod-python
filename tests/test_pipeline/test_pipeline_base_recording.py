@@ -10,6 +10,7 @@ import pytest
 import pyarrow as pa
 
 from orcapod.core.function_pod import FunctionPod
+from orcapod.core.identity_chains import graph_key
 from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.operators import Join
 from orcapod.core.sources import ArrowTableSource
@@ -63,7 +64,7 @@ class TestRecordFunctionPodInvocation:
         pipeline = Pipeline(name="test", auto_compile=False)
         with pipeline:
             pod(stream, label="out")
-        stream_hash = stream.content_hash().to_string()
+        stream_hash = graph_key(stream)
         assert stream_hash in pipeline._source_streams
 
     def test_invocation_lut_additive_across_with_blocks(self):
@@ -109,8 +110,9 @@ class TestRecordFunctionPodInvocation:
         pipeline = Pipeline(name="test")
         with pipeline:
             pod(stream, label="out")
-        source_hash = stream.content_hash().to_string()
-        assert isinstance(pipeline._persistent_node_map[source_hash], SourceNode)
+        (source_node,) = pipeline.source_pods.values()
+        assert isinstance(source_node, SourceNode)
+        assert graph_key(source_node) in pipeline.graph
 
 
 class TestSourceNodeNaming:
@@ -256,7 +258,7 @@ class TestRecordOperatorPodInvocation:
         pipeline = Pipeline(name="test", auto_compile=False)
         with pipeline:
             join(s1, s2, label="joined")
-        h1 = s1.content_hash().to_string()
-        h2 = s2.content_hash().to_string()
+        h1 = graph_key(s1)
+        h2 = graph_key(s2)
         assert h1 in pipeline._source_streams
         assert h2 in pipeline._source_streams

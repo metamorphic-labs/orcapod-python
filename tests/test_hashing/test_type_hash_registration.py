@@ -510,10 +510,10 @@ _SAVE_LOAD_SCRIPT = textwrap.dedent(
         job = PipelineJob.load(work + "/job.json")
         job.bind(sources={"readings": source})
         job.run(load_only=True)
-        reused = {label: node.reused for label, node in job.last_run.nodes.items()}
+        reused = {label: node.reused for label, node in job.last_run.nodes_by_label.items()}
     hashes = {
         label: [node.pipeline_hash().to_string(), node.content_hash().to_string()]
-        for label, node in sorted(job.nodes.items())
+        for label, node in sorted(job.nodes_by_label.items())
     }
     print(json.dumps({"hashes": hashes, "reused": reused}))
     """

@@ -1490,12 +1490,13 @@ def _double_reading(reading: int | None) -> int:
     return (reading or 0) * 2
 
 
-@pytest.mark.parametrize("first_source", ["a", "step_1"])
+@pytest.mark.parametrize("first_source", ["a", "_double_reading_1"])
 def test_explicit_suffixes_remain_addressable_in_every_definition_order(
     first_source: str,
 ) -> None:
     """A generated suffix never shadows a node with its own label."""
-    definitions = ((first_source, 1, "step"), ("b", 2, "step"), ("c", 3, "step_1"))
+    explicit = "_double_reading_1"
+    definitions = ((first_source, 1, None), ("b", 2, None), ("c", 3, explicit))
     results: dict[str, dict[str, Any]] = {}
     for order in itertools.permutations(definitions):
         job = PipelineJob(name="labels", database=InMemoryArrowDatabase())
@@ -1504,8 +1505,12 @@ def test_explicit_suffixes_remain_addressable_in_every_definition_order(
                 source = ListSource("reading", [value], source_id=name)
                 _ = _double_reading.pod(source, label=label)
         summary = job.run()
-        assert set(summary.nodes_by_label) == {"step_1", "step_2", "step_3"}
-        assert job.nodes_by_label["step_1"].as_table()["doubled"].to_pylist() == [6]
+        assert set(summary.nodes_by_label) == {
+            explicit,
+            "_double_reading_2",
+            "_double_reading_3",
+        }
+        assert job.nodes_by_label[explicit].as_table()["doubled"].to_pylist() == [6]
         results["".join(name for name, _, _ in order)] = {
             "labels": list(job.nodes_by_label),
             "rows": {
@@ -1517,18 +1522,19 @@ def test_explicit_suffixes_remain_addressable_in_every_definition_order(
 
 
 @pytest.mark.parametrize("labels", [("label_z", "label_a"), (None, "label_a")])
-def test_identical_invocations_keep_the_smallest_explicit_label(
+def test_identical_invocations_keep_the_latest_explicit_label(
     labels: tuple[str | None, str],
 ) -> None:
-    """Invocations deduplicate whichever label was recorded first."""
+    """An unlabelled repeat preserves the latest label supplied by the caller."""
     for order in (labels, labels[::-1]):
         source = ListSource("reading", [2], source_id="readings")
         job = PipelineJob(name="labels", database=InMemoryArrowDatabase())
         with job:
             for label in order:
                 _ = _double_reading.pod(source, label=label)
-        assert list(job.nodes_by_label) == ["readings", "label_a"]
-        assert list(job.run().nodes) == ["label_a"]
+        latest = next(label for label in reversed(order) if label is not None)
+        assert list(job.nodes_by_label) == ["readings", latest]
+        assert list(job.run().nodes_by_label) == [latest]
 
 
 def _restricted_job_run(root: Path, names: Sequence[str]) -> None:

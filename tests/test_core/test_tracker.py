@@ -23,6 +23,7 @@ import pytest
 
 from orcapod import side_effect_pod
 from orcapod.core.function_pod import FunctionPod, function_pod
+from orcapod.core.identity_chains import graph_key
 from orcapod.core.nodes import FunctionNode, OperatorNode, SourceNode
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.operators import Join, SelectTagColumns
@@ -590,7 +591,8 @@ class TestPipelineRecording:
         tracker.compile()
         assert len(tracker._graph_edges) == 1
         upstream_hash, node_hash = tracker._graph_edges[0]
-        assert upstream_hash == stream.content_hash().to_string()
+        (source_node,) = tracker.source_pods.values()
+        assert upstream_hash == graph_key(source_node)
         assert node_hash in tracker._node_lut
 
     def test_record_function_pod_stores_upstream_stream(self):
@@ -603,7 +605,7 @@ class TestPipelineRecording:
             tracker.record_function_pod_invocation(pod, stream)
 
         # Raw stream is preserved in _source_streams during/after recording
-        stream_hash = stream.content_hash().to_string()
+        stream_hash = graph_key(stream)
         assert stream_hash in tracker._source_streams
         assert tracker._source_streams[stream_hash] is stream
 
@@ -611,8 +613,9 @@ class TestPipelineRecording:
         tracker.compile()
         from orcapod.core.nodes.source_node import SourceNode
 
-        assert stream_hash in tracker._upstreams
-        assert isinstance(tracker._upstreams[stream_hash], SourceNode)
+        (source_node,) = tracker.source_pods.values()
+        assert isinstance(source_node, SourceNode)
+        assert tracker._upstreams[graph_key(source_node)] is source_node
 
     def test_record_operator_pod_creates_operator_node(self):
         stream = _make_stream()

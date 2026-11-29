@@ -1405,15 +1405,27 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # for this snapshot until the developer decides what it should hash
         # with the content-hash switch.
         content_dag: OrcaDAG[JobNode] = OrcaDAG()
-        for node in exec_dag.nodes():
-            content_dag.add_node(node)
-        for upstream, downstream in exec_dag.edges():
-            content_dag.add_edge(upstream, downstream)
-        leaf_hashes = sorted(
-            node.content_hash().to_string()
-            for node in content_dag.nodes()
-            if not content_dag.successors(node) and hasattr(node, "content_hash")
-        )
+        try:
+            for node in exec_dag.nodes():
+                content_dag.add_node(node)
+            for upstream, downstream in exec_dag.edges():
+                content_dag.add_edge(upstream, downstream)
+        except NotImplementedError:
+            # A saved stub can supply its digest without an equality structure.
+            hashes = {
+                exec_dag.key_for(node): node.content_hash().to_string()
+                for node in exec_dag.nodes()
+            }
+            upstream_hashes = {
+                hashes[exec_dag.key_for(upstream)] for upstream, _ in exec_dag.edges()
+            }
+            leaf_hashes = sorted(set(hashes.values()) - upstream_hashes)
+        else:
+            leaf_hashes = sorted(
+                node.content_hash().to_string()
+                for node in content_dag.nodes()
+                if not content_dag.successors(node)
+            )
         snapshot_hash = hashlib.sha256("\n".join(leaf_hashes).encode()).hexdigest()[:16]
         return "/".join(self._name) + "@" + snapshot_hash
 

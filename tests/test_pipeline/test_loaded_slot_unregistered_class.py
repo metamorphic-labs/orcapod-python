@@ -93,7 +93,7 @@ _SCRIPT = textwrap.dedent(
 
     def describe(job):
         out = {}
-        for label, node in sorted(job.nodes.items()):
+        for label, node in sorted(job.nodes_by_label.items()):
             # The schema with every column group: the system-tag names are compared.
             schema = node.as_table(all_info=True).schema
             # A source node stores nothing; a function or operator node has a stored view.
@@ -153,7 +153,7 @@ _SCRIPT = textwrap.dedent(
 
         unbound_slots = {
             label: [node.pipeline_hash().to_string(), node.content_hash().to_string()]
-            for label, node in job.nodes.items()
+            for label, node in job.nodes_by_label.items()
             if isinstance(node, SourceJobNode)
         }
         import classes
@@ -167,7 +167,7 @@ _SCRIPT = textwrap.dedent(
             sys.exit(0)
         job.run(load_only=True)
         out = describe(job)
-        out["_reused"] = {label: n.reused for label, n in job.last_run.nodes.items()}
+        out["_reused"] = {label: n.reused for label, n in job.last_run.nodes_by_label.items()}
         out["_unbound_slots"] = unbound_slots
         print(json.dumps(out))
     """
