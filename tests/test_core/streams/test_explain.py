@@ -317,13 +317,11 @@ class TestStepsThatDropRows:
         source = ArrowTableSource(
             table, tag_columns=["k"], tag_only_columns=True, source_id="lists"
         )
-        steps = Index("xs", 1)(source).explain().sources[0].steps
+        steps = Index("xs", 1, fail_on_miss=False)(source).explain().sources[0].steps
         assert [s.text for s in steps] == [
             "rows whose 'xs' has no element 1 are dropped"
         ]
-        assert (
-            Index("xs", 1, fail_on_miss=True)(source).explain().sources[0].steps == ()
-        )
+        assert Index("xs", 1)(source).explain().sources[0].steps == ()
 
     def test_operators_that_drop_no_rows_are_not_listed(self):
         stream = _units().select_data_columns(["t"]).map_tags({"unit": "u"})
@@ -624,8 +622,9 @@ class TestSecondReviewOfPr503:
             tag_only_columns=True,
             source_id="maps",
         )
-        (step,) = source.pick("m", "a").explain().sources[0].steps
+        (step,) = source.pick("m", "a", fail_on_miss=False).explain().sources[0].steps
         assert step.text == "rows whose 'm' has no key 'a' are dropped"
+        assert source.pick("m", "a").explain().sources[0].steps == ()
 
     def test_a_slot_is_named_by_its_name_not_its_label(self):
         tag_schema, data_schema = _units().output_schema()
@@ -662,11 +661,11 @@ class TestReviewOfPr498:
         ("make", "text"),
         [
             (
-                lambda: Pick(_LoudName("m"), _LoudName("a")),
+                lambda: Pick(_LoudName("m"), _LoudName("a"), fail_on_miss=False),
                 "rows whose 'm' has no key 'a' are dropped",
             ),
             (
-                lambda: Index(_LoudName("xs"), _LoudIndex(1)),
+                lambda: Index(_LoudName("xs"), _LoudIndex(1), fail_on_miss=False),
                 "rows whose 'xs' has no element 1 are dropped",
             ),
         ],

@@ -1026,6 +1026,56 @@ def test_async_rows_equal_sync_rows(case: Case) -> None:
     )
 
 
+@pytest.mark.parametrize("operator", ["pick", "index"])
+@pytest.mark.parametrize("reverse_columns", [False, True])
+def test_projection_miss_has_the_same_policy_on_both_paths(
+    operator: str, reverse_columns: bool
+) -> None:
+    """A miss raises by default, and explicit dropping preserves the other rows."""
+    columns = {
+        "k": pa.array([1, 2, 3], pa.int16()),
+        "ta": pa.array([5, 5, 6], pa.int8()),
+        "d": pa.array(
+            [
+                [{"key": "q", "value": 10}, {"key": "r", "value": 11}],
+                [{"key": "r", "value": 20}],
+                [{"key": "r", "value": 31}, {"key": "q", "value": 30}],
+            ],
+            _dict_type(pa.int16()),
+        ),
+        "l8": pa.array([[1, 10], [2], [3, 30]], pa.list_(pa.int8())),
+    }
+    tags = ("k", "ta")
+    if reverse_columns:
+        columns = dict(reversed(columns.items()))
+        tags = tags[::-1]
+    source = _source(columns, tags, "projection-miss")
+    if operator == "pick":
+        default = Pick("d", "q")
+        drop = Pick("d", "q", fail_on_miss=False)
+        target = "d"
+        message = "Pick: key 'q' not found in column 'd'"
+    else:
+        default = Index("l8", 1)
+        drop = Index("l8", 1, fail_on_miss=False)
+        target = "l8"
+        message = "Index: index 1 out of bounds for column 'l8'"
+
+    with pytest.raises(InputValidationError, match=message) as sync_error:
+        _ = sync_rows(default, source)
+    with pytest.raises(InputValidationError, match=message) as async_error:
+        _ = async_rows(default, source)
+    assert str(sync_error.value) == str(async_error.value)
+
+    expected = sync_rows(drop, source)
+    assert [(tag["k"], data[target]) for tag, data in expected] == [(1, 10), (3, 30)]
+    assert_equivalent(expected, async_rows(drop, source))
+
+    empty = no_rows(source)
+    for op in (default, drop):
+        assert sync_rows(op, empty) == async_rows(op, empty) == []
+
+
 @pytest.mark.parametrize("reverse_columns", [False, True])
 @pytest.mark.parametrize("metadata", ["none", "same", "different"])
 def test_tied_join_table_keeps_declared_identifier_fields(

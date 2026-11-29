@@ -27,10 +27,9 @@ logger = logging.getLogger(__name__)
 class Index(UnaryOperator):
     """Extract an element from a list-typed data column by position.
 
-    The list length is per-packet data, so bounds are not checked at build
-    time.  Out-of-bounds access causes the packet to be skipped (or an error
-    when ``fail_on_miss=True``).  Negative indices follow Python semantics
-    (``-1`` is the last element).
+    Bounds are checked per row. An out-of-bounds index raises ``InputValidationError``
+    by default. Set ``fail_on_miss=False`` to drop the row. Negative indices follow
+    Python semantics (``-1`` is the last element).
 
     The extracted column keeps the list's element Arrow type (``list<int8>``
     yields ``int8``). Its nullability follows the predicted output type, which
@@ -43,9 +42,8 @@ class Index(UnaryOperator):
         i: Position to extract.  Negative indices follow Python semantics.
         out: Output column name.  ``None`` (default) replaces ``column``
             in-place; a string adds a new column alongside the original.
-        fail_on_miss: If ``True``, raise ``RuntimeError`` on out-of-bounds
-            instead of skipping.  Excluded from ``identity_structure``.
-            See ITL-439.
+        fail_on_miss: Raise on an out-of-bounds index (default). ``False`` drops
+            the row and gives the operator a distinct identity.
     """
 
     # Provisional: its identity is not frozen with data context v1 (ITL-1279).
@@ -61,7 +59,7 @@ class Index(UnaryOperator):
         column: str,
         i: int,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         **kwargs: Any,
     ) -> None:
         self.column = column
@@ -93,7 +91,9 @@ class Index(UnaryOperator):
 
     def identity_structure(self) -> Any:
         self._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
-        return (self.__class__.__name__, self.column, self.i, self.out)
+        # Preserve the existing identity for the default policy (ITL-439).
+        identity = (self.__class__.__name__, self.column, self.i, self.out)
+        return identity if self.fail_on_miss else (*identity, ("fail_on_miss", False))
 
     def _element_arrow_type(
         self, column_type: pa.DataType, projection: ProjectionType
@@ -304,7 +304,7 @@ class Index(UnaryOperator):
             if the packet was skipped.
 
         Raises:
-            RuntimeError: If the index is out of bounds and ``fail_on_miss=True``.
+            InputValidationError: If the index is out of bounds and ``fail_on_miss=True``.
             ValueError: If the extracted element is ``None`` but the predicted
                 output type is not Optional.
         """
@@ -320,10 +320,9 @@ class Index(UnaryOperator):
 
         if effective_i < 0 or effective_i >= length:
             if self.fail_on_miss:
-                raise RuntimeError(
+                raise InputValidationError(
                     f"Index: index {self.i} out of bounds for column "
-                    f"{self.column!r} (length {length}, fail_on_miss=True). "
-                    f"See ITL-439."
+                    f"{self.column!r} (length {length})."
                 )
             logger.warning(
                 "Index: skipping packet — index %d out of bounds for column %r "
@@ -412,7 +411,7 @@ class Index(UnaryOperator):
 
         Iterates ``stream.iter_data()``, applies ``_process_one`` per packet,
         and packs surviving packets back into a stream.  Skipped packets
-        (out-of-bounds, ``fail_on_miss=False``) are silently dropped.
+        (out-of-bounds, ``fail_on_miss=False``) are dropped.
 
         Args:
             stream: The upstream stream.
@@ -422,7 +421,7 @@ class Index(UnaryOperator):
             skipped, an empty stream with the correct output schema is returned.
 
         Raises:
-            RuntimeError: If ``fail_on_miss=True`` and any packet is
+            InputValidationError: If ``fail_on_miss=True`` and any packet is
                 out-of-bounds.
             ValueError: If an extracted element is ``None`` but the predicted
                 output type is not Optional.
@@ -505,6 +504,7 @@ class Index(UnaryOperator):
             input_pipeline_hashes: One pipeline hash for the input.
 
         Raises:
+            InputValidationError: If the index is out of bounds and ``fail_on_miss=True``.
             ValueError: If the hash count is wrong or a direct call needs a
                 logical projection type that has not been validated.
         """
