@@ -134,14 +134,10 @@ class NaiveDatetimeError(UnstorableDatetimeError):
     UTC instead.
     """
 
-    reason = (
-        "Naive datetime (no timezone info) is not supported under the current "
-        "'strict' timezone policy: a datetime is stored as an instant, in UTC, and a "
-        "value without a time zone names no instant"
-    )
+    reason = "Naive datetimes are refused because storing an instant in UTC requires a time zone"
     hint = (
-        "Use a timezone-aware datetime: attach the time zone its wall time is in, "
-        "e.g. value.replace(tzinfo=timezone.utc) when it is UTC or "
+        "Attach the time zone of the wall time. "
+        "Use value.replace(tzinfo=timezone.utc) when it is UTC or "
         'value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone '
         "(value.astimezone() takes this machine's local time zone)"
     )
@@ -800,6 +796,20 @@ class RowFailuresWarning(UserWarning):
     """
 
 
+class ObserverEventsLostWarning(UserWarning):
+    """Issued once at the end of a job run whose observers lost events (ITL-1556).
+
+    A ``StatusObserver`` and a ``LoggingObserver`` record run events as rows in a
+    database. A write that fails does not stop the run, whose results do not depend on
+    those rows: the failure is logged with its traceback when it happens, and the run
+    goes on. At the end of the run (``job.run()``, ``job.run_async()``) this warning
+    says how many events of each observer kind were not recorded and gives each kind's
+    first error. The run's ``RunSummary`` (returned by the run, kept as
+    ``job.last_run``) holds the same counts in ``lost_observer_events``. The run's
+    result and summary are complete and kept before the warning is issued.
+    """
+
+
 class SourceCheckFailedWarning(UserWarning):
     """A source could not be checked for new data at the start of a run (ITL-1102).
 
@@ -884,7 +894,7 @@ class OrcapodDatabaseContentWarning(UserWarning):
 
 
 class ProvisionalHashWarning(UserWarning):
-    """A value type or an operator was used whose identity is provisional.
+    """A feature was used whose identity is provisional.
 
     The library value types (``numpy.ndarray``, ``torch.Tensor``, pandas and polars
     ``DataFrame`` and ``Series``) are hashed and stored with formats that may still
@@ -905,6 +915,13 @@ class ProvisionalHashWarning(UserWarning):
     ``PollingSource``) has a default source id and a content hash that are not frozen
     with data context v1. The warning is issued once per source kind per process, when
     the source is constructed (also from a saved config).
+
+    A provisional side-effect pod (ITL-555) may change its identity, delivery rules,
+    and log layout in a later version. Stored tables at the pod and downstream may
+    move, and a delivery may be repeated once after an upgrade. Function pods configured
+    to take the invocation context (ITL-947) are also provisional, including their identity,
+    when they are called, and where their results are stored. Building a provisional pod or
+    loading a saved job or blueprint containing it warns once per pod kind per process.
 
     To silence it, call ``warnings.filterwarnings("ignore",
     category=ProvisionalHashWarning)`` after importing Orcapod. Python's ``-W`` option
