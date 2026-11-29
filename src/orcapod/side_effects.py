@@ -566,7 +566,9 @@ def _write_invocation_row(
         schema=_invocation_log_schema(),
     )
     try:
-        with track_database_write(pipeline_database, table_path, (entry_id,)):
+        with track_database_write(
+            pipeline_database, table_path, (entry_id,), receipt=True
+        ):
             pipeline_database.add_record(
                 table_path,
                 entry_id,

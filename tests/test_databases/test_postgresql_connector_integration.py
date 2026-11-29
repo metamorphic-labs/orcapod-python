@@ -56,6 +56,7 @@ from tests.test_core.test_result_cache import (
     TIE_ORDERS,
     check_result_lookup_timestamp_tie,
 )
+from tests.test_pipeline.test_job_attached_database_commit import JOB_RUNNERS, _run
 
 
 # ---------------------------------------------------------------------------
@@ -553,6 +554,97 @@ def _attachment_job(attached: ConnectorArrowDatabase) -> PipelineJob:
         )
     job.nodes["sink"].attach_databases(pipeline_database=attached)
     return job
+
+
+@pytest.mark.postgres
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_delivery_appends_receipt_without_reading_history(
+    connector: PostgreSQLConnector, monkeypatch: pytest.MonkeyPatch, runner: str
+) -> None:
+    """A warm untracked delivery needs only insert and record-ID privileges."""
+    attached = ConnectorArrowDatabase(connector)
+    job = _attachment_job(attached)
+    await _run(job, runner)
+    attached.flush()
+    (path,) = attached.list_table_paths()
+    _, _, _, schema = connector.current_location()
+    role_name = f"writer_{uuid.uuid4().hex[:12]}"
+    role = sql.Identifier(role_name)
+    reads: list[str] = []
+    fetched_rows = 0
+    with psycopg.connect(_base_dsn(), autocommit=True) as admin:
+        (name,) = admin.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = %s AND tablename <> %s",
+            (schema, STORE_PATH_CATALOG),
+        ).fetchone() or ("",)
+        assert name
+        table = sql.Identifier(schema, name)
+        catalog = sql.Identifier(schema, STORE_PATH_CATALOG)
+
+        _ = admin.execute(sql.SQL("CREATE ROLE {}").format(role))
+        try:
+            _ = admin.execute(
+                sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(
+                    sql.Identifier(schema), role
+                )
+            )
+            _ = admin.execute(
+                sql.SQL("GRANT SELECT, INSERT ON {}, {} TO {}").format(
+                    catalog, table, role
+                )
+            )
+            dsn = f"{_base_dsn()} options='-csearch_path={schema} -crole={role_name}'"
+            with PostgreSQLConnector(dsn) as writer:
+                store = ConnectorArrowDatabase(writer)
+                warmed = _attachment_job(store)
+                await _run(warmed, runner)
+                store.flush()
+                warmed.nodes["sink"].clear_cache()
+                warmed.bind(
+                    sources={
+                        next(iter(warmed.sources)): DictSource(
+                            data=[{"tag": 2, "value": 3}],
+                            tag_columns=["tag"],
+                            tag_only_columns=True,
+                            source_id="input",
+                        )
+                    }
+                )
+                _ = admin.execute(
+                    sql.SQL("REVOKE SELECT ON {} FROM {}").format(table, role)
+                )
+                _ = admin.execute(
+                    sql.SQL('GRANT SELECT ("__record_id") ON {} TO {}').format(
+                        table, role
+                    )
+                )
+                read = writer.iter_batches
+
+                def observe_read(
+                    query: str, params: Any = None, batch_size: int = 1000
+                ) -> Iterator[pa.RecordBatch]:
+                    nonlocal fetched_rows
+                    if name in query:
+                        reads.append(query)
+                    for batch in read(query, params, batch_size):
+                        if name in query:
+                            fetched_rows += batch.num_rows
+                        yield batch
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(writer, "iter_batches", observe_read)
+                    await _run(warmed, runner)
+                assert reads == []
+                assert fetched_rows == 0
+            (count,) = admin.execute(
+                sql.SQL("SELECT count(*) FROM {}").format(table)
+            ).fetchone() or (0,)
+            assert count == 2
+        finally:
+            _ = admin.execute(sql.SQL("DROP OWNED BY {}").format(role))
+            _ = admin.execute(sql.SQL("DROP ROLE {}").format(role))
+    assert attached.get_all_records(path) is not None
 
 
 @pytest.mark.postgres

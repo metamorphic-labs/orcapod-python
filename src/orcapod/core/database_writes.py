@@ -252,6 +252,7 @@ class DatabaseWrites:
         record_ids: Sequence[bytes],
         *,
         function: bool,
+        receipt: bool,
     ) -> Iterator[None]:
         """Enroll a write if it has a record the database did not already hold."""
         # Opaque stores can expose a pending token even for a durable row and
@@ -268,16 +269,30 @@ class DatabaseWrites:
         if previous is not None and function:
             yield
             return
-        # The native add methods accept every previously absent ID on success,
-        # even if the row reaches the auto-commit threshold during the call.
-        # A connector can return both durable and buffered copies of an ID.
-        id_column = "__record_id"
-        rows = database.get_records_by_ids(path, set(record_ids), id_column)
-        existing: set[bytes] = (
-            set()
-            if rows is None
-            else set(cast("list[bytes]", rows[id_column].to_pylist()))
-        )
+        if receipt:
+            # Delivery already ran. Keep its existing insert path free of
+            # history reads. A buffered retry can still supply replay evidence.
+            existing: set[bytes] = set()
+            if queue in self._retry_log_queues:
+                try:
+                    existing = {
+                        row
+                        for row in record_ids
+                        if database.pending_result(path, row) is not None
+                    }
+                except Exception:
+                    logger.debug(
+                        "Could not check for a buffered receipt", exc_info=True
+                    )
+        else:
+            # A connector can return both durable and buffered copies of an ID.
+            id_column = "__record_id"
+            rows = database.get_records_by_ids(path, set(record_ids), id_column)
+            existing = (
+                set()
+                if rows is None
+                else set(cast("list[bytes]", rows[id_column].to_pylist()))
+            )
         record_ids = [row for row in record_ids if row not in existing]
         if not record_ids:
             yield
@@ -361,13 +376,14 @@ def track_database_write(
     record_ids: Sequence[bytes],
     *,
     function: bool = False,
+    receipt: bool = False,
 ) -> Iterator[None]:
     """Track a write when the node is running as part of a job."""
     run = _run_writes.get()
     if run is None or not record_ids or not database.stores_records:
         yield
         return
-    with run.track(database, path, record_ids, function=function):
+    with run.track(database, path, record_ids, function=function, receipt=receipt):
         yield
 
 
