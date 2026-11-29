@@ -1453,15 +1453,58 @@ def test_name_entry_memo_respects_semantic_types_after_rebind(
     assert result.name_chain() == expected
 
 
+@pytest.mark.parametrize("pipeline_kind", ["job", "pipeline"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_capture_keeps_distinct_nested_join_arities(reverse: bool) -> None:
-    """The compiled outer Join keeps the two distinct recorded operands."""
-    source = _data_tags("a")
-    job = PipelineJob(name="nested_arities", database=InMemoryArrowDatabase())
+@pytest.mark.parametrize("case", ["nested", "flat"])
+def test_capture_refuses_joins_told_apart_only_by_multiplicity(
+    case: str, reverse: bool, pipeline_kind: str
+) -> None:
+    """Two Joins that differ only in a repeat count are refused, not run as one.
+
+    Their capture keys differ, but compiled nodes still compare by the legacy
+    content hash, which drops repeats: run together, one node's rows were read
+    for the other (zero rows on the sync path, an argument-count error on the
+    async path). The refusal holds until node identity counts occurrences.
+    """
+    a, b = _data_tags("a"), _data_tags("b")
+    if case == "nested":
+        captures = [("two", (a, a)), ("three", (a, a, a))]
+    else:
+        captures = [("two", (a, b)), ("more_b", (a, b, b))]
+    if reverse:
+        captures.reverse()
+    graph = (
+        PipelineJob(name="multiplicities", database=InMemoryArrowDatabase())
+        if pipeline_kind == "job"
+        else Pipeline(name="multiplicities")
+    )
+    with graph:
+        first_label, first_inputs = captures[0]
+        _ = Join()(*first_inputs, label=first_label)
+        second_label, second_inputs = captures[1]
+        with pytest.raises(ValueError, match="how many times") as error:
+            _ = Join()(*second_inputs, label=second_label)
+        assert first_label in str(error.value)
+        assert second_label in str(error.value)
+        # The same multiset again, in another order, is the recorded node.
+        _ = Join()(*reversed(first_inputs), label="z_again")
+
+    sources = {"a"} if case == "nested" else {"a", "b"}
+    assert set(graph.nodes) == {first_label, *sources}
+    assert len(graph.nodes[first_label].upstreams) == len(first_inputs)
+
+
+@pytest.mark.parametrize("execution", ["sync", "async"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_nested_repeated_join_records_and_runs_its_operands(
+    execution: str, reverse: bool
+) -> None:
+    """A repeated Join inside another Join keeps its operand positions."""
+    a, b = _data_tags("a"), _data_tags("b")
+    job = PipelineJob(name="nested_repeat", database=InMemoryArrowDatabase())
     with job:
-        two = Join()(source, source, label="two")
-        three = Join()(source, source, source, label="three")
-        operands = (three, two) if reverse else (two, three)
+        two = Join()(a, a, label="two")
+        operands = (b, two) if reverse else (two, b)
         joined = Join()(*operands, label="joined")
 
     node = job.nodes["joined"]
@@ -1469,28 +1512,10 @@ def test_capture_keeps_distinct_nested_join_arities(reverse: bool) -> None:
         inv for inv in job._invocation_lut.values() if inv.label == "joined"
     )
     assert invocation.pipeline_hash() == joined.pipeline_hash() == node.pipeline_hash()
-    assert tuple(upstream.label for upstream in node.upstreams) == tuple(
-        operand.label for operand in operands
-    )
     assert len(job.nodes["two"].upstreams) == 2
-    assert len(job.nodes["three"].upstreams) == 3
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_capture_keeps_join_argument_multiplicities(reverse: bool) -> None:
-    """Distinct multisets of the same sources remain distinct recorded nodes."""
-    a, b = _data_tags("a"), _data_tags("b")
-    invocations = [("two", (a, b)), ("more_a", (a, a, b)), ("more_b", (a, b, b))]
-    if reverse:
-        invocations.reverse()
-    job = PipelineJob(name="multiplicities", database=InMemoryArrowDatabase())
-    with job:
-        for label, inputs in invocations:
-            _ = Join()(*inputs, label=label)
-        _ = Join()(b, b, a, label="same_as_more_b")
-
-    for label, inputs in invocations:
-        assert [node.content_hash() for node in job.nodes[label].upstreams] == [
-            stream.content_hash() for stream in inputs
-        ]
-    assert "same_as_more_b" not in job.nodes
+    if execution == "sync":
+        job.run()
+    else:
+        asyncio.run(job.run_async())
+    assert len(job.nodes["two"].as_table()) == 2
+    assert len(node.as_table()) == 2

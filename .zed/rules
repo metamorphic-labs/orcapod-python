@@ -1494,12 +1494,16 @@ data. The rules:
   building the source. This restriction is a stopgap pending ITL-1561. System-tag fields on
   a raw ArrowTableStream keep their metadata. DataFrameSource uses an explicit schema for
   custom system-tag nullability and validates the raw values, types and metadata before casting.
-  Join's sync and batch sort pairs source and record IDs within each printed
-  provenance path. The rebuilt ID field can hold nulls when any corresponding
-  input field can hold nulls or an input lacks that field. Custom tags keep their
-  input positions in these tables. Standalone row channels sort the custom tags
-  of a tied path with its IDs at every link. Join rows infer tied system-tag
-  fields from values. Non-tied system-tag fields keep their Arrow declarations.
+  Among Join inputs with one pipeline hash (tied), each row sorts the whole
+  system-tag bundles by source and record IDs, and custom tags and inner
+  provenance paths move with their input, on the sync, row-channel and
+  record-batch paths alike (ITL-1590). A tied position's field is nullable when
+  any input can give a null or lacks the field. A custom system tag shared by
+  tied inputs must have one Arrow type: a disagreement raises
+  `InputValidationError` at validation and on every execution path. Non-tied
+  system-tag fields keep their Arrow declarations. A job refuses two captures
+  told apart only by a commutative input's repeat count (`Join()(a, b)` beside
+  `Join()(a, b, b)`) until node identity counts repeats (ITL-1559 steps 3, 5).
   A raw `ArrowTableStream` preserves the system-tag fields in its table and
   rows, including the Arrow Null type (ITL-1543).
   Streams, rows and record batches declare every `_source_*` token field nullable (ITL-1557).

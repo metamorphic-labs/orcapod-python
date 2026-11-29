@@ -394,6 +394,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         uses = tuple(self._source_uses(invocation))
         require_live_source_bindings(stream for _, stream in uses)
         key, input_keys = invocation.capture_keys()
+        self._refuse_shared_legacy_identity(key, invocation)
         # Checked before anything is recorded, so a refused invocation leaves the
         # graph as it was. A restriction does not change a source's identity, so the
         # pipeline keeps one restriction (or none) per source identity, whatever
@@ -404,6 +405,34 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_one_restriction(stream for _, stream in uses)
 
         return key, input_keys
+
+    def _refuse_shared_legacy_identity(
+        self, key: str, invocation: PodInvocation
+    ) -> None:
+        """Refuse two recorded invocations that only their argument counts tell apart.
+
+        The capture key counts every occurrence of a commutative argument
+        (``Join()(a, b)`` and ``Join()(a, b, b)`` are two keys), but the legacy
+        content hash, which compiled nodes still use for equality, drops repeats.
+        Two such nodes would be one vertex of the execution graph, so a run would
+        read one node's rows for the other. Until node identity counts occurrences
+        (ITL-1559, steps 3 and 5) such a pair is refused before anything is recorded.
+
+        Raises:
+            ValueError: If an invocation recorded under another capture key has the
+                same legacy content hash.
+        """
+        legacy = invocation.content_hash()
+        for other_key, other in self._invocation_lut.items():
+            if other_key != key and other.content_hash() == legacy:
+                raise ValueError(
+                    f"Cannot record {invocation.label or 'this invocation'!r}: it and "
+                    f"{other.label or 'an earlier invocation'!r} apply the same pod "
+                    "to the same inputs and differ only in how many times an input "
+                    "of a commutative operator is repeated. A job cannot yet run "
+                    "both: build them in separate jobs, or join a repeated input "
+                    "once."
+                )
 
     def _remember_invocation(
         self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]
@@ -870,6 +899,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         instance._source_streams = dict(graph.source_streams)
         for inv in graph.invocations:
             key, input_keys = inv.capture_keys()
+            instance._refuse_shared_legacy_identity(key, inv)
             instance._remember_invocation(key, inv, input_keys)
             instance._hash_graph.add_node(key)
             for input_key in input_keys:

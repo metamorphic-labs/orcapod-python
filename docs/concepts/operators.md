@@ -109,6 +109,10 @@ tag must have the same Arrow type across those inputs, after normalizing layouts
 such as `string` to `large_string`. Join raises `InputValidationError` if their
 types differ. A tag that some inputs omit becomes nullable at every tied position.
 
+A job or pipeline cannot yet hold two Joins that differ only in how many times an
+input is repeated, such as `Join()(a, b)` and `Join()(a, b, b)`: capturing the
+second raises `ValueError`. Build them in separate jobs.
+
 ```python
 from orcapod.sources import DictSource
 from orcapod.operators import Join
