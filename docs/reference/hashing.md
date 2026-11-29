@@ -57,8 +57,8 @@ Orcapod computes (developer, November 15, 2026; ITL-1154, revising ITL-945):
 | 9 | A random identifier (`uuid7`, `uuid4`: datagram and result ids, run ids) is not a hash and carries no label. |
 | 10 | **Handler routes.** A value handler describes its value as tagged data (`Encoded`), hashed by `semantic_v1`: `bytes` / `bytearray` as `{"__type__": "bytes", "hex": ...}`, `uuid.UUID` as `{"__type__": "uuid", "hex": ...}`. It returns a labelled hash of its own only when the identity needs a dedicated algorithm: external content (`File`, `Directory`) or a library value's canonical form (`numpy.ndarray`, torch, pandas, Polars, `pa.Table`, a Polars expression). |
 | 11 | **Column value handlers.** A logical type's column is hashed through a value handler only when its stored form is not its identity. A UUID column's 16 stored bytes are its identity, so starfix hashes it as stored (`UUIDHandler.COLUMN_VALUE_HANDLER = False`); a bare `uuid.UUID` keeps its tagged value hash. |
-| 12 | The implementer of a logical type chooses the label of its value hash, in the same format. |
-| 13 | Each label is defined in exactly one place, in code beside its algorithm. The data context file names the hasher class and does not repeat the label. |
+| 12 | A logical type declares its value hash label in the `value_hash` key of its extension metadata. A type hashed as stored declares `stored`. Native containers carry the innermost element's declaration through its embedded identifier. |
+| 13 | Each label is defined in exactly one place, in code beside its algorithm. The type imports the label constant when writing its metadata. The data context file names the hasher class. |
 
 **Grammar restrictions.** The encodings above decode in one way only because: the registry
 refuses `;` in an extension name, so the identifier text `<extension name>;<hex of the
@@ -379,7 +379,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | directory hasher | a directory tree | Merkle tree of SHA-256 entries, `directory_v1`; file leaves taken with their label. The handler verifies custom directory hashes against the library Merkle procedure. | `Directory` value hash | `hashing/directory_hashers.py:BasicDirectoryHasher.hash_directory`, `hashing/directory_hashers.py:_hash_dir`, `hashing/semantic_hashing/builtin_handlers.py:DirectoryHandler.handle`, `hashing/directory_hashers.py:verified_directory_hash`, `hashing/directory_hashers.py:canonical_directory_hash` |
 | array value hash | an array: element digest, then order, byte order, struct layout | SHA-256, `ndarray_v1` (the element digest is a step of the same algorithm) | `numpy.ndarray` value hash | `logical_types/numpy_type.py:array_value_digest`, `logical_types/array_format.py:array_digest_v1` |
 | tensor value hash | element digest, flags, strides, class | SHA-256, `torch_tensor_v1` | `torch.Tensor` value hash | `logical_types/torch_type.py:tensor_digest` |
-| pandas value hash | descriptor, `\0`, `b"arrow_ordered_v1:" + D` | SHA-256, `pandas_dataframe_v1` / `pandas_series_v1` | pandas value hash | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash`, `hashing/labelled_hash.py:labelled_content_hash`, `hashing/semantic_hashing/builtin_handlers.py:PandasDataFrameHandler.digest`, `hashing/semantic_hashing/builtin_handlers.py:PandasSeriesHandler.digest` |
+| pandas value hash | descriptor, `\0`, `b"arrow_ordered_v1:" + D`; inferred struct fields in `object` columns are sorted by name at every depth before computing `D` | SHA-256, `pandas_dataframe_v1` / `pandas_series_v1` | pandas value hash | `hashing/pandas_value_hash.py:pandas_frame_content_hash`, `hashing/pandas_value_hash.py:pandas_series_content_hash`, `hashing/labelled_hash.py:labelled_content_hash`, `hashing/semantic_hashing/builtin_handlers.py:PandasDataFrameHandler.digest`, `hashing/semantic_hashing/builtin_handlers.py:PandasSeriesHandler.digest` |
 | Polars value hash | descriptor, `\0`, starfix digest called directly (a step of this algorithm) | SHA-256, `polars_dataframe_v1` / `polars_series_v1` | Polars value hash | `logical_types/polars_type.py:_digest`, `logical_types/polars_type.py:_values_digest` |
 | Polars expression hash | the expression's canonical tree | SHA-256 of canonical JSON, `polars_expr_v1` | `PolarsFilter` identity (an operator that is not recommended) | `hashing/semantic_hashing/polars_expr.py:polars_expr_content_hash` |
 | value handlers with an ignore list | wrap the value digests above | the type's label | top level, nested, Arrow cell | `logical_types/ignore_list.py:IgnoreListHandler.handle`, `logical_types/ignore_list.py:IgnoreListHandler.hash_ignoring` |
@@ -401,6 +401,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | nested hash in a structure | any nested hash: types, schemas, upstream streams, value hashes | the enclosing structure hash | `{"__type__": "hash", "label": ..., "digest": ...}` | `hashing/semantic_hashing/semantic_hasher.py:nested_hash` |
 | schema identity | the `arrow_schema_v1` hashes of a source's or slot's Arrow tag and data schemas, or of a function's output Arrow schema | a source's content and pipeline identity, system-tag column names, the function `uri` | the `ContentHash` objects, nested | `utils/schema_utils.py:arrow_schema_identity`, `utils/schema_utils.py:compute_schema_hash`, `core/data_function.py:DataFunctionBase.output_data_schema_hash` |
 | union and generic alias arguments | argument type hashes, sorted by digest, then label (ordering only) | the type hash, via the nested form | as above | `hashing/semantic_hashing/builtin_handlers.py:_sorted_hashes`, `hashing/semantic_hashing/builtin_handlers.py:_sorted_hashes.<locals>.<lambda>` |
+| logical type identifier | the type's extension name and metadata, including its declared `value_hash` | type, annotation, schema and table hashes | Arrow extension field metadata or `<extension name>;<metadata hex>` | `logical_types/identifier.py:LogicalTypeIdentifier.text`, `logical_types/canonical_form.py:storage_form_schema` |
 | logical-type cell, scalar and container | a value-hashed cell's value hash | the Arrow table hash | `<identifier>::<label>:<digest>`; a container cell: count, then per element a marker, a u64 length and the element token | `hashing/visitors.py:SemanticHashingVisitor.visit_extension` |
 | entry-id preimage | the input row's data hash | the entry id, and through it the instance id, the record id and the side-effect log key | `b"<label>:" + digest` | `core/row_ids.py:entry_id_preimage` |
 | instance-id preimage | the row's entry id | the instance id | `b"<label>:" + digest` | `core/row_ids.py:instance_id_preimage` |
@@ -940,8 +941,8 @@ A `polars.DataFrame` or `polars.Series` is a value-hashed logical type
 value-hashed type's (see [the hash label rule](#the-hash-label-rule)),
 `b"orcapod.polars.dataframe;<hex of the extension metadata>::polars_dataframe_v1:" + digest`:
 the logical type's identifier, then the hash with its label. The extension metadata is
-`{"ignore":[],"version":1}`: the version and the list of properties the hash ignores, empty
-by default.
+`{"ignore":[],"value_hash":"polars_dataframe_v1","version":1}` for a frame.
+A Series declares `polars_series_v1`. The ignore list is empty by default.
 
 Storage and hashing are separate. The value is stored with Polars' own `write_ipc`; the
 stored bytes are never hashed (they depend on the Polars version that wrote them). The hash
@@ -1696,14 +1697,14 @@ count by default. A data context can list any of them as ignored for the type. A
 property's field is still written, with its canonical value, so arrays that differ only in
 ignored properties have equal `D`, and with all three ignored `D` equals the default `D` of
 the canonical array. The list itself is not in the preimage. It is in the type's extension
-metadata, `{"ignore":[...],"version":1}` (names sorted, keys sorted, no whitespace), and so
+metadata, `{"ignore":[...],"value_hash":"ndarray_v1","version":1}` (names sorted, keys sorted, no whitespace), and so
 in the logical type identifier: two lists are two logical types. A bare array is hashed with
 the data context's list; a cell is hashed with the list of its own column.
 
 **Cells.** Inside a table hash, an array cell becomes the token
-`b"orcapod.numpy.ndarray;7b2269676e6f7265223a5b5d2c2276657273696f6e223a317d::" + D`: the
+`b"orcapod.numpy.ndarray;7b2269676e6f7265223a5b5d2c2276616c75655f68617368223a226e6461727261795f7631222c2276657273696f6e223a317d::ndarray_v1:" + D`: the
 logical type's identifier (the extension name, `;`, the extension metadata
-`{"ignore":[],"version":1}` in hex), then the digest, without the label. The cell is decoded
+`{"ignore":[],"value_hash":"ndarray_v1","version":1}` in hex), followed by the labelled digest. The cell is decoded
 to an array first; the stored `.npy` bytes are never hashed.
 
 | Variation | Same `D` by default? |
@@ -1853,7 +1854,7 @@ those of the clone and its lazy bits are 0. This is what makes
 
 Each of the five properties has an option name: `requires_grad`, `memory_layout`, `conj_bit`,
 `neg_bit`, `subclass`. A name in the type's ignore list (the `ignore` array of the extension
-metadata, `{"ignore":[...],"version":1}`) writes that property's slot with its canonical
+metadata, `{"ignore":[...],"value_hash":"torch_tensor_v1","version":1}`) writes that property's slot with its canonical
 value instead of the real one: `0`, the strides of a C-contiguous tensor of that shape (the
 last is 1, each earlier one is the next stride times the next dimension's size, a size of 0
 counting as 1), `0`, `0`, `torch.Tensor`. The slot is always present and the list itself is
@@ -1862,7 +1863,7 @@ ignored `D` equals the strict `D` of the plain contiguous tensor. A bare value i
 the list of the data context; a stored cell with the list of its own column. The cell token is
 `<identifier text> || "::" || label || ":" || D`, where the identifier text (the extension
 name, `;`, the metadata in hex) holds the list: for the default,
-`b"orcapod.torch.tensor;7b2269676e6f7265223a5b5d2c2276657273696f6e223a317d::torch_tensor_v1:" + D`.
+`b"orcapod.torch.tensor;7b2269676e6f7265223a5b5d2c2276616c75655f68617368223a22746f7263685f74656e736f725f7631222c2276657273696f6e223a317d::torch_tensor_v1:" + D`.
 
 | Variation | Same `D` by default? |
 |---|---|
@@ -1928,7 +1929,7 @@ converter's schema of them, one Arrow type per Python type; a declaration given 
 | the name of a list's item field (`item`, `element`) | nullability at every depth: a column, a list item, a struct field |
 | dictionary encoding (a dictionary column is its value type; no stream holds one since ITL-1264, so it never reaches a source's schema hash) | timestamp unit and zone; date32 against date64; decimal precision and scale |
 | field metadata and schema metadata, except a logical type's `ARROW:extension:*` keys | `fixed_size_list` against `list`; the fields of a struct |
-| | a logical type's whole identifier: extension name and metadata (built-in version, a library type's ignore list, a user class's identity record, a native container `list[T]` / `set[T]`), and a logical type against its storage type |
+| | a logical type's whole identifier: extension name and metadata (including the `value_hash` declaration, the built-in layout version, a library type's ignore list, a user class's identity record, or a native container's embedded element identifier), and a logical type against its storage type |
 
 The schema hash is the hash of the declared schema (developer decision, November 21, 2026,
 ITL-640, option (a)). Every logical type, in whatever form it arrives, is first brought to
@@ -1938,11 +1939,9 @@ large list and fixed-size list items, struct children, map keys and items;
 `logical_types.canonical_form.storage_form_schema`). So one logical type has one schema
 hash whether it is a live `pa.ExtensionType`, in the metadata form of a table read back from
 a store or passed through `normalize_extension_columns`, or in a process where pyarrow has
-not registered it. Nothing is looked up and no value handler rewrites a field: the identifier
-pins how the type's values are hashed, so the storage type plus the identifier is enough. This
-holds for every logical type alike, whether its values are hashed by a value handler (`File`,
-`Directory`, `numpy.ndarray`, torch, the pandas and Polars types) or as stored (`Path`,
-`uuid.UUID`, user classes, native containers).
+not registered it. The schema hash uses the storage type and identifier directly, so it
+includes the declared hash procedure for handled and stored types alike. It needs no
+registry lookup or value-handler rewrite.
 
 The table hash (§9) is a separate procedure: there a value-hashed type's cells become their
 value hashes in a `large_binary` column that keeps the identifier. So
@@ -1961,9 +1960,9 @@ The same walker gives the form of every other place a schema is compared or save
   type at the top of a column becomes the live type, which is what a source holds and what
   gives the column its Python type. Arrow cannot build an empty table with an extension type
   inside a list, struct or map, so an identifier nested in a plain container is never made
-  live: it stays in the storage form, and the slot, a source of the same table and the
-  slot made from that source have one Python schema, one Arrow schema and one pipeline
-  hash.
+  live. Blueprint slots, saved schemas and raw Arrow streams can still carry the stored
+  identifier. Sources, including a polling implementation's Arrow declaration, require
+  incoming logical fields to be live extension types.
 
 Python declarations produce implicitly nullable nested fields in data context v1.
 For example, `list[int]` and `list[int | None]` convert to the same Arrow type
@@ -2079,7 +2078,10 @@ pyarrow's canonical extension types (`arrow.uuid`, `arrow.fixed_shape_tensor`); 
 **The hashed type is the declared type.** Before starfix sees a table, Orcapod replaces the
 values of logical types whose columns are hashed through a value handler (`File`,
 `Directory`, `numpy.ndarray`, ...) by their cell tokens, `<identifier>::<label>:<digest>`,
-typed `large_binary`. A UUID or `Path` column is hashed as stored. The type each column is hashed under is
+typed `large_binary`. A UUID or `Path` column is hashed as stored. Both routes keep the
+identifier on the hashed field, so its `value_hash` declaration enters the table hash
+even on an empty or all-null column. The visitor currently selects the handler through
+the registry. The type each column is hashed under is
 derived from its declared type alone (`SemanticHashingVisitor.hashed_type`): every struct and
 list field keeps its name, nullability and metadata. A column therefore hashes under one type
 whether it has data, only nulls or no rows (ITL-942: before v0.3 the type was rebuilt from the
@@ -2251,7 +2253,8 @@ ContentHash("pandas_dataframe_v1" | "pandas_series_v1",
   renamed by position, `c0 .. cN-1` for the columns in frame order, then `i0 .. iM-1` for
   the index levels in order. A Series is digested as its one-column frame. `D` covers the
   values, the Arrow types, row order, the row count, **column order, index level order and
-  struct field order**.
+  struct field order** in the prepared table. Struct fields inferred from an `object`
+  column are sorted by name at every depth.
 - `descriptor` is canonical JSON (sorted keys, `,` and `:` separators, UTF-8) in a grammar
   Orcapod owns, built from the pandas objects themselves. It carries what the Arrow values
   do not show: `attrs`, typed labels, `columns.names`, the dtype of the column axis, index
@@ -2336,8 +2339,10 @@ level whose values are not strings does not read back as `object`: `[1, 2]` read
 Such a column is described and digested in the form it reads back in, so it hashes like the
 typed column it becomes. An `object` column of lists or dicts stays `object`, but its
 elements can change (a list `[1, None]` reads back `[1.0, nan]`), so the Arrow form of what
-is read back is digested. Any other `object` column that reads back as `object` (strings,
-bytes, decimals, dates) is hashed as it is.
+is read back is digested. The hash sorts inferred struct fields by name at every depth,
+including inside lists, so dictionary insertion order gives the same hash across PyArrow
+versions. Any other `object` column that reads back as `object` (strings, bytes, decimals,
+dates) is hashed as it is.
 
 **The axes are described as storage restores them.** Storage writes the name of an index
 level as text. The index names `1` and `"1"` are therefore one name once read back, and
@@ -2491,7 +2496,8 @@ Every other property always counts, and the properties storage does not restore 
 neither kind is an option.
 
 **Names.** The logical types are `orcapod.pandas.dataframe` and `orcapod.pandas.series`
-with metadata `{"ignore":[],"version":1}` (the version and the ignore list). Before v0.3 they were stored as `pandas.dataframe` /
+with metadata `{"ignore":[],"value_hash":"pandas_dataframe_v1","version":1}` for a frame.
+A Series declares `pandas_series_v1`. Before v0.3 they were stored as `pandas.dataframe` /
 `pandas.series`; those names are not registered any more, and a column stored under them is
 refused on read. Before v0.3 a pandas value was also hashed as an Arrow table (§9, order
 ignored), so a frame and the same frame with its columns reordered shared a hash, and a

@@ -23,12 +23,14 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
+from orcapod.errors import InputValidationError
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
 )
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Condition, col
+from orcapod.types.condition import check_restriction
 from tests.test_databases import fake_spiral_sdk
 
 _PROJECT = "workshop-sample"
@@ -242,11 +244,9 @@ def test_exact_float_column_equalities_select_rows(
 
 
 @pytest.fixture()
-def logical_float_source(
-    project: fake_spiral_sdk.ExternalProject,
-) -> SpiralDBTableSource:
-    """Read a logical column whose float storage carries its extension identity."""
-    schema = pa.schema(
+def logical_float_schema() -> pa.Schema:
+    """Declare a logical column whose float storage carries its extension identity."""
+    return pa.schema(
         [
             pa.field("id", pa.int64()),
             pa.field(
@@ -259,35 +259,41 @@ def logical_float_source(
             ),
         ]
     )
+
+
+def test_source_refuses_a_stored_logical_float(
+    project: fake_spiral_sdk.ExternalProject, logical_float_schema: pa.Schema
+) -> None:
+    """An externally recorded storage schema is refused before a scan."""
     table = project.create_table("default.logical", key_schema=[("id", pa.int64())])
-    table.write(pa.table({"id": [0, 1], "v": [0.1, 1.0]}, schema=schema))
-    table.record(schema)
-    return SpiralDBTableSource(_PROJECT, "logical", tag_only_columns=True)
+    table.write(pa.table({"id": [0, 1], "v": [0.1, 1.0]}, schema=logical_float_schema))
+    table.record(logical_float_schema)
+    with pytest.raises(InputValidationError, match=r"'v'.*test\.measurement"):
+        _ = SpiralDBTableSource(_PROJECT, "logical", tag_only_columns=True)
+    assert fake_spiral_sdk.scan_log == []
 
 
 def test_logical_float_equality_refuses_integer(
-    logical_float_source: SpiralDBTableSource,
-):
-    """The logical column retains its existing Python float requirement."""
+    logical_float_schema: pa.Schema,
+) -> None:
+    """The predicate validator requires a Python float for the logical column."""
     with pytest.raises(TypeError, match=r"column 'v'.*value 1 is a int"):
-        logical_float_source.where(v=1)
-    assert fake_spiral_sdk.scan_log == []
+        check_restriction(Condition.of({"v": 1}), logical_float_schema)
 
 
 def test_logical_float_equality_accepts_exact_float(
-    logical_float_source: SpiralDBTableSource,
-):
-    """An exact Python float can still select a row by its stored value."""
-    assert _ids(logical_float_source.where(v=1.0)) == [1]
+    logical_float_schema: pa.Schema,
+) -> None:
+    """The predicate validator accepts a Python float the storage can hold exactly."""
+    check_restriction(Condition.of({"v": 1.0}), logical_float_schema)
 
 
 def test_logical_float_equality_refuses_inexact_float(
-    logical_float_source: SpiralDBTableSource,
-):
-    """A logical float column also requires exact representation."""
+    logical_float_schema: pa.Schema,
+) -> None:
+    """The predicate validator refuses a float the storage cannot hold exactly."""
     with pytest.raises(TypeError, match=r"column 'v'.*cannot hold 0\.1 exactly"):
-        logical_float_source.where(v=0.1)
-    assert fake_spiral_sdk.scan_log == []
+        check_restriction(Condition.of({"v": 0.1}), logical_float_schema)
 
 
 def test_huge_integer_equality_is_refused(project: fake_spiral_sdk.ExternalProject):

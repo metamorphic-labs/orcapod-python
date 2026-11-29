@@ -78,7 +78,7 @@ class FunctionSignatureExtractor:
 
     When a ``type_converter`` is provided, orcapod logical types in annotations
     are replaced with their logical type identifier text
-    (``"orcapod.file;7b2276657273696f6e223a317d"``: Arrow extension name,
+    (``"orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"``: Arrow extension name,
     ``;``, extension metadata in hex) rather than the full import path (e.g.
     ``"orcapod.logical_types.file_type.File"``).  Internal module
     reorganisations therefore do not invalidate cached function-pod signatures;

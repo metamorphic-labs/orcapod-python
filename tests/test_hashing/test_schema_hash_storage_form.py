@@ -46,7 +46,7 @@ from orcapod.core.streams.base import typed_arrow_schemas
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
 from orcapod.databases.sqlite_connector import SQLiteConnector
-from orcapod.errors import UnstorableColumnError
+from orcapod.errors import InputValidationError, UnstorableColumnError
 from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
 from orcapod.sources import ArrowTableSource
 from orcapod.system_constants import constants
@@ -767,8 +767,6 @@ SOURCE_FORMS: dict[str, Callable[[pa.Table, Path], pa.Table]] = {
         InMemoryArrowDatabase(), table
     ),
     "delta": lambda table, root: _read_back(DeltaTableDatabase(root / "delta"), table),
-    "metadata form": lambda table, root: normalize_extension_columns(table),
-    "unregistered": lambda table, root: _unregistered_table(table),
 }
 
 
@@ -780,10 +778,24 @@ class TestIdentityPaths:
     def test_a_source_has_one_identity_however_its_table_arrives(
         self, kind: str, form: str, tmp_path: Path
     ) -> None:
-        """In memory, reordered, read back, metadata or unregistered: one identity."""
+        """Live columns in memory, reordered or read back have one identity."""
         table = _table(kind, tmp_path / "values")
         given = SOURCE_FORMS[form](table, tmp_path)
         assert _identity(_source(given)) == _identity(_source(table))
+
+    @pytest.mark.parametrize("form", ["metadata", "unregistered"])
+    def test_sources_refuse_columns_with_stored_identifiers(
+        self, kind: str, form: str, tmp_path: Path
+    ) -> None:
+        """The source refuses its columns if only storage and annotations are present."""
+        table = _table(kind, tmp_path / "values")
+        given = (
+            normalize_extension_columns(table)
+            if form == "metadata"
+            else _unregistered_table(table)
+        )
+        with pytest.raises(InputValidationError, match=r"'v1'.*'v2'.*stored form"):
+            _ = _source(given)
 
     def test_the_sqlite_connector_refuses_the_type(
         self, kind: str, tmp_path: Path
@@ -806,7 +818,7 @@ class TestIdentityPaths:
     def test_another_identifier_is_another_identity(
         self, kind: str, tmp_path: Path
     ) -> None:
-        """The same table, its identifier's metadata changed: another source."""
+        """The same schema with another identifier has another schema hash."""
         stored = normalize_extension_columns(_table(kind, tmp_path / "values"))
 
         def bumped(field: pa.Field[Any]) -> pa.Field[Any]:
@@ -820,8 +832,9 @@ class TestIdentityPaths:
             return field.with_metadata(cast("dict[bytes | str, bytes | str]", metadata))
 
         other = stored.cast(pa.schema([bumped(field) for field in stored.schema]))
-        first, second = _identity(_source(stored)), _identity(_source(other))
-        assert first[1] != second[1] and first[2] != second[2]
+        assert _hasher().hash_schema(stored.schema) != _hasher().hash_schema(
+            other.schema
+        )
 
     def _slots(self, kind: str, tmp_path: Path) -> dict[str, SourceNode]:
         """The slot declared in Python types, in each Arrow form, and from a stream."""
