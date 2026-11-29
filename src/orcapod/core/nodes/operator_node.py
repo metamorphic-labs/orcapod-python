@@ -29,7 +29,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from orcapod import contexts
-from orcapod.core.base import row_layout_hash
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.data_tags import (
     mark_data_tags,
@@ -2501,7 +2500,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     collected.append(item)
                     await output.send(item)
 
-            hashes = [row_layout_hash(s) for s in self._input_streams]
+            hashes = [s.pipeline_hash() for s in self._input_streams]
             operator = cast(StaticOutputOperatorPod, self._operator)
             taps = [
                 _InputTap(reader, stream)

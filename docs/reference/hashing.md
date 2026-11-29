@@ -439,7 +439,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | `schema:` / `instance:` / `node:` path components | `core/nodes/function_node.py:FunctionNodeBase.node_identity_path`, `core/nodes/operator_node.py:OperatorNodeBase.node_identity_path`, `side_effects.py:SideEffectJobNode.attach_databases`, `core/sources/cached_source.py:CachedSource._unversioned_cache_path` |
 | implicit source-node slot names for streams with no source name | `core/nodes/source_node.py:slot_name_for` |
 | source system-tag column name (schema digest) | `utils/schema_utils.py:compute_schema_hash` |
-| system-tag suffixes of `Join`, `MergeJoin`, `Batch`, `GroupBy` | `core/base.py:row_layout_hash` (uses the historical structural digest), `core/operators/join.py:Join._compute_system_tag_suffixes`, `core/operators/join.py:Join._predict_system_tag_schema`, `core/operators/join.py:Join.static_process`, `core/operators/merge_join.py:MergeJoin._system_tag_suffix`, `core/operators/batch.py:Batch.unary_output_schema`, `core/operators/batch.py:Batch.unary_static_process`, `core/operators/group_by.py:GroupBy.unary_output_schema`, `core/operators/group_by.py:GroupBy.unary_static_process` |
+| system-tag suffixes of `Join`, `MergeJoin`, `Batch`, `GroupBy` | `core/operators/join.py:Join._compute_system_tag_suffixes`, `core/operators/join.py:Join._predict_system_tag_schema`, `core/operators/join.py:Join.static_process`, `core/operators/merge_join.py:MergeJoin._system_tag_suffix`, `core/operators/batch.py:Batch.unary_output_schema`, `core/operators/batch.py:Batch.unary_static_process`, `core/operators/group_by.py:GroupBy.unary_output_schema`, `core/operators/group_by.py:GroupBy.unary_static_process` |
 | a saved hash shown as a digest | `core/nodes/function_node.py:_bare_digest` |
 | source ids (`<kind>_v<N>:<label>:<hex>`, rule 7) | `core/sources/source_ids.py:hash_source_name` |
 
@@ -465,7 +465,7 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |
 | in-memory topological sort of compiled and restored nodes, using the pipeline hash to order ready invocations | `pipeline/base.py:AbstractPipelineBase._ordered_node_map.<locals>.order_key` |
-| canonical input order (sort by digest). Inputs with equal pipeline hashes (developer decision, November 16, 2026, ITL-1154: kept as it is): system-tag column names follow the stable pipeline-hash sort; each row's values are sorted by (source id, record id) by `sort_system_tag_values`, so the result does not depend on argument order; the operator's identity holds its inputs as a frozenset | `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>` |
+| canonical input order (sort by digest). Inputs with equal pipeline hashes (developer decision, November 16, 2026, ITL-1154: kept as it is): system-tag column names follow the stable pipeline-hash sort; each row's values are sorted by (source id, record id) by `sort_system_tag_values`, so the result does not depend on argument order; the operator's structural identity counts all input positions | `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>` |
 | canonical input order for source and name chains (pipeline inputs' canonical JSON, then each chain's labelled hash within a tie) | `core/identity_chains.py:_pool_group` |
 | in-memory identity and repr | `core/base.py:ContentIdentifiableBase.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__hash__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__eq__`, `hashing/semantic_hashing/content_identifiable_mixin.py:ContentIdentifiableMixin.__repr__` |
 | comparing a stored hash with the computed one; comparing two schema hashes (bind, a stored read, a polled batch); error text | `core/nodes/source_node.py:SourceNodeBase._arrow_type_issue`, `core/sources/derived_source.py:DerivedSource._require_origin_types`, `core/sources/polling_source.py:PollingSource._require_declared_types`, `core/nodes/operator_node.py:OperatorJobNode._read_run_records`, `core/sources/source_proxy.py:SourceProxy.bind`, `core/data_function_proxy.py:DataFunctionProxy.bind`, `pipeline/job.py:PipelineJob.bind`, `errors.py:EphemeralResultMissingError.__init__` |
@@ -1482,11 +1482,12 @@ compares it with every other input's as it arrives. An input that sends no row o
 row channel (`Join().async_execute(...)` called directly, outside a job) declares nothing
 there; in a job the node knows its inputs' types, and both orchestrators refuse. Carrying the declared types over row channels is ITL-1527.
 
-When calling an operator with raw row channels, pass `row_layout_hash(stream)`
-from `orcapod.core.base` for each input in `input_pipeline_hashes`. These digests
-retain the system-tag suffixes and input order used before ITL-1590. The public
-`stream.pipeline_hash()` scopes storage paths and includes repeated commutative
-inputs.
+When calling an operator with raw row channels, pass one `stream.pipeline_hash()`
+per input occurrence in `input_pipeline_hashes`. A Join with two or more operands
+appends `::<pipeline_hash>:<canonical_position>` to each operand's system-tag
+column names. Recorded jobs feed each declared operand in both orchestrators.
+For example, a recorded `Join(a, a)` yields the same system-tag columns as
+`Join(a, b)` when `a` and `b` have the same pipeline hash.
 
 Item fields that differ only in name or metadata between two inputs' declarations are not
 refused: both paths give the first input's type (in the join's canonical input order).

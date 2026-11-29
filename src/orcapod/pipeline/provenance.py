@@ -44,7 +44,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
-from orcapod.core.base import row_layout_hash
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
 from orcapod.errors import ProvenanceInconsistencyError
 from orcapod.system_constants import constants
@@ -445,7 +444,7 @@ def _positions(node: Any) -> list[int]:
     upstreams = list(node.upstreams)
     if type(getattr(node, "producer", None)) is MergeJoin:
         return list(range(len(upstreams)))
-    hexes = [row_layout_hash(u).to_hex() for u in upstreams]
+    hexes = [u.pipeline_hash().to_hex() for u in upstreams]
     ranked = sorted(range(len(hexes)), key=lambda i: hexes[i])
     position = [0] * len(hexes)
     for rank, index in enumerate(ranked):
@@ -477,7 +476,7 @@ def _column_map(
     """
     sep = constants.BLOCK_SEPARATOR
     upstream = node.upstreams[index]
-    digest = row_layout_hash(upstream).to_hex()
+    digest = upstream.pipeline_hash().to_hex()
     if position is None:
         position = str(_positions(node)[index]) if len(node.upstreams) > 1 else None
     allowed = {position} if isinstance(position, str) else position
@@ -514,7 +513,7 @@ def _tied(node: Any, index: int) -> list[int]:
 
     if type(getattr(node, "producer", None)) is not Join or len(node.upstreams) < 2:
         return [index]
-    hexes = [row_layout_hash(u).to_hex() for u in node.upstreams]
+    hexes = [u.pipeline_hash().to_hex() for u in node.upstreams]
     return [j for j, h in enumerate(hexes) if h == hexes[index]]
 
 
@@ -1196,7 +1195,7 @@ def _input_order(node: Any) -> list[int]:
     if type(getattr(node, "producer", None)) in (Join, Rejoin):
         return sorted(
             range(len(upstreams)),
-            key=lambda i: (row_layout_hash(upstreams[i]).to_hex(), upstreams[i].label),
+            key=lambda i: (upstreams[i].pipeline_hash().to_hex(), upstreams[i].label),
         )
     return list(range(len(upstreams)))
 

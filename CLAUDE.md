@@ -1367,7 +1367,8 @@ and `as_table()` methods. `all_info=True` sets everything to True.
 - **Argument symmetry** — `structural_argument_symmetry(streams)` describes the occurrences
   in a structural identity. A commutative `SymmetricGroup` sorts hashes and keeps repeats.
   A tuple preserves argument order. `argument_symmetry(streams)` still supplies the legacy
-  content and row-layout digests (ITL-1590).
+  content digest. System-tag suffixes use the same structural digest as stored
+  table paths (ITL-1590).
 - **`StaticOutputPod.process()` → `DynamicPodStream`** — wraps `static_process()` output
   with timestamp-based staleness detection and automatic recomputation.
 - **Source delegation** — CSVSource, DictSource, etc. all create an internal

@@ -4,7 +4,6 @@ from typing import Any, ClassVar, cast
 import numpy as np
 import pyarrow as pa
 
-from orcapod.core.base import row_layout_hash
 from orcapod.types.explanation import plain_repr
 from orcapod.core.operators.base import (
     BinaryOperator,
@@ -402,7 +401,7 @@ class MergeJoin(BinaryOperator):
         ``position`` is the input's argument index (0 for the first, 1 for the
         second): MergeJoin is ordered, so its inputs are never reordered.
         """
-        return f"{row_layout_hash(stream).to_hex()}:{position}"
+        return f"{stream.pipeline_hash().to_hex()}:{position}"
 
     def _predict_system_tag_schema(
         self, left_stream: StreamProtocol, right_stream: StreamProtocol

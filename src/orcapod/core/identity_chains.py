@@ -237,11 +237,7 @@ def structural_argument_symmetry(
 def pipeline_argument_group(
     pod: PodProtocol, inputs: tuple[StreamProtocol, ...]
 ) -> ArgumentGroup:
-    """Use the historical grouping when deriving system-tag layout."""
-    from orcapod.core.base import hashing_row_layout
-
-    if hashing_row_layout():
-        return pod.argument_symmetry(inputs)
+    """Keep all input occurrences in the structural preimage."""
     return structural_argument_group(inputs, structural_argument_symmetry(pod, inputs))
 
 

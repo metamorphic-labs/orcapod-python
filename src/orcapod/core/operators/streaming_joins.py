@@ -84,7 +84,6 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.core.base import row_layout_hash
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.operators.arrow_keys import polars_key_frame
 from orcapod.core.operators.join import (
@@ -667,7 +666,7 @@ class StreamingJoinKernel(ABC):
 
     def _suffix(self, input_index: int, position: int) -> str:
         """What an input's system-tag column names gain: ``{pipeline hash}:{position}``."""
-        pipeline_hash = row_layout_hash(self.inputs[input_index])
+        pipeline_hash = self.inputs[input_index].pipeline_hash()
         return f"{pipeline_hash.to_hex()}:{position}"
 
 
@@ -687,7 +686,7 @@ class StreamingJoin(StreamingJoinKernel):
     """
 
     def __init__(self, operator: Join, inputs: Sequence[StreamProtocol]) -> None:
-        hashes = [row_layout_hash(stream) for stream in inputs]
+        hashes = [stream.pipeline_hash() for stream in inputs]
         suffixes = operator._compute_system_tag_suffixes(hashes)  # pyright: ignore[reportPrivateUsage]  # Join's naming rule
         repeated = repeated_system_tag_suffixes(suffixes)
         super().__init__(
@@ -1495,7 +1494,7 @@ class StreamingRejoin(StreamingJoinKernel):
         super().__init__(operator, inputs)
         self._rejoin = operator
         order = sorted(
-            range(len(inputs)), key=lambda i: row_layout_hash(inputs[i]).to_hex()
+            range(len(inputs)), key=lambda i: inputs[i].pipeline_hash().to_hex()
         )
         self._position = {index: position for position, index in enumerate(order)}
         self._contexts = [

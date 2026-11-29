@@ -9,7 +9,6 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 
-from orcapod.core.base import row_layout_hash
 from orcapod.core.operators.arrow_keys import (
     is_list_kind,
     part_without_rule,
@@ -561,7 +560,7 @@ class GroupBy(UnaryOperator):
         grouped_table = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
 
         grouped_table = arrow_utils.append_to_system_tags(
-            grouped_table, row_layout_hash(stream).to_hex()
+            grouped_table, stream.pipeline_hash().to_hex()
         )
 
         # The keys, in the input's tag order rather than the order of `by`.  A
@@ -736,7 +735,7 @@ class GroupBy(UnaryOperator):
             data-tag key stays scalar.
         """
         tag_types, data_types = stream.output_schema(columns=columns, all_info=all_info)
-        suffix = row_layout_hash(stream).to_hex()
+        suffix = stream.pipeline_hash().to_hex()
 
         out_tag_types: dict[str, Any] = {}
         for name, col_type in tag_types.items():

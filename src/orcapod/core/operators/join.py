@@ -9,7 +9,6 @@ from typing import Any, ClassVar, get_args
 import polars as pl
 import pyarrow as pa
 
-from orcapod.core.base import row_layout_hash
 from orcapod.types.explanation import plain_repr
 from orcapod.core.operators.meta_columns import (
     WithoutMetaWriter,
@@ -379,8 +378,8 @@ class Join(NonZeroInputOperator):
             raise InputValidationError(f"Input streams are not compatible: {e}") from e
 
     def order_input_streams(self, *streams: StreamProtocol) -> list[StreamProtocol]:
-        # Keep the existing structural order for row layout, including ties.
-        return sorted(streams, key=lambda s: row_layout_hash(s).to_hex())
+        # Canonically order by structure, retaining input order within ties.
+        return sorted(streams, key=lambda s: s.pipeline_hash().to_hex())
 
     def argument_symmetry(self, streams: Collection) -> ArgumentGroup:
         return frozenset(streams)
@@ -612,7 +611,7 @@ class Join(NonZeroInputOperator):
                 if col_name.startswith(constants.SYSTEM_TAG_PREFIX):
                     new_name = (
                         f"{col_name}{constants.BLOCK_SEPARATOR}"
-                        f"{row_layout_hash(stream).to_hex()}:{idx}"
+                        f"{stream.pipeline_hash().to_hex()}:{idx}"
                     )
                     system_tag_fields[new_name] = col_type
         nullable = arrow_utils.sorted_system_tag_nullability(
@@ -663,7 +662,7 @@ class Join(NonZeroInputOperator):
         table = _with_common_key(table)
         table = arrow_utils.append_to_system_tags(
             table,
-            f"{row_layout_hash(stream).to_hex()}:0",
+            f"{stream.pipeline_hash().to_hex()}:0",
         )
 
         for idx, next_stream in enumerate(ordered_streams[1:], start=1):
@@ -674,7 +673,7 @@ class Join(NonZeroInputOperator):
             )
             next_table = arrow_utils.append_to_system_tags(
                 next_table,
-                f"{row_layout_hash(next_stream).to_hex()}:{idx}",
+                f"{next_stream.pipeline_hash().to_hex()}:{idx}",
             )
             # trick to ensure that there will always be at least one shared key
             # this ensure that no overlap in keys lead to full caretesian product
@@ -776,7 +775,7 @@ class Join(NonZeroInputOperator):
     ) -> frozenset[str]:
         """Return the Join output columns whose row tags are built from values."""
         suffixes = self._compute_system_tag_suffixes(
-            [row_layout_hash(stream) for stream in streams]
+            [stream.pipeline_hash() for stream in streams]
         )
         return _system_tag_names_with_suffixes(
             names, repeated_system_tag_suffixes(suffixes)
@@ -972,8 +971,8 @@ class Join(NonZeroInputOperator):
             output: Writable channel for downstream.
             input_pipeline_hashes: Pipeline hash for each input,
                 positionally matching ``inputs``. With 2+ inputs, each input's
-                system-tag columns are renamed after its hash, as on the sync
-                path.
+                system-tag columns are renamed after its hash and canonical
+                position, as on the sync path. Include every input occurrence.
 
         Raises:
             ValueError: If ``input_pipeline_hashes`` does not have one hash per input.

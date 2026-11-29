@@ -1249,6 +1249,31 @@ def _symmetric_tie_snapshot(arity: int, mode: str) -> tuple[str, ...]:
     return tuple(snapshot)
 
 
+@pytest.mark.parametrize("peer_is_join", [False, True])
+def test_nested_self_join_system_tags_match_in_all_modes(peer_is_join: bool) -> None:
+    """Raw row channels and batches use the same structural suffixes as tables."""
+    table = pa.table({"k": [1, 2], "m": [3, 4]})
+    a = ArrowTableSource(table, tag_columns=("k", "m"), source_id="a")
+    b = ArrowTableSource(table, tag_columns=("k", "m"), source_id="b")
+    repeated = Join()(a, a)
+    peer = Join()(a, b) if peer_is_join else b
+    _, expected = _tied_join_outputs("sync", Join(), (repeated, peer))
+    assert expected
+    hasher = get_default_arrow_hasher()
+    expected_ids = sorted(
+        entry_id(hasher, tag, data).to_hex() for tag, data in expected
+    )
+
+    for inputs in ((repeated, peer), (peer, repeated)):
+        for mode in ("sync", "rows", "batches"):
+            _, actual = _tied_join_outputs(mode, Join(), inputs)
+            assert_equivalent(expected, actual)
+            assert (
+                sorted(entry_id(hasher, tag, data).to_hex() for tag, data in actual)
+                == expected_ids
+            )
+
+
 # Captured from origin/main at 37f78431, where all permutations and modes agree.
 @pytest.mark.parametrize(
     ("arity", "table_digest", "expected_entry_id"),
