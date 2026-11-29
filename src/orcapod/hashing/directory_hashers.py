@@ -7,6 +7,7 @@ import logging
 import os
 from collections.abc import Callable, Iterable
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
 
 from upath import UPath
 
@@ -21,6 +22,9 @@ from orcapod.protocols.hashing_protocols import (
     FileContentHasherProtocol,
 )
 from orcapod.types import ContentHash, PathLike
+
+if TYPE_CHECKING:
+    from orcapod.logical_types.identifier import LogicalTypeIdentifier
 
 logger = logging.getLogger(__name__)
 
@@ -44,13 +48,22 @@ def require_directory_hash_algorithm(algorithm: object) -> None:
         )
 
 
+def directory_hash_identifier() -> LogicalTypeIdentifier:
+    """Return the identifier shared by Directory storage and hash verification."""
+    from orcapod.logical_types.identifier import LogicalTypeIdentifier, version_metadata
+
+    return LogicalTypeIdentifier(
+        "orcapod.directory", version_metadata(1, DIRECTORY_HASH_LABEL)
+    )
+
+
 def canonical_directory_hash(value: ContentHash) -> ContentHash:
     """Return a validated directory hash with canonical serialization."""
-    method = value.method
-    if str.__eq__(DIRECTORY_HASH_LABEL, method) is not True:
-        raise ValueError(
-            f"Directory hash has label {method!r}, expected {DIRECTORY_HASH_LABEL!r}"
-        )
+    from orcapod.logical_types.identifier import require_value_hash_result
+
+    require_value_hash_result(
+        directory_hash_identifier, DIRECTORY_HASH_LABEL, value.method
+    )
     digest = memoryview(value.digest).tobytes()
     if len(digest) != SHA256_DIGEST_SIZE:
         raise ValueError(

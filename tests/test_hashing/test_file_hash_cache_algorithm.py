@@ -23,6 +23,7 @@ from orcapod.hashing.directory_hashers import BasicDirectoryHasher
 from orcapod.hashing.file_hashers import CachedFileHasher, FileHasher, FileHashKey
 from orcapod.hashing.hash_cachers import InMemoryHashCacher, SqliteHashCacher
 from orcapod.hashing.semantic_hashing.builtin_handlers import FileHandler
+from orcapod.logical_types import ValueHashMismatchError
 from orcapod.types import ContentHash, PathLike
 
 Cacher = InMemoryHashCacher | SqliteHashCacher
@@ -324,7 +325,7 @@ def test_cached_file_hasher_rejects_an_invalid_computed_hash(data_file: Path) ->
     cache = _LegacyCacher()
     hasher = CachedFileHasher(_WrongResultHasher(), cache)
 
-    with pytest.raises(ValueError, match="'md5'.*'sha256'"):
+    with pytest.raises(ValueHashMismatchError, match="'sha256'.*'md5'"):
         _ = hasher.hash_file(data_file)
     assert not cache.entries
 
@@ -355,7 +356,7 @@ def test_file_value_rejects_an_invalid_computed_hash(data_file: Path) -> None:
     from orcapod.logical_types.file_type import File
 
     handler = FileHandler(_WrongResultHasher())
-    with pytest.raises(ValueError, match="'md5'.*'sha256'"):
+    with pytest.raises(ValueHashMismatchError, match="'sha256'.*'md5'"):
         _ = handler.handle(File(data_file), get_default_semantic_hasher())
 
 
@@ -363,7 +364,7 @@ def test_directory_rejects_an_invalid_file_leaf_hash(data_file: Path) -> None:
     """A custom file hasher must produce SHA-256 before a leaf is folded in."""
     hasher = BasicDirectoryHasher(_WrongResultHasher())
 
-    with pytest.raises(ValueError, match="'md5'.*'sha256'"):
+    with pytest.raises(ValueHashMismatchError, match="'sha256'.*'md5'"):
         _ = hasher.hash_directory(data_file.parent)
 
 

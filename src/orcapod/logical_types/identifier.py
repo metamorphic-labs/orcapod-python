@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pyarrow as pa
 
     from orcapod.logical_types.protocols import LogicalTypeProtocol
@@ -116,6 +118,115 @@ class LogicalTypeIdentifierError(ValueError):
         return error
 
 
+class ValueHashMismatchError(LogicalTypeIdentifierError):
+    """A logical type's column value hash cannot be honored in this context.
+
+    `stored` is the enclosing logical identifier. `element_identifier` identifies
+    the type whose declaration failed. `field_path` leads from the column to that
+    type, using `[*]` for a container element.
+    """
+
+    def __init__(
+        self,
+        identifier: LogicalTypeIdentifier,
+        declared: str,
+        found: str,
+        column: str | None = None,
+        *,
+        field_path: tuple[str, ...] = (),
+        element_identifier: LogicalTypeIdentifier | None = None,
+    ) -> None:
+        self.stored = identifier
+        self.readable = ()
+        self.column = column
+        self.field_path: tuple[str, ...] = field_path or (
+            () if column is None else (column,)
+        )
+        self.declared = declared
+        self.found = found
+        self.element_identifier = element_identifier or identifier
+        subject = f"Column {column!r}" if column is not None else "Logical type"
+        if len(self.field_path) > 1:
+            path = ".".join(self.field_path).replace(".[*]", "[*]")
+            subject += f" at {path!r}"
+        detail = f"{subject} {identifier.text!r}"
+        if self.element_identifier != identifier:
+            detail += f", element {self.element_identifier.text!r},"
+        ValueError.__init__(
+            self,
+            f"{detail} declares value_hash {declared!r}, "
+            f"but the data context has {found}.",
+        )
+
+    def at_location(
+        self,
+        *path: str,
+        identifier: LogicalTypeIdentifier | None = None,
+        column: str | None = None,
+    ) -> ValueHashMismatchError:
+        """Add an enclosing field or container to a mismatch, preserving its cause."""
+        if identifier is not None and not path:
+            element = identifier
+            while (
+                element.name != self.stored.name
+                and (inner := container_element_identifier(element)) is not None
+            ):
+                path += ("[*]",)
+                element = inner
+            # Use the identifier declared at this location, even if a deferred
+            # lookup failed against a different readable metadata variant.
+            element_identifier = element
+        else:
+            element_identifier = self.element_identifier
+        error = ValueHashMismatchError(
+            identifier or self.stored,
+            self.declared,
+            self.found,
+            column,
+            field_path=(*path, *self.field_path),
+            element_identifier=element_identifier,
+        )
+        for note in getattr(self, "__notes__", ()):
+            error.add_note(note)
+        return error
+
+    def for_column(self, column: str) -> ValueHashMismatchError:
+        """Attach the top-level column name to an error raised while visiting values."""
+        return self.at_location(column, column=column)
+
+
+def require_value_hash_handler(
+    identifier: LogicalTypeIdentifier, declared: str, handler: object
+) -> None:
+    """Check the declaration against the registered handler's column hash label."""
+    label = getattr(handler, "HASH_LABEL", None)
+    if declared == "stored" and label is None:
+        return
+    if declared != "stored" and label == declared:
+        return
+    if handler is None:
+        found = "no handler"
+    elif label is None:
+        found = f"a handler without a column hash label ({type(handler).__name__})"
+    else:
+        found = f"a column handler with label {label!r}"
+    raise ValueHashMismatchError(identifier, declared, found)
+
+
+def require_value_hash_result(
+    identifier: LogicalTypeIdentifier | Callable[[], LogicalTypeIdentifier],
+    declared: str,
+    method: str,
+) -> None:
+    """Check a returned hash label and resolve its diagnostic identifier on failure."""
+    if str.__eq__(declared, method) is not True:
+        raise ValueHashMismatchError(
+            identifier() if callable(identifier) else identifier,
+            declared,
+            f"a handler returning label {method!r}",
+        )
+
+
 def version_metadata(version: int, value_hash: str) -> bytes:
     """Return canonical metadata for a built-in type's layout and value hash.
 
@@ -144,17 +255,57 @@ def read_value_hash(metadata: bytes) -> str:
         ValueError: If the metadata is not a JSON object or its declaration is
             missing or invalid.
     """
-    try:
-        parsed = json.loads(metadata.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise ValueError(
-            "extension metadata must be a JSON object with value_hash"
-        ) from exc
-    if not isinstance(parsed, dict):
+    parsed = _metadata_object(metadata)
+    if parsed is None:
         raise ValueError("extension metadata must be a JSON object with value_hash")
     if "value_hash" not in parsed:
         raise ValueError("extension metadata is missing the value_hash declaration")
     return validate_value_hash(parsed["value_hash"])
+
+
+def _metadata_object(metadata: bytes) -> dict[str, object] | None:
+    """Decode JSON extension metadata, if it is an object."""
+    try:
+        parsed = json.loads(metadata.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def container_element_identifier(
+    identifier: LogicalTypeIdentifier,
+) -> LogicalTypeIdentifier | None:
+    """Return the embedded identifier of a native container of a logical element."""
+    if not identifier.name.startswith(("list[", "set[")):
+        return None
+    parsed = _metadata_object(identifier.metadata)
+    if parsed is None or "value_hash" in parsed:
+        return None
+    category = parsed.get("category")
+    name = parsed.get("element_ext_name")
+    metadata = parsed.get("element_ext_metadata")
+    if (
+        category in ("list", "set")
+        and isinstance(name, str)
+        and identifier.name == f"{category}[{name}]"
+        and (isinstance(metadata, str) or metadata is None)
+    ):
+        return LogicalTypeIdentifier(name, (metadata or "").encode("utf-8"))
+    return None
+
+
+def declared_value_hash(identifier: LogicalTypeIdentifier) -> str | None:
+    """Read the value hash from an identifier, following native containers.
+
+    A native set of plain elements and an opaque Arrow extension without a
+    declaration have no logical value hash.
+    """
+    while (element := container_element_identifier(identifier)) is not None:
+        identifier = element
+    parsed = _metadata_object(identifier.metadata)
+    if parsed is not None and "value_hash" in parsed:
+        return read_value_hash(identifier.metadata)
+    return None
 
 
 def validate_value_hash(value: object) -> str:

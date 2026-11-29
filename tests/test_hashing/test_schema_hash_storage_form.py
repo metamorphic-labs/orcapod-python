@@ -47,6 +47,11 @@ from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
 from orcapod.databases.sqlite_connector import SQLiteConnector
 from orcapod.errors import InputValidationError, UnstorableColumnError
+from orcapod.logical_types.identifier import (
+    ValueHashMismatchError,
+    arrow_type_identifier,
+    declared_value_hash,
+)
 from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
 from orcapod.sources import ArrowTableSource
 from orcapod.system_constants import constants
@@ -198,10 +203,10 @@ def _python_type(name: str) -> Any:
 
 def _value_hashed(arrow_type: pa.ExtensionType) -> bool:
     """Whether ``hash_table`` replaces the type's cells by their value hashes."""
-    python_type = _converter().arrow_type_to_python_type(arrow_type)
-    registry = get_default_context().semantic_hasher.type_handler_registry
-    handler = registry.get_handler_for_type(python_type)
-    return handler is not None and getattr(handler, "COLUMN_VALUE_HANDLER", True)
+    return declared_value_hash(arrow_type_identifier(arrow_type)) not in (
+        None,
+        "stored",
+    )
 
 
 # ── the three forms, built independently of the code under test ──────────────
@@ -925,7 +930,7 @@ def _count(n: int) -> int:
 def test_a_file_or_directory_column_is_still_hashed_by_content(
     kind: str, tmp_path: Path
 ) -> None:
-    """Two paths with one content: one table hash; as stored strings, two."""
+    """Two paths with one content share a table hash once loaded."""
     values = _values(kind, tmp_path)  # values 0 and 2 have one content
     python_type = _python_type(kind)
     tables = [
@@ -935,5 +940,6 @@ def test_a_file_or_directory_column_is_still_hashed_by_content(
         for value in (values[0], values[2])
     ]
     assert _hasher().hash_table(tables[0]) == _hasher().hash_table(tables[1])
-    stored = [normalize_extension_columns(t) for t in tables]
-    assert _hasher().hash_table(stored[0]) != _hasher().hash_table(stored[1])
+    for table in tables:
+        with pytest.raises(ValueHashMismatchError, match="storage type"):
+            _hasher().hash_table(normalize_extension_columns(table))
