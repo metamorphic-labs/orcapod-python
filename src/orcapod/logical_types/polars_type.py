@@ -428,6 +428,10 @@ def _digest(
     return hashlib.sha256(descriptor_bytes + b"\x00" + values_digest).digest()
 
 
+POLARS_DATAFRAME_HASH_LABEL = "polars_dataframe_v1"
+POLARS_SERIES_HASH_LABEL = "polars_series_v1"
+
+
 def polars_frame_digest(
     df: pl.DataFrame,
     *,
@@ -592,6 +596,7 @@ class LogicalPolarsDataFrame(IgnoreListLogicalType):
     EXTENSION_NAME = POLARS_DATAFRAME_EXTENSION_NAME
     STORAGE_TYPE = pa.large_binary()
     VERSION = _VERSION
+    VALUE_HASH = POLARS_DATAFRAME_HASH_LABEL
     OPTIONS = frozenset({"column_order", "struct_field_order"})
     python_type: type = pl.DataFrame
 
@@ -654,6 +659,7 @@ class LogicalPolarsSeries(IgnoreListLogicalType):
     EXTENSION_NAME = POLARS_SERIES_EXTENSION_NAME
     STORAGE_TYPE = pa.large_binary()
     VERSION = _VERSION
+    VALUE_HASH = POLARS_SERIES_HASH_LABEL
     OPTIONS = frozenset({"series_name", "struct_field_order"})
     python_type: type = pl.Series
 

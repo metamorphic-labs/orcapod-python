@@ -10,11 +10,12 @@ The ignore list is saved in the Arrow extension metadata, so it is part of the
 logical type identifier: two lists are two logical types. The metadata has one
 shape for every such type, canonical JSON with sorted keys:
 
-    {"ignore":[],"version":1}
-    {"ignore":["byte_order","memory_order"],"version":1}
+    {"ignore":[],"value_hash":"ndarray_v1","version":1}
+    {"ignore":["byte_order","memory_order"],"value_hash":"ndarray_v1","version":1}
 
 ``ignore`` holds the names sorted by code point, each once; it is present also
-when empty. ``version`` is the version of the type's stored layout and hashing.
+when empty. ``value_hash`` declares the algorithm's label and ``version`` is the
+version of the type's stored layout.
 
 The list is not part of the value hash preimage. A handler writes every optional
 property into its preimage as a field that is always present, with the real
@@ -43,6 +44,7 @@ from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.identifier import (
     LogicalTypeIdentifier,
     LogicalTypeIdentifierError,
+    validate_value_hash,
 )
 from orcapod.types import ContentHash
 
@@ -86,20 +88,21 @@ def checked_ignore(ignore: Iterable[str], options: Collection[str]) -> tuple[str
     return tuple(sorted(set(names)))
 
 
-def ignore_metadata(version: int, ignore: Iterable[str]) -> bytes:
+def ignore_metadata(version: int, ignore: Iterable[str], value_hash: str) -> bytes:
     """Return the extension metadata for a version and an ignore list.
 
     Args:
-        version: The version of the type's stored layout and hashing.
+        version: The version of the type's stored layout.
         ignore: The ignored property names, in any order.
+        value_hash: The value hash label.
 
     Returns:
         Canonical JSON with sorted keys and no whitespace, for example
-        ``b'{"ignore":["byte_order"],"version":1}'``.
+        ``b'{"ignore":["byte_order"],"value_hash":"ndarray_v1","version":1}'``.
 
     Raises:
         ValueError: If a name is not lower-case snake case, or ``version`` is not
-            a positive integer.
+            a positive integer, or the value hash declaration is invalid.
     """
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:
         raise ValueError(f"version must be a positive integer, got {version!r}")
@@ -111,21 +114,25 @@ def ignore_metadata(version: int, ignore: Iterable[str]) -> bytes:
                 f"got {name!r}"
             )
     return json.dumps(
-        {"ignore": names, "version": version},
+        {
+            "ignore": names,
+            "value_hash": validate_value_hash(value_hash),
+            "version": version,
+        },
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
 
 
-def parse_ignore_metadata(metadata: bytes) -> tuple[int, tuple[str, ...]]:
-    """Return the version and the ignore list of stored extension metadata.
+def parse_ignore_metadata(metadata: bytes) -> tuple[int, tuple[str, ...], str]:
+    """Return the layout version, ignore list and value hash of stored metadata.
 
     Args:
         metadata: The ``ARROW:extension:metadata`` bytes of a column.
 
     Returns:
-        ``(version, names)`` with the names sorted.
+        ``(version, names, value_hash)`` with the names sorted.
 
     Raises:
         ValueError: If ``metadata`` is not exactly what ``ignore_metadata``
@@ -140,15 +147,17 @@ def parse_ignore_metadata(metadata: bytes) -> tuple[int, tuple[str, ...]]:
         ) from exc
     if (
         not isinstance(parsed, dict)
-        or set(parsed) != {"ignore", "version"}
+        or set(parsed) != {"ignore", "value_hash", "version"}
         or not isinstance(parsed["ignore"], list)
     ):
         raise ValueError(
             f"extension metadata {metadata!r} is not ignore-list metadata: expected "
-            'an object with exactly the keys "ignore" (a list) and "version"'
+            'an object with exactly the keys "ignore" (a list), "value_hash" and "version"'
         )
     try:
-        canonical = ignore_metadata(parsed["version"], parsed["ignore"])
+        canonical = ignore_metadata(
+            parsed["version"], parsed["ignore"], parsed["value_hash"]
+        )
     except (TypeError, ValueError) as exc:
         raise ValueError(
             f"extension metadata {metadata!r} is not ignore-list metadata: {exc}"
@@ -158,7 +167,7 @@ def parse_ignore_metadata(metadata: bytes) -> tuple[int, tuple[str, ...]]:
             f"extension metadata {metadata!r} is not in canonical form; expected "
             f"{canonical!r}"
         )
-    return parsed["version"], tuple(parsed["ignore"])
+    return parsed["version"], tuple(parsed["ignore"]), parsed["value_hash"]
 
 
 class _ExtensionFamily:
@@ -176,11 +185,13 @@ class _ExtensionFamily:
         storage_type: "pa.DataType",
         version: int,
         options: frozenset[str],
+        value_hash: str,
     ) -> None:
         self.extension_name = extension_name
         self.storage_type = storage_type
         self.version = version
         self.options = options
+        self.value_hash = value_hash
         self._arrow_types: dict[tuple[str, ...], pa.ExtensionType] = {}
         self._polars_class: type[pl.BaseExtension] | None = None
         self._polars_types: dict[tuple[str, ...], pl.BaseExtension] = {}
@@ -212,16 +223,18 @@ class _ExtensionFamily:
                 f"Arrow extension type '{self.extension_name}': expected storage_type "
                 f"{self.storage_type!r} but got {storage_type!r}."
             )
-        version, names = parse_ignore_metadata(serialized)
+        version, names, value_hash = parse_ignore_metadata(serialized)
         if version != self.version:
             raise ValueError(f"version {version} is not version {self.version}")
+        if value_hash != self.value_hash:
+            raise ValueError(f"value_hash {value_hash!r} is not {self.value_hash!r}")
         return self.arrow_type(checked_ignore(names, self.options))
 
     def _make_arrow_class(
         self, ignore: tuple[str, ...]
     ) -> Callable[[], "pa.ExtensionType"]:
         family = self
-        metadata = ignore_metadata(self.version, ignore)
+        metadata = ignore_metadata(self.version, ignore, self.value_hash)
         suffix = "__ignore_" + "_and_".join(ignore) if ignore else ""
 
         def _init(self: "pa.ExtensionType") -> None:
@@ -269,7 +282,9 @@ class _ExtensionFamily:
             if cached is None:
                 if self._polars_class is None:
                     self._polars_class = self._make_polars_class()
-                metadata = ignore_metadata(self.version, ignore).decode("ascii")
+                metadata = ignore_metadata(
+                    self.version, ignore, self.value_hash
+                ).decode("ascii")
                 cached = self._polars_class(metadata)  # pyright: ignore[reportCallIssue]  # the synthesized class takes the metadata text
                 self._polars_types[ignore] = cached
             return cached
@@ -315,27 +330,31 @@ def _family(
     storage_type: "pa.DataType",
     version: int,
     options: frozenset[str],
+    value_hash: str,
 ) -> _ExtensionFamily:
     """Return the one extension family of ``extension_name`` in this process.
 
     Raises:
         ValueError: If the name was already declared with another storage type,
-            version or set of options.
+            version, set of options or value hash.
     """
     with _LOCK:
         family = _FAMILIES.get(extension_name)
         if family is None:
-            family = _ExtensionFamily(extension_name, storage_type, version, options)
+            family = _ExtensionFamily(
+                extension_name, storage_type, version, options, value_hash
+            )
             _FAMILIES[extension_name] = family
         elif (
             family.storage_type != storage_type
             or family.version != version
             or family.options != options
+            or family.value_hash != value_hash
         ):
             raise ValueError(
                 f"extension name {extension_name!r} is already declared with storage "
                 f"type {family.storage_type}, version {family.version} and options "
-                f"{sorted(family.options)}"
+                f"{sorted(family.options)}, value_hash {family.value_hash!r}"
             )
         return family
 
@@ -350,7 +369,8 @@ class IgnoreListLogicalType(BaseLogicalType):
     Attributes:
         EXTENSION_NAME: The Arrow extension name, also the logical type name.
         STORAGE_TYPE: The Arrow storage type of one value.
-        VERSION: The version of the stored layout and hashing.
+        VERSION: The version of the stored layout.
+        VALUE_HASH: The label of the algorithm that hashes the column values.
         OPTIONS: The closed set of property names the hash can ignore.
         python_type: The Python class of the values (a subclass sets it).
 
@@ -364,6 +384,7 @@ class IgnoreListLogicalType(BaseLogicalType):
     EXTENSION_NAME: ClassVar[str]
     STORAGE_TYPE: ClassVar["pa.DataType"]
     VERSION: ClassVar[int]
+    VALUE_HASH: ClassVar[str]
     OPTIONS: ClassVar[frozenset[str]]
     python_type: type = object
 
@@ -382,7 +403,11 @@ class IgnoreListLogicalType(BaseLogicalType):
 
     def _extension_family(self) -> _ExtensionFamily:
         return _family(
-            self.EXTENSION_NAME, self.STORAGE_TYPE, self.VERSION, self.OPTIONS
+            self.EXTENSION_NAME,
+            self.STORAGE_TYPE,
+            self.VERSION,
+            self.OPTIONS,
+            self.VALUE_HASH,
         )
 
     def get_arrow_extension_type(self) -> "pa.ExtensionType":

@@ -117,7 +117,7 @@ class UserClassLogicalType(BaseLogicalType):
         self._field_annotations = field_annotations
         self._identity_record = identity_record
 
-        metadata: dict[str, Any] = {"category": self.category}
+        metadata: dict[str, Any] = {"category": self.category, "value_hash": "stored"}
         if identity_record is not None:
             metadata["identity"] = identity_record
         metadata_json = uci.canonical_json(metadata)

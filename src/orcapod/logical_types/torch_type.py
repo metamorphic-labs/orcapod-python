@@ -469,6 +469,7 @@ class LogicalTorchTensor(IgnoreListLogicalType):
     EXTENSION_NAME = TORCH_TENSOR_EXTENSION_NAME
     STORAGE_TYPE = pa.large_binary()
     VERSION = TORCH_TENSOR_VERSION
+    VALUE_HASH = TORCH_TENSOR_HASH_LABEL
     OPTIONS = OPTIONS
     python_type: type = torch.Tensor
 

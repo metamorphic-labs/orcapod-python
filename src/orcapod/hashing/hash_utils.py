@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 from upath import UPath
 
-from orcapod.logical_types.identifier import logical_type_identifier
 from orcapod.types import ContentHash, PathLike
 from orcapod.utils.canonical_type_names import stabilize_type_names
 
@@ -81,6 +80,8 @@ def canonical_annotation_str(
     if type_converter is not None and isinstance(annotation, type):
         lt = type_converter.get_logical_type_for_python_type(annotation)
         if lt is not None:
+            from orcapod.logical_types.identifier import logical_type_identifier
+
             return logical_type_identifier(lt).text
 
     # Union types (PEP 604 X | Y and typing.Union): sort members for order-independence

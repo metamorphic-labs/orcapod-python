@@ -21,7 +21,9 @@ import pyarrow as pa
 import pyarrow.ipc
 
 from orcapod.hashing.pandas_value_hash import (
+    PANDAS_DATAFRAME_HASH_LABEL,
     PANDAS_DATAFRAME_OPTIONS,
+    PANDAS_SERIES_HASH_LABEL,
     PANDAS_SERIES_OPTIONS,
     PANDAS_UNNAMED_SERIES_COLUMN,
     pandas_attrs_as_stored,
@@ -101,6 +103,7 @@ class LogicalPandasDataFrame(IgnoreListLogicalType):
     EXTENSION_NAME = "orcapod.pandas.dataframe"
     STORAGE_TYPE = pa.large_binary()
     VERSION = _LAYOUT_VERSION
+    VALUE_HASH = PANDAS_DATAFRAME_HASH_LABEL
     OPTIONS = PANDAS_DATAFRAME_OPTIONS
     python_type: type = pd.DataFrame
 
@@ -172,6 +175,7 @@ class LogicalPandasSeries(IgnoreListLogicalType):
     EXTENSION_NAME = "orcapod.pandas.series"
     STORAGE_TYPE = pa.large_binary()
     VERSION = _LAYOUT_VERSION
+    VALUE_HASH = PANDAS_SERIES_HASH_LABEL
     OPTIONS = PANDAS_SERIES_OPTIONS
     python_type: type = pd.Series
 
