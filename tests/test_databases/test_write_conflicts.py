@@ -366,6 +366,40 @@ def test_delta_skip_pending_timestamp_extension_id_preserves_nanoseconds(
         pa.unregister_extension_type(extension.extension_name)
 
 
+@pytest.mark.parametrize("tick", [1001, -1001])
+def test_delta_strict_add_rejects_persisted_timestamp_extension_id(
+    tmp_path: Path, tick: int
+) -> None:
+    """The writer and a fresh handle both recognize the ID read from storage."""
+    extension = _NativeIdType(pa.timestamp("ns"))
+    ids = pa.ExtensionArray.from_storage(
+        extension, pa.array([tick], type=extension.storage_type)
+    )
+    first = pa.table(
+        {"id": ids, "tag_a": ["a"], "tag_b": ["b"], "v": ["first"], "w": [1]}
+    )
+    pa.register_extension_type(cast(Any, extension))
+    try:
+        writer = DeltaTableDatabase(tmp_path)
+        writer.add_records(PATH, first, flush=True)
+        reopened = DeltaTableDatabase(tmp_path)
+        persisted = reopened.get_all_records(PATH, record_id_column="id")
+        assert persisted is not None
+        assert persisted["id"].type == _NativeIdType(pa.timestamp("us"))
+        repeat = persisted.set_column(3, "v", pa.array(["repeat"]))
+        for db in (reopened, writer):
+            with pytest.raises(ValueError, match="already exist.*stored"):
+                db.add_records(PATH, repeat)
+        writer.flush()
+        stored = DeltaTableDatabase(tmp_path).get_all_records(
+            PATH, record_id_column="id"
+        )
+        assert stored is not None
+        assert stored.equals(persisted)
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
+
+
 @pytest.mark.parametrize("skip_duplicates", [False, True])
 @pytest.mark.parametrize("handle", ["pending", "writer", "reopened"])
 def test_delta_date_extension_id_outside_python_date_range(

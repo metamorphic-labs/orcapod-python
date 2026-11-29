@@ -4237,7 +4237,7 @@ class DeltaTableDatabase:
         table_uri: str,
         abs_path_components: tuple[str, ...],
         original_table: pa.Table,
-    ) -> tuple[deltalake.DeltaTable | None, _CommittedSnapshot, set[Hashable]]:
+    ) -> tuple[deltalake.DeltaTable | None, _CommittedSnapshot, set[Hashable] | None]:
         """Commit ``original_table`` to the table as it is now, in one attempt.
 
         A table that does not exist is created, and the create fails if another
@@ -4255,7 +4255,8 @@ class DeltaTableDatabase:
         Returns:
             The table the rows were merged through (moved to the version it
             committed), or ``None`` for a table this attempt created; the snapshot
-            of the version the commit built on; and the non-null ids it inserted.
+            of the version the commit built on; and the non-null ids it inserted,
+            or ``None`` when they must be read from storage.
 
         Raises:
             _LostCommitRace: If another writer committed first; the caller loads
@@ -4286,6 +4287,21 @@ class DeltaTableDatabase:
             )
 
         if delta_table is None:
+            inserted_ids = self._non_null_ids(combined_table)
+            id_type = self._id_storage_type(
+                combined_table.schema.field(self.RECORD_ID_COLUMN).type
+            )
+            if pa.types.is_timestamp(id_type) and id_type.unit == "ns":
+                # Plain nanosecond timestamps have already become integer ticks.
+                # Delta writes native timestamps inside extensions at microsecond
+                # precision. A lossy cast requires a fresh scan of the written IDs.
+                try:
+                    _ = pc.cast(
+                        self._id_storage(combined_table),
+                        pa.timestamp("us", tz=id_type.tz),
+                    )
+                except pa.ArrowInvalid:
+                    inserted_ids = None
             # Tells this create's table from one another writer creates again at the
             # path before it is reloaded (``_CommittedSnapshot.create_token``).
             create_token = uuid.uuid4().hex
@@ -4317,7 +4333,7 @@ class DeltaTableDatabase:
             return (
                 None,
                 _CommittedSnapshot(version=-1, ids=set(), create_token=create_token),
-                self._non_null_ids(combined_table),
+                inserted_ids,
             )
 
         # The add-time check, against the version just loaded: another writer may
@@ -4560,13 +4576,13 @@ class DeltaTableDatabase:
         self,
         base: _CommittedSnapshot,
         committed: deltalake.DeltaTable,
-        inserted_ids: set[Hashable],
+        inserted_ids: set[Hashable] | None,
     ) -> _CommittedSnapshot:
         """Return the snapshot of ``committed``, built from ``base`` plus this commit.
 
         When ``committed`` is the version right after ``base`` (no other writer
-        committed in between), its ids are ``base``'s plus the inserted ones, and
-        its rows, if ``base`` has them, are ``base``'s plus the rows of the data
+        committed in between), its ids are ``base``'s plus any known inserted ids.
+        Its rows, if ``base`` has them, are ``base``'s plus the rows of the data
         files the commit added, read as ``get_all_records`` reads them. Only those
         files are read, with the format and filesystem of the dataset ``base``'s
         rows came from (ITL-1173); a partitioned table, whose partition values are
@@ -4577,7 +4593,8 @@ class DeltaTableDatabase:
         Args:
             base: The snapshot of the version the commit built on.
             committed: The table reloaded after the commit.
-            inserted_ids: The non-null record ids the commit inserted.
+            inserted_ids: The non-null record ids the commit inserted, or ``None``
+                when the committed ids must be read from storage.
 
         Returns:
             The new snapshot.
@@ -4596,7 +4613,8 @@ class DeltaTableDatabase:
         if version != base.version + 1 or not same_table:
             return _CommittedSnapshot(version, table_id)
         assert base.ids is not None
-        snapshot = _CommittedSnapshot(version, table_id, ids=base.ids | inserted_ids)
+        ids = None if inserted_ids is None else base.ids | inserted_ids
+        snapshot = _CommittedSnapshot(version, table_id, ids=ids)
         if (
             base.rows is None
             or base.dataset_schema is None
