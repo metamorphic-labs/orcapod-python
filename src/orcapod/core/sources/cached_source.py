@@ -12,6 +12,7 @@ from typing_extensions import override
 from orcapod import contexts
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.config import OrcapodConfig
+from orcapod.core.identity_chains import reading_identity_chains
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import (
@@ -57,7 +58,10 @@ from orcapod.types import ColumnConfig, Schema
 from orcapod.utils import schema_utils
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.database_protocols import DatabaseRegistryProtocol
+    from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
+    from orcapod.types import ContentHash
 
 logger = logging.getLogger(__name__)
 
@@ -263,8 +267,27 @@ class CachedSource(RootSource):
     # Identity — delegate to wrapped source
     # -------------------------------------------------------------------------
 
+    @property
+    @override
+    def _content_hash_depends_on_bindings(self) -> bool:
+        """Use the live memo whenever the wrapped preimage may follow a binding."""
+        if isinstance(self._source, RootSource):
+            return self._source._content_hash_depends_on_bindings
+        return True
+
     def identity_structure(self) -> Any:
         return self._source.identity_structure()
+
+    @override
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Reuse a polling delegate's preimage digest during a chain read."""
+        if type(self) is CachedSource and reading_identity_chains():
+            if hasher is None:
+                hasher = self.data_context.semantic_hasher
+            cached = memoized_polling_content_hash(self, hasher)
+            if cached is not None:
+                return cached
+        return super().content_hash(hasher)
 
     @property
     def source_id(self) -> str:
@@ -283,6 +306,26 @@ class CachedSource(RootSource):
         if isinstance(self._source, RootSource):
             return self._source._resolved_key_columns
         return None
+
+    @override
+    def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
+        """Use the wrapped source's schema guard before inspecting cached structure."""
+        if isinstance(self._source, RootSource) and schema_requires_io(
+            self._source, ColumnConfig()
+        ):
+            return self._source._identity_pipeline_hash(hasher)
+        return super()._identity_pipeline_hash(hasher)
+
+    @override
+    def _identity_node_pipeline_hash(
+        self, hasher: SemanticHasherProtocol
+    ) -> ContentHash:
+        """Use the wrapped source's pending structure until its schema is known."""
+        if isinstance(self._source, RootSource) and schema_requires_io(
+            self._source, ColumnConfig()
+        ):
+            return self._source._identity_node_pipeline_hash(hasher)
+        return super()._identity_node_pipeline_hash(hasher)
 
     def _compute_arrow_schemas(self) -> "tuple[pa.Schema, pa.Schema]":
         """The wrapped source's Arrow schemas: the cache stores that source's rows."""
@@ -812,3 +855,24 @@ class CachedSource(RootSource):
     ) -> "pa.Table | None":
         """Retrieve the cached records that the current Arrow hasher wrote."""
         return self._read_cached_records()
+
+
+def memoized_polling_content_hash(
+    stream: StreamProtocol,
+    hasher: SemanticHasherProtocol,
+    wrapper_digest: ContentHash | None = None,
+) -> ContentHash | None:
+    """Read a digest from transparent wrappers around a built-in polling source."""
+    from orcapod.core.sources.polling_source import PollingSource
+
+    digest = wrapper_digest
+    while type(stream) is CachedSource:
+        if digest is None:
+            digest = stream._content_hash_cache.get(hasher.hasher_id)
+        stream = stream._source
+    if type(stream) is not PollingSource:
+        return None
+    stream._note_provisional_identity_use()
+    if digest is None:
+        digest = stream._content_hash_cache.get(hasher.hasher_id)
+    return digest
