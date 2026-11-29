@@ -84,7 +84,10 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
     @property
     def _identity_hasher(self) -> SemanticHasherProtocol:
         """Use the same structural hasher as the node for this invocation."""
-        return resolve_context(self._pod.data_context_key).semantic_hasher
+        context = getattr(self._pod, "data_context", None)
+        if context is None:
+            context = resolve_context(self._pod.data_context_key)
+        return context.semantic_hasher
 
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """Return the recorded arguments in order."""

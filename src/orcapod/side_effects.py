@@ -142,6 +142,7 @@ class SideEffectPodStream(StreamBase):
     ) -> None:
         self._pod = side_effect_pod
         self._input_stream = input_stream
+        kwargs.setdefault("data_context", side_effect_pod.data_context)
         super().__init__(**kwargs)
 
     @property
@@ -628,7 +629,7 @@ class SideEffectPod(TraceableBase):
         tracker_manager: TrackerManagerProtocol | None = None,
         name: str | None = None,
         label: str | None = None,
-        data_context: Any = None,
+        data_context: str | DataContext | None = None,
         ctx_arg_name: str = "ctx",
     ) -> None:
         warn_provisional_pod(provisional_class_name(type(self)))
@@ -757,6 +758,7 @@ def side_effect_pod(
     config: SideEffectPodConfig | None = None,
     name: str | None = None,
     ctx_arg_name: str = "ctx",
+    data_context: str | DataContext | None = None,
 ) -> SideEffectPod | Callable[[Callable], SideEffectPod]:
     """Decorator that wraps a callable as a ``SideEffectPod``.
 
@@ -769,13 +771,20 @@ def side_effect_pod(
         name: Optional canonical function name override (see ``SideEffectPod``).
         ctx_arg_name: Name of the parameter that receives ``InvocationContext``.
             Defaults to ``"ctx"``.
+        data_context: Context used to execute the side effect.
 
     Returns:
         A ``SideEffectPod`` (bare usage) or a decorator (parameterised usage).
     """
 
     def _wrap(f: Callable) -> SideEffectPod:
-        return SideEffectPod(f, config=config, name=name, ctx_arg_name=ctx_arg_name)
+        return SideEffectPod(
+            f,
+            config=config,
+            name=name,
+            ctx_arg_name=ctx_arg_name,
+            data_context=data_context,
+        )
 
     if fn is not None:
         return _wrap(fn)
@@ -788,6 +797,7 @@ def sink_pod(
     config: SideEffectPodConfig | None = None,
     name: str | None = None,
     ctx_arg_name: str = "ctx",
+    data_context: str | DataContext | None = None,
 ) -> SideEffectPod | Callable[[Callable], SideEffectPod]:
     """Decorator preset: ``track_completion=True``, ``drop_on_failure=True``.
 
@@ -800,6 +810,7 @@ def sink_pod(
         name: Optional canonical function name override (see ``SideEffectPod``).
         ctx_arg_name: Name of the parameter that receives ``InvocationContext``.
             Defaults to ``"ctx"``.
+        data_context: Context used to execute the side effect.
 
     Returns:
         A ``SideEffectPod`` or decorator.
@@ -809,7 +820,11 @@ def sink_pod(
 
     def _wrap(f: Callable) -> SideEffectPod:
         return SideEffectPod(
-            f, config=effective_config, name=name, ctx_arg_name=ctx_arg_name
+            f,
+            config=effective_config,
+            name=name,
+            ctx_arg_name=ctx_arg_name,
+            data_context=data_context,
         )
 
     if fn is not None:
@@ -823,6 +838,7 @@ def tap_pod(
     config: SideEffectPodConfig | None = None,
     name: str | None = None,
     ctx_arg_name: str = "ctx",
+    data_context: str | DataContext | None = None,
 ) -> SideEffectPod | Callable[[Callable], SideEffectPod]:
     """Decorator preset: ``track_completion=False``, ``drop_on_failure=False``.
 
@@ -835,6 +851,7 @@ def tap_pod(
         name: Optional canonical function name override (see ``SideEffectPod``).
         ctx_arg_name: Name of the parameter that receives ``InvocationContext``.
             Defaults to ``"ctx"``.
+        data_context: Context used to execute the side effect.
 
     Returns:
         A ``SideEffectPod`` or decorator.
@@ -844,7 +861,11 @@ def tap_pod(
 
     def _wrap(f: Callable) -> SideEffectPod:
         return SideEffectPod(
-            f, config=effective_config, name=name, ctx_arg_name=ctx_arg_name
+            f,
+            config=effective_config,
+            name=name,
+            ctx_arg_name=ctx_arg_name,
+            data_context=data_context,
         )
 
     if fn is not None:
@@ -927,7 +948,7 @@ class SideEffectNode(StreamBase):
     ) -> None:
         self._pod = side_effect_pod
         self._input_stream = input_stream
-        super().__init__(label=label)
+        super().__init__(label=label, data_context=side_effect_pod.data_context)
 
     # ------------------------------------------------------------------
     # StreamBase interface

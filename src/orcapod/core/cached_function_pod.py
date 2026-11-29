@@ -78,6 +78,7 @@ class CachedFunctionPod(WrappedFunctionPod):
         declaration = function_pod.data_function.declaration
         self._cache = ResultCache(
             result_database=result_database,
+            data_context=self.data_context,
             record_path=context_result_path(self.uri, self.ctx_arg_name),
             revision=declaration.revision_component,
             variation_columns=declaration.variation,

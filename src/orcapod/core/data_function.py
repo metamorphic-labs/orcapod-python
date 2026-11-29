@@ -1402,11 +1402,17 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         }
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "PythonDataFunction":
+    def from_config(
+        cls,
+        config: dict[str, Any],
+        *,
+        data_context: str | DataContext | None = None,
+    ) -> "PythonDataFunction":
         """Reconstruct a PythonDataFunction by importing the callable.
 
         Args:
             config: A dict as produced by `to_config`.
+            data_context: Context used to reconstruct the data function.
 
         Returns:
             A new ``PythonDataFunction`` wrapping the imported callable.
@@ -1424,6 +1430,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             function=func,
             output_keys=inner.get("output_keys"),
             version=inner.get("version", "v0.0"),
+            data_context=data_context,
         )
 
 
@@ -1507,16 +1514,25 @@ class DataFunctionWrapper(DataFunctionBase[E]):
         return self._data_function.to_config()
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "DataFunctionWrapper":
+    def from_config(
+        cls,
+        config: dict[str, Any],
+        *,
+        data_context: str | DataContext | None = None,
+    ) -> DataFunctionProtocol:
         """Reconstruct by delegating to the wrapped function type.
 
         Args:
             config: A dict as produced by `to_config`.
+            data_context: Context passed to the wrapped function's loader.
 
         Returns:
             A new instance reconstructed from *config*.
         """
-        return cls._data_function_class_for_config(config).from_config(config)
+        function_class = cls._data_function_class_for_config(config)
+        if data_context is None:
+            return function_class.from_config(config)
+        return function_class.from_config(config, data_context=data_context)
 
     @staticmethod
     def _data_function_class_for_config(config: dict[str, Any]) -> type:
@@ -1609,6 +1625,7 @@ class CachedDataFunction(DataFunctionWrapper):
         declaration = self.declaration
         self._cache = ResultCache(
             result_database=result_database,
+            data_context=self.data_context,
             record_path=context_result_path(
                 record_path_prefix + self.uri, context_parameter
             ),

@@ -15,7 +15,6 @@ import pytest
 
 from orcapod.contexts import get_default_context
 from orcapod.contexts.core import DataContext
-from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.function_pod import FunctionPod
 from orcapod.logical_types.protocols import LogicalTypeProtocol
 from orcapod.logical_types.registry import (
@@ -142,10 +141,7 @@ def test_pod_declaration_triggers_factory_for_input_type():
     def my_func(x: _MyChild) -> str:
         return str(x)
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
     assert registry.get_by_python_type(_MyChild) is not None
 
@@ -158,10 +154,7 @@ def test_pod_declaration_triggers_factory_for_output_type():
     def my_func(x: int) -> _MyChild:
         return _MyChild()
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
     assert registry.get_by_python_type(_MyChild) is not None
 
@@ -177,10 +170,7 @@ def test_pod_declaration_with_nested_list_input():
     def my_func(items: list[_MyChild]) -> str:
         return ""
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
 
 
@@ -197,10 +187,7 @@ def test_pod_declaration_with_doubly_nested_input():
     def my_func(mapping: dict[str, list[_MyChild]]) -> str:
         return ""
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
 
 
@@ -212,10 +199,7 @@ def test_pod_declaration_with_optional_input():
     def my_func(x: Optional[_MyChild]) -> str:
         return ""
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
 
 
@@ -227,10 +211,7 @@ def test_pod_declaration_with_complex_output():
     def my_func(x: str) -> list[_MyChild]:
         return []
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
 
 
@@ -247,10 +228,7 @@ def test_pod_declaration_with_doubly_nested_output():
     def my_func(x: int) -> dict[str, list[_MyChild]]:
         return {}
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
 
 
@@ -265,10 +243,7 @@ def test_pod_declaration_two_classes_one_in_input_one_in_output():
     def my_func(x: _MyChild) -> _MyOtherChild:
         return _MyOtherChild()
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
     assert _MyOtherChild in call_log
 
@@ -281,10 +256,7 @@ def test_pod_declaration_two_classes_both_in_input():
     def my_func(x: _MyChild, y: _MyOtherChild) -> str:
         return ""
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
     assert _MyOtherChild in call_log
 
@@ -297,13 +269,7 @@ def test_pod_declaration_two_classes_both_in_output():
     def my_func(x: int) -> tuple[_MyChild, _MyOtherChild]:
         return _MyChild(), _MyOtherChild()
 
-    FunctionPod(
-        data_function=PythonDataFunction(
-            my_func,
-            output_keys=["first", "second"],
-        ),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["first", "second"], data_context=ctx)
     assert _MyChild in call_log
     assert _MyOtherChild in call_log
 
@@ -316,10 +282,7 @@ def test_pod_declaration_three_classes_mixed():
     def my_func(a: _MyChild, b: list[_MyOtherChild]) -> _ThirdChild:
         return _ThirdChild()
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
     assert _MyOtherChild in call_log
     assert _ThirdChild in call_log
@@ -333,10 +296,7 @@ def test_pod_declaration_three_classes_all_in_input():
     def my_func(a: _MyChild, b: _MyOtherChild, c: _ThirdChild) -> str:
         return ""
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
     assert _MyOtherChild in call_log
     assert _ThirdChild in call_log
@@ -364,10 +324,7 @@ def test_pod_declaration_native_types_no_factory_call():
         return 0.0
 
     # Should not raise — int, str, float are native
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
 
 
 def test_pod_declaration_raises_type_error_for_unhandled_class():
@@ -379,10 +336,7 @@ def test_pod_declaration_raises_type_error_for_unhandled_class():
         return ""
 
     with pytest.raises(TypeError, match="No LogicalType or LogicalTypeFactory"):
-        FunctionPod(
-            data_function=PythonDataFunction(my_func, output_keys=["result"]),
-            data_context=ctx,
-        )
+        FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
 
 
 def test_pod_declaration_raises_for_nested_unhandled_class():
@@ -394,10 +348,7 @@ def test_pod_declaration_raises_for_nested_unhandled_class():
         return ""
 
     with pytest.raises(TypeError, match="No LogicalType or LogicalTypeFactory"):
-        FunctionPod(
-            data_function=PythonDataFunction(my_func, output_keys=["result"]),
-            data_context=ctx,
-        )
+        FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
 
 
 def test_pod_declaration_already_registered_type_no_factory_call():
@@ -410,10 +361,7 @@ def test_pod_declaration_already_registered_type_no_factory_call():
     def my_func(x: _MyChild) -> str:
         return ""
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     # Factory was NOT called — _MyChild was already registered
     assert _MyChild not in call_log
 
@@ -432,9 +380,6 @@ def test_pod_declaration_with_union_none_syntax():
     def my_func(x: _MyChild | None) -> str:
         return ""
 
-    FunctionPod(
-        data_function=PythonDataFunction(my_func, output_keys=["result"]),
-        data_context=ctx,
-    )
+    FunctionPod.from_fn(my_func, output_keys=["result"], data_context=ctx)
     assert _MyChild in call_log
     assert registry.get_by_python_type(_MyChild) is not None

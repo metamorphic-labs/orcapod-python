@@ -279,7 +279,7 @@ def _with_datagram_id(data: Data, datagram_id: uuid.UUID) -> Data:
     return Data(
         data.as_table(columns={"source": True}),
         record_uuid=datagram_id,
-        data_context=data.data_context_key,
+        data_context=data.data_context,
     )
 
 
@@ -551,7 +551,12 @@ class FunctionNodeBase(StreamBase):
 
     @property
     def data_context(self) -> contexts.DataContext:
-        return contexts.resolve_context(self.data_context_key)
+        if self._function_pod is None:
+            return self._data_context
+        context = getattr(self._function_pod, "data_context", None)
+        if context is not None:
+            return context
+        return contexts.resolve_context(self._function_pod.data_context_key)
 
     @property
     def data_context_key(self) -> str:
@@ -3610,7 +3615,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             origin=self,
             source_id=source_id,
             tags_as_data=tags_as_data,
-            data_context=self.data_context_key,
+            data_context=self.data_context,
             config=self.orcapod_config,
             _tags_as_data_route="node.as_source()",
         )
