@@ -56,6 +56,8 @@ wanted on purpose starts a new data context version. It never edits a released v
     shared `ProvisionalHashWarning` per process. Golden cases declare
     `provisional=("FunctionPod with a context argument",)`.
 
+    Ordinary function pods retain their 0.4.0 freeze.
+
 ## The pieces at a glance
 
 The mechanism has five layers. Each one is checked against the layer below it, and the last
