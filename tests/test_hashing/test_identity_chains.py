@@ -599,8 +599,9 @@ def test_commutative_equal_structure_sorts_the_chains_independently(
     assert _hashes(job.nodes["joined"]) == _hashes(result)
 
 
+@pytest.mark.parametrize("run_async", [False, True])
 def test_equal_structure_join_pipeline_hash_depends_only_on_structure(
-    tmp_path: Path,
+    tmp_path: Path, run_async: bool
 ) -> None:
     """A tie has the same structure for identical, equal and distinct operands."""
     left, right = _data_tags("a"), _data_tags("b")
@@ -629,6 +630,11 @@ def test_equal_structure_join_pipeline_hash_depends_only_on_structure(
     assert loaded.nodes["repeated"].pipeline_hash() == expected
     upstreams = loaded.nodes["repeated"].upstreams
     assert len(upstreams) == 2 and upstreams[0] is upstreams[1]
+    _run(job, run_async)
+    columns = {"source": True, "system_tags": True}
+    expected_table = Join()(left, left).as_table(columns=columns).sort_by("x")
+    actual_table = job.nodes["repeated"].as_table(columns=columns).sort_by("x")
+    assert actual_table.select(expected_table.column_names).equals(expected_table)
 
 
 @pytest.mark.parametrize("missing_builtin", [False, True])

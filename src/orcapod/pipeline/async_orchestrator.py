@@ -24,6 +24,7 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     TypeIdentityError,
 )
+from orcapod.pipeline.edges import operator_inputs
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
 from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
@@ -226,27 +227,31 @@ class AsyncPipelineOrchestrator:
             topo_order = list(graph.topological_sort())
             buf = self._buffer_size
 
-            # Build edge maps
-            out_edges: dict[Any, list[Any]] = defaultdict(list)
+            # One channel reader per argument position. A repeated Join input
+            # consumes another reader of the same upstream's broadcast.
             in_edges: dict[Any, list[Any]] = defaultdict(list)
-            for upstream_node, downstream_node in graph.edges():
-                out_edges[upstream_node].append(downstream_node)
-                in_edges[downstream_node].append(upstream_node)
+            for upstream, downstream in graph.edges():
+                in_edges[downstream].append(upstream)
+            out_edges: dict[Any, list[tuple[Any, int]]] = defaultdict(list)
+            for downstream, predecessors in in_edges.items():
+                if is_operator_node(downstream):
+                    predecessors = operator_inputs(downstream, predecessors)
+                    in_edges[downstream] = predecessors
+                for position, upstream in enumerate(predecessors):
+                    out_edges[upstream].append((downstream, position))
 
-            # Create channels for each edge
             node_output_channels: dict[Any, Channel | BroadcastChannel] = {}
-            edge_readers: dict[tuple[Any, Any], Any] = {}
-
+            edge_readers: dict[tuple[Any, int], Any] = {}
             for node, downstreams in out_edges.items():
                 if len(downstreams) == 1:
                     ch = Channel(buffer_size=buf)
                     node_output_channels[node] = ch
-                    edge_readers[(node, downstreams[0])] = ch.reader
+                    edge_readers[downstreams[0]] = ch.reader
                 else:
                     bch = BroadcastChannel(buffer_size=buf)
                     node_output_channels[node] = bch
-                    for ds in downstreams:
-                        edge_readers[(node, ds)] = bch.add_reader()
+                    for downstream in downstreams:
+                        edge_readers[downstream] = bch.add_reader()
 
             # Terminal nodes need sink channels
             terminal_channels: list[Channel] = []
@@ -275,8 +280,8 @@ class AsyncPipelineOrchestrator:
                         # Not run: the rows of its current run feed its successors. Its
                         # own inputs are read and discarded, so no producer blocks on
                         # a channel nobody reads.
-                        for upstream in in_edges.get(node, []):
-                            tg.create_task(_drain(edge_readers[(upstream, node)]))
+                        for position in range(len(in_edges.get(node, []))):
+                            tg.create_task(_drain(edge_readers[(node, position)]))
                         _start_node(
                             tg,
                             failed_nodes,
@@ -297,7 +302,7 @@ class AsyncPipelineOrchestrator:
                             raise ValueError(
                                 f"FunctionNode expects exactly 1 upstream, got {len(predecessors)}"
                             )
-                        input_reader = edge_readers[(predecessors[0], node)]
+                        input_reader = edge_readers[(node, 0)]
                         _start_node(
                             tg,
                             failed_nodes,
@@ -312,17 +317,9 @@ class AsyncPipelineOrchestrator:
                             ),
                         )
                     elif is_operator_node(node):
-                        predecessors = in_edges.get(node, [])
-                        # Sort by node.upstreams order for non-commutative operators
-                        upstream_order = {
-                            id(s): i for i, s in enumerate(node.upstreams)
-                        }
-                        sorted_preds = sorted(
-                            predecessors,
-                            key=lambda p: upstream_order.get(id(p), 0),
-                        )
                         input_readers = [
-                            edge_readers[(upstream, node)] for upstream in sorted_preds
+                            edge_readers[(node, position)]
+                            for position in range(len(in_edges.get(node, [])))
                         ]
                         _start_node(
                             tg,
@@ -341,7 +338,7 @@ class AsyncPipelineOrchestrator:
                             raise ValueError(
                                 "SideEffectNode expects exactly 1 upstream, got 0"
                             )
-                        input_reader = edge_readers[(predecessors[0], node)]
+                        input_reader = edge_readers[(node, 0)]
                         # In a load-only run the node passes its rows on and delivers
                         # nothing.
                         _start_node(

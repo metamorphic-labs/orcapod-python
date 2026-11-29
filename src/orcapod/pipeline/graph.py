@@ -140,7 +140,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         )
         from orcapod.core.nodes import OperatorNode, FunctionNode
         from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
-        from orcapod.core.operators.join import Join
         from orcapod.core.streams.base import shared_zero_row_memo, typed_arrow_schemas
 
         # Every node's own Arrow types, derived in one walk: an upstream that several
@@ -275,19 +274,12 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     descriptor[FALL_THROUGH_TAGS_KEY] = list(node.declared_data_tags())
 
                 case OperatorNode():
-                    # Record every positional input, including multiple uses of
-                    # one edge. Join and Rejoin share a canonical structural order.
-                    # Preserve argument order when an operator declares its own roles.
-                    upstreams = node.upstreams
-                    operator = node._operator
-                    if (
-                        isinstance(operator, Join)
-                        and type(operator).argument_symmetry is Join.argument_symmetry
-                    ):
-                        upstreams = tuple(operator.order_input_streams(*upstreams))
+                    # The inputs in argument order (ITL-1417): an ordered operator
+                    # (MergeJoin, SemiJoin) is rebuilt from this list, never from the
+                    # edge list, which is sorted by hash before serialization.
                     inputs = [
                         key_of[id(upstream)]
-                        for upstream in upstreams
+                        for upstream in node.upstreams
                         if id(upstream) in key_of
                     ]
                     if not inputs and OPERATOR_INPUTS_KEY in node._descriptor:
