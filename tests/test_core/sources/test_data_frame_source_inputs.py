@@ -148,6 +148,24 @@ ARGUMENTS: dict[str, dict[str, Any]] = {
 }
 
 
+@pytest.mark.parametrize(
+    ("data", "type_name"),
+    [
+        (np.array([[1, 2], [3, 4], [5, 6]]), "numpy.ndarray"),
+        ([np.array([1, 2]), np.array([3, 4]), np.array([5, 6])], "list"),
+    ],
+    ids=["matrix", "list_of_arrays"],
+)
+def test_numpy_rows_are_refused_with_a_named_source(data: Any, type_name: str) -> None:
+    with pytest.raises(TypeError) as info:
+        DataFrameSource(data)
+    message = str(info.value)
+    assert f"got {type_name}." in message
+    assert "named columns" in message
+    assert "ArrowTableSource" in message
+    assert "pl.DataFrame(" in message
+
+
 @pytest.mark.parametrize("arguments", list(ARGUMENTS), ids=list(ARGUMENTS))
 @pytest.mark.parametrize("kind", list(REFUSED), ids=list(REFUSED))
 def test_an_input_that_is_not_a_data_frame_is_refused(
@@ -395,10 +413,8 @@ def _frame_with_object_column(name: str, layout: str) -> tuple[pd.DataFrame, pa.
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 @pytest.mark.parametrize("name", ["g", "k", "x", "y", "origin", "key"])
-def test_pandas_object_column_requires_its_own_schema_field(
-    layout: str, name: str
-) -> None:
-    """Every column role needs a declaration, even if other fields are declared."""
+def test_pandas_object_column_requires_a_schema(layout: str, name: str) -> None:
+    """Object columns without a schema are refused in every column role."""
     frame, schema = _frame_with_object_column(name, layout)
     options: dict[str, Any] = {
         "tag_columns": ["g", "k"],
@@ -406,13 +422,10 @@ def test_pandas_object_column_requires_its_own_schema_field(
         "system_tag_columns": ["origin"],
         "record_id_columns": ["key"],
     }
-    for declaration in (None, schema.remove(schema.get_field_index(name))):
-        with pytest.raises(
-            InputValidationError, match=rf"'{name}'.*dtype object"
-        ) as info:
-            DataFrameSource(frame, schema=declaration, **options)
-        for remedy in ("schema=", "astype('string')", "pd.to_datetime", "DictSource"):
-            assert remedy in str(info.value)
+    with pytest.raises(InputValidationError, match=rf"'{name}'.*dtype object") as info:
+        DataFrameSource(frame, **options)
+    for remedy in ("schema=", "astype('string')", "pd.to_datetime", "DictSource"):
+        assert remedy in str(info.value)
 
     actual = DataFrameSource(frame, schema=schema, **options)
     typed = frame.astype({"g": "string", "y": "string", "origin": "string"})
@@ -502,13 +515,38 @@ async def test_several_declared_pandas_object_columns(
     ]
 
 
-def test_polars_object_column_requires_a_schema_field() -> None:
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pd.DataFrame({"x": [1, 2], "_note": pd.Series(["a", "b"], dtype=object)}),
+        pl.DataFrame({"x": [1, 2], "_note": pl.Series(["a", "b"], dtype=pl.Object)}),
+    ],
+    ids=["pandas", "polars"],
+)
+def test_schema_ignores_auxiliary_object_column(
+    frame: pd.DataFrame | pl.DataFrame,
+) -> None:
+    schema = pa.schema([("x", pa.int64())])
+    actual = DataFrameSource(frame, schema=schema)
+    expected = DataFrameSource(pl.DataFrame({"x": [1, 2]}), schema=schema)
+    assert actual.as_table().schema == schema
+    assert actual.as_table().to_pylist() == [{"x": 1}, {"x": 2}]
+    assert actual.source_id == expected.source_id
+    assert actual.content_hash() == expected.content_hash()
+    assert actual.pipeline_hash() == expected.pipeline_hash()
+
+
+def test_polars_object_column_without_schema_keeps_native_conversion() -> None:
     frame = pl.DataFrame({"x": pl.Series([1, 2], dtype=pl.Object)})
-    for schema in (None, pa.schema([("other", pa.int64())])):
-        with pytest.raises(
-            InputValidationError, match=r"'x'.*dtype Object.*schema=.*DictSource"
-        ):
-            DataFrameSource(frame, schema=schema)
+    actual = DataFrameSource(frame)
+    expected = DataFrameSource(pl.DataFrame({"x": [1, 2]}))
+    assert actual.as_table().schema == pa.schema(
+        [pa.field("x", pa.int64(), nullable=False)]
+    )
+    assert actual.as_table().to_pylist() == [{"x": 1}, {"x": 2}]
+    assert actual.source_id == expected.source_id
+    assert actual.content_hash() == expected.content_hash()
+    assert actual.pipeline_hash() == expected.pipeline_hash()
 
 
 def test_pandas_all_none_object_column_requires_a_nullable_type() -> None:

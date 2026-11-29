@@ -1510,9 +1510,10 @@ data. The rules:
   list, any other container of Python values, a NumPy array, a `Series` and a `LazyFrame`
   are refused when the source is built (`data_frame_source._require_data_frame`, a
   `TypeError` naming the type and the remedy), never typed through Polars.
-  A pandas `object` or Polars `Object` column needs an explicit Arrow field in
-  `schema=` (ITL-1330). A declared column goes through the existing native frame
-  conversion and Arrow schema cast. Use a typed pandas datetime column to preserve
+  Pandas `object` columns require an explicit `schema=` (ITL-1330). With a schema,
+  the source uses the existing native frame conversion and Arrow schema cast.
+  Polars `Object` columns use the existing conversion with or without a schema.
+  Use a typed pandas datetime column to preserve
   precision and timezone through frame conversion.
   An aware value of any zone is stored as its exact instant (an offset with a part below
   one second is converted to UTC first: Arrow drops that part; any other value is handed to

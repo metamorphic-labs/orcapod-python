@@ -39,11 +39,13 @@ object that exports an Arrow C stream or C array (a pyarrow `Table`, `RecordBatc
 dict, a list or any other container of Python values is refused when the source is built, and
 so are a NumPy array, a pandas or Polars `Series` and a Polars `LazyFrame`: Python values go
 to `DictSource` or `ListSource`, which type them by Orcapod's rules (a naive `datetime` is
-refused there, and nanoseconds are never dropped). To have Polars infer the types instead,
-build the frame yourself and pass it.
+refused there, and nanoseconds are never dropped). For NumPy data, put the values in named
+columns of a `pa.Table` and pass it to `ArrowTableSource`. To have Polars infer the types,
+build a frame yourself and pass it to `DataFrameSource`.
 
-A pandas `object` or Polars `Object` column needs an explicit Arrow field in
-`schema=`. The source converts the frame and then casts the Arrow table to the schema.
+Pandas `object` columns require an explicit `schema=`. With a schema, the source converts
+the frame, discards auxiliary system columns, and casts the Arrow table to the schema.
+Polars `Object` columns use the existing conversion with or without a schema.
 For example, an object column can lose timestamp precision during frame conversion
 before the cast. Use a typed datetime column from `pd.to_datetime` to retain
 nanoseconds with a `timestamp[ns]` field. `astype("string")` and `convert_dtypes()`

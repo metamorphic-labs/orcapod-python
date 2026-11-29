@@ -69,10 +69,15 @@ def _require_data_frame(data: object) -> None:
         remedy = "Make the series a data frame first: series.to_frame()."
     elif isinstance(data, pl.LazyFrame):
         remedy = "Collect the lazy frame first: frame.collect()."
-    elif isinstance(data, np.ndarray):
+    elif isinstance(data, np.ndarray) or (
+        isinstance(data, list)
+        and data
+        and all(isinstance(row, np.ndarray) for row in data)
+    ):
         remedy = (
-            "Build a data frame that names the array's columns first: "
-            "pl.DataFrame(array, schema=[...])."
+            "Put the values in named columns of an Arrow table and use ArrowTableSource, "
+            "for example ArrowTableSource(pa.table({'x': x, 'y': y})). "
+            "Or build a data frame first with pl.DataFrame(data, schema=[...])."
         )
     else:
         remedy = (
@@ -109,16 +114,12 @@ def _import_arrow_frame(data: ArrowArrayExportable | ArrowStreamExportable) -> p
         ) from exc
 
 
-def _require_declared_pandas_columns(
-    frame: pd.DataFrame, schema: pa.Schema | None
-) -> None:
-    """Require a schema field for each pandas object column before conversion."""
-    declared = set(schema.names) if schema is not None else set()
+def _refuse_undeclared_pandas_object_columns(frame: pd.DataFrame) -> None:
+    """Refuse pandas object columns when the caller supplies no schema."""
     for label, dtype in frame.dtypes.items():
-        name = str(label)
-        if pd.api.types.is_object_dtype(dtype) and name not in declared:
+        if pd.api.types.is_object_dtype(dtype):
             raise InputValidationError(
-                f"Pandas column {name!r} has dtype object. Declare its type with "
+                f"Pandas column {str(label)!r} has dtype object. Declare its type with "
                 "schema=, convert it to a typed dtype (for example astype('string'), "
                 "pd.to_datetime, or convert_dtypes()), or use DictSource for Python values."
             )
@@ -139,8 +140,10 @@ class DataFrameSource(RootSource):
     ``DictSource`` or ``ListSource``, which type them by Orcapod's rules; a caller who
     wants Polars to infer the types passes ``pl.DataFrame(data)``.
 
-    A pandas ``object`` or Polars ``Object`` column requires a field in ``schema``.
-    The native frame conversion runs before the Arrow schema cast.
+    Pandas ``object`` columns require an explicit ``schema``. With a schema, native
+    frame conversion runs before the Arrow schema cast. Polars ``Object`` columns
+    use native conversion with or without a schema. For NumPy inputs, supply named
+    Arrow table columns to ``ArrowTableSource``.
 
     Data-tags (ITL-1023): every declared tag column is a data-tag by default,
     also a data column of the same name. ``tag_only_columns`` (keyword-only) names the
@@ -180,8 +183,8 @@ class DataFrameSource(RootSource):
     ) -> None:
         # Check eligibility and declarations before the native frame can infer a type.
         _require_data_frame(data)
-        if isinstance(data, pd.DataFrame):
-            _require_declared_pandas_columns(data, schema)
+        if schema is None and isinstance(data, pd.DataFrame):
+            _refuse_undeclared_pandas_object_columns(data)
 
         super().__init__(source_id=source_id, **kwargs)
 
@@ -208,13 +211,7 @@ class DataFrameSource(RootSource):
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
-        declared = set(schema.names) if schema is not None else set()
         for name in object_columns:
-            if isinstance(data, pl.DataFrame) and name not in declared:
-                raise InputValidationError(
-                    f"Polars column {name!r} has dtype Object. Declare its type with "
-                    "schema=, convert it to a typed dtype, or use DictSource for Python values."
-                )
             if name in system_tag_columns:
                 raise InputValidationError(
                     f"Custom system-tag column {name!r} has type {pl.Object}. "
