@@ -110,7 +110,7 @@ by `tests/test_docs/test_doc_samples.py`. When writing docs:
   `from workshop_data import make_dataset`; the harness puts `docs/tutorial` on `PYTHONPATH`.
   Do not add a second dataset or a dependency to the generator.
 - Output that the library does not guarantee to be ordered must not be shown as if it were:
-  print `sorted(job.nodes)`, and sort rows read back from a database before showing them.
+  print `sorted(job.nodes_by_label)`, and sort rows read back from a database before showing them.
 
 ## Documentation site
 
@@ -1685,7 +1685,7 @@ data. The rules:
   read back, never guessed, by `RootSource._from_saved_name`) and `source_version` apart (the kind is
   `source_type`); loaded where the class declares another version, the source has the
   installed version's id (`SourceVersionWarning`), never a rewritten one. A slot (a
-  `job.nodes` and `bind` key) is named by the source's name, not its full id, and two
+  `job.nodes_by_label` and `bind` key) is named by the source's name, not its full id, and two
   different sources with one name are refused in a job (`SourceSlotNameCollisionError`,
   `pipeline/base._refuse_sources_sharing_a_slot_name`). A `CachedSource` presents its
   wrapped source's id and refuses, when the cache is first read or checked and before the
