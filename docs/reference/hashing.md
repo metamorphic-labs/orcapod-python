@@ -1488,6 +1488,9 @@ appends `::<pipeline_hash>:<canonical_position>` to each operand's system-tag
 column names. Recorded jobs feed each declared operand in both orchestrators.
 For example, a recorded `Join(a, a)` yields the same system-tag columns as
 `Join(a, b)` when `a` and `b` have the same pipeline hash.
+For a self-join written before both positions were retained, load-only replay
+skips affected rows, a normal run recomputes them, and the saved node's
+`as_source()` can still read the original rows.
 
 Item fields that differ only in name or metadata between two inputs' declarations are not
 refused: both paths give the first input's type (in the join's canonical input order).
