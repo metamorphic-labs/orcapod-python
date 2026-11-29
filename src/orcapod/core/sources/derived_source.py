@@ -625,6 +625,7 @@ class DerivedSource(RootSource):
             (
                 constants.META_PREFIX,
                 constants.SOURCE_PREFIX,
+                constants.INPUT_SOURCE_PREFIX,
                 constants.SYSTEM_TAG_PREFIX,
             ),
         )
