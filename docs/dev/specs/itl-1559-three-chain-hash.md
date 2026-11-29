@@ -240,8 +240,8 @@ identities, and `f`, `g` and `h` be pods.
 
 | Graph | Chain and hash result |
 |---|---|
-| `x -> f -> g`, with `x` bound to `A` | All three nodes share the source leaf for `A` and name leaf for `x`. The pipeline hash distinguishes each step |
-| Diamond `x -> (f, h) -> Rejoin` | The join hashes both occurrences of the source leaf for `A` and both occurrences of the name leaf for `x`, in the order of the branches' pipeline hashes |
+| `x -> f -> g`, with `x` bound to `A` | At `x`, the source and name chains hash `("source", A)` and `("slot", "x")`, respectively, each with an empty upstream list. For each chain, `f` hashes a null entry with a list containing `x`'s chain value, then `g` hashes a null entry with a list containing `f`'s chain value. Each node combines its own pipeline hash with its name chain for the node hash and with its source chain for the content hash at the switch |
+| Diamond `x -> (f, h) -> Rejoin`, with `x` bound to `A` | For each chain, `f` and `h` each hash a null entry with a list containing `x`'s chain value. `Rejoin` hashes its null entry with the list of immediate branch values in canonical pipeline hash order, sorting structural ties by that chain's values. The list keeps both occurrences even when the branch values are equal |
 | `x -> f -> g` and `y -> f -> g`, both bound to `A` | Each pair of corresponding steps has equal pipeline and content hashes but distinct node hashes. Each pair shares stored rows |
 | Same branches, `x` bound to `A` and `y` bound to `B` | Each pair still shares a pipeline hash and table path. Their content hashes distinguish the rows. Their node hashes are the same as before |
 | `Join(x, y)` with equal structural inputs, `x` bound to `B`, `y` to `A` | The pipeline hash includes two equal input hashes. If the source hashes sort as `A, B` and the name hashes as `x, y`, the source chain orders `y` first and the name chain orders `x` first. Swapping the two bindings yields the same pair of chains |
