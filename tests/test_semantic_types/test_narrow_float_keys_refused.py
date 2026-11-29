@@ -112,6 +112,124 @@ def _make_logical_type(
     return LogicalElement()
 
 
+@pytest.mark.parametrize("width", [pa.float32(), pa.float16()], ids=str)
+def test_d38_bare_key_value_struct_lists_are_dicts(width: pa.DataType) -> None:
+    from orcapod.core.operators import Batch
+
+    pair_type = pa.struct([("key", width), ("value", pa.int64())])
+    pair = {"key": 0.5, "value": 1}
+    source = ArrowTableSource(
+        pa.table({"id": [1], "pairs": pa.array([pair], type=pair_type)}),
+        tag_columns="id",
+        tag_only_columns=True,
+    )
+    result = Batch().static_process(source).as_table(columns={"source": False})
+    assert result["pairs"].type == pa.large_list(pair_type)
+    assert result["pairs"].to_pylist() == [[pair]]
+
+    for list_type in (
+        pa.list_(pair_type),
+        pa.large_list(pair_type),
+        pa.list_(pair_type, 1),
+    ):
+        table = pa.table({"id": [1], "pairs": pa.array([[pair]], type=list_type)})
+        with pytest.raises(NarrowFloatKeyError, match="column 'pairs'.*dict key type"):
+            ArrowTableSource(table, tag_columns="id", tag_only_columns=True)
+
+
+def test_d38_logical_storage_is_opaque_in_both_arrow_forms() -> None:
+    from orcapod.logical_types.canonical_form import storage_form_schema
+
+    @dataclasses.dataclass(frozen=True)
+    class Opaque:
+        value: object
+
+    pair_type = pa.struct([("key", pa.float32()), ("value", pa.int64())])
+    for storage in (pa.large_list(pair_type), pair_type):
+        logical = _make_logical_type(
+            f"test.narrow_keys.opaque.{storage.id}",
+            Opaque,
+            storage,
+            lambda value: value.value,
+            Opaque,
+        ).get_arrow_extension_type()
+        schema = pa.schema([("v", logical), ("nested", pa.large_list(logical))])
+        require_schema_without_narrow_float_keys(schema)
+        require_schema_without_narrow_float_keys(storage_form_schema(schema))
+
+
+@dataclasses.dataclass(frozen=True)
+class _StringSet:
+    values: set[str]
+
+
+@dataclasses.dataclass(frozen=True)
+class _StringDict:
+    values: dict[str, int]
+
+
+def test_d38_custom_set_and_dict_classes_own_float32_storage() -> None:
+    from orcapod.logical_types.canonical_form import storage_form_schema
+
+    converter = contexts.create_registry().get_context("v1").type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type(
+        _make_logical_type(
+            "test.narrow_keys.string_set",
+            _StringSet,
+            pa.large_list(pa.float32()),
+            lambda value: [float(item) for item in value.values],
+            lambda stored: _StringSet({str(item) for item in stored}),
+        )
+    )
+    converter.register_logical_type(
+        _make_logical_type(
+            "test.narrow_keys.string_dict",
+            _StringDict,
+            _dict_of(pa.float32()),
+            lambda value: [
+                {"key": float(key), "value": item} for key, item in value.values.items()
+            ],
+            lambda stored: _StringDict(
+                {str(row["key"]): row["value"] for row in stored}
+            ),
+        )
+    )
+    rows = [{"items": _StringSet({"0.5"}), "pairs": _StringDict({"0.5": 1})}]
+    table = converter.python_dicts_to_arrow_table(
+        rows, python_schema={"items": _StringSet, "pairs": _StringDict}
+    )
+    require_schema_without_narrow_float_keys(table.schema)
+    require_schema_without_narrow_float_keys(storage_form_schema(table.schema))
+    assert converter.arrow_table_to_python_dicts(table) == rows
+
+
+@pytest.mark.parametrize(
+    ("numpy_type", "arrow_type"),
+    [(np.float32, pa.float32()), (np.float16, pa.float16())],
+)
+def test_d38_python_and_map_declarations_are_refused_and_saved_schemas_load(
+    numpy_type: Any, arrow_type: pa.DataType
+) -> None:
+    from orcapod.pipeline.serialization import (
+        arrow_type_texts,
+        deserialize_arrow_schema,
+    )
+
+    for declaration in (list[dict[numpy_type, int]], list[set[numpy_type]]):
+        with pytest.raises(NarrowFloatKeyError):
+            Data({"v": []}, python_schema={"v": declaration})
+
+    schema = pa.schema([("v", pa.list_(pa.map_(arrow_type, pa.int64())))])
+    with pytest.raises(NarrowFloatKeyError, match="dict key type"):
+        require_schema_without_narrow_float_keys(schema)
+
+    saved = pa.schema([("v", _dict_of(arrow_type)), ("s", _live_set(arrow_type))])
+    columns = arrow_type_texts(saved)
+    restored = deserialize_arrow_schema({"columns": columns, "nullable": ["v", "s"]})
+    assert arrow_type_texts(restored) == columns
+
+
 @dataclasses.dataclass(frozen=True)
 class _Measurement:
     magnitude: float

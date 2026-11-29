@@ -11,14 +11,16 @@ only, never a value.
 
 What counts, at the top of a type and inside its declared containers and fields:
 
-- the key of a dict: the type converter's dict shape (``nested_storage.dict_entry_fields``,
-  a list of ``{key, value}`` structs) or an Arrow ``map``;
+- the key of a dict: an Arrow ``map`` or a bare Arrow list (plain, large or fixed-size)
+  of structs with exactly ``key`` and ``value`` fields, regardless of intent (D38).
+  ``nested_storage.dict_entry_fields`` defines the shape;
 - the element of a set: the native ``set[T]`` container (a ``ListLogicalType`` of the
   set category), as a live extension type or as its storage with the identifier in
   ``ARROW:extension:*`` field metadata.
 
-Custom logical types own the interpretation of their storage. Native containers
-declare an element type, and user-class types declare fields in their identity record.
+Custom logical types own their storage, in both live and field-metadata forms. Native
+containers declare an element type, and user-class types declare fields in their identity
+record. Only declared entry points use this rule (D28).
 
 A ``float32`` or ``float16`` plain column, list element, struct field or dict VALUE is
 accepted, and so is a ``float64`` key or element.
@@ -102,6 +104,9 @@ def _dict_key(arrow_type: pa.DataType) -> str | None:
     if pa.types.is_map(arrow_type):
         key = arrow_type.key_field
     elif (entry_fields := dict_entry_fields(arrow_type)) is not None:
+        # The item struct may be the storage form of a logical type.
+        if _EXTENSION_NAME_KEY in (arrow_type.field(0).metadata or {}):
+            return None
         key = entry_fields[0]
     else:
         return None
@@ -203,7 +208,11 @@ def _logical_keys(arrow_type: pa.DataType, name: bytes, raw: bytes) -> set[str]:
                 element_name.encode(),
                 element_raw.encode() if isinstance(element_raw, str) else b"",
             )
-        if category == SET_CATEGORY and _is_narrow_float(item.type):
+        if (
+            category == SET_CATEGORY
+            and _EXTENSION_NAME_KEY not in (item.metadata or {})
+            and _is_narrow_float(item.type)
+        ):
             return {f"set element type {item.type}"}
         return set(narrow_float_keys(item.type, item.metadata))
 
@@ -227,6 +236,12 @@ def narrow_float_keys(
     arrow_type: pa.DataType, field_metadata: Mapping[bytes, bytes] | None = None
 ) -> list[str]:
     """Return what the rule refuses in ``arrow_type``, at any depth.
+
+    A bare list (plain, large or fixed-size) of structs with exactly ``key`` and
+    ``value`` fields counts as a dict regardless of intent, as does an Arrow map
+    (D38). A logical type, including a field annotated only in metadata, owns its
+    storage. Follow Orcapod's native list and set element declarations and its
+    user-class field declarations.
 
     Args:
         arrow_type: A declared Arrow type, or the Arrow type a declared Python type
@@ -299,9 +314,12 @@ def require_schema_without_narrow_float_keys(
 ) -> None:
     """Refuse an Arrow schema with a ``float32`` or ``float16`` dict key or set element.
 
-    Applied to a source's Arrow declaration and to explicitly declared mutations.
-    Operator results and their caches can have the same Arrow shape as a dict,
-    so their already-built schemas do not go through this check. No value is read.
+    Applied at declared entry points (D28), including source Arrow inputs and
+    explicitly declared mutations. A bare list of structs with exactly ``key``
+    and ``value`` fields is a dict at these boundaries (D38). For example, Batch
+    can build that shape from a struct column and carry it through the pipeline.
+    Supplying the same shape as a source's Arrow input triggers the check. Operator
+    results, caches and saved schemas bypass declaration validation. No value is read.
 
     Args:
         arrow_schema: The Arrow schema of the table.

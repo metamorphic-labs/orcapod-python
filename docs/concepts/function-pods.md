@@ -292,6 +292,22 @@ lose an entry. Such a parameter or output raises `NarrowFloatKeyError` when the 
 defined (ITL-1591). Declare the key or element as `float`. `np.float32` remains valid as a
 plain value, a list element and a dictionary value.
 
+#### What counts as a dict here
+
+At a declared Arrow input, an Arrow map or a bare list of structs with exactly the
+fields `key` and `value` counts as a dict regardless of intent. This includes plain,
+large and fixed-size lists. Custom logical types own their storage, whether Arrow
+carries the extension type directly or records it in field metadata. A registered
+class that exposes `set[str]` or `dict[str, int]` can therefore use float32-backed
+storage. The check follows the element type of Orcapod's native lists and sets and
+the declared fields of its user classes.
+
+The check runs when a type is declared and enters the pipeline. For example, a source
+that supplies a bare `large_list<struct<key: float32, value: int64>>` is refused.
+`Batch` can produce that same type by collecting a source's plain `key`/`value` struct
+column. The already-built result and its cached rows remain usable. Reading a saved
+schema also preserves the types it records.
+
 Outputs are validated against the declared storage schema immediately, and accepted numeric
 exceptions are normalized so downstream pods, hashes and stored rows see the same value.
 Eager validation never replaces a compatible user-class object; stored reads keep their

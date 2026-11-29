@@ -35,15 +35,19 @@ job load. Schema readers preserve the types recorded in saved jobs, proxies and
 blueprints, including legacy narrow float keys and elements. Public slot declarations
 check any Arrow override and each explicitly declared Python role, including when the
 other Python role comes from a bound stream.
-A dict declaration uses the converter's dict shape
-(`nested_storage.dict_entry_fields`) or an Arrow map. The check follows native container
-elements and declared user-class fields. A custom logical type defines the meaning of
-its own storage, including a sequence of structs with `key` and `value` fields.
-Plain narrow-float columns, list
-elements, struct fields and dict values remain accepted.
+Under D38 (November 29, 2026), a bare Arrow list (plain, large or fixed-size) of
+structs with exactly `key` and `value` fields is a dict regardless of intent.
+`nested_storage.dict_entry_fields` defines the shape. An Arrow map is also a dict.
+Custom logical types own their storage, including when the extension identifier is
+in field metadata. This includes a class that exposes `set[str]` or `dict[str, int]`
+over float32-backed storage. The check follows native list and set element types and
+declared user-class fields. Plain narrow-float columns, list elements, struct fields
+and dict values remain accepted.
 
 Open points: an Arrow-held datagram can still narrow two keys to one when updated with
 Python floats. A raw `ArrowTableStream` still accepts the same Arrow type. Both APIs also
-carry already-built operator results, including a list of structs whose fields happen to
-be named `key` and `value`. Such a result has the same Arrow shape as a dict. An
-Arrow-declared plain value can still narrow silently (ITL-1613).
+carry already-built operator results. Under D28, a `Batch` result that collects a plain
+`key`/`value` struct column bypasses the declaration check, as do stored results and
+saved schemas. Supplying the same bare list shape with a narrow-float key as a source's
+Arrow input triggers the check. An Arrow-declared plain value can still narrow silently
+(ITL-1613).
