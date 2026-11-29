@@ -67,6 +67,12 @@ class SQLStoreConnector(Protocol):
         """Create a record table in the verified schema."""
         ...
 
+    def existing_record_ids(
+        self, table_name: str, id_column: str, ids: set[bytes], *, schema: str
+    ) -> set[bytes]:
+        """Return the supplied record IDs currently present in the verified table."""
+        ...
+
     def upsert_records(
         self,
         table_name: str,
@@ -77,6 +83,18 @@ class SQLStoreConnector(Protocol):
         schema: str | None = None,
     ) -> None:
         """Write rows to the record table in the verified schema."""
+        ...
+
+    def insert_store_records(
+        self,
+        table_name: str,
+        records: pa.Table,
+        id_column: str,
+        *,
+        skip_duplicates: bool,
+        schema: str,
+    ) -> None:
+        """Insert rows into the verified table, skipping IDs won by another writer."""
         ...
 
 

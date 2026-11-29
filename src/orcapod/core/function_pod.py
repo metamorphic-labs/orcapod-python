@@ -960,6 +960,7 @@ class FunctionPod(_FunctionPodBase):
         version: str = "v0.0",
         pod_config: PodConfig | None = None,
         label: str | None = None,
+        data_context: str | contexts.DataContext | None = None,
         **kwargs: Any,
     ) -> "FunctionPod":
         """Construct a ``FunctionPod`` directly from a callable.
@@ -979,6 +980,7 @@ class FunctionPod(_FunctionPodBase):
             version: Version string (default ``"v0.0"``, as for every entry point).
             pod_config: Optional per-pod config.
             label: Optional display label.
+            data_context: Context for both the pod and its data function.
             **kwargs: Forwarded to ``_FunctionPodBase.__init__``.
 
         Returns:
@@ -990,6 +992,7 @@ class FunctionPod(_FunctionPodBase):
             function_name=name or getattr(fn, "__name__", "unknown"),
             version=version,
             label=label,
+            data_context=data_context,
             _ctx_arg_name=ctx_arg_name,
         )
         return cls(
@@ -997,6 +1000,7 @@ class FunctionPod(_FunctionPodBase):
             pod_config=pod_config,
             ctx_arg_name=ctx_arg_name,
             label=label,
+            data_context=data_context,
             **kwargs,
         )
 

@@ -296,6 +296,11 @@ The same check applies when a source, stream input slot or `Data` declares a Pyt
 schema. Arrow tables and Arrow schemas use the existing Arrow conversion path.
 A narrow-float key or set element arriving as Arrow data can still lose an entry.
 
+A pod definition can declare a set of user classes stored as structs. When the first
+returned value is converted to native set storage, Orcapod 0.4.0 reports an
+`OutputTypeError` for that output. Use `list[T]` to return these values, including inside
+other types.
+
 Outputs are validated against the declared storage schema immediately, and accepted numeric
 exceptions are normalized so downstream pods, hashes and stored rows see the same value.
 Eager validation never replaces a compatible user-class object; stored reads keep their

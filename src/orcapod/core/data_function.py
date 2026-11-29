@@ -48,6 +48,7 @@ from orcapod.protocols.core_protocols.executor import (
     PythonFunctionReturnCheckProtocol,
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.semantic_types.nested_storage import UserClassSetNotStorableError
 from orcapod.semantic_types.output_conformance import (
     check_conformance,
     normalize_output_numbers,
@@ -1210,13 +1211,15 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                         failure.reason,
                         failure.hint,
                     ) from None
-                except Exception:
+                except Exception as failure:
                     raise OutputTypeError(
                         self.canonical_function_name,
                         key,
                         output_schema[key],
                         value,
-                        type(exc).__name__,
+                        str(failure).removesuffix(".")
+                        if isinstance(failure, UserClassSetNotStorableError)
+                        else type(exc).__name__,
                     ) from None
             raise
 

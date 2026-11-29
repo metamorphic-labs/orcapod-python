@@ -1999,7 +1999,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         from orcapod.pipeline.serialization import (
             PIPELINE_JOB_FORMAT_VERSION,
+            database_config_for_resave,
             saved_source_identifiers,
+            source_config_for_resave,
         )
 
         # Allow save when either compile() was called or _compiled_pipeline is
@@ -2050,21 +2052,26 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             }
             for name, config in self._unresolved_sources.items():
                 if live_identities.isdisjoint(saved_source_identifiers(config)):
-                    sources_block[name] = config
+                    sources_block[name] = source_config_for_resave(
+                        config, block=f"bindings.sources[{name!r}]"
+                    )
             sources_block = dict(sorted(sources_block.items()))
 
-        # Database config (best-effort). A loaded job's database that could not be
-        # rebuilt is written back as it was saved (ITL-1391).
-        database_block = self._unresolved_database
+        # Keep unresolved bindings, applying the same storage policies at save time.
+        database_block = None
         if self._database is not None and hasattr(self._database, "to_config"):
             database_block = self._database.to_config()
-        # A separate result database (ITL-1408), saved by the same rule; ``None`` when
-        # the results are in the job's own database (``<name>/_result``).
-        # A loaded job's binding that was not available is written back as it was, so
-        # the next load refuses it again rather than reading ``_result``.
-        result_database_block = self._unresolved_result_database
+        elif self._unresolved_database is not None:
+            database_block = database_config_for_resave(
+                self._unresolved_database, block="bindings.database"
+            )
+        result_database_block = None
         if self._result_database is not None:
             result_database_block = self._result_database.to_config()
+        elif self._unresolved_result_database is not None:
+            result_database_block = database_config_for_resave(
+                self._unresolved_result_database, block="bindings.result_database"
+            )
 
         output: dict[str, Any] = {
             "orcapod_pipeline_job_version": PIPELINE_JOB_FORMAT_VERSION,
@@ -2299,7 +2306,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             failure: Exception | None = None
             source: cp.StreamProtocol | None = None
             try:
-                # Slots written with the same complete config share one rebuild.
+                # Slots with equal saved configs share a rebuild. Storage credentials
+                # are outside source identity: two live objects that differ only in
+                # credentials already need distinct source IDs to be saved together.
                 config_key = _json.dumps(src_config, sort_keys=True)
                 if config_key not in sources_by_config:
                     # Reconstruction can pass the config to a custom source factory.

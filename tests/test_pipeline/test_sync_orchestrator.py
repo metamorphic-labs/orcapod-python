@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pyarrow as pa
 import pytest
 
+from orcapod import function_pod
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.operators.join import Join
 from orcapod.core.operators.mappers import MapData
 from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.sources import ArrowTableSource
-from orcapod.databases import InMemoryArrowDatabase
+from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
 from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
@@ -35,6 +38,79 @@ def double_value(value: int) -> int:
 
 def add_values(value: int, score: int) -> int:
     return value + score
+
+
+@function_pod(output_keys="result")
+def _double_join_value(value: int) -> int:
+    return 2 * value
+
+
+@pytest.mark.parametrize(
+    "orchestrator", [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
+)
+@pytest.mark.parametrize("existing_store", [False, True])
+def test_repeated_join_uses_the_distinct_join_table(
+    tmp_path: Path,
+    orchestrator: type[SyncPipelineOrchestrator] | type[AsyncPipelineOrchestrator],
+    existing_store: bool,
+) -> None:
+    """Keep both repeated input positions when computing and storing a Join."""
+    database = DeltaTableDatabase(base_path=tmp_path)
+    table = pa.table({"value": [1, 2]})
+    a = ArrowTableSource(
+        table, tag_columns=["value"], source_id="a", infer_nullable=True
+    )
+    b = ArrowTableSource(
+        table, tag_columns=["value"], source_id="b", infer_nullable=True
+    )
+    pod = _double_join_value.pod
+    if existing_store:
+        initial = PipelineJob("join", database=database)
+        with initial:
+            _ = pod(Join()(a, b), label="distinct")
+        _ = initial.run()
+
+    job = PipelineJob("join", database=database)
+    with job:
+        _ = pod(Join()(a, a, label="repeat_join"), label="repeat")
+        _ = pod(Join()(a, b, label="distinct_join"), label="distinct")
+    runner = (
+        AsyncPipelineOrchestrator(buffer_size=1)
+        if orchestrator is AsyncPipelineOrchestrator
+        else SyncPipelineOrchestrator()
+    )
+    _ = job.run(orchestrator=runner)
+
+    repeat, distinct = (job.nodes[label] for label in ("repeat", "distinct"))
+    assert repeat.node_identity_path == distinct.node_identity_path
+    for node in (repeat, distinct):
+        assert sorted(node.as_source().as_table().column("result").to_pylist()) == [
+            2,
+            4,
+        ]
+
+    columns = {"system_tags": True}
+    repeated_rows = job.nodes["repeat_join"].as_table(columns=columns)
+    distinct_rows = job.nodes["distinct_join"].as_table(columns=columns)
+    suffix = a.pipeline_hash().to_hex()
+    tag_columns = {
+        f"{name}::{suffix}:{position}"
+        for name in a.as_table(columns=columns).column_names
+        if name.startswith("_tag_")
+        for position in (0, 1)
+    }
+    assert len(tag_columns) == 4
+    assert (
+        set(repeated_rows.column_names)
+        == set(distinct_rows.column_names)
+        == {
+            "value",
+            *tag_columns,
+        }
+    )
+    for name in tag_columns:
+        if name.endswith(":0"):
+            assert repeated_rows[name].equals(repeated_rows[name[:-1] + "1"])
 
 
 class TestSyncOrchestratorLinear:

@@ -1249,6 +1249,31 @@ def _symmetric_tie_snapshot(arity: int, mode: str) -> tuple[str, ...]:
     return tuple(snapshot)
 
 
+@pytest.mark.parametrize("peer_is_join", [False, True])
+def test_nested_self_join_system_tags_match_in_all_modes(peer_is_join: bool) -> None:
+    """Raw row channels and batches use the same structural suffixes as tables."""
+    table = pa.table({"k": [1, 2], "m": [3, 4]})
+    a = ArrowTableSource(table, tag_columns=("k", "m"), source_id="a")
+    b = ArrowTableSource(table, tag_columns=("k", "m"), source_id="b")
+    repeated = Join()(a, a)
+    peer = Join()(a, b) if peer_is_join else b
+    _, expected = _tied_join_outputs("sync", Join(), (repeated, peer))
+    assert expected
+    hasher = get_default_arrow_hasher()
+    expected_ids = sorted(
+        entry_id(hasher, tag, data).to_hex() for tag, data in expected
+    )
+
+    for inputs in ((repeated, peer), (peer, repeated)):
+        for mode in ("sync", "rows", "batches"):
+            _, actual = _tied_join_outputs(mode, Join(), inputs)
+            assert_equivalent(expected, actual)
+            assert (
+                sorted(entry_id(hasher, tag, data).to_hex() for tag, data in actual)
+                == expected_ids
+            )
+
+
 # Captured from origin/main at 37f78431, where all permutations and modes agree.
 @pytest.mark.parametrize(
     ("arity", "table_digest", "expected_entry_id"),
@@ -1375,6 +1400,30 @@ def _ipc_bytes(table: pa.Table) -> bytes:
     with pa.ipc.new_stream(output, table.schema) as writer:
         writer.write_table(pa.Table.from_pylist(table.to_pylist(), schema=table.schema))
     return output.getvalue().to_pybytes()
+
+
+@pytest.mark.parametrize("arity", [2, 3, 4])
+def test_commutative_hash_counts_content_equal_inputs(arity: int) -> None:
+    """Source equality changes neither the flat nor the nested structure."""
+    distinct = _tied_declaration_inputs(arity, "same")
+    equal = _tied_declaration_inputs(arity, "same")[0]
+    first = distinct[0]
+    assert first is not equal and first == equal
+
+    variants = (distinct, [first] * arity, [first, equal, *distinct[2:]])
+    direct = [Join()(*inputs) for inputs in variants]
+    assert len({stream.pipeline_hash() for stream in direct}) == 1
+    assert len({Join()(stream, first).pipeline_hash() for stream in direct}) == 1
+    assert direct[1].pipeline_hash() != Join()(*([first] * (arity + 1))).pipeline_hash()
+
+    for inputs, stream in zip(variants, direct, strict=True):
+        sync = list(stream.iter_data())
+        async_ = async_rows(Join(), *inputs)
+        assert len(sync) == len(async_) == 2
+        hasher = get_default_arrow_hasher()
+        assert sorted(
+            entry_id(hasher, tag, data).to_string() for tag, data in sync
+        ) == (sorted(entry_id(hasher, tag, data).to_string() for tag, data in async_))
 
 
 def _tied_declaration_snapshot(arity: int, variant: str, mode: str) -> str:
