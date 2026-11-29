@@ -11,11 +11,13 @@ import pyarrow as pa
 import pytest
 
 from orcapod.channels import Channel
+from orcapod.core.identity_chains import SOURCE_CHAIN_HASH_LABEL
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.sources import ArrowTableSource
 from orcapod.core.sources.polling_source import PollingSource
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import CursorInvalidatedError
+from orcapod.hashing.semantic_hashing.semantic_hasher import SemanticAwarePythonHasher
 from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
 from orcapod.types import ContentHash, Cursor, PollingConfig, Schema
 
@@ -1823,6 +1825,13 @@ class TestPollingSourceTagOrder:
         )
 
 
+def _source_leaf(identity: ContentHash) -> ContentHash:
+    """Compute a leaf's chain from its legacy polling or derived identity."""
+    return SemanticAwarePythonHasher(hasher_id=SOURCE_CHAIN_HASH_LABEL).hash_object(
+        (("source", identity), [])
+    )
+
+
 @pytest.mark.parametrize("cached", [False, True])
 def test_polling_chain_reads_do_not_call_user_code(
     monkeypatch: pytest.MonkeyPatch, cached: bool
@@ -1854,7 +1863,7 @@ def test_polling_chain_reads_do_not_call_user_code(
     with monkeypatch.context() as guard:
         for method in ("identity", "schema", "poll", "fetch"):
             guard.setattr(impl, method, unexpected_callback)
-        assert stream.source_chain() == expected
+        assert stream.source_chain() == _source_leaf(expected)
         assert stream._chain_content_hash()
 
 
@@ -1934,7 +1943,7 @@ def test_cached_polling_chains_reuse_warm_delegate_hash(
 
     for method in ("identity", "schema", "poll", "fetch"):
         monkeypatch.setattr(impl, method, unexpected_callback)
-    assert cached.source_chain() == expected
+    assert cached.source_chain() == _source_leaf(expected)
     assert cached._chain_content_hash() == warm_delegate._chain_content_hash()
 
 
@@ -1987,18 +1996,18 @@ def test_derived_polling_chains_reuse_bound_source_digest(
         for accessor in accessors:
             with pytest.raises(ValueError, match="undefined.*polling.*identity"):
                 _ = accessor()
-        assert tagged.source_chain() == tagged.content_hash()
+        assert tagged.source_chain() == _source_leaf(tagged.content_hash())
         assert tagged._chain_content_hash()
 
     expected_slot = slot.content_hash()
     expected_derived = derived.content_hash()
-    assert expected_derived != before
+    assert _source_leaf(expected_derived) != before
     for method in ("identity", "schema", "poll", "fetch"):
         monkeypatch.setattr(impl, method, unexpected_callback)
-    assert slot.source_chain() == expected_slot
+    assert slot.source_chain() == _source_leaf(expected_slot)
     assert slot._chain_content_hash()
     assert derived.content_hash() == expected_derived
-    assert derived.source_chain() == expected_derived
+    assert derived.source_chain() == _source_leaf(expected_derived)
     assert derived._chain_content_hash()
 
 
@@ -2015,7 +2024,7 @@ def test_polling_leaf_chains_are_available_before_schema(
 
     expected = source.content_hash()
     monkeypatch.setattr(source, "_sync_poll_and_commit", unexpected_poll)
-    assert source.source_chain() == expected
+    assert source.source_chain() == _source_leaf(expected)
     name_chain = source.name_chain()
     node_hash = source.node_hash()
     assert isinstance(node_hash, ContentHash)
