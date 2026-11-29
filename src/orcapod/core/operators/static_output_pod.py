@@ -44,7 +44,10 @@ from orcapod.core.operators.provisional import (
     warn_provisional_operator,
 )
 from orcapod.utils.provisional import note_provisional_use, provisional_class_name
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -473,7 +476,7 @@ class StaticOutputOperatorPod(TraceableBase):
         table = StaticOutputOperatorPod._in_row_order(
             result.as_table(columns=ZERO_ROW_INPUT_COLUMNS), tag_keys
         )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             table,
             tag_columns=tag_keys,
             data_tags=stream_data_tags(result),
@@ -496,7 +499,7 @@ class StaticOutputOperatorPod(TraceableBase):
     def _keep_output_table(table: pa.Table, result: StreamProtocol) -> ArrowTableStream:
         """Put the result table in row order using its declared fields."""
         tag_keys = result.keys()[0]
-        return ArrowTableStream(
+        return stream_from_derived_table(
             StaticOutputOperatorPod._in_row_order(table, tag_keys),
             tag_columns=tag_keys,
             data_tags=stream_data_tags(result),
@@ -695,7 +698,7 @@ class StaticOutputOperatorPod(TraceableBase):
                     for field in schema
                 ]
             )
-            return ArrowTableStream(
+            return stream_from_derived_table(
                 normalized.empty_table(),
                 tag_columns=only.keys()[0],
                 data_tags=stream_data_tags(only),
@@ -744,7 +747,9 @@ class StaticOutputOperatorPod(TraceableBase):
         table, tag_keys, data_tags = row_table
         # No ``source_info`` argument: the table's own ``_source_*`` columns
         # pass through, one value per row.
-        return ArrowTableStream(table, tag_columns=tag_keys, data_tags=data_tags)
+        return stream_from_derived_table(
+            table, tag_columns=tag_keys, data_tags=data_tags
+        )
 
     @staticmethod
     def _materialize_upstream(
@@ -859,7 +864,7 @@ class StaticOutputOperatorPod(TraceableBase):
         else:
             # No ``source_info`` argument: the table's own ``_source_*`` columns
             # pass through, one value per row.
-            stream = ArrowTableStream(
+            stream = stream_from_derived_table(
                 table,
                 tag_columns=tag_keys,
                 data_tags=data_tags,
@@ -1643,6 +1648,7 @@ class _RowsOfStream(ArrowTableStream):
             data_tags=data_tags,
             upstreams=upstreams,
             data_context=data_context,
+            _system_tags_are_derived=True,
         )
         self._input_pipeline_hash: ContentHash = pipeline_hash
 
@@ -1808,7 +1814,7 @@ class DynamicPodStream(StreamBase):
                 inputs.append(rows)
                 continue
             inputs.append(
-                ArrowTableStream(
+                stream_from_derived_table(
                     table,
                     tag_columns=upstream.keys()[0],
                     data_tags=stream_data_tags(upstream),

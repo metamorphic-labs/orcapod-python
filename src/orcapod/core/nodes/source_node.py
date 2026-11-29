@@ -36,7 +36,10 @@ from orcapod.core.identity_chains import (
 )
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
 from orcapod.core.sources.base import RootSource, table_is_rows
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     CompleteStreamFeed,
@@ -1956,7 +1959,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         *table* must hold the system-tag, source-info and context columns, so the
         stream selects, sorts and hashes the declared rows as any stream does.
         """
-        return ArrowTableStream(
+        return stream_from_derived_table(
             form.apply(table),
             tag_columns=tuple(self._tag_schema.keys()),
             data_context=source.data_context,  # pyright: ignore[reportAttributeAccessIssue]  # StreamProtocol omits data_context, which every concrete stream provides (ITL-844)
