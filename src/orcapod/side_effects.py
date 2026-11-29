@@ -39,6 +39,8 @@ from orcapod.core.streams.view import (
 )
 from orcapod.core.provisional_pods import warn_provisional_pod
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
+from orcapod.core.database_writes import track_completion_lookup, track_database_write
+from orcapod.databases._pending_commits import record_completion_receipt
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -461,7 +463,8 @@ def _execute_side_effect_row(
         and table_path is not None
     ):
         try:
-            prior = pipeline_database.get_record_by_id(table_path, entry_id)
+            with track_completion_lookup(pipeline_database, table_path):
+                prior = pipeline_database.get_record_by_id(table_path, entry_id)
         except OrcapodDatabaseError as exc:
             # A failed lookup fails the run like a failed write: name pod and row.
             exc.add_context(node_label=pod_name, tag=tag.as_dict())
@@ -489,13 +492,14 @@ def _execute_side_effect_row(
     try:
         fn(**{ctx_arg_name: ctx, **data_dict})
         if pipeline_database is not None and table_path is not None:
-            _write_invocation_row(
-                pipeline_database=pipeline_database,
-                table_path=table_path,
-                entry_id=entry_id,
-                run_id=run_id,
-                data_context_key=data_context_key,
-            )
+            with record_completion_receipt(pod_config.track_completion):
+                _write_invocation_row(
+                    pipeline_database=pipeline_database,
+                    table_path=table_path,
+                    entry_id=entry_id,
+                    run_id=run_id,
+                    data_context_key=data_context_key,
+                )
         return (tag, data)
     except OrcapodDatabaseError as exc:
         # A failed database read or write fails the run, even under on_error="log".
@@ -564,12 +568,13 @@ def _write_invocation_row(
         schema=_invocation_log_schema(),
     )
     try:
-        pipeline_database.add_record(
-            table_path,
-            entry_id,
-            with_data_context(record, data_context_key),
-            skip_duplicates=True,
-        )
+        with track_database_write(pipeline_database, table_path):
+            pipeline_database.add_record(
+                table_path,
+                entry_id,
+                with_data_context(record, data_context_key),
+                skip_duplicates=True,
+            )
     except OrcapodDatabaseReadError:
         # The stored table could not be read: report the read failure itself.
         raise
