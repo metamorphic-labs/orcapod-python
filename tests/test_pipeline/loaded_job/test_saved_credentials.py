@@ -353,7 +353,7 @@ def test_delta_omits_credential_options_from_upstream_parsers(
         "sftp": "key",
         "hf": "token",
     }
-    expected_keys = set(native_keys + retained_omissions)
+    expected_keys: set[str] = set(native_keys + retained_omissions)
     expected_keys.update(
         f"opendal.{key}" for keys in opendal_keys.values() for key in keys.split()
     )
