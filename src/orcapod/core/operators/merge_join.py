@@ -30,7 +30,7 @@ from orcapod.core.data_tags import (
     data_tag_names,
     stream_data_tags,
 )
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.system_constants import constants
@@ -604,7 +604,7 @@ class MergeJoin(BinaryOperator):
             ],
             schema=result_schema,
         )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             joined,
             tag_columns=tuple(tag_cols),
             data_tags=data_tag_names(tag_schema, data_schema),

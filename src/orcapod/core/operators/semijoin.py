@@ -21,7 +21,7 @@ from orcapod.core.operators.base import (
 )
 from orcapod.core.operators.key_nullability import reconcile_key_nullability
 from orcapod.core.operators.match_keys import frozen_scalar
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.errors import InputValidationError, SemiJoinIgnoredColumnWarning
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.protocols.core_protocols.trackers import TrackerManagerProtocol
@@ -270,7 +270,7 @@ class SemiJoin(BinaryOperator):
         )
         semi_joined_table = left_table.take(kept.get_column(_LEFT_ROW).to_arrow())
 
-        return ArrowTableStream(
+        return stream_from_derived_table(
             semi_joined_table,
             tag_columns=tuple(left_tag_schema.keys()),
             data_tags=stream_data_tags(left_stream),
