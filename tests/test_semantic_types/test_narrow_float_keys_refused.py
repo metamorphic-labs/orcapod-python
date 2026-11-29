@@ -123,16 +123,16 @@ def test_d38_bare_key_value_struct_lists_are_dicts(width: pa.DataType) -> None:
         tag_columns="id",
         tag_only_columns=True,
     )
-    result = Batch().static_process(source).as_table(columns={"source": False})
+    result = Batch()(source).as_table()
     assert result["pairs"].type == pa.large_list(pair_type)
     assert result["pairs"].to_pylist() == [[pair]]
 
-    for list_type in (
-        pa.list_(pair_type),
-        pa.large_list(pair_type),
-        pa.list_(pair_type, 1),
+    for pairs in (
+        pa.array([[pair]], type=pa.list_(pair_type)),
+        result["pairs"],
+        pa.array([[pair]], type=pa.list_(pair_type, 1)),
     ):
-        table = pa.table({"id": [1], "pairs": pa.array([[pair]], type=list_type)})
+        table = pa.table({"id": [1], "pairs": pairs})
         with pytest.raises(NarrowFloatKeyError, match="column 'pairs'.*dict key type"):
             ArrowTableSource(table, tag_columns="id", tag_only_columns=True)
 
