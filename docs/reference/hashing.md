@@ -400,6 +400,7 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 | hooks (`pod_hash`) | `core/function_pod.py:_FunctionPodBase._build_post_run_payload` |
 | in-memory graph keys and sort keys | `pipeline/base.py:AbstractPipelineBase.compile`, `pipeline/base.py:AbstractPipelineBase.compile.<locals>.<lambda>`, `pipeline/base.py:AbstractPipelineBase._validate_invocation`, `pipeline/base.py:AbstractPipelineBase._validate_invocation.<locals>.<genexpr>`, `pipeline/base.py:AbstractPipelineBase.to_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations.<locals>.<genexpr>`, `pipeline/job.py:PipelineJob.compile`, `pipeline/restrictions.py:sources_read` (the source identity a restriction is kept under, ITL-1218) |
 | in-memory source registration keys | `pipeline/source_consistency.py:require_consistent_sources` |
+| in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |
 | in-memory topological sort of compiled and restored nodes, using the pipeline hash to order ready invocations | `pipeline/base.py:AbstractPipelineBase._ordered_node_map.<locals>.order_key` |
 | canonical input order (sort by digest). Inputs with equal pipeline hashes (developer decision, November 16, 2026, ITL-1154: kept as it is): system-tag column names follow the stable pipeline-hash sort; each row's values are sorted by (source id, record id) by `sort_system_tag_values`, so the result does not depend on argument order; the operator's identity holds its inputs as a frozenset | `core/operators/join.py:Join.order_input_streams.<locals>.<lambda>` |
@@ -1233,7 +1234,7 @@ next preimage with its label (`to_prefixed_digest()`).
 
 | Id | Hash of | Used by | Stored |
 |---|---|---|---|
-| **entry id** | the row's user tags, its system tags and its labelled input data hash | side effects and functions that take the invocation context: hit or miss, `invocation_hash` | the side-effect log (its row key and its `entry_id` column); the operator cache's `__pipeline_entry_id` column |
+| **entry id** | the row's user tags, its system tags and its labelled input data hash | side-effect pods: hit or miss; functions that take the invocation context: `invocation_hash` | the side-effect log (its row key and its `entry_id` column); the operator cache's `__pipeline_entry_id` column |
 | **instance id** | the entry id and the source-info tokens of the row's data, in name order | a function node's lookup: is this instance stored? | the pipeline table's plain column `__pipeline_instance_id` |
 | **record id** | the recording node's content hash (`__node_content_hash`), the instance id and the result id (`__data_id`) | names a pipeline table row | the pipeline table's key and its column `__pipeline_record_id` |
 
@@ -1258,9 +1259,9 @@ instance and the result it points at.
   "Recorded last" is read from `__recorded_at`, the recording process's UTC clock at the
   write: a clock set back between two writes of one instance leaves the earlier record
   current until a later write.
-- Side effects and functions that take the invocation context are keyed by the **entry id**
-  only: a token never reaches their key, so a row that arrives again with new tokens is not
-  delivered again.
+- A side-effect pod checks for completion by **entry id**, so a row that arrives again with
+  new tokens is already recorded. A function pod that takes the invocation context uses its
+  **input data hash** for result reuse and the entry id for the context's `invocation_hash`.
 
 The column names inside a preimage are part of its recipe: `__input_data_hash` enters the entry
 id, `__pipeline_entry_id` the instance id, `__pipeline_instance_id` and `__data_id` the record

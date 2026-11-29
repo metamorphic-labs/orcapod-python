@@ -1327,6 +1327,18 @@ print(merged.as_table().schema.field("subject_id").type)
 # large_string
 ```
 
+### Writing your own operator
+
+For a given set of input schemas, your operator's result must always have the same columns,
+Arrow types and nullability, including for nested fields. This applies regardless of the
+input rows and when `static_process` runs on zero-row inputs. The schema predicted by
+`output_schema()` must agree with the result.
+
+For example, an operator must give a list column the same item nullability whether or not
+the current rows contain null items. Operators whose result schema depends on the data are
+unsupported. Orcapod does not check this today. A later version will reject results that
+violate this rule.
+
 ## Using operators
 
 All operators follow the same interface. Call `.process()` with one or more input streams:
