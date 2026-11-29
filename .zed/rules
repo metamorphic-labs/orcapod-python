@@ -1318,7 +1318,10 @@ these preimages anywhere else.
   else: blocks) only for a module `import orcapod` never loads (networkx, deltalake,
   pyarrow.fs, pyarrow.dataset, git) and the optional extras (psycopg, ray, spiral);
   tests/test_utils/test_lazy_module_use.py checks it.
-- Argument symmetry — operators return frozenset (commutative) or tuple (ordered).
+- Argument symmetry — `structural_argument_symmetry(streams)` describes the occurrences
+  in a structural identity. A commutative `SymmetricGroup` sorts hashes and keeps repeats.
+  A tuple preserves argument order. `argument_symmetry(streams)` still supplies the legacy
+  content and row-layout digests (ITL-1590).
 - StaticOutputPod.process() → DynamicPodStream — wraps static_process() with staleness
   detection and automatic recomputation.
 - Source delegation — CSVSource, DictSource, etc. create an internal ArrowTableSource.

@@ -6,6 +6,7 @@ from typing import Any, ClassVar, cast
 import numpy as np
 import pyarrow as pa
 
+from orcapod.core.base import row_layout_hash
 from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.protocols.core_protocols.streams import (
     RecordBatchInput,
@@ -198,7 +199,7 @@ class Batch(UnaryOperator):
         batched_table = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
 
         batched_table = arrow_utils.append_to_system_tags(
-            batched_table, stream.pipeline_hash().to_hex()
+            batched_table, row_layout_hash(stream).to_hex()
         )
 
         # A data-tag stays a data-tag: the same list in both roles.
@@ -231,7 +232,7 @@ class Batch(UnaryOperator):
             A ``(tag_schema, data_schema)`` tuple.
         """
         tag_types, data_types = stream.output_schema(columns=columns, all_info=all_info)
-        suffix = stream.pipeline_hash().to_hex()
+        suffix = row_layout_hash(stream).to_hex()
 
         batched_tag_types: dict[str, Any] = {}
         for name, col_type in tag_types.items():

@@ -1377,6 +1377,30 @@ def _ipc_bytes(table: pa.Table) -> bytes:
     return output.getvalue().to_pybytes()
 
 
+@pytest.mark.parametrize("arity", [2, 3, 4])
+def test_commutative_hash_counts_content_equal_inputs(arity: int) -> None:
+    """Source equality changes neither the flat nor the nested structure."""
+    distinct = _tied_declaration_inputs(arity, "same")
+    equal = _tied_declaration_inputs(arity, "same")[0]
+    first = distinct[0]
+    assert first is not equal and first == equal
+
+    variants = (distinct, [first] * arity, [first, equal, *distinct[2:]])
+    direct = [Join()(*inputs) for inputs in variants]
+    assert len({stream.pipeline_hash() for stream in direct}) == 1
+    assert len({Join()(stream, first).pipeline_hash() for stream in direct}) == 1
+    assert direct[1].pipeline_hash() != Join()(*([first] * (arity + 1))).pipeline_hash()
+
+    for inputs, stream in zip(variants, direct, strict=True):
+        sync = list(stream.iter_data())
+        async_ = async_rows(Join(), *inputs)
+        assert len(sync) == len(async_) == 2
+        hasher = get_default_arrow_hasher()
+        assert sorted(
+            entry_id(hasher, tag, data).to_string() for tag, data in sync
+        ) == (sorted(entry_id(hasher, tag, data).to_string() for tag, data in async_))
+
+
 def _tied_declaration_snapshot(arity: int, variant: str, mode: str) -> str:
     """Digest all tables, row declarations, and entry IDs in permutation order."""
     hasher = get_default_arrow_hasher()

@@ -1364,8 +1364,10 @@ and `as_table()` methods. `all_info=True` sets everything to True.
   `import orcapod` never loads (networkx, deltalake, `pyarrow.fs`, `pyarrow.dataset`, git)
   and for the optional extras (psycopg, ray, spiral).
   `tests/test_utils/test_lazy_module_use.py` checks it.
-- **Argument symmetry** — each operator declares `argument_symmetry(streams)` returning
-  `frozenset` (commutative) or `tuple` (ordered). Determines how upstream hashes combine.
+- **Argument symmetry** — `structural_argument_symmetry(streams)` describes the occurrences
+  in a structural identity. A commutative `SymmetricGroup` sorts hashes and keeps repeats.
+  A tuple preserves argument order. `argument_symmetry(streams)` still supplies the legacy
+  content and row-layout digests (ITL-1590).
 - **`StaticOutputPod.process()` → `DynamicPodStream`** — wraps `static_process()` output
   with timestamp-based staleness detection and automatic recomputation.
 - **Source delegation** — CSVSource, DictSource, etc. all create an internal

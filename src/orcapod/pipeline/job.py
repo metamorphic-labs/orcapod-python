@@ -473,6 +473,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Wire databases if a database is already set.
         if self._database is not None:
             self._distribute_databases()
+            # Attachment clears the structural memo. Restore it in dependency
+            # order so the first structural hash read of a deep sink is safe.
+            for node in self._persistent_node_map.values():
+                _ = node.pipeline_hash()
 
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache

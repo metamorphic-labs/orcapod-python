@@ -29,6 +29,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from orcapod import contexts
+from orcapod.core.base import row_layout_hash
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.data_tags import (
     mark_data_tags,
@@ -40,7 +41,10 @@ from orcapod.core.data_tags import (
 )
 from orcapod.channels import Channel, ChannelClosed, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
-from orcapod.core.identity_chains import require_builtin_operator_identity
+from orcapod.core.identity_chains import (
+    pipeline_argument_group,
+    require_builtin_operator_identity,
+)
 from orcapod.core.operators.static_output_pod import (
     StaticOutputOperatorPod,
     produced_stream,
@@ -299,7 +303,8 @@ class OperatorNodeBase(StreamBase):
     # ------------------------------------------------------------------
 
     def identity_structure(self) -> Any:
-        return self.pipeline_identity_structure()
+        require_builtin_operator_identity(self._operator)
+        return self._operator, self._operator.argument_symmetry(self._input_streams)
 
     def _identity_leaf(self, walk: IdentityWalkProtocol) -> None:
         """Require the operator's grouping unless the saved unary form suffices."""
@@ -332,7 +337,10 @@ class OperatorNodeBase(StreamBase):
 
     def pipeline_identity_structure(self) -> Any:
         require_builtin_operator_identity(self._operator)
-        return (self._operator, self._operator.argument_symmetry(self._input_streams))
+        return (
+            self._operator,
+            pipeline_argument_group(self._operator, self._input_streams),
+        )
 
     # ------------------------------------------------------------------
     # Read-only overrides (for deserialized nodes without live operator)
@@ -409,6 +417,7 @@ class OperatorNodeBase(StreamBase):
 
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
         self._input_streams = value
+        self._invalidate_capture_keys()
         self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 
@@ -2492,7 +2501,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     collected.append(item)
                     await output.send(item)
 
-            hashes = [s.pipeline_hash() for s in self._input_streams]
+            hashes = [row_layout_hash(s) for s in self._input_streams]
             operator = cast(StaticOutputOperatorPod, self._operator)
             taps = [
                 _InputTap(reader, stream)

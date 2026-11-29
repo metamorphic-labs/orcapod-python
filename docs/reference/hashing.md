@@ -315,9 +315,10 @@ upstream is hashed once per chain.
 hash combines the pipeline hash and the source chain. Reading either the source chain
 or the chain-based content hash raises `UnboundSourceError` while a contributing slot
 is unbound. The chain-based content hash is available internally as
-`_chain_content_hash()` until the switch to `content_hash()`. Orcapod continues to use
-the existing hashes for graph keys and persistence. ITL-1590 tracks cases where the
-existing pipeline hash depends on source equality within a commutative input tie.
+`_chain_content_hash()` until the switch to `content_hash()`. Pipeline hashes now
+include every commutative input occurrence (ITL-1590). Capture also counts occurrences
+and refuses invocations that differ only by a repeat count while the execution graph
+still uses legacy content identity. Stored table paths use the pipeline hash.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
 input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
@@ -438,7 +439,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | `schema:` / `instance:` / `node:` path components | `core/nodes/function_node.py:FunctionNodeBase.node_identity_path`, `core/nodes/operator_node.py:OperatorNodeBase.node_identity_path`, `side_effects.py:SideEffectJobNode.attach_databases`, `core/sources/cached_source.py:CachedSource._unversioned_cache_path` |
 | implicit source-node slot names for streams with no source name | `core/nodes/source_node.py:slot_name_for` |
 | source system-tag column name (schema digest) | `utils/schema_utils.py:compute_schema_hash` |
-| system-tag suffixes of `Join`, `MergeJoin`, `Batch`, `GroupBy` | `core/operators/join.py:Join._compute_system_tag_suffixes`, `core/operators/join.py:Join._predict_system_tag_schema`, `core/operators/join.py:Join.static_process`, `core/operators/merge_join.py:MergeJoin._system_tag_suffix`, `core/operators/batch.py:Batch.unary_output_schema`, `core/operators/batch.py:Batch.unary_static_process`, `core/operators/group_by.py:GroupBy.unary_output_schema`, `core/operators/group_by.py:GroupBy.unary_static_process` |
+| system-tag suffixes of `Join`, `MergeJoin`, `Batch`, `GroupBy` | `core/base.py:row_layout_hash` (uses the historical structural digest), `core/operators/join.py:Join._compute_system_tag_suffixes`, `core/operators/join.py:Join._predict_system_tag_schema`, `core/operators/join.py:Join.static_process`, `core/operators/merge_join.py:MergeJoin._system_tag_suffix`, `core/operators/batch.py:Batch.unary_output_schema`, `core/operators/batch.py:Batch.unary_static_process`, `core/operators/group_by.py:GroupBy.unary_output_schema`, `core/operators/group_by.py:GroupBy.unary_static_process` |
 | a saved hash shown as a digest | `core/nodes/function_node.py:_bare_digest` |
 | source ids (`<kind>_v<N>:<label>:<hex>`, rule 7) | `core/sources/source_ids.py:hash_source_name` |
 
@@ -459,6 +460,7 @@ A record id is the row identifier (rule 8), built from row positions or key valu
 | observer events (`node_hash`) | `core/nodes/function_node.py:FunctionJobNode.execute`, `core/nodes/function_node.py:FunctionJobNode.async_execute`, `core/nodes/function_node.py:FunctionJobNode._execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_cache_only`, `core/nodes/operator_node.py:OperatorJobNode.execute`, `core/nodes/operator_node.py:OperatorJobNode.async_execute`, `core/nodes/source_node.py:SourceNodeBase.execute`, `core/nodes/source_node.py:SourceNodeBase.async_execute` |
 | hooks (`pod_hash`) | `core/function_pod.py:_FunctionPodBase._build_post_run_payload` |
 | in-memory graph keys and sort keys | `pipeline/base.py:AbstractPipelineBase.compile`, `pipeline/base.py:AbstractPipelineBase.compile.<locals>.<lambda>`, `pipeline/base.py:AbstractPipelineBase._validate_invocation`, `pipeline/base.py:AbstractPipelineBase._validate_invocation.<locals>.<genexpr>`, `pipeline/base.py:AbstractPipelineBase.to_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations`, `pipeline/base.py:AbstractPipelineBase.from_invocations.<locals>.<genexpr>`, `pipeline/job.py:PipelineJob.compile`, `pipeline/restrictions.py:sources_read` (the source identity a restriction is kept under, ITL-1218) |
+| in-memory capture keys and legacy content collision checks (ITL-1590) | `pipeline/base.py:AbstractPipelineBase._refuse_shared_legacy_identity`, `pipeline/base.py:AbstractPipelineBase._remember_invocation`, `pipeline/pod_invocation.py:PodInvocation.capture_keys`, `pipeline/pod_invocation.py:PodInvocation.capture_keys.<locals>.<genexpr>`, `pipeline/pod_invocation.py:PodInvocation.capture_keys.<locals>.invocation_key`, `pipeline/pod_invocation.py:PodInvocation.capture_keys.<locals>.invocation_key.<locals>.resolve` |
 | in-memory source registration keys | `pipeline/source_consistency.py:require_consistent_sources` |
 | in-memory key for an in-flight function result (ITL-1101) | `core/cached_function_pod.py:CachedFunctionPod._async_process_once` |
 | in-memory lookup keys for a validated operator input or input pair (ITL-1358) | `core/operators/index.py:Index.validate_unary_input`, `core/operators/index.py:Index.async_execute`, `core/operators/pick.py:Pick.validate_unary_input`, `core/operators/pick.py:Pick.async_execute`, `core/operators/semijoin.py:SemiJoin.validate_binary_inputs`, `core/operators/semijoin.py:SemiJoin.async_execute` |
@@ -638,6 +640,7 @@ How containers expand (canonical JSON: sorted object keys, no whitespace, UTF-8)
 | `tuple` | `{"__type__": "tuple", "items": [...]}` | order |
 | `set` | `{"__type__": "set", "items": [...]}`, items sorted by their canonical JSON text | membership only; never iteration order or `PYTHONHASHSEED` (ITL-942: before v0.3, items were sorted by `str()`, so `{1, "1"}` hashed differently per process) |
 | `frozenset` | `{"__type__": "frozenset", "items": [...]}`, items sorted as for `set` | membership, and that it is a `frozenset`: a frozenset and a set of the same items differ (ITL-1154) |
+| `SymmetricGroup` | the historical `frozenset` encoding with all members sorted and repeats preserved | every commutative argument occurrence (ITL-1590) |
 | `dict` with only `str` keys, none of them `"__type__"` | JSON object | keys and values, not insertion order |
 | any other `dict` | `{"__type__": "dict", "items": [[key, value], ...]}`, pairs sorted by canonical JSON | key types: `{1: "x"}` and `{"1": "x"}` differ (ITL-942: before v0.3, keys went through `str()` and could collapse) |
 | namedtuple | `{"__type__": "namedtuple", "name": ..., "fields": [[name, value], ...]}` | class name, field names and values, in declared order (ITL-942: before v0.3 fields were sorted by name, so `Point(x=1, y=2)` and a `Point` declared `(y, x)` holding `y=2, x=1` shared a hash) |
@@ -1478,6 +1481,12 @@ its inputs' tables. The async `Join` takes each input's first row as its declara
 compares it with every other input's as it arrives. An input that sends no row over a bare
 row channel (`Join().async_execute(...)` called directly, outside a job) declares nothing
 there; in a job the node knows its inputs' types, and both orchestrators refuse. Carrying the declared types over row channels is ITL-1527.
+
+When calling an operator with raw row channels, pass `row_layout_hash(stream)`
+from `orcapod.core.base` for each input in `input_pipeline_hashes`. These digests
+retain the system-tag suffixes and input order used before ITL-1590. The public
+`stream.pipeline_hash()` scopes storage paths and includes repeated commutative
+inputs.
 
 Item fields that differ only in name or metadata between two inputs' declarations are not
 refused: both paths give the first input's type (in the join's canonical input order).

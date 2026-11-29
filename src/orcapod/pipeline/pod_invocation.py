@@ -1,32 +1,42 @@
 """PodInvocation — minimal recording primitives for pipeline invocations.
 
 These lightweight value objects capture a pod-plus-streams invocation at
-recording time.  Their ``content_hash()`` is structurally identical to the
-corresponding compiled node's ``content_hash()``, which means the same hash
-key can be used in both ``_invocation_lut`` and ``_persistent_node_map``.
+recording time. Their legacy content hash mirrors the compiled node's.
+The capture registry retains argument occurrences independently of that hash.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from weakref import ReferenceType
 
 from orcapod.contexts import resolve_context
 from orcapod.core.base import ContentIdentifiableBase, PipelineElementBase
 from orcapod.core.identity_chains import (
+    pipeline_argument_group,
+    structural_argument_symmetry,
     IdentityChainsMixin,
     require_builtin_operator_identity,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import MutableMapping
+
     from orcapod.protocols.core_protocols import (
         ArgumentGroup,
         FunctionPodProtocol,
         OperatorPodProtocol,
+        PodProtocol,
         SideEffectPodProtocol,
         StreamProtocol,
     )
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import ContentHash
+
+
+CaptureStreamKeys = tuple[
+    "StreamProtocol | ReferenceType[StreamProtocol]", "ContentHash", "ContentHash"
+]
 
 
 class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both hash bases use cooperative super().__init__.
@@ -93,7 +103,7 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
 
     def _identity_symmetry(self, inputs: tuple[StreamProtocol, ...]) -> ArgumentGroup:
         """Respect the recorded pod's argument symmetry."""
-        return self._pod.argument_symmetry(inputs)
+        return structural_argument_symmetry(self._pod, inputs)
 
     def pipeline_hash(
         self, hasher: SemanticHasherProtocol | None = None
@@ -114,8 +124,81 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         return (self._pod, self._pod.argument_symmetry(self._input_streams))
 
     def pipeline_identity_structure(self) -> Any:
-        """Return same as ``identity_structure()``."""
-        return self.identity_structure()
+        """Return the pod and its complete structural argument group."""
+        if isinstance(self, OperatorInvocation):
+            require_builtin_operator_identity(self._pod)
+        return (
+            self._pod,
+            pipeline_argument_group(self._pod, self._input_streams),
+        )
+
+    def capture_keys(
+        self, streams: MutableMapping[int, CaptureStreamKeys]
+    ) -> tuple[str, tuple[str, ...]]:
+        """Resolve multiplicity-aware registry keys while storage keeps its old hash."""
+
+        def invocation_key(
+            pod: PodProtocol,
+            inputs: tuple[StreamProtocol, ...],
+            legacy_key: ContentHash,
+            hasher: SemanticHasherProtocol,
+        ) -> ContentHash:
+            overrides: dict[int, ContentHash] = {}
+            for stream in inputs:
+                _, legacy, key = streams[id(stream)]
+                if key != legacy:
+                    overrides[id(stream)] = key
+            group = pipeline_argument_group(pod, inputs)
+            if not overrides and group == pod.argument_symmetry(inputs):
+                return legacy_key
+
+            def resolve(obj: Any) -> ContentHash:
+                key = overrides.get(id(obj))
+                return key if key is not None else obj.content_hash(hasher)
+
+            # The semantic hasher sorts SymmetricGroup members without deduplicating
+            # them. The legacy set encoding stays equivalent when none were lost.
+            return hasher.hash_object((pod, group), resolver=resolve)
+
+        # Walk uncached streams bottom-up. The memo is keyed by object identity:
+        # distinct streams can share a legacy digest but have different repeats.
+        pending: list[
+            tuple[StreamProtocol, tuple[PodProtocol, tuple[StreamProtocol, ...]] | None]
+        ] = [(stream, None) for stream in reversed(self.input_streams)]
+        while pending:
+            stream, expanded = pending.pop()
+            stream_id = id(stream)
+            if (previous := streams.get(stream_id)) is not None:
+                owner = previous[0]
+                if (owner() if isinstance(owner, ReferenceType) else owner) is stream:
+                    continue
+            if expanded is None:
+                pod = stream.producer
+                if pod is not None and (inputs := stream.upstreams):
+                    pending.append((stream, (pod, inputs)))
+                    pending.extend((upstream, None) for upstream in reversed(inputs))
+                    continue
+            legacy = stream.content_hash()
+            key = legacy
+            if expanded is not None:
+                pod, inputs = expanded
+                hasher = (
+                    stream.data_context.semantic_hasher
+                    if isinstance(stream, ContentIdentifiableBase)
+                    else self.data_context.semantic_hasher
+                )
+                key = invocation_key(pod, inputs, legacy, hasher)
+            streams[stream_id] = (stream, legacy, key)
+
+        key = invocation_key(
+            self.pod,
+            self.input_streams,
+            self.content_hash(),
+            self.data_context.semantic_hasher,
+        )
+        return key.to_string(), tuple(
+            streams[id(stream)][2].to_string() for stream in self.input_streams
+        )
 
 
 class FunctionInvocation(PodInvocation):

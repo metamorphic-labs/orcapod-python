@@ -707,6 +707,9 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         # Shared read-only structural state (recording + compiled)
         clone._name = self._name
         clone._invocation_lut = self._invocation_lut
+        clone._legacy_invocation_keys = self._legacy_invocation_keys
+        clone._capture_key_generation = self._capture_key_generation
+        clone._capture_stream_keys = {}
         clone._invocation_input_keys = self._invocation_input_keys
         clone._source_streams = self._source_streams
         clone._node_lut = self._node_lut

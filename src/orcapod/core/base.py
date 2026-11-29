@@ -6,17 +6,35 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import orcapod.contexts as contexts
 from orcapod.config import DEFAULT_CONFIG, OrcapodConfig
 from orcapod.types import ContentHash
+
+if TYPE_CHECKING:
+    from orcapod.protocols.hashing_protocols import PipelineElementProtocol
 
 logger = logging.getLogger(__name__)
 
 _live_content_hashes: ContextVar[
     dict[int, tuple[object, dict[str, ContentHash]]] | None
 ] = ContextVar("live_content_hashes", default=None)
+_row_layout_hash: ContextVar[bool] = ContextVar("row_layout_hash", default=False)
+
+
+def hashing_row_layout() -> bool:
+    """Whether the walk is computing the digest used for row layout."""
+    return _row_layout_hash.get()
+
+
+def row_layout_hash(stream: PipelineElementProtocol) -> ContentHash:
+    """Keep the existing structural digest for system-tag suffixes and ordering."""
+    token = _row_layout_hash.set(True)
+    try:
+        return stream.pipeline_hash()
+    finally:
+        _row_layout_hash.reset(token)
 
 
 @contextmanager
@@ -131,6 +149,18 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
     Two content-identifiable objects are considered equal if their `identity_structure` returns the same value.
     """
 
+    _content_hash_generation: ClassVar[object] = object()
+
+    @staticmethod
+    def content_hash_generation() -> object:
+        """Return the generation of state used in capture identities."""
+        return ContentIdentifiableBase._content_hash_generation
+
+    @staticmethod
+    def _invalidate_capture_keys() -> None:
+        """Invalidate recorded-stream key memos after a lineage or hash change."""
+        ContentIdentifiableBase._content_hash_generation = object()
+
     def __init__(
         self,
         data_context: str | contexts.DataContext | None = None,
@@ -237,6 +267,7 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         accessing ``_content_hash_cache`` directly.
         """
         self._content_hash_cache.clear()
+        self._invalidate_capture_keys()
         self._cached_int_hash = None
 
 
@@ -264,7 +295,7 @@ class PipelineElementBase(DataContextMixin, ABC):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._pipeline_hash_cache: dict[str, ContentHash] = {}
+        self._pipeline_hash_cache: dict[tuple[str, bool], ContentHash] = {}
 
     @abstractmethod
     def pipeline_identity_structure(self) -> Any:
@@ -294,7 +325,7 @@ class PipelineElementBase(DataContextMixin, ABC):
         """
         if hasher is None:
             hasher = self.data_context.semantic_hasher
-        cache_key = hasher.hasher_id
+        cache_key = (hasher.hasher_id, hashing_row_layout())
         if cache_key not in self._pipeline_hash_cache:
             from orcapod.protocols.hashing_protocols import PipelineElementProtocol
 

@@ -81,6 +81,7 @@ from orcapod.logical_types.directory_type import Directory
 from orcapod.logical_types.file_type import File
 from orcapod.protocols import hashing_protocols as hp
 from orcapod.types import ContentHash
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.utils.canonical_type_names import canonical_module_name
 
 logger = logging.getLogger(__name__)
@@ -354,16 +355,19 @@ class SemanticAwarePythonHasher:
                 ],
             }
 
-        if isinstance(obj, (set, frozenset)):
+        if isinstance(obj, (set, frozenset, SymmetricGroup)):
+            members = obj.members if isinstance(obj, SymmetricGroup) else obj
             expanded_items = [
-                self._expand_element(item, _visited, resolver=resolver) for item in obj
+                self._expand_element(item, _visited, resolver=resolver)
+                for item in members
             ]
             # Sort by each item's canonical JSON text: a total order that never
             # ties two distinct items ({1, "1"} sorts as [1, "1"]), so the order,
             # and the hash, never depend on set iteration order (PYTHONHASHSEED).
             # A frozenset is a type of its own (ITL-1154): tagged apart from set.
             return {
-                "__type__": "frozenset" if isinstance(obj, frozenset) else "set",
+                # Preserve the historical group encoding, including repeated items.
+                "__type__": "set" if isinstance(obj, set) else "frozenset",
                 "items": sorted(expanded_items, key=canonical_json),
             }
 
@@ -540,7 +544,7 @@ def canonical_json(obj: Any) -> str:
 
 def _is_structure(obj: Any) -> bool:
     """Return True if *obj* is a container type handled by _expand_structure."""
-    return isinstance(obj, (list, tuple, dict, set, frozenset, Mapping))
+    return isinstance(obj, (list, tuple, dict, set, frozenset, Mapping, SymmetricGroup))
 
 
 def _is_namedtuple(obj: Any) -> bool:

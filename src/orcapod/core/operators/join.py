@@ -9,6 +9,7 @@ from typing import Any, ClassVar, get_args
 import polars as pl
 import pyarrow as pa
 
+from orcapod.core.base import row_layout_hash
 from orcapod.types.explanation import plain_repr
 from orcapod.core.operators.meta_columns import (
     WithoutMetaWriter,
@@ -51,6 +52,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, DataType, Schema
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.utils import arrow_utils, schema_utils
 
 # The row-number columns of the frames Polars joins (``_inner_join``); a tag, so a
@@ -377,13 +379,17 @@ class Join(NonZeroInputOperator):
             raise InputValidationError(f"Input streams are not compatible: {e}") from e
 
     def order_input_streams(self, *streams: StreamProtocol) -> list[StreamProtocol]:
-        # Canonically order by pipeline_hash for deterministic operation.
-        # pipeline_hash is structure-only, so streams with the same schema+topology
-        # get the same ordering regardless of data content.
-        return sorted(streams, key=lambda s: s.pipeline_hash().to_hex())
+        # Keep the existing structural order for row layout, including ties.
+        return sorted(streams, key=lambda s: row_layout_hash(s).to_hex())
 
     def argument_symmetry(self, streams: Collection) -> ArgumentGroup:
         return frozenset(streams)
+
+    def structural_argument_symmetry(
+        self, streams: tuple[StreamProtocol, ...]
+    ) -> ArgumentGroup:
+        """Declare every interchangeable occurrence without comparing the streams."""
+        return SymmetricGroup(streams)
 
     def output_schema(
         self,
@@ -606,7 +612,7 @@ class Join(NonZeroInputOperator):
                 if col_name.startswith(constants.SYSTEM_TAG_PREFIX):
                     new_name = (
                         f"{col_name}{constants.BLOCK_SEPARATOR}"
-                        f"{stream.pipeline_hash().to_hex()}:{idx}"
+                        f"{row_layout_hash(stream).to_hex()}:{idx}"
                     )
                     system_tag_fields[new_name] = col_type
         nullable = arrow_utils.sorted_system_tag_nullability(
@@ -657,7 +663,7 @@ class Join(NonZeroInputOperator):
         table = _with_common_key(table)
         table = arrow_utils.append_to_system_tags(
             table,
-            f"{stream.pipeline_hash().to_hex()}:0",
+            f"{row_layout_hash(stream).to_hex()}:0",
         )
 
         for idx, next_stream in enumerate(ordered_streams[1:], start=1):
@@ -668,7 +674,7 @@ class Join(NonZeroInputOperator):
             )
             next_table = arrow_utils.append_to_system_tags(
                 next_table,
-                f"{next_stream.pipeline_hash().to_hex()}:{idx}",
+                f"{row_layout_hash(next_stream).to_hex()}:{idx}",
             )
             # trick to ensure that there will always be at least one shared key
             # this ensure that no overlap in keys lead to full caretesian product
@@ -770,7 +776,7 @@ class Join(NonZeroInputOperator):
     ) -> frozenset[str]:
         """Return the Join output columns whose row tags are built from values."""
         suffixes = self._compute_system_tag_suffixes(
-            [stream.pipeline_hash() for stream in streams]
+            [row_layout_hash(stream) for stream in streams]
         )
         return _system_tag_names_with_suffixes(
             names, repeated_system_tag_suffixes(suffixes)
