@@ -8,7 +8,7 @@ import pyarrow as pa
 
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.operators.base import UnaryOperator
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.errors import PolarsFilterWarning
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.types import ColumnConfig, Schema
@@ -128,7 +128,7 @@ class PolarsFilter(UnaryOperator):
             filtered_table, pa.schema(input_fields)
         )
 
-        return ArrowTableStream(
+        return stream_from_derived_table(
             filtered_table,
             tag_columns=stream.keys()[0],
             data_tags=stream_data_tags(stream),

@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from typing import Any, Iterable, cast
+from typing import TYPE_CHECKING, Any, Iterable, cast
 
 import polars as pl
 import pyarrow as pa
@@ -18,12 +18,23 @@ from orcapod.errors import MissingOptionalDependencyError
 from orcapod.logical_types.arrow_lifetime import KeptInstances
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.logical_types.identifier import LogicalTypeIdentifier
+from orcapod.logical_types.identifier import (
+    arrow_type_identifier,
+    container_element_identifier,
+    read_value_hash,
+    require_value_hash_handler,
+)
 from orcapod.logical_types.provisional import warn_provisional
 from orcapod.logical_types.protocols import (
     LogicalTypeProtocol,
     LogicalTypeFactoryProtocol,
 )
 from orcapod.utils.deferred_types import load_object, module_available, qualified_name
+
+if TYPE_CHECKING:
+    from orcapod.hashing.semantic_hashing.type_handler_registry import (
+        PythonTypeHandlerRegistry,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +329,7 @@ class LogicalTypeRegistry:
             self._deferred_by_python_name[entry["python_type"]] = entry
             self._deferred_by_arrow_name[entry["extension_name"]] = entry
         self._by_logical_name: dict[str, LogicalTypeProtocol] = {}
+        self._configured_value_handlers: PythonTypeHandlerRegistry | None = None
         self._by_arrow_name: dict[str, LogicalTypeProtocol] = {}
         self._by_python_type: dict[type, LogicalTypeProtocol] = {}
         self._category_factories: dict[str, LogicalTypeFactoryProtocol] = {}
@@ -330,6 +342,32 @@ class LogicalTypeRegistry:
                 category=entry.get("category"),
                 python_bases=entry.get("python_bases", []),
             )
+
+    def validate_configured_value_handlers(
+        self, handlers: PythonTypeHandlerRegistry
+    ) -> None:
+        """Check configured types now and configured deferred types on first load."""
+        for logical_type in self._by_arrow_name.values():
+            self._validate_value_handler(logical_type, handlers)
+        self._configured_value_handlers = handlers.snapshot()
+
+    @staticmethod
+    def _validate_value_handler(
+        logical_type: LogicalTypeProtocol, handlers: PythonTypeHandlerRegistry
+    ) -> None:
+        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+
+        if isinstance(logical_type, ListLogicalType):
+            return
+        identifier = arrow_type_identifier(logical_type.get_arrow_extension_type())
+        declaration = read_value_hash(identifier.metadata)
+        python_type = logical_type.python_type
+        handler = (
+            handlers.get_handler_for_type(python_type)
+            if isinstance(python_type, type)
+            else None
+        )
+        require_value_hash_handler(identifier, declaration, handler)
 
     def registered_extension_names(self) -> tuple[str, ...]:
         """The Arrow extension names of every logical type this registry holds, sorted.
@@ -371,8 +409,12 @@ class LogicalTypeRegistry:
                 ``python_type`` only for a logical type that binds it, see
                 ``binds_python_type`` on ``ListLogicalType``), or if the
                 Arrow extension name contains ``;`` (the separator between name
-                and metadata in the identifier text that is hashed).
+                and metadata in the identifier text that is hashed), or if a
+                logical type lacks a valid value hash declaration. Native containers
+                of logical elements must embed that declaration in the element identifier.
         """
+        from orcapod.logical_types.list_logical_type_factory import ListLogicalType
+
         arrow_ext = logical_type.get_arrow_extension_type()
         arrow_ext_name = arrow_ext.extension_name
         if ";" in arrow_ext_name:
@@ -380,6 +422,27 @@ class LogicalTypeRegistry:
                 f"Cannot register logical type with Arrow extension name "
                 f"{arrow_ext_name!r}: an extension name must not contain ';'."
             )
+        identifier = arrow_type_identifier(arrow_ext)
+        element_type = logical_type
+        try:
+            while isinstance(element_type, ListLogicalType):
+                inner_type = element_type.element_logical_type
+                if inner_type is None:
+                    # A set of plain Arrow elements has no logical declaration.
+                    break
+                inner = container_element_identifier(identifier)
+                if inner is None:
+                    raise ValueError(
+                        f"native container {identifier.name!r} has no embedded element identifier"
+                    )
+                identifier = inner
+                element_type = inner_type
+            else:
+                read_value_hash(identifier.metadata)
+        except ValueError as exc:
+            raise ValueError(
+                f"Cannot register logical type {arrow_ext_name!r}: {exc}"
+            ) from exc
         py_type = logical_type.python_type
         logical_name = logical_type.logical_type_name
         # A logical type whose Python type is shared by other logical types (a set
@@ -649,6 +712,10 @@ class LogicalTypeRegistry:
             logical_type = load_object(entry["logical_type"])(
                 **entry.get("_config", {})
             )
+            if self._configured_value_handlers is not None:
+                self._validate_value_handler(
+                    logical_type, self._configured_value_handlers
+                )
             self.register_logical_type(logical_type)
             self._deferred_by_python_name.pop(entry["python_type"], None)
             self._deferred_by_arrow_name.pop(entry["extension_name"], None)

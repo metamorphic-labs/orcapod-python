@@ -22,6 +22,7 @@ from __future__ import annotations
 from .identifier import (
     LogicalTypeIdentifier,
     LogicalTypeIdentifierError,
+    ValueHashMismatchError,
     arrow_type_identifier,
     logical_type_identifier,
     version_metadata,
@@ -65,6 +66,7 @@ __all__ = [
     # ITL-935
     "LogicalTypeIdentifier",
     "LogicalTypeIdentifierError",
+    "ValueHashMismatchError",
     "arrow_type_identifier",
     "logical_type_identifier",
     "version_metadata",

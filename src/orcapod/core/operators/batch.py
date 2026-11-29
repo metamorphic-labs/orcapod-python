@@ -22,7 +22,7 @@ from orcapod.core.operators.static_output_pod import (
     finish_operator,
 )
 from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash
@@ -202,7 +202,7 @@ class Batch(UnaryOperator):
         )
 
         # A data-tag stays a data-tag: the same list in both roles.
-        return ArrowTableStream(
+        return stream_from_derived_table(
             batched_table,
             tag_columns=tag_columns,
             data_context=stream.data_context,
@@ -282,7 +282,9 @@ class Batch(UnaryOperator):
                 # Must collect all rows — barrier fallback
                 rows = await inputs[0].collect()
                 if rows:
-                    stream = self._materialize_input_stream(rows, pipeline_hash)
+                    stream = self._materialize_input_stream(
+                        rows, pipeline_hash, inputs[0]
+                    )
                     result = self.unary_static_process(stream)
                     for tag, data in result.iter_data():
                         await output.send((tag, data))
@@ -292,7 +294,9 @@ class Batch(UnaryOperator):
             async for tag, data in inputs[0]:
                 batch.append((tag, data))
                 if len(batch) >= self.batch_size:
-                    stream = self._materialize_input_stream(batch, pipeline_hash)
+                    stream = self._materialize_input_stream(
+                        batch, pipeline_hash, inputs[0]
+                    )
                     result = self.unary_static_process(stream)
                     for out_tag, out_data in result.iter_data():
                         await output.send((out_tag, out_data))
@@ -300,7 +304,7 @@ class Batch(UnaryOperator):
 
             # Flush partial batch
             if batch and not self.drop_partial_batch:
-                stream = self._materialize_input_stream(batch, pipeline_hash)
+                stream = self._materialize_input_stream(batch, pipeline_hash, inputs[0])
                 result = self.unary_static_process(stream)
                 for out_tag, out_data in result.iter_data():
                     await output.send((out_tag, out_data))

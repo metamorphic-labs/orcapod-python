@@ -26,9 +26,17 @@ from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
 from orcapod.core.base import TraceableBase
 from orcapod.core.datagrams import Data, Tag
+from orcapod.core.identity_chains import (
+    IdentityChainsMixin,
+    reading_identity_chains,
+    track_binding_dependency,
+)
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
-from orcapod.core.sources.base import table_is_rows
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.sources.base import RootSource, table_is_rows
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     CompleteStreamFeed,
@@ -74,6 +82,10 @@ if TYPE_CHECKING:
         RecordBatchInput,
     )
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+    from orcapod.protocols.hashing_protocols import (
+        IdentityWalkProtocol,
+        SemanticHasherProtocol,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -511,7 +523,7 @@ def _closed_feed(node: SourceNodeBase) -> CompleteStreamFeed:
     return feed
 
 
-class SourceNodeBase(TraceableBase, ABC):
+class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
     """Abstract base for SourceNode and SourceJobNode.
 
     Provides schema-based identity (content_hash, pipeline_hash) and
@@ -745,6 +757,27 @@ class SourceNodeBase(TraceableBase, ABC):
                 role: list(names) for role, names in texts["nullable"].items()
             },
         }
+
+    @property
+    def _identity_hasher(self) -> SemanticHasherProtocol:
+        """Use the slot's structural hasher for the walk."""
+        return self.data_context.semantic_hasher
+
+    def _identity_leaf(
+        self, walk: IdentityWalkProtocol
+    ) -> tuple[str, ContentHash | None]:
+        """Use the declared slot name and follow the binding to a concrete source."""
+        if not walk.include_sources:
+            return self.name, None
+        bound = self._bound_stream()
+        if bound is None:
+            return self.name, None
+        if isinstance(bound, RootSource):
+            return self.name, walk.binding_hash(bound)
+        chains = walk.visit(bound)
+        if chains.sources is None or isinstance(bound, SourceNodeBase):
+            return self.name, chains.leaf_source
+        return self.name, walk.binding_hash(bound)
 
     def _bound_stream(self) -> "StreamProtocol | None":
         """The concrete stream bound to this slot; a declaration has none."""
@@ -1472,6 +1505,21 @@ class SourceNodeBase(TraceableBase, ABC):
         return pa.Table.from_batches([], schema=pa.schema(fields))
 
 
+def slot_name_for(stream: StreamProtocol, content: ContentHash | None = None) -> str:
+    """Return the current implicit slot name of a stream.
+
+    Root sources use their source name. Other streams use their label and content
+    digest, as when captured on their own.
+    """
+    from orcapod.core.sources.base import RootSource
+
+    if isinstance(stream, RootSource):
+        return stream.source_name
+    if content is None:
+        content = stream.content_hash()
+    return f"{stream.label}:{content.to_hex()}"
+
+
 class SourceNode(SourceNodeBase):
     """Schema-only input-slot declaration for ``Pipeline`` recording.
 
@@ -1546,17 +1594,7 @@ class SourceNode(SourceNodeBase):
         if isinstance(stream, SourceNode):
             return stream
         tag_schema, data_schema = stream.output_schema()
-        if name is not None:
-            slot_name = name
-        else:
-            # Local import avoids a module-level circular dependency between
-            # core.nodes and core.sources.
-            from orcapod.core.sources.base import RootSource
-
-            if isinstance(stream, RootSource):
-                slot_name = stream.source_name
-            else:
-                slot_name = f"{stream.label}:{stream.content_hash().to_hex()}"
+        slot_name = name if name is not None else slot_name_for(stream)
         if not isinstance(stream, SourceNodeBase):
             _require_stream_arrow_types(stream, slot_name)
         node = cls(
@@ -1782,10 +1820,12 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         self, value: StreamProtocol | None, form: _DeclaredForm | None
     ) -> None:
         """Install a validated binding and invalidate its cached hashes."""
-        self._bound_source = value
-        self._declared_form = form
-        self._invalidate_content_hash_cache()
-        self._invalidate_pipeline_hash_cache()
+        with self._identity_lock:
+            self._invalidate_identity_chains()
+            self._bound_source = value
+            self._declared_form = form
+            self._invalidate_content_hash_cache()
+            self._invalidate_pipeline_hash_cache()
 
     @property
     def last_modified(self) -> datetime | None:
@@ -1898,7 +1938,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         *table* must hold the system-tag, source-info and context columns, so the
         stream selects, sorts and hashes the declared rows as any stream does.
         """
-        return ArrowTableStream(
+        return stream_from_derived_table(
             form.apply(table),
             tag_columns=tuple(self._tag_schema.keys()),
             data_context=source.data_context,  # pyright: ignore[reportAttributeAccessIssue]  # StreamProtocol omits data_context, which every concrete stream provides (ITL-844)
@@ -1907,6 +1947,49 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     # ------------------------------------------------------------------
     # Identity — delegate to bound source when set
     # ------------------------------------------------------------------
+
+    def _identity_leaf(
+        self, walk: IdentityWalkProtocol
+    ) -> tuple[str, ContentHash | None]:
+        """Read the slot's polling digest when it matches the binding's hasher."""
+        bound = self._bound_source
+        if (
+            type(self) is SourceJobNode
+            and walk.include_sources
+            and isinstance(bound, RootSource)
+        ):
+            cached = self._memoized_polling_content_hash(
+                bound, bound.data_context.semantic_hasher
+            )
+            if cached is not None:
+                return self.name, cached
+        return super()._identity_leaf(walk)
+
+    def _memoized_polling_content_hash(
+        self, bound: RootSource, hasher: SemanticHasherProtocol
+    ) -> ContentHash | None:
+        """Look in the slot's memo and its transparent polling delegates."""
+        from orcapod.core.sources.cached_source import memoized_polling_content_hash
+
+        return memoized_polling_content_hash(
+            bound, hasher, self._content_hash_cache.get(hasher.hasher_id)
+        )
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Reuse the polling preimage digest when resolving a live chain."""
+        bound = self._bound_source
+        if (
+            type(self) is SourceJobNode
+            and reading_identity_chains()
+            and isinstance(bound, RootSource)
+        ):
+            if hasher is None:
+                hasher = self.data_context.semantic_hasher
+            cached = self._memoized_polling_content_hash(bound, hasher)
+            if cached is not None:
+                track_binding_dependency(self)
+                return cached
+        return super().content_hash(hasher)
 
     def identity_structure(self) -> Any:
         """Delegate to ``bound_source.identity_structure()`` when bound.
@@ -1919,6 +2002,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             Bound source's identity structure when bound; schema-based
             identity (inherited from SourceNodeBase) when unbound.
         """
+        track_binding_dependency(self)
         source = self._bound_stream()
         if source is not None:
             return source.identity_structure()
@@ -2272,17 +2356,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 #   2. stream.source_name for RootSource (its id without the kind part)
                 #   3. label + short hash prefix for any other concrete stream type
                 tag_schema, data_schema = stream.output_schema()
-                if name is not None:
-                    slot_name = name
-                else:
-                    # Local import avoids a module-level circular dependency between
-                    # core.nodes and core.sources.
-                    from orcapod.core.sources.base import RootSource
-
-                    if isinstance(stream, RootSource):
-                        slot_name = stream.source_name
-                    else:
-                        slot_name = f"{stream.label}:{stream.content_hash().to_hex()}"
+                slot_name = name if name is not None else slot_name_for(stream)
                 _require_stream_arrow_types(stream, slot_name)
                 return cls(
                     name=slot_name,

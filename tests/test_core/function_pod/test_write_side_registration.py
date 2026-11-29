@@ -54,7 +54,9 @@ def _make_logical_type(py_type: type) -> LogicalTypeProtocol:
     arrow_name = (
         f"{py_type.__module__}.{py_type.__qualname__}.{_uuid_module.uuid4().hex[:6]}"
     )
-    ArrowExt = make_arrow_extension_type(arrow_name, pa.large_string())
+    ArrowExt = make_arrow_extension_type(
+        arrow_name, pa.large_string(), b'{"value_hash":"stored"}'
+    )
     PolarsExt = make_polars_extension_type(arrow_name, pa.large_string())
 
     class _LT:

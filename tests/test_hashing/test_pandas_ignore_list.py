@@ -191,7 +191,7 @@ class TestIdentifier:
         assert arrow_type.extension_name == FRAME_NAME
         assert (
             arrow_type.__arrow_ext_serialize__()
-            == b'{"ignore":["attrs","column_order"],"version":1}'
+            == b'{"ignore":["attrs","column_order"],"value_hash":"pandas_dataframe_v1","version":1}'
         )
 
     def test_two_lists_are_two_arrow_types(self) -> None:
@@ -199,7 +199,10 @@ class TestIdentifier:
         strict = LogicalPandasSeries().get_arrow_extension_type()
         loose = LogicalPandasSeries(ignore=["series_name"]).get_arrow_extension_type()
         assert strict != loose
-        assert strict.__arrow_ext_serialize__() == b'{"ignore":[],"version":1}'
+        assert (
+            strict.__arrow_ext_serialize__()
+            == b'{"ignore":[],"value_hash":"pandas_series_v1","version":1}'
+        )
 
     def test_storage_is_the_same_under_every_list(self) -> None:
         """The stored bytes do not depend on the ignore list."""
@@ -242,7 +245,7 @@ class TestDataContext:
         assert isinstance(column_type, pa.ExtensionType)
         assert (
             column_type.__arrow_ext_serialize__()
-            == b'{"ignore":["column_order"],"version":1}'
+            == b'{"ignore":["column_order"],"value_hash":"pandas_dataframe_v1","version":1}'
         )
         # A row holding the frame: equal under the configured list ...
         assert context.arrow_hasher.hash_table(

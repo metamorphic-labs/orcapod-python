@@ -35,11 +35,11 @@ def _null_column(python_type: Any, rows: int) -> pa.Table:
 
 
 def test_identifier_is_the_extension_name_and_the_ignore_list() -> None:
-    """The identifier is ``orcapod.torch.tensor`` plus ``{"ignore":[],"version":1}``."""
+    """The identifier is ``orcapod.torch.tensor`` plus ``{"ignore":[],"value_hash":"torch_tensor_v1","version":1}``."""
     logical_type = get_default_context().type_converter.get_logical_type(torch.Tensor)
     assert logical_type is not None
     identifier = logical_type_identifier(logical_type)
-    metadata = b'{"ignore":[],"version":1}'
+    metadata = b'{"ignore":[],"value_hash":"torch_tensor_v1","version":1}'
     assert identifier.name == "orcapod.torch.tensor"
     assert identifier.metadata == metadata
     assert tuple(logical_type.readable_extension_metadata()) == (metadata,)

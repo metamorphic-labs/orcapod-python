@@ -127,6 +127,15 @@ class PythonTypeHandlerRegistry:
                 return True
             return False
 
+    def snapshot(self) -> PythonTypeHandlerRegistry:
+        """Copy the current registrations without loading deferred handlers."""
+        result = PythonTypeHandlerRegistry()
+        with self._lock:
+            result._handlers = self._handlers.copy()
+            result._deferred = self._deferred.copy()
+            result._provisional = self._provisional
+        return result
+
     def declare_provisional(self, extension_names: Iterable[str]) -> None:
         """Declare the types whose value hash is provisional (ITL-1068).
 

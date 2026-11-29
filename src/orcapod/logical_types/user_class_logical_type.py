@@ -2,7 +2,8 @@
 
 A user class's logical type name and Arrow extension name are its *identity string*
 (``user_class_identity.identity_string``), and its Arrow extension metadata carries the
-full identity record. Together they are the class's logical type identifier.
+full identity record and the top-level ``value_hash`` declaration ``stored``. Together
+the extension name and metadata are the class's logical type identifier.
 
 Exact classes (ordinary dataclasses, pydantic models; ITL-972) are bound to the class
 object: a value is written only if its class is that object, and stored values are read
@@ -114,10 +115,10 @@ class UserClassLogicalType(BaseLogicalType):
         self._logical_name = logical_name
         self._python_type = python_type
         self._storage_type = storage_type
-        self._field_annotations = field_annotations
+        self._field_annotations = tuple(field_annotations)
         self._identity_record = identity_record
 
-        metadata: dict[str, Any] = {"category": self.category}
+        metadata: dict[str, Any] = {"category": self.category, "value_hash": "stored"}
         if identity_record is not None:
             metadata["identity"] = identity_record
         metadata_json = uci.canonical_json(metadata)
@@ -148,6 +149,11 @@ class UserClassLogicalType(BaseLogicalType):
     def storage_type(self) -> pa.StructType:
         """The Arrow struct type of the stored fields."""
         return self._storage_type
+
+    @property
+    def field_annotations(self) -> tuple[tuple[str, Any], ...]:
+        """The declared types used to decode this class's stored fields."""
+        return self._field_annotations
 
     def get_arrow_extension_type(self) -> pa.ExtensionType:
         """Return the cached Arrow extension type (name = identity string)."""

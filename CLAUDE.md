@@ -376,6 +376,9 @@ What runs where (developer, November 16, 2026; ITL-1181):
 A logical type's identifier is its Arrow extension name plus its Arrow extension metadata
 (developer, November 11, 2026, ITL-935/ITL-938); see `docs/concepts/logical-type-identifiers.md`.
 
+- Each non-container logical type declares value_hash in its extension metadata. Use
+  the algorithm's label constant or stored for a type hashed as stored. Native
+  containers embed the innermost element's declaration and carry no key of their own.
 - The identifier is declared in one place, the extension type returned by
   `get_arrow_extension_type()`, and read through `logical_types/identifier.py`
   (`logical_type_identifier`, `LogicalTypeIdentifier.text`). Never put a logical type's bare
@@ -385,8 +388,8 @@ A logical type's identifier is its Arrow extension name plus its Arrow extension
   not enter the value's preimage; the full identifier (name plus metadata) still enters every
   type, schema and cell hash.
 - Change a type's identifier when, and only when, an existing value would be stored or hashed
-  differently. It is not a package version. Built-in types use `version_metadata(N)`
-  (`{"version":N}`); a new built-in type must write one, never empty metadata.
+  differently. It is not a package version. Built-in types use `version_metadata(N, value_hash)`
+  (`{"value_hash":"stored","version":N}`); a new built-in type must write one, never empty metadata.
 - A changed identifier is a schema change: it moves stored paths and golden values of that
   type. Treat it like any other hash change (developer approval, migration assessment). There
   is no exemption for a logical type's own change (developer, November 15, 2026, ITL-946): if
@@ -424,6 +427,8 @@ A logical type's identifier is its Arrow extension name plus its Arrow extension
 Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
 `docs/reference/hashing.md` section 8.
 
+- The type passes its algorithm's label constant to ignore_metadata, which writes
+  value_hash beside ignore and version.
 - Storage and hashing are decided separately. A value of a library type (`numpy.ndarray`,
   later tensors and data frames) is stored with the library's own serialization and reads
   back as given. Its hash is defined by Orcapod on the content: never hash the stored bytes.
@@ -436,7 +441,7 @@ Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
   a data context ignores are declared once, in `hash_ignore` of
   `contexts/logical_types.json`, and referred to as `hash_ignore:<extension name>` by the
   logical type entry and the value handler entry.
-- The list is in the extension metadata, `{"ignore":[...],"version":N}` (sorted names,
+- The list is in the extension metadata, `{"ignore":[...],"value_hash":"<label>","version":N}` (sorted names,
   sorted keys, `ignore` always present), written only by `ignore_list.ignore_metadata`. Two
   lists are two logical types. Never put the list into a hash preimage: an ignored property's
   field is always written, with its canonical value.
@@ -464,6 +469,8 @@ Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
 A class a user defines is one of two kinds (developer, November 12, 2026, ITL-972; see
 `docs/concepts/your-own-data-types.md`).
 
+- The user class metadata writer declares value_hash as stored at the top level,
+  beside category and the identity record.
 - An ordinary `@dataclass` or a pydantic model is an **exact** class: named by module path
   and qualified name, and one type only with itself. Never make two different exact classes
   equivalent (no declared names, no equivalence by description). Python subclassing still
@@ -483,7 +490,7 @@ A class a user defines is one of two kinds (developer, November 12, 2026, ITL-97
   only the declared class fields enter storage. Unrelated look-alike classes are refused.
 - The identity record (`logical_types/user_class_identity.py`) is `{kind, name, fields}`
   with JSON type tokens. The Arrow extension name is `name@<SHA-256 of the record>` and the
-  record is the extension metadata; together they are the logical type identifier. A nested
+  record is part of the extension metadata; together they are the logical type identifier. A nested
   class embeds its whole record and a logical-type field the whole identifier text, so a
   structural class can be rebuilt from metadata alone. A change to the record or token
   format moves every user-class identifier: treat it as a hash change.
@@ -508,9 +515,9 @@ as a bare `pa.Table` (which the semantic hasher hashes as a value).
 
 ## Golden hash values
 
-Hash values must stay identical across releases (developer, November 10, 2026). Not covered:
-a provisional operator's identity and every hash downstream of it (ITL-1266, below). Every hash
-Orcapod stores or embeds in a name is pinned in the golden folder of the current data context,
+Frozen hash values must stay identical across releases (developer, November 10, 2026).
+Provisional features and their downstream hashes are outside the freeze as described below.
+Orcapod pins the hashes it stores or embeds in names in the golden folder of the current data context,
 `tests/test_hashing/golden/data/<folder>/<group>-NN.json`, and checked by
 `tests/test_hashing/golden/test_golden_hashes.py`. The mechanism is
 `docs/reference/golden-hashes.md` (developer, November 15, 2026, ITL-946).
@@ -535,6 +542,8 @@ Orcapod stores or embeds in a name is pinned in the golden folder of the current
   candidate is not guaranteed valid under the final release. A version withdrawn in any
   data context is never released again.
 - Provisional operators are outside the freeze (developer, November 18, 2026, ITL-1266):
+  a provisional operator's behaviour and arguments may change in a later version, not only
+  its identity and hashes.
   `orcapod.operators.PROVISIONAL_OPERATORS` (`core/operators/provisional.py`) is the one
   list (name to the issue deciding its identity), and each listed class sets
   `PROVISIONAL = True` (a test checks they agree, and that every exported operator is either
@@ -561,6 +570,16 @@ Orcapod stores or embeds in a name is pinned in the golden folder of the current
   The refusal sees a direct use only: a user class with a field of such a type embeds its
   identifier in an identity built once and cached, so golden items are split by
   `cases.provisional_types_of` (checked against every fixture class's identity record).
+- `SideEffectPod` and its decorators (`@side_effect_pod`, `@sink_pod`, `@tap_pod`) are
+  provisional as a whole in 0.4.0 (developer, November 28, 2026, ITL-555). The pod's
+  identity, firing rule, `tdb` log layout and all hashes downstream are outside the freeze.
+  `core/provisional_pods.py` lists provisional pod kinds by issue. Building the pod or restoring
+  its node from a saved job or blueprint uses the shared `warn_provisional_use` helper.
+  Golden cases that do either declare `provisional=("SideEffectPod",)`.
+  A function pod configured with a context argument is also provisional in 0.4.0 (ITL-947):
+  its identity, firing rule, stored tables, and downstream hashes are outside the freeze.
+  Golden cases declare `provisional=("FunctionPod with a context argument",)`.
+  Ordinary function pods retain their 0.4.0 freeze.
 - Provisional sources are outside the freeze too (developer, November 21, 2026, ITL-1314:
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`
@@ -617,6 +636,9 @@ stated with examples in `docs/reference/hashing.md`, "The hash label rule"): **a
 carries its label, except where it is written into a name, whose grammar fixes which
 algorithm produced it.**
 
+- A logical type imports the label constant from beside the algorithm and writes it
+  as value_hash in its extension metadata. A renamed label moves every hash the type's
+  identifier feeds.
 - A label names the algorithm that produced a digest (the whole procedure: canonical form,
   preparation, encoding, digest function) and nothing else. Format `<algorithm>_v<N>`,
   integer `N`: `semantic_v1`, `arrow_v1`, `arrow_ordered_v1`, `directory_v1`, `ndarray_v1`,
@@ -654,9 +676,13 @@ algorithm produced it.**
   identity needs a dedicated algorithm: external content (`File`, `Directory`) or a library
   value's canonical form (arrays, tensors, pandas, Polars, Arrow tables, Polars
   expressions). `frozenset` is its own type (`{"__type__": "frozenset", ...}`), never `set`.
-- Column value handlers: a logical type's column is hashed through a value handler only when
-  its stored form is not its identity. A handler that hashes bare values only declares
-  `COLUMN_VALUE_HANDLER = False` (`UUIDHandler`: a UUID column is hashed as stored).
+- Column value handlers: the column identifier's `value_hash` selects the algorithm.
+  `stored` hashes the stored representation, and native containers follow their innermost
+  element. A column handler exposes `HASH_LABEL` and returns a `ContentHash` with that label.
+  Configured handlers are checked when the context or deferred type loads, and runtime
+  registrations are checked when the column is hashed. A missing or mismatched handler,
+  a column handler registered for a `stored` type, or a labelled column in Arrow storage
+  form raises `ValueHashMismatchError`. The bare UUID handler has no column hash label.
 - Grammar restrictions the encodings rest on: no label contains `:`; the registry refuses `;`
   in an extension name; extension metadata enters the identifier text as hex
   (`tests/test_hashing/test_hash_grammar.py`).
@@ -922,6 +948,8 @@ tokens, ITL-1425), and with the sorted mapping the source id is the source's ide
 origin enters only through the schema). The
 config type key stays `derived`. `DerivedSource` without `tags_as_data` (a job node's stored records)
 keeps its old identity; do not change it (ITL-956).
+The `tags_as_data` argument is provisional and may be removed (ITL-1020), so when in
+doubt start with a data-tag, or start with data and promote it to a data-tag if needed.
 
 ### Two identity chains
 
@@ -1009,6 +1037,10 @@ current data context are the current entries.
 | Side-effect log | `tdb_v2` | `TRACKING_DB_SCHEMA_VERSION` |
 | Operator cache | `odb_v3` | `OPERATOR_DB_SCHEMA_VERSION` |
 | Cached source | `sdb_v2` | `SOURCE_DB_SCHEMA_VERSION` |
+
+The `tdb` layout and the `SideEffectPod` identity are outside the 0.4.0 freeze while the
+pod is provisional. The stored tables for a function pod that takes the invocation context
+are also provisional and will be designed alongside the side-effect log (ITL-947).
 
 - Every layout marker started at `v1` for the first release, 0.4.0 (developer, November 18,
   2026, ITL-1259; 0.3.0 was withdrawn). The pipeline, side-effect log and operator cache

@@ -40,6 +40,7 @@ from orcapod.logical_types.identifier import (
     LogicalTypeIdentifier,
     logical_type_identifier,
 )
+from orcapod.logical_types.list_logical_type_factory import ListLogicalType
 from orcapod.pipeline import PipelineJob
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.logical_types.protocols import LogicalTypeProtocol
@@ -50,7 +51,9 @@ from orcapod.logical_types.registry import (
 )
 from orcapod.types import Schema
 
-VERSION_1 = b'{"version":1}'
+VERSION_1 = b'{"value_hash":"stored","version":1}'
+THING_V1 = b'{"v":1,"value_hash":"stored"}'
+THING_V2 = b'{"v":2,"value_hash":"stored"}'
 
 # The built-in types that wrote empty extension metadata before identifiers existed.
 BUILTINS_WITH_EMPTY_LEGACY: list[tuple[Any, str]] = [
@@ -62,8 +65,14 @@ BUILTINS_WITH_EMPTY_LEGACY: list[tuple[Any, str]] = [
 ]
 ALL_BUILTINS = [*BUILTINS_WITH_EMPTY_LEGACY, (np.ndarray, "orcapod.numpy.ndarray")]
 
-# A library value type writes its ignore list beside the version (ITL-981).
-BUILTIN_METADATA = {"orcapod.numpy.ndarray": b'{"ignore":[],"version":1}'}
+# Types whose metadata differs from the default stored form.
+BUILTIN_METADATA = {
+    "orcapod.numpy.ndarray": b'{"ignore":[],"value_hash":"ndarray_v1","version":1}',
+    "orcapod.directory": b'{"value_hash":"directory_v1","version":1}',
+    "orcapod.file": b'{"value_hash":"sha256","version":1}',
+    "orcapod.pandas.dataframe": b'{"ignore":[],"value_hash":"pandas_dataframe_v1","version":1}',
+    "orcapod.pandas.series": b'{"ignore":[],"value_hash":"pandas_series_v1","version":1}',
+}
 
 # Library value types whose identifier carries an ignore list (ITL-981). pandas values
 # were stored under ``pandas.dataframe`` / ``pandas.series`` before v0.3; the current
@@ -72,7 +81,6 @@ BUILTINS_WITH_IGNORE_LIST: list[tuple[Any, str]] = [
     (pd.DataFrame, "orcapod.pandas.dataframe"),
     (pd.Series, "orcapod.pandas.series"),
 ]
-VERSION_1_NOTHING_IGNORED = b'{"ignore":[],"version":1}'
 
 
 def _converter(context: DataContext | None = None) -> UniversalTypeConverter:
@@ -100,20 +108,23 @@ class Thing:
 
 
 def _thing_logical_type(
-    metadata: bytes, also_reads: tuple[bytes, ...] = ()
+    metadata: bytes,
+    also_reads: tuple[bytes, ...] = (),
+    *,
+    name: str = "thirdparty.thing",
 ) -> LogicalTypeProtocol:
-    """Build a third-party logical type ``thirdparty.thing`` with the given metadata."""
+    """Build a third-party logical type with the given name and metadata."""
     arrow_cls: Any = make_arrow_extension_type(
-        "thirdparty.thing", pa.large_string(), metadata, also_reads=also_reads
+        name, pa.large_string(), metadata, also_reads=also_reads
     )
     polars_cls: Any = make_polars_extension_type(
-        "thirdparty.thing", pa.large_string(), metadata.decode() or None
+        name, pa.large_string(), metadata.decode() or None
     )
 
     class LogicalThing(BaseLogicalType):
         """Logical type for ``Thing`` built from the enclosing function's arguments."""
 
-        logical_type_name = "thirdparty.thing"
+        logical_type_name = name
         python_type = Thing
         _arrow: pa.ExtensionType = arrow_cls()
         _polars: pl.BaseExtension = polars_cls()
@@ -158,6 +169,73 @@ def _stored_column(
     )
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        b"",
+        b"opaque",
+        b"[]",
+        b'{"version":1}',
+        b'{"value_hash":null}',
+        b'{"value_hash":"algorithm"}',
+        b'{"value_hash":"algorithm_v0"}',
+        b'{"value_hash":"algorithm:v1"}',
+    ],
+)
+def test_registration_rejects_invalid_value_hash_metadata(metadata: bytes) -> None:
+    """The registry rejects bad declarations before binding the type."""
+    registry = LogicalTypeRegistry()
+    logical_type = _thing_logical_type(metadata)
+    with pytest.raises(ValueError, match=r"thirdparty\.thing.*value_hash"):
+        registry.register_logical_type(logical_type)
+    assert registry.get_by_python_type(Thing) is None
+
+
+@pytest.mark.parametrize(
+    "metadata", [b"", b'{"version":1}', b'{"value_hash":"algorithm"}']
+)
+@pytest.mark.parametrize(
+    "wrappers",
+    [(False,), (True,), (False, False), (True, False)],
+    ids=["list", "set", "nested-list", "list-of-sets"],
+)
+def test_native_container_registration_rejects_invalid_element_declaration(
+    metadata: bytes, wrappers: tuple[bool, ...]
+) -> None:
+    """A native container must carry a valid declaration from its logical element."""
+    registry = LogicalTypeRegistry()
+    element_name = "thirdparty.container_registration_element"
+    logical_type = _thing_logical_type(metadata, name=element_name)
+    for is_set in wrappers:
+        logical_type = ListLogicalType(logical_type, is_set=is_set)
+
+    with pytest.raises(
+        ValueError, match=r"thirdparty\.container_registration_element.*value_hash"
+    ):
+        registry.register_logical_type(logical_type)
+    assert registry.registered_extension_names() == ()
+    assert registry.get_by_python_type(logical_type.python_type) is None
+    with pytest.raises(pa.ArrowKeyError):
+        pa.unregister_extension_type(logical_type.logical_type_name)
+
+
+def test_registration_accepts_a_versioned_value_hash_label() -> None:
+    """Registration only checks the declaration's grammar."""
+    registry = LogicalTypeRegistry()
+    logical_type = _thing_logical_type(b'{"value_hash":"third_party_v12"}')
+    registry.register_logical_type(logical_type)
+    assert registry.get_by_python_type(Thing) is logical_type
+
+
+def test_current_path_type_refuses_old_versioned_metadata() -> None:
+    """The formerly written versioned bytes are outside the legacy read allowance."""
+    table = _stored_column(
+        b"orcapod.path", b'{"version":1}', pa.array(["/data/a.txt"], pa.large_string())
+    )
+    with pytest.raises(LogicalTypeIdentifierError):
+        _converter().load_logical_types(table)
+
+
 # --- every built-in type writes an identifier --------------------------------
 
 
@@ -190,11 +268,11 @@ def test_builtin_type_with_ignore_list_writes_version_1_and_its_list(
     """A library value type writes its version and its (default: empty) ignore list."""
     arrow_type = _extension_type(python_type)
     assert arrow_type.extension_name == name
-    assert arrow_type.__arrow_ext_serialize__() == VERSION_1_NOTHING_IGNORED
+    assert arrow_type.__arrow_ext_serialize__() == BUILTIN_METADATA[name]
     logical_type = _converter().get_logical_type(python_type)
     assert logical_type is not None
     assert logical_type_identifier(logical_type) == LogicalTypeIdentifier(
-        name, VERSION_1_NOTHING_IGNORED
+        name, BUILTIN_METADATA[name]
     )
 
 
@@ -276,8 +354,8 @@ def test_metadata_alone_changes_the_schema_hash() -> None:
     """Two contexts differing only in a type's metadata hash the type and its schema
     differently.
     """
-    v1 = _fresh_context(_thing_logical_type(b'{"version":1}'))
-    v2 = _fresh_context(_thing_logical_type(b'{"version":2}'))
+    v1 = _fresh_context(_thing_logical_type(b'{"value_hash":"stored","version":1}'))
+    v2 = _fresh_context(_thing_logical_type(b'{"value_hash":"stored","version":2}'))
     schema = Schema({"c": Thing})
     assert v1.semantic_hasher.hash_object(schema) != v2.semantic_hasher.hash_object(
         schema
@@ -291,8 +369,8 @@ def test_metadata_alone_changes_a_generic_alias_hash() -> None:
     """A schema with ``list[Thing]`` hashes differently when only the metadata of
     ``Thing`` differs.
     """
-    v1 = _fresh_context(_thing_logical_type(b'{"version":1}'))
-    v2 = _fresh_context(_thing_logical_type(b'{"version":2}'))
+    v1 = _fresh_context(_thing_logical_type(b'{"value_hash":"stored","version":1}'))
+    v2 = _fresh_context(_thing_logical_type(b'{"value_hash":"stored","version":2}'))
     schema = Schema({"c": list[Thing]})
     assert v1.semantic_hasher.hash_object(schema) != v2.semantic_hasher.hash_object(
         schema
@@ -303,8 +381,8 @@ def test_metadata_alone_changes_a_function_signature_hash() -> None:
     """A function annotated with ``Thing`` hashes differently when only the type's
     metadata differs.
     """
-    v1 = _fresh_context(_thing_logical_type(b'{"version":1}'))
-    v2 = _fresh_context(_thing_logical_type(b'{"version":2}'))
+    v1 = _fresh_context(_thing_logical_type(b'{"value_hash":"stored","version":1}'))
+    v2 = _fresh_context(_thing_logical_type(b'{"value_hash":"stored","version":2}'))
 
     def takes_thing(thing: Thing) -> int:
         """Return the length of the text of ``thing``."""
@@ -320,7 +398,9 @@ def test_hashes_without_logical_types_do_not_depend_on_registered_types() -> Non
     registered.
     """
     plain = get_default_context()
-    extended = _fresh_context(_thing_logical_type(b'{"version":2}'))
+    extended = _fresh_context(
+        _thing_logical_type(b'{"value_hash":"stored","version":2}')
+    )
     schema = Schema({"a": int, "b": str, "c": list[float]})
 
     def plain_function(a: int, b: str = "x") -> float:
@@ -349,7 +429,7 @@ def test_metadata_alone_changes_the_row_hash(with_value_hasher: bool) -> None:
     differs.
     """
     hashes = []
-    for metadata in (b'{"version":1}', b'{"version":2}'):
+    for metadata in (VERSION_1, b'{"value_hash":"stored","version":2}'):
         logical_type = _thing_logical_type(metadata)
         context = _fresh_context(logical_type)
         if with_value_hasher:
@@ -421,7 +501,7 @@ def test_unknown_metadata_in_field_metadata_names_column_and_identifiers() -> No
     assert "'c'" in message
     assert "orcapod.path" in message
     assert '{"version":9}' in message
-    assert '{"version":1}' in message
+    assert VERSION_1.decode() in message
     assert excinfo.value.stored == LogicalTypeIdentifier(
         "orcapod.path", b'{"version":9}'
     )
@@ -530,19 +610,19 @@ def test_third_party_type_reads_only_what_it_declares() -> None:
     """Old metadata is refused unless the type declares it readable, and is then read as
     the current type.
     """
-    strict = _converter(_fresh_context(_thing_logical_type(b'{"v":2}')))
+    strict = _converter(_fresh_context(_thing_logical_type(THING_V2)))
     lenient = _converter(
-        _fresh_context(_thing_logical_type(b'{"v":2}', also_reads=(b'{"v":1}',)))
+        _fresh_context(_thing_logical_type(THING_V2, also_reads=(THING_V1,)))
     )
     old = _stored_column(
-        b"thirdparty.thing", b'{"v":1}', pa.array(["a"], pa.large_string())
+        b"thirdparty.thing", THING_V1, pa.array(["a"], pa.large_string())
     )
 
     with pytest.raises(LogicalTypeIdentifierError):
         strict.load_logical_types(old)
 
     read = lenient.load_logical_types(old)
-    assert read.schema.field("c").type.__arrow_ext_serialize__() == b'{"v":2}'
+    assert read.schema.field("c").type.__arrow_ext_serialize__() == THING_V2
 
 
 def _typed_thing_column(metadata: bytes) -> pa.Table:
@@ -556,8 +636,8 @@ def _typed_thing_column(metadata: bytes) -> pa.Table:
 
 def test_extension_typed_column_with_an_unreadable_identifier_is_refused() -> None:
     """A column that arrives already extension-typed is checked like a stored one."""
-    strict = _converter(_fresh_context(_thing_logical_type(b'{"v":2}')))
-    table = _typed_thing_column(b'{"v":1}')
+    strict = _converter(_fresh_context(_thing_logical_type(THING_V2)))
+    table = _typed_thing_column(THING_V1)
 
     with pytest.raises(LogicalTypeIdentifierError) as excinfo:
         strict.load_logical_types(table)
@@ -569,24 +649,24 @@ def test_extension_typed_column_with_an_unreadable_identifier_is_refused() -> No
 def test_extension_typed_column_with_a_readable_older_identifier_is_read() -> None:
     """An older identifier the type declares readable comes back as the current type."""
     lenient = _converter(
-        _fresh_context(_thing_logical_type(b'{"v":2}', also_reads=(b'{"v":1}',)))
+        _fresh_context(_thing_logical_type(THING_V2, also_reads=(THING_V1,)))
     )
-    table = _typed_thing_column(b'{"v":1}')
+    table = _typed_thing_column(THING_V1)
 
     read = lenient.load_logical_types(table)
-    assert read.schema.field("c").type.__arrow_ext_serialize__() == b'{"v":2}'
+    assert read.schema.field("c").type.__arrow_ext_serialize__() == THING_V2
     assert read.column("c").to_pylist() == table.column("c").to_pylist()
     registered = lenient.register_storage_type(table.schema.field("c").type)
     assert isinstance(registered, pa.ExtensionType)
-    assert registered.__arrow_ext_serialize__() == b'{"v":2}'
+    assert registered.__arrow_ext_serialize__() == THING_V2
 
 
 def test_extension_typed_struct_child_with_an_unreadable_identifier_is_refused() -> (
     None
 ):
     """The identifier check also reaches an extension-typed member of a struct column."""
-    strict = _converter(_fresh_context(_thing_logical_type(b'{"v":2}')))
-    member_type = _typed_thing_column(b'{"v":1}').schema.field("c").type
+    strict = _converter(_fresh_context(_thing_logical_type(THING_V2)))
+    member_type = _typed_thing_column(THING_V1).schema.field("c").type
     assert isinstance(member_type, pa.ExtensionType)
     child = pa.ExtensionArray.from_storage(
         member_type, pa.array(["a"], pa.large_string())
@@ -598,17 +678,17 @@ def test_extension_typed_struct_child_with_an_unreadable_identifier_is_refused()
 
     # A readable older identifier on the member comes back as the current type.
     lenient = _converter(
-        _fresh_context(_thing_logical_type(b'{"v":2}', also_reads=(b'{"v":1}',)))
+        _fresh_context(_thing_logical_type(THING_V2, also_reads=(THING_V1,)))
     )
     read = lenient.load_logical_types(pa.table({"s": struct}))
     member = read.schema.field("s").type.field("t").type
-    assert member.__arrow_ext_serialize__() == b'{"v":2}'
+    assert member.__arrow_ext_serialize__() == THING_V2
 
 
 def test_values_of_an_unreadable_identifier_are_not_decoded() -> None:
     """Converting values to Python checks the identifier, like loading the table does."""
-    strict = _converter(_fresh_context(_thing_logical_type(b'{"v":2}')))
-    table = _typed_thing_column(b'{"v":1}')
+    strict = _converter(_fresh_context(_thing_logical_type(THING_V2)))
+    table = _typed_thing_column(THING_V1)
 
     with pytest.raises(LogicalTypeIdentifierError):
         strict.arrow_table_to_python_dicts(table)
@@ -620,9 +700,9 @@ def test_python_type_of_an_unreadable_identifier_is_refused() -> None:
     The registered class is never named by extension name alone: a schema must not
     promise ``Thing`` for a column whose values will be refused.
     """
-    current = _thing_logical_type(b'{"v":2}')
+    current = _thing_logical_type(THING_V2)
     strict = _converter(_fresh_context(current))
-    table = _typed_thing_column(b'{"v":1}')
+    table = _typed_thing_column(THING_V1)
     column_type = table.schema.field("c").type
     # The current identifier maps to the class; having mapped it changes nothing below.
     assert strict.arrow_type_to_python_type(current.get_arrow_extension_type()) is Thing
@@ -688,9 +768,9 @@ def test_python_type_of_an_unreadable_member_is_refused_after_a_readable_one(
     one (ITL-975): two containers that differ only in a member's metadata are equal
     to Arrow, and the identifier is still checked for each.
     """
-    strict = _converter(_fresh_context(_thing_logical_type(b'{"v":2}')))
-    readable = container(_ParameterizedThingType(b'{"v":2}'))
-    unreadable = container(_ParameterizedThingType(b'{"v":1}'))
+    strict = _converter(_fresh_context(_thing_logical_type(THING_V2)))
+    readable = container(_ParameterizedThingType(THING_V2))
+    unreadable = container(_ParameterizedThingType(THING_V1))
     assert readable == unreadable  # what makes a lookup by Arrow type alone unsafe
 
     # The readable container is mapped first, through both entry points.
@@ -734,9 +814,9 @@ def test_values_of_an_unreadable_member_are_not_decoded_after_a_readable_one(
     """A value converter remembered for a readable identifier never decodes values
     stored under an unreadable one (ITL-975): the two columns' types are equal to Arrow.
     """
-    strict = _converter(_fresh_context(_thing_logical_type(b'{"v":2}')))
-    readable = pa.table({"c": column(_parameterized_thing_column(b'{"v":2}'))})
-    unreadable = pa.table({"c": column(_parameterized_thing_column(b'{"v":1}'))})
+    strict = _converter(_fresh_context(_thing_logical_type(THING_V2)))
+    readable = pa.table({"c": column(_parameterized_thing_column(THING_V2))})
+    unreadable = pa.table({"c": column(_parameterized_thing_column(THING_V1))})
     assert readable.schema.field("c").type == unreadable.schema.field("c").type
 
     # The readable table is converted first, so its converter is remembered.
@@ -753,7 +833,7 @@ def test_value_converter_of_an_unreadable_union_member_is_refused_after_a_readab
     mode: str,
 ) -> None:
     """The same holds for a member of a union type (ITL-975)."""
-    strict = _converter(_fresh_context(_thing_logical_type(b'{"v":2}')))
+    strict = _converter(_fresh_context(_thing_logical_type(THING_V2)))
 
     def union(metadata: bytes) -> pa.DataType:
         """A union of ``int64`` and a ``thirdparty.thing`` carrying ``metadata``."""
@@ -763,18 +843,18 @@ def test_value_converter_of_an_unreadable_union_member_is_refused_after_a_readab
         ]
         return pa.dense_union(fields) if mode == "dense" else pa.sparse_union(fields)
 
-    _ = strict.get_arrow_to_python_converter(union(b'{"v":2}'))
+    _ = strict.get_arrow_to_python_converter(union(THING_V2))
 
     with pytest.raises(LogicalTypeIdentifierError):
-        _ = strict.get_arrow_to_python_converter(union(b'{"v":1}'))
+        _ = strict.get_arrow_to_python_converter(union(THING_V1))
 
 
 def test_python_type_of_a_readable_older_identifier_is_the_current_class() -> None:
     """An older identifier the type declares readable maps to the registered class."""
     lenient = _converter(
-        _fresh_context(_thing_logical_type(b'{"v":2}', also_reads=(b'{"v":1}',)))
+        _fresh_context(_thing_logical_type(THING_V2, also_reads=(THING_V1,)))
     )
-    table = _typed_thing_column(b'{"v":1}')
+    table = _typed_thing_column(THING_V1)
 
     assert lenient.arrow_type_to_python_type(table.schema.field("c").type) is Thing
     schema = lenient.arrow_schema_to_python_schema(table.schema)
@@ -875,12 +955,26 @@ def test_container_cells_with_different_null_elements_hash_differently(
     assert len(set(hashes)) == len(cells)
 
 
-@pytest.mark.parametrize("annotation", [list[pathlib.Path], set[uuid.UUID]])
-def test_native_container_identifier_has_no_version_of_its_own(annotation: Any) -> None:
+@pytest.mark.parametrize(
+    ("annotation", "element_name", "element_metadata"),
+    [
+        (list[pathlib.Path], "orcapod.path", VERSION_1),
+        (set[uuid.UUID], "orcapod.uuid", VERSION_1),
+        (
+            list[np.ndarray],  # pyright: ignore[reportMissingTypeArgument]  # test the registered runtime type
+            "orcapod.numpy.ndarray",
+            BUILTIN_METADATA["orcapod.numpy.ndarray"],
+        ),
+    ],
+)
+def test_native_container_identifier_embeds_only_the_element_identifier(
+    annotation: Any, element_name: str, element_metadata: bytes
+) -> None:
     """A list/set wrapper is identified by its kind and its element's identifier only."""
     metadata = json.loads(_extension_type(annotation).__arrow_ext_serialize__())
     assert sorted(metadata) == ["category", "element_ext_metadata", "element_ext_name"]
-    assert metadata["element_ext_metadata"] == VERSION_1.decode()
+    assert metadata["element_ext_name"] == element_name
+    assert metadata["element_ext_metadata"] == element_metadata.decode()
 
 
 @pytest.mark.parametrize("annotation", [list[pathlib.Path], set[op.File]])

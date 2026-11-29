@@ -42,6 +42,18 @@ for tag, data in scale.pod(source):
     The v0.2 tables and rows stay on disk unchanged, readable with v0.2. A migration is
     planned after v0.3 (ITL-889).
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
 ## Provisional value hashes
 
 The value hashes and stored identities of the library value types are provisional in v0.3:
@@ -218,9 +230,11 @@ field names outside Latin-1. Pickle is never written and never read: a cell that
 object array, is not a complete `.npy` file of format 3.0, or does not hold exactly the
 element bytes its header declares, raises a `ValueError` that names the column.
 
-The extension metadata is `{"ignore":[],"version":1}`: the ignore list and the version of
-the type. A null array is a null cell, allowed when the column is annotated
-`np.ndarray | None`.
+The extension metadata is `{"ignore":[],"value_hash":"ndarray_v1","version":1}`. It records the
+ignore list, the value hash label and the stored layout version. The table hash uses
+the column's declared label and ignore list. A context with a missing or incompatible
+array handler raises `ValueHashMismatchError` when the configuration or column is checked.
+A null array is a null cell, allowed when the column is annotated `np.ndarray | None`.
 
 ```python
 import io
@@ -372,7 +386,7 @@ tensor: a step slice hashes like its contiguous clone.
 
 The properties the hash ignores are the type's **ignore list**. It is empty by default. It is
 configured per data context (`hash_ignore` in `orcapod/contexts/logical_types.json`) and is
-written in the column's extension metadata, `{"ignore":[],"version":1}`, so it is part of the
+written in the column's extension metadata, `{"ignore":[],"value_hash":"torch_tensor_v1","version":1}`, so it is part of the
 type's [identifier](logical-type-identifiers.md): columns with different lists are different
 types, and a data context refuses to read a tensor column stored under another list. An
 ignored property is still stored and read back; it only stops counting in the hash. Orcapod

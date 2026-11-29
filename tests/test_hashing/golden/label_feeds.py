@@ -10,8 +10,9 @@ earlier computation hides a dependency:
   hashes that digest embeds: the nested hashes of a structure hash (read from the tagged
   JSON tree the structure hasher digests), the value hashes in the logical-type cells of
   an Arrow hash and the labelled hash columns of an entry-id or row-key table, and the
-  ordered Arrow digest inside a pandas value hash. A digest moves under renamed labels
-  when it embeds a hash whose label is renamed, or a digest that moves.
+  ordered Arrow digest inside a pandas value hash. It also records the labels declared
+  in logical type identifiers. A digest moves when it embeds a renamed label, or a
+  digest that moves.
 * ``renamed``: every golden value computed with every label renamed (``RENAMED``), the old
   labels then put back into the text.
 
@@ -48,6 +49,7 @@ RENAMED: dict[str, str] = {
 digest function and is not renamed."""
 
 _PREFIXED = re.compile(rb"^([a-z][a-z0-9_]*):")
+_IDENTIFIER_METADATA = re.compile(r";([a-f0-9]{2,})")
 _HASH_COLUMNS = ("__input_data_hash", "__node_content_hash")
 
 
@@ -61,9 +63,6 @@ def rename_labels() -> None:
     from orcapod.hashing import arrow_hashers, directory_hashers, pandas_value_hash
     from orcapod.hashing.semantic_hashing import builtin_handlers, polars_expr
 
-    context = get_default_context()
-    context.semantic_hasher._hasher_id = RENAMED["semantic_v1"]  # pyright: ignore[reportAttributeAccessIssue]
-    context.arrow_hasher._hasher_id = RENAMED["arrow_v1"]  # pyright: ignore[reportAttributeAccessIssue]
     if hasattr(arrow_hashers, "ARROW_ORDERED_HASH_LABEL"):
         arrow_hashers.ARROW_ORDERED_HASH_LABEL = RENAMED["arrow_ordered_v1"]  # pyright: ignore[reportConstantRedefinition]
     if hasattr(arrow_hashers, "ARROW_STRICT_HASH_LABEL"):
@@ -78,24 +77,50 @@ def rename_labels() -> None:
     builtin_handlers.PolarsDataFrameHandler.HASH_LABEL = RENAMED["polars_dataframe_v1"]
     builtin_handlers.PolarsSeriesHandler.HASH_LABEL = RENAMED["polars_series_v1"]
     directory_hashers.DIRECTORY_HASH_LABEL = RENAMED["directory_v1"]  # pyright: ignore[reportConstantRedefinition]
+    builtin_handlers.DirectoryHandler.HASH_LABEL = RENAMED["directory_v1"]
     try:  # torch is optional: its label is renamed only where it is installed
         from orcapod.hashing.semantic_hashing.torch_handler import TorchTensorHandler
     except ImportError:
-        return
-    TorchTensorHandler.HASH_LABEL = RENAMED["torch_tensor_v1"]
+        pass
+    else:
+        TorchTensorHandler.HASH_LABEL = RENAMED["torch_tensor_v1"]
+    context = get_default_context()
+    context.semantic_hasher._hasher_id = RENAMED["semantic_v1"]  # pyright: ignore[reportAttributeAccessIssue]
+    context.arrow_hasher._hasher_id = RENAMED["arrow_v1"]  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def _tree_hashes(tree: Any, out: list[tuple[str, str]]) -> None:
-    """Collect ``(label, hex)`` of every nested-hash node of a structure hasher tree."""
+    """Collect nested hashes and identifier declarations from a hashed tree."""
     if isinstance(tree, dict):
         if tree.get("__type__") == "hash":
             out.append((str(tree.get("label", "")), str(tree["digest"])))
             return
+        label = tree.get("value_hash")
+        if isinstance(label, str):
+            out.append((label, ""))
         for value in tree.values():
             _tree_hashes(value, out)
     elif isinstance(tree, list):
         for value in tree:
             _tree_hashes(value, out)
+    elif isinstance(tree, str):
+        for metadata in _IDENTIFIER_METADATA.findall(tree):
+            try:
+                raw_metadata = bytes.fromhex(metadata)
+            except ValueError:
+                continue
+            _metadata_hashes(raw_metadata, out)
+        if tree.startswith("{"):
+            _metadata_hashes(tree, out)
+
+
+def _metadata_hashes(metadata: str | bytes, out: list[tuple[str, str]]) -> None:
+    """Collect declarations from metadata, including native containers and user types."""
+    try:
+        decoded = json.loads(metadata)
+    except (ValueError, UnicodeDecodeError):
+        return
+    _tree_hashes(decoded, out)
 
 
 def _parse_prefixed(raw: bytes) -> tuple[str, str] | None:
@@ -120,9 +145,30 @@ def record_feeds() -> tuple[
     from orcapod.hashing import arrow_hashers, labelled_hash
     from orcapod.hashing.semantic_hashing import semantic_hasher
     from orcapod.hashing.visitors import SemanticHashingVisitor
+    from orcapod.logical_types import user_class_identity
+    from orcapod.logical_types.schema_walker import walk_schema
 
     feeds: dict[str, list[tuple[str, str]]] = {}
     arrow_stack: list[list[tuple[str, str]]] = []
+
+    def schema_feeds(schema: pa.Schema, embedded: list[tuple[str, str]]) -> None:
+        for field in walk_schema(schema):
+            if field.extension_metadata:
+                _metadata_hashes(field.extension_metadata, embedded)
+
+    digest_schema = arrow_hashers.digest_schema
+
+    def traced_schema_digest(schema: pa.Schema, **kwargs: Any) -> bytes:
+        result = digest_schema(schema, **kwargs)
+        schema_feeds(schema, feeds.setdefault(result.hex(), []))
+        return result
+
+    identity_string = user_class_identity.identity_string
+
+    def traced_identity_string(record: dict[str, Any]) -> str:
+        result = identity_string(record)
+        _tree_hashes(record, feeds.setdefault(result.rsplit("@", 1)[1], []))
+        return result
 
     structure_hash = semantic_hasher.SemanticAwarePythonHasher._hash_to_content_hash  # pyright: ignore[reportPrivateUsage]
 
@@ -153,6 +199,7 @@ def record_feeds() -> tuple[
             embedded = arrow_stack.pop()
         if isinstance(table, pa.RecordBatch):
             table = pa.Table.from_batches([table])
+        schema_feeds(table.schema, embedded)
         for name in _HASH_COLUMNS:
             if name in table.column_names:
                 for raw in table.column(name).to_pylist():
@@ -176,6 +223,8 @@ def record_feeds() -> tuple[
     SemanticHashingVisitor.visit_extension = traced_visit_extension  # pyright: ignore[reportAttributeAccessIssue]
     arrow_hashers.StarfixArrowHasher._digest = traced_digest  # pyright: ignore[reportAttributeAccessIssue]
     labelled_hash.labelled_content_hash = traced_labelled
+    arrow_hashers.digest_schema = traced_schema_digest  # pyright: ignore[reportAttributeAccessIssue]
+    user_class_identity.identity_string = traced_identity_string
     from orcapod.hashing import pandas_value_hash
 
     pandas_value_hash.labelled_content_hash = traced_labelled  # pyright: ignore[reportAttributeAccessIssue]
@@ -185,8 +234,56 @@ def record_feeds() -> tuple[
     return cases.compute_all(), feeds
 
 
+def _rename_value_hash_declarations() -> None:
+    """Rebuild declarations under renamed labels before the context registers them."""
+    import pyarrow as pa
+
+    from orcapod.logical_types import directory_type
+    from orcapod.hashing.directory_hashers import DIRECTORY_HASH_LABEL
+    from orcapod.logical_types.identifier import version_metadata
+    from orcapod.logical_types.numpy_type import LogicalNumpyArray
+    from orcapod.logical_types.pandas_type import (
+        LogicalPandasDataFrame,
+        LogicalPandasSeries,
+    )
+    from orcapod.logical_types.polars_type import (
+        LogicalPolarsDataFrame,
+        LogicalPolarsSeries,
+    )
+    from orcapod.logical_types.registry import (
+        make_arrow_extension_type,
+        make_polars_extension_type,
+    )
+
+    for logical_type in (
+        LogicalNumpyArray,
+        LogicalPandasDataFrame,
+        LogicalPandasSeries,
+        LogicalPolarsDataFrame,
+        LogicalPolarsSeries,
+    ):
+        logical_type.VALUE_HASH = RENAMED[logical_type.VALUE_HASH]
+
+    # Directory's extension classes are built at import time, before registration.
+    cls = directory_type.LogicalDirectory
+    metadata = version_metadata(1, RENAMED[DIRECTORY_HASH_LABEL])
+    cls._arrow_ext_class = make_arrow_extension_type(  # pyright: ignore[reportPrivateUsage]
+        cls.logical_type_name, pa.large_string(), metadata, also_reads=(b"",)
+    )
+    cls._polars_ext_class = make_polars_extension_type(  # pyright: ignore[reportPrivateUsage]
+        cls.logical_type_name, pa.large_string(), metadata.decode("ascii")
+    )
+
+    try:
+        from orcapod.logical_types.torch_type import LogicalTorchTensor
+    except ImportError:
+        return
+    LogicalTorchTensor.VALUE_HASH = RENAMED[LogicalTorchTensor.VALUE_HASH]
+
+
 def compute_renamed() -> dict[str, dict[str, Any]]:
     """Compute every golden value under renamed labels, with the old labels put back."""
+    _rename_value_hash_declarations()
     rename_labels()
     from tests.test_hashing.golden import cases
 

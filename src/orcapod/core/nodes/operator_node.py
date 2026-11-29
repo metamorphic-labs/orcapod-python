@@ -40,12 +40,16 @@ from orcapod.core.data_tags import (
 )
 from orcapod.channels import Channel, ChannelClosed, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
+from orcapod.core.identity_chains import require_builtin_operator_identity
 from orcapod.core.operators.static_output_pod import (
     StaticOutputOperatorPod,
     produced_stream,
     rows_on_read,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -65,6 +69,7 @@ from orcapod.core.streams.view import (
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
 from orcapod.core.nodes.staleness import RunHoldingNode
+from orcapod.core.database_writes import track_database_write
 from orcapod.errors import (
     InputValidationError,
     PipelineJobRequiredError,
@@ -92,6 +97,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.core_protocols.operator_pod import OperatorPodProtocol
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
 from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION, constants
 import orcapod.core.row_ids as row_ids
 from orcapod.types import CacheMode, ColumnConfig, ContentHash, Schema
@@ -263,7 +269,7 @@ class OperatorNodeBase(StreamBase):
         self._stored_schema: dict = {}
         self._stored_node_uri: tuple[str, ...] = ()
         self._stored_pipeline_path: tuple[str, ...] = ()
-        self._descriptor: dict = {}
+        self._descriptor: dict[str, Any] = {}
 
         if table_scope not in ("pipeline_hash", "content_hash"):
             raise ValueError(
@@ -295,7 +301,37 @@ class OperatorNodeBase(StreamBase):
     def identity_structure(self) -> Any:
         return self.pipeline_identity_structure()
 
+    def _identity_leaf(self, walk: IdentityWalkProtocol) -> None:
+        """Require the operator's grouping unless the saved unary form suffices."""
+        if self._operator is not None:
+            require_builtin_operator_identity(self._operator)
+            return None
+        from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
+
+        saved_config: object = self._descriptor.get("operator_config")
+        config = (
+            cast("dict[str, object]", saved_config)
+            if isinstance(saved_config, dict)
+            else {}
+        )
+        if (
+            self._stored_pipeline_hash is not None
+            and len(self._identity_inputs()) == 1
+            and any(
+                config.get("class_name") == operator.__name__
+                and config.get("module_path") == operator.__module__
+                for operator in BUILTIN_OPERATOR_TYPES
+            )
+        ):
+            # Built-ins add no chain terms, and a single input needs no grouping.
+            return None
+        raise ValueError(
+            "Cannot compute operator identity chains because the saved form "
+            "does not carry input symmetry yet and the operator is unavailable."
+        )
+
     def pipeline_identity_structure(self) -> Any:
+        require_builtin_operator_identity(self._operator)
         return (self._operator, self._operator.argument_symmetry(self._input_streams))
 
     # ------------------------------------------------------------------
@@ -373,6 +409,7 @@ class OperatorNodeBase(StreamBase):
 
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
         self._input_streams = value
+        self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 
     @property
@@ -441,7 +478,7 @@ class OperatorNodeBase(StreamBase):
         saved = self._saved_zero_row_table()
         if saved is None:
             return None
-        return ArrowTableStream(
+        return stream_from_derived_table(
             saved,
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),
@@ -627,6 +664,14 @@ class OperatorNode(OperatorNodeBase):
     and serialized to disk via ``Pipeline.save()``.
     """
 
+    _saved_identity_inputs: tuple[StreamProtocol, ...] | None = None
+
+    def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
+        """Retain a restored blueprint node's inputs for its identity walk."""
+        if self._saved_identity_inputs is not None:
+            return self._saved_identity_inputs
+        return super()._identity_inputs()
+
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """Raise ``PipelineJobRequiredError`` — blueprint nodes cannot produce data.
 
@@ -775,6 +820,7 @@ class OperatorNode(OperatorNodeBase):
         # From OperatorNodeBase
         node._operator = None
         node._input_streams = ()
+        node._saved_identity_inputs = tuple(input_streams)
         node.tracker_manager = DEFAULT_TRACKER_MANAGER
 
         # Descriptor metadata for read-only access
@@ -1274,7 +1320,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
                 pa.array([self.data_context_key] * rows.num_rows, pa.large_string()),
             )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             rows,
             tag_columns=self.keys()[0],
             data_tags=self.declared_data_tags(),
@@ -1526,23 +1572,23 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # deduplicates exact re-runs of the same node within a single run.
         # The data context column is appended after the record hashes are computed:
         # it names the generation of hashing that produced them and is not hashed.
+        path = self._stored_table_path
         try:
-            pipeline_database.add_records(
-                self._stored_table_path,
-                with_data_context(
-                    mark_data_tags(stored_table, stream_data_tags(self)),
-                    self.data_context_key,
-                ),
-                record_id_column=self.HASH_COLUMN_NAME,
-                skip_duplicates=True,
-            )
+            with track_database_write(pipeline_database, path):
+                pipeline_database.add_records(
+                    path,
+                    with_data_context(
+                        mark_data_tags(stored_table, stream_data_tags(self)),
+                        self.data_context_key,
+                    ),
+                    record_id_column=self.HASH_COLUMN_NAME,
+                    skip_duplicates=True,
+                )
         except OrcapodDatabaseReadError:
             # The stored table could not be read: report the read failure itself.
             raise
         except Exception as exc:
-            raise OrcapodDatabaseWriteError(
-                self._stored_table_path, node_label=self.label
-            ) from exc
+            raise OrcapodDatabaseWriteError(path, node_label=self.label) from exc
 
         self._cached_output_table = output_table.drop(
             [self.HASH_COLUMN_NAME, constants.NODE_CONTENT_HASH_COL]
@@ -2175,7 +2221,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return current.as_table(columns=columns, all_info=all_info)
         # Every node, one with an operator or one rebuilt without it, from the one
         # builder of its zero-row table (``_make_empty_table``).
-        empty_stream = ArrowTableStream(
+        empty_stream = stream_from_derived_table(
             self._make_empty_table(),
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),
@@ -2304,7 +2350,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             tags_as_data: Maps a tag column of this node to the name of a data
                 column that receives a copy of it. When given, the result is a
                 new root source with its own provenance, which needs a
-                ``source_id``; see ``DerivedSource``.
+                ``source_id``.
+
+                :::caution[Provisional]
+                `tags_as_data` may change or be removed in a later version. Start
+                with a data-tag at the source, or start with data and promote it
+                to a data-tag if needed.
+                :::
             source_id: The source's name. Required with ``tags_as_data``, which
                 has no default (ITL-1313).
 
@@ -2328,6 +2380,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             tags_as_data=tags_as_data,
             data_context=self.data_context_key,
             config=self.orcapod_config,
+            _tags_as_data_route="node.as_source()",
         )
 
     # ------------------------------------------------------------------

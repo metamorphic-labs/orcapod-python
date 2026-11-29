@@ -6,13 +6,16 @@ import contextlib
 import enum
 import logging
 import sys
+import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
+
 import orcapod
+from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -21,8 +24,9 @@ from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
-from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
+from orcapod.databases._pending_commits import observe_queue
+from orcapod.databases.utils import as_table_committing
 from orcapod.errors import (
     InconsistentSourceError,
     OrcapodDatabaseError,
@@ -37,6 +41,7 @@ from orcapod.pipeline.node_run import (
     clear_run_rows,
     plan_run,
 )
+from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
     refuse_restricted_operator_caches,
     refuse_restriction_conflicts,
@@ -48,6 +53,7 @@ from orcapod.pipeline.run_summary import (
     RunCountingObserver,
     RunSummary,
     run_node_summaries,
+    warn_lost_observer_events,
     warn_row_failures,
 )
 from orcapod.pipeline.source_consistency import (
@@ -58,18 +64,27 @@ from orcapod.pipeline.source_consistency import (
     require_live_source_bindings,
 )
 from orcapod.protocols import core_protocols as cp
-from orcapod.databases.utils import as_table_committing
+from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.types import NodeConfig
-from orcapod.utils.database_errors import database_write_path, flush_best_effort
+from orcapod.utils.database_errors import (
+    commit_best_effort,
+    database_write_path,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
+    from types import FrameType
 
-    from orcapod.core.nodes.source_node import _DeclaredForm  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
-
+    from orcapod.core.database_writes import LogTable, WriteDatabase
+    from orcapod.core.nodes.source_node import (
+        _DeclaredForm,  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
+    )
+    from orcapod.databases._pending_commits import PendingCommits
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import Pipeline
+    from orcapod.pipeline.observer_losses import LostObserverEvents
     from orcapod.pipeline.pod_invocation import PodInvocation
     from orcapod.pipeline.restrictions import Rebinding
     from orcapod.pipeline.source_consistency import SourceUse
@@ -78,6 +93,32 @@ if TYPE_CHECKING:
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 logger = logging.getLogger(__name__)
+
+
+def _backend(database: WriteDatabase) -> WriteDatabase:
+    """Unwrap library views that forward operations to a backend."""
+    while isinstance(database, orcapod.databases.ExtensionAwareDatabase):
+        database = database._db  # pyright: ignore[reportPrivateUsage]
+    return database
+
+
+def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
+    """Recognize stores whose durable rows we can distinguish from pending ones."""
+    return isinstance(
+        _backend(database),
+        (
+            orcapod.databases.DeltaTableDatabase,
+            orcapod.databases.InMemoryArrowDatabase,
+            orcapod.databases.ConnectorArrowDatabase,
+        ),
+    )
+
+
+def _shared_queue(database: WriteDatabase) -> PendingCommits | None:
+    """Identify an owned view's queue through its forwarded path property."""
+    with observe_queue() as queues:
+        _ = database.base_path
+    return queues[0] if len(queues) == 1 else None
 
 
 class _Unchanged(enum.Enum):
@@ -107,6 +148,7 @@ class _PreparedRun:
         pipeline_uri: ``<job name>@<snapshot hash>``, passed to the observer.
         pipeline_db: The job's view of the database.
         result_db: The job's function-result view of the database.
+        writes: The additional databases written by the job's nodes.
         plan: What the run runs and holds (``plan_run``, ITL-1095).
         unchecked_sources: The sources the start-of-run check could not check
             (``check_sources``, ITL-1102).
@@ -119,16 +161,28 @@ class _PreparedRun:
     result_db: "ArrowDatabaseProtocol"
     plan: "RunPlan"
     unchecked_sources: tuple[str, ...]
+    writes: DatabaseWrites
+
+
+@dataclass(frozen=True)
+class _AttachmentRetry:
+    """A failed whole flush, with any pending logs that could make it redundant."""
+
+    database: ArrowDatabaseProtocol
+    logs: dict[LogTable, set[bytes]]
 
 
 def _with_counter(
-    observer: "ExecutionObserverProtocol | None", counter: RunCountingObserver
+    observer: "ExecutionObserverProtocol | None",
+    counter: RunCountingObserver,
+    losses: RunLosses,
 ) -> "ExecutionObserverProtocol":
     """The observer a run passes to its orchestrator: the user's, plus the row counter.
 
     Args:
         observer: The observer the user passed to ``run``, if any.
         counter: The run's row counter.
+        losses: The run's observer write losses.
 
     Returns:
         ``counter`` alone, or a ``CompositeObserver`` calling ``observer`` then ``counter``.
@@ -137,7 +191,38 @@ def _with_counter(
         return counter
     from orcapod.pipeline.composite_observer import CompositeObserver
 
-    return CompositeObserver(observer, counter)  # pyright: ignore[reportReturnType]  # forwards every hook; its **kwargs signatures do not match the protocol structurally
+    return CompositeObserver._for_run(observer, counter, losses)  # pyright: ignore[reportPrivateUsage, reportReturnType]  # forwards every hook; its **kwargs signatures do not match the protocol structurally
+
+
+def _warn_run_completion(summary: RunSummary) -> None:
+    """Issue both completion warnings, preserving interrupts and reporting errors."""
+    row_error: BaseException | None = None
+    caller: FrameType | None
+    try:
+        caller = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # the frame that called, awaited or resumed the run
+    except Exception as error:
+        if not summary.ok:
+            if not summary.lost_observer_events:
+                raise
+            row_error = error
+        caller = None
+
+    if not summary.ok and caller is not None:
+        try:
+            warn_row_failures(summary, caller)
+        except BaseException as error:
+            row_error = error
+    if summary.lost_observer_events:
+        try:
+            warn_lost_observer_events(summary, caller)
+        except BaseException as error:
+            if row_error is None:
+                raise
+            if not isinstance(error, Exception) and isinstance(row_error, Exception):
+                raise error from row_error
+            raise row_error from error
+    if row_error is not None:
+        raise row_error
 
 
 class PipelineJob(AbstractPipelineBase[JobNode]):
@@ -195,6 +280,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         super().__init__(name=name, tracker_manager=tracker_manager)
         self._database = database
         self._result_database: "ArrowDatabaseProtocol | None" = result_database
+        self._node_database_views: "tuple[ArrowDatabaseProtocol, ...]" = ()
+        self._retry_attachment_flushes: dict[int, _AttachmentRetry] = {}
         # For a loaded job whose file names a separate result database that is not
         # available (it could not be rebuilt, or it was in memory) and none was given:
         # that saved configuration. Its function nodes get no database rather than the
@@ -398,7 +485,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         The same object ``run`` and ``run_async`` returned: per function node, the rows
         computed, read from the database and failed, and each node's first error. Use
         ``job.last_run.print_traceback("<node label>")`` to see a failed row's full
-        traceback. A run that raised leaves it unchanged. A loaded job has none.
+        traceback. If execution fails before completion, this property keeps the
+        previous summary. If a completion warning is promoted to an error, the
+        new summary is already available here. A loaded job has none.
         """
         return self._last_run
 
@@ -818,6 +907,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node.attach_databases(
                     pipeline_database=pipeline_db,
                 )
+        self._node_database_views = (pipeline_db, result_db)
 
     # ------------------------------------------------------------------
     # _iter_function_job_nodes() / apply_node_config()
@@ -890,6 +980,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If this job has not been compiled.
         """
         import networkx as _nx
+
         from orcapod.core.nodes.function_node import FunctionNode
         from orcapod.core.nodes.operator_node import OperatorNode
         from orcapod.pipeline.graph import Pipeline
@@ -1201,7 +1292,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         Rows whose function raised (with the default ``error_policy="continue"``) are
         skipped, and the run goes on. At the end, if any row failed, a single
         ``RowFailuresWarning`` names each node with failed rows, how many failed, the
-        first error, and how to print its traceback. A run without failures is quiet.
+        first error, and how to print its traceback. If an observer could not record
+        events, a single ``ObserverEventsLostWarning`` reports the loss even when every
+        row succeeded. A warnings-as-errors filter can raise either warning after
+        the summary is kept in ``job.last_run``.
 
         Returns:
             The run's ``RunSummary``: per function node, the rows computed, read from
@@ -1238,12 +1332,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         counter = RunCountingObserver()
         effective_orchestrator = orchestrator or SyncPipelineOrchestrator()
         is_sync = isinstance(effective_orchestrator, SyncPipelineOrchestrator)
+        # Observer events that cannot be written do not stop the run; they are
+        # counted by the run's observers and reported at its end (ITL-1556).
+        losses = RunLosses()
+        run_observer = _with_counter(observer, counter, losses)
         with self._executing(prepared, plan, commit_every_rows, load_only=load_only):
             if is_sync:
                 # Held nodes give their output streams on the sync path (ITL-1347).
                 _ = effective_orchestrator.run(
                     plan.dag,
-                    observer=_with_counter(observer, counter),
+                    observer=run_observer,
                     run_id=prepared.run_id,
                     pipeline_uri=prepared.pipeline_uri,
                     materialize_results=materialize_results,
@@ -1254,7 +1352,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # The async path sends the rows the plan took (until stage 5).
                 _ = effective_orchestrator.run(
                     plan.dag,
-                    observer=_with_counter(observer, counter),
+                    observer=run_observer,
                     run_id=prepared.run_id,
                     pipeline_uri=prepared.pipeline_uri,
                     materialize_results=materialize_results,
@@ -1268,9 +1366,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             load_only=load_only,
             unchecked_sources=prepared.unchecked_sources,
             asynchronous=not is_sync,
+            lost_observer_events=losses.by_kind(),
         )
-        if not summary.ok:
-            warn_row_failures(summary, sys._getframe(1))  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
+        if not summary.ok or summary.lost_observer_events:
+            _warn_run_completion(summary)
         return summary
 
     async def run_async(
@@ -1324,10 +1423,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
         counter = RunCountingObserver()
+        losses = RunLosses()
+        run_observer = _with_counter(observer, counter, losses)
         with self._executing(prepared, plan, commit_every_rows, load_only=load_only):
             _ = await orchestrator.run_async(
                 plan.dag,
-                observer=_with_counter(observer, counter),
+                observer=run_observer,
                 run_id=prepared.run_id,
                 pipeline_uri=prepared.pipeline_uri,
                 materialize_results=materialize_results,
@@ -1341,9 +1442,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             load_only=load_only,
             unchecked_sources=prepared.unchecked_sources,
             asynchronous=True,
+            lost_observer_events=losses.by_kind(),
         )
-        if not summary.ok:
-            warn_row_failures(summary, sys._getframe(1))  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
+        if not summary.ok or summary.lost_observer_events:
+            _warn_run_completion(summary)
         return summary
 
     def _prepare_run(
@@ -1364,7 +1466,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             OrcapodDatabaseError: If writes still pending from before the run cannot be committed.
         """
         import hashlib
-        import uuid
 
         if (
             isinstance(commit_every_rows, bool)
@@ -1557,6 +1658,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         warn_restricted_aggregation(exec_dag)
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = plan_run(exec_dag, load_only=load_only)
+        writes = DatabaseWrites(
+            (pipeline_db, result_db, *self._node_database_views, self._database)
+            if plan.to_run and not load_only
+            else (),
+            shared_queue=_shared_queue,
+            supports_enrollment=_supports_attachment_enrollment,
+            retry_log_queues={
+                queue
+                for queue, retry in self._retry_attachment_flushes.items()
+                if retry.logs
+            },
+        )
         # A database that commits a table by itself at batch_size: commit what it already
         # holds pending (writes made without a flush, or a failed run's batches) before
         # this run writes. Those rows would otherwise count towards a table's
@@ -1573,7 +1686,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
             for pending_db in pending_dbs:
                 try:
-                    pending_db.flush()
+                    self._flush_owned(pending_db, writes)
                 except OrcapodDatabaseError as exc:
                     exc.add_note(_PENDING_BEFORE_RUN_NOTE)
                     raise
@@ -1592,6 +1705,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             result_db=result_db,
             plan=plan,
             unchecked_sources=unchecked,
+            writes=writes,
         )
 
     @contextlib.contextmanager
@@ -1616,7 +1730,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             load_only: As for ``run``.
         """
         try:
-            with contextlib.ExitStack() as batched:
+            with (
+                collect_database_writes(prepared.writes),
+                contextlib.ExitStack() as batched,
+            ):
                 # Function nodes commit every commit_every_rows rows (ITL-919).
                 for node in plan.to_run:
                     if isinstance(node, FunctionJobNode):
@@ -1628,9 +1745,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             # Retry remaining writes. Function records with failed results have
             # been withdrawn, and pending results still gate their dependent records.
             # A cancelled or interrupted run clears its nodes without flushing here.
-            if isinstance(run_error, Exception) and not load_only:
-                flush_best_effort(
-                    run_error,
+            best_effort = isinstance(run_error, Exception) and not load_only
+            if best_effort:
+                owned = (
                     prepared.pipeline_db,
                     prepared.result_db,
                     # Records a separate result database's flush released (ITL-1408).
@@ -1640,8 +1757,107 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         else ()
                     ),
                 )
-            clear_run_rows(plan.to_run)
+                try:
+                    for database in owned:
+                        commit_best_effort(
+                            run_error,
+                            lambda: self._flush_owned(database, prepared.writes),
+                        )
+                except BaseException:
+                    self._retain_run_attachments(prepared.writes)
+                    raise
+            elif not load_only:
+                self._retain_run_attachments(prepared.writes)
+            # Once the owned sequence returns, clear the failed run even if an
+            # attachment interrupts cleanup. Keep the attachments it prevented
+            # us from attempting, in addition to the one that interrupted us.
+            additional: dict[int, ArrowDatabaseProtocol] = {}
+            try:
+                if best_effort:
+                    additional = self._additional_flushes(prepared)
+                    for queue in tuple(additional):
+                        database = additional.pop(queue)
+                        commit_best_effort(
+                            run_error,
+                            lambda: self._flush_attachment(
+                                queue, database, prepared.writes
+                            ),
+                        )
+            finally:
+                clear_run_rows(plan.to_run)
+                for queue, attachment in additional.items():
+                    self._retain_attachment_flush(queue, attachment, prepared.writes)
             raise
+
+    def _retain_run_attachments(self, writes: DatabaseWrites) -> None:
+        """Retain new attachment writes when cleanup cannot attempt their flush."""
+        for queue, database in writes.databases().items():
+            self._retain_attachment_flush(
+                queue, cast("ArrowDatabaseProtocol", database), writes
+            )
+
+    def _additional_flushes(
+        self, prepared: _PreparedRun
+    ) -> "dict[int, ArrowDatabaseProtocol]":
+        """Include unfinished attachment flushes outside the current owned sequence."""
+        # Job nodes supply the full database protocol at all the tracked write sites.
+        current = cast("dict[int, ArrowDatabaseProtocol]", prepared.writes.databases())
+        function = cast(
+            "dict[int, ArrowDatabaseProtocol]", prepared.writes.function_databases()
+        )
+        retries: dict[int, ArrowDatabaseProtocol] = {}
+        for queue, retry in list(self._retry_attachment_flushes.items()):
+            if queue not in current and prepared.writes.replayed_durable_logs(
+                queue, retry.logs
+            ):
+                # A second handle already published the logs. A duplicate-only
+                # replay leaves this attachment's other pending writes alone.
+                del self._retry_attachment_flushes[queue]
+            else:
+                retries[queue] = retry.database
+        for queue, database in function.items():
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(database, {})
+        return {
+            queue: database
+            for queue, database in (retries | current).items()
+            if not prepared.writes.covers(queue)
+        }
+
+    def _flush_owned(
+        self, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Use the existing owned flush and retire any retry it now covers."""
+        database.flush()
+        _ = self._retry_attachment_flushes.pop(writes.queue_id(database), None)
+
+    def _flush_attachment(
+        self, queue: int, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Keep a failed whole flush eligible across source or database bindings."""
+        try:
+            database.flush()
+        except BaseException:
+            self._retain_attachment_flush(queue, database, writes)
+            raise
+        _ = self._retry_attachment_flushes.pop(queue, None)
+
+    def _retain_attachment_flush(
+        self, queue: int, database: "ArrowDatabaseProtocol", writes: DatabaseWrites
+    ) -> None:
+        """Remember an attachment that the run could not finish flushing."""
+        previous = self._retry_attachment_flushes.get(queue)
+        if previous is not None and not previous.logs:
+            return
+        logs = writes.logs_to_replay(queue)
+        if previous is None:
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(
+                database, logs or {}
+            )
+        elif logs is not None:
+            if logs:
+                for path, ids in previous.logs.items():
+                    logs.setdefault(path, set()).update(ids)
+            self._retry_attachment_flushes[queue] = _AttachmentRetry(database, logs)
 
     def _finish_run(
         self,
@@ -1652,6 +1868,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         load_only: bool = False,
         unchecked_sources: tuple[str, ...] = (),
         asynchronous: bool,
+        lost_observer_events: Mapping[str, LostObserverEvents],
     ) -> RunSummary:
         """Commit the run's last writes, mark the job as run and keep its summary.
 
@@ -1665,6 +1882,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             load_only: Whether the run loaded stored results only.
             unchecked_sources: The sources the start-of-run check could not check.
             asynchronous: Whether the async orchestrator executed the run.
+            lost_observer_events: The observer events the run could not record, by
+                observer kind.
 
         Returns:
             The run's summary, also kept as ``last_run``.
@@ -1683,6 +1902,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             + "have been stored."
         )
         database = pipeline_db
+        additional: dict[int, ArrowDatabaseProtocol] = {}
         try:
             if not load_only and plan.to_run:
                 # A load-only run writes nothing and commits nothing, and a run that
@@ -1690,32 +1910,35 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 # Pending results gate the pipeline records that name them (ITL-1412),
                 # across databases too, so no order of these flushes publishes a record
                 # before its result.
-                database.flush()
+                additional = self._additional_flushes(prepared)
+                self._flush_owned(database, prepared.writes)
                 database = result_db
-                database.flush()
+                self._flush_owned(database, prepared.writes)
                 if self._result_database is not None:
                     # A separate result database (ITL-1408): records the result flush
                     # just released are still queued in the pipeline database.
                     database = pipeline_db
-                    database.flush()
-        except OrcapodDatabaseReadError as exc:
-            # A stored table could not be read: report the read failure itself.
-            exc.add_note(pending_note)
-            # A run whose commit failed did not complete: no node holds its rows.
+                    self._flush_owned(database, prepared.writes)
+                # Node writes can target their own database objects (ITL-1383).
+                for queue in tuple(additional):
+                    database = additional.pop(queue)
+                    self._flush_attachment(queue, database, prepared.writes)
+        except BaseException as exc:
+            for queue, attachment in additional.items():
+                self._retain_attachment_flush(queue, attachment, prepared.writes)
             clear_run_rows(plan.to_run)
-            raise
-        except Exception as exc:
+            if not isinstance(exc, Exception):
+                # Propagate an interruption with the unfinished flushes retained.
+                raise
+            if isinstance(exc, OrcapodDatabaseReadError):
+                # A stored table could not be read: report the read failure itself.
+                exc.add_note(pending_note)
+                raise
             flush_error = OrcapodDatabaseWriteError(
                 database_write_path(database), flush=True
             )
             flush_error.add_note(pending_note)
-            clear_run_rows(plan.to_run)
             raise flush_error from exc
-        except BaseException:
-            # An interruption (KeyboardInterrupt, cancellation) leaves the commit's
-            # outcome unknown: no node holds the run's rows. Re-raised unchanged.
-            clear_run_rows(plan.to_run)
-            raise
 
         # Mutate self in place.
         self._has_run = True
@@ -1729,6 +1952,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ran_nothing=not plan.to_run,
             restricted_sources=restrictions_in_force(prepared.exec_dag.nodes()),
             asynchronous=asynchronous,
+            lost_observer_events=lost_observer_events,
         )
         return self._last_run
 
@@ -1986,6 +2210,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_connector_kind,
             saved_database_kind,
             saved_source_kind,
+            warn_saved_tags_as_data,
         )
 
         path = _Path(path)
@@ -2068,6 +2293,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             except ValueError as exc:
                 raise ValueError(f"{path}: source {spec_name!r}: {exc}") from exc
             failure: Exception | None = None
+            source: cp.StreamProtocol | None = None
             try:
                 # Slots written with the same complete config share one rebuild.
                 config_key = _json.dumps(src_config, sort_keys=True)
@@ -2078,9 +2304,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         deepcopy(src_config)
                     )
                 source = sources_by_config[config_key]
+            except Warning:
+                # A warning treated as an error propagates (ITL-1331).
+                raise
             except Exception as exc:
                 failure = exc
-            else:
+            # A failed rebuild can leave a source or a nested source unbound.
+            # Check what the saved config uses regardless of what was rebuilt.
+            warn_saved_tags_as_data(src_config)
+            if failure is None:
                 if source is None:
                     unresolved_sources[spec_name] = src_config
                     continue
@@ -2111,9 +2343,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     spec_name,
                 )
             elif isinstance(failure, Warning):
-                # A warning turned into an error (a ProvisionalHashWarning under an
-                # error filter) is the caller's request: it propagates, never read as a
-                # source that could not be rebuilt (ITL-1331).
                 raise failure
             elif failure is not None:
                 logger.warning(

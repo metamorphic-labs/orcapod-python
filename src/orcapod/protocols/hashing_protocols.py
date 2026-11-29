@@ -3,12 +3,87 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 from orcapod.types import ContentHash, PathLike, Schema
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityChains:
+    """The three chains of one element.
+
+    An unbound slot leaves sources absent. Collapsed symmetry invalidates the
+    combined hashes. A source leaf also holds its binding digest before chain hashing.
+    """
+
+    pipeline_hash: Callable[[SemanticHasherProtocol], ContentHash]
+    sources: ContentHash | None
+    names: ContentHash
+    unbound_slots: frozenset[str] = frozenset()
+    node_pipeline_hash: Callable[[SemanticHasherProtocol], ContentHash] | None = None
+    collapsed_input_symmetry: bool = False
+    leaf_source: ContentHash | None = None
+
+
+class IdentityWalkProtocol(Protocol):
+    """One traversal with a common structural hasher and live slot bindings."""
+
+    hasher: SemanticHasherProtocol
+    include_sources: bool
+
+    def visit(self, element: IdentityChainProtocol) -> IdentityChains:
+        """Compute the element's chains or reuse them from this walk."""
+        ...
+
+    def binding_hash(self, stream: ContentIdentifiableProtocol) -> ContentHash | None:
+        """Read a binding's live content identity, or None for an unbound origin."""
+        ...
+
+
+class IdentityChainProtocol(Protocol):
+    """Identity accessors shared by streams, nodes and recorded invocations."""
+
+    def source_chain(self) -> ContentHash:
+        """Return the source chain or raise if a contributing slot is unbound."""
+        ...
+
+    def name_chain(self) -> ContentHash:
+        """Return the chain of source-slot names.
+
+        Raises:
+            ValueError: If legacy symmetry needs an unavailable input digest,
+                such as for a Join over a cold polling source in step 1.
+        """
+        ...
+
+    def _chain_content_hash(self) -> ContentHash:
+        """Combine structure and sources.
+
+        Raises:
+            UnboundSourceError: If any contributing source slot is unbound.
+            ValueError: If a commutative group dropped content-equal inputs
+                (ITL-1590), such as a Join given the same stream twice.
+        """
+        ...
+
+    def node_hash(self) -> ContentHash:
+        """Combine structure and slot names.
+
+        Raises:
+            ValueError: If a commutative group dropped content-equal inputs
+                (ITL-1590), which can also occur in an unbound pipeline, or
+                legacy symmetry needs an unavailable input digest, such as for
+                a Join over a cold polling source in step 1.
+        """
+        ...
+
+    def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
+        """Compute the three chains together in an existing walk."""
+        ...
 
 
 @runtime_checkable
@@ -70,6 +145,10 @@ class PythonTypeHandlerProtocol(Protocol):
         a ``ContentHash`` short-circuits the process: the caller returns it as-is
         without re-hashing.  This is useful for handlers that compute content-based
         hashes from external data (e.g. file content, Arrow tables).
+
+        A handler used for a logical type's column exposes ``HASH_LABEL`` and
+        returns a ``ContentHash`` with that label. The column's ``value_hash``
+        declaration selects the algorithm.
 
         Args:
             obj:    The object to hash. Always matches the registered type.

@@ -64,7 +64,10 @@ Among `job.run()`'s optional arguments, the tutorial
 default policy skips failed rows and continues) and `observer=` (`StatusObserver`,
 `LoggingObserver`) to record what happened during the run. Both observers raise
 `SpiralDBObserverNotSupportedError` at setup if given a SpiralDB store, so give them
-another database such as Delta (ITL-1540). An observer only watches: one
+another database such as Delta (ITL-1540). If a built-in observer cannot encode or write
+an event, the failure is logged, the run continues, the summary counts the lost events
+per observer kind in `lost_observer_events`, and one `ObserverEventsLostWarning` is
+issued at the end of the run (ITL-1556). An observer only watches: one
 that changes the job, its nodes or its bound sources during a run is unsupported, and what
 the run then does is undefined (ITL-1369). `load_only=True` fills the nodes
 from what is already stored and computes nothing; see
@@ -200,6 +203,18 @@ A `CachedSource` is not a node of the job: its cache is kept in the cache databa
 the path it was created with, whatever job reads it, so two jobs given one `CachedSource`
 (or one cache database and path) share its cache.
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
 Every run reads a function node's stored tables (its result table and its pipeline
 records) as they are when the node starts: results that another job, or another handle on
 the same database (a second `DeltaTableDatabase` over the same directory, another
@@ -224,7 +239,8 @@ had loaded the old table keeps reading it (ITL-1413). Open a new database object
 replacing a table.
 
 A function that takes the invocation context (`ctx_arg`) can perform an external action.
-Rows with equal input data reuse a stored result even when their tags differ. In an async
+A job calls the function once per distinct input, even when rows have different tags.
+This rule is provisional. In an async
 run, overlapping rows at one node give the first call time to store its result before
 checking for it again. Jobs that share a result database share stored results. A row can
 call the function again if the result was discarded or deleted. To perform an action for
@@ -266,7 +282,7 @@ reads SpiralDB only. The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds
-list-valued executor columns and `__`-prefixed columns. A side-effect node's log holds a UTC
+list-valued columns for the declared output names and executor details. A side-effect node's log holds a UTC
 timestamp and `__data_context`. An operator cache holds `__data_context`, the row's entry id
 and a UTC timestamp, the time the row was first stored (`__recorded_at`). A cached source
 holds `__data_context` too. So a job refuses these nodes when it is built, or when a database
@@ -299,7 +315,7 @@ try:
         compute_bmi.pod(mice(cohort_a), label="bmi")
 except UnstorableColumnError as exc:
     print(exc)
-# node 'bmi': a SQLiteConnector database cannot store column '__pf_exec_executor_info' of Arrow type large_list<...>: SQLite has no column type for it. Use an InMemoryArrowDatabase instead; docs/reference/database-types.md lists what each database keeps.
+# node 'bmi': a SQLiteConnector database cannot store column '__pf_var_output_keys' of Arrow type large_list<...>: SQLite has no column type for it. Use an InMemoryArrowDatabase instead; docs/reference/database-types.md lists what each database keeps.
 ```
 
 ## What a re-run computes
@@ -351,6 +367,17 @@ source such as `DictSource` cannot see its data change: build a new source objec
 it with `job.bind(sources=...)`. See
 [Running again: what a run runs](function-pods.md#running-again-what-a-run-runs) and
 [What a source does at a run](sources.md#what-a-source-does-at-a-run).
+
+After committing its own databases, the job flushes each supported attachment that
+received a new row from a node during the run. A successful side-effect delivery can
+enroll its receipt attachment even when completion tracking is disabled and the same
+receipt already exists. The flush publishes anything else pending in that database
+object. Scoped views sharing pending writes share one flush. A transaction
+failure leaves a tracked delivery receipt in the queue, so the next run can
+retry its commit without performing the delivery again.
+Automatic attachment flushing covers the built-in Delta, connector, and in-memory
+databases and their library-provided views. With a separate opaque third-party
+attachment, flush any remaining buffered writes explicitly.
 
 ## `Pipeline`: a blueprint without data
 

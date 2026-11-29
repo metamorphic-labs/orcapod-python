@@ -51,7 +51,9 @@ def _make_stub(
     _logical_name = logical_name or _arrow_name
     _storage = storage if storage is not None else pa.large_utf8()
 
-    ArrowExtClass = make_arrow_extension_type(_arrow_name, _storage)
+    ArrowExtClass = make_arrow_extension_type(
+        _arrow_name, _storage, b'{"value_hash":"stored"}'
+    )
 
     _pl_storage = pl.from_arrow(pa.array([], type=_storage)).dtype
 
@@ -512,12 +514,14 @@ def _make_color_logical_type() -> LogicalTypeProtocol:
     """LogicalTypeProtocol for _Color, backed by pa.large_utf8() storage."""
     _name = _unique_name()
     _ArrowExtClass = make_arrow_extension_type(
-        _name, pa.large_utf8(), metadata=b"test.color"
+        _name, pa.large_utf8(), metadata=b'{"value_hash":"stored","encoding":"color"}'
     )
 
     class _PolarsExt(pl.BaseExtension):
         def __init__(self):
-            super().__init__(_name, pl.String, "test.color")
+            super().__init__(
+                _name, pl.String, '{"value_hash":"stored","encoding":"color"}'
+            )
 
         @classmethod
         def ext_from_params(cls, ext_name, storage_dtype, metadata_str):
@@ -875,7 +879,9 @@ def test_register_logical_type_conflict_error_uses_repr_for_generic_alias():
 
         def get_arrow_extension_type(self):
             ext_cls = make_arrow_extension_type(
-                "list[orcapod.uuid]", pa.large_list(pa.large_binary())
+                "list[orcapod.uuid]",
+                pa.large_list(pa.large_binary()),
+                b'{"value_hash":"stored"}',
             )
             return ext_cls()
 

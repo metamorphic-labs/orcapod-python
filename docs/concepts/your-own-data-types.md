@@ -163,7 +163,11 @@ hashing always cover all stored fields, so that every class of a type compares a
 field with `field(compare=False)` or `field(hash=...)` is refused with `TypeError`.
 
 You can see a type on any column that holds it. The part before `@` is the name; the
-rest is a hash of the name, the kind and the fields:
+rest is a hash of the name, the kind and the fields. The extension metadata carries
+that identity record and a top-level `value_hash` of `stored`. Orcapod hashes a user
+class column as its stored struct. Registering a column value handler for that identifier
+raises `ValueHashMismatchError` when the column is hashed. A logical type used as a field
+contributes its whole identifier to the class's identity record.
 
 ```python
 source = DictSource(data=[{"k": "a", "p": LabelledPoint(1.0, 2.0)}], tag_columns=["k"])

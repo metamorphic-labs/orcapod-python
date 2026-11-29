@@ -167,7 +167,10 @@ class TestSemanticHashingVisitorExtension:
         assert b"::" in hash_bytes
         type_prefix, hash_part = hash_bytes.split(b"::", 1)
         # Extension name "orcapod.file" → then ';' and the extension metadata in hex
-        assert type_prefix == b"orcapod.file;7b2276657273696f6e223a317d"
+        assert (
+            type_prefix
+            == b"orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
+        )
         # hash_part is the value hash with its label: b"sha256:" + digest
         value_hash = ctx.semantic_hasher.hash_object(File(file))
         assert hash_part == value_hash.to_prefixed_digest()
@@ -426,29 +429,6 @@ class TestListExtensionHashing:
 
         assert result_a == result_b, (
             "Same content at different paths must produce the same combined hash"
-        )
-
-    def test_list_file_extension_passthrough_when_no_handler(self, ctx, tmp_path):
-        """When the registry has no FileHandler, visit_extension must passthrough."""
-        empty_registry = PythonTypeHandlerRegistry()
-        stripped_hasher = SemanticAwarePythonHasher(
-            hasher_id="test_v0",
-            type_handler_registry=empty_registry,
-        )
-
-        f = tmp_path / "f.txt"
-        f.write_text("test")
-        list_ext_type = self._make_list_file_ext_type(ctx)
-        storage_value = [self._file_storage(ctx, f)]
-
-        visitor = SemanticHashingVisitor(ctx.type_converter, stripped_hasher)
-        new_type, new_data = visitor.visit(list_ext_type, storage_value)
-
-        assert new_type == list_ext_type, (
-            "Must passthrough extension type when no handler"
-        )
-        assert new_data == storage_value, (
-            "Must passthrough storage value when no handler"
         )
 
     def test_list_path_extension_passthrough(self, ctx, tmp_path):

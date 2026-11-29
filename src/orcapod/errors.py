@@ -18,6 +18,59 @@ class RowIdentifierError(InputValidationError, ValueError):
     """
 
 
+class RepeatedDictKeyError(InputValidationError, ValueError):
+    """A stored dict holds one key more than once (ITL-907).
+
+    To Orcapod a bare list of key/value structs is a ``dict[K, V]``, and a dict holds each
+    key once. A table built outside Orcapod can hold a cell with a repeated key;
+    reading it as a Python ``dict`` would silently drop an entry. A source refuses
+    such a column when it is built, and the read of such a cell as a ``dict`` raises.
+    Two keys are repeated when the Python ``dict`` would keep only one of them
+    (``0.0`` and ``-0.0``, two nulls; two NaN keys are two keys).
+
+    Attributes:
+        key: The repeated key, as the Python value it is read as.
+        column: The column holding the dict, when the raiser knows it.
+    """
+
+    key: Any
+    column: str | None
+
+    def __init__(self, key: Any, column: str | None = None) -> None:
+        """Build the error.
+
+        Args:
+            key: The repeated key, as the Python value it is read as.
+            column: The column holding the dict, or ``None`` when not known.
+        """
+        self.key = key
+        self.column = column
+        where = "" if column is None else f"Column {column!r}: "
+        super().__init__(
+            f"{where}a stored dict holds the key {key!r} more than once. To Orcapod "
+            f"a bare list of key/value structs is a dict (dict[K, V]) and a dict holds "
+            f"each key once: read as a dict it would lose an entry. Remove the "
+            f"repeated entries before the table is given to Orcapod, or, if the "
+            f"column is meant as a list of pairs, rename the struct's fields "
+            f"(anything but exactly 'key' and 'value')."
+        )
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the key and column when sent across processes."""
+        return (type(self), (self.key, self.column), self.__dict__)
+
+    def in_column(self, column: str) -> "RepeatedDictKeyError":
+        """Return the same refusal naming the column the dict is in.
+
+        Args:
+            column: The column the caller knows the dict was read from.
+
+        Returns:
+            A new error with the same key and ``column``.
+        """
+        return type(self)(self.key, column)
+
+
 class SchemaInconsistencyError(InputValidationError):
     """Raised when a data batch has a schema that is incompatible with the expected schema.
 
@@ -130,14 +183,10 @@ class NaiveDatetimeError(UnstorableDatetimeError):
     UTC instead.
     """
 
-    reason = (
-        "Naive datetime (no timezone info) is not supported under the current "
-        "'strict' timezone policy: a datetime is stored as an instant, in UTC, and a "
-        "value without a time zone names no instant"
-    )
+    reason = "Naive datetimes are refused because storing an instant in UTC requires a time zone"
     hint = (
-        "Use a timezone-aware datetime: attach the time zone its wall time is in, "
-        "e.g. value.replace(tzinfo=timezone.utc) when it is UTC or "
+        "Attach the time zone of the wall time. "
+        "Use value.replace(tzinfo=timezone.utc) when it is UTC or "
         'value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone '
         "(value.astimezone() takes this machine's local time zone)"
     )
@@ -796,6 +845,20 @@ class RowFailuresWarning(UserWarning):
     """
 
 
+class ObserverEventsLostWarning(UserWarning):
+    """Issued once at the end of a job run whose observers lost events (ITL-1556).
+
+    A ``StatusObserver`` and a ``LoggingObserver`` record run events as rows in a
+    database. A write that fails does not stop the run, whose results do not depend on
+    those rows: the failure is logged with its traceback when it happens, and the run
+    goes on. At the end of the run (``job.run()``, ``job.run_async()``) this warning
+    says how many events of each observer kind were not recorded and gives each kind's
+    first error. The run's ``RunSummary`` (returned by the run, kept as
+    ``job.last_run``) holds the same counts in ``lost_observer_events``. The run's
+    result and summary are complete and kept before the warning is issued.
+    """
+
+
 class SourceCheckFailedWarning(UserWarning):
     """A source could not be checked for new data at the start of a run (ITL-1102).
 
@@ -880,7 +943,7 @@ class OrcapodDatabaseContentWarning(UserWarning):
 
 
 class ProvisionalHashWarning(UserWarning):
-    """A value type or an operator was used whose identity is provisional.
+    """A provisional identity or feature was used.
 
     The library value types (``numpy.ndarray``, ``torch.Tensor``, pandas and polars
     ``DataFrame`` and ``Series``) are hashed and stored with formats that may still
@@ -897,15 +960,27 @@ class ProvisionalHashWarning(UserWarning):
     downstream of it, which are then computed again. The warning is issued once per
     operator per process, when the operator is constructed.
 
-    A provisional source (``orcapod.sources.PROVISIONAL_SOURCES``, ITL-1314; today
-    ``PollingSource``) has a default source id and a content hash that are not frozen
+    A provisional source (``orcapod.sources.PROVISIONAL_SOURCES``, ITL-1314)
+    has a default source id and a content hash that are not frozen
     with data context v1. The warning is issued once per source kind per process, when
     the source is constructed (also from a saved config).
+
+    A provisional side-effect pod (ITL-555) may change its identity, delivery rules,
+    and log layout in a later version. Stored tables at the pod and downstream may
+    move, and a delivery may be repeated once after an upgrade. Function pods configured
+    to take the invocation context (ITL-947) are also provisional, including their identity,
+    when they are called, and where their results are stored. Building a provisional pod or
+    loading a saved job or blueprint containing it warns once per pod kind per process.
 
     To silence it, call ``warnings.filterwarnings("ignore",
     category=ProvisionalHashWarning)`` after importing Orcapod. Python's ``-W`` option
     and ``PYTHONWARNINGS`` cannot name this class: they are read before installed
     packages can be imported.
+
+    Warning:
+        ``tags_as_data`` may change or be removed in a later version (ITL-1020).
+        A non-empty mapping warns once per route per process. Prefer a data-tag
+        at the source, or start with data and promote it to a data-tag if needed.
     """
 
 

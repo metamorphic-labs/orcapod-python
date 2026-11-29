@@ -51,8 +51,12 @@ from orcapod.core.data_tags import (
 from orcapod.channels import Channel, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
 from orcapod.core.cached_function_pod import CachedFunctionPod
-from orcapod.core.data_function import declaration_for
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.data_function import PYTHON_FUNCTION, declaration_for
+from orcapod.core.result_cache import with_recorded_output_keys
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -72,6 +76,11 @@ import orcapod.core.row_ids as row_ids
 from orcapod.core.data_function import output_source_info
 from orcapod.core.datagrams.tag_data import Data, EmptyData, Tag
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
+from orcapod.core.database_writes import (
+    exclude_unpublished_result,
+    track_database_write,
+)
+from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.errors import (
     EphemeralResultMissingError,
     InputValidationError,
@@ -109,6 +118,7 @@ from orcapod.protocols.core_protocols import (
     TrackerManagerProtocol,
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
 from orcapod.protocols.observability_protocols import (
     DataExecutionLoggerProtocol,
     ExecutionObserverProtocol,
@@ -567,6 +577,7 @@ class FunctionNodeBase(StreamBase):
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
         self._input_stream = value[0]
+        self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 
     # ------------------------------------------------------------------
@@ -998,6 +1009,18 @@ class FunctionNode(FunctionNodeBase):
     and serialized to disk via ``Pipeline.save()``.
     """
 
+    _saved_identity_inputs: tuple[StreamProtocol, ...] | None = None
+
+    def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
+        """Retain a restored blueprint node's input for its identity walk."""
+        if self._saved_identity_inputs is not None:
+            return self._saved_identity_inputs
+        return super()._identity_inputs()
+
+    def _identity_leaf(self, walk: IdentityWalkProtocol) -> None:
+        """A blueprint function remains a computation when its pod is unavailable."""
+        return None
+
     def __init__(
         self,
         function_pod: FunctionPodProtocol,
@@ -1121,6 +1144,7 @@ class FunctionNode(FunctionNodeBase):
         node._function_pod = None
         node._data_function = None
         node._input_stream = None
+        node._saved_identity_inputs = () if input_stream is None else (input_stream,)
         node.tracker_manager = DEFAULT_TRACKER_MANAGER
 
         # Blueprint-level table caches
@@ -1144,6 +1168,8 @@ class FunctionNode(FunctionNodeBase):
         node._load_status = LoadStatus.UNAVAILABLE
 
         node._node_type = descriptor["node_type"]
+        if node._node_type == "side_effect_function":
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
 
         return node
 
@@ -1889,6 +1915,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # their pipeline paths, and new files also record their result path.
         pod_uri = node._stored_node_uri
         if node._node_type == "side_effect_function":
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
             pod_uri = ("side_effect_function",) + pod_uri
         node._stored_result_record_path = tuple(
             descriptor.get("result_record_path", pod_uri)
@@ -2430,6 +2457,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 flush=True,
                 table_flush=True,
             ) from exc
+        if result and not publish_records:
+            exclude_unpublished_result(database, path)
 
     def _commit_pending_writes(self) -> None:
         """Commit results before publishing any records that depend on them."""
@@ -2494,7 +2523,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if dependency is None
             else database.guard_record(path, row_key, dependency)
         )
-        with database.guard_table_schema(path, check), result_guard:
+        with (
+            database.guard_table_schema(path, check),
+            result_guard,
+            track_database_write(database, path, function=True),
+        ):
             database.add_record(path, row_key, record, skip_duplicates=True)
 
     def _row_processed(self) -> None:
@@ -3562,7 +3595,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tags_as_data: Maps a tag column of this node to the name of a data
                 column that receives a copy of it. When given, the result is a
                 new root source with its own provenance, which needs a
-                ``source_id``; see ``DerivedSource``.
+                ``source_id``.
+
+                :::caution[Provisional]
+                `tags_as_data` may change or be removed in a later version. Start
+                with a data-tag at the source, or start with data and promote it
+                to a data-tag if needed.
+                :::
             source_id: The source's name. Required with ``tags_as_data``, which
                 has no default (ITL-1313).
 
@@ -3586,6 +3625,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             tags_as_data=tags_as_data,
             data_context=self.data_context_key,
             config=self.orcapod_config,
+            _tags_as_data_route="node.as_source()",
         )
 
     # ------------------------------------------------------------------
@@ -3669,6 +3709,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 path, record_id_column=constants.DATA_RECORD_ID
             )
             if stored is not None:
+                if path[-3:-2] == (PYTHON_FUNCTION.type_id,):
+                    stored = with_recorded_output_keys(stored)
                 found.append(keep_rows_of_data_context(stored, context_key))
         result_table = (
             None
@@ -3762,13 +3804,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # ------------------------------------------------------------------
         # Persistent join
         # ------------------------------------------------------------------
+        record_path = self._cached_function_pod.record_path
+        has_output_keys = record_path[-3:-2] == (PYTHON_FUNCTION.type_id,)
         results_schema = None
         results: pa.Table | None = None
         eph_results: pa.Table | None = None
         persistent_df = pl.DataFrame()
         if persistent_taginfo_df.height > 0:
             results = self._cached_function_pod.result_database.get_all_records(
-                self._cached_function_pod.record_path,
+                record_path,
                 record_id_column=constants.DATA_RECORD_ID,
             )
             if results is not None:
@@ -3778,6 +3822,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 results = keep_rows_of_data_context(results, context_key).drop(
                     [constants.DATA_CONTEXT_COL]
                 )
+                if has_output_keys:
+                    results = with_recorded_output_keys(results)
                 results_schema = results.schema
                 persistent_df = persistent_taginfo_df.join(
                     _row_frame(results, (constants.DATA_RECORD_ID,), _RESULT_ROW),
@@ -3806,6 +3852,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 eph_results = keep_rows_of_data_context(eph_results, context_key).drop(
                     [constants.DATA_CONTEXT_COL]
                 )
+                if has_output_keys:
+                    eph_results = with_recorded_output_keys(eph_results)
                 if results_schema is None:
                     results_schema = eph_results.schema
                 eph_frame = _row_frame(
@@ -4095,7 +4143,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # A fall-through column is the stored tag column in its data role (ITL-1023):
         # the table states which (ITL-1019). In the stream the binding is the shared
         # name, so the marker stays with the stored table.
-        stream = ArrowTableStream(
+        stream = stream_from_derived_table(
             without_tag_kind_marks(joined.drop(drop_cols)),
             tag_columns=self._stored_tag_keys(fetched),
             data_tags=fetched.data_tags,

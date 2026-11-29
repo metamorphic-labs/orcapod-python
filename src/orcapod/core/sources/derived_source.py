@@ -14,17 +14,22 @@ from orcapod.core.data_tags import (
 )
 from typing_extensions import override
 
+from orcapod.core.identity_chains import require_bound_identity_origin
 from orcapod.core.sources.base import RootSource
-from orcapod.core.sources.provisional import warn_provisional_source
+from orcapod.core.sources.provisional import (
+    TagsAsDataRoute,
+    warn_provisional_source,
+    warn_provisional_tags_as_data,
+)
 from orcapod.core.sources.reload import same_rows
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
-    require_supported_nullable_types,
-    validate_source_table,
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_supported_nullable_types,
+    source_stream,
+    validate_source_table,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.view import (
     ViewStatus,
     StreamView,
@@ -42,6 +47,7 @@ from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.provisional import provisional_class_name
 
 if TYPE_CHECKING:
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.protocols.core_protocols import StreamProtocol
@@ -171,6 +177,12 @@ class DerivedSource(RootSource):
             ``derived_v1:semantic_v1:<hex>``.
         tags_as_data: Maps a tag column of the origin to the name of the data
             column that receives a copy of it.
+
+            :::caution[Provisional]
+            `tags_as_data` may change or be removed in a later version. Start
+            with a data-tag at the source, or start with data and promote it
+            to a data-tag if needed.
+            :::
         record_id_columns: Key columns whose values identify a row in record IDs and
             provenance tokens, instead of the row position. Only with
             ``tags_as_data``.
@@ -264,6 +276,9 @@ class DerivedSource(RootSource):
         from orcapod.core.nodes.staleness import RunHoldingNode
         from orcapod.pipeline.source_consistency import require_live_source_bindings
 
+        # A direct constructor call can also take a job node. The two as_source
+        # methods explicitly identify their route.
+        route: TagsAsDataRoute = kwargs.pop("_tags_as_data_route", "DerivedSource")
         key_columns = normalize_record_id_columns(record_id_columns)
         if tags_as_data is None:
             if isinstance(origin, RootSource):
@@ -301,6 +316,8 @@ class DerivedSource(RootSource):
             # (ITL-1425): ``derived_v1:<algorithm label>:<hex>``.
             source_id = hash_source_name(origin.content_hash())
         super().__init__(source_id=source_id, **kwargs)
+        if self._tags_as_data:
+            warn_provisional_tags_as_data(route)
         self._origin = origin
         self._record_id_columns = key_columns
         self._key_columns = key_columns or ()
@@ -333,6 +350,7 @@ class DerivedSource(RootSource):
         self._note_provisional_identity_use()  # a direct read is a use (ITL-1331)
         if self._tags_as_data is None:
             # Tied precisely to the specific node's data identity
+            require_bound_identity_origin(self._origin)
             return (self._origin.content_hash(),)
         return (
             *super().identity_structure(),
@@ -674,6 +692,7 @@ class DerivedSource(RootSource):
             source_name=self.source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns or (),
+            from_origin=True,
         )
         return result.stream
 
@@ -682,9 +701,9 @@ class DerivedSource(RootSource):
         # earlier read (ITL-1331), as a provisional operator's stream does.
         self._require_origin_bindings()
         self._note_provisional_identity_use()
+        if self._cached_stream is not None:
+            return self._cached_stream
         if self._tags_as_data is not None:
-            if self._cached_stream is not None:
-                return self._cached_stream
             self._origin_seen = self._origin.last_modified
             stream, has_rows = self._build_derived_stream(self._tags_as_data)
             if has_rows:
@@ -693,14 +712,14 @@ class DerivedSource(RootSource):
                 self._cached_stream = stream
             return stream
 
-        if self._cached_table is None:
-            self._origin_seen = self._origin.last_modified
-            records = self._origin_records()
-            if records is None:
-                self._cached_table = self._empty_origin_table()
-            else:
-                self._cached_table = records
-        return self._stream_over(self._cached_table)
+        seen = self._origin.last_modified
+        records = self._origin_records()
+        table = self._empty_origin_table() if records is None else records
+        stream = self._stream_over(table)
+        self._origin_seen = seen
+        self._cached_table = table
+        self._cached_stream = stream
+        return stream
 
     def _held_rows(self) -> "pa.Table | None":
         """The rows this source holds from its origin, or ``None`` before a read."""
@@ -757,10 +776,13 @@ class DerivedSource(RootSource):
             # The stored rows' ids may not be theirs to keep in another order: order
             # counts unless a record_id_columns were given (never assume).
             unchanged = same_rows(held, read, ordered=not self._record_id_columns)
-            self._origin_seen = seen
             if unchanged:
+                self._origin_seen = seen
                 return False
+            stream = self._stream_over(read)
+            self._origin_seen = seen
             self._cached_table = read
+            self._cached_stream = stream
         self._update_modified_time()
         return True
 
@@ -792,13 +814,10 @@ class DerivedSource(RootSource):
         self._note_provisional_identity_use()
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         origin_kind = "held" if isinstance(self._origin, RootSource) else "stored"
-        if self._tags_as_data is not None and self._cached_stream is not None:
+        if self._cached_stream is not None:
             return self._cached_stream.head(n, columns=config).for_stream(
                 self, origin=origin_kind
             )
-        if self._tags_as_data is None and self._cached_table is not None:
-            stream = self._stream_over(self._cached_table)
-            return stream.head(n, columns=config).for_stream(self, origin=origin_kind)
         if isinstance(self._origin, RootSource):
             origin_head = self._origin.head(n)
             if (
@@ -863,8 +882,9 @@ class DerivedSource(RootSource):
         """Return this source's stream over the origin rows ``table``."""
         if self._tags_as_data is not None:
             return self._derive_from(table, self._tags_as_data)
-        return ArrowTableStream(
+        return source_stream(
             validate_source_table(table),
+            self.data_context.type_converter,
             tag_columns=self._origin.keys()[0],
             data_tags=self._data_tags(),
         )
