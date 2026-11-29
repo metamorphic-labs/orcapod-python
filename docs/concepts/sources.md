@@ -323,8 +323,10 @@ Named Python rows returned to `PollingSource` must supply the same fields.
 For sparse mappings, include every key and use `None` for missing values. A namedtuple
 can supply the column names for positional rows of the same width. Different model or
 dataclass classes can share a batch when conversion keeps each field in its named
-column and preserves its value. If conversion would lose a value, the error identifies
-the column. Use a common type that can represent all its values exactly.
+column and preserves its value. For batches mixing model or dataclass classes, a
+value-loss error identifies the affected column. Use a common type that can represent
+all values in that column exactly. Mapping rows use Polars' type inference, which
+can round values when a column mixes integers and floats.
 
 ### A CSV file's types: `schema=`
 

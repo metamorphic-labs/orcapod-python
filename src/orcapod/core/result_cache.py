@@ -434,12 +434,8 @@ class ResultCache:
         try:
             _check_result_table(result_table, RECORD_ID_COL)
         except InputValidationError as exc:
-            location = "/".join(
-                self._result_database.base_path + self._versioned_record_path
-            )
-            raise InputValidationError(
-                f"{exc} Stored result table: {location}"
-            ) from exc
+            path = self._result_database.base_path + self._versioned_record_path
+            raise OrcapodDatabaseReadError("/".join(path), path) from exc
 
         if result_table.num_rows > 1:
             logger.info(

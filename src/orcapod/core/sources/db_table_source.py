@@ -226,9 +226,9 @@ class DBTableSource(RootSource):
         """
         if self._table_name not in connector.get_table_names():
             raise ValueError(f"Table {self._table_name!r} not found in database.")
-        col_infos = connector.get_column_info(self._table_name)
         require_source_column_names(
-            [info.name for info in col_infos], self._system_tag_columns
+            [info.name for info in connector.get_column_info(self._table_name)],
+            self._system_tag_columns,
         )
         batches: list[pa.RecordBatch] = []
         for batch in connector.iter_batches(self._query):
@@ -237,8 +237,9 @@ class DBTableSource(RootSource):
         if not batches:
             raise ValueError(f"Table {self._table_name!r} is empty.")
         table: pa.Table = pa.Table.from_batches(batches)
-        # Apply database-defined nullability: the connector's get_column_info
-        # returns the authoritative nullable flag per column from the DB schema.
+        # Read database-defined nullability after the scan, as the schema can
+        # change between the preflight name check and the scan.
+        col_infos = connector.get_column_info(self._table_name)
         if col_infos:
             db_nullable = {ci.name: ci.nullable for ci in col_infos}
             db_schema = pa.schema(

@@ -221,13 +221,13 @@ def test_pod_cache_refuses_reserved_output_keys(
         )
     match = "'_foo'.*'_tag_fake'.*reserved"
     if path == "lookup":
-        with pytest.raises(errors.InputValidationError, match=match):
+        with pytest.raises(errors.OrcapodDatabaseReadError, match=match):
             _ = cached.lookup_cached_data(inputs[0])
     elif path.startswith("job-"):
         job = PipelineJob(name="reject_reserved", database=InMemoryArrowDatabase())
         with job:
             _ = cached(source, label="add")
-        with pytest.warns(errors.RowFailuresWarning, match=match):
+        with pytest.raises(errors.OrcapodDatabaseReadError, match=match):
             _ = job.run(orchestrator=ORCHESTRATORS[path.removeprefix("job-")]())
         records = job.nodes["add"].get_all_records()
         assert records is None or records.num_rows == 0
@@ -252,7 +252,7 @@ def test_pod_cache_refuses_reserved_output_keys(
         async def consume() -> None:
             _ = [row async for row in stream.async_iter_data()]
 
-        with pytest.raises(errors.InputValidationError, match=match):
+        with pytest.raises(errors.OrcapodDatabaseReadError, match=match):
             if path.endswith("-async"):
                 asyncio.run(consume())
             else:

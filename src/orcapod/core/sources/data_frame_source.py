@@ -99,11 +99,13 @@ class _FrameModelRow(BaseModel):
 
     @override
     def __getattribute__(self, name: str) -> Any:
+        """Expose the original class and field dictionary to Polars."""
         if name in ("__class__", "__dict__"):
             return getattr(self._original, name)
         return super().__getattribute__(name)
 
     def __getattr__(self, name: str) -> Any:
+        """Read remaining attributes from the original model."""
         return getattr(self._original, name)
 
     @override
@@ -232,7 +234,8 @@ def _checked_frame_rows(
             positional_tail = (
                 first.kind == "namedtuple"
                 and row.kind == "positional"
-                and isinstance(row.value, (tuple, list, np.ndarray))
+                and isinstance(row.value, (Sequence, np.ndarray))
+                and not isinstance(row.value, str)
                 and (
                     not isinstance(row.value, np.ndarray)
                     or (row.value.ndim == 1 and row.value.dtype.names is None)
@@ -384,6 +387,7 @@ def _frame_from_rows(
     typed_rows: list[tuple[int, _FrameRow, Any]] = []
 
     def typed_values() -> Iterator[Any]:
+        """Track null positions and the typed rows supplied to Polars."""
         for index, row in enumerate(checked):
             if row is None:
                 null_positions.add(index)
@@ -433,6 +437,7 @@ def _frame_from_columns(
     named_series: dict[int, str] = {}
 
     def checked_columns() -> Iterator[Any]:
+        """Check column inputs and record Series names for the inference check."""
         for index, column in enumerate(columns):
             if column is None:
                 yield None

@@ -1762,7 +1762,12 @@ class CachedDataFunction(DataFunctionWrapper):
         output_data: DataProtocol,
         skip_duplicates: bool = False,
     ) -> DataProtocol:
-        """Record the output data against the input data in the result store."""
+        """Record the output data against the input data in the result store.
+
+        Raises:
+            InputValidationError: If an output column has a reserved name.
+        """
+        schema_utils.require_names_not_system(output_data.keys())
         var_dg, exec_dg = self._build_metadata_datagrams()
         self._cache.store(
             input_data,

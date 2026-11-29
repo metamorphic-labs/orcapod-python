@@ -240,16 +240,22 @@ def test_dict_source_refuses_reserved_fields_omitted_from_schema(
 
 
 class _UnreadableRows(Collection[dict[str, int]]):
+    """Fail if the source reads past the row that exposes a reserved name."""
+
     def __init__(self, first: dict[str, int] | None = None) -> None:
+        """Keep an optional first row for the source to inspect."""
         self.first = first
 
     def __contains__(self, value: object) -> bool:
+        """Check membership without advancing the iterator."""
         return value == self.first
 
     def __len__(self) -> int:
+        """Count the optional first row and the unreadable row."""
         return 2 if self.first is not None else 1
 
     def __iter__(self) -> Iterator[dict[str, int]]:
+        """Yield the known row, then fail on the next read."""
         if self.first is not None:
             yield self.first
         raise AssertionError("the source read past a reserved name")
@@ -844,6 +850,34 @@ def test_database_refuses_reserved_columns_before_reading_rows() -> None:
             tag_only_columns=True,
             source_id="rows",
         )
+
+
+def test_database_refresh_uses_nullability_observed_by_the_scan() -> None:
+    """Reject a column change visible when the connector scans the table."""
+
+    class Connector(_Connector):
+        change_at_scan = False
+
+        def iter_batches(
+            self, query: str, params: Any = None, batch_size: int = 1000
+        ) -> Iterator[pa.RecordBatch]:
+            """Expose the new schema at scan time."""
+            if self.change_at_scan:
+                index = self.table.schema.get_field_index("extra")
+                self.table = self.table.set_column(
+                    index,
+                    self.table.schema.field(index).with_nullable(False),
+                    self.table.column(index),
+                )
+            yield from self.table.to_batches()
+
+    connector = Connector(_table(pa.field("extra", pa.int64()), [3, 4]))
+    source = DBTableSource(connector, "rows", tag_columns=TAGS, source_id="rows")
+    before = source.as_table()
+    connector.change_at_scan = True
+    with pytest.raises(ValueError, match="changed its columns"):
+        source.check_for_new_data()
+    assert source.as_table().equals(before, check_metadata=True)
 
 
 @pytest.mark.parametrize("metadata", ["absent", "partial"])
@@ -1835,6 +1869,7 @@ def test_named_frame_inputs_keep_polars_conversion(kind: str, path: str) -> None
         calls: ClassVar[list[int]] = []
 
         def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+            """Record each serialization while preserving the declared fields."""
             self.calls.append(self.k)
             return {**super().model_dump(**kwargs), "k": self.k + 10}
 
@@ -1886,22 +1921,12 @@ def test_named_frame_inputs_keep_polars_conversion(kind: str, path: str) -> None
         source = PollingSource(
             _Poll(None, data), tags, source_id="poll", record_id_columns=key
         )
-        if path == "poll-sync":
-            assert source.as_table().to_pylist() == expected
-        else:
-
-            async def read() -> list[dict[str, Any]]:
-                async with contextlib.aclosing(source.async_iter_data()) as rows:
-                    return [
-                        {**tag.as_dict(), **data.as_dict()}
-                        for tag, data in [await anext(rows) for _ in expected]
-                    ]
-
-            assert asyncio.run(read()) == expected
+        assert _read_frame_poll(source, path, len(expected)) == expected
     assert DumpOverride.calls == expected_dump_calls
 
 
 @pytest.mark.parametrize("iterator", [False, True], ids=["sequence", "iterator"])
+@pytest.mark.parametrize("path", ["frame", "poll-sync", "poll-async"])
 @pytest.mark.parametrize(
     "tail",
     [
@@ -1915,18 +1940,26 @@ def test_named_frame_inputs_keep_polars_conversion(kind: str, path: str) -> None
     ],
     ids=lambda tail: type(tail).__name__,
 )
-def test_dataframe_source_accepts_polars_positional_tails(
-    tail: object, iterator: bool
+def test_frame_sources_accept_polars_positional_tails(
+    tail: object, iterator: bool, path: str
 ) -> None:
+    """A namedtuple supplies column names for a compatible positional row."""
+
     class Reading(NamedTuple):
         k: int
         x: int
 
     rows: list[Any] = [Reading(1, 2), tail]
-    source = DataFrameSource(
-        iter(rows) if iterator else rows, ["k"], tag_only_columns=True
-    )
-    assert source.as_table().to_pylist() == [{"k": 1, "x": 2}, {"k": 3, "x": 4}]
+    batch = iter(rows) if iterator else rows
+    if path == "frame":
+        source = DataFrameSource(batch, ["k"], tag_only_columns=True)
+        actual = source.as_table().to_pylist()
+    else:
+        poll = PollingSource(
+            _Poll(None, batch), ["k"], source_id="poll", record_id_columns="k"
+        )
+        actual = _read_frame_poll(poll, path, 2)
+    assert actual == [{"k": 1, "x": 2}, {"k": 3, "x": 4}]
 
 
 @pytest.mark.parametrize("iterator", [False, True], ids=["sequence", "iterator"])
@@ -2054,15 +2087,18 @@ def test_frame_preserves_mixed_rows_with_the_same_columns(
 def _read_frame_poll(
     poll: PollingSource[int], path: str, count: int
 ) -> list[dict[str, Any]]:
+    """Read a sync snapshot or collect and close a bounded async poll."""
     if path == "poll-sync":
         return poll.as_table().to_pylist()
 
     async def read() -> list[dict[str, Any]]:
+        """Close the stream after collecting the expected rows or timing out."""
         async with contextlib.aclosing(poll.async_iter_data()) as rows:
-            return [
-                {**tag.as_dict(), **data.as_dict()}
-                for tag, data in [await anext(rows) for _ in range(count)]
-            ]
+            async with asyncio.timeout(5):
+                return [
+                    {**tag.as_dict(), **data.as_dict()}
+                    for tag, data in [await anext(rows) for _ in range(count)]
+                ]
 
     return asyncio.run(read())
 
