@@ -2,7 +2,8 @@
 
 A user class's logical type name and Arrow extension name are its *identity string*
 (``user_class_identity.identity_string``), and its Arrow extension metadata carries the
-full identity record. Together they are the class's logical type identifier.
+full identity record and the top-level ``value_hash`` declaration ``stored``. Together
+the extension name and metadata are the class's logical type identifier.
 
 Exact classes (ordinary dataclasses, pydantic models; ITL-972) are bound to the class
 object: a value is written only if its class is that object, and stored values are read

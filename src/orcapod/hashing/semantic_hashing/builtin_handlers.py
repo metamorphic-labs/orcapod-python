@@ -249,7 +249,7 @@ class TypeObjectHandler:
     Resolves a type to its logical type in the ``LogicalTypeRegistry`` exposed by
     *type_converter* and hashes its logical type identifier, the Arrow extension
     name and extension metadata, written as ``LogicalTypeIdentifier.text``
-    (``"type:orcapod.file;7b2276657273696f6e223a317d"`` for ``op.File``:
+    (``"type:orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"`` for ``op.File``:
     the name, ``;``, then the metadata ``{"version":1}`` in hex). A change of
     either part of the identifier therefore changes every type, schema,
     function and pipeline hash the type takes part in.

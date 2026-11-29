@@ -40,9 +40,9 @@ _SERIES_UNNAMED_SENTINEL = PANDAS_UNNAMED_SERIES_COLUMN
 
 
 _LAYOUT_VERSION = 1
-"""Version of the stored layout and hashing of the types in this module.
+"""Version of the stored layout of the types in this module.
 
-The extension metadata is ``{"ignore":[...],"version":1}``: the version, and the property
+The extension metadata carries the layout version, value hash label and property
 names the data context configures the value hash to ignore (none by default).
 
 Before v0.3 these types were stored under the names ``pandas.dataframe`` and

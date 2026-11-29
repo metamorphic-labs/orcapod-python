@@ -48,9 +48,9 @@ class LogicalTypeIdentifier:
         """The identifier as text, as it enters hashed inputs.
 
         ``<extension name>;<lowercase hex of the metadata bytes>``, for example
-        ``orcapod.path;7b2276657273696f6e223a317d``. The metadata is opaque bytes,
-        hence hex; the hex contains no ``;``, and an extension name may not
-        contain one, so the text decodes to exactly one pair.
+        ``orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d``.
+        The hex and the extension name cannot contain ``;``, so the text decodes
+        to exactly one pair.
         """
         return f"{self.name};{self.metadata.hex()}"
 

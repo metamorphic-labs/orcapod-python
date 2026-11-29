@@ -28,7 +28,7 @@ The five optional properties (``OPTIONS``: ``requires_grad``, ``memory_layout``,
 canonical value (0, the C-contiguous strides of the shape, ``torch.Tensor``). Which
 properties are ignored is the type's ignore list (``logical_types/ignore_list.py``,
 ITL-981): configured per data context in ``contexts/logical_types.json`` and
-written in the extension metadata, ``{"ignore":[...],"version":1}``.
+written in the extension metadata, ``{"ignore":[...],"value_hash":"torch_tensor_v1","version":1}``.
 
 A property storage cannot restore never counts in the hash and has no option
 name: device, autograd history (``grad_fn``, ``.grad``, hooks), the storage offset
@@ -77,7 +77,7 @@ TORCH_TENSOR_HASH_LABEL = "torch_tensor_v1"
 """``ContentHash.method`` of a tensor hash."""
 
 TORCH_TENSOR_VERSION = 1
-"""Version of the stored layout and of the hash, written in the extension metadata."""
+"""Version of the stored layout, written in the extension metadata."""
 
 OPTIONS = frozenset(
     {"requires_grad", "memory_layout", "conj_bit", "neg_bit", "subclass"}

@@ -365,6 +365,9 @@ What runs where (developer, November 16, 2026; ITL-1181):
 A logical type's identifier is its Arrow extension name plus its Arrow extension metadata
 (developer, November 11, 2026, ITL-935/ITL-938); see `docs/concepts/logical-type-identifiers.md`.
 
+- Each non-container logical type declares value_hash in its extension metadata. Use
+  the algorithm's label constant or stored for a type hashed as stored. Native
+  containers embed the innermost element's declaration and carry no key of their own.
 - The identifier is declared in one place, the extension type returned by
   `get_arrow_extension_type()`, and read through `logical_types/identifier.py`
   (`logical_type_identifier`, `LogicalTypeIdentifier.text`). Never put a logical type's bare
@@ -374,8 +377,8 @@ A logical type's identifier is its Arrow extension name plus its Arrow extension
   not enter the value's preimage; the full identifier (name plus metadata) still enters every
   type, schema and cell hash.
 - Change a type's identifier when, and only when, an existing value would be stored or hashed
-  differently. It is not a package version. Built-in types use `version_metadata(N)`
-  (`{"version":N}`); a new built-in type must write one, never empty metadata.
+  differently. It is not a package version. Built-in types use `version_metadata(N, value_hash)`
+  (`{"value_hash":"stored","version":N}`); a new built-in type must write one, never empty metadata.
 - A changed identifier is a schema change: it moves stored paths and golden values of that
   type. Treat it like any other hash change (developer approval, migration assessment). There
   is no exemption for a logical type's own change (developer, November 15, 2026, ITL-946): if
@@ -413,6 +416,8 @@ A logical type's identifier is its Arrow extension name plus its Arrow extension
 Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
 `docs/reference/hashing.md` section 8.
 
+- The type passes its algorithm's label constant to ignore_metadata, which writes
+  value_hash beside ignore and version.
 - Storage and hashing are decided separately. A value of a library type (`numpy.ndarray`,
   later tensors and data frames) is stored with the library's own serialization and reads
   back as given. Its hash is defined by Orcapod on the content: never hash the stored bytes.
@@ -425,7 +430,7 @@ Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
   a data context ignores are declared once, in `hash_ignore` of
   `contexts/logical_types.json`, and referred to as `hash_ignore:<extension name>` by the
   logical type entry and the value handler entry.
-- The list is in the extension metadata, `{"ignore":[...],"version":N}` (sorted names,
+- The list is in the extension metadata, `{"ignore":[...],"value_hash":"<label>","version":N}` (sorted names,
   sorted keys, `ignore` always present), written only by `ignore_list.ignore_metadata`. Two
   lists are two logical types. Never put the list into a hash preimage: an ignored property's
   field is always written, with its canonical value.
@@ -453,6 +458,8 @@ Developer, November 12, 2026 (ITL-981); see `docs/concepts/arrays.md` and
 A class a user defines is one of two kinds (developer, November 12, 2026, ITL-972; see
 `docs/concepts/your-own-data-types.md`).
 
+- The user class metadata writer declares value_hash as stored at the top level,
+  beside category and the identity record.
 - An ordinary `@dataclass` or a pydantic model is an **exact** class: named by module path
   and qualified name, and one type only with itself. Never make two different exact classes
   equivalent (no declared names, no equivalence by description). Python subclassing still
@@ -472,7 +479,7 @@ A class a user defines is one of two kinds (developer, November 12, 2026, ITL-97
   only the declared class fields enter storage. Unrelated look-alike classes are refused.
 - The identity record (`logical_types/user_class_identity.py`) is `{kind, name, fields}`
   with JSON type tokens. The Arrow extension name is `name@<SHA-256 of the record>` and the
-  record is the extension metadata; together they are the logical type identifier. A nested
+  record is part of the extension metadata; together they are the logical type identifier. A nested
   class embeds its whole record and a logical-type field the whole identifier text, so a
   structural class can be rebuilt from metadata alone. A change to the record or token
   format moves every user-class identifier: treat it as a hash change.
@@ -606,6 +613,9 @@ stated with examples in `docs/reference/hashing.md`, "The hash label rule"): **a
 carries its label, except where it is written into a name, whose grammar fixes which
 algorithm produced it.**
 
+- A logical type imports the label constant from beside the algorithm and writes it
+  as value_hash in its extension metadata. A renamed label moves every hash the type's
+  identifier feeds.
 - A label names the algorithm that produced a digest (the whole procedure: canonical form,
   preparation, encoding, digest function) and nothing else. Format `<algorithm>_v<N>`,
   integer `N`: `semantic_v1`, `arrow_v1`, `arrow_ordered_v1`, `directory_v1`, `ndarray_v1`,
