@@ -52,10 +52,29 @@ class InMemoryArrowDatabase:
     def preview_appended_rows(self, stored: pa.Table, incoming: pa.Table) -> pa.Table:
         """Return ``stored`` followed by ``incoming``, as a read after the append gives them.
 
-        This store keeps a table's columns as they are: ``incoming`` holds every
-        stored column, taken by name.
+        Validate the incoming schema and match its columns by name, as for a write.
         """
-        return pa.concat_tables([stored, incoming.select(stored.column_names)])
+        if not incoming.num_rows:
+            return stored
+        incoming = self._validate_append_schema([stored.schema], incoming)
+        return pa.concat_tables([stored, incoming])
+
+    @staticmethod
+    def _validate_append_schema(held: list[pa.Schema], records: pa.Table) -> pa.Table:
+        """Validate field identities and align the incoming columns to the held order."""
+        # Check raw logical identifiers before comparing types, which may invoke
+        # an extension's serializer (ITL-1371).
+        identity = first_logical_identity_change(held, records)
+        if identity is not None:
+            raise InputValidationError(f"column {identity[0]!r}: {identity[1]}")
+        # The pending schema comes last and takes precedence over the stored one
+        # for column order (ITL-1367).
+        records = in_held_column_order(records, list(held[-1]) if held else None)
+        # A field's metadata and nested attributes must survive the append (ITL-1334).
+        changed = first_changed_column(held, records.schema)
+        if changed is not None:
+            raise InputValidationError(f"column {changed[0]!r}: {changed[1]}")
+        return records
 
     def __init__(
         self,
@@ -288,34 +307,12 @@ class InMemoryArrowDatabase:
             )
             if table is not None
         ]
-        # A column of another logical type would read back as the held one
-        # (ITL-1371): refused first, on the raw identifier bytes, before the
-        # reorder below compares types (which may call an extension's serializer),
-        # whatever skip_duplicates (as in every database).
-        identity = first_logical_identity_change(held, records)
-        if identity is not None:
+        try:
+            records = self._validate_append_schema(held, records)
+        except InputValidationError as exc:
             raise InputValidationError(
-                f"Cannot append to the table at {record_path!r}: column "
-                f"{identity[0]!r}: {identity[1]}. Nothing was written."
-            )
-        # Columns match by name: rows with the held columns in another order are
-        # put in the held order, the pending batch's, else the stored table's
-        # (ITL-1367).
-        held_table = self._pending_batches.get(record_key)
-        if held_table is None:
-            held_table = self._tables.get(record_key)
-        records = in_held_column_order(
-            records,
-            None if held_table is None else list(held_table.schema),
-        )
-        # The table holds one type per column: rows whose field metadata or nested
-        # field attributes differ would read back with the held ones (ITL-1334).
-        changed = first_changed_column(held, records.schema)
-        if changed is not None:
-            raise InputValidationError(
-                f"Cannot append to the table at {record_path!r}: column "
-                f"{changed[0]!r}: {changed[1]}. Nothing was written."
-            )
+                f"Cannot append to the table at {record_path!r}: {exc}. Nothing was written."
+            ) from exc
 
         # Deduplicate within the incoming batch (keep last)
         records = self._deduplicate_within_table(records)

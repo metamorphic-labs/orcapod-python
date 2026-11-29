@@ -669,11 +669,14 @@ def test_a_clean_cache_accepts_a_sorted_first_delivery(custom_tags: bool) -> Non
 
 
 @pytest.mark.parametrize("store", ["memory", "delta"])
+@pytest.mark.parametrize(
+    "suffix", ["custom", "ab12", "f81d4fae7dec11d0a76500a0c91e6bf6"]
+)
 def test_a_source_adapter_can_cache_custom_provenance_without_a_generated_id(
-    tmp_path: Path, store: str
+    tmp_path: Path, store: str, suffix: str
 ) -> None:
     """A custom provenance token can describe more than one distinct row."""
-    provenance = ["source_id::custom", "record_id::custom"]
+    provenance = [f"source_id::{suffix}", f"record_id::{suffix}"]
     table = pa.table({"id": [1, 2], "value": [10, 20]})
     for name, value in zip(
         provenance, ["arrow_table_v1:readings", "shared"], strict=True
@@ -727,8 +730,12 @@ def test_a_source_adapter_can_cache_custom_provenance_without_a_generated_id(
 
 @pytest.mark.parametrize("store", ["memory", "delta"])
 @pytest.mark.parametrize("adapter_writes_first", [True, False])
+@pytest.mark.parametrize("delivery", ["source", "adapter", "bound-adapter"])
 def test_a_transparent_adapter_preserves_the_generated_cache_id(
-    tmp_path: Path, store: str, adapter_writes_first: bool
+    tmp_path: Path,
+    store: str,
+    adapter_writes_first: bool,
+    delivery: str,
 ) -> None:
     """Redelivering through an adapter preserves refusal of later changed rows."""
 
@@ -742,10 +749,15 @@ def test_a_transparent_adapter_preserves_the_generated_cache_id(
     original = source(10)
 
     class TransparentSource:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(original, name)
+        def __init__(self, delegate: ArrowTableSource) -> None:
+            self.delegate = delegate
 
-    adapter = cast(SourceProtocol, cast(object, TransparentSource()))
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("_"):
+                raise AttributeError(name)
+            return getattr(self.delegate, name)
+
+    adapter = cast(SourceProtocol, cast(object, TransparentSource(original)))
     database = (
         InMemoryArrowDatabase() if store == "memory" else DeltaTableDatabase(tmp_path)
     )
@@ -754,11 +766,27 @@ def test_a_transparent_adapter_preserves_the_generated_cache_id(
     assert seeded.as_table().num_rows == 1
     assert CachedSource(second, database).as_table().num_rows == 1
     before = _stored_cache(seeded, database)
-    changed = source(11).cached(database)
+    modified = source(11)
+    updated: SourceProtocol = modified
+    if delivery != "source":
+        updated = cast(SourceProtocol, cast(object, TransparentSource(modified)))
+    if delivery == "bound-adapter":
+        proxy = SourceProxy(
+            modified.source_id,
+            modified.content_hash().to_string(),
+            modified.pipeline_hash().to_string(),
+            *modified.output_schema(),
+        )
+        proxy.bind(updated)
+        updated = proxy
+    changed = CachedSource(updated, database)
     assert changed.cache_path == seeded.cache_path
-    with pytest.raises(CachedSourceChangedRowError, match="the source delivered"):
+    with pytest.raises(CachedSourceChangedRowError) as refused:
         _ = changed.as_table()
-    assert _stored_cache(seeded, database).equals(before)
+    after = _stored_cache(seeded, database)
+    assert after.num_rows == before.num_rows == 1
+    assert after.equals(before)
+    assert "the source delivered" in str(refused.value)
 
 
 @pytest.mark.parametrize("reordered", ["stored", "delivered", "both"])

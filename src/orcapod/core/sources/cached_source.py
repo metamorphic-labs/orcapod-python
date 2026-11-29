@@ -2,6 +2,7 @@ from __future__ import annotations
 
 
 import logging
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -632,17 +633,20 @@ class CachedSource(RootSource):
         if records is None:
             return
         records = keep_rows_of_data_context(records, self.data_context_key)
-        source = self._source
-        id_column = (
-            source._generated_record_id_column
-            if isinstance(source, RootSource)
-            else None
-        )
-        if id_column is None or id_column not in live_with_hash.column_names:
+        id_column = getattr(self._source, "_generated_record_id_column", None)
+        if id_column is not None and id_column not in live_with_hash.column_names:
             return
         stored_id_column = self._stored_record_id_column()
         if stored_id_column is None or stored_id_column not in records.column_names:
             return
+        if id_column is None:
+            # A public adapter may carry the writer's generated pair without
+            # exposing RootSource's declaration.
+            source_id_column, id_column = arrow_utils.system_tag_column_names(
+                stored_id_column.split(constants.BLOCK_SEPARATOR, 1)[1]
+            )
+            if not {source_id_column, id_column} <= set(live_with_hash.column_names):
+                return
         cached: dict[str, set[bytes | None]] = {}
         for record_id, record_hash in zip(
             cast("list[str]", records.column(stored_id_column).to_pylist()),
@@ -738,14 +742,13 @@ class CachedSource(RootSource):
             return None
         prefix = constants.SYSTEM_TAG_RECORD_ID_PREFIX + constants.BLOCK_SEPARATOR
         suffix = second.name.removeprefix(prefix)
-        # Generated names end in a schema digest, while custom pairs can use
-        # arbitrary names. A non-hex suffix cannot identify a generated pair.
-        if (
-            suffix
-            and len(suffix) % 2 == 0
-            and all(char in "0123456789abcdef" for char in suffix)
-            and (first.name, second.name) == arrow_utils.system_tag_column_names(suffix)
-        ):
+        # A source's own pair has exactly one full SHA-256 schema digest.
+        # Join and MergeJoin append a pipeline digest and position; Batch and
+        # GroupBy append a pipeline digest. Those paths identify upstream rows.
+        if re.fullmatch(r"[0-9a-f]{64}", suffix) and (
+            first.name,
+            second.name,
+        ) == arrow_utils.system_tag_column_names(suffix):
             return second.name
         # A reordered write can be recognized only with the declaration's
         # exact generated name. A similarly named custom pair is insufficient.
@@ -1218,13 +1221,12 @@ class CachedSource(RootSource):
         token = _PREPARED_CACHE_READS.set(preparation)
         try:
             delivery = self._prepare_delivery(pending)
-            # Publish from the inside out. A successful read still uses each
-            # database's actual presentation order. The preview checked the
-            # same record ids and hashes without modifying any store.
+            # Publish from the inside out. Prepare replayed deliveries again
+            # because they use the database's actual presentation order.
             preparation.publishing = True
             for prepared in pending:
                 accepted = (
-                    prepared.cache._live_records()
+                    prepared.cache._prepare_ingestion()
                     if prepared.reads_prepared_cache
                     else prepared.delivery
                 )
@@ -1232,7 +1234,7 @@ class CachedSource(RootSource):
                     accepted, prepared.seen
                 )
             if pending:
-                delivery = self._live_records()
+                delivery = self._prepare_ingestion()
             return self._publish_stream(delivery, seen)
         finally:
             _PREPARED_CACHE_READS.reset(token)
