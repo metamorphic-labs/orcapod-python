@@ -117,7 +117,11 @@ class LogicalTypeIdentifierError(ValueError):
 
 
 class ValueHashMismatchError(LogicalTypeIdentifierError):
-    """A logical type's column value hash cannot be honored in this context."""
+    """A logical type's column value hash cannot be honored in this context.
+
+    `column` names the top-level column. `field_path` includes that column and
+    each nested Arrow field leading to the identifier.
+    """
 
     def __init__(
         self,
@@ -125,22 +129,33 @@ class ValueHashMismatchError(LogicalTypeIdentifierError):
         declared: str,
         found: str,
         column: str | None = None,
+        *,
+        field_path: tuple[str, ...] = (),
     ) -> None:
         self.stored = identifier
         self.readable = ()
         self.column = column
+        self.field_path = field_path or (() if column is None else (column,))
         self.declared = declared
         self.found = found
         subject = f"Column {column!r}" if column is not None else "Logical type"
+        if len(self.field_path) > 1:
+            subject = f"Field {'.'.join(self.field_path)!r}"
         ValueError.__init__(
             self,
             f"{subject} {identifier.text!r} declares value_hash {declared!r}, "
             f"but the data context has {found}.",
         )
 
-    def for_column(self, column: str) -> ValueHashMismatchError:
-        """Return the mismatch with the column name and any existing notes."""
-        error = ValueHashMismatchError(self.stored, self.declared, self.found, column)
+    def for_column(
+        self, column: str, *, field_path: tuple[str, ...] = ()
+    ) -> ValueHashMismatchError:
+        """Return the mismatch with the column name, field path and existing notes."""
+        if not field_path:
+            field_path = (column, *self.field_path[1:])
+        error = ValueHashMismatchError(
+            self.stored, self.declared, self.found, column, field_path=field_path
+        )
         for note in getattr(self, "__notes__", ()):
             error.add_note(note)
         return error

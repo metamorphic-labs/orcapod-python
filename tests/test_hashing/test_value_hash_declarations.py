@@ -417,7 +417,7 @@ def test_storage_form_tensor_mismatch_names_faulting_field(
         )
     if reverse:
         stored = stored.select(list(reversed(stored.column_names)))
-    column = "payload.bad" if nested_field else "bad"
+    path = ("payload", "bad") if nested_field else ("bad",)
 
     with pytest.raises(ValueHashMismatchError) as source_error:
         ArrowTableSource(
@@ -426,4 +426,6 @@ def test_storage_form_tensor_mismatch_names_faulting_field(
     with pytest.raises(ValueHashMismatchError) as semantic_error:
         reader.semantic_hasher.hash_object(stored)
     for error in (source_error.value, semantic_error.value):
-        _assert_mismatch(error, column, identifier, "torch_tensor_v1", "storage type")
+        _assert_mismatch(error, path[0], identifier, "torch_tensor_v1", "storage type")
+        assert error.field_path == path
+        assert ".".join(path) in str(error)

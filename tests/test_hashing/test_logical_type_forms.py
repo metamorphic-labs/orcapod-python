@@ -620,6 +620,7 @@ def test_a_nested_labelled_field_in_storage_form_is_refused(container: str) -> N
                 tag_only_columns=True,
             )
         assert raised.value.column == data_names[0]
+        assert raised.value.field_path == (data_names[0], "p")
         assert raised.value.stored.name == "orcapod.file"
         assert raised.value.declared == "sha256"
 

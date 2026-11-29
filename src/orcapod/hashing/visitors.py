@@ -268,8 +268,8 @@ class SemanticHashingVisitor(ArrowTypeDataVisitor):
             self._check_metadata_field(field)
             return field.with_type(self.hashed_type(arrow_type))
         except ValueHashMismatchError as exc:
-            path = field.name if exc.column is None else f"{field.name}.{exc.column}"
-            raise exc.for_column(path) from exc
+            path = (field.name, *exc.field_path)
+            raise exc.for_column(field.name, field_path=path) from exc
 
     def hashed_type(self, arrow_type: "pa.DataType") -> "pa.DataType":
         """Return the type the members of ``arrow_type`` are hashed under.
