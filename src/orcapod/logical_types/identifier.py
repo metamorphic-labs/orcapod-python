@@ -135,7 +135,9 @@ class ValueHashMismatchError(LogicalTypeIdentifierError):
         self.stored = identifier
         self.readable = ()
         self.column = column
-        self.field_path = field_path or (() if column is None else (column,))
+        self.field_path: tuple[str, ...] = field_path or (
+            () if column is None else (column,)
+        )
         self.declared = declared
         self.found = found
         subject = f"Column {column!r}" if column is not None else "Logical type"
