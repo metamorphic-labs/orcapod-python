@@ -22,6 +22,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import unquote
 
 import pyarrow as pa
 
@@ -392,6 +393,53 @@ def _parse_dsn(dsn: str) -> list[psycopg.pq.ConninfoOption]:
     except (OperationalError, UnicodeError):
         pass
     raise ProgrammingError("Invalid PostgreSQL connection string.")
+
+
+# libpq's password parameters through version 18. With psycopg installed, use
+# libpq's own classification so later parameters are covered too.
+_DSN_SECRET_KEYS = frozenset({"password", "sslpassword", "oauth_client_secret"})
+_CONNINFO_OPTION = re.compile(
+    r"""
+    (?P<key>[^=\s]+)\s*=\s*
+    (?:
+        '(?:[^'\\]|\\(?:.|\Z))*(?:'|\Z)  # Single-quoted value.
+        | (?!')(?:[^\s\\]|\\(?:.|\Z))*  # Unquoted value.
+    )
+    """,
+    re.ASCII | re.DOTALL | re.VERBOSE,
+)
+
+
+def _dsn_without_psycopg(dsn: str) -> str:
+    """Strip known secrets from a libpq URI or keyword/value connection string."""
+    if not dsn.startswith(("postgresql://", "postgres://")):
+        # Match whole options so a quoted or escaped public value can contain
+        # any text, including what looks like a separate password parameter.
+        return _CONNINFO_OPTION.sub(
+            lambda option: (
+                "" if option["key"].lower() in _DSN_SECRET_KEYS else option[0]
+            ),
+            dsn,
+        )
+
+    scheme, separator, location = dsn.partition("://")
+    # Like libpq, look for the first @ before the first slash. A raw question
+    # mark in user info does not start the query.
+    userinfo, at, _ = location.partition("/")[0].partition("@")
+    user, _, password = userinfo.partition(":")
+    prefix = scheme + separator
+    if at:
+        prefix += (user if password else userinfo) + at
+        location = location[len(userinfo) + 1 :]
+    address, question, query = location.partition("?")
+    public_query = "&".join(
+        field
+        for field in query.split("&")
+        if unquote(field.partition("=")[0]).lower() not in _DSN_SECRET_KEYS
+    )
+    if public_query or public_query == query:
+        return prefix + address + question + public_query
+    return prefix + address
 
 
 def _psycopg_server(dsn: str) -> tuple[str, str]:
@@ -1051,19 +1099,20 @@ class PostgreSQLConnector:
 
     def to_config(self) -> dict[str, Any]:
         """Serialize libpq connection settings with secret parameters omitted."""
-        return self.config_for_resave(
-            {"connector_type": "postgresql", "dsn": self._dsn}
-        )
+        return {"connector_type": "postgresql", "dsn": self._dsn_for_save(self._dsn)}
 
     @staticmethod
-    def _dsn_for_save(dsn: str) -> str:
+    def _dsn_for_save(dsn: str, *, preserve_clean: bool = False) -> str:
         """Keep libpq parameters that it does not mark as passwords."""
         from psycopg.conninfo import make_conninfo
 
+        options = [option for option in _parse_dsn(dsn) if option.val is not None]
+        if preserve_clean and all(option.dispchar != b"*" for option in options):
+            return dsn
         return make_conninfo(
             **{
                 option.keyword.decode(): option.val.decode()
-                for option in _parse_dsn(dsn)
+                for option in options
                 if option.val is not None and option.dispchar != b"*"
             }
         )
@@ -1073,17 +1122,21 @@ class PostgreSQLConnector:
         """Make a legacy config safe to retain when its connection could not open."""
         if "dsn" not in config:
             return config
-        dsn = config["dsn"]
-        if isinstance(dsn, str):
-            try:
-                return {**config, "dsn": cls._dsn_for_save(dsn)}
-            except (ImportError, UnicodeError):
-                # Handle a missing psycopg before looking up its exception type.
-                pass
-            except psycopg.ProgrammingError:
-                pass
-        # Without a parseable DSN, a later load needs a new binding.
-        return {key: value for key, value in config.items() if key != "dsn"}
+        dsn: object = config["dsn"]
+        if not isinstance(dsn, str):
+            del config["dsn"]
+            return config
+        try:
+            saved_dsn = cls._dsn_for_save(dsn, preserve_clean=True)
+        except ImportError:
+            # Handle a missing psycopg before looking up its exception type.
+            saved_dsn = _dsn_without_psycopg(dsn)
+        except (UnicodeError, psycopg.ProgrammingError):
+            del config["dsn"]
+            return config
+        if saved_dsn != dsn:
+            config["dsn"] = saved_dsn
+        return config
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> PostgreSQLConnector:

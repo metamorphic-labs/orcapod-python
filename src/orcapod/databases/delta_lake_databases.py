@@ -3781,10 +3781,11 @@ class DeltaTableDatabase:
             "allow_schema_evolution": self.allow_schema_evolution,
         }
         if self._storage_options or self._redacted_storage_option_names:
-            config["storage_options"] = (
+            options = (
                 dict.fromkeys(self._redacted_storage_option_names)
                 | self._storage_options
             )
+            config["storage_options"] = dict(sorted(options.items()))
         return self.config_for_resave(config)
 
     @classmethod
@@ -3792,16 +3793,16 @@ class DeltaTableDatabase:
         """Apply the storage-option policy to a config, even if it failed to rebuild."""
         if "storage_options" not in config:
             return config
-        options = config["storage_options"]
-        if not isinstance(options, dict):
-            return {**config, "storage_options": None}
-        return {
-            **config,
-            "storage_options": {
-                name: _saved_storage_option_value(name, value)
-                for name, value in sorted(cast("dict[str, object]", options).items())
-            },
-        }
+        options: object = config["storage_options"]
+        if isinstance(options, dict):
+            options = cast("dict[str, object]", options)
+            for name, value in options.items():
+                saved = _saved_storage_option_value(name, value)
+                if saved is not value:
+                    options[name] = saved
+        else:
+            config["storage_options"] = None
+        return config
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> "DeltaTableDatabase":

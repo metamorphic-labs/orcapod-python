@@ -20,7 +20,6 @@ from orcapod.databases.postgresql_connector import (
     _pg_type_to_arrow,
 )
 from orcapod.protocols.db_connector_protocol import DBConnectorProtocol
-from orcapod.utils.lazy_module import LazyModule
 
 
 class TestPgTypeToArrow:
@@ -246,22 +245,6 @@ class TestConfig:
             PostgreSQLConnector("postgresq://user:password-marker@localhost/db")
         assert "password-marker" not in str(failure.value)
         assert failure.value.__context__ is None
-
-    def test_legacy_config_drops_the_dsn_without_the_postgresql_extra(self) -> None:
-        config = {
-            "connector_type": "postgresql",
-            "dsn": "postgresql://user:legacy-marker@localhost/test",
-        }
-        with (
-            patch.object(PostgreSQLConnector, "_dsn_for_save", side_effect=ImportError),
-            patch(
-                "orcapod.databases.postgresql_connector.psycopg",
-                LazyModule("missing_psycopg_for_test"),
-            ),
-        ):
-            assert PostgreSQLConnector.config_for_resave(config) == {
-                "connector_type": "postgresql"
-            }
 
     def test_from_config_reads_legacy_password(self) -> None:
         with patch("psycopg.connect") as mock_connect:

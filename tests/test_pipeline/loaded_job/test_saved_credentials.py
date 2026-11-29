@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -36,6 +37,7 @@ from orcapod.sources import (
 SECRET = "SYNTHETIC-SECRET-123"
 PASSWORD = "synthetic-postgres-password"
 SSL_PASSWORD = "synthetic-ssl-password"
+CLEAN_DSN = "postgresql://user@localhost:5432/mydb?application_name=app%20name"
 PUBLIC_OPTIONS = {
     "AWS_REGION": "us-east-1",
     "aws_DEFAULT_region": "us-east-2",
@@ -472,10 +474,11 @@ def test_legacy_delta_options_load_and_are_scrubbed_on_resave(
     raw = path.read_text()
     for secret in PRIVATE_OPTIONS.values():
         assert secret not in raw
-    assert json.loads(raw)["bindings"][slot] == {
+    expected = {
         **data["bindings"][slot],
         "storage_options": PUBLIC_OPTIONS | dict.fromkeys(PRIVATE_OPTIONS),
     }
+    assert json.dumps(json.loads(raw)["bindings"][slot]) == json.dumps(expected)
 
 
 def test_cached_source_fallback_scrubs_a_legacy_dsn(
@@ -498,6 +501,120 @@ def test_cached_source_fallback_scrubs_a_legacy_dsn(
     assert PASSWORD not in json.dumps(saved) + caplog.text
     assert SSL_PASSWORD not in json.dumps(saved) + caplog.text
     assert saved["inner_source"]["dsn"] == source.to_config()["dsn"]
+
+
+@pytest.mark.parametrize("binding", ["postgresql", "delta", "nested"])
+def test_resaving_clean_retained_blocks_preserves_saved_bytes(
+    tmp_path: Path, postgres: MagicMock, binding: str
+) -> None:
+    path = tmp_path / "original.json"
+    store = tmp_path / "store"
+    database = DeltaTableDatabase(store, storage_options=PUBLIC_OPTIONS)
+    source: RootSource
+    if binding == "delta":
+        source = _arrow_source()
+    else:
+        source = PostgreSQLTableSource(CLEAN_DSN, "records", tag_only_columns=True)
+        if binding == "nested":
+            source = CachedSource(
+                DerivedSource(source, tags_as_data={"t1": "copy"}, source_id="derived"),
+                cache_database=database,
+            )
+    _ = _save(path, source, database if binding == "delta" else None)
+    data = json.loads(path.read_text())
+    bindings = data["bindings"]
+    (source_config,) = bindings["sources"].values()
+    # Use the spelling and insertion order that the legacy writer emitted.
+    if binding == "postgresql":
+        source_config["dsn"] = CLEAN_DSN
+    elif binding == "delta":
+        bindings["database"]["storage_options"] = PUBLIC_OPTIONS
+    else:
+        source_config["inner_source"]["origin"]["dsn"] = CLEAN_DSN
+        source_config["cache_database"]["storage_options"] = PUBLIC_OPTIONS
+    _ = path.write_text(json.dumps(data, indent=2))
+
+    store.rmdir()
+    store.touch()
+    postgres.side_effect = RuntimeError("connection unavailable")
+    loaded = PipelineJob.load(path)
+    if binding == "delta":
+        assert loaded.database is None
+    else:
+        assert len(loaded.unbound_sources) == 1
+    target = tmp_path / "resaved.json"
+    loaded.save(target)
+    field = "database" if binding == "delta" else "sources"
+    assert json.dumps(json.loads(target.read_text())["bindings"][field], indent=2) == (
+        json.dumps(bindings[field], indent=2)
+    )
+
+
+@pytest.mark.parametrize(
+    ("legacy_dsn", "saved_dsn"),
+    [
+        pytest.param(CLEAN_DSN, CLEAN_DSN, id="clean-uri"),
+        pytest.param(
+            "  host = localhost  application_name='password=public label' user=user",
+            "  host = localhost  application_name='password=public label' user=user",
+            id="clean-conninfo",
+        ),
+        pytest.param(
+            "postgres://u%3As:secret%2Fword@localhost:5432/mydb?"
+            "application_name=app%20name&%70assword=query-secret&"
+            "%73slpassword=ssl-secret&connect_timeout=3",
+            "postgres://u%3As@localhost:5432/mydb?"
+            "application_name=app%20name&connect_timeout=3",
+            id="credential-uri",
+        ),
+        pytest.param(
+            "host=localhost password = 'secret\\' word' "
+            "application_name='password=public label' sslpassword=ssl\\ secret "
+            "user=user password=''oauth_client_secret='oauth marker'",
+            "host=localhost  application_name='password=public label'  user=user ",
+            id="credential-conninfo",
+        ),
+    ],
+)
+def test_resaving_without_postgresql_extra_keeps_rebuildable_dsn(
+    tmp_path: Path,
+    postgres: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_dsn: str,
+    saved_dsn: str,
+) -> None:
+    path = tmp_path / "original.json"
+    source = PostgreSQLTableSource(CLEAN_DSN, "records", tag_only_columns=True)
+    _ = _save(path, source)
+    data = json.loads(path.read_text())
+    (slot,) = data["bindings"]["sources"]
+    data["bindings"]["sources"][slot]["dsn"] = legacy_dsn
+    _ = path.write_text(json.dumps(data))
+    original_import = builtins.__import__
+
+    def without_psycopg(
+        name: str,
+        globals: Mapping[str, object] | None = None,
+        locals: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> object:
+        if name == "psycopg" or name.startswith("psycopg."):
+            raise ModuleNotFoundError(name=name)
+        return original_import(name, globals, locals, fromlist, level)
+
+    target = tmp_path / "resaved.json"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(builtins, "__import__", without_psycopg)
+        loaded = PipelineJob.load(path)
+        assert loaded.unbound_sources == [slot]
+        loaded.save(target)
+
+    actual = json.loads(target.read_text())["bindings"]["sources"][slot]["dsn"]
+    assert actual == saved_dsn
+    restored = PipelineJob.load(target)
+    assert list(restored.sources) == [slot]
+    postgres.assert_called_with(saved_dsn, autocommit=False)
 
 
 @pytest.mark.parametrize("wrapper", ["table", "generic", "derived", "cached", "delta"])
