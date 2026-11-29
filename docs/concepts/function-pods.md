@@ -384,7 +384,7 @@ try:
     list(end_naive.pod(sessions).iter_data())
 except OutputTypeError as err:
     print(err)
-# Function 'end_naive' returned datetime.datetime for output 'ended', which is declared datetime.datetime: Naive datetime (no timezone info) is not supported under the current 'strict' timezone policy: a datetime is stored as an instant, in UTC, and a value without a time zone names no instant. The output does not conform. Use a timezone-aware datetime: attach the time zone its wall time is in, e.g. value.replace(tzinfo=timezone.utc) when it is UTC or value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone (value.astimezone() takes this machine's local time zone).
+# Function 'end_naive' returned datetime.datetime for output 'ended', which is declared datetime.datetime: Naive datetimes are refused because storing an instant in UTC requires a time zone. The output does not conform. Attach the time zone of the wall time. Use value.replace(tzinfo=timezone.utc) when it is UTC or value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone (value.astimezone() takes this machine's local time zone).
 
 @function_pod(output_keys="ended")
 def end(started: datetime) -> datetime:

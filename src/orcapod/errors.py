@@ -130,14 +130,10 @@ class NaiveDatetimeError(UnstorableDatetimeError):
     UTC instead.
     """
 
-    reason = (
-        "Naive datetime (no timezone info) is not supported under the current "
-        "'strict' timezone policy: a datetime is stored as an instant, in UTC, and a "
-        "value without a time zone names no instant"
-    )
+    reason = "Naive datetimes are refused because storing an instant in UTC requires a time zone"
     hint = (
-        "Use a timezone-aware datetime: attach the time zone its wall time is in, "
-        "e.g. value.replace(tzinfo=timezone.utc) when it is UTC or "
+        "Attach the time zone of the wall time. "
+        "Use value.replace(tzinfo=timezone.utc) when it is UTC or "
         'value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone '
         "(value.astimezone() takes this machine's local time zone)"
     )
