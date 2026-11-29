@@ -38,7 +38,7 @@ from orcapod.core.streams.view import (
     StreamView,
 )
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
-from orcapod.core.database_writes import track_database_write
+from orcapod.core.database_writes import note_completion_hit, track_database_write
 from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
@@ -464,6 +464,7 @@ def _execute_side_effect_row(
             exc.add_context(node_label=pod_name, tag=tag.as_dict())
             raise
         if prior is not None:
+            note_completion_hit(pipeline_database, table_path, entry_id)
             return (tag, data)  # already completed — re-emit without re-delivery
 
     # 3. Build InvocationContext (invocation_hash derived lazily via format_id()).

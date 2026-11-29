@@ -85,7 +85,22 @@ class DatabaseWrites:
         ],
         store_schema: Callable[[WriteDatabase, tuple[str, ...]], str | None],
         supports_enrollment: Callable[[WriteDatabase], bool],
+        retry_log_queues: Collection[int],
     ) -> None:
+        """Create a collector for one run.
+
+        Args:
+            owned: Database views covered by the job's existing flush sequence.
+            shared_queue: Returns a view's queue, or None if it is unknown.
+            all_durable: Checks whether every ID is committed at a path and
+                schema. Buffered rows alone do not count.
+            store_schema: Returns the schema for a path, or None if the store
+                has no separate schema identity.
+            supports_enrollment: Checks whether the store can distinguish new
+                writes from retained or durable rows.
+            retry_log_queues: Queues with unfinished flushes that a replay can
+                retire once every remembered log ID is durable.
+        """
         self._owned: tuple[WriteDatabase, ...] = owned
         self._shared_queue: Callable[[WriteDatabase], object | None] = shared_queue
         self._queues: dict[int, tuple[WriteDatabase, object | None]] = {}
@@ -94,6 +109,7 @@ class DatabaseWrites:
         ] = all_durable
         self._store_schema = store_schema
         self._supports_enrollment = supports_enrollment
+        self._retry_log_queues = retry_log_queues
         self._covered: set[int] = {self.queue_id(database) for database in owned}
         self._writes: dict[tuple[int, LogTable], _Write] = {}
         self._duplicate_logs: dict[
@@ -208,6 +224,26 @@ class DatabaseWrites:
             return False
         return bool(logs)
 
+    def note_completion_hit(
+        self, database: WriteDatabase, path: tuple[str, ...], record_id: bytes
+    ) -> None:
+        """Remember a delivery replay for committed-only verification at flush time."""
+        if not self._retry_log_queues or not self._supports_enrollment(database):
+            return
+        queue = self.queue_id(database)
+        if queue not in self._retry_log_queues:
+            return
+        try:
+            key = (
+                queue,
+                (self._store_schema(database, path), database.base_path + path),
+            )
+        except Exception:
+            # Without the schema, this hit cannot retire the outstanding retry.
+            logger.debug("Could not identify the replayed receipt table", exc_info=True)
+            return
+        self._duplicate_logs.setdefault(key, (database, set()))[1].add(record_id)
+
     @contextmanager
     def track(
         self,
@@ -251,32 +287,48 @@ class DatabaseWrites:
                 )
             return
 
-        log_ids: set[bytes] = set() if function else set(record_ids)
-        if previous is not None:
-            yield
-            previous.log_ids.update(log_ids)
-            return
         try:
             yield
         except Exception:
             # A write can queue records and then fail an automatic table commit.
-            # Keep any such attachment eligible for the job's best-effort flush.
+            # Keep only confirmed pending IDs and preserve the original failure.
+            pending: list[bytes] = []
             for row in record_ids:
                 try:
                     if database.pending_result(path, row) is not None:
-                        if not self._covered_by_owned_wrapper(database, path, (row,)):
-                            self._writes[key] = _Write(database, row, function, log_ids)
-                        break
+                        pending.append(row)
                 except (ValueError, OrcapodDatabaseError):
                     continue
+                except Exception:
+                    logger.debug("Could not check for a pending write", exc_info=True)
+            if previous is not None:
+                previous.log_ids.update(pending)
+            elif pending:
+                try:
+                    covered = self._covered_by_owned_wrapper(database, path, pending)
+                except Exception:
+                    logger.debug(
+                        "Could not check the pending write's queue", exc_info=True
+                    )
+                    covered = False
+                if not covered:
+                    self._writes[key] = _Write(
+                        database,
+                        pending[0],
+                        function,
+                        set() if function else set(pending),
+                    )
             raise
-        if not self._covered_by_owned_wrapper(database, path, record_ids):
+        log_ids: set[bytes] = set() if function else set(record_ids)
+        if previous is not None:
+            previous.log_ids.update(log_ids)
+        elif not self._covered_by_owned_wrapper(database, path, record_ids):
             self._writes[key] = _Write(database, record_ids[0], function, log_ids)
 
     def exclude_unpublished_result(
         self, database: WriteDatabase, path: tuple[str, ...]
     ) -> None:
-        """Leave dry-run results queued when the table commit kept them there."""
+        """Keep an unpublished result from enrolling a queue on its own."""
         queue = self.queue_id(database)
         if self.covers(queue) or not self._supports_enrollment(database):
             return
@@ -319,8 +371,17 @@ def track_database_write(
         yield
 
 
+def note_completion_hit(
+    database: WriteDatabase, path: tuple[str, ...], record_id: bytes
+) -> None:
+    """Report a side-effect completion hit to the enclosing job run."""
+    run = _run_writes.get()
+    if run is not None:
+        run.note_completion_hit(database, path, record_id)
+
+
 def exclude_unpublished_result(database: WriteDatabase, path: tuple[str, ...]) -> None:
-    """Keep a dry-run result queued when the job's store did not publish it."""
+    """Keep a dry-run result from independently triggering a whole flush."""
     run = _run_writes.get()
     if run is not None:
         run.exclude_unpublished_result(database, path)

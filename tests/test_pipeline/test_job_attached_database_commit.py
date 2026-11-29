@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from unittest.mock import Mock
 
 import deltalake
+import psycopg
 import pyarrow as pa
 import pytest
 from typing_extensions import override
@@ -29,7 +31,7 @@ from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
-from orcapod.side_effects import SideEffectPod
+from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
 
@@ -941,6 +943,109 @@ async def test_retry_commits_a_pending_side_effect_receipt_without_redelivery(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("scenario", ["partial_threshold_failure", "durable_receipts"])
+async def test_attachment_retry_checks_all_receipts(
+    tmp_path: Path,
+    runner: str,
+    source: ArrowTableSource,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Retire a receipt retry only when all its IDs are durable."""
+    partial = scenario == "partial_threshold_failure"
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    attached = DeltaTableDatabase(tmp_path, batch_size=2 if partial else 100)
+    second = DeltaTableDatabase(tmp_path)
+    delivered: list[tuple[int, int]] = []
+
+    def deliver(ctx: InvocationContext, x: int, y: int) -> None:
+        delivered.append((x, y))
+
+    with job:
+        _ = SideEffectPod(
+            deliver, config=SideEffectPodConfig(track_completion=not partial)
+        )(source, label="delivery")
+    job.nodes["delivery"].attach_databases(pipeline_database=attached)
+
+    def fail_flush() -> None:
+        raise OSError("temporary whole-flush failure")
+
+    def fail_threshold(path: tuple[str, ...]) -> None:
+        raise OSError("temporary threshold failure")
+
+    with monkeypatch.context() as patch:
+        add_record = Mock(wraps=attached.add_record)
+        patch.setattr(attached, "add_record", add_record)
+        patch.setattr(attached, "flush", fail_flush)
+        if partial:
+            patch.setattr(attached, "flush_batch", fail_threshold)
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+    path = add_record.call_args.args[0]
+    receipts = attached.get_all_records(path, "__record_id")
+    assert receipts is not None and receipts.num_rows == 2
+    second.add_records(path, receipts.slice(0, 1) if partial else receipts, flush=True)
+    attached.refresh_table(path)
+    attached.add_record(("pending",), b"unrelated", pa.table({"value": [3]}))
+    await _run(job, runner)
+
+    committed = DeltaTableDatabase(tmp_path).get_all_records(path)
+    assert committed is not None and committed.num_rows == 2
+    assert (tmp_path / "pending" / "_delta_log").exists() == partial
+    if not partial:
+        assert sorted(delivered) == [(1, 3), (2, 4)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_failed_attachment_write_preserves_original_error(
+    runner: str, source: ArrowTableSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver failure during the pending-row lookup cannot replace a write error."""
+    connector = CommitConnector()
+    attached = ConnectorArrowDatabase(connector)
+    job = _make_job(InMemoryArrowDatabase(), attached, source)
+    write_error = OSError("original write failure")
+    write_failed = False
+    get_tables = connector.get_table_names
+
+    def fail_write(records: pa.Table) -> None:
+        nonlocal write_failed
+        write_failed = True
+        raise write_error
+
+    def get_table_names() -> list[str]:
+        if write_failed:
+            raise psycopg.OperationalError("pending-row lookup failed")
+        return get_tables()
+
+    monkeypatch.setattr(connector, "validate_records", fail_write)
+    monkeypatch.setattr(connector, "get_table_names", get_table_names)
+    with pytest.raises(OrcapodDatabaseWriteError) as error:
+        await _run(job, runner)
+    assert error.value.__cause__ is write_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_load_only_ignores_transient_opaque_queue_probe_failure(
+    runner: str, source: ArrowTableSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A forwarding wrapper needs no queue identity for a load-only run."""
+    database = ConnectorArrowDatabase(CommitConnector())
+    job = PipelineJob(name="job", database=ProtocolDatabase(database))
+    with job:
+        total.pod(source, label="sum")
+
+    def fail_guard(*args: object) -> None:
+        raise psycopg.OperationalError("could not read the current schema")
+
+    monkeypatch.setattr(ConnectorArrowDatabase, "guard_record", fail_guard)
+    await _run(job, runner, load_only=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
 @pytest.mark.parametrize("backend", ["delta", "connector"])
 async def test_wrapped_duplicate_replay_leaves_other_rows_pending(
     tmp_path: Path,
@@ -972,10 +1077,7 @@ async def test_wrapped_duplicate_replay_leaves_other_rows_pending(
         original()
 
     monkeypatch.setattr(attachment, "flush", flush)
-    try:
-        await _run(job, runner)
-    except OrcapodDatabaseWriteError:
-        pass  # The reviewed head enrolled the forwarding wrapper.
+    await _run(job, runner)
     other.nodes["grouped"].run()
     (log_path,) = second.list_table_paths()
     attachment.refresh_table(log_path)

@@ -25,9 +25,9 @@ from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
-from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.databases._pending_commits import PendingCommit
+from orcapod.databases.utils import as_table_committing, sql_table_identifier
 from orcapod.errors import (
     InconsistentSourceError,
     OrcapodDatabaseError,
@@ -63,7 +63,7 @@ from orcapod.pipeline.source_consistency import (
     require_live_source_bindings,
 )
 from orcapod.protocols import core_protocols as cp
-from orcapod.databases.utils import as_table_committing, sql_table_identifier
+from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.types import NodeConfig
 from orcapod.utils.database_errors import (
     commit_best_effort,
@@ -74,7 +74,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from orcapod.core.database_writes import LogTable, WriteDatabase
-    from orcapod.core.nodes.source_node import _DeclaredForm  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
+    from orcapod.core.nodes.source_node import (
+        _DeclaredForm,  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
+    )
     from orcapod.databases._pending_commits import PendingCommits
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
@@ -134,6 +136,11 @@ def _shared_queue(database: WriteDatabase) -> object | None:
         with database.guard_record((f"queue_probe_{nonce.hex}",), nonce.bytes, probe):
             return probe.queue
     except (ValueError, OrcapodDatabaseError, NotImplementedError):
+        return None
+    except Exception:
+        # Queue identity is optional. A forwarding connector can raise a driver
+        # error while resolving the schema, even when this job needs no writes.
+        logger.debug("Could not identify the database's pending queue", exc_info=True)
         return None
 
 
@@ -1010,6 +1017,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If this job has not been compiled.
         """
         import networkx as _nx
+
         from orcapod.core.nodes.function_node import FunctionNode
         from orcapod.core.nodes.operator_node import OperatorNode
         from orcapod.pipeline.graph import Pipeline
@@ -1682,6 +1690,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             all_durable=_all_records_durable,
             store_schema=_record_store_schema,
             supports_enrollment=_supports_attachment_enrollment,
+            retry_log_queues={
+                queue
+                for queue, retry in self._retry_attachment_flushes.items()
+                if retry.logs
+            },
         )
         # A database that commits a table by itself at batch_size: commit what it already
         # holds pending (writes made without a flush, or a failed run's batches) before
