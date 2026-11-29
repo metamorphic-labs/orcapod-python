@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 from orcapod.types import ContentHash, PathLike, Schema
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols import StreamProtocol
     import pyarrow as pa
 
 
@@ -34,9 +35,14 @@ class IdentityWalkProtocol(Protocol):
 
     hasher: SemanticHasherProtocol
     include_sources: bool
+    capture_slots: bool
 
     def visit(self, element: IdentityChainProtocol) -> IdentityChains:
         """Compute the element's chains or reuse them from this walk."""
+        ...
+
+    def capture_slot_name(self, stream: StreamProtocol) -> str:
+        """Return the implicit slot name for a captured raw stream."""
         ...
 
     def binding_hash(self, stream: ContentIdentifiableProtocol) -> ContentHash | None:

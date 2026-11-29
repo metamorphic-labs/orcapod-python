@@ -1,3 +1,11 @@
+"""Pipeline topology and blueprint persistence.
+
+Inside the graph a node is identified only by its graph key: its node hash,
+or the namespaced legacy key when that hash is unavailable. Assign implicit
+slot names before comparing capture keys. Project legacy identities only at
+the execution and save boundaries, without feeding them back into topology.
+"""
+
 from __future__ import annotations
 
 import copy
@@ -8,19 +16,24 @@ from typing import TYPE_CHECKING, Any
 import orcapod
 from orcapod.config import config_for_save, validate_descriptor_config
 from orcapod.contexts import resolve_saved_context
+from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.core.nodes import (
     FunctionNode,
     GraphNode,
     OperatorNode,
     SourceNode,
 )
-from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.pipeline.base import AbstractPipelineBase
-from orcapod.pipeline.dag import OrcaDAG, indexed_dag
+from orcapod.pipeline.dag import (
+    OrcaDAG,
+    default_node_key,
+    keyed_dag,
+    project_legacy_graph,
+)
 from orcapod.pipeline.pod_invocation import PodInvocation
 from orcapod.protocols import core_protocols as cp
+from orcapod.side_effects import SideEffectNode
 from orcapod.utils.lazy_module import LazyModule
 
 if TYPE_CHECKING:
@@ -156,6 +169,10 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             )
 
         import json as _json
+
+        from orcapod.core.nodes import FunctionNode, OperatorNode
+        from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
+        from orcapod.core.streams.base import shared_zero_row_memo, typed_arrow_schemas
         from orcapod.pipeline.serialization import (
             FALL_THROUGH_TAGS_KEY,
             OPERATOR_INPUTS_KEY,
@@ -163,9 +180,87 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             serialize_arrow_schemas,
             serialize_output_schema,
         )
-        from orcapod.core.nodes import OperatorNode, FunctionNode
-        from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
-        from orcapod.core.streams.base import shared_zero_row_memo, typed_arrow_schemas
+
+        # The capture kept the original wire key and insertion order. Legacy
+        # capture used the first leaf and the smallest explicit invocation label.
+        file_keys = dict(self._saved_keys)
+        file_keys.update(
+            (key, self._wire_key(key, node))
+            for key, node in self._persistent_node_map.items()
+        )
+        capture_order = {
+            self._compiled_keys[key]: node
+            for key in self._captured_wire_keys
+            if key in self._compiled_keys
+            and (node := self._persistent_node_map.get(self._compiled_keys[key]))
+            is not None
+        }
+
+        def prefer(candidate: str, previous: str) -> bool:
+            current = self._invocation_lut.get(
+                self._capture_keys.get(candidate, candidate)
+            )
+            prior = self._invocation_lut.get(self._capture_keys.get(previous, previous))
+            return (
+                current is not None
+                and prior is not None
+                and current.label is not None
+                and (prior.label is None or current.label < prior.label)
+            )
+
+        graph_edges = self._graph_edges
+        nodes_to_save = self._persistent_node_map
+        # Saved edges may reference unavailable descriptors.
+        present_edges = (
+            (up, down)
+            for up, down in graph_edges
+            if up in nodes_to_save and down in nodes_to_save
+        )
+        aliases, representatives, projected_edges = project_legacy_graph(
+            capture_order | nodes_to_save,
+            present_edges,
+            lambda key, _node: file_keys[key],
+            prefer=prefer,
+        )
+        if len(representatives) != len(nodes_to_save):
+            wire_graph = nx.DiGraph()
+            wire_graph.add_nodes_from(file_keys[key] for key in representatives)
+            wire_graph.add_edges_from(
+                (file_keys[up], file_keys[down]) for up, down in projected_edges
+            )
+            keys = {file_keys[key]: key for key in representatives}
+            wire_nodes: dict[str, GraphNode] = {}
+            for wire in nx.topological_sort(wire_graph):
+                key = keys[wire]
+                node = nodes_to_save[key]
+                invocation = self._invocation_lut.get(self._capture_keys.get(key, key))
+                if invocation is not None:
+                    upstreams = tuple(
+                        wire_nodes[file_keys[aliases[graph_key(upstream)]]]
+                        for upstream in node.upstreams
+                    )
+                    if any(
+                        before is not after
+                        for before, after in zip(node.upstreams, upstreams, strict=True)
+                    ):
+                        corrected = self._node_from_invocation(invocation, upstreams)
+                        corrected._label = node.label
+                        assign_graph_key(corrected, key)
+                        node = corrected
+                wire_nodes[wire] = node
+            nodes_to_save = {
+                keys[wire]: node
+                for wire, node in self._ordered_node_map(wire_nodes, wire_graph).items()
+            }
+            graph_edges = [
+                *projected_edges,
+                *(
+                    (up, down)
+                    for up, down in self._graph_edges
+                    if up not in self._persistent_node_map
+                    or down not in self._persistent_node_map
+                ),
+            ]
 
         # Every node's own Arrow types, derived in one walk: an upstream that several
         # nodes share is typed once (ITL-640).
@@ -178,7 +273,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         # output_schema and its source_config are both this entry (ITL-640).
         slot_types: dict[str, dict[str, Any]] = {}
         with shared_zero_row_memo():
-            for key, node in self._persistent_node_map.items():
+            for key, node in nodes_to_save.items():
                 if isinstance(node, SourceNodeClass):
                     try:
                         slot_types[key] = node.saved_type_texts()
@@ -197,16 +292,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         raise
                     retained[key] = stored
         nodes: dict[str, Any] = {}
-        # The file format still uses the legacy keys at every reference site.
-        file_keys = dict(self._saved_keys)
-        file_keys.update(
-            (key, self._wire_key(key, node))
-            for key, node in self._persistent_node_map.items()
-        )
-        key_of = {
-            id(node): file_keys[key] for key, node in self._persistent_node_map.items()
-        }
-        for node_key, node in self._persistent_node_map.items():
+        for node_key, node in nodes_to_save.items():
             try:
                 type_converter = node.data_context.type_converter
             except (AttributeError, TypeError):
@@ -225,19 +311,18 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             config_val = config_for_save(node.orcapod_config)
 
             try:
-                output_schema: dict[str, Any] = (
-                    copy.deepcopy(slot_types[node_key])
-                    if node_key in slot_types
-                    else serialize_arrow_schemas(*arrow_types[node_key], type_converter)
-                    if node_key in arrow_types
-                    else dict(retained[node_key])
-                    if node_key in retained
-                    # Only this branch reads the node's Python schema: a loaded node
-                    # whose saved schema names an unregistered logical type keeps
-                    # its retained texts above, and saving again never asks for a
-                    # Python type it cannot restore (CodeRabbit on PR 454).
-                    else serialize_output_schema(*node.output_schema(), type_converter)
-                )
+                if node_key in slot_types:
+                    output_schema = copy.deepcopy(slot_types[node_key])
+                elif node_key in arrow_types:
+                    output_schema = serialize_arrow_schemas(
+                        *arrow_types[node_key], type_converter
+                    )
+                elif node_key in retained:
+                    output_schema = dict(retained[node_key])
+                else:
+                    # Read Python types only when no retained schema is available.
+                    tags, data = node.output_schema()
+                    output_schema = serialize_output_schema(tags, data, type_converter)
             except ValueError as exc:
                 # A type text that would not read back (CodeRabbit on PR 454).
                 exc.add_note(f"Saving the pipeline's node {node.label!r}")
@@ -309,9 +394,9 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     # (MergeJoin, SemiJoin) is rebuilt from this list, never from the
                     # edge list, which is sorted by hash before serialization.
                     inputs = [
-                        key_of[id(upstream)]
+                        file_keys[key]
                         for upstream in node.upstreams
-                        if id(upstream) in key_of
+                        if (key := graph_key(upstream)) in file_keys
                     ]
                     if not inputs and OPERATOR_INPUTS_KEY in node._descriptor:
                         # A loaded read-only node holds no inputs: its saved list is
@@ -338,7 +423,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             "nodes": nodes,
             "edges": sorted(
                 [file_keys[up], file_keys[down]]
-                for up, down in self._graph_edges
+                for up, down in graph_edges
                 if up in file_keys and down in file_keys
             ),
         }
@@ -367,19 +452,20 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                 writes or a node specifies a removed hash-length setting.
         """
         import json as _json
+
+        from orcapod.core.nodes import FunctionNode, OperatorNode
+        from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
         from orcapod.pipeline.serialization import (
             FALL_THROUGH_TAGS_KEY,
             OPERATOR_INPUTS_KEY,
             PIPELINE_FORMAT_VERSION,
-            require_current_format,
-            require_positively_commutative,
-            require_nullability_records,
             arrow_schema_from_texts,
             deserialize_schema,
+            require_current_format,
+            require_nullability_records,
+            require_positively_commutative,
             saved_fall_through_tags,
         )
-        from orcapod.core.nodes import FunctionNode, OperatorNode
-        from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
         from orcapod.types import Schema
 
         path = Path(path)
@@ -700,7 +786,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     nodes_by_label[node.label] = node
         pipeline._nodes = nodes_by_label
 
-        node_dag: OrcaDAG[GraphNode] = indexed_dag(reconstructed)
+        node_dag: OrcaDAG[GraphNode] = keyed_dag(default_node_key)
         for key, node in reconstructed.items():
             assign_graph_key(node, key)
             node_dag.add_node(node)

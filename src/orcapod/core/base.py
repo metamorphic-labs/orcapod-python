@@ -22,6 +22,11 @@ _use_content_equality: ContextVar[bool] = ContextVar(
 )
 
 
+def using_content_equality() -> bool:
+    """Whether a legacy content hash or comparison is being evaluated."""
+    return _use_content_equality.get()
+
+
 @contextmanager
 def content_equality() -> Iterator[None]:
     """Use legacy Python equality inside content and storage operations."""

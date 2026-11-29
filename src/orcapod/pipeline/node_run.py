@@ -407,28 +407,30 @@ def commit_run(databases: Sequence[ArrowDatabaseProtocol], ran: Sequence[Any]) -
 
 def legacy_execution_dag(graph: OrcaDAG[NodeT]) -> OrcaDAG[NodeT]:
     """Schedule the first representative of each legacy content identity."""
-    from orcapod.core.base import content_equality
-    from orcapod.pipeline.dag import keyed_dag, node_key_in, nodes_of
+    from orcapod.pipeline.dag import (
+        keyed_dag,
+        node_key_in,
+        nodes_of,
+        project_legacy_graph,
+    )
 
-    representatives: dict[NodeT, NodeT] = {}
-    aliases = {}
-    with content_equality():
-        for node in nodes_of(graph):
-            representative = representatives.setdefault(node, node)
-            aliases[node_key_in(graph, node)] = representative
+    members = {node_key_in(graph, node): node for node in nodes_of(graph)}
+    aliases, representatives, edges = project_legacy_graph(
+        members,
+        (
+            (node_key_in(graph, up), node_key_in(graph, down))
+            for up, down in graph.edges()
+        ),
+        lambda _key, node: node,
+    )
     if len(representatives) == len(aliases):
         return graph
 
-    projected = keyed_dag(
-        lambda node: node_key_in(graph, aliases[node_key_in(graph, node)])
-    )
-    for node in representatives.values():
-        projected.add_node(node)
-    for upstream, downstream in graph.edges():
-        projected.add_edge(
-            aliases[node_key_in(graph, upstream)],
-            aliases[node_key_in(graph, downstream)],
-        )
+    projected = keyed_dag(lambda node: aliases[node_key_in(graph, node)])
+    for key in representatives:
+        projected.add_node(members[key])
+    for up, down in edges:
+        projected.add_edge(members[up], members[down])
     return projected
 
 
@@ -466,21 +468,19 @@ def run_with_dependencies(
 
     from orcapod.core.identity_chains import graph_key
 
-    keys: dict[int, str] = {}
-    graph: OrcaDAG[Any] = keyed_dag(lambda node: keys[id(node)])
-    active: set[int] = set()
-    seen: set[int] = set()
+    graph: OrcaDAG[Any] = keyed_dag(graph_key)
+    active: set[str] = set()
+    seen: set[str] = set()
     outside: list[Any] = []
 
     def visit(node: Any) -> None:
         """Add ``node`` and what it depends on, up to the sources of the job."""
-        key = id(node)
+        key = graph_key(node)
         if key in active:
             raise live_input_cycle_error()
         if key in seen:
             return
         seen.add(key)
-        keys[key] = graph_key(node)
         graph.add_node(node)
         if isinstance(node, SourceJobNode):
             return

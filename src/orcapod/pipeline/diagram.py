@@ -32,7 +32,7 @@ import html
 import importlib.resources
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -40,10 +40,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from typing_extensions import override
 
 from orcapod.core.sources.display_names import class_dicts, node_display_names
+from orcapod.pipeline.dag import default_node_key, nodes_of
 from orcapod.types.provenance import Highlight
 from orcapod.utils.in_development import warn_in_development
-
-from orcapod.pipeline.dag import nodes_of
 
 if TYPE_CHECKING:
     from orcapod.pipeline.dag import OrcaDAG
@@ -205,17 +204,17 @@ def _collapsible(node: Any) -> bool:
     )
 
 
-def _upstream_labels(node: Any, label_of: Mapping[int, str]) -> list[str | None]:
+def _upstream_labels(node: Any, label_of: Mapping[Hashable, str]) -> list[str | None]:
     """The label of each of an operator node's inputs, in argument order.
 
     Args:
         node: The node.
-        label_of: The label of each node of the graph, by the node's ``id()``.
+        label_of: The label of each node of the graph, by graph key.
 
     Returns:
         One label per input; ``None`` for an input that is not a node of the graph.
     """
-    return [label_of.get(id(stream)) for stream in node.upstreams]
+    return [label_of.get(default_node_key(stream)) for stream in node.upstreams]
 
 
 def _declared(producer: Any, name: str) -> Any:
@@ -235,7 +234,7 @@ def _declared(producer: Any, name: str) -> Any:
 
 
 def _input_roles(
-    node: Any, upstream_labels: Sequence[str], label_of: Mapping[int, str]
+    node: Any, upstream_labels: Sequence[str], label_of: Mapping[Hashable, str]
 ) -> list[tuple[str, bool]]:
     """A node's inputs, each with whether it only constrains the others (ITL-1455).
 
@@ -245,7 +244,7 @@ def _input_roles(
     Args:
         node: The node.
         upstream_labels: The labels of the nodes it reads from, in drawing order.
-        label_of: The label of each node of the graph, by the node's ``id()``.
+        label_of: The label of each node of the graph, by graph key.
 
     Returns:
         The label and role of each input, in the order of ``upstream_labels``.
@@ -337,13 +336,13 @@ def _failed_rows(node: Any) -> int:
 
 
 def _constraint_fact(
-    node: Any, label_of: Mapping[int, str], by_label: Mapping[str, Any]
+    node: Any, label_of: Mapping[Hashable, str], by_label: Mapping[str, Any]
 ) -> tuple[str, str] | None:
     """What a node's constraining inputs do, from its inputs' predicted tag columns.
 
     Args:
         node: An operator node with a constraining input.
-        label_of: The label of each node of the graph, by the node's ``id()``.
+        label_of: The label of each node of the graph, by graph key.
         by_label: The nodes, by label.
 
     Returns:
@@ -423,8 +422,6 @@ def _build_model(
         last_run.nodes_by_label if last_run is not None else {}
     )
     by_label: dict[str, Any] = {node.label: node for node in dag.nodes()}
-    # From the edge list, never by looking a node up: a source node's hash changes
-    # when a source is bound to it, so a lookup by node can miss.
     preds: dict[str, list[str]] = {label: [] for label in by_label}
     succs: dict[str, list[str]] = {label: [] for label in by_label}
     for upstream, downstream in dag.edges():
@@ -433,7 +430,7 @@ def _build_model(
     for names in (*preds.values(), *succs.values()):
         names.sort()
 
-    label_of = {id(node): label for label, node in by_label.items()}
+    label_of = {default_node_key(node): label for label, node in by_label.items()}
     roles = {
         label: _input_roles(node, preds[label], label_of)
         for label, node in by_label.items()

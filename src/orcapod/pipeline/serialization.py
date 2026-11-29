@@ -90,6 +90,8 @@ def require_positively_commutative(
     Raises:
         ValueError: If the operator is not positively known to be commutative.
     """
+    from orcapod.core.base import content_equality
+    from orcapod.core.identity_chains import legacy_argument_stream
     from orcapod.core.operators.base import BinaryOperator
 
     # A binary operator given one stream twice has one edge in a legacy file (an edge
@@ -114,13 +116,16 @@ def require_positively_commutative(
     if operator is None or len(input_streams) != len(input_keys):
         raise refusal
     try:
-        symmetry = operator.argument_symmetry(input_streams)
+        with content_equality():
+            symmetry = operator.argument_symmetry(input_streams)
     except Exception as exc:
         raise refusal from exc
     if not isinstance(symmetry, frozenset):
         raise refusal
     members = cast("frozenset[Any]", symmetry)
-    if {id(member) for member in members} != {id(stream) for stream in input_streams}:
+    if {id(legacy_argument_stream(member)) for member in members} != {
+        id(stream) for stream in input_streams
+    }:
         raise refusal
 
 

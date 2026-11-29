@@ -770,6 +770,8 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
                 if self.source_id != "unknown":
                     raise
                 name = "unknown"
+        elif walk.capture_slots:
+            name = walk.capture_slot_name(self)
         return name, walk.binding_hash(self) if walk.include_sources else None
 
     @property

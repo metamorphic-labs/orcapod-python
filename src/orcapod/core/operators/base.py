@@ -14,6 +14,7 @@ from orcapod.core.operators.meta_columns import (
     without_input_meta,
     without_meta_fields,
 )
+from orcapod.core.identity_chains import commutative_arguments
 from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.core.data_tags import data_tags_first
 from orcapod.core.operators.arrow_keys import part_without_rule
@@ -407,7 +408,7 @@ class BinaryOperator(StaticOutputOperatorPod):
     def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
         if self.is_commutative():
             # return as symmetric group
-            return frozenset(streams)
+            return commutative_arguments(streams)
         else:
             # return as ordered group
             return tuple(streams)

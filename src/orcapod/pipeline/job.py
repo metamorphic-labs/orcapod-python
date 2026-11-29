@@ -22,8 +22,8 @@ from orcapod.core.nodes.staleness import RunHoldingNode
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
-from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
+from orcapod.databases.utils import as_table_committing
 from orcapod.errors import (
     InconsistentSourceError,
     OrcapodDatabaseError,
@@ -33,7 +33,8 @@ from orcapod.errors import (
 from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import (
     OrcaDAG,
-    indexed_dag,
+    default_node_key,
+    keyed_dag,
     node_key_in,
     nodes_of,
     successors_of,
@@ -68,7 +69,7 @@ from orcapod.pipeline.source_consistency import (
     require_live_source_bindings,
 )
 from orcapod.protocols import core_protocols as cp
-from orcapod.databases.utils import as_table_committing
+from orcapod.side_effects import SideEffectJobNode, SideEffectNode
 from orcapod.types import NodeConfig
 from orcapod.utils.database_errors import database_write_path, flush_best_effort
 
@@ -77,8 +78,9 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import FrameType
 
-    from orcapod.core.nodes.source_node import _DeclaredForm  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
-
+    from orcapod.core.nodes.source_node import (
+        _DeclaredForm,  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
+    )
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import GraphNode, Pipeline
@@ -758,11 +760,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         """Commit validated slot replacements and invalidate dependent predictions."""
         if not prepared:
             return
-        keys = {id(node): key for key, node in self._persistent_node_map.items()}
         for slot, source, form in prepared:
             slot._apply_binding(source, form)  # pyright: ignore[reportPrivateUsage]  # install the validated row form
             slot._update_modified_time()  # pyright: ignore[reportPrivateUsage]  # the job owns the slot's binding
-            self._rebound_source_keys.add(keys[id(slot)])
+            self._rebound_source_keys.add(graph_key(slot))
             self._unresolved_sources.pop(slot.name, None)
             if source is None:
                 self._sources.pop(slot.name, None)
@@ -946,6 +947,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: If this job has not been compiled.
         """
         import networkx as _nx
+
         from orcapod.core.nodes.function_node import FunctionNode
         from orcapod.core.nodes.operator_node import OperatorNode
         from orcapod.pipeline.graph import Pipeline
@@ -964,13 +966,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         persistent = self._persistent_node_map
 
-        # Reverse lookup: job node Python id → its key in _persistent_node_map.
-        # Required to wire blueprint upstreams to the correct hash key even when
-        # job node identity (content_hash) differs from the map key.
-        job_id_to_bp_hash: dict[int, str] = {
-            id(job_node): bp_hash for bp_hash, job_node in persistent.items()
-        }
-
         node_map: dict[str, Any] = {}
 
         for node_hash, job_node in persistent.items():
@@ -978,7 +973,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 node_map[node_hash] = job_node.as_node()
 
             elif isinstance(job_node, FunctionJobNode):
-                upstream_bp_hash = job_id_to_bp_hash[id(job_node._input_stream)]
+                upstream_bp_hash = graph_key(job_node._input_stream)
                 node_map[node_hash] = FunctionNode(
                     function_pod=job_node._function_pod,
                     input_stream=node_map[upstream_bp_hash],
@@ -989,7 +984,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
             elif isinstance(job_node, OperatorJobNode):
                 blueprint_upstreams = tuple(
-                    node_map[job_id_to_bp_hash[id(s)]] for s in job_node._input_streams
+                    node_map[graph_key(s)] for s in job_node._input_streams
                 )
                 node_map[node_hash] = OperatorNode(
                     operator=job_node._operator,
@@ -1002,14 +997,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             elif isinstance(job_node, LoadedSideEffectJobNode):
                 # No pod to wrap: the blueprint node is restored from the saved
                 # entry, with the saved blueprint identity (ITL-1094).
-                upstream_bp_hash = job_id_to_bp_hash[id(job_node._input_stream)]
+                upstream_bp_hash = graph_key(job_node._input_stream)
                 node_map[node_hash] = LoadedSideEffectNode(
                     job_node._descriptor,
                     cast("cp.StreamProtocol", node_map[upstream_bp_hash]),
                 )
 
             elif isinstance(job_node, SideEffectJobNode):
-                upstream_bp_hash = job_id_to_bp_hash[id(job_node._input_stream)]
+                upstream_bp_hash = graph_key(job_node._input_stream)
                 node_map[node_hash] = SideEffectNode(
                     side_effect_pod=job_node._pod,
                     input_stream=node_map[upstream_bp_hash],
@@ -1057,15 +1052,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             old_to_new[h]: node_map[h] for h in self._node_lut if h in old_to_new
         }
         pipeline._nodes = {
-            label: node_map[job_id_to_bp_hash[id(job_node)]]
+            label: node_map[graph_key(job_node)]
             for label, job_node in self._nodes.items()
-            if id(job_node) in job_id_to_bp_hash
-            and job_id_to_bp_hash[id(job_node)] in node_map
+            if graph_key(job_node) in node_map
         }
 
         # Build _node_graph (OrcaDAG with node objects as vertices).
         # node_map here contains GraphNode objects (blueprint nodes).
-        bp_dag = indexed_dag(new_node_map)
+        bp_dag: OrcaDAG[GraphNode] = keyed_dag(default_node_key)
         for key, node in new_node_map.items():
             assign_graph_key(node, key)
             bp_dag.add_node(node)
@@ -1146,15 +1140,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if target is None:
                 return False
             target_hash = graph_key(target)
-            if target_hash not in self._persistent_node_map:
-                target_hash = next(
-                    (
-                        key
-                        for key, node in self._persistent_node_map.items()
-                        if node is target
-                    ),
-                    "",
-                )
         if target_hash not in self._hash_graph:
             return False
 
@@ -1597,7 +1582,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     )
 
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
-        exec_dag: OrcaDAG[JobNode] = indexed_dag(self._persistent_node_map)
+        exec_dag: OrcaDAG[JobNode] = keyed_dag(default_node_key)
         for node_hash, node in self._persistent_node_map.items():
             if node_hash not in excluded_hashes:
                 exec_dag.add_node(node)
@@ -2432,13 +2417,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Update _nodes to point to job nodes (FunctionJobNode/OperatorJobNode stubs)
         # rather than blueprint nodes, so that job.nodes_by_label["label"].get_all_records()
         # works on a loaded job.
-        bp_id_to_hash: dict[int, str] = {
-            id(bp): h for h, bp in pipeline._persistent_node_map.items()
-        }
         job._nodes = {
-            label: job._persistent_node_map.get(
-                bp_id_to_hash.get(id(bp_node), ""), bp_node
-            )
+            label: job._persistent_node_map.get(graph_key(bp_node), bp_node)
             for label, bp_node in pipeline._nodes.items()
         }
 
@@ -2446,7 +2426,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # node map.  This makes job.dag consistent with the compiled-job path
         # (where compile() builds _node_graph from job nodes).
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
-        job_dag = indexed_dag(job._persistent_node_map)
+        job_dag: OrcaDAG[JobNode] = keyed_dag(default_node_key)
         for key, node in job._persistent_node_map.items():
             assign_graph_key(node, key)
             if isinstance(node, RunHoldingNode):

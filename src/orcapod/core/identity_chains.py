@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import groupby
 from threading import RLock
-from typing import TYPE_CHECKING, ClassVar, Protocol, final
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, final
 from weakref import WeakValueDictionary
 
 from orcapod.errors import UnboundSourceError
@@ -42,7 +42,12 @@ class _GraphIdentity(Protocol):
     def pipeline_hash(self) -> ContentHash: ...
 
 
-def graph_key(element: _GraphIdentity | None, *, legacy_key: str | None = None) -> str:
+def graph_key(
+    element: _GraphIdentity | None,
+    *,
+    legacy_key: str | None = None,
+    capture_slots: bool = False,
+) -> str:
     """Use the node hash or retain a separately namespaced legacy graph key."""
     if element is not None:
         if (
@@ -51,11 +56,13 @@ def graph_key(element: _GraphIdentity | None, *, legacy_key: str | None = None) 
         ):
             return element._compiled_graph_key
         try:
+            if capture_slots and isinstance(element, IdentityChainsMixin):
+                return element._node_hash(capture_slots=True).to_string()
             return element.node_hash().to_string()
         except UndefinedIdentityError:
             if legacy_key is None:
                 legacy_key = (
-                    element._legacy_graph_identity()
+                    element._legacy_graph_identity(capture_slots=capture_slots)
                     if isinstance(element, IdentityChainsMixin)
                     else element.pipeline_hash().to_string()
                 )
@@ -142,10 +149,15 @@ class IdentityWalk:
     """Walk uncached inputs and connect their caches to their dependents."""
 
     def __init__(
-        self, hasher: SemanticHasherProtocol, *, include_sources: bool
+        self,
+        hasher: SemanticHasherProtocol,
+        *,
+        include_sources: bool,
+        capture_slots: bool = False,
     ) -> None:
         self.hasher = hasher
         self.include_sources = include_sources
+        self.capture_slots = capture_slots
         self._consumer: IdentityChainsMixin | None = None
 
     def depend_on(self, element: IdentityChainsMixin) -> None:
@@ -154,6 +166,18 @@ class IdentityWalk:
         if consumer is not None and consumer is not element:
             element._identity_dependents[id(consumer)] = consumer
             consumer._identity_dependencies[id(element)] = element
+
+    def capture_slot_name(self, stream: StreamProtocol) -> str:
+        """Name a captured raw leaf using the digest also used when promoting it."""
+        from orcapod.core.nodes.source_node import slot_name_for
+
+        # Ordinary node hashes cannot read data. Capture already needs this
+        # digest to declare the implicit slot, so allow that one content read.
+        token = _reading_chains.set(False)
+        try:
+            return slot_name_for(stream)
+        finally:
+            _reading_chains.reset(token)
 
     def binding_hash(self, stream: ContentIdentifiableProtocol) -> ContentHash | None:
         """Resolve the legacy preimage with live slot bindings and a transient cache."""
@@ -180,6 +204,72 @@ class IdentityWalk:
             return element._identity_chains(self)  # pyright: ignore[reportPrivateUsage]  # Internal back edge of the identity walk.
         finally:
             self._consumer = consumer
+
+
+class _LegacyArgument:
+    """A legacy symmetric hash-preimage member that delegates hash resolution."""
+
+    def __init__(self, stream: StreamProtocol) -> None:
+        self.stream = stream
+
+    def __hash__(self) -> int:
+        return self.stream.content_hash().to_int()
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _LegacyArgument):
+            return NotImplemented
+        return legacy_argument_equal(self.stream, other.stream)
+
+    def identity_structure(self) -> Any:
+        return self.stream.identity_structure()
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        return self.stream.content_hash(hasher)
+
+    def pipeline_identity_structure(self) -> Any:
+        return self.stream.pipeline_identity_structure()
+
+    def pipeline_hash(
+        self, hasher: SemanticHasherProtocol | None = None
+    ) -> ContentHash:
+        return self.stream.pipeline_hash(hasher)
+
+
+def legacy_argument_equal(left: object, right: object) -> bool:
+    """Compare legacy argument preimages without using node Python identity."""
+    if left is right:
+        return True
+    from orcapod.core.base import ContentIdentifiableBase
+
+    if isinstance(left, ContentIdentifiableBase) and isinstance(
+        right, ContentIdentifiableBase
+    ):
+        return legacy_argument_equal(
+            left.identity_structure(), right.identity_structure()
+        )
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            legacy_argument_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+def legacy_argument_stream(argument: ArgumentGroup) -> ArgumentGroup:
+    """Return the source argument of a symmetric hash-preimage member."""
+    return argument.stream if isinstance(argument, _LegacyArgument) else argument
+
+
+def commutative_arguments(streams: Collection[StreamProtocol]) -> ArgumentGroup:
+    """Build an unordered argument group, preserving legacy hash preimages."""
+    from orcapod.core.base import using_content_equality
+
+    if using_content_equality():
+        # Resolvers still see the same content and pipeline hash leaves. Only
+        # equality while constructing the frozen preimage uses the wrapper.
+        return cast(
+            "ArgumentGroup", frozenset(_LegacyArgument(stream) for stream in streams)
+        )
+    return frozenset(streams)
 
 
 @dataclass(slots=True)
@@ -218,12 +308,17 @@ def encode_input_symmetry(
                 if not repeat:
                     symmetric.append((child, position, children))
             return _SymmetricInputs(children)
+        argument = legacy_argument_stream(group)
         index = next(
-            (index for index, stream in available.items() if stream is group), None
+            (index for index, stream in available.items() if stream is argument), None
         )
         if index is None and repeat:
             index = next(
-                (index for index, stream in available.items() if stream == group),
+                (
+                    index
+                    for index, stream in available.items()
+                    if legacy_argument_equal(stream, argument)
+                ),
                 None,
             )
         if index is not None:
@@ -357,16 +452,19 @@ class IdentityChainsMixin(ABC):
 
     _compiled_graph_key: str | None = None
 
-    def _legacy_graph_identity(self) -> str:
+    def _legacy_graph_identity(self, *, capture_slots: bool = False) -> str:
         """Address a legacy node by structure, slot name and positioned inputs."""
-        inputs = tuple(graph_key(stream) for stream in self._identity_inputs())
+        inputs = tuple(
+            graph_key(stream, capture_slots=capture_slots)
+            for stream in self._identity_inputs()
+        )
         return _hash(
             _LEGACY_GRAPH_KEY_LABEL,
             (self.pipeline_hash(), getattr(self, "name", None), inputs),
         ).to_string()
 
     # Defaults cover loaded stubs constructed without __init__.
-    _identity_cache: dict[tuple[str, bool], IdentityChains] | None = None
+    _identity_cache: dict[tuple[str, bool, bool], IdentityChains] | None = None
     _identity_name_hashes: dict[tuple[str, tuple[object, ...]], ContentHash] | None = (
         None
     )
@@ -484,9 +582,10 @@ class IdentityChainsMixin(ABC):
         if self._identity_cache is None:
             self._identity_cache = {}
         hasher_id = walk.hasher.hasher_id
-        if not walk.include_sources and (hasher_id, True) in self._identity_cache:
-            return self._identity_cache[hasher_id, True]
-        key = (hasher_id, walk.include_sources)
+        full_key = (hasher_id, True, walk.capture_slots)
+        if not walk.include_sources and full_key in self._identity_cache:
+            return self._identity_cache[full_key]
+        key = (hasher_id, walk.include_sources, walk.capture_slots)
         if key not in self._identity_cache:
             self._identity_cache[key] = self._compute_identity_chains(walk)
         return self._identity_cache[key]
@@ -633,8 +732,15 @@ class IdentityChainsMixin(ABC):
                 (ITL-1590) or legacy symmetry needs an unavailable input digest,
                 such as for a Join over a cold polling source in step 1.
         """
+        return self._node_hash(capture_slots=False)
+
+    def _node_hash(self, *, capture_slots: bool) -> ContentHash:
         with self._identity_lock, _identity_read():
-            walk = IdentityWalk(self._identity_hasher, include_sources=False)
+            walk = IdentityWalk(
+                self._identity_hasher,
+                include_sources=False,
+                capture_slots=capture_slots,
+            )
             chains = walk.visit(self)
             _require_complete_symmetry(chains)
             structure = chains.node_pipeline_hash or chains.pipeline_hash

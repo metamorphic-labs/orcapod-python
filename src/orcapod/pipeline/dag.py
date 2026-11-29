@@ -18,7 +18,7 @@ Example:
 from __future__ import annotations
 
 import heapq
-from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping
+from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping, Set
 from graphlib import CycleError, TopologicalSorter
 from typing import (
     Any,
@@ -30,6 +30,8 @@ from typing import (
     cast,
     runtime_checkable,
 )
+
+from orcapod.core.identity_chains import IdentityChainsMixin, graph_key
 
 __all__ = ["Comparable", "GraphProtocol", "OrcaDAG", "CycleError"]
 
@@ -50,6 +52,7 @@ class Comparable(Hashable, Protocol):
 
 # Class-level TypeVar: only requires hashability (usable as a dict key).
 NodeT = TypeVar("NodeT", bound=Hashable)
+KeyT = TypeVar("KeyT", bound=Hashable)
 
 # Method-level TypeVar for topological_sort_deterministic: additionally
 # requires ordering so heapq operations are type-safe.
@@ -86,20 +89,27 @@ class GraphProtocol(Protocol[NodeT]):
 
     def edges(self) -> Iterable[tuple[NodeT, NodeT]]: ...
 
-    def successors(self, node: NodeT) -> frozenset[NodeT]: ...
+    def successors(self, node: NodeT) -> Set[NodeT]: ...
 
-    def predecessors(self, node: NodeT) -> frozenset[NodeT]: ...
+    def predecessors(self, node: NodeT) -> Set[NodeT]: ...
 
     def in_degree(self, node: NodeT) -> int: ...
 
     def topological_sort(self) -> list[NodeT]: ...
 
-    def ancestors(self, node: NodeT) -> frozenset[NodeT]: ...
+    def ancestors(self, node: NodeT) -> Set[NodeT]: ...
 
 
 def node_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
     """Use the graph's chosen key when it has one."""
-    return graph._key_for(node) if isinstance(graph, OrcaDAG) else node
+    return (
+        graph._key_for(node) if isinstance(graph, OrcaDAG) else default_node_key(node)
+    )
+
+
+def default_node_key(node: Hashable) -> Hashable:
+    """Resolve pipeline nodes and use caller-supplied keys for generic graphs."""
+    return graph_key(node) if isinstance(node, IdentityChainsMixin) else node
 
 
 def keyed_dag(key: Callable[[NodeT], Hashable]) -> OrcaDAG[NodeT]:
@@ -109,26 +119,37 @@ def keyed_dag(key: Callable[[NodeT], Hashable]) -> OrcaDAG[NodeT]:
     return dag
 
 
-def indexed_dag(nodes: Mapping[str, NodeT]) -> OrcaDAG[NodeT]:
-    """Index compiled nodes, accepting content-equal detached nodes for lookup."""
+def project_legacy_graph(
+    nodes: Mapping[KeyT, NodeT],
+    edges: Iterable[tuple[KeyT, KeyT]],
+    legacy_key: Callable[[KeyT, NodeT], Hashable],
+    *,
+    prefer: Callable[[KeyT, KeyT], bool] | None = None,
+) -> tuple[dict[KeyT, KeyT], dict[KeyT, None], dict[tuple[KeyT, KeyT], None]]:
+    """Select legacy representatives and unique edges for execution or saving.
+
+    Return each key's representative, the representatives in insertion order, and
+    the projected edges. These are boundary data and never update the public DAG.
+    """
     from orcapod.core.base import content_equality
 
-    addresses = {id(node): key for key, node in nodes.items()}
-
-    def key_for(node: NodeT) -> Hashable:
-        key = addresses.get(id(node))
-        if key is not None:
-            return key
-        with content_equality():
-            node_hash = hash(node)
-            for key, member in nodes.items():
-                if hash(member) == node_hash and member == node:
-                    return key
-        return node
-
-    dag = keyed_dag(key_for)
-    dag._node_view = {}
-    return dag
+    representatives: dict[Hashable, KeyT] = {}
+    aliases: dict[KeyT, Hashable] = {}
+    with content_equality():
+        for key, node in nodes.items():
+            identity = legacy_key(key, node)
+            aliases[key] = identity
+            previous = representatives.setdefault(identity, key)
+            if prefer is not None and prefer(key, previous):
+                representatives[identity] = key
+        projected = {
+            key: representatives[identity] for key, identity in aliases.items()
+        }
+    return (
+        projected,
+        dict.fromkeys(representatives.values()),
+        dict.fromkeys((projected[up], projected[down]) for up, down in edges),
+    )
 
 
 def nodes_of(graph: GraphProtocol[NodeT]) -> Iterable[NodeT]:
@@ -183,6 +204,83 @@ class NodeMap(MutableMapping[NodeT, ValueT]):
         return len(self._entries)
 
 
+class NodeSet(Set[NodeT]):
+    """Read-only set of nodes with membership determined by graph keys."""
+
+    def __init__(
+        self, nodes: Mapping[Hashable, NodeT], key: Callable[[NodeT], Hashable]
+    ) -> None:
+        self._nodes = nodes
+        self._key = key
+
+    def __contains__(self, node: object) -> bool:
+        try:
+            return self._key(cast(NodeT, node)) in self._nodes
+        except (KeyError, TypeError):
+            return False
+
+    def __iter__(self) -> Iterator[NodeT]:
+        return iter(self._nodes.values())
+
+    def __len__(self) -> int:
+        return len(self._nodes)
+
+    def __le__(self, other: Set[object]) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        return self._nodes.keys() <= {self._key(cast(NodeT, node)) for node in other}
+
+    def __ge__(self, other: Set[object]) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        return all(node in self for node in other)
+
+    def __lt__(self, other: Set[object]) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        return len(self) < len(other) and self <= other
+
+    def __gt__(self, other: Set[object]) -> bool:
+        if not isinstance(other, Set):
+            return NotImplemented
+        return len(self) > len(other) and self >= other
+
+    @classmethod
+    def _from_iterable(cls, it: Iterable[NodeT]) -> NodeSet[NodeT]:
+        return cls({default_node_key(node): node for node in it}, default_node_key)
+
+
+class EdgeView(Collection[tuple[NodeT, NodeT]]):
+    """Directed edges with membership determined by both endpoint keys."""
+
+    def __init__(
+        self,
+        nodes: Mapping[Hashable, NodeT],
+        successors: Mapping[Hashable, Mapping[Hashable, Any]],
+        key: Callable[[NodeT], Hashable],
+    ) -> None:
+        self._nodes = nodes
+        self._successors = successors
+        self._key = key
+
+    def __contains__(self, edge: object) -> bool:
+        if not isinstance(edge, tuple) or len(edge) != 2:
+            return False
+        try:
+            up, down = edge
+            return self._key(down) in self._successors[self._key(up)]
+        except (KeyError, TypeError):
+            return False
+
+    def __iter__(self) -> Iterator[tuple[NodeT, NodeT]]:
+        for up, successors in self._successors.items():
+            for down in successors:
+                yield self._nodes[up], self._nodes[down]
+
+    def __len__(self) -> int:
+        return sum(map(len, self._successors.values()))
+
+
 class OrcaDAG(Generic[NodeT]):
     """Minimal directed acyclic graph for Orcapod pipeline topology.
 
@@ -201,7 +299,7 @@ class OrcaDAG(Generic[NodeT]):
     def __init__(self) -> None:
         self._key: Callable[[NodeT], Hashable] | None = None
         self._nodes: dict[Hashable, NodeT] = {}
-        self._node_view: dict[NodeT, None] | None = None
+        self._has_pipeline_nodes = False
         self._attrs: dict[Hashable, dict[str, Any]] = {}
         self._successors: dict[Hashable, dict[Hashable, None]] = {}
         self._predecessors: dict[Hashable, dict[Hashable, None]] = {}
@@ -209,7 +307,7 @@ class OrcaDAG(Generic[NodeT]):
 
     def _key_for(self, node: NodeT) -> Hashable:
         """Return the identity used for this node in the graph."""
-        return node if self._key is None else self._key(node)
+        return default_node_key(node) if self._key is None else self._key(node)
 
     def _nodes_at(self, keys: Iterable[Hashable]) -> tuple[NodeT, ...]:
         return tuple(self._nodes[key] for key in keys)
@@ -231,8 +329,8 @@ class OrcaDAG(Generic[NodeT]):
         key = self._key_for(node)
         if key not in self._attrs:
             self._nodes[key] = node
-            if self._node_view is not None:
-                self._node_view[node] = None
+            if isinstance(node, IdentityChainsMixin):
+                self._has_pipeline_nodes = True
             self._attrs[key] = {}
             self._successors[key] = {}
             self._predecessors[key] = {}
@@ -285,7 +383,7 @@ class OrcaDAG(Generic[NodeT]):
     def __contains__(self, node: object) -> bool:
         try:
             return self._key_for(cast(NodeT, node)) in self._attrs
-        except KeyError:
+        except (KeyError, TypeError):
             return False
 
     def __len__(self) -> int:
@@ -305,13 +403,14 @@ class OrcaDAG(Generic[NodeT]):
         Returns:
             Iterable of all nodes.
         """
-        if self._key is None:
+        if self._key is None and not self._has_pipeline_nodes:
             return cast("Iterable[NodeT]", self._nodes.keys())
-        if self._node_view is not None:
-            # Compiled nodes use their graph key as Python identity, so the
-            # native keys view retains vertices that read the same content.
-            return self._node_view.keys()
-        return self._nodes.values()
+        return NodeSet(self._nodes, self._key_for)
+
+    def _snapshot(self, keys: Iterable[Hashable]) -> Set[NodeT]:
+        if self._key is None and not self._has_pipeline_nodes:
+            return cast("frozenset[NodeT]", frozenset(keys))
+        return NodeSet({key: self._nodes[key] for key in keys}, self._key_for)
 
     def edges(self) -> Iterable[tuple[NodeT, NodeT]]:
         """Return an iterable over all (source, target) edge pairs.
@@ -319,43 +418,44 @@ class OrcaDAG(Generic[NodeT]):
         Returns:
             Iterable of (u, v) tuples for every directed edge in the graph.
         """
-        for u, successors in self._successors.items():
-            for v in successors:
-                yield self._nodes[u], self._nodes[v]
+        view = EdgeView(self._nodes, self._successors, self._key_for)
+        if self._key is None and not self._has_pipeline_nodes:
+            return iter(view)
+        return view
 
-    def successors(self, node: NodeT) -> frozenset[NodeT]:
+    def successors(self, node: NodeT) -> Set[NodeT]:
         """Return the immediate successors (outgoing neighbours) of *node*.
 
-        Returns a snapshot `frozenset` so callers cannot mutate internal
+        Returns a read-only snapshot so callers cannot mutate internal
         graph state through the returned value.
 
         Args:
             node: The source node.
 
         Returns:
-            Frozen set of nodes that *node* has a directed edge to.
+            Read-only set of nodes that *node* has a directed edge to.
 
         Raises:
             KeyError: If *node* is not in the graph.
         """
-        return frozenset(self._nodes_at(self._successors[self._key_for(node)]))
+        return self._snapshot(self._successors[self._key_for(node)])
 
-    def predecessors(self, node: NodeT) -> frozenset[NodeT]:
+    def predecessors(self, node: NodeT) -> Set[NodeT]:
         """Return the immediate predecessors (incoming neighbours) of *node*.
 
-        Returns a snapshot `frozenset` so callers cannot mutate internal
+        Returns a read-only snapshot so callers cannot mutate internal
         graph state through the returned value.
 
         Args:
             node: The target node.
 
         Returns:
-            Frozen set of nodes that have a directed edge to *node*.
+            Read-only set of nodes that have a directed edge to *node*.
 
         Raises:
             KeyError: If *node* is not in the graph.
         """
-        return frozenset(self._nodes_at(self._predecessors[self._key_for(node)]))
+        return self._snapshot(self._predecessors[self._key_for(node)])
 
     def in_degree(self, node: NodeT) -> int:
         """Return the number of incoming edges for *node*.
@@ -427,20 +527,17 @@ class OrcaDAG(Generic[NodeT]):
             graphlib.CycleError: If the graph contains a cycle.
         """
         in_deg = dict(self._in_degree)
-        frontier = [self._nodes[key] for key, d in in_deg.items() if d == 0]
+        frontier = [cast(Comparable, key) for key, d in in_deg.items() if d == 0]
         heapq.heapify(frontier)
         ordered: list[ComparableNodeT] = []
 
         while frontier:
-            node = heapq.heappop(frontier)
-            ordered.append(node)
-            for successor in sorted(
-                self._nodes_at(self._successors[self._key_for(node)])
-            ):
-                key = self._key_for(successor)
-                in_deg[key] -= 1
-                if in_deg[key] == 0:
-                    heapq.heappush(frontier, successor)
+            key = heapq.heappop(frontier)
+            ordered.append(self._nodes[key])
+            for successor in self._successors[key]:
+                in_deg[successor] -= 1
+                if in_deg[successor] == 0:
+                    heapq.heappush(frontier, cast(Comparable, successor))
 
         if len(ordered) != len(self._attrs):
             # Kahn's detected a cycle (unprocessed nodes remain). Delegate to
@@ -454,20 +551,20 @@ class OrcaDAG(Generic[NodeT]):
 
         return ordered
 
-    def ancestors(self, node: NodeT) -> frozenset[NodeT]:
+    def ancestors(self, node: NodeT) -> Set[NodeT]:
         """Return all transitive predecessors of *node* via BFS.
 
         Args:
             node: The node whose ancestors to find.
 
         Returns:
-            Frozen set of all nodes from which there is a directed path to
+            Read-only set of all nodes from which there is a directed path to
             *node*. Empty if *node* is a source (no incoming edges).
 
         Raises:
             KeyError: If *node* is not in the graph.
         """
-        return frozenset(self._nodes_at(self._ancestor_keys(node)))
+        return self._snapshot(self._ancestor_keys(node))
 
     def _ancestor_keys(self, node: NodeT) -> set[Hashable]:
         key = self._key_for(node)

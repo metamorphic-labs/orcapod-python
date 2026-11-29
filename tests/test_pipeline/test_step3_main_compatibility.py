@@ -9,6 +9,8 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Set
+from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime, timezone, tzinfo
 from itertools import count
@@ -19,11 +21,12 @@ from uuid import UUID
 from zipfile import ZipFile
 
 import pytest
-from typing_extensions import override
 from deltalake import DeltaTable
+from typing_extensions import override
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
-from orcapod.core.operators import SelectDataColumns
+from orcapod.core.operators import MergeJoin, SelectDataColumns
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.pipeline import StatusObserver
 from orcapod.pipeline.dag import GraphProtocol, OrcaDAG
@@ -240,7 +243,7 @@ def probe(package: Path, *args: str) -> dict[str, Any]:
     output = subprocess.check_output(
         [sys.executable, str(Path(__file__).resolve()), *args],
         cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(package)},
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (package, ROOT)))},
         text=True,
     )
     return json.loads(output)
@@ -265,11 +268,24 @@ def test_shared_binding_matches_main(
 
 def test_graph_and_job_public_collection_contract(baseline: Path | None) -> None:
     actual = probe(ROOT / "src", "api")
-    assert actual["job_dag"] == actual["blueprint_dag"] == actual["dag"]
-    assert actual["job_dag"]["nodes"] == "dict_keys"
-    assert actual["job_dag"]["predecessors"] == "frozenset"
+    assert actual["job_dag"] == actual["blueprint_dag"]
+    for name in ("job_dag", "blueprint_dag"):
+        for operation in ("nodes", "predecessors", "successors", "ancestors"):
+            assert actual[name][operation] == "NodeSet"
+            actual[name][operation] = actual["dag"][operation]
+        assert actual[name]["edges"] == "EdgeView"
+        actual[name]["edges"] = actual["dag"]["edges"]
+        assert actual[name]["iterator"] == "dict_valueiterator"
+        actual[name]["iterator"] = actual["dag"]["iterator"]
     if baseline is not None:
-        assert actual == probe(baseline, "api")
+        main = probe(baseline, "api")
+        for cls in ("GraphProtocol", "OrcaDAG"):
+            for operation in ("predecessors", "successors", "ancestors"):
+                assert actual["signatures"][cls][operation].endswith("'Set[NodeT]'")
+                actual["signatures"][cls][operation] = main["signatures"][cls][
+                    operation
+                ]
+        assert actual == main
 
 
 def public_job_views() -> dict[str, Any]:
@@ -287,7 +303,10 @@ def public_job_views() -> dict[str, Any]:
             return sorted(node.label for node in nodes)
 
         def listing(nodes):
-            return [type(nodes).__name__, node_labels(nodes)]
+            kind = type(nodes).__name__
+            if kind in {"NodeSet", "dict_keys", "frozenset"}:
+                kind = "node set"
+            return [kind, node_labels(nodes)]
 
         def mapping(nodes):
             return [
@@ -428,7 +447,7 @@ def test_keyed_dag_views_keep_content_equal_neighbours() -> None:
     dag.add_edge(job.second, job.result_a)
     assert {node.label for node in view} == {"first", "second", "result_a", "result_b"}
     for members in (dag.predecessors(job.result_a), dag.ancestors(job.result_a)):
-        assert type(members) is frozenset
+        assert isinstance(members, Set)
         assert {node.label for node in members} == {"first", "second"}
         assert job.first in members and job.second in members
 
@@ -500,6 +519,230 @@ def test_legacy_keys_and_observer_addresses_survive_binding(mode: str) -> None:
         assert set(job.graph.nodes) == set(keys.values())
 
 
+@pytest.mark.parametrize("equal", [False, True])
+def test_raw_arrow_inputs_get_slot_names_before_capture_deduplication(
+    equal: bool,
+) -> None:
+    table = source("events", 3).as_table(columns={"system_tags": True})
+    first = ArrowTableStream(table.slice(0, 1), tag_columns=["id"])
+    second = ArrowTableStream(table.slice(0 if equal else 1, 1), tag_columns=["id"])
+    with PipelineJob("raw-live", database=InMemoryArrowDatabase()) as job:
+        double.pod(first, label="result_a")
+        double.pod(second, label="result_b")
+    assert len(job.dag) == (2 if equal else 4)
+    assert job.run().ok
+    assert job.result_b.as_table()["out"].to_pylist() == ([6] if equal else [8])
+    if not equal:
+        assert job.result_a.as_table()["out"].to_pylist() == [6]
+
+
+def test_direct_blueprint_save_keeps_first_wire_representative(tmp_path: Path) -> None:
+    first, second = source("a", 3), source("b", 8)
+    with PipelineJob("upstream", database=InMemoryArrowDatabase()) as upstream:
+        double.pod(first, label="up_a")
+        double.pod(second, label="up_b")
+    upstream.bind(sources={"a": first, "b": first})
+    save_shared_blueprints(upstream, tmp_path)
+    for name, result in (
+        ("separate", "result_a"),
+        ("join", "join"),
+        ("labels", "alpha"),
+    ):
+        file = tmp_path / f"shared-{name}.json"
+        saved = json.loads(file.read_text())
+        labels = [node["label"] for node in saved["nodes"].values()]
+        assert labels == [f"a:{first.content_hash().to_hex()}", result]
+        assert len(saved["edges"]) == 1
+        loaded = Pipeline.load(file)
+        assert [node.label for node in loaded.dag] == labels
+
+
+def test_foreign_compiled_node_uses_its_graph_key_for_adjacency() -> None:
+    first, second = source("first", 3), source("second", 8)
+    with Pipeline("foreign") as blueprint:
+        double.pod(SourceNode.from_stream(first, name="a"), label="result")
+    original = PipelineJob.from_pipeline(blueprint, sources={"a": first})
+    foreign = PipelineJob.from_pipeline(blueprint, sources={"a": second})
+    assert foreign.result in original.dag.nodes()
+    assert foreign.result in original.dag
+    assert foreign.a in original.dag.predecessors(foreign.result)
+    assert foreign.result in original.dag.successors(foreign.a)
+    assert foreign.a in original.dag.ancestors(foreign.result)
+    assert (foreign.a, foreign.result) in original.dag.edges()
+    assert [(a.label, b.label) for a, b in original.dag.edges()] == [("a", "result")]
+
+
+def save_shared_blueprints(upstream: PipelineJob, path: Path) -> None:
+    with Pipeline("shared-separate") as separate:
+        double.pod(upstream.a, label="result_a")
+        double.pod(upstream.b, label="result_b")
+    separate.save(path / "shared-separate.json")
+    with Pipeline("shared-join") as joined:
+        MergeJoin()(upstream.a, upstream.b, label="join")
+    joined.save(path / "shared-join.json")
+    with Pipeline("shared-labels") as labels:
+        double.pod(upstream.a, label="zulu")
+        double.pod(upstream.b, label="alpha")
+    labels.save(path / "shared-labels.json")
+
+
+def extended_walk(path: Path, mode: str) -> dict[str, Any]:
+    """Walk topology in each job state, and save each state's original bytes."""
+    database = InMemoryArrowDatabase()
+    first, second = source("a", 3), source("b", 8)
+    with Pipeline("identity-walk") as blueprint:
+        double.pod(SourceNode.from_stream(first, name="a"), label="result_a")
+        double.pod(SourceNode.from_stream(second, name="b"), label="result_b")
+    job = PipelineJob.from_pipeline(blueprint, database=database)
+    views: dict[str, Any] = {}
+    is_head = hasattr(job, "nodes_by_label")
+
+    def visit(state: str, current: PipelineJob) -> None:
+        dag = current.dag
+        nodes = tuple(dag)
+
+        def predecessor_labels(node):
+            try:
+                return sorted(up.label for up in dag.predecessors(node))
+            except KeyError:
+                assert not is_head
+                return sorted(
+                    node_labels[up]
+                    for up in current.graph.predecessors(keys[node.label])
+                )
+
+        node_labels = {
+            key: attrs["label"] for key, attrs in current.graph.nodes(data=True)
+        }
+        keys = {label: key for key, label in node_labels.items()}
+        views[state] = {
+            "vertices": [node.label for node in nodes],
+            "edges": sorted((up.label, down.label) for up, down in dag.edges()),
+            "predecessors": {node.label: predecessor_labels(node) for node in nodes},
+        }
+        current.save(path / f"{state}.json")
+
+    def run(current: PipelineJob) -> Any:
+        ids = count(100)
+        with patch("uuid.uuid4", side_effect=lambda: UUID(int=next(ids) << 64)):
+            return (
+                asyncio.run(current.run_async()) if mode == "async" else current.run()
+            )
+
+    visit("template", job)
+    job.bind(sources={"a": first, "b": second})
+    visit("bound", job)
+    assert run(job).ok
+    visit("run", job)
+    loaded = PipelineJob.load(path / "run.json", database=database)
+    visit("loaded", loaded)
+    job.result_a.clear_cache()
+    visit("cleared", job)
+    from orcapod.sources import SpiralDBTableSource
+    from tests.test_core.sources.test_spiraldb_table_source_where import (
+        _KEYS,
+        _PROJECT,
+        _rows,
+    )
+    from tests.test_databases import fake_spiral_sdk
+
+    with fake_spiral_sdk.install(path / "spiral"):
+        project = fake_spiral_sdk.ExternalProject(_PROJECT)
+        with patch("uuid.uuid4", return_value=UUID(int=101 << 64)):
+            project.create_table("default.event", key_schema=_KEYS).write(
+                _rows(["m1", "m2"], [1, 2])
+            )
+        restricted_source = SpiralDBTableSource(
+            _PROJECT, "event", source_id="events", tag_only_columns=True
+        ).where(subject_id="m1")
+        with PipelineJob("restricted", database=database) as restricted:
+            SelectDataColumns(["amplitude"])(restricted_source, label="selected")
+        assert run(restricted).ok
+        visit("restricted", restricted)
+    foreign = PipelineJob.from_pipeline(blueprint, sources={"a": second, "b": first})
+    views["foreign"] = [
+        foreign.result_a in job.dag.nodes(),
+        foreign.result_a in job.dag,
+    ]
+    if is_head:
+        assert foreign.a in job.dag.predecessors(foreign.result_a)
+        assert foreign.result_a in job.dag.successors(foreign.a)
+        assert foreign.a in job.dag.ancestors(foreign.result_a)
+        assert (foreign.a, foreign.result_a) in job.dag.edges()
+    table = first.as_table(columns={"system_tags": True})
+    for name, position in (("raw-distinct", 1), ("raw-equal", 0)):
+        raw_a = ArrowTableStream(table.slice(0, 1), tag_columns=["id"])
+        raw_b = ArrowTableStream(table.slice(position, 1), tag_columns=["id"])
+        with PipelineJob(name, database=database) as raw:
+            # A single explicit label for the repeated invocation avoids the
+            # separately approved change to repeated explicit-label selection.
+            double.pod(raw_a, label="result_a")
+            double.pod(raw_b, label="result_b" if position else None)
+        assert run(raw).ok
+        visit(name, raw)
+    job.bind(sources={"a": first, "b": first})
+    save_shared_blueprints(job, path)
+    return views
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_extended_public_walk_and_saved_bytes(
+    tmp_path: Path, baseline: Path | None, mode: str
+) -> None:
+    current = tmp_path / "head"
+    actual = probe(ROOT / "src", "extended", str(current), mode)
+    assert actual["foreign"] == [True, True]
+    assert len(actual["raw-distinct"]["vertices"]) == 4
+    assert len(actual["raw-equal"]["vertices"]) == 2
+    if baseline is not None:
+        previous = tmp_path / "main"
+        expected = probe(baseline, "extended", str(previous), mode)
+        assert expected.pop("foreign") == [False, False]
+        del actual["foreign"]
+        assert actual == expected
+        for path in sorted(current.glob("*.json")):
+            assert path.read_bytes() == (previous / path.name).read_bytes(), path.name
+
+
+def test_graph_walk_never_uses_node_python_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from orcapod.core.base import ContentIdentifiableBase
+    from orcapod.core.streams.base import StreamBase
+    from orcapod.pipeline import dag, graph
+    from orcapod.pipeline.pod_invocation import PodInvocation
+
+    project = dag.project_legacy_graph
+    original_hash = ContentIdentifiableBase.__hash__
+    original_eq = ContentIdentifiableBase.__eq__
+    projecting = ContextVar("projecting", default=False)
+
+    def only_at_boundary(original):
+        def checked(node, *args):
+            if isinstance(node, (StreamBase, PodInvocation)) and not projecting.get():
+                pytest.fail(f"{original.__name__} called on {type(node).__name__}")
+            return original(node, *args)
+
+        return checked
+
+    def project_with_legacy_identity(*args, **kwargs):
+        marker = projecting.set(True)
+        try:
+            return project(*args, **kwargs)
+        finally:
+            projecting.reset(marker)
+
+    monkeypatch.setattr(
+        ContentIdentifiableBase, "__hash__", only_at_boundary(original_hash)
+    )
+    monkeypatch.setattr(
+        ContentIdentifiableBase, "__eq__", only_at_boundary(original_eq)
+    )
+    monkeypatch.setattr(dag, "project_legacy_graph", project_with_legacy_identity)
+    monkeypatch.setattr(graph, "project_legacy_graph", project_with_legacy_identity)
+    extended_walk(tmp_path, "sync")
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "api":
         print(json.dumps(api()))
@@ -508,5 +751,7 @@ if __name__ == "__main__":
     elif sys.argv[1] == "wire":
         save_captured_blueprint(Path(sys.argv[2]))
         print("{}")
+    elif sys.argv[1] == "extended":
+        print(json.dumps(extended_walk(Path(sys.argv[2]), sys.argv[3])))
     else:
         print(json.dumps(stored_run(Path(sys.argv[2]), sys.argv[3]), default=str))

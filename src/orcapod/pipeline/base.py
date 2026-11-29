@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.core.nodes.function_node import FunctionNodeBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.pipeline.dag import OrcaDAG, indexed_dag
+from orcapod.pipeline.dag import OrcaDAG, default_node_key, keyed_dag
 from orcapod.pipeline.pod_invocation import (
     FunctionInvocation,
     OperatorInvocation,
@@ -25,17 +25,18 @@ from orcapod.pipeline.source_consistency import (
     require_consistent_sources,
     require_live_source_bindings,
 )
-from orcapod.side_effects import SideEffectNode
 from orcapod.protocols import core_protocols as cp
+from orcapod.side_effects import SideEffectNode
 from orcapod.utils.lazy_module import LazyModule
 
 if TYPE_CHECKING:
     import networkx as nx
+
     from orcapod.pipeline.diagram import PipelineDiagram
-    from orcapod.types.provenance import Highlight
-    from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+    from orcapod.types.provenance import Highlight
 else:
     nx = LazyModule("networkx")
 
@@ -412,10 +413,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
 
-        key = graph_key(invocation)
+        # Raw leaves acquire implicit slot names in the name chain before
+        # either the invocation or any of its upstreams can share a graph key.
+        key = graph_key(invocation, capture_slots=True)
         input_keys = tuple(
             self._capture_keys.get(upstream_key, upstream_key)
-            for upstream_key in map(graph_key, inputs)
+            for upstream_key in (
+                graph_key(stream, capture_slots=True) for stream in inputs
+            )
         )
         # The original slot-name collision check ran before the inputs were
         # merged into compiled slots. Check roots that would now share a key.
@@ -637,9 +642,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 for n in nodes[1:]
             )
             if schemas_differ:
-                from orcapod.errors import InconsistentSourceError
-
                 from orcapod.core.sources.base import RootSource
+                from orcapod.errors import InconsistentSourceError
 
                 ids = sorted(
                     {
@@ -667,24 +671,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 continue  # vertex with no invocation (e.g. pure source hash)
             inv = self._invocation_lut[key]
             upstream_nodes = [node_map[up] for up in self._invocation_input_keys[key]]
-            if isinstance(inv, FunctionInvocation):
-                node_map[key] = self.function_node_class(
-                    function_pod=inv.pod,
-                    input_stream=upstream_nodes[0],
-                    label=inv.label,
-                )
-            elif isinstance(inv, SideEffectInvocation):
-                node_map[key] = self.side_effect_node_class(
-                    side_effect_pod=inv.pod,
-                    input_stream=upstream_nodes[0],
-                    label=inv.label,
-                )
-            else:
-                node_map[key] = self.operator_node_class(
-                    operator=inv.pod,
-                    input_streams=tuple(upstream_nodes),
-                    label=inv.label,
-                )
+            node_map[key] = self._node_from_invocation(inv, tuple(upstream_nodes))
 
         # Raw streams that were promoted to slots can acquire a new node hash.
         compiled_keys = {
@@ -729,7 +716,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 5. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
-        node_dag: OrcaDAG[NodeT] = indexed_dag(node_map)
+        node_dag: OrcaDAG[NodeT] = keyed_dag(default_node_key)
         for node in node_map.values():
             node_dag.add_node(node)
         for up_hash, down_hash in graph_edges:
@@ -760,6 +747,26 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._graph_edges = graph_edges
 
         self._compiled = True
+
+    def _node_from_invocation(
+        self, invocation: PodInvocation, upstreams: tuple[cp.StreamProtocol, ...]
+    ) -> Any:
+        """Build the node for this invocation and its resolved upstreams."""
+        if isinstance(invocation, FunctionInvocation):
+            return self.function_node_class(
+                function_pod=invocation.pod,
+                input_stream=upstreams[0],
+                label=invocation.label,
+            )
+        if isinstance(invocation, SideEffectInvocation):
+            return self.side_effect_node_class(
+                side_effect_pod=invocation.pod,
+                input_stream=upstreams[0],
+                label=invocation.label,
+            )
+        return self.operator_node_class(
+            operator=invocation.pod, input_streams=upstreams, label=invocation.label
+        )
 
     @staticmethod
     def _ordered_node_map(
@@ -909,9 +916,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         instance._source_streams = dict(graph.source_streams)
         captured: dict[str, PodInvocation | StreamProtocol] = dict(graph.source_streams)
         for inv in graph.invocations:
-            key = graph_key(inv)
+            key = graph_key(inv, capture_slots=True)
             captured.setdefault(key, inv)
-            input_keys = tuple(map(graph_key, inv.input_streams))
+            input_keys = tuple(
+                graph_key(stream, capture_slots=True) for stream in inv.input_streams
+            )
             instance._remember_invocation(key, inv, input_keys)
             instance._record_edges(key)
         instance._remember_wire_keys(captured)

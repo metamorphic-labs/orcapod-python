@@ -16,6 +16,7 @@ from orcapod.core.operators.meta_columns import (
     without_meta_columns,
     without_meta_fields,
 )
+from orcapod.core.identity_chains import commutative_arguments
 from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.core.operators.match_keys import frozen_scalar
 from orcapod.core.operators.arrow_keys import polars_key_frame
@@ -383,7 +384,7 @@ class Join(NonZeroInputOperator):
         return sorted(streams, key=lambda s: s.pipeline_hash().to_hex())
 
     def argument_symmetry(self, streams: Collection) -> ArgumentGroup:
-        return frozenset(streams)
+        return commutative_arguments(streams)
 
     def output_schema(
         self,

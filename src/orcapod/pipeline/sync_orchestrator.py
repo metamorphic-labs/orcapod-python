@@ -11,9 +11,14 @@ import uuid
 from typing import TYPE_CHECKING, Any, Literal
 
 from orcapod.errors import OrcapodDatabaseError, TypeIdentityError
-from orcapod.pipeline.dag import NodeMap, node_key_in, predecessors_of, successors_of
+from orcapod.pipeline.dag import (
+    NodeMap,
+    default_node_key,
+    node_key_in,
+    predecessors_of,
+    successors_of,
+)
 from orcapod.pipeline.result import OrchestratorResult
-from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
     is_function_node,
     is_operator_node,
@@ -21,13 +26,14 @@ from orcapod.protocols.node_protocols import (
     is_side_effect_node,
     is_source_node,
 )
+from orcapod.utils.database_errors import keep_database_error
 
 if TYPE_CHECKING:
     from collections.abc import Hashable, Mapping, MutableMapping
 
     from orcapod.pipeline.dag import GraphProtocol
-    from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
     from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -200,10 +206,12 @@ class SyncPipelineOrchestrator:
     ) -> list[StreamProtocol]:
         """The output streams of an operator node's predecessors, in ``node.upstreams`` order."""
         predecessors = list(predecessors_of(graph, node))
-        upstream_order = {id(upstream): i for i, upstream in enumerate(node.upstreams)}
+        upstream_order = {
+            default_node_key(upstream): i for i, upstream in enumerate(node.upstreams)
+        }
         sorted_preds = sorted(
             predecessors,
-            key=lambda p: upstream_order.get(id(p), 0),
+            key=lambda p: upstream_order.get(default_node_key(p), 0),
         )
         from orcapod.core.operators.static_output_pod import at_edge
 

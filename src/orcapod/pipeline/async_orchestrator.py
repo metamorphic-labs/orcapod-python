@@ -15,7 +15,7 @@ import threading
 import uuid
 import warnings
 from collections.abc import Callable, Coroutine
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from orcapod.channels import BroadcastChannel, Channel
 from orcapod.errors import (
@@ -23,9 +23,8 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     TypeIdentityError,
 )
-from orcapod.pipeline.dag import NodeMap, node_key_in, nodes_of
+from orcapod.pipeline.dag import NodeMap, default_node_key, node_key_in, nodes_of
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
-from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
     is_function_node,
     is_operator_node,
@@ -33,6 +32,7 @@ from orcapod.protocols.node_protocols import (
     is_side_effect_node,
     is_source_node,
 )
+from orcapod.utils.database_errors import keep_database_error
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from orcapod.pipeline.dag import GraphProtocol
     from orcapod.protocols.core_protocols import (
         DataProtocol,
+        StreamProtocol,
         TagProtocol,
     )
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
@@ -337,11 +338,14 @@ class AsyncPipelineOrchestrator:
                         predecessors = in_edges.get(node, [])
                         # Sort by node.upstreams order for non-commutative operators
                         upstream_order = {
-                            id(s): i for i, s in enumerate(node.upstreams)
+                            default_node_key(s): i
+                            for i, s in enumerate(
+                                cast("StreamProtocol", cast(object, node)).upstreams
+                            )
                         }
                         sorted_preds = sorted(
                             predecessors,
-                            key=lambda p: upstream_order.get(id(p), 0),
+                            key=lambda p: upstream_order.get(default_node_key(p), 0),
                         )
                         input_readers = [
                             edge_readers[

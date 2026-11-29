@@ -39,13 +39,14 @@ nothing is written, and an ambiguous link is refused, never guessed.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
 from orcapod.errors import ProvenanceInconsistencyError
+from orcapod.pipeline.dag import default_node_key
 from orcapod.system_constants import constants
 from orcapod.types.explanation import Step, plain_repr
 from orcapod.types.provenance import (
@@ -568,7 +569,7 @@ def _slot(row: Row, node: Any, index: int, reader: Any) -> str | None:
     tied = _tied(node, index)
     if len(tied) < 2:
         return None
-    key = ("slot", id(node), id(row), index)
+    key = ("slot", default_node_key(node), id(row), index)
     if key in reader.lookups:
         return reader.lookups[key]
     positions = _positions(node)
@@ -600,7 +601,7 @@ def _slot(row: Row, node: Any, index: int, reader: Any) -> str | None:
             "the link is ambiguous"
         )
     for k, j in enumerate(tied):
-        reader.lookups[("slot", id(node), id(row), j)] = found[0][k]
+        reader.lookups[("slot", default_node_key(node), id(row), j)] = found[0][k]
     return reader.lookups[key]
 
 
@@ -617,7 +618,7 @@ def _input_rows(
     lookups = reader.lookups
     out_columns, up_columns = tuple(_system_tags(row)), tuple(_system_tags(up_rows[0]))
     position = _slot(row, node, index, reader)
-    map_key = ("map", id(node), index, out_columns, up_columns, position)
+    map_key = ("map", default_node_key(node), index, out_columns, up_columns, position)
     if map_key not in lookups:
         lookups[map_key] = _column_map(out_columns, node, index, up_columns, position)
     mapping: dict[str, str] = lookups[map_key]
@@ -687,18 +688,20 @@ def _one(rows: list[Row], node: Any, what: str) -> Row:
 class _Reader:
     """What one call reads, each node once."""
 
-    tables: dict[int, pa.Table | None] = field(default_factory=dict)
-    rows: dict[int, list[Row] | None] = field(default_factory=dict)
-    stored: dict[int, tuple[list[Row], dict[bytes, Row]]] = field(default_factory=dict)
-    folds: dict[int, dict[int, list[Row]] | None] = field(default_factory=dict)
+    tables: dict[Hashable, pa.Table | None] = field(default_factory=dict)
+    rows: dict[Hashable, list[Row] | None] = field(default_factory=dict)
+    stored: dict[Hashable, tuple[list[Row], dict[bytes, Row]]] = field(
+        default_factory=dict
+    )
+    folds: dict[Hashable, dict[int, list[Row]] | None] = field(default_factory=dict)
     lookups: _Lookups = field(default_factory=dict)
-    pair_sets: dict[int, set[tuple[Any, Any]] | None] = field(default_factory=dict)
-    entry_rows: dict[int, list[Row]] = field(default_factory=dict)
+    pair_sets: dict[Hashable, set[tuple[Any, Any]] | None] = field(default_factory=dict)
+    entry_rows: dict[Hashable, list[Row]] = field(default_factory=dict)
 
     def held_pairs(self, node: Any) -> set[tuple[Any, Any]] | None:
         """The ``(source id, record id)`` pairs of the rows ``node`` holds, built once
         per call; ``None`` when its rows are not held."""
-        key = id(node)
+        key = default_node_key(node)
         if key not in self.pair_sets:
             rows = self.held(node)
             self.pair_sets[key] = (
@@ -714,7 +717,7 @@ class _Reader:
         ``None`` when the node holds no run (it is stale or never ran), and for a source
         that offers no held snapshot (``_source_snapshot``).
         """
-        key = id(node)
+        key = default_node_key(node)
         if key not in self.tables:
             if _kind(node) == "source":
                 self.tables[key] = _source_snapshot(node)
@@ -734,7 +737,7 @@ class _Reader:
             ``None`` when its rows are not read (no run, or a source whose rows are not
             held); ``[]`` for a completed run with no rows.
         """
-        key = id(node)
+        key = default_node_key(node)
         if key not in self.rows:
             table = self.table(node)
             rows = None if table is None else table.to_pylist()
@@ -746,7 +749,7 @@ class _Reader:
     def entries(self, node: Any) -> list[Row]:
         """A function node's own stored entries, without reading its results (what
         ``why_missing``'s stored answer needs); from ``provenance`` when already read."""
-        key = id(node)
+        key = default_node_key(node)
         if key in self.stored:
             return self.stored[key][0]
         if key not in self.entry_rows:
@@ -756,7 +759,7 @@ class _Reader:
 
     def provenance(self, node: Any) -> tuple[list[Row], dict[bytes, Row]]:
         """A function node's own stored entries, and its results by id."""
-        key = id(node)
+        key = default_node_key(node)
         if key not in self.stored:
             entries, results = node._stored_provenance()  # pyright: ignore[reportPrivateUsage]  # the provenance reader of the node, ITL-1432
             entry_rows: list[Row] = [] if entries is None else entries.to_pylist()
@@ -780,7 +783,7 @@ class _Reader:
         Raises:
             ProvenanceInconsistencyError: If the groups and the held rows disagree.
         """
-        key = id(node)
+        key = default_node_key(node)
         if key in self.folds:
             return self.folds[key]
         rows = self.held(node)
@@ -985,7 +988,7 @@ def _entries_for(node: Any, row: Row, column: str, reader: _Reader) -> list[Row]
     token = row.get(constants.SOURCE_PREFIX + column)
     result_hex = _parse_token(token)[1] if isinstance(token, str) else None
     columns = tuple(_system_tags(row))
-    key = ("entries", id(node), columns)
+    key = ("entries", default_node_key(node), columns)
     if key not in reader.lookups:
         by_tags: dict[tuple[Any, ...], list[Row]] = {}
         for e in entries:
@@ -1267,7 +1270,7 @@ class _Tracer:
         snapshot = self.reader.held(source_node)
         status = "traced"
         if snapshot is not None:
-            key = ("records", id(source_node))
+            key = ("records", default_node_key(source_node))
             if key not in self.reader.lookups:
                 by_record: dict[tuple[Any, Any], list[Row]] = {}
                 for r in snapshot:
@@ -2142,14 +2145,15 @@ def trace(node: Any, row: Mapping[str, Any], column: str) -> Trace:
 # ---------------------------------------------------------------------------
 
 
-def _ancestry(node: Any) -> dict[int, Any]:
-    found: dict[int, Any] = {}
+def _ancestry(node: Any) -> dict[Hashable, Any]:
+    found: dict[Hashable, Any] = {}
     todo = [node]
     while todo:
         current = todo.pop()
-        if id(current) in found:
+        key = default_node_key(current)
+        if key in found:
             continue
-        found[id(current)] = current
+        found[key] = current
         todo.extend(u for u in getattr(current, "upstreams", ()) if u is not None)
     return found
 
@@ -2161,11 +2165,12 @@ def _source_labels(node: Any) -> list[str]:
 
 def _consumers(source_node: Any, nodes: Sequence[Any]) -> list[tuple[Any, int]]:
     """The nodes of ``nodes`` reading ``source_node`` directly, with its input index."""
+    key = default_node_key(source_node)
     return [
         (n, i)
         for n in nodes
         for i, u in enumerate(getattr(n, "upstreams", ()))
-        if u is source_node
+        if u is not None and default_node_key(u) == key
     ]
 
 
@@ -2194,13 +2199,14 @@ def _emitted_ids(source_node: Any, nodes: Sequence[Any], reader: _Reader) -> set
 
 
 def _topological(nodes: list[Any]) -> list[Any]:
-    depth: dict[int, int] = {}
+    depth: dict[Hashable, int] = {}
 
     def of(n: Any) -> int:
-        if id(n) not in depth:
+        key = default_node_key(n)
+        if key not in depth:
             ups = [u for u in getattr(n, "upstreams", ()) if u is not None]
-            depth[id(n)] = 1 + max((of(u) for u in ups), default=-1)
-        return depth[id(n)]
+            depth[key] = 1 + max((of(u) for u in ups), default=-1)
+        return depth[key]
 
     return sorted(nodes, key=lambda n: (of(n), n.label))
 
@@ -2303,19 +2309,23 @@ def why_missing(node: Any, source: str, record_id: str) -> Absence:
             "label is none of its ids), or ask by one of its other ids"
         )
     ids = (chosen_ids or {source}) if slot_wide else {source}
-    wanted: dict[int, set[tuple[Any, Any]]] = {
-        id(chosen): {(sid, record_id) for sid in ids}
+    wanted: dict[Hashable, set[tuple[Any, Any]]] = {
+        default_node_key(chosen): {(sid, record_id) for sid in ids}
     }
     path = _topological(
-        [n for n in all_nodes if any(id(s) in _ancestry(n) for s in sources)]
+        [
+            n
+            for n in all_nodes
+            if any(default_node_key(s) in _ancestry(n) for s in sources)
+        ]
     )
     labels = tuple(n.label for n in path)
-    on_path = {id(n) for n in path}
+    on_path = {default_node_key(n) for n in path}
     # Per node: the held rows from the record; ``None`` for a source not read.
-    carried: dict[int, list[Row] | None] = {}
+    carried: dict[Hashable, list[Row] | None] = {}
     try:
         for n in path:
-            carried[id(n)] = _carried(n, wanted, reader, carried, on_path)
+            carried[default_node_key(n)] = _carried(n, wanted, reader, carried, on_path)
     except _NotHeld as unread:
         because = unread.because
         return Absence(
@@ -2334,13 +2344,15 @@ def why_missing(node: Any, source: str, record_id: str) -> Absence:
 
     def holds(n: Any) -> bool:
         """Proven: the node holds a row from the record."""
-        return bool(carried.get(id(n)))
+        return bool(carried.get(default_node_key(n)))
 
     def may_hold(n: Any) -> bool:
         """Not disproven: it holds a row, or it is a source that is not read."""
-        return holds(n) or (_kind(n) == "source" and carried.get(id(n)) is None)
+        return holds(n) or (
+            _kind(n) == "source" and carried.get(default_node_key(n)) is None
+        )
 
-    if _kind(node) == "source" and carried.get(id(node)) is None:
+    if _kind(node) == "source" and carried.get(default_node_key(node)) is None:
         return Absence(
             node.label,
             source,
@@ -2371,7 +2383,11 @@ def why_missing(node: Any, source: str, record_id: str) -> Absence:
     for n in path:
         if holds(n):
             for index, u in enumerate(n.upstreams):
-                if id(u) in on_path and holds(u) and _passes_rows(n, index):
+                if (
+                    default_node_key(u) in on_path
+                    and holds(u)
+                    and _passes_rows(n, index)
+                ):
                     edges.add((u.label, n.label))
     return Absence(
         node=node.label,
@@ -2392,10 +2408,10 @@ def why_missing(node: Any, source: str, record_id: str) -> Absence:
 
 def _carried(
     n: Any,
-    wanted: dict[int, set[tuple[Any, Any]]],
+    wanted: dict[Hashable, set[tuple[Any, Any]]],
     reader: _Reader,
-    carried: dict[int, list[Row] | None],
-    on_path: set[int],
+    carried: dict[Hashable, list[Row] | None],
+    on_path: set[Hashable],
 ) -> list[Row] | None:
     """The rows ``n`` holds from the record (``None``: a source not read).
 
@@ -2406,7 +2422,7 @@ def _carried(
         snapshot = reader.held(n)
         if snapshot is None:
             return None
-        pairs = wanted.get(id(n), set())
+        pairs = wanted.get(default_node_key(n), set())
         return [r for r in snapshot if _pairs(r, _system_tags(r)) & pairs]
     rows = reader.held(n)
     if rows is None:
@@ -2435,21 +2451,21 @@ def _carried(
                 if _kind(upstream) == "source" or not _library_class(_folding(n))
                 else "not_computed"
             )
-        hits = {id(r) for r in carried.get(id(upstream)) or []}
+        hits = {id(r) for r in carried.get(default_node_key(upstream)) or []}
         for r in rows:
             if any(id(m) in hits for m in assignment[id(r)]):
                 kept[id(r)] = r
         return list(kept.values())
     for index, upstream in enumerate(n.upstreams):
-        if id(upstream) not in on_path or not _passes_rows(n, index):
+        if default_node_key(upstream) not in on_path or not _passes_rows(n, index):
             continue
         if _kind(upstream) == "source":
-            pairs = wanted.get(id(upstream), set())
+            pairs = wanted.get(default_node_key(upstream), set())
             for r in rows:
                 if _positional_pairs(r, n, index, upstream, reader) & pairs:
                     kept[id(r)] = r
             continue
-        up = carried.get(id(upstream)) or []
+        up = carried.get(default_node_key(upstream)) or []
         for r in rows:
             if id(r) not in kept and _input_rows(r, n, index, up, reader):
                 kept[id(r)] = r
@@ -2483,7 +2499,9 @@ def _source_columns(
         return set(_declared_system_tags(source_node))
     found: set[str] = set()
     for index, upstream in enumerate(node.upstreams):
-        if id(source_node) not in _ancestry(upstream) or not _passes_rows(node, index):
+        if default_node_key(source_node) not in _ancestry(upstream) or not _passes_rows(
+            node, index
+        ):
             continue
         if upstream is source_node:
             up_columns: set[str] | None = set(_declared_system_tags(source_node))
@@ -2505,9 +2523,9 @@ def _source_columns(
 def _reached(
     function_node: Any,
     sources: list[Any],
-    wanted: dict[int, set[tuple[Any, Any]]],
+    wanted: dict[Hashable, set[tuple[Any, Any]]],
     reader: _Reader,
-    carried: dict[int, list[Row] | None],
+    carried: dict[Hashable, list[Row] | None],
 ) -> tuple[bool | None, bool | None]:
     """The stored answer of the first function node on the way.
 
@@ -2542,7 +2560,7 @@ def _reached(
         crosses_tie = crosses_tie or bool(tied)
         if not columns:
             continue
-        pairs = wanted[id(source_node)]
+        pairs = wanted[default_node_key(source_node)]
         ids = {sid for sid, _ in pairs}
         named = [_pairs(e, sorted(columns)) for e in entries]
         if any(sid in ids for found in named for sid, _ in found):
@@ -2555,7 +2573,7 @@ def _reached(
                 unknown = True
     # The held run's witness first: an entry for an input row the run holds from the
     # record (a group that holds it, say) proves receipt, whatever the direct names.
-    up = carried.get(id(function_node.upstreams[0]))
+    up = carried.get(default_node_key(function_node.upstreams[0]))
     if up and not crosses_tie:
         # A witness is an entry for the very input row the run holds: its system tags
         # AND its input data hash. Through a Join of tied inputs the system tags are
@@ -2640,8 +2658,8 @@ def _blame(
     source: str,
     record_id: str,
     reader: _Reader,
-    carried: dict[int, list[Row] | None],
-    on_path: set[int],
+    carried: dict[Hashable, list[Row] | None],
+    on_path: set[Hashable],
     holds: Callable[[Any], bool],
 ) -> tuple[Step | None, str, set[tuple[str, str]]]:
     """Why the record's rows do not reach ``node``: walk back from ``node`` to the step
@@ -2650,17 +2668,21 @@ def _blame(
         return None, f"source {node.label!r} holds no record {record_id!r}", set()
     current = node
     while True:
-        ups = [u for u in current.upstreams if id(u) in on_path]
+        ups = [u for u in current.upstreams if default_node_key(u) in on_path]
         if any(holds(u) for u in ups):
             break
         lacking = [u for u in _topological(ups) if _kind(u) != "source"]
         if not lacking:
             break
         current = lacking[0]
-    holding = [u for u in current.upstreams if id(u) in on_path and holds(u)]
+    holding = [
+        u for u in current.upstreams if default_node_key(u) in on_path and holds(u)
+    ]
     if not holding:
         if any(
-            carried.get(id(s)) == [] for s in current.upstreams if _kind(s) == "source"
+            carried.get(default_node_key(s)) == []
+            for s in current.upstreams
+            if _kind(s) == "source"
         ):
             return None, f"source {source!r} holds no record {record_id!r}", set()
         return None, "no step on the way passes it on", set()
@@ -2668,7 +2690,10 @@ def _blame(
     # By identity: node equality compares identities, which can reach a source.
     position = next(i for i, u in enumerate(current.upstreams) if u is holding[0])
     producer = getattr(current, "producer", None)
-    if _kind(current) == "function" and carried.get(id(holding[0])) is None:
+    if (
+        _kind(current) == "function"
+        and carried.get(default_node_key(holding[0])) is None
+    ):
         # A function straight after a source that is not read: that it received the
         # record is not established, so it is not blamed.
         return (
@@ -2705,7 +2730,7 @@ def _blame(
         text = producer.rows_dropped_text(
             position, sorted(others), tuple(current.upstreams)
         )
-    if carried.get(id(holding[0])) is None:
+    if carried.get(default_node_key(holding[0])) is None:
         # Straight after a source that is not read: whether the source holds the
         # record is not known, so the step is not blamed.
         because = (
@@ -2726,7 +2751,7 @@ def _blame(
         ),
     )
     because = step.text
-    held_up = carried[id(holding[0])] or []
+    held_up = carried[default_node_key(holding[0])] or []
     if len(current.upstreams) > 1 and held_up and _passes_rows(current, position):
         # One reason per held row from the record (a cache can hold several versions
         # of it), each once, in text order: never the order the rows were held in. A
