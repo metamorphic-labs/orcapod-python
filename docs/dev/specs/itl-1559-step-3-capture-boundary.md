@@ -343,9 +343,10 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 73 | Bind a standalone executable node over an independent stream | Function bindings keep metadata and load-only runs refuse side-effect delivery | Same | Receiving slot | Independent prebuilt stream | = main | Accept the binding and keep the existing run rules |
 | 74 | Capture equal-content prebuilt streams with different inferred names and branch from both | One legacy input and computation; the downstream output is `[70, 90]` in sync and async | The legacy projection can leave the downstream output empty | `first:<digest>` and `second:<digest>` | Two slots share one legacy execution identity | Nothing from the refused capture | **Refuse** the second capture, name both slots and preserve the first branch |
 | 75 | Capture a declaration made from a stream with the same digest as a recorded step. Also try a declaration made from schemas alone. Instantiate the blueprint unbound and supply distinct bindings. | Both branches run with outputs `[7, 9]` and `[17, 19]` | Same | Explicit `declared`, implicit `left` | Independent slots after bind | Main's wire keys | **Accept** either capture order and bind route |
-| 76 | Inspect `graph` before and after compile in a blueprint and a job | Legacy vertices, edges and attributes | Same | As on main | As on main | As on main | **Preserve** the public view |
+| 76 | Inspect `graph` before and after compile, including NetworkX reads and exports on a bound job | Legacy vertices, edges, attributes and read results | Same | As on main | As on main | As on main | **Preserve** the public view |
 | 77 | Capture independent branches in one graph | Legacy capture checks | Each new slot and retained step visits the execution-role index once | Distinct | Distinct | As on main | **Check incrementally** |
 | 78 | Edit vertices, edges or attributes through `Pipeline.graph` or `PipelineJob.graph` | Edits change the public graph | Edits raise | As on main | As on main | As on main | **Expose a live read-only view**. Use the pipeline API to change a pipeline. |
+| 79 | Bind a source and a database that cannot store a pending step’s table | Before compile, the pending source name is refused | The incompatible database is refused before either binding is published | Pending source name | Prospective nodes, including any compiled branches | Nothing | **Validate before publication**. Keep sources, databases, execution context and capture registries intact. |
 
 Rows 1–52 retain their earlier decisions. Rows 53–74 record additional capture and binding
 cases. Section 7.2 lists the three public membership and adjacency exceptions.
@@ -513,9 +514,10 @@ The follow-up examples use the same notation:
 | 73 | Bind standalone function and side-effect nodes over independent streams. | Narrower reads keep metadata and load-only runs refuse delivery. |
 | 74 | Capture separately built `double` streams over one source, labelled `first` and `second`. Feed both into `plus` and feed the second result into `finish`. | The second capture raises with both inferred slot names. The first result remains `[7, 9]`. |
 | 75 | Use a matching schema example or schemas alone, capture in either order, and bind distinct inputs together or separately to an unbound instance. | Both branches return main's rows in sync and async. |
-| 76 | Inspect public graph vertices, edges and attributes before and after compile. | The raw graph exposes legacy content keys, node attributes and plain edges as on main. |
+| 76 | Inspect graph topology and attributes, traverse, relabel into a copy, draw, and export adjacency, edge lists, JSON, GML and GraphML. | The raw graph exposes legacy keys and attributes. NetworkX reads return the same results as on main. |
 | 77 | Count the slot and step records offered by successive captures. | One slot and one step per branch. |
-| 78 | Edit the public NetworkX graph or an attribute dictionary. | Edits raise. NetworkX reads use the live legacy topology and read-only attribute snapshots. `graph.copy()` gives an independent, editable graph. |
+| 78 | Edit the graph or its views through structural mutators, attribute writes or replacement, bulk updates, clearing or in-place operators. | Each edit raises with a diagnostic directing the caller to the pipeline API. `graph.copy()` gives an independent, editable graph. |
+| 79 | Bind a replacement source and an incompatible pipeline or result database while a function is still pending. Repeat after compiling an independent branch. | Failure preserves the job’s public state and registries. A subsequent valid binding compiles and runs. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -708,9 +710,10 @@ sync and async where the graph runs.
 | 73 | `test_meta_columns_of_a_narrower_stream_are_kept`, `test_a_load_only_run_refuses_a_source_slot_bound_to_a_side_effect_node` | Binding preserves metadata and load-only runs refuse delivery |
 | 74 | `test_r74_equal_prebuilt_streams_with_different_inferred_names`, `test_r74_invocation_import_validates_its_slots`, `test_r74_prepared_invocation_validates_current_records`, `test_execution_identity_matrix` | Both receivers refuse the alias before publication, including imported slots and delayed recording. The first branch keeps main's rows in both modes. |
 | 75 | `test_r75_schema_only_slot_binds_independently` | Main's rows with a matching example or schemas alone, both capture orders and both binding routes |
-| 76 | `test_r76_public_graph_preserves_capture_keys_and_attributes` | Main's public vertices, edges and attributes, before and after compile |
+| 76 | `test_r76_public_graph_preserves_capture_keys_and_attributes`, `test_r76_public_graph_networkx_reads` | Main's topology, attributes, traversal, copies, derived views, layout and exports |
 | 77 | `test_r77_capture_reads_each_invocation_a_constant_number_of_times` | Linear execution-role record visits during capture |
-| 78 | `test_r76_public_graph_preserves_capture_keys_and_attributes` | NetworkX traversal, refused structural and attribute edits, and independent copies |
+| 78 | `test_r78_public_graph_refuses_edits` | Structural and attribute edits raise, including metadata replacement, bulk updates and edits on derived views. Copies are editable. |
+| 79 | `test_r79_pending_bind_storage_refusal_is_atomic` | The proposed pipeline or result database is refused before sources, database views or job registries change. |
 
 Property tests:
 

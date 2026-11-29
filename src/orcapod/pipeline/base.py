@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import copy, deepcopy
+from copy import copy
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Generic, Literal, Never, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
@@ -61,51 +61,9 @@ else:
 logger = logging.getLogger(__name__)
 
 NodeT = TypeVar("NodeT", bound=Hashable)
-_Key = TypeVar("_Key")
-_Value = TypeVar("_Value")
-_View = TypeVar("_View")
 _capture_batch: ContextVar[tuple[object, set[int], list[Callable[[], None]]] | None] = (
     ContextVar("capture_batch", default=None)
 )
-
-
-class _ReadOnlyAttributes(dict[str, Any]):
-    """Immutable attribute snapshot that NetworkX can copy into editable graphs."""
-
-    def _refuse_edit(self, *args: object, **kwargs: object) -> Never:
-        raise TypeError("Pipeline graph attributes are read-only")
-
-    __setitem__ = __delitem__ = __ior__ = _refuse_edit
-    clear = pop = popitem = _refuse_edit
-    setdefault = update = _refuse_edit  # pyright: ignore[reportAssignmentType]  # both operations always raise, including every overload
-
-    def __copy__(self) -> dict[str, Any]:
-        return self.copy()
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
-        return deepcopy(dict(self), memo)
-
-
-class _ReadOnlyValues(Mapping[_Key, _View], Generic[_Key, _Value, _View]):
-    """Expose a live mapping whose values are read-only views too."""
-
-    def __init__(
-        self, mapping: Mapping[_Key, _Value], view: Callable[[_Value], _View]
-    ) -> None:
-        self._mapping = mapping
-        self._view = view
-
-    def __getitem__(self, key: _Key) -> _View:
-        return self._view(self._mapping[key])
-
-    def __iter__(self) -> Iterator[_Key]:
-        return iter(self._mapping)
-
-    def __len__(self) -> int:
-        return len(self._mapping)
-
-    def __repr__(self) -> str:
-        return repr(self._mapping)
 
 
 def _refuse_sources_sharing_a_slot_name(
@@ -378,22 +336,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     @property
     def graph(self) -> "nx.DiGraph[str]":
         """Live, read-only NetworkX view with legacy keys and attribute snapshots."""
-        view = self._public_graph.copy(as_view=True)
-        # Older supported NetworkX releases do not freeze clear_edges().
-        view.clear_edges = view.clear
-        # NetworkX freezes structure but shares writable attribute dictionaries.
-        view.graph = _ReadOnlyAttributes(view.graph)
-        view._node = _ReadOnlyValues(view._node, _ReadOnlyAttributes)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # NetworkX views use these backing mappings
-        # NetworkX 2.x stores _adj and _succ separately, even in a graph view.
-        view._adj = view._succ = _ReadOnlyValues(  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # both names expose the outgoing edges
-            view._succ,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
-            lambda edges: _ReadOnlyValues(edges, _ReadOnlyAttributes),
-        )
-        view._pred = _ReadOnlyValues(  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # incoming edges share the same attributes
-            view._pred,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
-            lambda edges: _ReadOnlyValues(edges, _ReadOnlyAttributes),
-        )
-        return view
+        from orcapod.pipeline.graph_view import public_graph_view
+
+        return public_graph_view(self._public_graph)
 
     @property
     def nodes(self) -> dict[str, Any]:

@@ -7,7 +7,7 @@ import enum
 import logging
 import sys
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
@@ -731,14 +731,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(result_database, _Unchanged)
             else result_database
         )
-        # Every source is validated before anything changes: a refused source leaves
-        # the job as it was, its database included (ITL-1112).
-        self._bind_sources(
+        # Validate the proposed source and database bindings together before
+        # publishing either.
+        attach_databases = self._bind_sources(
             rebinding,
             slots.values(),
             database_change=(new_database, new_result_database)
-            if database_changed and new_database is not None
+            if database_changed
             else None,
+            result_database_unresolved=(
+                not result_database_given
+                and self._unresolved_result_database is not None
+            ),
         )
         self._database = new_database
         self._result_database = new_result_database
@@ -750,8 +754,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if execution_context is not None:
             self._execution_context = execution_context
 
-        if database_changed and self._database is not None:
-            self._distribute_databases()
+        if attach_databases is not None:
+            attach_databases()
 
     def _replace_source_binding(
         self, slot: SourceJobNode, source: cp.StreamProtocol | None
@@ -813,14 +817,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         )
         return prepared
 
-    def _validate_bound_execution_roles(
+    def _prospective_binding_nodes(
         self,
         prepared: Sequence[
             tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]
         ],
         binding_slots: Iterable[SourceJobNode],
-    ) -> None:
-        """Check live execution identities with the proposed bindings in isolation."""
+    ) -> Iterable[cp.StreamProtocol]:
+        """Resolve proposed upstreams and check live execution identities."""
         # Use fresh copies for changed slots and affected steps. Inspecting the
         # proposal must not invalidate live caches or advance modification times.
         shadow: dict[int, cp.StreamProtocol] = {}
@@ -855,52 +859,65 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 continue
             candidate: ContentIdentifiableProtocol = node
             upstreams = node.upstreams
-            if any(id(up) in unbound for up in upstreams):
-                unbound.add(id(node))
-                continue
             if not self._loaded and any(id(up) in shadow for up in upstreams):
                 inputs = tuple(shadow.get(id(up), up) for up in upstreams)
                 if isinstance(node, SideEffectJobNode):
                     pod = node.producer
                     assert pod is not None  # A live side-effect node has its pod.
-                    invocation = SideEffectInvocation(pod, inputs)
+                    invocation = SideEffectInvocation(pod, inputs, label=node.label)
                 elif isinstance(node, FunctionJobNode):
-                    invocation = FunctionInvocation(node.producer, inputs)
+                    invocation = FunctionInvocation(
+                        node.producer, inputs, label=node.label
+                    )
                 else:
-                    invocation = OperatorInvocation(node.producer, inputs)
+                    invocation = OperatorInvocation(
+                        node.producer, inputs, label=node.label
+                    )
                 replacement: cp.StreamProtocol = self._node_from_invocation(
                     invocation, inputs
                 )
+                if isinstance(node, OperatorJobNode) and isinstance(
+                    replacement, OperatorJobNode
+                ):
+                    replacement._cache_mode = node.cache_mode  # pyright: ignore[reportPrivateUsage]  # validate with the live node's cache mode
                 shadow[id(node)] = replacement
                 candidate = replacement
-            steps.append(candidate)
+            if any(id(up) in unbound for up in upstreams):
+                unbound.add(id(node))
+            else:
+                steps.append(candidate)
 
+        resolved: dict[str, cp.StreamProtocol] = {
+            graph_key(node): shadow.get(id(node), cast("cp.StreamProtocol", node))
+            for node in chain(nodes, binding_slots)
+        }
         if self._invocation_lut.keys() - self._persistent_node_map.keys():
             import networkx as nx
 
-            # Newly captured branches can use existing nodes or introduce their own
-            # leaves. Resolve both against the proposed bindings before publishing.
-            resolved: dict[str, cp.StreamProtocol] = {}
-            unbound_keys: set[str] = set()
-            for node in chain(nodes, binding_slots):
-                key = graph_key(node)
-                resolved[key] = shadow.get(id(node), cast("cp.StreamProtocol", node))
-                if id(node) in unbound:
-                    unbound_keys.add(key)
+            # Resolve new branches even when inputs are unbound. Their declared
+            # schemas still determine what the candidate databases must store.
+            unbound_keys = {
+                graph_key(node)
+                for node in chain(nodes, binding_slots)
+                if id(node) in unbound
+            }
             for key in nx.topological_sort(self._capture_graph):
                 if key in resolved:
                     continue
                 input_keys = self._invocation_input_keys[key]
-                if any(up in unbound_keys for up in input_keys):
-                    unbound_keys.add(key)
-                    continue
                 inputs = tuple(resolved[up] for up in input_keys)
                 step: cp.StreamProtocol = self._node_from_invocation(
                     self._invocation_lut[key], inputs
                 )
                 resolved[key] = step
-                steps.append(step)
-        require_distinct_execution_roles(slots, steps)
+                if any(up in unbound_keys for up in input_keys):
+                    unbound_keys.add(key)
+                else:
+                    steps.append(step)
+            refuse_restriction_conflicts(resolved.values())
+        if prepared:
+            require_distinct_execution_roles(slots, steps)
+        return resolved.values()
 
     def _bind_sources(
         self,
@@ -908,19 +925,41 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         slots: Iterable[SourceJobNode],
         *,
         restoring: bool = False,
-        database_change: tuple[ArrowDatabaseProtocol, ArrowDatabaseProtocol | None]
+        database_change: tuple[
+            ArrowDatabaseProtocol | None, ArrowDatabaseProtocol | None
+        ]
         | None = None,
-    ) -> None:
+        result_database_unresolved: bool = False,
+    ) -> Callable[[], None] | None:
         """Validate and install a batch of job bindings as one transaction."""
         slots = tuple(slots)
         prepared = self._prepare_source_bindings(rebinding, slots)
-        if prepared:
+        has_pending_steps = bool(
+            self._invocation_lut.keys() - self._persistent_node_map.keys()
+        )
+        attach_databases = None
+        if prepared or database_change is not None:
             with live_content_hashes():
-                self._validate_bound_execution_roles(prepared, slots)
-        if database_change is not None:
-            self._require_storable_tables(*database_change)
+                prospective = self._prospective_binding_nodes(prepared, slots)
+                if database_change is not None or has_pending_steps:
+                    database, result_database = database_change or (
+                        self._database,
+                        self._result_database,
+                    )
+                    if database is not None:
+                        views = self._database_views(database, result_database)
+                        self._require_storable_tables(prospective, *views)
+                        if database_change is not None:
+                            attach_databases = self._prepare_database_attachments(
+                                *views,
+                                result_database_unresolved=result_database_unresolved,
+                            )
+                    elif result_database is not None:
+                        for node in prospective:
+                            if isinstance(node, FunctionJobNode):
+                                node.require_storable_results(result_database)
         if not prepared:
-            return
+            return attach_databases
         for slot, source, form in prepared:
             key = graph_key(slot)
             if key not in self._persistent_node_map:
@@ -941,6 +980,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for node in self._persistent_node_map.values():
             if isinstance(node, StreamBase):
                 node._forget_output_schema()  # pyright: ignore[reportPrivateUsage]  # the job owns its nodes' bindings
+
+        return attach_databases
 
     # ------------------------------------------------------------------
     # _distribute_databases()
@@ -969,81 +1010,67 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             return pipeline_db, result_database
         return pipeline_db, pipeline_db.at("_result")
 
+    @staticmethod
     def _require_storable_tables(
-        self,
-        database: "ArrowDatabaseProtocol",
-        result_database: "ArrowDatabaseProtocol | None",
+        nodes: Iterable[cp.StreamProtocol],
+        pipeline_db: ArrowDatabaseProtocol,
+        result_db: ArrowDatabaseProtocol,
     ) -> None:
-        """Refuse databases that cannot store a table of one of the job's nodes.
-
-        The same views as ``_distribute_databases`` gives the nodes. Nothing
-        changes (ITL-1162).
-
-        Args:
-            database: The job database to check.
-            result_database: The separate function-result database to check, if any.
-
-        Raises:
-            UnstorableColumnError: For the first node whose table a database
-                cannot store, naming the node.
-        """
-        pipeline_db, result_db = self._database_views(database, result_database)
-        for node in (self._persistent_node_map or {}).values():
+        """Refuse database views that cannot store a node's tables (ITL-1162)."""
+        for node in nodes:
             if isinstance(node, FunctionJobNode):
-                # Checked against the candidate databases only, never the job's
-                # current binding state: a loaded job (the only one whose result
-                # database can be unavailable) has function nodes without a function,
-                # which this check skips by itself.
                 node.require_storable_tables(pipeline_db, result_db)
             elif isinstance(node, OperatorJobNode):
                 node.require_storable_tables(pipeline_db, node.cache_mode)
             elif isinstance(node, SideEffectJobNode):
                 node.require_storable_tables(pipeline_db)
 
+    def _prepare_database_attachments(
+        self,
+        pipeline_db: ArrowDatabaseProtocol,
+        result_db: ArrowDatabaseProtocol,
+        *,
+        result_database_unresolved: bool,
+    ) -> Callable[[], None]:
+        """Prepare the live nodes' final database state for installation."""
+        attachments: list[Callable[[], None]] = []
+        for node in self._persistent_node_map.values():
+            if isinstance(node, FunctionJobNode):
+                if not result_database_unresolved:
+                    attachments.append(
+                        node._prepare_database_attachment(pipeline_db, result_db)
+                    )  # pyright: ignore[reportPrivateUsage]  # the job preflights its node attachments together
+            elif isinstance(node, OperatorJobNode):
+                attachments.append(
+                    node._prepare_database_attachment(pipeline_db, node.cache_mode)
+                )  # pyright: ignore[reportPrivateUsage]  # the job preflights its node attachments together
+            elif isinstance(node, SideEffectJobNode):
+                attachments.append(node._prepare_database_attachment(pipeline_db))  # pyright: ignore[reportPrivateUsage]  # the job preflights its node attachments together
+
+        def attach() -> None:
+            for install in attachments:
+                install()
+            self._node_database_views = (pipeline_db, result_db)
+
+        return attach
+
     def _distribute_databases(self) -> None:
-        """Wire live DB references to all FunctionJobNode and OperatorJobNode objects.
-
-        Called by ``compile()`` when a database is already set, and by ``bind()``
-        when *database* is changed.
-
-        Raises:
-            RuntimeError: If ``_database`` is not set.
-        """
+        """Validate and wire the database views of newly compiled or loaded nodes."""
         if self._database is None:
             raise RuntimeError(
                 "Cannot distribute databases: no database is set. "
                 "Call bind(database=...) or from_pipeline(..., database=...) first."
             )
 
-        # Every node is checked before any is attached, so a refused database
-        # leaves every node as it was (ITL-1162), and so is a caching operator over
-        # a restricted source (ITL-1218).
-        refuse_restricted_operator_caches((self._persistent_node_map or {}).values())
-        self._require_storable_tables(self._database, self._result_database)
-        pipeline_db, result_db = self._database_views(
-            self._database, self._result_database
+        nodes = self._persistent_node_map.values()
+        refuse_restricted_operator_caches(nodes)
+        views = self._database_views(self._database, self._result_database)
+        self._require_storable_tables(nodes, *views)
+        attach = self._prepare_database_attachments(
+            *views,
+            result_database_unresolved=self._unresolved_result_database is not None,
         )
-
-        nodes = (self._persistent_node_map or {}).values()
-        for node in nodes:
-            if isinstance(node, FunctionJobNode):
-                if self._unresolved_result_database is not None:
-                    # Left without a database (see ``load``), never given ``_result``.
-                    continue
-                node.attach_databases(
-                    pipeline_database=pipeline_db,
-                    result_database=result_db,
-                )
-            elif isinstance(node, OperatorJobNode):
-                node.attach_databases(
-                    pipeline_database=pipeline_db,
-                    cache_mode=node.cache_mode,
-                )
-            elif isinstance(node, SideEffectJobNode):
-                node.attach_databases(
-                    pipeline_database=pipeline_db,
-                )
-        self._node_database_views = (pipeline_db, result_db)
+        attach()
 
     # ------------------------------------------------------------------
     # _iter_function_job_nodes() / apply_node_config()

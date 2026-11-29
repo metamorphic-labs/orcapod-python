@@ -21,7 +21,7 @@ import dataclasses
 import sys
 import logging
 from abc import abstractmethod
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -1038,6 +1038,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         if cache_mode == CacheMode.OFF:
             return
+        # A stored table must preserve its data-tag marker (ITL-1019).
+        require_database_keeps_marker(pipeline_database, stream_data_tags(self))
         try:
             require_storable(
                 pipeline_database,
@@ -1077,25 +1079,29 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, cache_mode)
-        if cache_mode != CacheMode.OFF:
-            # A stored table states its data-tags; refuse a database that
-            # cannot, before anything runs or is written (ITL-1019).
-            require_database_keeps_marker(pipeline_database, stream_data_tags(self))
-
-        # A database that cannot store the cache refuses it now, before anything
-        # runs or changes (ITL-1162).
         self.require_storable_tables(pipeline_database, cache_mode)
-        self._skipped_rows_reported = False
-        self._stale_tables_checked = False
-        self._row_count_checked = False
-        self._pipeline_database = pipeline_database
-        self._cache_mode = cache_mode
+        attach = self._prepare_database_attachment(pipeline_database, cache_mode)
+        attach()
 
-        # Clear caches
-        self._node_identity_path_cache = None
-        self.clear_cache()
-        self._invalidate_content_hash_cache()
-        self._invalidate_pipeline_hash_cache()
+    def _prepare_database_attachment(
+        self, pipeline_database: ArrowDatabaseProtocol, cache_mode: CacheMode
+    ) -> Callable[[], None]:
+        """Prepare an attachment after its storage and restriction checks pass."""
+
+        def attach() -> None:
+            self._skipped_rows_reported = False
+            self._stale_tables_checked = False
+            self._row_count_checked = False
+            self._pipeline_database = pipeline_database
+            self._cache_mode = cache_mode
+
+            # Clear caches
+            self._node_identity_path_cache = None
+            self.clear_cache()
+            self._invalidate_content_hash_cache()
+            self._invalidate_pipeline_hash_cache()
+
+        return attach
 
     # ------------------------------------------------------------------
     # from_descriptor — reconstruct from a serialized pipeline descriptor

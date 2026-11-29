@@ -1752,57 +1752,56 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.require_storable_tables(pipeline_database, result_database)
         if ephemeral_database is not None:
             self.require_storable_results(ephemeral_database)
-        # Another database has its own tables of other generations to account for.
-        self._stale_tables_checked = False
-        self._current_tables_checked = False
-        self._pipeline_preflight_checked = False
-        self._token_column_types = None
-        self._unlisted_store_reported = False
-        self._skipped_rows_reported = False
-        # ... and its own rows to compare with the job file's expected count.
-        self._row_count_checked = False
-        if pipeline_database is not None:
-            if result_database is None:
-                # Default result database is pipeline_database scoped to "_result"
-                # so that results are stored separately from pipeline-level records.
-                result_database = pipeline_database.at("_result")
+        attach = self._prepare_database_attachment(pipeline_database, result_database)
+        attach()
+        if ephemeral_database is not None:
+            self.set_ephemeral_database(ephemeral_database)
 
+    def _prepare_database_attachment(
+        self,
+        pipeline_database: ArrowDatabaseProtocol | None,
+        result_database: ArrowDatabaseProtocol | None,
+    ) -> Callable[[], None]:
+        """Prepare an attachment after its storage checks pass."""
+        if pipeline_database is None:
+            cached_pod = None
+        else:
+            if result_database is None:
+                result_database = pipeline_database.at("_result")
             if self._function_pod is not None:
-                # A table must state its data-tags: refuse a database that
-                # cannot, before anything is written (ITL-1019).
-                require_database_keeps_marker(
-                    pipeline_database, fall_through_tags(self._function_pod)
-                )
-                # Normal path: wrap in CachedFunctionPod for compute + cache.
                 # A fall-through pod's results are its plain pod's (ITL-1023).
-                self._cached_function_pod = CachedFunctionPod(
-                    result_pod(self._function_pod),
-                    result_database=result_database,
+                cached_pod = CachedFunctionPod(
+                    result_pod(self._function_pod), result_database=result_database
                 )
             else:
-                # Read-only stub path (loaded job without a live function pod).
-                # Use the record path stored from the descriptor so that
-                # get_all_records() / _load_cached_entries() can query the DB.
-                self._cached_function_pod = _ResultDatabaseReader(  # type: ignore[assignment]
+                # A saved stub can serve previously stored results without computing.
+                cached_pod = _ResultDatabaseReader(
                     result_database=result_database,
                     record_path=self._stored_result_record_path,
                 )
-                # With a database attached, the stub can serve the results its saved
-                # run stored, though it still cannot compute.
-                from orcapod.pipeline.serialization import LoadStatus
 
-                self._load_status = LoadStatus.READ_ONLY
+        def attach() -> None:
+            # Another database has its own tables and expected row counts.
+            self._stale_tables_checked = False
+            self._current_tables_checked = False
+            self._pipeline_preflight_checked = False
+            self._token_column_types = None
+            self._unlisted_store_reported = False
+            self._skipped_rows_reported = False
+            self._row_count_checked = False
+            if cached_pod is not None:
+                self._cached_function_pod = cached_pod  # pyright: ignore[reportAttributeAccessIssue, reportAssignmentType]  # a saved stub uses the read-only implementation
+                if isinstance(cached_pod, _ResultDatabaseReader):
+                    from orcapod.pipeline.serialization import LoadStatus
 
-            self._pipeline_database = pipeline_database
+                    self._load_status = LoadStatus.READ_ONLY
+                self._pipeline_database = pipeline_database
+                self._node_identity_path_cache = None
+                self.clear_cache()
+                self._invalidate_content_hash_cache()
+                self._invalidate_pipeline_hash_cache()
 
-            # Clear all caches
-            self._node_identity_path_cache = None
-            self.clear_cache()
-            self._invalidate_content_hash_cache()
-            self._invalidate_pipeline_hash_cache()
-
-        if ephemeral_database is not None:
-            self.set_ephemeral_database(ephemeral_database)
+        return attach
 
     # ------------------------------------------------------------------
     # from_descriptor — read-only stub for loaded jobs

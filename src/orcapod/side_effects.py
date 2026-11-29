@@ -1216,16 +1216,30 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             # A database that cannot store the invocation log refuses it now,
             # before anything is delivered or changes (ITL-1162).
             self.require_storable_tables(pipeline_database)
-        self._pipeline_database = pipeline_database
-        self._unlisted_store_reported = False
-        self._current_log_checked = False
-        if pipeline_database is not None:
-            self._table_path = self.node_uri + (
+        attach = self._prepare_database_attachment(pipeline_database)
+        attach()
+
+    def _prepare_database_attachment(
+        self, pipeline_database: ArrowDatabaseProtocol | None
+    ) -> Callable[[], None]:
+        """Prepare the invocation log path after its storage checks pass."""
+        table_path = (
+            self.node_uri
+            + (
                 f"schema:{self.pipeline_hash().to_hex()}",
                 TRACKING_DB_SCHEMA_VERSION,
             )
-        else:
-            self._table_path = None
+            if pipeline_database is not None
+            else None
+        )
+
+        def attach() -> None:
+            self._pipeline_database = pipeline_database
+            self._unlisted_store_reported = False
+            self._current_log_checked = False
+            self._table_path = table_path
+
+        return attach
 
     # ------------------------------------------------------------------
     # Sync execution
