@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timezone
 
 # Handle generic types
-from typing import TYPE_CHECKING, Any, TypedDict, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypedDict, cast, get_args, get_origin
 
 import pyarrow as pa
 from typing_extensions import TypeAliasType
@@ -174,23 +174,47 @@ def _is_optional_type(python_type: DataType) -> bool:
     return False
 
 
-def _set_element_annotation(annotation: Any) -> DataType:
-    """Resolve transparent wrappers on a set element, preserving its nullability."""
+def _unwrapped_set_element(annotation: DataType) -> type | None:
+    """Find the concrete class behind a set element's transparent wrappers."""
+    if get_origin(annotation) is not set or len(args := get_args(annotation)) != 1:
+        return None
+
+    element = args[0]
+    seen: set[int] = set()
+    while not isinstance(element, type):
+        if id(element) in seen:
+            return None
+        seen.add(id(element))
+        origin = get_origin(element)
+        if origin is typing.Annotated:
+            element = get_args(element)[0]
+        elif isinstance(element, typing.NewType):
+            element = element.__supertype__
+        elif isinstance(
+            element, (TypeAliasType, getattr(typing, "TypeAliasType", TypeAliasType))
+        ):
+            try:
+                element = element.__value__
+            except NameError:
+                return None
+        elif origin in (typing.Union, types.UnionType):
+            args = get_args(element)
+            if len(args) != 2 or type(None) not in args:
+                return None
+            element = args[1] if args[0] is type(None) else args[0]
+        else:
+            return None
+    return element
+
+
+def _nested_set_annotations(annotation: DataType) -> Iterable[DataType]:
+    """Find set converters a failed write schema may have prevented us building."""
     origin = get_origin(annotation)
-    if origin is typing.Annotated:
-        return _set_element_annotation(get_args(annotation)[0])
-    if isinstance(annotation, typing.NewType):
-        return _set_element_annotation(annotation.__supertype__)
-    if isinstance(annotation, TypeAliasType):
-        return _set_element_annotation(annotation.__value__)
-    if origin in (typing.Union, types.UnionType):
-        args = get_args(annotation)
-        if len(args) == 2 and type(None) in args:
-            inner = args[1] if args[0] is type(None) else args[0]
-            resolved = _set_element_annotation(inner)
-            if resolved is not inner:
-                return typing.Optional[resolved]
-    return annotation
+    if origin is set:
+        yield annotation
+    elif origin in (list, tuple) or _is_optional_type(annotation):
+        for arg in get_args(annotation):
+            yield from _nested_set_annotations(arg)
 
 
 def storable_instant(value: object, timezone_policy: str) -> datetime:
@@ -504,9 +528,8 @@ class UniversalTypeConverter:
                     "Unparameterized 'set' is not supported. Use 'set[T]' with a concrete "
                     "element type (e.g. set[int], set[str])."
                 )
-            element = _set_element_annotation(args[0])
-            inner = self.register_python_class(element)
-            require_restorable_none(element, inner, self._is_user_class_extension)
+            inner = self.register_python_class(args[0])
+            require_restorable_none(args[0], inner, self._is_user_class_extension)
             if self._logical_type_registry is not None and hasattr(
                 inner, "extension_name"
             ):
@@ -1312,10 +1335,6 @@ class UniversalTypeConverter:
                 raise UserClassSetNotStorableError(
                     exc.hint, context=f"Column {field_name!r} ({python_type})"
                 ) from exc
-            except NestedTypeNotStorableError as exc:
-                raise with_context(
-                    f"Column {field_name!r} ({python_type})", exc
-                ) from exc
 
         converted_data = []
         for record in python_dicts:
@@ -1416,8 +1435,15 @@ class UniversalTypeConverter:
             # ensure_types_registered_for_schemas is idempotent and thread-safe; it is
             # a no-op for primitives and already-registered types.
             assert python_schema is not None, "Python schema should not be None here"
-            self.ensure_types_registered_for_schemas(python_schema)
-            arrow_schema = self.python_schema_to_arrow_schema(python_schema)
+            try:
+                self.ensure_types_registered_for_schemas(cast(Schema, python_schema))
+                arrow_schema = self.python_schema_to_arrow_schema(python_schema)
+            except (NestedNoneNotRestorableError, NestedTypeNotStorableError):
+                raise
+            except ValueError:
+                if python_dicts:
+                    self._diagnose_set_write(python_schema)
+                raise
 
         if python_schema is None:
             assert arrow_schema is not None, (
@@ -1642,10 +1668,9 @@ class UniversalTypeConverter:
                 raise ValueError(
                     f"set type must have exactly one type argument, got: {args}"
                 )
-            element = _set_element_annotation(args[0])
-            element_type = self.python_type_to_arrow_type(element)
+            element_type = self.python_type_to_arrow_type(args[0])
             require_restorable_none(
-                element, element_type, self._is_user_class_extension
+                args[0], element_type, self._is_user_class_extension
             )
             if self._logical_type_registry is not None and hasattr(
                 element_type, "extension_name"
@@ -1886,30 +1911,65 @@ class UniversalTypeConverter:
         self._created_type_names.add(base_name)
         return base_name
 
-    def _require_storable_set(self, element_type: DataType) -> None:
-        """Refuse writes of sets whose user-class elements lack a canonical order."""
+    def _is_set_of_struct_user_class(self, python_type: DataType) -> bool:
+        """Check how a set's element would be stored without registering any types."""
+        from orcapod.logical_types.dataclass_logical_type_factory import (
+            DataclassLogicalTypeFactory,
+        )
+        from orcapod.logical_types.pydantic_logical_type_factory import (
+            PydanticLogicalTypeFactory,
+        )
+        from orcapod.logical_types.structural_logical_type_factory import (
+            StructuralLogicalTypeFactory,
+        )
         from orcapod.logical_types.user_class_identity import class_kind
+        from orcapod.utils.deferred_types import qualified_name
 
-        try:
-            arrow_type = self.register_python_class(element_type)
-        except (TypeError, ValueError):
-            # The normal conversion path reports unsupported element annotations.
-            return
-        if isinstance(arrow_type, pa.ExtensionType) and pa.types.is_struct(
-            arrow_type.storage_type
+        registry = self._logical_type_registry
+        element = _unwrapped_set_element(python_type)
+        if registry is None or element is None or class_kind(element) is None:
+            return False
+
+        logical_type = registry._by_python_type.get(element)
+        if logical_type is None and not any(
+            qualified_name(base) in registry._deferred_by_python_name
+            for base in element.__mro__
         ):
-            logical_type = self.get_logical_type_by_arrow_extension_name(
-                arrow_type.extension_name
-            )
-            if logical_type is not None:
-                python_type = logical_type.python_type
-                if (
-                    isinstance(python_type, type)
-                    and class_kind(python_type) is not None
-                ):
+            logical_type = registry._find_by_python_type(element)
+            if logical_type is None:
+                # For a wrapper the schema cannot derive, the standard factories
+                # always produce structs. Leave arbitrary factories to registration.
+                return type(self._find_factory_for_class(element)) in (
+                    DataclassLogicalTypeFactory,
+                    PydanticLogicalTypeFactory,
+                    StructuralLogicalTypeFactory,
+                )
+        return logical_type is not None and pa.types.is_struct(
+            logical_type.get_arrow_extension_type().storage_type
+        )
+
+    def _check_set_write(self, python_type: DataType) -> None:
+        """Check a set converter once and cache the diagnostic if it is refused."""
+        cached = self._python_to_arrow_converters.get(python_type)
+        if isinstance(cached, str):
+            raise UserClassSetNotStorableError(cached)
+        if cached is None and self._is_set_of_struct_user_class(python_type):
+            element = _unwrapped_set_element(python_type)
+            assert element is not None
+            hint = f"Use list[{element.__qualname__}]"
+            self._python_to_arrow_converters[python_type] = hint
+            raise UserClassSetNotStorableError(hint)
+
+    def _diagnose_set_write(self, python_schema: SchemaLike) -> None:
+        """Recover the write diagnostic if schema derivation failed first."""
+        for name, annotation in python_schema.items():
+            for set_type in _nested_set_annotations(annotation):
+                try:
+                    self._check_set_write(set_type)
+                except UserClassSetNotStorableError as exc:
                     raise UserClassSetNotStorableError(
-                        f"Use list[{python_type.__qualname__}]"
-                    )
+                        exc.hint, context=f"Column {name!r} ({annotation})"
+                    ) from exc
 
     def _create_python_to_arrow_converter(
         self, python_type: DataType
@@ -1917,8 +1977,8 @@ class UniversalTypeConverter:
         """Create a cached conversion function for Python → Arrow values."""
 
         origin = get_origin(python_type)
-        if origin is set and len(set_args := get_args(python_type)) == 1:
-            self._require_storable_set(_set_element_annotation(set_args[0]))
+        if origin is set:
+            self._check_set_write(python_type)
 
         # Check LogicalTypeRegistry first — extension-type identity takes priority.
         # GenericAlias instances like list[UUID] or set[UUID] may be registered as
@@ -2008,9 +2068,7 @@ class UniversalTypeConverter:
         elif origin is set:
             # A set has no order: elements are stored sorted, never in iteration
             # order, which depends on PYTHONHASHSEED for str and bytes (ITL-905).
-            element_converter = self.get_python_to_arrow_converter(
-                _set_element_annotation(args[0])
-            )
+            element_converter = self.get_python_to_arrow_converter(args[0])
 
             def convert_set(value: Any) -> list[Any]:
                 if value is None:

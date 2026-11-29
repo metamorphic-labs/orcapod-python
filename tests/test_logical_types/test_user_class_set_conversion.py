@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import typing
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -48,6 +49,10 @@ class Point:
 
 NamedPoint = NewType("NamedPoint", Point)
 PointAlias = TypeAliasType("PointAlias", Point)
+NativePointAlias = getattr(typing, "TypeAliasType", TypeAliasType)(
+    "NativePointAlias", Point
+)
+NamedPointAlias = TypeAliasType("NamedPointAlias", NamedPoint)
 
 
 @dataclass
@@ -97,7 +102,7 @@ def guard_calls() -> Iterator[list[str]]:
     calls: list[str] = []
 
     def record(frame: FrameType, event: str, arg: object) -> None:
-        if event == "call" and frame.f_code.co_name == "_require_storable_set":
+        if event == "call" and frame.f_code.co_name == "_is_set_of_struct_user_class":
             calls.append(frame.f_code.co_name)
 
     previous = sys.getprofile()
@@ -201,16 +206,60 @@ def test_dict_source_refuses_each_struct_stored_class_kind(value: Any) -> None:
         (NamedPoint, {Point(1)}),
         (Annotated[Point, "point metadata"], {Point(1)}),
         (PointAlias, {Point(1)}),
+        (NativePointAlias, {Point(1)}),
         (Annotated[PointAlias | None, "point metadata"], {Point(1), None}),
+        (Annotated[NamedPointAlias | None, "point metadata"], {Point(1)}),
     ],
 )
+@pytest.mark.parametrize("nested", [False, True])
 def test_source_refuses_wrapped_user_class_set_elements(
-    element: Any, values: Any
+    element: Any, values: Any, nested: bool
 ) -> None:
-    with pytest.raises(
-        NestedTypeNotStorableError, match=r"Column 'points'.*Use list\[Point\]"
+    annotation = list[set[element]] if nested else set[element]
+    value = [values] if nested else values
+    context = create_registry().get_context()
+    with guard_calls() as calls:
+        for _ in range(2):
+            with pytest.raises(
+                NestedTypeNotStorableError, match=r"Column 'points'.*Use list\[Point\]"
+            ):
+                DictSource(
+                    [{"points": value}],
+                    data_schema={"points": annotation},
+                    data_context=context,
+                )
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("element", [Point, int, Word])
+def test_wrapped_set_annotations_preserve_schema_errors_and_registry(
+    element: type,
+) -> None:
+    context = create_registry().get_context()
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type_factory(WordFactory(), python_bases=[Word])
+    annotation = set[Annotated[element, "metadata"]]
+    before = converter.registered_logical_type_names()
+    with (
+        guard_calls() as calls,
+        pytest.raises(ValueError, match="Unsupported annotation"),
     ):
-        DictSource([{"points": values}], data_schema={"points": set[element]})
+        DictSource([], data_schema={"points": annotation}, data_context=context)
+    assert calls == []
+    assert converter.registered_logical_type_names() == before
+
+    value: Any = (
+        {Point(1)} if element is Point else {1} if element is int else {Word("a")}
+    )
+    error = "Use list" if element is Point else "Unsupported annotation"
+    with pytest.raises(ValueError, match=error):
+        DictSource(
+            [{"points": value}],
+            data_schema={"points": annotation},
+            data_context=context,
+        )
+    assert converter.registered_logical_type_names() == before
 
 
 def test_other_python_sources_refuse_the_conversion() -> None:
@@ -371,7 +420,7 @@ def test_a_cold_ipc_read_can_import_a_module_defining_a_set_output(
                 path, fixture_module = sys.argv[1:]
                 assert fixture_module not in sys.modules
                 def profile(frame, event, arg):
-                    if event == "call" and frame.f_code.co_name == "_require_storable_set":
+                    if event == "call" and frame.f_code.co_name == "_is_set_of_struct_user_class":
                         raise AssertionError("An Arrow read entered the write check")
                 sys.setprofile(profile)
                 converter = get_default_context().type_converter
@@ -471,3 +520,5 @@ def test_custom_restore_that_builds_python_rows_is_a_write(
     assert restored.nodes["mapped"].output_schema()[1]["renamed"] == set[Point]
     assert "Could not reconstruct source 'legacy'" in caplog.text
     assert "UserClassSetNotStorableError" in caplog.text
+    assert "Column 'points'" in caplog.text
+    assert "Use list[Point]" in caplog.text
