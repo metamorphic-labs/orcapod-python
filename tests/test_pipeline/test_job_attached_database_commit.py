@@ -590,10 +590,10 @@ async def test_retry_flushes_function_attachment_after_its_tables_are_durable(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
 @pytest.mark.parametrize("wrapped", [False, True], ids=["native", "protocol"])
-async def test_durable_connector_duplicates_leave_the_attachment_unflushed(
+async def test_connector_log_duplicates_use_the_native_upsert(
     tmp_path: Path, runner: str, source: ArrowTableSource, *, wrapped: bool
 ) -> None:
-    """A connector defers durable duplicate checking to the upsert."""
+    """Native queues use ordinary whole flushes and the connector deduplicates."""
     connector = CommitConnector()
     store = ConnectorArrowDatabase(connector)
     attachment = ProtocolDatabase(store) if wrapped else store
@@ -609,7 +609,9 @@ async def test_durable_connector_duplicates_leave_the_attachment_unflushed(
             job.nodes[label].clear_cache()
         await _run(job, runner)
         assert job.nodes["grouped"].as_table().num_rows == 2
-        assert reopened.list_table_paths() == existing_paths
+        assert (("pending",) in reopened.list_table_paths()) is not wrapped
+        committed = reopened.get_all_records(existing_paths[0])
+        assert committed is not None and committed.num_rows == 2
 
 
 @pytest.mark.asyncio
@@ -892,6 +894,43 @@ async def test_a_side_effect_log_is_committed_to_its_attachment(
     await _run(job, runner)
     (log,) = tmp_path.rglob("_delta_log")
     assert deltalake.DeltaTable(str(log.parent)).to_pyarrow_table().num_rows == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_failed_receipt_promotion_keeps_delivery_queued(
+    runner: str, source: ArrowTableSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure inside the flush keeps completed deliveries available for retry."""
+    attached = InMemoryArrowDatabase()
+    job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+    delivered: list[tuple[int, int]] = []
+
+    def deliver(ctx: InvocationContext, x: int, y: int) -> None:
+        delivered.append((x, y))
+
+    with job:
+        _ = SideEffectPod(deliver)(source, label="delivery")
+    sink = job.nodes["delivery"]
+    sink.attach_databases(pipeline_database=attached)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            attached, "_promote", Mock(side_effect=OSError("promotion failed"))
+        )
+        with pytest.raises(OrcapodDatabaseWriteError, match="flush"):
+            await _run(job, runner)
+    (path,) = attached.list_table_paths()
+    buffered = attached.get_all_records(path)
+    assert buffered is not None and buffered.num_rows == 2
+
+    sink.clear_cache()
+    await _run(job, runner)
+    assert sorted(delivered) == [(1, 3), (2, 4)]
+    promote = Mock(wraps=attached._promote)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(attached, "_promote", promote)
+    attached.flush()
+    promote.assert_not_called()
 
 
 @pytest.mark.asyncio

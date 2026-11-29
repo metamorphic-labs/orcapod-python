@@ -439,6 +439,13 @@ class PostgreSQLConnector:
             raise RuntimeError("PostgreSQLConnector is closed")
         return self._conn
 
+    def _receipt_store_identity(self) -> tuple[str, int, str]:
+        """Identify the connected database without issuing a query."""
+        with self._lock:
+            conn = cast("psycopg.Connection[tuple[object, ...]]", self._require_open())
+            info = conn.info
+            return info.hostaddr or info.host, info.port, info.dbname
+
     @staticmethod
     def _validate_table_name(table_name: str) -> None:
         """Raise ValueError if table_name contains a double-quote character."""
@@ -761,22 +768,6 @@ class PostgreSQLConnector:
                 ]
 
     # ── Read ──────────────────────────────────────────────────────────────────
-
-    def _read_record_ids(
-        self, table: tuple[str | None, str], ids: set[bytes]
-    ) -> set[bytes]:
-        """Read only the requested primary keys from a verified store table."""
-        schema, name = table
-        target = sql_table_identifier(name, schema).replace("%", "%%")
-        query = f'SELECT "__record_id" FROM {target} WHERE "__record_id" = ANY(%s)'
-        with self._lock:
-            self._require_open()
-            dsn = self._dsn
-        # A separate connection sees committed keys even when the caller's
-        # connection already has an open transaction.
-        with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
-            _ = cur.execute(query, (list(ids),))  # pyright: ignore[reportArgumentType]  # the identifier is quoted
-            return {cast(bytes, row[0]) for row in cur.fetchall()}
 
     def iter_batches(
         self,

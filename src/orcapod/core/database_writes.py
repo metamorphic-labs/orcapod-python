@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from orcapod.databases._pending_commits import observe_records
@@ -13,9 +12,7 @@ from orcapod.databases._pending_commits import observe_records
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Set
 
-    from orcapod.databases._pending_commits import PendingCommits, VerifyIDs
-
-logger = logging.getLogger(__name__)
+    from orcapod.databases._pending_commits import PendingCommits
 
 LogTable = tuple[str, tuple[str, ...]]
 
@@ -44,15 +41,6 @@ class _Write:
     function: bool
 
 
-@dataclass
-class _Replay:
-    """Evidence of duplicate rows observed through the existing run."""
-
-    durable: set[bytes] = field(default_factory=set)
-    candidates: set[bytes] = field(default_factory=set)
-    verify: VerifyIDs | None = None
-
-
 class DatabaseWrites:
     """A run's writes to objects outside the job's original flush sequence."""
 
@@ -71,7 +59,7 @@ class DatabaseWrites:
         self._retry_log_queues = retry_log_queues
         self._covered = {self.queue_id(database) for database in owned}
         self._writes: dict[tuple[int, LogTable], _Write] = {}
-        self._duplicate_logs: dict[tuple[int, LogTable], _Replay] = {}
+        self._durable_logs: dict[tuple[int, LogTable], set[bytes]] = {}
 
     def _queue(self, database: WriteDatabase) -> PendingCommits | None:
         """Resolve each view once and keep it alive while its identity is in use."""
@@ -123,22 +111,10 @@ class DatabaseWrites:
         logs: dict[LogTable, set[bytes]],
     ) -> bool:
         """A duplicate-only replay can find the failed logs now durable elsewhere."""
-        try:
-            for table, ids in logs.items():
-                replay = self._duplicate_logs.get((queue, table))
-                if replay is None:
-                    return False
-                remaining = ids - replay.durable
-                if remaining and (
-                    not remaining <= replay.candidates
-                    or replay.verify is None
-                    or not replay.verify(remaining)
-                ):
-                    return False
-        except Exception:
-            logger.debug("Could not verify replayed log durability", exc_info=True)
-            return False
-        return bool(logs)
+        return bool(logs) and all(
+            ids <= self._durable_logs.get((queue, table), set())
+            for table, ids in logs.items()
+        )
 
     @contextmanager
     def track(
@@ -147,7 +123,6 @@ class DatabaseWrites:
         path: tuple[str, ...],
         *,
         function: bool = False,
-        receipt: bool = False,
         completion: bool = False,
     ) -> Iterator[None]:
         """Track the outcome of the existing native store operation."""
@@ -167,33 +142,16 @@ class DatabaseWrites:
         def record(
             key: str,
             added: set[bytes],
-            duplicates: set[bytes],
             durable: Set[bytes],
-            verify: VerifyIDs | None,
         ) -> None:
             table = key, database.base_path + path
             if added:
-                if verify is not None and not (function or receipt or completion):
-                    # Connectors deduplicate committed IDs in the upsert. Check an
-                    # attached operator batch by ID before letting it flush unrelated
-                    # pending rows. Receipts already followed the delivery path.
-                    try:
-                        if verify(added):
-                            durable = durable | added
-                            added = set()
-                    except Exception:
-                        logger.debug("Could not verify operator log IDs", exc_info=True)
-                if added:
-                    write = self._writes.setdefault(
-                        (queue, table), _Write(database, pending, set(), function)
-                    )
-                    write.ids.update(added)
-            if retry and not function and (durable or (duplicates and verify)):
-                replay = self._duplicate_logs.setdefault((queue, table), _Replay())
-                replay.durable.update(durable)
-                if verify is not None:
-                    replay.candidates.update(duplicates)
-                    replay.verify = verify
+                write = self._writes.setdefault(
+                    (queue, table), _Write(database, pending, set(), function)
+                )
+                write.ids.update(added)
+            if retry and not function and durable:
+                self._durable_logs.setdefault((queue, table), set()).update(durable)
 
         with observe_records(record):
             yield
@@ -234,14 +192,13 @@ def track_database_write(
     path: tuple[str, ...],
     *,
     function: bool = False,
-    receipt: bool = False,
 ) -> Iterator[None]:
     """Track a write when the node is running as part of a job."""
     run = _run_writes.get()
     if run is None or not database.stores_records:
         yield
         return
-    with run.track(database, path, function=function, receipt=receipt):
+    with run.track(database, path, function=function):
         yield
 
 

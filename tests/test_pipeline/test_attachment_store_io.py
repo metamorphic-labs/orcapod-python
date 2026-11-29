@@ -78,14 +78,6 @@ ATTACHMENT_FLUSHES = {
     "function": "Flush the other buffered writes in the function's attachment.",
 }
 
-# Completion already found the buffered rows. Only this ID-only lookup may
-# check whether another handle made those two receipts durable in the meantime.
-POSTGRES_REPLAY_QUERY = (
-    'SELECT "__record_id" FROM "schema".'
-    '"o1_attached_side_effects__deli_afb3b24a6538f4bb14f2a151291c9f57" '
-    'WHERE "__record_id" = ANY(%s)'
-)
-
 Counts = dict[str, dict[str, int]]
 
 
@@ -331,6 +323,7 @@ async def _capture_scenario(
 ) -> tuple[Counts, Counts]:
     """Capture the job and, on main, the equivalent explicit attachment flush."""
     log = StoreIO()
+    second: ConnectorArrowDatabase | None = None
     with _measured_store(backend, log, monkeypatch) as root:
         owned = root.at("owned")
         attached = root.at("attached")
@@ -447,8 +440,8 @@ async def _capture_scenario(
                 **({"cache_mode": CacheMode.LOG} if operator else {}),
             )
         elif scenario == "replay":
-            # A second handle has made the receipts durable. Replay should check
-            # exactly those IDs, and leave this handle's unrelated row queued.
+            # A second handle has made the receipts durable. Replay leaves this
+            # handle's unrelated row queued with the same reads as main.
             if isinstance(attached, ConnectorArrowDatabase):
                 second = ConnectorArrowDatabase(attached._connector).at("attached")  # pyright: ignore[reportPrivateUsage]  # preserve the same physical store
                 (path,) = attached.list_table_paths()
@@ -469,6 +462,8 @@ async def _capture_scenario(
         else:
             await _run(job, runner, load_only=load_only)
         actual = log.snapshot()
+        if second is not None:
+            assert not second.table_exists(("extra",))
         log.reset()
         if record_main and scenario in ATTACHMENT_FLUSHES:
             attached.flush()
@@ -487,7 +482,7 @@ async def _capture_scenario(
 async def test_attachment_runs_stay_within_main_store_io(
     backend: str, runner: str, scenario: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Permit only main's operations and documented attachment flush/replay I/O."""
+    """Permit only main's operations and its explicit attachment flush I/O."""
     actual, _ = await _capture_scenario(backend, runner, scenario, monkeypatch)
     baseline = json.loads(BASELINE.read_text())
     expected, flush = baseline["cases"][backend][scenario]
@@ -495,6 +490,4 @@ async def test_attachment_runs_stay_within_main_store_io(
         budget = Counter(expected[kind])
         if scenario in ATTACHMENT_FLUSHES:
             budget.update(flush[kind])
-        if backend == "postgres" and scenario == "replay":
-            budget[POSTGRES_REPLAY_QUERY] += 1 if kind == "statements" else 2
         assert not (extra := Counter(actual[kind]) - budget), (kind, dict(extra))

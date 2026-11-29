@@ -42,7 +42,6 @@ from orcapod.databases import (
 from orcapod.databases._sql_store import STORE_PATH_CATALOG
 from orcapod.errors import OrcapodDatabaseError, OrcapodDatabaseWriteError
 from orcapod.invocation import InvocationContext
-from orcapod.pipeline.observer import NoOpObserver
 from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
 from orcapod.sources import DictSource
 from orcapod.types import ColumnInfo
@@ -648,61 +647,125 @@ async def test_delivery_appends_receipt_without_reading_history(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("scenario", ["filtered", "read_error", "durable"])
-def test_postgresql_attachment_durability_probe(
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+@pytest.mark.parametrize("failure", ["missing_create", "one_connection"])
+async def test_postgresql_attachment_receipt_retry(
     connector: PostgreSQLConnector,
     monkeypatch: pytest.MonkeyPatch,
-    scenario: str,
+    runner: str,
+    failure: str,
 ) -> None:
-    """Check only requested durable IDs, and tolerate a transient probe failure."""
-    attached = ConnectorArrowDatabase(connector)
-    job = _attachment_job(attached)
-    requested_ids: list[set[bytes]] = []
-    returned_ids: set[bytes] = set()
-    read = connector._read_record_ids  # pyright: ignore[reportPrivateUsage]
+    """A rolled-back flush keeps the receipt, and a durable replay needs no probe."""
+    delivered: list[int] = []
 
-    def observe_read(table: tuple[str | None, str], ids: set[bytes]) -> set[bytes]:
-        requested_ids.append(ids)
-        if scenario == "read_error" and retries:
-            raise psycopg.OperationalError("temporary connector read failure")
-        found = read(table, ids)
-        returned_ids.update(found)
-        return found
+    def deliver(ctx: InvocationContext, value: int) -> None:
+        delivered.append(value)
+
+    def job_for(store: ConnectorArrowDatabase, *values: int) -> PipelineJob:
+        source = DictSource(
+            data=[{"tag": value, "value": value} for value in values],
+            tag_columns=["tag"],
+            tag_only_columns=True,
+            source_id="input",
+        )
+        job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+        with job:
+            _ = SideEffectPod(deliver)(source, label="sink")
+        job.nodes["sink"].attach_databases(pipeline_database=store)
+        return job
 
     def fail_flush() -> None:
-        raise OSError("temporary attachment flush failure")
+        raise OSError("temporary flush failure")
 
-    class FailRun(NoOpObserver):
-        def on_run_end(self, run_id: str) -> None:
-            raise RuntimeError("observer failed")
-
-    retries = False
-    monkeypatch.setattr(connector, "_read_record_ids", observe_read)
-    with monkeypatch.context() as patch:
-        patch.setattr(attached, "flush", fail_flush)
-        with pytest.raises(OrcapodDatabaseWriteError) as first_error:
-            _ = job.run()
-        assert isinstance(first_error.value.__cause__, OSError), repr(
-            first_error.value.__cause__
+    _, _, _, schema = connector.current_location()
+    schema_name = sql.Identifier(schema)
+    role = f"writer_{uuid.uuid4().hex[:12]}"
+    role_name = sql.Identifier(role)
+    peer = ConnectorArrowDatabase(connector)
+    base_dsn = _base_dsn()
+    one_connection = failure == "one_connection"
+    with psycopg.connect(base_dsn, autocommit=True) as admin:
+        _ = admin.execute(
+            sql.SQL(
+                "CREATE ROLE {} LOGIN PASSWORD 'test_writer' CONNECTION LIMIT {}"
+            ).format(role_name, sql.Literal(1 if one_connection else -1))
         )
-    (path,) = attached.list_table_paths()
-    records = attached.get_all_records(path, record_id_column="record_id")
-    assert records is not None
-    rows = records.drop(["record_id"])
-    receipt_id = cast(bytes, records["record_id"][0].as_py())
-    other = ConnectorArrowDatabase(connector)
-    other.add_record(path, b"historical", rows.slice(0, 1), flush=True)
-    if scenario == "durable":
-        other.add_record(path, receipt_id, rows, flush=True)
-        attached.add_record(("pending",), b"unrelated", pa.table({"value": [1]}))
-    retries = True
-    with pytest.raises(RuntimeError, match="observer failed"):
-        _ = job.run(observer=FailRun())
-    assert requested_ids == [{receipt_id}]
-    assert returned_ids == ({receipt_id} if scenario == "durable" else set())
-    assert not other.table_exists(("pending",))
-    committed = other.get_all_records(path)
-    assert committed is not None and committed.num_rows == 2
+        try:
+            if not one_connection:
+                await _run(job_for(peer, 0), runner)
+            delivered.clear()
+            _ = admin.execute(
+                sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema_name, role_name)
+            )
+            _ = admin.execute(
+                sql.SQL("GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA {} TO {}").format(
+                    schema_name, role_name
+                )
+            )
+            if one_connection:
+                _ = admin.execute(
+                    sql.SQL("GRANT CREATE ON SCHEMA {} TO {}").format(
+                        schema_name, role_name
+                    )
+                )
+
+            dsn = f"{base_dsn} user={role} password=test_writer options=-csearch_path={schema}"
+            with PostgreSQLConnector(dsn) as writer:
+                attached = ConnectorArrowDatabase(writer)
+                job = job_for(attached, 1, 2)
+                with monkeypatch.context() as scoped:
+                    if one_connection:
+                        scoped.setattr(attached, "flush", fail_flush)
+                    with pytest.raises(OrcapodDatabaseWriteError) as error:
+                        await _run(job, runner)
+                expected_error = (
+                    OSError if one_connection else psycopg.errors.InsufficientPrivilege
+                )
+                assert isinstance(error.value.__cause__, expected_error)
+                assert delivered == [1, 2]
+                (path,) = attached.list_table_paths()
+                receipts = attached.get_all_records(path, record_id_column="receipt_id")
+                expected_count = 2 if one_connection else 3
+                assert receipts is not None and receipts.num_rows == expected_count
+
+                if one_connection:
+                    peer.add_records(
+                        path,
+                        receipts,
+                        record_id_column="receipt_id",
+                        skip_duplicates=True,
+                        flush=True,
+                    )
+                    _ = admin.execute(
+                        sql.SQL(
+                            "GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA {} TO {}"
+                        ).format(schema_name, role_name)
+                    )
+                    attached.add_record(
+                        ("unrelated",), b"extra", pa.table({"value": [10]})
+                    )
+                else:
+                    committed = peer.get_all_records(path)
+                    assert committed is not None and committed.num_rows == 1
+                    _ = admin.execute(
+                        sql.SQL("GRANT CREATE ON SCHEMA {} TO {}").format(
+                            schema_name, role_name
+                        )
+                    )
+
+                job.nodes["sink"].clear_cache()
+                await _run(job, runner)
+                assert delivered == [1, 2]
+                committed = peer.get_all_records(path)
+                assert committed is not None and committed.num_rows == expected_count
+                if one_connection:
+                    assert not peer.table_exists(("unrelated",))
+                    attached.flush()
+                    assert peer.table_exists(("unrelated",))
+        finally:
+            _ = admin.execute(sql.SQL("DROP OWNED BY {}").format(role_name))
+            _ = admin.execute(sql.SQL("DROP ROLE {}").format(role_name))
 
 
 @pytest.mark.postgres

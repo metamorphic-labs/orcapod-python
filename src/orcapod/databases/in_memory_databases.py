@@ -321,9 +321,7 @@ class InMemoryArrowDatabase:
         if skip_duplicates:
             records, durable = self._filter_existing_records(record_key, records)
             if records.num_rows == 0:
-                report_records(
-                    record_key, added=set(), duplicates=set(), durable=durable
-                )
+                report_records(record_key, added=set(), durable=durable)
                 return
         else:
             # Check for conflicts in the pending batch only
@@ -348,7 +346,8 @@ class InMemoryArrowDatabase:
         pending_ids = cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
         added = set(pending_ids)
         self._pending_record_ids[record_key].update(added)
-        report_records(record_key, added=added, duplicates=set(), durable=durable)
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(record_key, added=added, durable=durable)
 
         if flush:
             self.flush()
@@ -437,13 +436,11 @@ class InMemoryArrowDatabase:
         try:
             self._promote(record_key, pending)
         except BaseException:
-            # A refused in-memory batch leaves the queue, as it did before guards.
-            self._pending_commits.finish(record_key, committed=False)
+            self._pending_commits.fail_batch(record_key, pending, ids)
             raise
         else:
-            self._pending_commits.finish(record_key, committed=True)
-        finally:
             self._pending_commits.forget(record_key, ids)
+            self._pending_commits.finish(record_key, committed=True)
 
     def _promote(self, record_key: str, pending: "pa.Table") -> None:
         """Append the ready rows and update the committed indexes."""
@@ -632,7 +629,7 @@ class InMemoryArrowDatabase:
         filtered = committed.filter(pc.field(self.RECORD_ID_COLUMN) == record_id)
         if filtered.num_rows == 0:
             return None
-        report_records(record_key, added=set(), duplicates=set(), durable={record_id})
+        report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(filtered, record_id_column)
 
     def get_all_records(

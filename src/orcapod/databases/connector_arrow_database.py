@@ -21,9 +21,10 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
-from functools import partial
 from contextlib import AbstractContextManager, nullcontext
+from threading import Lock
 from typing import Any, cast
+from weakref import WeakSet, WeakValueDictionary
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -39,6 +40,7 @@ from orcapod.databases._sql_store import (
     require_store_table_owner,
     stored_path,
 )
+from orcapod.databases.postgresql_connector import PostgreSQLConnector
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
     store_table_name,
@@ -73,6 +75,26 @@ CONNECTOR_DATABASE_TYPE = "connector_arrow_database"
 # suffix use the rest of the 63-byte PostgreSQL identifier budget.
 _SQL_HINT_LENGTH = 27
 _SQL_DIGEST_LENGTH = 32
+
+# Peers pass commit evidence only to live queues for the same database. The
+# queued table key also carries the schema. Nothing records receipt history.
+_receipt_queues: WeakValueDictionary[tuple[str, int, str], WeakSet[PendingCommits]] = (
+    WeakValueDictionary()
+)
+_receipt_queue_lock = Lock()
+
+
+def _connect_receipt_queue(
+    connector: PostgreSQLConnector, pending: PendingCommits
+) -> WeakSet[PendingCommits]:
+    """Register a pending queue for commits by another local PostgreSQL handle."""
+    identity = connector._receipt_store_identity()  # pyright: ignore[reportPrivateUsage]  # private store tracking
+    with _receipt_queue_lock:
+        queues = _receipt_queues.get(identity)
+        if queues is None:
+            queues = _receipt_queues[identity] = WeakSet()
+        queues.add(pending)
+    return queues
 
 
 def _arrow_schema_to_column_infos(schema: pa.Schema) -> list[ColumnInfo]:
@@ -194,6 +216,13 @@ class ConnectorArrowDatabase:
                 on_empty=self._discard_pending_duplicate_policy,
             )
         )
+        self._receipt_peers: WeakSet[PendingCommits] | None = None
+        if _root is not None:
+            self._receipt_peers = _root._receipt_peers
+        elif isinstance(connector, PostgreSQLConnector):
+            self._receipt_peers = _connect_receipt_queue(
+                connector, self._pending_commits
+            )
 
     def _discard_pending_duplicate_policy(self, key: str) -> None:
         """Forget indexes when an entire queued batch is discarded."""
@@ -613,13 +642,10 @@ class ConnectorArrowDatabase:
 
         record_key = self._get_record_key(record_path)
         pending_owner_key: tuple[str, str] | None = None
-        committed_table = None
         if self._sql_store is not None:
             schema = self._schema_from_record_key(record_key)
             assert schema is not None
-            committed_table = self._find_committed_table(
-                table_name, full_path, schema=schema
-            )
+            _ = self._find_committed_table(table_name, full_path, schema=schema)
             pending_owner_key = (schema, table_name)
             queued = self._pending_table_owners.get(pending_owner_key)
             if queued is not None and queued[0] != record_key:
@@ -655,9 +681,6 @@ class ConnectorArrowDatabase:
                 )
                 records = records.filter(mask)
             if records.num_rows == 0:
-                self._report_stored_record_outcome(
-                    record_key, committed_table, added=set(), duplicates=input_ids
-                )
                 return
             # Mark this pending slot so flush() uses skip_existing=True.
             self._pending_skip_existing[record_key] = True
@@ -685,12 +708,8 @@ class ConnectorArrowDatabase:
             )
         added = set(cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist()))
         self._pending_record_ids[record_key].update(added)
-        self._report_stored_record_outcome(
-            record_key,
-            committed_table,
-            added=added,
-            duplicates=input_ids - added,
-        )
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(record_key, added=added)
 
         if flush:
             self.flush()
@@ -925,12 +944,9 @@ class ConnectorArrowDatabase:
             return
         pending, ids = ready
         skip_existing = self._pending_skip_existing.get(record_key, False)
-        if record_key not in self._pending_batches:
-            self._discard_pending_duplicate_policy(record_key)
-        record_path = self._record_path_from_key(record_key)
-        table_name = self._path_to_table_name(record_path)
-
         try:
+            record_path = self._record_path_from_key(record_key)
+            table_name = self._path_to_table_name(record_path)
             self._require_table_name(table_name)
             if self._sql_store is None:
                 transaction = nullcontext(
@@ -948,12 +964,20 @@ class ConnectorArrowDatabase:
                     record_key, table_name, pending, skip_existing, table_exists, schema
                 )
         except BaseException:
-            self._pending_commits.finish(record_key, committed=False)
+            self._pending_commits.fail_batch(record_key, pending, ids)
             raise
         else:
-            self._pending_commits.finish(record_key, committed=True)
-        finally:
             self._pending_commits.forget(record_key, ids)
+            self._pending_commits.finish(record_key, committed=True)
+            if self._receipt_peers is not None:
+                with _receipt_queue_lock:
+                    peers = tuple(self._receipt_peers)
+                for peer in peers:
+                    if peer is not self._pending_commits:
+                        peer.note_durable_receipts(record_key, ids)
+        finally:
+            if record_key not in self._pending_batches:
+                self._discard_pending_duplicate_policy(record_key)
 
     def _write_ready_batch(
         self,
@@ -1018,36 +1042,6 @@ class ConnectorArrowDatabase:
                 schema=schema,
             )
 
-    def _report_stored_record_outcome(
-        self,
-        record_key: str,
-        committed_table: tuple[str | None, str] | None,
-        *,
-        added: set[bytes],
-        duplicates: set[bytes],
-    ) -> None:
-        """Use the already verified relation for optional committed-ID checks."""
-        lookup = getattr(self._connector, "_read_record_ids", None)
-        if self._sql_store is None and lookup is not None:
-            # Connectors without an ID predicate must never scan for enrollment.
-            full_path = self._record_path_from_key(record_key)
-            committed_table = (None, self._path_to_table_name(full_path))
-        verify = (
-            partial(self._all_ids_committed, lookup, committed_table)
-            if lookup is not None and committed_table is not None
-            else None
-        )
-        report_records(record_key, added=added, duplicates=duplicates, verify=verify)
-
-    @staticmethod
-    def _all_ids_committed(
-        lookup: Callable[[tuple[str | None, str], set[bytes]], set[bytes]],
-        table: tuple[str | None, str],
-        ids: set[bytes],
-    ) -> bool:
-        """Require every ID while fetching at most one key per requested record."""
-        return ids <= lookup(table, ids)
-
     # ── Read methods ──────────────────────────────────────────────────────────
 
     def get_record_by_id(
@@ -1074,9 +1068,10 @@ class ConnectorArrowDatabase:
                     table = self._find_committed_table(
                         self._path_to_table_name(full_path), full_path, schema=schema
                     )
-                self._report_stored_record_outcome(
-                    record_key, table, added=set(), duplicates={record_id}
-                )
+                if table is not None and self._pending_commits.has_durable_receipt(
+                    record_key, record_id
+                ):
+                    report_records(record_key, added=set(), durable={record_id})
                 return self._handle_record_id_column(filtered, record_id_column)
 
         # Check committed
@@ -1087,12 +1082,7 @@ class ConnectorArrowDatabase:
         if filtered.num_rows == 0:
             return None
         # This lookup already read the row from committed storage.
-        report_records(
-            record_key,
-            added=set(),
-            duplicates={record_id},
-            durable={record_id},
-        )
+        report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(filtered, record_id_column)
 
     def get_all_records(

@@ -2992,7 +2992,6 @@ class DeltaTableDatabase:
                 report_records(
                     self._get_record_key(record_path),
                     added=set(),
-                    duplicates=set(),
                     durable=durable,
                 )
                 logger.debug("All records were duplicates, nothing to insert")
@@ -3054,10 +3053,11 @@ class DeltaTableDatabase:
 
         # Step 7: Add to pending batch (no overwrite logic needed)
         added = self._add_to_pending_batch(record_path, schema_compatible_table)
+        record_key = self._get_record_key(record_path)
+        self._pending_commits.record_receipts(record_key, added)
         report_records(
-            self._get_record_key(record_path),
+            record_key,
             added=added,
-            duplicates=set(),
             durable=durable,
         )
 
@@ -3547,7 +3547,7 @@ class DeltaTableDatabase:
             return None
 
         # Handle (remove/rename) the record id column before returning
-        report_records(record_key, added=set(), duplicates=set(), durable={record_id})
+        report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(result, record_id_column)
 
     def get_records_by_ids(
@@ -3865,6 +3865,12 @@ class DeltaTableDatabase:
                     attempt += 1
 
         except (InputValidationError, StoredTableSchemaError) as e:
+            if self._pending_commits.has_receipts(record_key, pending_ids):
+                # The callback already ran. Keep its receipt until storage is repaired.
+                self._delta_table_cache.pop(record_key, None)
+                self._snapshots.pop(record_key, None)
+                self._pending_commits.fail_batch(record_key, pending_batch, pending_ids)
+                raise
             # The stored table refuses these rows (``_append_refusal``,
             # ``_conformed_to_stored``): they would be refused by every later flush
             # too, so they leave the queue, as rows refused when added never enter
@@ -3894,7 +3900,10 @@ class DeltaTableDatabase:
         except BaseException as e:
             permanent = isinstance(e, Exception) and _permanent_commit_failure(e)
             reported = _write_refused_for_duplicate_name(e)
-            if permanent and reported is None:
+            retain_receipts = self._pending_commits.has_receipts(
+                record_key, pending_ids
+            )
+            if permanent and reported is None and not retain_receipts:
                 # Refused by Delta for the rows themselves: every later flush would be
                 # refused the same way, so the batch leaves the queue, and nothing of
                 # it was written (ITL-1403). The flush is the point of truth. Records
@@ -3912,7 +3921,7 @@ class DeltaTableDatabase:
                 self._pending_commits.finish(record_key, committed=False)
                 logger.error(f"Refused batch for {record_key}: {refused}")
                 raise refused from e
-            if reported is not None:
+            if reported is not None and not retain_receipts:
                 # The batch's own name, not the message's: a name may hold a quote.
                 duplicate, arrow_type = _reported_field(e, pending_batch.schema)
                 # delta-rs folds case with Rust's ``to_lowercase``, which agrees with

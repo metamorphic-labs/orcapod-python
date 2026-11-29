@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import Lock
 
 import pyarrow as pa
 
@@ -47,6 +48,45 @@ class PendingCommits:
         self._attempts: dict[str, PendingCommit] = {}
         self._guards: dict[str, dict[bytes, PendingCommit]] = {}
         self._schema_checks: dict[str, Callable[[pa.Schema], None]] = {}
+        self._receipts: dict[str, set[bytes]] = {}
+        self._durable_receipts: dict[str, set[bytes]] = {}
+        self._receipt_lock = Lock()
+
+    def record_receipts(self, key: str, ids: set[bytes]) -> None:
+        """Keep completed deliveries queued until their records commit."""
+        if _recording_receipt.get():
+            with self._receipt_lock:
+                self._receipts.setdefault(key, set()).update(ids)
+
+    def note_durable_receipts(self, key: str, ids: set[bytes]) -> None:
+        """Remember a peer's successful commit only for our queued receipts."""
+        with self._receipt_lock:
+            matching = ids & self._receipts.get(key, set())
+            if matching:
+                self._durable_receipts.setdefault(key, set()).update(matching)
+
+    def has_durable_receipt(self, key: str, record_id: bytes) -> bool:
+        """Return whether a peer has committed this queued receipt."""
+        with self._receipt_lock:
+            return record_id in self._durable_receipts.get(key, ())
+
+    def has_receipts(self, key: str, ids: set[bytes]) -> bool:
+        """Return whether this batch contains completed deliveries."""
+        with self._receipt_lock:
+            return not ids.isdisjoint(self._receipts.get(key, ()))
+
+    def fail_batch(self, key: str, batch: pa.Table, ids: set[bytes]) -> None:
+        """Keep failed receipts and withdraw records depending on this commit."""
+        with self._receipt_lock:
+            receipts = ids & self._receipts.get(key, set())
+        if receipts:
+            self.restore(
+                key,
+                batch if receipts == ids else self._select(batch, receipts, keep=True),
+                receipts,
+            )
+        self.forget(key, ids - receipts)
+        self.finish(key, committed=False)
 
     @contextmanager
     def guard_schema(
@@ -142,6 +182,12 @@ class PendingCommits:
 
     def forget(self, key: str, ids: set[bytes]) -> None:
         """Forget dependencies for records that are leaving the queue."""
+        with self._receipt_lock:
+            for receipts in (self._receipts, self._durable_receipts):
+                if key in receipts:
+                    receipts[key].difference_update(ids)
+                    if not receipts[key]:
+                        del receipts[key]
         if key not in self._batches:
             self._schema_checks.pop(key, None)
         guards = self._guards.get(key)
@@ -163,14 +209,22 @@ class PendingCommits:
 _queue_lookup: ContextVar[list[PendingCommits] | None] = ContextVar(
     "_queue_lookup", default=None
 )
-VerifyIDs = Callable[[set[bytes]], bool]
-RecordObserver = Callable[
-    [str, set[bytes], set[bytes], Set[bytes], VerifyIDs | None], None
-]
+RecordObserver = Callable[[str, set[bytes], Set[bytes]], None]
+_recording_receipt: ContextVar[bool] = ContextVar("recording_receipt", default=False)
 
 _record_observer: ContextVar[RecordObserver | None] = ContextVar(
     "_record_observer", default=None
 )
+
+
+@contextmanager
+def record_completion_receipt(tracked: bool) -> Iterator[None]:
+    """Keep a delivery receipt in its store queue if its flush fails."""
+    token = _recording_receipt.set(tracked)
+    try:
+        yield
+    finally:
+        _recording_receipt.reset(token)
 
 
 @contextmanager
@@ -207,11 +261,9 @@ def report_records(
     key: str,
     *,
     added: set[bytes],
-    duplicates: set[bytes],
     durable: Set[bytes] = frozenset(),
-    verify: VerifyIDs | None = None,
 ) -> None:
-    """Report accepted and duplicate IDs using the operation's resolved table key."""
+    """Report accepted and already durable IDs using the resolved table key."""
     observer = _record_observer.get()
     if observer is not None:
-        observer(key, added, duplicates, durable, verify)
+        observer(key, added, durable)
