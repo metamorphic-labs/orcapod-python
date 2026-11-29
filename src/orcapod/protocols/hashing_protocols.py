@@ -60,7 +60,7 @@ class IdentityChainProtocol(Protocol):
         """
         ...
 
-    def _chain_content_hash(self) -> ContentHash:
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
         """Combine structure and sources.
 
         Raises:

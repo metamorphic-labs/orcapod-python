@@ -1527,9 +1527,9 @@ class RowsOnRead:
         """Return the underlying node's name chain."""
         return self._node.name_chain()
 
-    def _chain_content_hash(self) -> ContentHash:
-        """Return the underlying node's chain-based content hash."""
-        return self._node._chain_content_hash()  # pyright: ignore[reportPrivateUsage]  # Transparent stream wrapper.
+    def content_hash(self, hasher=None) -> ContentHash:
+        """Return the underlying node's content hash without building rows."""
+        return self._node.content_hash(hasher)
 
     def node_hash(self) -> ContentHash:
         """Return the underlying node's node hash."""

@@ -550,22 +550,30 @@ class IdentityChainsMixin(ABC):
                 .names
             )
 
-    def _chain_content_hash(self) -> ContentHash:
-        """Combine structure and sources. This becomes ``content_hash()`` at the switch.
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Combine the pipeline hash and the bound source chain.
 
         Raises:
             UnboundSourceError: If any contributing source slot is unbound.
             ValueError: If a commutative group dropped content-equal inputs.
         """
-        with self._identity_lock, _identity_read():
-            walk = IdentityWalk(self._identity_hasher, include_sources=True)
+        with self._identity_lock:
+            walk = IdentityWalk(
+                self._identity_hasher if hasher is None else hasher,
+                include_sources=True,
+            )
             chains = walk.visit(self)
-            _require_complete_symmetry(chains)
             if chains.sources is None:
                 names = ", ".join(repr(name) for name in sorted(chains.unbound_slots))
-                raise UnboundSourceError(
-                    f"Content identity is undefined for unbound source slots {names}."
+                detail = (
+                    f"source slots {names} are unbound"
+                    if names
+                    else "an upstream source is unbound"
                 )
+                raise UnboundSourceError(
+                    f"Content identity is undefined because {detail}."
+                )
+            _require_complete_symmetry(chains)
             return self._identity_hash(
                 CONTENT_HASH_LABEL, (chains.pipeline_hash(walk.hasher), chains.sources)
             )
@@ -586,3 +594,11 @@ class IdentityChainsMixin(ABC):
             return self._identity_hash(
                 NODE_HASH_LABEL, (structure(walk.hasher), chains.names)
             )
+
+
+def graph_hash(element: IdentityChainProtocol) -> ContentHash:
+    """Key a bound element by content and an unbound declaration by name."""
+    try:
+        return element.content_hash()
+    except UnboundSourceError:
+        return element.node_hash()

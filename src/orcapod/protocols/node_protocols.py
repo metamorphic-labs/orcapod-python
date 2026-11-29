@@ -42,10 +42,6 @@ class _NodeIdentityProtocol(Protocol):
         """Return the chain of source-slot names."""
         ...
 
-    def _chain_content_hash(self) -> ContentHash:
-        """Combine structure and sources for the provisional content identity."""
-        ...
-
 
 @runtime_checkable
 class SourceNodeProtocol(_NodeIdentityProtocol, Protocol):

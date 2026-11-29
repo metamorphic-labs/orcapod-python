@@ -210,7 +210,10 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         Returns:
             int: A hash value based on either content or identity
         """
-        # Get the identity structure
+        from orcapod.core.identity_chains import IdentityChainsMixin, graph_hash
+
+        if isinstance(self, IdentityChainsMixin):
+            return graph_hash(self).to_int()
         return self.content_hash().to_int()
 
     def __eq__(self, other: object) -> bool:

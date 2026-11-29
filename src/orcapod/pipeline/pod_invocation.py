@@ -103,6 +103,10 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
             self._identity_hasher if hasher is None else hasher
         )
 
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Return the invocation's structure and bound-source identity."""
+        return IdentityChainsMixin.content_hash(self, hasher)
+
     def identity_structure(self) -> Any:
         """Return ``(pod, pod.argument_symmetry(input_streams))``.
 

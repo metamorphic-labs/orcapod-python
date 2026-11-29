@@ -22,6 +22,7 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
+from orcapod.core.identity_chains import graph_hash
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.errors import (
     InconsistentSourceError,
@@ -967,7 +968,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Blueprint nodes use schema-based content_hash() (SourceNode is schema-only,
         # so FunctionNode/OperatorNode upstreaming SourceNodes are also schema-based).
         old_to_new: dict[str, str] = {
-            h: bp_node.content_hash().to_string() for h, bp_node in node_map.items()
+            h: graph_hash(bp_node).to_string() for h, bp_node in node_map.items()
         }
         # Re-key node_map with schema-based hashes.
         new_node_map: dict[str, object] = {

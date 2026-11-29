@@ -9,6 +9,7 @@ import pyarrow as pa
 
 from orcapod.hashing.orcapod_table import OrcapodTable
 from orcapod import contexts
+from orcapod.core.base import ContentIdentifiableBase
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import refuse_identity_io
 from orcapod.core.streams.base import (
@@ -24,7 +25,7 @@ from orcapod.protocols.hashing_protocols import (
     PipelineElementProtocol,
 )
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Schema, SourceInfoValue
+from orcapod.types import ColumnConfig, ContentHash, Schema, SourceInfoValue
 from orcapod.utils import arrow_utils, schema_utils
 
 logger = logging.getLogger(__name__)
@@ -306,6 +307,19 @@ class ArrowTableStream(StreamBase):
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """A table without a producer hashes as a root."""
         return self.upstreams if self.producer is not None else ()
+
+    def _identity_leaf(
+        self, walk: IdentityWalkProtocol
+    ) -> tuple[str | None, ContentHash | None] | None:
+        """Use the canonical table digest as the source entry of a raw stream."""
+        if self.producer is None:
+            digest = (
+                ContentIdentifiableBase.content_hash(self)
+                if walk.include_sources
+                else None
+            )
+            return None, digest
+        return super()._identity_leaf(walk)
 
     def pipeline_identity_structure(self) -> Any:
         if self._producer is None or not isinstance(

@@ -28,7 +28,6 @@ from orcapod.core.base import TraceableBase
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
-    reading_identity_chains,
     track_binding_dependency,
 )
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
@@ -781,14 +780,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         return None
 
     def content_hash(self, hasher=None) -> ContentHash:
-        """Return the content hash; a slot rebuilt from a saved job returns the saved one.
-
-        The saved value stands while no source is bound (ITL-1138); a bound source gives
-        its own identity, as for any slot.
-        """
-        if self._bound_stream() is None and self._saved_content_hash is not None:
-            return self._saved_content_hash
-        return super().content_hash(hasher)
+        """Return the identity of the declared schema with the slot's live binding."""
+        return IdentityChainsMixin.content_hash(self, hasher)
 
     def pipeline_hash(self, hasher=None) -> ContentHash:
         """Return the pipeline hash; a slot rebuilt from a saved job returns the saved one.
@@ -1971,22 +1964,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         return memoized_polling_content_hash(
             bound, hasher, self._content_hash_cache.get(hasher.hasher_id)
         )
-
-    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
-        """Reuse the polling preimage digest when resolving a live chain."""
-        bound = self._bound_source
-        if (
-            type(self) is SourceJobNode
-            and reading_identity_chains()
-            and isinstance(bound, RootSource)
-        ):
-            if hasher is None:
-                hasher = self.data_context.semantic_hasher
-            cached = self._memoized_polling_content_hash(bound, hasher)
-            if cached is not None:
-                track_binding_dependency(self)
-                return cached
-        return super().content_hash(hasher)
 
     def identity_structure(self) -> Any:
         """Delegate to ``bound_source.identity_structure()`` when bound.

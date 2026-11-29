@@ -715,6 +715,10 @@ def _rename_map(
 class StreamBase(TraceableBase, IdentityChainsMixin):
     _recording_trackers: tuple[ReferenceType[TrackerProtocol], ...] = ()
 
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Return the pipeline's identity with its current sources."""
+        return IdentityChainsMixin.content_hash(self, hasher)
+
     def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
         """Remember recording provenance where a tracker supports weak references."""
         recordings: list[ReferenceType[TrackerProtocol]] = []
