@@ -4,7 +4,6 @@ import logging
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-import pandas as pd
 import polars as pl
 import pyarrow as pa
 
@@ -13,9 +12,11 @@ from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.stream_builder import SourceStreamBuilder
 from orcapod.core.sources.stream_builder import (
     normalize_record_id_columns,
+    read_arrow_frame_input,
     declare_native_custom_system_tags,
     require_custom_system_tags,
     require_custom_system_tags_values,
+    require_live_logical_types,
     require_supported_nullable_types,
 )
 from orcapod.errors import InputValidationError
@@ -23,11 +24,7 @@ from orcapod.utils import arrow_utils, polars_data_utils
 from orcapod.utils.schema_utils import _normalize_column_list
 
 if TYPE_CHECKING:
-    from polars._typing import (
-        ArrowArrayExportable,
-        ArrowStreamExportable,
-        FrameInitTypes,
-    )
+    from polars._typing import FrameInitTypes
 
 logger = logging.getLogger(__name__)
 
@@ -74,17 +71,11 @@ class DataFrameSource(RootSource):
         super().__init__(source_id=source_id, **kwargs)
 
         arrow_input_schema = None
-        # Keep pandas and Polars on their native paths even if they export Arrow.
-        # For Arrow inputs, materialize once before Polars drops field metadata.
-        if not isinstance(data, (pd.DataFrame, pl.DataFrame, pl.Series)) and (
-            hasattr(data, "__arrow_c_stream__") or hasattr(data, "__arrow_c_array__")
-        ):
-            # Like Polars, prefer the array export when both are available.
-            if hasattr(data, "__arrow_c_array__"):
-                batch = pa.record_batch(cast("ArrowArrayExportable", data))
-                arrow_input = pa.Table.from_batches([batch])
-            else:
-                arrow_input = pa.table(cast("ArrowStreamExportable", data))
+        if (
+            arrow_input := read_arrow_frame_input(
+                data, system_tag_columns=system_tag_columns
+            )
+        ) is not None:
             if schema is None:
                 require_custom_system_tags(arrow_input, system_tag_columns)
             else:
@@ -93,6 +84,7 @@ class DataFrameSource(RootSource):
                     arrow_input, system_tag_columns, schema=schema
                 )
             arrow_input_schema = arrow_input.schema
+            require_live_logical_types(arrow_input_schema)
             # Polars rechunks native tables but preserves chunks on exporter inputs.
             df = cast(
                 pl.DataFrame,
@@ -138,6 +130,7 @@ class DataFrameSource(RootSource):
                 require_custom_system_tags(
                     arrow_table, system_tag_columns, schema=schema
                 )
+            require_live_logical_types(schema)
             arrow_table = arrow_table.cast(schema)
         elif arrow_input_schema is not None:
             arrow_table = arrow_utils.restore_schema_nullability(

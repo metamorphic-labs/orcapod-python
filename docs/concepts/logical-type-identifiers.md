@@ -28,6 +28,12 @@ Two columns with the same identifier hold values in the same layout, hashed by t
 rule. Orcapod treats the identifier as opaque. It never interprets the metadata; it only
 stores it, hashes it and compares it byte for byte.
 
+When you supply Arrow data to a source, logical columns must use their live Arrow
+extension types. A plain storage field with an extension annotation is refused, including
+inside a list, struct or map. Pass the column as its logical type, or remove the extension
+annotation if the column is meant to hold plain data. Orcapod continues to decode its own
+stored results when reading caches and derived sources.
+
 ## Where the identifier goes
 
 - **Stored with the column.** The name and metadata are written as the column's

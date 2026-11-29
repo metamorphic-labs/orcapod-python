@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -24,6 +24,10 @@ from orcapod.core.sources.source_ids import (
 )
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError, RowIdentifierError
+from orcapod.logical_types.canonical_form import (
+    EXTENSION_METADATA_KEY,
+    EXTENSION_NAME_KEY,
+)
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash
@@ -31,8 +35,77 @@ from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.schema_utils import compute_schema_hash
 
 if TYPE_CHECKING:
+    from polars._typing import (
+        ArrowArrayExportable,
+        ArrowStreamExportable,
+        FrameInitTypes,
+    )
+
     from orcapod.contexts import DataContext
     from orcapod.protocols.hashing_protocols import ArrowHasherProtocol
+
+
+def _stored_logical_fields(field: pa.Field[Any]) -> Iterator[tuple[str, str]]:
+    """Yield the field paths and identifiers of logical types in storage form."""
+    arrow_type = field.type
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        # The live extension owns its storage layout.
+        return
+    metadata = field.metadata or {}
+    name = metadata.get(EXTENSION_NAME_KEY)
+    payload = metadata.get(EXTENSION_METADATA_KEY)
+    if name is not None:
+        decoded = name.decode("utf-8", errors="backslashreplace")
+        yield repr(field.name), f"{decoded!r} ({payload or b''!r})"
+    elif payload is not None:
+        yield repr(field.name), f"<missing extension name> ({payload!r})"
+    for index in range(arrow_type.num_fields):
+        for path, identifier in _stored_logical_fields(arrow_type.field(index)):
+            yield f"{field.name!r}.{path}", identifier
+
+
+def require_live_logical_types(
+    schema: pa.Schema, *, exclude: Collection[str] = ()
+) -> None:
+    """Refuse stored logical fields in external Arrow inputs, at any depth.
+
+    Early checks before a lossy conversion may exclude custom system tags,
+    which already have their own metadata validation.
+    """
+    columns = sorted(
+        f"{path} ({identifier})"
+        for field in schema
+        if field.name not in exclude
+        for path, identifier in _stored_logical_fields(field)
+    )
+    if columns:
+        raise InputValidationError(
+            f"Source column(s) {', '.join(columns)} carry logical types in stored form. "
+            "Pass each column as its logical Arrow extension type, or drop the "
+            "annotation if the column is meant as plain data."
+        )
+
+
+def read_arrow_frame_input(
+    data: FrameInitTypes, *, system_tag_columns: Collection[str] = ()
+) -> pa.Table | None:
+    """Read an Arrow frame input, preserving its schema for validation before Polars."""
+    import pandas as pd
+    import polars as pl
+
+    if isinstance(data, (pd.DataFrame, pl.DataFrame, pl.Series)):
+        return None
+    if isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
+        # The C import can rehydrate known extensions. Check the supplied schema
+        # first, then keep the existing import path and its field metadata handling.
+        require_live_logical_types(data.schema, exclude=system_tag_columns)
+    # Like Polars, prefer the array export when both are available.
+    if hasattr(data, "__arrow_c_array__"):
+        batch = pa.record_batch(cast("ArrowArrayExportable", data))
+        return pa.Table.from_batches([batch])
+    if hasattr(data, "__arrow_c_stream__"):
+        return pa.table(cast("ArrowStreamExportable", data))
+    return None
 
 
 def require_supported_nullable_types(schema: pa.Schema) -> None:
@@ -570,6 +643,7 @@ class SourceStreamBuilder:
         data_tags: Collection[str] = (),
         *,
         hash_in_key_order: bool = False,
+        from_origin: bool = False,
     ) -> SourceStreamResult:
         """Run the full enrichment pipeline.
 
@@ -608,6 +682,8 @@ class SourceStreamBuilder:
                 (ITL-1272). The stream keeps the rows in the order given. Off by
                 default: the rows are hashed in the order given, which the user may
                 have chosen on purpose. Needs key columns and no ``source_id``.
+            from_origin: The table came from an existing Orcapod source or job
+                node, after that origin's own validation and decoding.
 
         Returns:
             SourceStreamResult with enriched stream and metadata.
@@ -619,8 +695,8 @@ class SourceStreamBuilder:
                 ``kind_part`` is not given or is not ``<kind>_v<N>``, or if the
                 source id it builds is not valid, or if ``hash_in_key_order`` is given with
                 a ``source_name`` or without key columns.
-            InputValidationError: If a column's type is, or contains, a
-                dictionary: dictionary-encoded columns are not currently supported
+            InputValidationError: If an external column carries a stored logical
+                type, or if a column's type is or contains a dictionary
                 (ITL-1264, ITL-1277).
         """
         # Whole-argument checks first, before the table is read.
@@ -664,8 +740,11 @@ class SourceStreamBuilder:
             )
 
         # 1. Drop system columns from raw input.
+        raw_schema = table.schema
         table = arrow_utils.drop_system_columns(table)
         require_custom_system_tags(table, system_tag_columns_tuple)
+        if not from_origin:
+            require_live_logical_types(raw_schema)
 
         # 2. Validate tag_columns. A table with no columns at all (e.g. a
         # DictSource built from no rows and no schema) gets its own error, since

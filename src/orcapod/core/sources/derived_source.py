@@ -673,6 +673,7 @@ class DerivedSource(RootSource):
             source_name=self.source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns or (),
+            from_origin=True,
         )
         return result.stream
 

@@ -28,6 +28,8 @@ from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    read_arrow_frame_input,
+    require_live_logical_types,
     require_supported_nullable_types,
     validate_source_table,
 )
@@ -332,8 +334,8 @@ class PollingSource(RootSource, Generic[T]):
         unified_schema = self._impl.schema()
         if isinstance(unified_schema, pa.Schema):
             require_supported_nullable_types(unified_schema)
-            # Logical types in one form first: a field declared with its identifier
-            # in ARROW:extension:* metadata is that logical type (ITL-640).
+            require_live_logical_types(unified_schema)
+            # Canonicalize the declaration for comparison to batch schemas (ITL-640).
             self._declared_arrow = declaration_form_schema(
                 pa.schema(
                     [
@@ -874,6 +876,10 @@ class PollingSource(RootSource, Generic[T]):
         Returns:
             ``ArrowTableStream`` if data has rows and columns, ``None`` otherwise.
         """
+        arrow_input = read_arrow_frame_input(data)
+        if arrow_input is not None:
+            require_live_logical_types(arrow_input.schema)
+            data = arrow_input
         df = pl.DataFrame(data)
         if len(df.columns) == 0:
             logger.debug(
