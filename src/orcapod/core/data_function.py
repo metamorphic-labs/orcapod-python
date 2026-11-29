@@ -48,6 +48,7 @@ from orcapod.protocols.core_protocols.executor import (
     PythonFunctionReturnCheckProtocol,
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.semantic_types.nested_storage import UserClassSetNotStorableError
 from orcapod.semantic_types.output_conformance import (
     check_conformance,
     normalize_output_numbers,
@@ -1178,10 +1179,13 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                     _ = converter.python_dicts_to_arrow_table(
                         [{key: value}], python_schema={key: output_schema[key]}
                     )
-                except UnstorableDatetimeError as failure:
+                except (
+                    UnstorableDatetimeError,
+                    UserClassSetNotStorableError,
+                ) as failure:
                     # The datetime rule says what is wrong and how to convert,
                     # without the value (ITL-1268); its own message names the value,
-                    # so it is not chained.
+                    # so it is not chained. A refused set also has a specific remedy.
                     raise OutputTypeError(
                         self.canonical_function_name,
                         key,

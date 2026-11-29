@@ -10,12 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from textwrap import dedent
 from types import FrameType
-from typing import Any, cast
+from typing import Annotated, Any, NewType, Optional, cast
 
 import polars as pl
 import pydantic
 import pyarrow as pa
 import pytest
+from typing_extensions import TypeAliasType
 
 import orcapod as op
 from orcapod.contexts import create_registry, get_default_context
@@ -43,6 +44,10 @@ from orcapod.semantic_types.type_inference import infer_python_schema_from_pylis
 @op.dataclass(frozen=True)
 class Point:
     x: int
+
+
+NamedPoint = NewType("NamedPoint", Point)
+PointAlias = TypeAliasType("PointAlias", Point)
 
 
 @dataclass
@@ -188,6 +193,26 @@ def test_dict_source_refuses_each_struct_stored_class_kind(value: Any) -> None:
         DictSource([{"points": {value}}])
 
 
+@pytest.mark.parametrize(
+    ("element", "values"),
+    [
+        (Point | None, {Point(1), None}),
+        (Optional[Point], {Point(1)}),
+        (NamedPoint, {Point(1)}),
+        (Annotated[Point, "point metadata"], {Point(1)}),
+        (PointAlias, {Point(1)}),
+        (Annotated[PointAlias | None, "point metadata"], {Point(1), None}),
+    ],
+)
+def test_source_refuses_wrapped_user_class_set_elements(
+    element: Any, values: Any
+) -> None:
+    with pytest.raises(
+        NestedTypeNotStorableError, match=r"Column 'points'.*Use list\[Point\]"
+    ):
+        DictSource([{"points": values}], data_schema={"points": set[element]})
+
+
 def test_other_python_sources_refuse_the_conversion() -> None:
     values = cast("list[DataValue]", [{Point(1)}])
     with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
@@ -220,7 +245,7 @@ def test_python_rows_refuse_table_conversion_and_hashing(row_type: Any) -> None:
 def test_nested_sets_refused_at_the_same_conversion_boundary(
     annotation: Any, value: Any
 ) -> None:
-    converter = get_default_context().type_converter
+    converter = create_registry().get_context().type_converter
     with guard_calls() as calls:
         with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
             converter.python_dicts_to_arrow_table([{"v": value}], {"v": annotation})
@@ -235,22 +260,30 @@ def test_dict_values_follow_the_existing_nested_storage_rule() -> None:
         )
 
 
-@pytest.mark.asyncio
-async def test_sync_and_async_function_pod_outputs_fail_at_conversion() -> None:
+def test_sync_function_pod_output_includes_the_migration_hint() -> None:
     source = DictSource([{"x": 1}])
-    with pytest.raises(OutputTypeError, match="NestedTypeNotStorableError"):
+    with pytest.raises(OutputTypeError, match=r"output 'points'.*Use list\[Point\]"):
         list(points_sync.pod(source).iter_data())
-    with pytest.raises(OutputTypeError, match="NestedTypeNotStorableError"):
+
+
+@pytest.mark.asyncio
+async def test_async_function_pod_output_includes_the_migration_hint() -> None:
+    source = DictSource([{"x": 1}])
+    with pytest.raises(OutputTypeError, match=r"output 'points'.*Use list\[Point\]"):
         _ = [row async for row in points_async.pod(source).async_iter_data()]
 
 
-def test_a_failed_job_writes_no_tables() -> None:
+def test_a_failed_job_checks_the_set_once_and_writes_no_tables() -> None:
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.clear_cache()
     database = InMemoryArrowDatabase()
     job = op.PipelineJob(name="refused", database=database)
     with job:
-        points_sync.pod(DictSource([{"x": 1}]), label="points")
-    with pytest.warns(RowFailuresWarning, match="NestedTypeNotStorableError"):
+        points_sync.pod(DictSource([{"x": x} for x in range(20)]), label="points")
+    with guard_calls() as calls, pytest.warns(RowFailuresWarning, match="20 rows"):
         job.run()
+    assert len(calls) == 1
     assert list(database.list_table_paths(())) == []
 
 
@@ -416,6 +449,9 @@ def test_custom_restore_that_builds_python_rows_is_a_write(
     source = CustomRebuiltSource(
         [], data_schema={"points": set[Point]}, source_id="legacy"
     )
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.clear_cache()
     with guard_calls() as calls:
         with pytest.raises(
             NestedTypeNotStorableError, match=r"Column 'points'.*Use list\[Point\]"
@@ -434,4 +470,4 @@ def test_custom_restore_that_builds_python_rows_is_a_write(
     assert not restored.sources
     assert restored.nodes["mapped"].output_schema()[1]["renamed"] == set[Point]
     assert "Could not reconstruct source 'legacy'" in caplog.text
-    assert "NestedTypeNotStorableError" in caplog.text
+    assert "UserClassSetNotStorableError" in caplog.text

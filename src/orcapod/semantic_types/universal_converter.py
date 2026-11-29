@@ -23,6 +23,7 @@ from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING, Any, TypedDict, get_args, get_origin
 
 import pyarrow as pa
+from typing_extensions import TypeAliasType
 
 from orcapod.contexts import DataContext, resolve_context
 from orcapod.errors import (
@@ -46,6 +47,7 @@ from orcapod.semantic_types.nested_none import (
 )
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
+    UserClassSetNotStorableError,
     require_storable_in_struct_field,
 )
 from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
@@ -172,6 +174,25 @@ def _is_optional_type(python_type: DataType) -> bool:
     return False
 
 
+def _set_element_annotation(annotation: Any) -> DataType:
+    """Resolve transparent wrappers on a set element, preserving its nullability."""
+    origin = get_origin(annotation)
+    if origin is typing.Annotated:
+        return _set_element_annotation(get_args(annotation)[0])
+    if isinstance(annotation, typing.NewType):
+        return _set_element_annotation(annotation.__supertype__)
+    if isinstance(annotation, TypeAliasType):
+        return _set_element_annotation(annotation.__value__)
+    if origin in (typing.Union, types.UnionType):
+        args = get_args(annotation)
+        if len(args) == 2 and type(None) in args:
+            inner = args[1] if args[0] is type(None) else args[0]
+            resolved = _set_element_annotation(inner)
+            if resolved is not inner:
+                return typing.Optional[resolved]
+    return annotation
+
+
 def storable_instant(value: object, timezone_policy: str) -> datetime:
     """Return ``value`` as a ``datetime`` column holds it, or refuse it (ITL-1268).
 
@@ -271,8 +292,8 @@ class UniversalTypeConverter:
         self._typeddict_to_struct_signature: dict[DataType, pa.StructType] = {}
         self._created_type_names: set[str] = set()
 
-        # Cache for conversion functions
-        self._python_to_arrow_converters: dict[DataType, Callable] = {}
+        # A string records the migration hint of a refused write converter.
+        self._python_to_arrow_converters: dict[DataType, Callable | str] = {}
         self._arrow_to_python_converters: dict[pa.DataType, Callable] = {}
 
         # Cache for type mappings
@@ -483,8 +504,9 @@ class UniversalTypeConverter:
                     "Unparameterized 'set' is not supported. Use 'set[T]' with a concrete "
                     "element type (e.g. set[int], set[str])."
                 )
-            inner = self.register_python_class(args[0])
-            require_restorable_none(args[0], inner, self._is_user_class_extension)
+            element = _set_element_annotation(args[0])
+            inner = self.register_python_class(element)
+            require_restorable_none(element, inner, self._is_user_class_extension)
             if self._logical_type_registry is not None and hasattr(
                 inner, "extension_name"
             ):
@@ -1286,6 +1308,10 @@ class UniversalTypeConverter:
         for field_name, python_type in python_schema.items():
             try:
                 converters[field_name] = self.get_python_to_arrow_converter(python_type)
+            except UserClassSetNotStorableError as exc:
+                raise UserClassSetNotStorableError(
+                    exc.hint, context=f"Column {field_name!r} ({python_type})"
+                ) from exc
             except NestedTypeNotStorableError as exc:
                 raise with_context(
                     f"Column {field_name!r} ({python_type})", exc
@@ -1448,13 +1474,17 @@ class UniversalTypeConverter:
         This creates and caches conversion functions for optimal performance
         during data conversion operations.
         """
-        if python_type in self._python_to_arrow_converters:
-            return self._python_to_arrow_converters[python_type]
-
-        # Create conversion function
-        converter = self._create_python_to_arrow_converter(python_type)
-        self._python_to_arrow_converters[python_type] = converter
-
+        converter = self._python_to_arrow_converters.get(python_type)
+        if converter is None:
+            try:
+                converter = self._create_python_to_arrow_converter(python_type)
+            except UserClassSetNotStorableError as exc:
+                self._python_to_arrow_converters[python_type] = exc.hint
+                raise
+            self._python_to_arrow_converters[python_type] = converter
+        if isinstance(converter, str):
+            # Raise a fresh exception to keep each row's traceback independent.
+            raise UserClassSetNotStorableError(converter)
         return converter
 
     def get_arrow_to_python_converter(
@@ -1612,9 +1642,10 @@ class UniversalTypeConverter:
                 raise ValueError(
                     f"set type must have exactly one type argument, got: {args}"
                 )
-            element_type = self.python_type_to_arrow_type(args[0])
+            element = _set_element_annotation(args[0])
+            element_type = self.python_type_to_arrow_type(element)
             require_restorable_none(
-                args[0], element_type, self._is_user_class_extension
+                element, element_type, self._is_user_class_extension
             )
             if self._logical_type_registry is not None and hasattr(
                 element_type, "extension_name"
@@ -1859,17 +1890,26 @@ class UniversalTypeConverter:
         """Refuse writes of sets whose user-class elements lack a canonical order."""
         from orcapod.logical_types.user_class_identity import class_kind
 
-        if not isinstance(element_type, type) or class_kind(element_type) is None:
+        try:
+            arrow_type = self.register_python_class(element_type)
+        except (TypeError, ValueError):
+            # The normal conversion path reports unsupported element annotations.
             return
-        element = self.get_logical_type_for_python_type(element_type)
-        if element is not None and pa.types.is_struct(
-            element.get_arrow_extension_type().storage_type
+        if isinstance(arrow_type, pa.ExtensionType) and pa.types.is_struct(
+            arrow_type.storage_type
         ):
-            raise NestedTypeNotStorableError(
-                "A set of user-class values cannot be stored in this version because "
-                "its element order would not be canonical. "
-                f"Use list[{element_type.__qualname__}]."
+            logical_type = self.get_logical_type_by_arrow_extension_name(
+                arrow_type.extension_name
             )
+            if logical_type is not None:
+                python_type = logical_type.python_type
+                if (
+                    isinstance(python_type, type)
+                    and class_kind(python_type) is not None
+                ):
+                    raise UserClassSetNotStorableError(
+                        f"Use list[{python_type.__qualname__}]"
+                    )
 
     def _create_python_to_arrow_converter(
         self, python_type: DataType
@@ -1878,7 +1918,7 @@ class UniversalTypeConverter:
 
         origin = get_origin(python_type)
         if origin is set and len(set_args := get_args(python_type)) == 1:
-            self._require_storable_set(set_args[0])
+            self._require_storable_set(_set_element_annotation(set_args[0]))
 
         # Check LogicalTypeRegistry first — extension-type identity takes priority.
         # GenericAlias instances like list[UUID] or set[UUID] may be registered as
@@ -1968,7 +2008,9 @@ class UniversalTypeConverter:
         elif origin is set:
             # A set has no order: elements are stored sorted, never in iteration
             # order, which depends on PYTHONHASHSEED for str and bytes (ITL-905).
-            element_converter = self.get_python_to_arrow_converter(args[0])
+            element_converter = self.get_python_to_arrow_converter(
+                _set_element_annotation(args[0])
+            )
 
             def convert_set(value: Any) -> list[Any]:
                 if value is None:
