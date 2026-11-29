@@ -69,7 +69,10 @@ from orcapod.core.sources.stream_builder import (
     normalize_record_id_columns,
     row_identifiers,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import check_head_size
 from orcapod.core.streams.view import ViewStatus, StreamView
 from orcapod.databases.spiraldb_connector import (
@@ -1032,7 +1035,7 @@ class SpiralDBTableSource(RootSource):
         tables = [stream.as_table(columns=enriched) for stream in streams]
         if not tables:
             return self._stream.as_table(columns=columns, all_info=all_info)
-        whole = ArrowTableStream(
+        whole = stream_from_derived_table(
             table=pa.concat_tables(tables),
             tag_columns=self._tag_columns,
             system_tag_columns=self._system_tag_columns,
