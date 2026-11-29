@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, make_dataclass
 from pathlib import Path
 from typing import Any, cast, final
@@ -20,6 +21,8 @@ from orcapod.logical_types import make_arrow_extension_type, make_polars_extensi
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.logical_types.protocols import TypeConverterProtocol
+from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
+from orcapod.semantic_types import UniversalTypeConverter
 from orcapod.types import Cursor, PollingConfig
 
 SOURCES = ("arrow", "frame", "polling")
@@ -59,19 +62,18 @@ class _CustomIntegerCodec(BaseLogicalType):
 
     @override
     def get_arrow_extension_type(self) -> pa.ExtensionType:
-        return make_arrow_extension_type(_CUSTOM_NAME, _INT_STORAGE)()
+        factory = make_arrow_extension_type(_CUSTOM_NAME, _INT_STORAGE)
+        return cast("Callable[[], pa.ExtensionType]", factory)()
 
-    @override
     def get_polars_extension_type(self) -> Any:
-        return make_polars_extension_type(_CUSTOM_NAME, _INT_STORAGE)()
+        factory = make_polars_extension_type(_CUSTOM_NAME, _INT_STORAGE)
+        return cast("Callable[[], Any]", factory)()
 
-    @override
     def python_to_storage(
         self, value: _CustomInteger, converter: TypeConverterProtocol | None
     ) -> dict[str, int]:
         return {"value": value.entries[np.float32(0.5)]}
 
-    @override
     def storage_to_python(
         self, storage_value: dict[str, int], converter: TypeConverterProtocol | None
     ) -> _CustomInteger:
@@ -95,6 +97,7 @@ def _arrow_input(case: str) -> tuple[pa.Table, contexts.DataContext]:
     context = _context()
     if case.startswith("custom"):
         converter = context.type_converter
+        assert isinstance(converter, UniversalTypeConverter)
         converter.register_logical_type(_CustomIntegerCodec())
         # The custom class's Python implementation contains a narrow key. Its
         # registered codec presents an integer field in the Arrow declaration.
@@ -126,7 +129,13 @@ def _arrow_input(case: str) -> tuple[pa.Table, contexts.DataContext]:
             replacement = make_dataclass(
                 "Entries", [("entries", dict[np.float32, int])], namespace=namespace
             )
-            context.type_converter.register_python_class(replacement)
+            assert (replacement.__module__, replacement.__qualname__) == (
+                original.__module__,
+                original.__qualname__,
+            )
+            converter = context.type_converter
+            assert isinstance(converter, UniversalTypeConverter)
+            converter.register_python_class(replacement)
         else:
             annotation = (
                 set[np.float32] if case.endswith("set") else dict[np.float32, int]
@@ -169,21 +178,33 @@ class _PollOnce:
     def identity(self) -> tuple[str]:
         return ("itl1591-arrow-compatibility",)
 
-    async def poll(self, cursor: Cursor | None = None) -> bool:
+    async def poll(self, cursor: Cursor[int] | None = None) -> bool:
         return cursor is None
 
-    async def fetch(self, cursor: Cursor | None = None) -> tuple[Cursor, pa.Table]:
+    async def fetch(
+        self, cursor: Cursor[int] | None = None
+    ) -> tuple[Cursor[int], pa.Table]:
         assert cursor is None
         return Cursor(value=1), self.table
+
+    def to_config(self) -> None:
+        return None
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> _PollOnce:
+        raise NotImplementedError
 
     async def close(self) -> None:
         pass
 
 
 async def _read_async(
-    source: ArrowTableSource | DataFrameSource | PollingSource[pa.Table],
-) -> tuple[Any, Any]:
-    rows = source.async_iter_data()
+    source: ArrowTableSource | DataFrameSource | PollingSource[int],
+) -> tuple[TagProtocol, DataProtocol]:
+    rows = cast(
+        "AsyncGenerator[tuple[TagProtocol, DataProtocol], None]",
+        source.async_iter_data(),
+    )
     try:
         return await asyncio.wait_for(anext(rows), timeout=5)
     finally:
@@ -193,7 +214,7 @@ async def _read_async(
 def _source_result(case: str, kind: str, asynchronous: bool) -> dict[str, Any]:
     table, context = _arrow_input(case)
     declared = table.schema if case.startswith("declared-") else None
-    source: ArrowTableSource | DataFrameSource | PollingSource[pa.Table]
+    source: ArrowTableSource | DataFrameSource | PollingSource[int]
     try:
         if kind == "arrow":
             source = ArrowTableSource(table, "id", source_id=kind, data_context=context)
@@ -211,7 +232,7 @@ def _source_result(case: str, kind: str, asynchronous: bool) -> dict[str, Any]:
                 polling_config=PollingConfig(interval=0.01, duration=0.5),
             )
             if not asynchronous:
-                source.check_for_new_data()
+                _ = source.check_for_new_data()
         tag, data = (
             asyncio.run(_read_async(source))
             if asynchronous
@@ -238,7 +259,7 @@ def _source_result(case: str, kind: str, asynchronous: bool) -> dict[str, Any]:
 
 @pytest.fixture(scope="module")
 def main_results() -> dict[str, Any]:
-    """Rows, hashes and pre-existing map errors recorded on main at 1fb2a7f7."""
+    """Rows, hashes and pre-existing map errors recorded on main at 14def388."""
     return json.loads(
         Path(__file__).with_name("narrow_float_arrow_main.json").read_text()
     )
