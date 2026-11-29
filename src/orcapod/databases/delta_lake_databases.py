@@ -18,7 +18,12 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.databases._pending_commits import PendingCommit, PendingCommits
+from orcapod.databases._pending_commits import (
+    PendingCommit,
+    PendingCommits,
+    report_queue,
+    report_records,
+)
 from orcapod.databases._row_index import (
     KeyIndex,
     compact_tail,
@@ -2975,14 +2980,20 @@ class DeltaTableDatabase:
         # Step 2: Deduplicate within input table (keep last occurrence)
         deduplicated_table = self._deduplicate_within_table(records)
 
+        durable: set[bytes] = set()
         # Step 3: Handle conflicts based on skip_duplicates setting
         if skip_duplicates:
             # A read failure here propagates as it is: it fails the run whatever
             # the error policy.
-            filtered_table = self._filter_existing_records(
+            filtered_table, durable = self._filter_existing_records(
                 record_path, deduplicated_table
             )
             if filtered_table.num_rows == 0:
+                report_records(
+                    self._get_record_key(record_path),
+                    added=set(),
+                    durable=durable,
+                )
                 logger.debug("All records were duplicates, nothing to insert")
                 return None
         else:
@@ -3041,7 +3052,14 @@ class DeltaTableDatabase:
             self._pending_batches[self._get_record_key(record_path)] = staged_pending
 
         # Step 7: Add to pending batch (no overwrite logic needed)
-        self._add_to_pending_batch(record_path, schema_compatible_table)
+        added = self._add_to_pending_batch(record_path, schema_compatible_table)
+        record_key = self._get_record_key(record_path)
+        self._pending_commits.record_receipts(record_key, added)
+        report_records(
+            record_key,
+            added=added,
+            durable=durable,
+        )
 
         # Step 8: Flush if asked to; otherwise commit this table alone once its
         # pending batch reaches batch_size. Only the full table: committing every
@@ -3081,9 +3099,9 @@ class DeltaTableDatabase:
 
     def _filter_existing_records(
         self, record_path: tuple[str, ...], table: pa.Table
-    ) -> pa.Table:
+    ) -> tuple[pa.Table, set[bytes]]:
         """Filter out records that already exist (for skip_duplicates=True)."""
-        input_ids = set(table[self.RECORD_ID_COLUMN].to_pylist())
+        input_ids = set(cast(list[bytes], table[self.RECORD_ID_COLUMN].to_pylist()))
         record_key = self._get_record_key(record_path)
 
         # Get IDs that already exist in pending batch or Delta table
@@ -3103,7 +3121,7 @@ class DeltaTableDatabase:
         all_existing = existing_in_pending.union(existing_in_delta)
 
         if not all_existing:
-            return table  # No duplicates found
+            return table, existing_in_delta  # No duplicates found
 
         # Filter out existing records
         mask = pc.invert(
@@ -3112,7 +3130,7 @@ class DeltaTableDatabase:
         filtered = table.filter(mask)
 
         logger.debug(f"Skipped {len(all_existing)} duplicate records")
-        return filtered
+        return filtered, existing_in_delta
 
     def _check_all_conflicts(
         self, record_path: tuple[str, ...], table: pa.Table
@@ -3224,7 +3242,9 @@ class DeltaTableDatabase:
         else:
             raise ValueError(f"Unknown schema handling: {schema_handling}")
 
-    def _add_to_pending_batch(self, record_path: tuple[str, ...], table: pa.Table):
+    def _add_to_pending_batch(
+        self, record_path: tuple[str, ...], table: pa.Table
+    ) -> set[bytes]:
         """Add table to pending batch."""
         # Add row index column for internal tracking
         record_key = self._get_record_key(record_path)
@@ -3240,8 +3260,9 @@ class DeltaTableDatabase:
             if index is not None and index.table is pending_batch:
                 index.append(table, grown)
 
-        pending_ids = cast(list[bytes], table[self.RECORD_ID_COLUMN].to_pylist())
+        pending_ids = set(cast(list[bytes], table[self.RECORD_ID_COLUMN].to_pylist()))
         self._pending_record_ids[record_key].update(pending_ids)
+        return pending_ids
 
     def _should_auto_flush(self, record_path: tuple[str, ...]) -> bool:
         """Check if auto-flush should be triggered."""
@@ -3649,6 +3670,7 @@ class DeltaTableDatabase:
             return None
 
         # Handle (remove/rename) the record id column before returning
+        report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(result, record_id_column)
 
     def get_records_by_ids(
@@ -3966,6 +3988,12 @@ class DeltaTableDatabase:
                     attempt += 1
 
         except (InputValidationError, StoredTableSchemaError) as e:
+            if self._pending_commits.has_receipts(record_key, pending_ids):
+                # The callback already ran. Keep its receipt until storage is repaired.
+                self._delta_table_cache.pop(record_key, None)
+                self._snapshots.pop(record_key, None)
+                self._pending_commits.fail_batch(record_key, pending_batch, pending_ids)
+                raise
             # The stored table refuses these rows (``_append_refusal``,
             # ``_conformed_to_stored``): they would be refused by every later flush
             # too, so they leave the queue, as rows refused when added never enter
@@ -3995,7 +4023,10 @@ class DeltaTableDatabase:
         except BaseException as e:
             permanent = isinstance(e, Exception) and _permanent_commit_failure(e)
             reported = _write_refused_for_duplicate_name(e)
-            if permanent and reported is None:
+            retain_receipts = self._pending_commits.has_receipts(
+                record_key, pending_ids
+            )
+            if permanent and reported is None and not retain_receipts:
                 # Refused by Delta for the rows themselves: every later flush would be
                 # refused the same way, so the batch leaves the queue, and nothing of
                 # it was written (ITL-1403). The flush is the point of truth. Records
@@ -4013,7 +4044,7 @@ class DeltaTableDatabase:
                 self._pending_commits.finish(record_key, committed=False)
                 logger.error(f"Refused batch for {record_key}: {refused}")
                 raise refused from e
-            if reported is not None:
+            if reported is not None and not retain_receipts:
                 # The batch's own name, not the message's: a name may hold a quote.
                 duplicate, arrow_type = _reported_field(e, pending_batch.schema)
                 # delta-rs folds case with Rust's ``to_lowercase``, which agrees with
@@ -4547,6 +4578,7 @@ class DeltaTableDatabase:
     @property
     def base_path(self) -> tuple[str, ...]:
         """The current relative root of this database view (always () for root instances)."""
+        report_queue(self._pending_commits)
         return self._path_prefix
 
     def at(self, *path_components: str) -> "DeltaTableDatabase":
