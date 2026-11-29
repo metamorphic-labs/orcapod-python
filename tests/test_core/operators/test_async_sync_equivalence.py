@@ -1411,38 +1411,20 @@ def _tied_declaration_snapshot(arity: int, variant: str, mode: str) -> str:
     return snapshot.hexdigest()
 
 
-# Captured from origin/main at 37f78431. Normalize IPC array buffers before
-# hashing so representation details such as buffer padding cannot affect this.
+# Each arity has one fingerprint for the table, row and record-batch paths.
 @pytest.mark.parametrize(
-    ("arity", "mode", "expected"),
+    ("arity", "expected"),
     [
-        (2, "sync", "280a42832ee7f60b55ad196d02b9cfaf1e2c85d7d0503db828ab303ebb1320c0"),
-        (2, "rows", "9314587b25beec1a7584b1d1591aba5897a4f0d31e6a281582160153931764a2"),
-        (
-            2,
-            "batches",
-            "26d1cbeaa025d775dedb3f0d961c40d15cd958c7684d9c616d1ceced779545dd",
-        ),
-        (3, "sync", "cd68e71f26e095b30152cf7957d282c6aa5d136e0975098c327566e75e83f87b"),
-        (3, "rows", "f0845a9b6838c6fe841f070cdf2c488395132e8da736e5356c73e7fa64997ee2"),
-        (
-            3,
-            "batches",
-            "033fe0d17906706f270dac8d17123d4f97e88b661fe7c2c0f692e3fdd087e0b8",
-        ),
-        (4, "sync", "fb5f218d39d728d6f2f5d30baa0858ae72964208b0a66c99d6886d94ba90b5ae"),
-        (4, "rows", "a5c00b4f0b7b1e63c687bb0f08cf4a6adfddf652aebf5534773b0f1dc5869454"),
-        (
-            4,
-            "batches",
-            "2e1e2be35f60e429a95c62526db88cdee44912e1d65fe5b1afd825d4132e5c56",
-        ),
+        (2, "acbe06d3e9e002a89b9894ae036e43d1f76796c29a42950c88537f159f6dacfd"),
+        (3, "cba9879b87c23713f6871f931632384d46e5a6ff62e97668d82b2a1a7bc1291a"),
+        (4, "3fc3a769415cf08b007f1d05bfd1606a07ceb126a80ab47d2555f84821a9a4e8"),
     ],
 )
-def test_tied_join_declarations_and_entry_ids_match_main(
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+def test_tied_join_declarations_and_entry_ids_agree(
     arity: int, mode: str, expected: str
 ) -> None:
-    """Pin main's per-mode table and row declarations and entry IDs."""
+    """Pin one set of table declarations and entry IDs across all modes."""
     fingerprints = [
         _tied_declaration_snapshot(arity, variant, mode)
         for variant in ("nullable", "extension", "owner", "distinct", "source")
@@ -1452,7 +1434,7 @@ def test_tied_join_declarations_and_entry_ids_match_main(
 
 @pytest.mark.parametrize("variant", ["nullable", "extension", "owner"])
 @pytest.mark.parametrize("mode", ["run", "sync", "async"])
-def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
+def test_tied_join_direct_log_keeps_declared_entry_ids(variant: str, mode: str) -> None:
     """Pin the stored system-tag fields and entry IDs of all direct LOG routes."""
     operands = _tied_declaration_inputs(2, variant)
     store = InMemoryArrowDatabase()
@@ -1483,10 +1465,18 @@ def test_tied_join_direct_log_matches_main(variant: str, mode: str) -> None:
     columns = {"system_tags": True}
     hasher = get_default_arrow_hasher()
     ids = [entry_id(hasher, tag, data) for tag, data in rows]
-    assert sorted(digest.to_string() for digest in ids) == [
-        "arrow_v1:00000237bf6d56a4fbd90a304813372028248268b9561e94a279986a92d83506c6b1d6",
-        "arrow_v1:0000023c89fc6badf559f658c77af9ee84b5a1d3644995eb9a6c24d0b9e0193e958ce1",
-    ]
+    expected = (
+        [
+            "arrow_v1:0000022986d62fd23020b7d41388ea51ebe52035a18fb91260c183f79c7ba66c62a03f",
+            "arrow_v1:00000278c4d1b74aac3765f19cbbd332b3d7e73ef6e44430f9ff292d19af056a02fc7c",
+        ]
+        if variant == "nullable"
+        else [
+            "arrow_v1:00000237bf6d56a4fbd90a304813372028248268b9561e94a279986a92d83506c6b1d6",
+            "arrow_v1:0000023c89fc6badf559f658c77af9ee84b5a1d3644995eb9a6c24d0b9e0193e958ce1",
+        ]
+    )
+    assert sorted(digest.to_string() for digest in ids) == expected
     store.flush()
     (path,) = store.list_table_paths()
     stored = store.get_all_records(path, record_id_column="_record_hash")
