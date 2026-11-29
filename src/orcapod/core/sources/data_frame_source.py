@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
@@ -69,21 +69,30 @@ def _require_data_frame(data: object) -> None:
         remedy = "Make the series a data frame first: series.to_frame()."
     elif isinstance(data, pl.LazyFrame):
         remedy = "Collect the lazy frame first: frame.collect()."
-    elif isinstance(data, np.ndarray) or (
-        isinstance(data, list)
-        and data
-        and all(isinstance(row, np.ndarray) for row in data)
+    elif (
+        isinstance(data, np.ndarray)
+        or (
+            isinstance(data, (list, tuple))
+            and data
+            and all(isinstance(value, np.ndarray) for value in data)
+        )
+        or (
+            isinstance(data, Mapping)
+            and any(isinstance(value, np.ndarray) for value in data.values())
+        )
     ):
         remedy = (
-            "Put the values in named columns of an Arrow table and use ArrowTableSource, "
-            "for example ArrowTableSource(pa.table({'x': x, 'y': y})). "
+            "Build a pyarrow.Table with named columns of supported column types "
+            "and pass it to ArrowTableSource. "
             "Or build a data frame first with pl.DataFrame(data, schema=[...])."
         )
+        if isinstance(data, Mapping):
+            remedy += " For DictSource, convert the columns to Python row dictionaries."
     else:
         remedy = (
-            "Python values go to DictSource (rows, as a list of dicts) or ListSource "
-            "(a list of values), which type them by Orcapod's rules. To have Polars "
-            "infer the types instead, build the data frame yourself and pass it: "
+            "Use DictSource for row dictionaries (convert a mapping of columns to rows "
+            "first) or ListSource for a list of values. These sources type Python values "
+            "by Orcapod's rules. To have Polars infer the types, build the frame first: "
             "DataFrameSource(pl.DataFrame(data), ...)."
         )
     raise TypeError(
@@ -109,8 +118,8 @@ def _import_arrow_frame(data: ArrowArrayExportable | ArrowStreamExportable) -> p
         raise TypeError(
             f"DataFrameSource got {_type_name(type(data))}, which exports non-struct "
             "Arrow data. DataFrameSource accepts data frames only. "
-            "Wrap the values in a named column of an Arrow table and use ArrowTableSource, "
-            "for example ArrowTableSource(pa.table({'column': data}))."
+            "Build a pyarrow.Table with named columns of supported column types "
+            "and pass it to ArrowTableSource."
         ) from exc
 
 

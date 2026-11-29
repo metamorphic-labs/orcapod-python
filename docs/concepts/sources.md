@@ -34,14 +34,16 @@ hashing) and produces the final immutable stream.
 | `DeltaTableSource` | Directory path | Reads Delta Lake table |
 
 `DataFrameSource` takes a data frame and nothing else: a pandas or Polars `DataFrame`, or an
-object that exports an Arrow C stream or C array (a pyarrow `Table`, `RecordBatch` or
+object that exports an Arrow C stream or C array of structs (a pyarrow `Table`, `RecordBatch` or
 `RecordBatchReader`, a frame of another library). Its columns keep the types they have. A
 dict, a list or any other container of Python values is refused when the source is built, and
 so are a NumPy array, a pandas or Polars `Series` and a Polars `LazyFrame`: Python values go
 to `DictSource` or `ListSource`, which type them by Orcapod's rules (a naive `datetime` is
-refused there, and nanoseconds are never dropped). For NumPy data, put the values in named
-columns of a `pa.Table` and pass it to `ArrowTableSource`. To have Polars infer the types,
-build a frame yourself and pass it to `DataFrameSource`.
+refused there, and nanoseconds are never dropped). Convert a mapping of Python columns to
+row dictionaries for `DictSource`. For NumPy data, including tuples and mappings of
+arrays, or non-struct Arrow data, build a `pyarrow.Table` with named columns of supported
+types and pass it to `ArrowTableSource`. To have Polars infer the types, build a frame
+yourself and pass it to `DataFrameSource`.
 
 Pandas `object` columns require an explicit `schema=`. With a schema, the source converts
 the frame, discards auxiliary system columns, and casts the Arrow table to the schema.

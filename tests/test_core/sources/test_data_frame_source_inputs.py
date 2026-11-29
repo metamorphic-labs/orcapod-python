@@ -8,6 +8,7 @@ the source is built, with a ``TypeError`` that names the type given and the reme
 
 from __future__ import annotations
 
+from collections import UserDict
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -153,10 +154,15 @@ ARGUMENTS: dict[str, dict[str, Any]] = {
     [
         (np.array([[1, 2], [3, 4], [5, 6]]), "numpy.ndarray"),
         ([np.array([1, 2]), np.array([3, 4]), np.array([5, 6])], "list"),
+        ((np.array([1, 2]), np.array([3, 4])), "tuple"),
+        ({"x": np.array([1, 2]), "y": np.array([3, 4])}, "dict"),
+        (UserDict({"x": np.array([1, 2]), "y": [3, 4]}), "collections.UserDict"),
     ],
-    ids=["matrix", "list_of_arrays"],
+    ids=["matrix", "list_of_arrays", "tuple_of_arrays", "dict_of_arrays", "mapping"],
 )
-def test_numpy_rows_are_refused_with_a_named_source(data: Any, type_name: str) -> None:
+def test_numpy_inputs_are_refused_with_a_named_source(
+    data: Any, type_name: str
+) -> None:
     with pytest.raises(TypeError) as info:
         DataFrameSource(data)
     message = str(info.value)
@@ -164,6 +170,9 @@ def test_numpy_rows_are_refused_with_a_named_source(data: Any, type_name: str) -
     assert "named columns" in message
     assert "ArrowTableSource" in message
     assert "pl.DataFrame(" in message
+    if isinstance(data, (dict, UserDict)):
+        assert "row dictionaries" in message
+        assert "DictSource" in message
 
 
 @pytest.mark.parametrize("arguments", list(ARGUMENTS), ids=list(ARGUMENTS))
@@ -198,6 +207,8 @@ def test_the_refusal_of_a_python_container_points_to_both_sources(kind: str) -> 
     assert "DictSource" in message
     assert "ListSource" in message
     assert "pl.DataFrame(" in message
+    if kind == "dict_of_lists":
+        assert "convert a mapping of columns to rows first" in message
 
 
 def test_a_generator_is_refused_without_being_read() -> None:
@@ -209,21 +220,38 @@ def test_a_generator_is_refused_without_being_read() -> None:
 
 
 @pytest.mark.parametrize(
-    ("make", "type_name"),
+    ("data", "type_name", "column_type", "expected"),
     [
-        (lambda: pa.array([1, 2]), "pyarrow.Int64Array"),
-        (lambda: pa.chunked_array([[1], [2]]), "pyarrow.ChunkedArray"),
+        (pa.array([1, 2]), "pyarrow.Int64Array", None, [1, 2]),
+        (pa.chunked_array([[1], [2]]), "pyarrow.ChunkedArray", None, [1, 2]),
+        (
+            pa.array(["a", "b"]).dictionary_encode(),
+            "pyarrow.DictionaryArray",
+            pa.string(),
+            ["a", "b"],
+        ),
+        (pa.nulls(2), "pyarrow.NullArray", pa.int64(), [None, None]),
     ],
+    ids=["array", "chunked_array", "dictionary_array", "null_array"],
 )
 def test_non_struct_arrow_exporters_are_refused_with_a_remedy(
-    make: Callable[[], Any], type_name: str
+    data: pa.Array[Any] | pa.ChunkedArray[Any],
+    type_name: str,
+    column_type: pa.DataType | None,
+    expected: list[object],
 ) -> None:
-    """Both Arrow C export routes name the type and give a working migration."""
-    data = make()
-    with pytest.raises(TypeError, match=rf"got {type_name!s}.*ArrowTableSource"):
-        DataFrameSource(data)
-    migrated = ArrowTableSource(pa.table({"x": data}))
-    assert migrated.as_table().column("x").to_pylist() == [1, 2]
+    """Both Arrow export routes give guidance that covers unsupported types."""
+    with pytest.raises(
+        TypeError, match=rf"got {type_name!s}.*ArrowTableSource"
+    ) as info:
+        _ = DataFrameSource(data)
+    message = str(info.value)
+    assert "named columns" in message
+    assert "supported column types" in message
+    assert "pa.table(" not in message
+    column = data if column_type is None else data.cast(column_type)
+    migrated = ArrowTableSource(pa.Table.from_arrays([column], names=["x"]))
+    assert migrated.as_table().column("x").to_pylist() == expected
 
 
 @pytest.mark.parametrize(
