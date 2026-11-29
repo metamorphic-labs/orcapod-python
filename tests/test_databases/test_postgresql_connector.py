@@ -199,41 +199,26 @@ class TestPostgreSQLConnectorScaffold:
 
 class TestConfig:
     @pytest.mark.parametrize(
-        ("dsn", "saved_dsn"),
+        "dsn",
         [
-            (
-                "postgresql://u%3Aser:s%40fe@localhost:5432/mydb?"
-                "application_name=my%20app&%73slpassword=ssl-marker&password =query%26secret"
-                "&passfile=%2Ftmp%2Ftest.pgpass",
-                "postgresql://u%3Aser@localhost:5432/mydb?"
-                "application_name=my%20app&passfile=%2Ftmp%2Ftest.pgpass",
-            ),
-            (
-                "  sslpassword=ssl\\ marker dbname = mydb password='s\\' afe' port=5432 "
-                "passfile=/tmp/test.pgpass user=user host=localhost  ",
-                "   dbname = mydb  port=5432 passfile=/tmp/test.pgpass "
-                "user=user host=localhost  ",
-            ),
-            ("postgres://user:@localhost?password=", "postgres://user@localhost"),
-            (
-                "postgres://localhost/mydb?application_name=my%20app",
-                "postgres://localhost/mydb?application_name=my%20app",
-            ),
-            (
-                "  host = localhost application_name='password=public label'  ",
-                "  host = localhost application_name='password=public label'  ",
-            ),
+            "postgresql://u%3Aser:s%40fe@localhost:5432/mydb?"
+            "application_name=my%20app&%73slpassword=ssl-marker&password =query%26secret"
+            "&passfile=%2Ftmp%2Ftest.pgpass",
+            "  sslpassword=ssl\\ marker dbname = mydb password='s\\' afe' port=5432 "
+            "passfile=/tmp/test.pgpass user=user host=localhost  ",
+            "postgres://user:@localhost?password=",
+            "postgres://localhost/mydb?application_name=my%20app",
+            "  host = localhost application_name='password=public label'  ",
         ],
     )
-    def test_to_config(self, dsn: str, saved_dsn: str) -> None:
+    def test_to_config(self, dsn: str) -> None:
         with patch("psycopg.connect") as mock_connect:
             mock_connect.return_value = MagicMock()
             connector = PostgreSQLConnector(dsn)
             config = connector.to_config()
             assert config["connector_type"] == "postgresql"
-            assert config["dsn"] == saved_dsn
             options = conninfo_to_dict(dsn)
-            assert conninfo_to_dict(saved_dsn) == {
+            assert conninfo_to_dict(config["dsn"]) == {
                 key: value
                 for key, value in options.items()
                 if key not in {"password", "sslpassword"}
@@ -245,26 +230,6 @@ class TestConfig:
             assert rebuilt.to_config() == config
             connector._conn = None
             rebuilt._conn = None
-
-    @pytest.mark.parametrize(
-        ("dsn", "keep"),
-        [
-            ("host=localhost application_name='broken", True),
-            ("host=localhost password='fixture-secret", False),
-            ("postgresq://user:fixture-secret@localhost/db", False),
-            ("postgres://localhost/db?broken&%70assword=fixture-secret", False),
-        ],
-    )
-    def test_config_for_resave_handles_malformed_dsn(
-        self, dsn: str, keep: bool, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        saved = PostgreSQLConnector.config_for_resave({"dsn": dsn})
-        if keep:
-            assert saved["dsn"] == dsn
-        else:
-            assert "dsn" not in saved
-            assert "malformed PostgreSQL connection string" in caplog.text
-        assert "fixture-secret" not in caplog.text
 
     @pytest.mark.skipif(psycopg.pq.version() < 180000, reason="libpq 18 adds OAuth")
     def test_to_config_omits_oauth_client_secret(self) -> None:

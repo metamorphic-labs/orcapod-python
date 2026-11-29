@@ -62,9 +62,7 @@ def test_saved_job_reopens_s3_tables_with_environment_credentials(
     rows = loaded.get_record_by_id(("table",), b"id")
     assert rows is not None
     assert rows.select(["x", "y"]) == data
-    assert loaded.to_config()["storage_options"] == options | dict.fromkeys(
-        credential_keys
-    )
+    assert loaded.to_config()["storage_options"] == options
 
 
 # ---------------------------------------------------------------------------

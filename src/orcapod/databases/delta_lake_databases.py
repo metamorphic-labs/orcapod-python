@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from urllib.parse import unquote_plus
 
 import polars as pl
 import pyarrow as pa
@@ -1821,7 +1821,7 @@ class _CommittedSnapshot:
     dataset_filesystem: "pa_fs.FileSystem | None" = None
 
 
-# Credential material and credential-file settings outside the save policy.
+# Option keys that carry credentials or point to credential material.
 _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
     {
         "access_key",
@@ -1874,20 +1874,14 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
 )
 
 # URL-valued endpoints and proxies may embed credentials in their authority or query.
-_PROXY_URL_OPTION_KEYS = frozenset(
-    {prefix + "proxy_url" for prefix in ("", "aws_", "azure_", "google_")}
-)
-_RELATIVE_URL_OPTION_KEYS = frozenset(
-    {"container_credentials_relative_uri", "aws_container_credentials_relative_uri"}
-)
 _URL_STORAGE_OPTION_KEYS = (
-    _PROXY_URL_OPTION_KEYS
-    | _RELATIVE_URL_OPTION_KEYS
+    {prefix + "proxy_url" for prefix in ("", "aws_", "azure_", "google_")}
     | {
         prefix + key
         for prefix in ("", "aws_")
         for key in (
             "container_credentials_full_uri",
+            "container_credentials_relative_uri",
             "endpoint",
             "endpoint_url",
             "endpoint_url_sts",
@@ -1912,192 +1906,46 @@ _URL_STORAGE_OPTION_KEYS = (
     }
 )
 
-# Keep recognized identifiers, routing and behavior settings so the store can be reopened.
-# Spellings come from object_store 0.13.2's S3, Azure, GCS and HTTP client key parsers
-# and Delta Lake's storage configuration. Unknown keys have their values dropped.
-_SAVED_STORAGE_OPTION_VALUES = (
-    frozenset(
-        {
-            # Azure.
-            "account_name",
-            "azure_storage_account_name",
-            "azure_storage_client_id",
-            "azure_client_id",
-            "client_id",
-            "azure_storage_tenant_id",
-            "azure_storage_authority_id",
-            "azure_tenant_id",
-            "azure_authority_id",
-            "tenant_id",
-            "authority_id",
-            "azure_storage_use_emulator",
-            "use_emulator",
-            "azure_object_id",
-            "object_id",
-            "azure_msi_resource_id",
-            "msi_resource_id",
-            "azure_use_fabric_endpoint",
-            "use_fabric_endpoint",
-            "azure_use_azure_cli",
-            "use_azure_cli",
-            "azure_skip_signature",
-            "azure_container_name",
-            "container_name",
-            "azure_disable_tagging",
-            "azure_fabric_workload_host",
-            "fabric_workload_host",
-            "azure_fabric_cluster_identifier",
-            "fabric_cluster_identifier",
-            # GCS.
-            "google_bucket",
-            "google_bucket_name",
-            "google_skip_signature",
-            # Delta Lake options outside the object_store key parsers.
-            "aws_force_credential_load",
-            "aws_iam_role_arn",
-            "aws_iam_role_session_name",
-            "aws_s3_allow_unsafe_rename",
-            "aws_s3_assume_role_arn",
-            "aws_s3_locking_provider",
-            "aws_s3_role_session_name",
-            "backoff_config.base",
-            "backoff_config.init_backoff",
-            "backoff_config.max_backoff",
-            "certificate_path",
-            "concurrency_limit",
-            "enable_io",
-            "enable_time",
-            "max_concurrency",
-            "max_retries",
-            "multi_threaded",
-            "retry_timeout",
-            "thread_name",
-            "worker_threads",
-        }
-        | {
-            prefix + key
-            for prefix in ("", "aws_")
-            for key in (
-                "bucket",
-                "bucket_name",
-                "checksum_algorithm",
-                "conditional_put",
-                "copy_if_not_exists",
-                "default_region",
-                "disable_tagging",
-                "imdsv1_fallback",
-                "region",
-                "request_payer",
-                "role_arn",
-                "role_session_name",
-                "s3_express",
-                "server_side_encryption",
-                "skip_signature",
-                "sse_bucket_key_enabled",
-                "sse_kms_key_id",
-                "unsigned_payload",
-                "virtual_hosted_style_request",
-                "web_identity_token_file",
-            )
-        }
-        | {
-            prefix + key
-            for prefix in ("", "aws_", "azure_", "google_")
-            for key in (
-                "allow_http",
-                "allow_invalid_certificates",
-                "connect_timeout",
-                "default_content_type",
-                "http1_only",
-                "http2_only",
-                "http2_keep_alive_interval",
-                "http2_keep_alive_timeout",
-                "http2_keep_alive_while_idle",
-                "http2_max_frame_size",
-                "pool_idle_timeout",
-                "pool_max_idle_per_host",
-                "proxy_ca_certificate",
-                "proxy_excludes",
-                "randomize_addresses",
-                "timeout",
-                "user_agent",
-            )
-        }
-    )
-    | _URL_STORAGE_OPTION_KEYS
-) - _CREDENTIAL_STORAGE_OPTION_KEYS
-_CREDENTIAL_URL_QUERY_KEYS = _CREDENTIAL_STORAGE_OPTION_KEYS | frozenset(
+_CREDENTIAL_QUERY_KEYS = frozenset(
     {
         "access_token",
-        "api_key",
-        "assertion",
-        "auth_token",
-        "authorization",
         "awsaccesskeyid",
-        "client_assertion",
-        "code",
-        "credential",
         "googleaccessid",
-        "id_token",
-        "key",
         "password",
-        "refresh_token",
-        "sas",
-        "security_token",
         "sig",
         "signature",
-        "x_amz_credential",
-        "x_amz_security_token",
-        "x_amz_signature",
-        "x_goog_credential",
-        "x_goog_security_token",
-        "x_goog_signature",
-        "x_ms_sas_token",
+        "token",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-amz-signature",
+        "x-goog-credential",
+        "x-goog-security-token",
+        "x-goog-signature",
     }
 )
+_URL_SCHEME = re.compile(r"^(?:https?:[/\\]*|[a-z][a-z0-9+.-]*://)", re.IGNORECASE)
 
 
-def _saved_storage_option_value(key: str, value: object) -> object:
-    """Keep recognized settings and strip credentials from URL values."""
-    if key not in _SAVED_STORAGE_OPTION_VALUES:
-        return None
-    if key not in _URL_STORAGE_OPTION_KEYS or value is None:
-        return value
+def _has_url_credentials(value: object, *, endpoint: bool = False) -> bool:
+    """Check only for password-bearing userinfo and known credential query keys."""
     if not isinstance(value, str):
-        return None
+        return False
 
-    has_scheme = bool(
-        re.match(
-            r"^(?:[a-z][a-z0-9+.-]*://|https?:|socks[45][ah]?:)", value, re.IGNORECASE
-        )
+    address, _, query = value.lstrip().partition("#")[0].partition("?")
+    scheme = _URL_SCHEME.match(address)
+    if scheme is None and not endpoint:
+        return False  # A local storage path can contain literal URL punctuation.
+
+    if scheme is not None:
+        address = address[scheme.end() :]
+    elif address.startswith("//"):
+        address = address[2:]
+    authority = address.partition("/")[0].partition("\\")[0]
+    userinfo, at, _ = authority.rpartition("@")
+    return bool(at and ":" in userinfo) or any(
+        unquote_plus(field.partition("=")[0]).lower() in _CREDENTIAL_QUERY_KEYS
+        for field in query.split("&")
     )
-    has_authority = value.startswith("//")
-    proxy_without_scheme = (
-        key in _PROXY_URL_OPTION_KEYS and not has_scheme and not has_authority
-    )
-    expects_host = has_scheme or has_authority or key not in _RELATIVE_URL_OPTION_KEYS
-    try:
-        url = urlsplit(f"//{value}" if proxy_without_scheme else value)
-        # Accessing the port validates its syntax and range.
-        _ = url.port
-        if re.search(r"[\x00-\x20\x7f\\]", value) or (
-            expects_host and url.scheme != "file" and not url.hostname
-        ):
-            return None
-    except ValueError:
-        return None
-    # Preserve the original escaping and order of public query parameters.
-    query = "&".join(
-        field
-        for field in url.query.split("&")
-        if unquote_plus(field.partition("=")[0]).lower().replace("-", "_")
-        not in _CREDENTIAL_URL_QUERY_KEYS
-    )
-    host = url.netloc.rsplit("@", 1)[-1]
-    if host == url.netloc and query == url.query and not url.fragment:
-        return value
-    saved = urlunsplit((url.scheme, host, url.path, query, ""))
-    return saved.removeprefix("//") if proxy_without_scheme else saved
 
 
 class DeltaTableDatabase:
@@ -2139,9 +1987,6 @@ class DeltaTableDatabase:
     ):
         self._root_uri, self._storage_options = parse_base_path(
             base_path, storage_options
-        )
-        self._redacted_storage_option_names: frozenset[str] = (
-            _root._redacted_storage_option_names if _root is not None else frozenset()
         )
         self._is_cloud: bool = is_cloud_uri(self._root_uri)
         self._path_prefix = _path_prefix
@@ -3875,33 +3720,37 @@ class DeltaTableDatabase:
             "max_hierarchy_depth": self.max_hierarchy_depth,
             "allow_schema_evolution": self.allow_schema_evolution,
         }
-        if self._storage_options or self._redacted_storage_option_names:
-            options = (
-                dict.fromkeys(self._redacted_storage_option_names)
-                | self._storage_options
-            )
-            config["storage_options"] = dict(sorted(options.items()))
+        if self._storage_options:
+            config["storage_options"] = self._storage_options
         return self.config_for_resave(config)
 
     @classmethod
     def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
-        """Apply the storage-option policy to a config, even if it failed to rebuild."""
-        if "storage_options" not in config:
-            return config
-        options: object = config["storage_options"]
+        """Apply the same save policy to live and retained Delta configurations."""
+        root_uri: object = config.get("root_uri", config.get("base_path"))
+        if _has_url_credentials(root_uri):
+            raise ValueError(
+                "Cannot save Delta root_uri with embedded credentials. "
+                "Supply credentials through the environment or dedicated storage options."
+            )
+
+        options: object = config.get("storage_options")
         if isinstance(options, dict):
-            options = cast("dict[str, object]", options)
-            for name, value in options.items():
+            saved: dict[str, object] = {}
+            for name, value in cast("dict[str, object]", options).items():
                 key = name.lower()
-                saved = _saved_storage_option_value(key, value)
-                if saved is not value:
-                    if saved is None and key in _URL_STORAGE_OPTION_KEYS:
-                        logger.warning(
-                            "Omitted malformed Delta storage option URL for %s", name
-                        )
-                    options[name] = saved
-        else:
-            config["storage_options"] = None
+                if key in _CREDENTIAL_STORAGE_OPTION_KEYS:
+                    continue
+                if key in _URL_STORAGE_OPTION_KEYS and _has_url_credentials(
+                    value, endpoint=True
+                ):
+                    raise ValueError(
+                        f"Cannot save Delta storage option {name!r} with embedded "
+                        "credentials. Supply credentials through the environment or "
+                        "dedicated storage options."
+                    )
+                saved[name] = value
+            config = {**config, "storage_options": saved}
         return config
 
     @classmethod
@@ -3924,7 +3773,7 @@ class DeltaTableDatabase:
             root_uri = config["base_path"]
             _path_prefix = ()
         options: dict[str, str | None] = config.get("storage_options") or {}
-        database = cls(
+        return cls(
             base_path=root_uri,
             storage_options={
                 name: value for name, value in options.items() if value is not None
@@ -3935,10 +3784,6 @@ class DeltaTableDatabase:
             allow_schema_evolution=config.get("allow_schema_evolution", True),
             _path_prefix=_path_prefix,
         )
-        database._redacted_storage_option_names = frozenset(
-            name for name, value in options.items() if value is None
-        )
-        return database
 
     @property
     def keeps_field_metadata(self) -> bool:

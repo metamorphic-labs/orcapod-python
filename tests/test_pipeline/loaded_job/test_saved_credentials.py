@@ -25,10 +25,8 @@ from orcapod.databases import (
     DeltaTableDatabase,
     PostgreSQLConnector,
 )
-from orcapod.databases import postgresql_connector
 from orcapod.databases.delta_lake_databases import (
-    _SAVED_STORAGE_OPTION_VALUES,
-    _URL_STORAGE_OPTION_KEYS,
+    _CREDENTIAL_STORAGE_OPTION_KEYS,
 )
 from orcapod.databases.storage_utils import parse_base_path
 from orcapod.errors import InconsistentSourceError
@@ -57,7 +55,6 @@ PRIVATE_OPTIONS = {
     "AWS_SESSION_TOKEN": "synthetic-session-token",
     "AZURE_STORAGE_SAS_KEY": "synthetic-sas",
     "GOOGLE_SERVICE_ACCOUNT_KEY": "synthetic-service-account",
-    "unknown": "synthetic-unknown",
 }
 
 
@@ -130,27 +127,25 @@ def test_delta_job_and_cached_source(
             UPath("s3://test-bucket/data", **cast("dict[str, Any]", upath_options))
         )
         public = {"AWS_ENDPOINT_URL": PUBLIC_OPTIONS["AWS_ENDPOINT_URL"]}
-        private = {key: None for key in list(PRIVATE_OPTIONS)[:3]}
     else:
         options = PUBLIC_OPTIONS | PRIVATE_OPTIONS
         if reverse:
             options = dict(reversed(options.items()))
         database = DeltaTableDatabase(tmp_path / "delta", storage_options=options)
         public = PUBLIC_OPTIONS
-        private = dict.fromkeys(PRIVATE_OPTIONS)
 
     path = tmp_path / "job.json"
     bindings = _save(path, _arrow_source(), database)
-    assert bindings["database"]["storage_options"] == public | private
+    assert bindings["database"]["storage_options"] == public
 
     loaded_database = PipelineJob.load(path).database
     assert isinstance(loaded_database, DeltaTableDatabase)
-    assert loaded_database.to_config()["storage_options"] == public | private
+    assert loaded_database.to_config()["storage_options"] == public
     assert PipelineJob.load(path, database=database).database is database
 
     bindings = _save(path, CachedSource(_arrow_source(), cache_database=database))
     (cached,) = bindings["sources"].values()
-    assert cached["cache_database"]["storage_options"] == public | private
+    assert cached["cache_database"]["storage_options"] == public
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -243,7 +238,7 @@ def test_delta_cloud_options_reach_backend_after_round_trip(
     reverse: bool,
 ) -> None:
     path = tmp_path / "job.json"
-    private = dict.fromkeys((*private_keys, "unknown_option"), SECRET)
+    private = dict.fromkeys(private_keys, SECRET)
     options = public | private
     if reverse:
         options = dict(reversed(options.items()))
@@ -259,9 +254,7 @@ def test_delta_cloud_options_reach_backend_after_round_trip(
         open_table.assert_called_once_with(f"{uri}/table", storage_options=public)
     raw = path.read_text()
     assert SECRET not in raw
-    assert json.loads(raw)["bindings"]["database"]["storage_options"] == (
-        public | dict.fromkeys(private)
-    )
+    assert json.loads(raw)["bindings"]["database"]["storage_options"] == public
 
 
 def test_delta_azure_round_trip_uses_environment_access_key(
@@ -293,25 +286,30 @@ def test_delta_azure_round_trip_uses_environment_access_key(
         open_delta.assert_called_once()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     "uri", ["s3://fixtures/data", "az://fixtures/data", "gs://fixtures/data"]
 )
-@pytest.mark.parametrize(
-    "key", sorted(_SAVED_STORAGE_OPTION_VALUES - _URL_STORAGE_OPTION_KEYS)
-)
-def test_delta_non_url_options_preserve_text(
-    tmp_path: Path, uri: str, key: str
+def test_delta_omits_every_listed_credential_option(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, uri: str, reverse: bool
 ) -> None:
-    value = "fixture-loader/1.0 (+https://example.test/project?sig=example; ops@example.test)"
-    public = {key: value}
+    private = {
+        key.upper(): f"{SECRET}-{index}"
+        for index, key in enumerate(sorted(_CREDENTIAL_STORAGE_OPTION_KEYS))
+    }
+    public = {
+        "unknown_option": "  literal value  ",
+        "user_agent": "fixture-loader/1.0 (+https://example.test/project?sig=example)",
+        "region": "",
+    }
+    options = public | private
+    if reverse:
+        options = dict(reversed(options.items()))
     path = tmp_path / "job.json"
-    bindings = _save(
-        path, _arrow_source(), DeltaTableDatabase(uri, public | PRIVATE_OPTIONS)
-    )
-    assert bindings["database"]["storage_options"] == public | dict.fromkeys(
-        PRIVATE_OPTIONS
-    )
-    assert SECRET not in path.read_text()
+    saved = _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
+    assert saved["database"]["storage_options"] == public
+    output = path.read_text() + caplog.text
+    assert all(secret not in output for secret in private.values())
     loaded = PipelineJob.load(path).database
     assert isinstance(loaded, DeltaTableDatabase)
     with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:
@@ -320,55 +318,84 @@ def test_delta_non_url_options_preserve_text(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_delta_saved_urls_strip_credentials_and_keep_routing(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, reverse: bool
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        " http://localhost/explicit ",
+        "http:/localhost/explicit",
+        "https://[broken",
+        "https://example.test:8443/account?route=a%20b#fragment",
+        "proxy.example.test:3128",
+    ],
+)
+def test_delta_azure_endpoint_passes_through_verbatim(
+    tmp_path: Path, endpoint: str, reverse: bool
 ) -> None:
     uri = "az://fixtures/data"
     public = {
         "azure_storage_account_name": "fixtureaccount",
-        "azure_storage_endpoint": "https://storage.example.test:8443/account?route=a%20b",
-        "azure_identity_endpoint": "https://identity.example.test/tenant",
-        "azure_proxy_url": "proxy.example.test:3128",
-    }
-    options = public | {
-        "azure_storage_endpoint": (
-            f"https://fixture-user:{SECRET}@storage.example.test:8443/account"
-            "?route=a%20b&%53IG=synthetic-sas-signature"
-        ),
-        "azure_identity_endpoint": (
-            "https://identity.example.test/tenant?X-Amz-Signature=synthetic-signature"
-            "&X-Goog-Credential=synthetic-credential&ACCESS_TOKEN=synthetic-token"
-        ),
-        "azure_proxy_url": f"fixture-proxy-user:{SECRET}@proxy.example.test:3128",
-        "azure_authority_host": f"https://[broken-{SECRET}",
+        "azure_storage_endpoint": endpoint,
+        "azure_allow_http": "true",
     }
     if reverse:
-        options = dict(reversed(options.items()))
+        public = dict(reversed(public.items()))
     path = tmp_path / "job.json"
-    bindings = _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
-    raw = path.read_text()
-    for credential in (
-        "fixture-user",
-        "fixture-proxy-user",
-        "synthetic-sas-signature",
-        "synthetic-signature",
-        "synthetic-credential",
-        "synthetic-token",
-    ):
-        assert credential not in raw
-    assert bindings["database"]["storage_options"] == public | {
-        "azure_authority_host": None,
-    }
-    assert (
-        "Omitted malformed Delta storage option URL for azure_authority_host"
-        in caplog.text
-    )
-    assert SECRET not in caplog.text
+    saved = _save(path, _arrow_source(), DeltaTableDatabase(uri, public))
+    assert saved["database"]["storage_options"] == public
     loaded = PipelineJob.load(path).database
     assert isinstance(loaded, DeltaTableDatabase)
     with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:
         assert not loaded.table_exists(("table",))
         open_table.assert_called_once_with(f"{uri}/table", storage_options=public)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("root_uri", f"abfs://fixtures:{SECRET}@fixture.dfs.core.windows.net/data"),
+        ("root_uri", f"az://fixtures/data?sig={SECRET}"),
+        ("azure_storage_endpoint", f"https://fixture:{SECRET}@example.test"),
+        ("azure_storage_endpoint", f" http:/fixture:{SECRET}@example.test"),
+        ("azure_storage_endpoint", f"http:fixture:{SECRET}@example.test"),
+        ("azure_storage_endpoint", f"https://example.test?%53IG={SECRET}"),
+        ("AWS_ENDPOINT_URL", f"https://example.test?X-Amz-Signature={SECRET}"),
+        ("aws_endpoint_url_sts", f"https://example.test?X-Amz-Credential={SECRET}"),
+        ("google_base_url", f"https://example.test?X-Goog-Signature={SECRET}"),
+        ("azure_proxy_url", f"fixture:{SECRET}@proxy.example.test:3128"),
+        ("aws_container_credentials_relative_uri", f"/metadata?token={SECRET}"),
+    ],
+)
+def test_delta_refuses_urls_with_credentials(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    value: str,
+    reverse: bool,
+) -> None:
+    options = PUBLIC_OPTIONS | PRIVATE_OPTIONS
+    uri = "az://fixtures/data"
+    if name == "root_uri":
+        uri = value
+    else:
+        options[name] = value
+    if reverse:
+        options = dict(reversed(options.items()))
+    path = tmp_path / "job.json"
+    with pytest.raises(ValueError, match=name) as failure:
+        _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
+    assert not path.exists()
+    assert SECRET not in str(failure.value) + caplog.text
+
+
+def test_delta_preserves_abfs_container_and_public_query(tmp_path: Path) -> None:
+    uri = "abfs://fixtures@fixture.dfs.core.windows.net/data?route=a%20b"
+    path = tmp_path / "job.json"
+    saved = _save(path, _arrow_source(), DeltaTableDatabase(uri))
+    assert saved["database"]["root_uri"] == uri
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    assert loaded.to_config()["root_uri"] == uri
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -403,7 +430,7 @@ def test_delta_aws_role_settings_reach_backend_after_round_trip(
         options = dict(reversed(options.items()))
     path = tmp_path / "job.json"
     bindings = _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
-    assert bindings["database"]["storage_options"] == public | dict.fromkeys(private)
+    assert bindings["database"]["storage_options"] == public
     loaded = PipelineJob.load(path).database
     assert isinstance(loaded, DeltaTableDatabase)
     with patch("deltalake.DeltaTable", side_effect=TableNotFoundError) as open_table:
@@ -413,7 +440,7 @@ def test_delta_aws_role_settings_reach_backend_after_round_trip(
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("public", [{}, PUBLIC_OPTIONS])
-def test_delta_resave_keeps_redacted_option_names(
+def test_delta_resave_keeps_credential_options_omitted(
     tmp_path: Path, reverse: bool, public: dict[str, str]
 ) -> None:
     uri = "s3://fixtures/data"
@@ -431,14 +458,14 @@ def test_delta_resave_keeps_redacted_option_names(
         )
     loaded.save(path)
     resaved = json.loads(path.read_text())["bindings"]["database"]
-    assert json.dumps(resaved["storage_options"]) == json.dumps(
-        initial["database"]["storage_options"]
+    assert (
+        resaved.get("storage_options", {})
+        == initial["database"].get("storage_options", {})
+        == public
     )
 
     scoped = _save(path, _arrow_source(), loaded.database.at("scope", "nested"))
-    assert scoped["database"]["storage_options"] == public | dict.fromkeys(
-        PRIVATE_OPTIONS
-    )
+    assert scoped["database"].get("storage_options", {}) == public
 
 
 @pytest.mark.usefixtures("postgres")
@@ -513,7 +540,7 @@ def test_legacy_delta_options_load_and_are_scrubbed_on_resave(
         assert secret not in raw
     expected = {
         **data["bindings"][slot],
-        "storage_options": PUBLIC_OPTIONS | dict.fromkeys(PRIVATE_OPTIONS),
+        "storage_options": PUBLIC_OPTIONS,
     }
     assert json.dumps(json.loads(raw)["bindings"][slot]) == json.dumps(expected)
 
@@ -541,7 +568,7 @@ def test_cached_source_fallback_scrubs_a_legacy_dsn(
 
 
 @pytest.mark.parametrize("binding", ["postgresql", "delta", "nested"])
-def test_resaving_clean_retained_blocks_preserves_saved_bytes(
+def test_resaving_clean_retained_blocks_preserves_settings(
     tmp_path: Path, postgres: MagicMock, binding: str
 ) -> None:
     path = tmp_path / "original.json"
@@ -582,50 +609,32 @@ def test_resaving_clean_retained_blocks_preserves_saved_bytes(
     target = tmp_path / "resaved.json"
     loaded.save(target)
     field = "database" if binding == "delta" else "sources"
-    assert json.dumps(json.loads(target.read_text())["bindings"][field], indent=2) == (
-        json.dumps(bindings[field], indent=2)
-    )
+    saved = json.loads(target.read_text())["bindings"]
+    if binding == "postgresql":
+        (config,) = saved["sources"].values()
+        assert conninfo_to_dict(config["dsn"]) == conninfo_to_dict(CLEAN_DSN)
+        source_config["dsn"] = config["dsn"]
+    elif binding == "nested":
+        (config,) = saved["sources"].values()
+        dsn = config["inner_source"]["origin"]["dsn"]
+        assert conninfo_to_dict(dsn) == conninfo_to_dict(CLEAN_DSN)
+        source_config["inner_source"]["origin"]["dsn"] = dsn
+    assert json.dumps(saved[field], indent=2) == json.dumps(bindings[field], indent=2)
 
 
-@pytest.mark.parametrize(
-    ("legacy_dsn", "saved_dsn"),
-    [
-        pytest.param(CLEAN_DSN, CLEAN_DSN, id="clean-uri"),
-        pytest.param(
-            "  host = localhost  application_name='password=public label' user=user",
-            "  host = localhost  application_name='password=public label' user=user",
-            id="clean-conninfo",
-        ),
-        pytest.param(
-            "postgres://u%3As:secret%2Fword@localhost:5432/mydb?"
-            "application_name=app%20name&%70assword=query-secret&"
-            "%73slpassword=ssl-secret&connect_timeout=3",
-            "postgres://u%3As@localhost:5432/mydb?"
-            "application_name=app%20name&connect_timeout=3",
-            id="credential-uri",
-        ),
-        pytest.param(
-            "host=localhost password = 'secret\\' word' "
-            "application_name='password=public label' sslpassword=ssl\\ secret "
-            "user=user password=''oauth_client_secret='oauth marker'",
-            "host=localhost  application_name='password=public label'  user=user ",
-            id="credential-conninfo",
-        ),
-    ],
-)
-def test_resaving_without_postgresql_extra_keeps_rebuildable_dsn(
+@pytest.mark.parametrize("dsn", [CLEAN_DSN, _dsn()])
+def test_resaving_without_postgresql_extra_refuses(
     tmp_path: Path,
     postgres: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
-    legacy_dsn: str,
-    saved_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+    dsn: str,
 ) -> None:
     path = tmp_path / "original.json"
-    source = PostgreSQLTableSource(CLEAN_DSN, "records", tag_only_columns=True)
-    _ = _save(path, source)
+    _ = _save(path, PostgreSQLTableSource(CLEAN_DSN, "records", tag_only_columns=True))
     data = json.loads(path.read_text())
     (slot,) = data["bindings"]["sources"]
-    data["bindings"]["sources"][slot]["dsn"] = legacy_dsn
+    data["bindings"]["sources"][slot]["dsn"] = dsn
     _ = path.write_text(json.dumps(data))
     original_import = builtins.__import__
 
@@ -640,89 +649,72 @@ def test_resaving_without_postgresql_extra_keeps_rebuildable_dsn(
             raise ModuleNotFoundError(name=name)
         return original_import(name, globals, locals, fromlist, level)
 
+    monkeypatch.setattr(builtins, "__import__", without_psycopg)
+    loaded = PipelineJob.load(path)
+    assert loaded.unbound_sources == [slot]
     target = tmp_path / "resaved.json"
-    with monkeypatch.context() as scoped:
-        scoped.setattr(builtins, "__import__", without_psycopg)
-        loaded = PipelineJob.load(path)
-        assert loaded.unbound_sources == [slot]
+    with pytest.raises(ValueError, match="dsn.*psycopg") as failure:
         loaded.save(target)
-
-    actual = json.loads(target.read_text())["bindings"]["sources"][slot]["dsn"]
-    assert actual == saved_dsn
-    restored = PipelineJob.load(target)
-    assert list(restored.sources) == [slot]
-    postgres.assert_called_with(saved_dsn, autocommit=False)
+    assert not target.exists()
+    assert PASSWORD not in str(failure.value) + caplog.text
 
 
 @pytest.mark.parametrize(
-    ("dsn", "saved_dsn"),
-    [
-        pytest.param(
-            "  host = localhost sslmode=require sslnegotiation=direct  ",
-            "  host = localhost sslmode=require sslnegotiation=direct  ",
-            id="clean-conninfo",
-        ),
-        pytest.param(
-            "postgresql://u%3As@localhost/mydb?sslmode=require&sslnegotiation=direct",
-            "postgresql://u%3As@localhost/mydb?sslmode=require&sslnegotiation=direct",
-            id="clean-uri",
-        ),
-        pytest.param(
-            "host=localhost password='secret\\' word' sslmode=require sslnegotiation=direct",
-            "host=localhost  sslmode=require sslnegotiation=direct",
-            id="credential-conninfo",
-        ),
-        pytest.param(
-            "postgresql://u%3As:secret%2Fword@localhost/mydb?"
-            "sslmode=require&%70assword=query-secret&sslnegotiation=direct",
-            "postgresql://u%3As@localhost/mydb?sslmode=require&sslnegotiation=direct",
-            id="credential-uri",
-        ),
-    ],
+    "dsn", ["host=localhost password='broken " + PASSWORD, _dsn() + "&unknown=1"]
 )
-def test_resaving_with_older_libpq_keeps_rebuildable_dsn(
-    tmp_path: Path,
-    postgres: MagicMock,
-    monkeypatch: pytest.MonkeyPatch,
-    dsn: str,
-    saved_dsn: str,
+def test_resaving_invalid_postgresql_dsn_refuses(
+    tmp_path: Path, postgres: MagicMock, caplog: pytest.LogCaptureFixture, dsn: str
 ) -> None:
-    original_parse = postgresql_connector._parse_dsn
-
-    def modern_parse(conninfo: str) -> list[psycopg.pq.ConninfoOption]:
-        # Allow the newer option even on test installations with older libpq.
-        compatible = conninfo.replace("&sslnegotiation=direct", "").replace(
-            " sslnegotiation=direct", ""
-        )
-        return original_parse(compatible)
-
-    def older_parse(conninfo: str) -> list[psycopg.pq.ConninfoOption]:
-        if "sslnegotiation=direct" in conninfo:
-            raise psycopg.ProgrammingError("Invalid PostgreSQL connection string.")
-        return original_parse(conninfo)
-
-    monkeypatch.setattr(postgresql_connector, "_parse_dsn", modern_parse)
     path = tmp_path / "original.json"
-    source = PostgreSQLTableSource(CLEAN_DSN, "records", tag_only_columns=True)
-    _ = _save(path, source)
+    _ = _save(path, PostgreSQLTableSource(CLEAN_DSN, "records", tag_only_columns=True))
     data = json.loads(path.read_text())
     (slot,) = data["bindings"]["sources"]
     data["bindings"]["sources"][slot]["dsn"] = dsn
     _ = path.write_text(json.dumps(data))
-
+    loaded = PipelineJob.load(path)
+    assert loaded.unbound_sources == [slot]
     target = tmp_path / "resaved.json"
-    with monkeypatch.context() as scoped:
-        scoped.setattr(postgresql_connector, "_parse_dsn", older_parse)
-        loaded = PipelineJob.load(path)
-        assert loaded.unbound_sources == [slot]
+    with pytest.raises(ValueError, match="dsn") as failure:
         loaded.save(target)
+    assert not target.exists()
+    assert failure.value.__context__ is None
+    assert PASSWORD not in str(failure.value) + caplog.text
 
-    assert (
-        json.loads(target.read_text())["bindings"]["sources"][slot]["dsn"] == saved_dsn
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_postgresql_job_save_uses_psycopg_conninfo(
+    tmp_path: Path, postgres: MagicMock, caplog: pytest.LogCaptureFixture, reverse: bool
+) -> None:
+    options = [
+        "host=localhost",
+        f"password='{PASSWORD}'",
+        "application_name='public label'",
+        f"sslpassword={SSL_PASSWORD}",
+        "dbname=mydb",
+    ]
+    oauth_secret = "synthetic-oauth-secret"
+    if psycopg.pq.version() >= 180000:
+        options.append(f"oauth_client_secret={oauth_secret}")
+    if reverse:
+        options.reverse()
+    dsn = " ".join(options)
+    source = PostgreSQLTableSource(dsn, "records", tag_only_columns=True)
+    path = tmp_path / "job.json"
+    with patch("psycopg.conninfo.conninfo_to_dict", wraps=conninfo_to_dict) as parse:
+        bindings = _save(path, source)
+        parse.assert_any_call(dsn)
+    (saved,) = bindings["sources"].values()
+    assert conninfo_to_dict(saved["dsn"]) == {
+        "host": "localhost",
+        "application_name": "public label",
+        "dbname": "mydb",
+    }
+    assert PipelineJob.load(path).sources
+    postgres.assert_called_with(saved["dsn"], autocommit=False)
+    output = path.read_text() + caplog.text
+    assert all(
+        secret not in output for secret in (PASSWORD, SSL_PASSWORD, oauth_secret)
     )
-    restored = PipelineJob.load(target)
-    assert list(restored.sources) == [slot]
-    postgres.assert_called_with(saved_dsn, autocommit=False)
 
 
 @pytest.mark.parametrize("wrapper", ["table", "generic", "derived", "cached", "delta"])

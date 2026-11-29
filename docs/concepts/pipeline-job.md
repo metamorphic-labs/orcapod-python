@@ -546,21 +546,21 @@ the **Nodes** table below the picture for each node's columns and status.
 ## Saving and loading
 
 `job.save(path)` writes the graph, database locations and source settings to a JSON file.
-The file holds no credentials for Orcapod's built-in storage and sources. Delta database
-configs keep option names and supported non-credential settings for S3, Azure, and GCS,
-including account names, regions, endpoints, HTTP client options, and AWS role settings
-such as the role ARN, session name, and web identity token file path. URL-valued options,
-such as endpoints and proxies, omit user info and credential query parameters, including
-SAS signatures. Other supported option values are saved verbatim.
-Omitted option values are written as JSON `null` and stay that way when a loaded job
-is saved again. PostgreSQL configs keep connection settings such as the host and
-password-file path and omit passwords. A user-written
+Delta omits its known credential options and saves all other option values verbatim.
+Keep credentials in the backend's dedicated credential options or environment. Saving
+refuses a Delta storage root, endpoint or proxy URL with an embedded password or a
+known credential query parameter, such as a SAS signature. To save the job, remove the
+embedded credential from the URL and supply it separately.
+
+PostgreSQL uses psycopg to parse the connection string, omit secret parameters and
+serialize the remaining settings, including any password-file path. Saving requires
+psycopg with a libpq version that understands the connection string. A user-written
 `PollingSource` implementer is responsible for keeping credentials out of its
 `to_config()` return value.
 
 `PipelineJob.load(path)` reads the job back, for example in a later Python session.
-Storage backends that rebuild from the file can obtain credentials from the environment
-or their usual credential providers, such as a PostgreSQL password file. Supply a
+Supply omitted credentials again through the backend's environment or its usual
+credential provider, such as a PostgreSQL password file. Supply a
 database explicitly with `PipelineJob.load(path, database=...)` or
 `PipelineJob.load(path, result_database=...)` when it needs explicit credentials or has
 moved. For a connector database (SQLite, PostgreSQL, SpiralDB), always pass the database
