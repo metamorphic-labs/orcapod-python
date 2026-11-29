@@ -6,7 +6,7 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from sqlite3 import IntegrityError
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pyarrow as pa
 import pytest
@@ -415,9 +415,44 @@ def test_delta_writer_skips_persisted_lossy_root_timestamp_extension_id(
         )
         stored = DeltaTableDatabase(tmp_path).get_all_records(PATH)
         assert stored is not None
-        assert sorted(stored["v"].to_pylist()) == ["distinct", "first"]
+        assert stored.num_rows == 2
+        assert set(stored["v"].to_pylist()) == {"distinct", "first"}
     finally:
         pa.unregister_extension_type(extension.extension_name)
+
+
+@pytest.mark.parametrize(("unit", "microseconds"), [("s", 1_000_000), ("ms", 1_000)])
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+def test_delta_compares_nested_timestamps_across_storage_units(
+    tmp_path: Path,
+    unit: Literal["s", "ms"],
+    microseconds: int,
+    reopen: bool,
+    skip_duplicates: bool,
+) -> None:
+    """A distinct ID may have the same raw ticks as a stored ID in another unit."""
+    id_type = pa.struct([("ts", pa.timestamp(unit, "UTC"))])
+
+    def row(tick: int, label: str) -> pa.Table:
+        """Build one row with the timestamp expressed in the input unit."""
+        return pa.table({"id": pa.array([{"ts": tick}], type=id_type), "v": [label]})
+
+    writer = DeltaTableDatabase(tmp_path)
+    writer.add_records(PATH, row(1, "first"), flush=True)
+    db = DeltaTableDatabase(tmp_path) if reopen else writer
+    if skip_duplicates:
+        db.add_records(PATH, row(1, "repeat"), skip_duplicates=True, flush=True)
+    else:
+        with pytest.raises(ValueError, match="already exist.*stored"):
+            db.add_records(PATH, row(1, "repeat"))
+    db.add_records(
+        PATH, row(microseconds, "distinct"), skip_duplicates=skip_duplicates, flush=True
+    )
+    stored = DeltaTableDatabase(tmp_path).get_all_records(PATH)
+    assert stored is not None
+    assert stored.num_rows == 2
+    assert set(stored["v"].to_pylist()) == {"distinct", "first"}
 
 
 @pytest.mark.parametrize("skip_duplicates", [False, True])

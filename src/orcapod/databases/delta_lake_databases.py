@@ -1884,13 +1884,25 @@ def _composite_id_value(scalar: pa.Scalar[Any] | None) -> object:
         return [_composite_id_value(item) for item in values]
     if isinstance(scalar, pa.Date32Scalar):
         return scalar.cast(pa.int32()).as_py()
+    if isinstance(scalar, pa.TimestampScalar):
+        # Delta rescales native timestamps to microseconds. Use nanosecond
+        # ticks on both sides of the lookup, preserving sub-microsecond values
+        # and matching the integer layout of a plain timestamp[ns] leaf.
+        tick = scalar.value
+        assert tick is not None
+        nanoseconds_per_tick = {
+            "s": 1_000_000_000,
+            "ms": 1_000_000,
+            "us": 1_000,
+            "ns": 1,
+        }
+        return tick * nanoseconds_per_tick[scalar.type.unit]
     if isinstance(
         scalar,
         (
             pa.Date64Scalar,
             pa.Time32Scalar,
             pa.Time64Scalar,
-            pa.TimestampScalar,
             pa.DurationScalar,
         ),
     ):
