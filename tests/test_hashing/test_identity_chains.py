@@ -1495,6 +1495,21 @@ def test_capture_refuses_joins_told_apart_only_by_multiplicity(
     assert len(graph.nodes[first_label].upstreams) == len(first_inputs)
 
 
+def test_capture_keys_follow_a_rewired_join() -> None:
+    """A key memo must pick up a changed repeat count through a held stream."""
+    from orcapod.core.nodes.operator_node import OperatorNode
+
+    a, b = _data_tags("a"), _data_tags("b")
+    stream = OperatorNode(Join(), (a, b), label="external")
+    graph = Pipeline("rewired")
+    with graph:
+        _ = stream.select_tag_columns(["region", "item"], label="original")
+        stream.upstreams = (a, b, b)
+        with pytest.raises(ValueError, match=r"aliased.*original.*how many times"):
+            _ = stream.select_tag_columns(["region", "item"], label="aliased")
+    assert "aliased" not in graph.nodes
+
+
 @pytest.mark.parametrize("execution", ["sync", "async"])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_nested_repeated_join_records_and_runs_its_operands(

@@ -133,10 +133,15 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
 
     _content_hash_generation: ClassVar[object] = object()
 
-    @classmethod
-    def content_hash_generation(cls) -> object:
-        """Return the generation of explicitly invalidated legacy identities."""
+    @staticmethod
+    def content_hash_generation() -> object:
+        """Return the generation of state used in capture identities."""
         return ContentIdentifiableBase._content_hash_generation
+
+    @staticmethod
+    def _invalidate_capture_keys() -> None:
+        """Invalidate recorded-stream key memos after a lineage or hash change."""
+        ContentIdentifiableBase._content_hash_generation = object()
 
     def __init__(
         self,
@@ -244,7 +249,7 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         accessing ``_content_hash_cache`` directly.
         """
         self._content_hash_cache.clear()
-        ContentIdentifiableBase._content_hash_generation = object()
+        self._invalidate_capture_keys()
         self._cached_int_hash = None
 
 

@@ -570,6 +570,7 @@ class FunctionNodeBase(StreamBase):
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
         self._input_stream = value[0]
+        self._invalidate_capture_keys()
         self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 

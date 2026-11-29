@@ -164,21 +164,24 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
 
         # Walk uncached streams bottom-up. The memo is keyed by object identity:
         # distinct streams can share a legacy digest but have different repeats.
-        pending = [(stream, False) for stream in reversed(self.input_streams)]
+        pending: list[
+            tuple[StreamProtocol, tuple[PodProtocol, tuple[StreamProtocol, ...]] | None]
+        ] = [(stream, None) for stream in reversed(self.input_streams)]
         while pending:
-            stream, ready = pending.pop()
+            stream, expanded = pending.pop()
             stream_id = id(stream)
             if stream_id in streams:
                 continue
-            pod = stream.producer
-            inputs = stream.upstreams if pod is not None else ()
-            if inputs and not ready:
-                pending.append((stream, True))
-                pending.extend((upstream, False) for upstream in reversed(inputs))
-                continue
+            if expanded is None:
+                pod = stream.producer
+                if pod is not None and (inputs := stream.upstreams):
+                    pending.append((stream, (pod, inputs)))
+                    pending.extend((upstream, None) for upstream in reversed(inputs))
+                    continue
             legacy = stream.content_hash()
             key = legacy
-            if pod is not None and inputs:
+            if expanded is not None:
+                pod, inputs = expanded
                 hasher = (
                     stream.data_context.semantic_hasher
                     if isinstance(stream, ContentIdentifiableBase)

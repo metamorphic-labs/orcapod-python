@@ -421,6 +421,7 @@ class OperatorNodeBase(StreamBase):
 
         refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
         self._input_streams = value
+        self._invalidate_capture_keys()
         self._invalidate_identity_chains(names=True)
         self._forget_output_schema()
 
