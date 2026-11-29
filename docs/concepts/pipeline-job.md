@@ -551,6 +551,9 @@ Keep credentials in the backend's dedicated credential options or environment. S
 refuses a Delta storage root, endpoint or proxy URL with an embedded password or a
 known credential query parameter, such as a SAS signature. To save the job, remove the
 embedded credential from the URL and supply it separately.
+A Delta storage root is checked for embedded credentials only if it parses as a URL
+with a scheme other than `file` and a network location, and local paths including
+relative paths, Windows drive paths and `file:` URLs are saved verbatim.
 
 PostgreSQL uses psycopg to parse the connection string, omit secret parameters and
 serialize the remaining settings, including any password-file path. Saving requires

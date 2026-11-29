@@ -397,6 +397,50 @@ def test_delta_refuses_urls_with_credentials(
     assert SECRET not in str(failure.value) + caplog.text
 
 
+@pytest.mark.parametrize(
+    "name", ["cache?sig=weekly", "cache?token=demo", "logs@host:1"]
+)
+def test_delta_preserves_local_directory_and_reads_saved_table(
+    tmp_path: Path, name: str
+) -> None:
+    root = tmp_path / name
+    database = DeltaTableDatabase(root)
+    payload = pa.table({"x": [1], "y": [2]})
+    database.add_record(("table",), b"id", payload, flush=True)
+
+    path = tmp_path / "job.json"
+    saved = _save(path, _arrow_source(), database)
+    assert saved["database"]["root_uri"] == str(root)
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    assert loaded.to_config()["root_uri"] == str(root)
+    record = loaded.get_record_by_id(("table",), b"id")
+    assert record is not None
+    assert record.select(payload.column_names) == payload
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        "relative/logs@host:1?sig=weekly",
+        "file:///dir/x?sig=1",
+        "file://localhost/dir/x?sig=1",
+        r"C:\dir\x?sig=1",
+        "C://dir/x?sig=1",
+    ],
+)
+def test_delta_preserves_local_root_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "job.json"
+    saved = _save(path, _arrow_source(), DeltaTableDatabase(root))
+    assert saved["database"]["root_uri"] == root
+    loaded = PipelineJob.load(path).database
+    assert isinstance(loaded, DeltaTableDatabase)
+    assert loaded.to_config()["root_uri"] == root
+
+
 def test_delta_preserves_abfs_container_and_public_query(tmp_path: Path) -> None:
     uri = "abfs://fixtures@fixture.dfs.core.windows.net/data?route=a%20b"
     path = tmp_path / "job.json"

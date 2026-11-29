@@ -1925,16 +1925,28 @@ _CREDENTIAL_QUERY_KEYS = frozenset(
 )
 
 
-def _has_url_credentials(value: object) -> bool:
-    """Detect non-empty URL credentials and refuse unparseable URLs with credential markers."""
+def _has_url_credentials(value: object, *, storage_root: bool = False) -> bool:
+    """Detect embedded credentials in Delta URL values.
+
+    Check a storage root only when ``urlsplit`` finds a scheme other than
+    ``file`` and a network location, with Windows drive paths treated as local.
+    """
     if not isinstance(value, str):
         return False
 
     try:
         parsed = urlsplit(value)
     except ValueError:
+        if storage_root:
+            return False
         decoded = unquote_plus(value).lower()
         return "@" in value or any(key in decoded for key in _CREDENTIAL_QUERY_KEYS)
+
+    # A one-letter scheme can be a Windows drive, even in a path like C://dir.
+    if storage_root and (
+        len(parsed.scheme) <= 1 or parsed.scheme == "file" or not parsed.netloc
+    ):
+        return False
 
     return bool(parsed.password) or any(
         key.lower() in _CREDENTIAL_QUERY_KEYS for key, _ in parse_qsl(parsed.query)
@@ -3721,7 +3733,7 @@ class DeltaTableDatabase:
     def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
         """Apply the same save policy to live and retained Delta configurations."""
         root_uri: object = config.get("root_uri", config.get("base_path"))
-        if _has_url_credentials(root_uri):
+        if _has_url_credentials(root_uri, storage_root=True):
             raise ValueError(
                 "Cannot save Delta root_uri with embedded credentials. "
                 "Supply credentials through the environment or dedicated storage options."
