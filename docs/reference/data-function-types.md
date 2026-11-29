@@ -17,6 +17,12 @@ A function stores each result in its result table, at
 For a job given a separate result database (`PipelineJob(..., result_database=...)`), the
 path starts at `<function>`, in that database, with no `<job>/_result`.
 
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
 A job's default result path for a pod configured with `ctx_arg` is
 
 ```text

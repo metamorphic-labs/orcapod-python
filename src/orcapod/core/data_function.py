@@ -23,6 +23,7 @@ from orcapod.contexts import DataContext
 from orcapod.contexts.stored import require_same_data_context
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_function_types import DataFunctionTypeDeclaration, StoredColumn
+from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.datagrams import Datagram, Data
 from orcapod.hashing.semantic_hashing.builtin_handlers import (
     DEFAULT_VALUE_REFUSALS,
@@ -1597,6 +1598,7 @@ class CachedDataFunction(DataFunctionWrapper):
         self._result_database = result_database
         self._record_path_prefix = record_path_prefix
         if context_parameter is not None:
+            warn_provisional_pod(CONTEXT_FUNCTION_POD)
             record_path_prefix += ("side_effect_function",)
         self._cache = ResultCache(
             result_database=result_database,

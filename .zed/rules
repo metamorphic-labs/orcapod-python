@@ -553,10 +553,12 @@ Orcapod pins the hashes it stores or embeds in names in the golden folder of the
 - `SideEffectPod` and its decorators (`@side_effect_pod`, `@sink_pod`, `@tap_pod`) are
   provisional as a whole in 0.4.0 (developer, November 28, 2026, ITL-555). The pod's
   identity, firing rule, `tdb` log layout and all hashes downstream are outside the freeze.
-  `side_effects.PROVISIONAL_PODS` maps the class to ITL-947. Building the pod or restoring
+  `core/provisional_pods.py` lists provisional pod kinds by issue. Building the pod or restoring
   its node from a saved job or blueprint uses the shared `warn_provisional_use` helper.
   Golden cases that do either declare `provisional=("SideEffectPod",)`.
-  A function pod that takes the invocation context follows the ordinary function-pod freeze.
+  A function pod configured with a context argument is also provisional in 0.4.0 (ITL-947):
+  its identity, firing rule, stored tables, and downstream hashes are outside the freeze.
+  Golden cases declare provisional=("FunctionPod with a context argument",).
 - Provisional sources are outside the freeze too (developer, November 21, 2026, ITL-1314:
   "make polling source provisional"; ITL-1331: "Let's also make DerivedSource as
   provisional?", both forms): `orcapod.sources.PROVISIONAL_SOURCES`
@@ -989,8 +991,8 @@ generation of hashing; rows of the current data context are the current entries.
   Cached source     — sdb_v2 (SOURCE_DB_SCHEMA_VERSION)
 
 The tdb layout and the SideEffectPod identity are outside the 0.4.0 freeze while the
-pod is provisional. A function pod that takes the invocation context follows the ordinary
-function-pod freeze.
+pod is provisional. The stored tables for a function pod that takes the invocation context
+are also provisional and will be designed alongside the side-effect log (ITL-947).
 
 - The layout version is the last component of a table path. Every layout marker started at v1
   for the first release, 0.4.0 (developer, November 18, 2026, ITL-1259; 0.3.0 was withdrawn).

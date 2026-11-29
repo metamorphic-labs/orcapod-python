@@ -2,7 +2,7 @@
 
 A provisional feature is one whose identity is not frozen with the current data context: a
 provisional operator (``core/operators/provisional.py``), a provisional source
-(``core/sources/provisional.py``) or a provisional pod (``side_effects.py``). Its hashes
+(``core/sources/provisional.py``) or a provisional pod (``core/provisional_pods.py``). Its hashes
 may change in a later release, so the golden values that depend on it are kept outside
 the frozen golden files.
 Each provisional feature calls ``note_provisional_use`` with its name whenever it is used,

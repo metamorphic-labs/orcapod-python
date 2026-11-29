@@ -1176,6 +1176,43 @@ def test_a_case_loading_a_sink_requires_a_provisional_declaration(
     assert provisional == {"sink.hash"}
 
 
+@pytest.mark.filterwarnings(
+    "ignore:A function pod with a context argument is provisional:orcapod.errors.ProvisionalHashWarning"
+)
+@pytest.mark.parametrize("declare", [False, True])
+def test_a_case_using_a_context_function_requires_a_provisional_declaration(
+    monkeypatch: pytest.MonkeyPatch, declare: bool
+) -> None:
+    from orcapod import InvocationContext, function_pod
+    from orcapod.operators import SelectDataColumns
+    from orcapod.sources import DictSource
+
+    def context_case() -> dict[str, str]:
+        @function_pod(output_keys="next_age", ctx_arg="ctx")
+        def next_age(age: int, ctx: InvocationContext) -> int:
+            assert isinstance(ctx, InvocationContext)
+            return age + 1
+
+        source = DictSource([{"age": 2}], source_id="context_input")
+        downstream = SelectDataColumns(columns=["next_age"])(next_age.pod(source))
+        return {"hash": downstream.pipeline_hash().to_string()}
+
+    name = "FunctionPod with a context argument"
+    monkeypatch.setitem(
+        cases._CASES,
+        "pipeline",
+        [("context_function", context_case, (name,) if declare else ())],
+    )
+    if declare:
+        _, provisional = cases.compute_group_kinds("pipeline")
+        assert provisional == {"context_function.hash"}
+    else:
+        with pytest.raises(
+            ValueError, match=re.escape(f"uses the provisional {[name]}")
+        ):
+            _ = cases.compute_group_kinds("pipeline")
+
+
 def _prebuilt_inputs() -> tuple[Any, Any]:
     """Two inputs with two tags and two data columns, colliding on ``age``."""
     from orcapod.sources import ArrowTableSource

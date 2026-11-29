@@ -14,6 +14,12 @@ Function pods wrap Python functions to transform individual data in a stream.
     Stored tables at the pod and downstream may move, and a delivery may be repeated once
     after an upgrade.
 
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
 ::: orcapod.core.function_pod.FunctionPod
 
 ::: orcapod.core.function_pod.function_pod

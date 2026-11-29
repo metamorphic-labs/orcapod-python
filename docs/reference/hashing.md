@@ -1464,12 +1464,16 @@ November 26, 2026; to be reconsidered in ITL-1475).
     Stored tables at the pod and downstream may move, and a delivery may be repeated once
     after an upgrade.
 
-A function pod that takes the invocation context follows the ordinary function-pod freeze.
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
 
-Side-effect pods (and `FunctionPod` instances with a `ctx_arg_name`) are keyed by the entry id
-of §3 (site 7), computed by the same function. Pod-version scoping is handled at the delivery
-log's table-path level via `pipeline_hash()` and `uri`, not at the preimage level — consistent
-with how `FunctionJobNode` scopes its pipeline table in §3.
+Side-effect pods check delivery by the entry id of §3 (site 7). A function pod configured
+with `ctx_arg` uses that same entry id for its invocation hash and its input data hash
+for result reuse. The side-effect pod scopes its delivery log by `pipeline_hash()` and
+`uri` in the table path, as a function job node scopes its pipeline table in §3.
 
 The `invocation_hash` string is composed from two `ContentHash` components and exposed to
 the pod function as an idempotency key via `InvocationContext.invocation_hash`.

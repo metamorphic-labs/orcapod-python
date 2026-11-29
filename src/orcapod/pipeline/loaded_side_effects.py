@@ -16,11 +16,11 @@ from typing import TYPE_CHECKING, Any
 from typing_extensions import override
 
 from orcapod.core.nodes.function_node import run_job_node
+from orcapod.core.provisional_pods import warn_provisional_pod
 from orcapod.side_effects import (
     SideEffectJobNode,
     SideEffectNode,
     SideEffectPod,
-    _warn_provisional_side_effect_pod,  # pyright: ignore[reportPrivateUsage]  # shared with live pod construction
 )
 
 if TYPE_CHECKING:
@@ -79,7 +79,7 @@ class SavedSideEffectNode:
         self.orcapod_config: OrcapodConfig = OrcapodConfig.from_node_descriptor(
             descriptor
         )
-        _warn_provisional_side_effect_pod(SideEffectPod)
+        warn_provisional_pod(SideEffectPod.__name__)
 
 
 def cannot_deliver_error(label: str | None) -> RuntimeError:

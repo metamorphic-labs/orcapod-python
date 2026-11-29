@@ -1019,6 +1019,32 @@ re-run would fail at the same row. Both orchestrators handle these rows the same
 This is the contract for now. An opt-in mode that tolerates database failures may be added
 later.
 
+### Functions that take the invocation context
+
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
+Set `ctx_arg` to the parameter that receives the invocation context. The parameter
+is supplied by Orcapod and needs no input column.
+
+```python
+from orcapod import InvocationContext, function_pod
+
+reports = []
+
+@function_pod(output_keys="rounded_weight", ctx_arg="ctx")
+def report_weight(weight: float, ctx: InvocationContext) -> int:
+    rounded = round(weight)
+    reports.append((ctx.invocation_hash, rounded))  # stands for sending a report
+    return rounded
+```
+
+See [Sharing function results between jobs](pipeline-job.md#sharing-function-results-between-jobs) for when a job
+calls the function.
+
 ### Side effects in a job: delivered by a run, never by a read
 
 !!! warning "Provisional"
@@ -1026,8 +1052,6 @@ later.
     when it delivers, and the layout of its delivery log may change in a later version.
     Stored tables at the pod and downstream may move, and a delivery may be repeated once
     after an upgrade.
-
-A function pod that takes the invocation context follows the ordinary function-pod freeze.
 
 A `SideEffectPod` (or `side_effect_pod`, `sink_pod`, `tap_pod`) calls its function for every
 row for what the call does outside Orcapod (send an email, write a file) and passes the row

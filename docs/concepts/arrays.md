@@ -48,6 +48,12 @@ for tag, data in scale.pod(source):
     Stored tables at the pod and downstream may move, and a delivery may be repeated once
     after an upgrade.
 
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
 ## Provisional value hashes
 
 The value hashes and stored identities of the library value types are provisional in v0.3:

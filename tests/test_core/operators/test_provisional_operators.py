@@ -21,6 +21,7 @@ from orcapod.core.operators.provisional import (
     warn_provisional_operator,
 )
 from orcapod.core.operators.static_output_pod import StaticOutputOperatorPod
+from orcapod.core.provisional_pods import PROVISIONAL_PODS
 from orcapod.errors import ProvisionalHashWarning
 from orcapod.invocation import InvocationContext
 from orcapod.operators import PolarsFilter
@@ -123,8 +124,11 @@ def test_the_pod_list_and_the_markers_agree() -> None:
         for name, cls in vars(side_effects).items()
         if inspect.isclass(cls) and cls.__dict__.get("PROVISIONAL") is True
     }
-    assert marked == set(side_effects.PROVISIONAL_PODS)
-    assert dict(side_effects.PROVISIONAL_PODS) == {"SideEffectPod": "ITL-947"}
+    assert marked == {"SideEffectPod"}
+    assert dict(PROVISIONAL_PODS) == {
+        "SideEffectPod": "ITL-947",
+        "FunctionPod with a context argument": "ITL-947",
+    }
     assert provisional_class_name(FunctionPod) is None
 
 

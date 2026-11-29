@@ -904,8 +904,10 @@ class ProvisionalHashWarning(UserWarning):
 
     A provisional side-effect pod (ITL-555) may change its identity, delivery rules,
     and log layout in a later version. Stored tables at the pod and downstream may
-    move, and a delivery may be repeated once after an upgrade. Building it, directly
-    or through any of its decorators, issues this warning once per process.
+    move, and a delivery may be repeated once after an upgrade. Function pods configured
+    to take the invocation context (ITL-947) are also provisional, including their identity,
+    when they are called, and where their results are stored. Building a provisional pod or
+    loading a saved job or blueprint containing it warns once per pod kind per process.
 
     To silence it, call ``warnings.filterwarnings("ignore",
     category=ProvisionalHashWarning)`` after importing Orcapod. Python's ``-W`` option

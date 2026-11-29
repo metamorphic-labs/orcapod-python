@@ -206,6 +206,12 @@ the path it was created with, whatever job reads it, so two jobs given one `Cach
     Stored tables at the pod and downstream may move, and a delivery may be repeated once
     after an upgrade.
 
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
 Every run reads a function node's stored tables (its result table and its pipeline
 records) as they are when the node starts: results that another job, or another handle on
 the same database (a second `DeltaTableDatabase` over the same directory, another
@@ -230,7 +236,8 @@ had loaded the old table keeps reading it (ITL-1413). Open a new database object
 replacing a table.
 
 A function that takes the invocation context (`ctx_arg`) can perform an external action.
-Rows with equal input data reuse a stored result even when their tags differ. In an async
+A job calls the function once per distinct input, even when rows have different tags.
+This rule is provisional. In an async
 run, overlapping rows at one node give the first call time to store its result before
 checking for it again. Jobs that share a result database share stored results. A row can
 call the function again if the result was discarded or deleted. To perform an action for

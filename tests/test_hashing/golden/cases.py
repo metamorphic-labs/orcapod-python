@@ -120,7 +120,7 @@ def declarable_provisional_names() -> frozenset[str]:
     import importlib.resources
 
     from orcapod.core.operators.provisional import PROVISIONAL_OPERATORS
-    from orcapod.side_effects import PROVISIONAL_PODS
+    from orcapod.core.provisional_pods import PROVISIONAL_PODS
 
     registration = json.loads(
         importlib.resources.files("orcapod.contexts")

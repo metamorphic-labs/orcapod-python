@@ -12,8 +12,7 @@ import asyncio
 import dataclasses
 import datetime
 import logging
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from types import MappingProxyType
+from collections.abc import Callable, Collection, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import pyarrow as pa
@@ -38,6 +37,7 @@ from orcapod.core.streams.view import (
     ViewStatus,
     StreamView,
 )
+from orcapod.core.provisional_pods import warn_provisional_pod
 from orcapod.core.tracker import DEFAULT_TRACKER_MANAGER
 from orcapod.errors import (
     OrcapodDatabaseError,
@@ -68,7 +68,6 @@ from orcapod.utils.database_errors import flush_best_effort
 from orcapod.utils.provisional import (
     note_provisional_use,
     provisional_class_name,
-    warn_provisional_use,
 )
 
 if TYPE_CHECKING:
@@ -88,10 +87,6 @@ logger = logging.getLogger(__name__)
 
 # The invocation log's column holding the row's entry id, which is also its key.
 INVOCATION_LOG_ENTRY_ID_COL = "entry_id"
-
-PROVISIONAL_PODS: Mapping[str, str] = MappingProxyType({"SideEffectPod": "ITL-947"})
-"""The provisional pods: class name to the issue that decides its identity."""
-
 
 # ---------------------------------------------------------------------------
 # SideEffectPodConfig
@@ -587,19 +582,6 @@ def _write_invocation_row(
 # ---------------------------------------------------------------------------
 
 
-def _warn_provisional_side_effect_pod(pod_type: type[SideEffectPod]) -> None:
-    """Record use of the provisional pod and issue its shared construction warning."""
-    provisional = provisional_class_name(pod_type)
-    if provisional is not None:
-        warn_provisional_use(
-            provisional,
-            f"{provisional} is provisional. Its identity, when it delivers, and "
-            "the layout of its delivery log may change in a later version. Stored "
-            "tables at this pod and downstream may move, and a delivery may be "
-            "repeated once after an upgrade.",
-        )
-
-
 class SideEffectPod(TraceableBase):
     """A pipeline node whose primary purpose is a side effect.
 
@@ -644,7 +626,7 @@ class SideEffectPod(TraceableBase):
         data_context: Any = None,
         ctx_arg_name: str = "ctx",
     ) -> None:
-        _warn_provisional_side_effect_pod(type(self))
+        warn_provisional_pod(provisional_class_name(type(self)))
         super().__init__(label=label, data_context=data_context)
         self._fn = fn
         self._name: str = (

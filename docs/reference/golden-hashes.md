@@ -46,6 +46,16 @@ wanted on purpose starts a new data context version. It never edits a released v
     contains it issues one shared `ProvisionalHashWarning` per process. Golden cases
     that use either route declare `provisional=("SideEffectPod",)`.
 
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
+    Building the pod or loading a saved job or blueprint that contains it issues one
+    shared `ProvisionalHashWarning` per process. Golden cases declare
+    `provisional=("FunctionPod with a context argument",)`.
+
 ## The pieces at a glance
 
 The mechanism has five layers. Each one is checked against the layer below it, and the last
