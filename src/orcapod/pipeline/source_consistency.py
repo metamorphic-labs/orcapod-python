@@ -284,6 +284,28 @@ def _comparison_schema(source: RootSource) -> tuple[ContentHash, ContentHash]:
     return arrow_schema_identity(*schemas, source.data_context)
 
 
+def require_distinct_slot_bindings(
+    slots: Iterable[tuple[str, StreamProtocol | None]],
+) -> None:
+    """Refuse one object assigned to two slots in a job."""
+    from orcapod.core.sources.base import RootSource
+
+    seen: dict[int, str] = {}
+    for name, source in slots:
+        if source is None:
+            continue
+        first = seen.setdefault(id(source), name)
+        if first != name:
+            identity = (
+                source.source_id if isinstance(source, RootSource) else source.label
+            )
+            raise InconsistentSourceError(
+                f"Source {identity!r} would be read by slots {first!r} and {name!r}. "
+                "One source object on two slots is not supported yet (ITL-1559, "
+                "step 6). Read it through one slot and branch from that slot."
+            )
+
+
 def require_consistent_sources(
     uses: Iterable[SourceUse],
     rebinding: Rebinding = (),

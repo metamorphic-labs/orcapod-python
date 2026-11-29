@@ -1542,6 +1542,8 @@ class SourceNode(SourceNodeBase):
         — identical to the old ``SourceSpec`` — so existing DB paths remain valid.
     """
 
+    _declared_stream: StreamProtocol | None = None
+
     def _typed_zero_row_table(self) -> "pa.Table | None":
         """The slot's zero-row table from its own Arrow schemas (ITL-640).
 
@@ -1612,6 +1614,8 @@ class SourceNode(SourceNodeBase):
             # A loaded job's slot keeps all its saved state (ITL-1138, ITL-640),
             # through the one method every copy of a slot uses.
             node._take_saved_state_of(stream)
+        if name is not None:
+            node._declared_stream = stream
         return node
 
 

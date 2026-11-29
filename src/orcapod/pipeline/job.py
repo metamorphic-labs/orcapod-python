@@ -34,7 +34,7 @@ from orcapod.errors import (
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
 )
-from orcapod.pipeline.base import AbstractPipelineBase
+from orcapod.pipeline.base import AbstractPipelineBase, _leaf_object
 from orcapod.pipeline.dag import (
     OrcaDAG,
     default_node_key,
@@ -70,6 +70,7 @@ from orcapod.pipeline.source_consistency import (
     independent_source_dependency,
     invocation_source_uses,
     require_consistent_sources,
+    require_distinct_slot_bindings,
     require_live_source_bindings,
 )
 from orcapod.protocols import core_protocols as cp
@@ -420,6 +421,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if extra is not None:
             yield from invocation_source_uses((extra,))
 
+    def _validate_leaf_bindings(self, leaves: dict[str, cp.StreamProtocol]) -> None:
+        require_distinct_slot_bindings(
+            (name, _leaf_object(leaf)) for name, leaf in leaves.items()
+        )
+
     def _source_node_from_recording(self, key: str) -> SourceJobNode:
         """Preserve an explicit binding when recompiling its slot."""
         stream = self._source_streams[key]
@@ -490,11 +496,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache
     # ------------------------------------------------------------------
-
-    @property
-    def nodes(self) -> dict[str, Any]:
-        """Copy of the compiled nodes keyed by graph identity."""
-        return self._persistent_node_map.copy()
 
     @property
     def last_run(self) -> RunSummary | None:
@@ -796,6 +797,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for slot, source in rebinding
         ]
         refuse_restriction_conflicts(nodes, rebinding=rebinding)
+        replacements = {id(slot): source for slot, source in rebinding}
+        require_distinct_slot_bindings(
+            (node.name, replacements.get(id(node), node.bound_source))
+            for node in nodes
+            if isinstance(node, SourceJobNode)
+        )
         return prepared
 
     def _apply_source_bindings(
@@ -2367,6 +2374,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         require_consistent_sources(
             (f"slot {name!r}", source) for name, source in sources.items()
         )
+        require_distinct_slot_bindings(sources.items())
 
         # Reconstruct database
         effective_database = database

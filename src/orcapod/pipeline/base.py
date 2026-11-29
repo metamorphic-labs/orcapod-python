@@ -12,7 +12,16 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.core.nodes.function_node import FunctionNodeBase
+from orcapod.core.nodes.source_node import (
+    SourceJobNode,
+    SourceNode,
+    SourceNodeBase,
+    slot_name_for,
+)
+from orcapod.core.sources.base import RootSource
+from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
+from orcapod.errors import InconsistentSourceError
 from orcapod.pipeline.dag import OrcaDAG, default_node_key, keyed_dag
 from orcapod.pipeline.pod_invocation import (
     FunctionInvocation,
@@ -83,6 +92,23 @@ def _refuse_sources_sharing_a_slot_name(
     )
 
 
+def _leaf_object(stream: cp.StreamProtocol) -> cp.StreamProtocol:
+    if isinstance(stream, SourceJobNode):
+        return stream.bound_source if stream.bound_source is not None else stream
+    if isinstance(stream, SourceNode) and stream._declared_stream is not None:
+        return stream._declared_stream
+    return stream
+
+
+def _leaf_description(stream: cp.StreamProtocol, name: str) -> str:
+    if isinstance(stream, RootSource):
+        return f"source {stream.source_id!r}"
+    if isinstance(stream, SourceNodeBase):
+        return f"declared slot {stream.name!r}"
+    kind = "prebuilt stream" if stream.upstreams else "raw stream"
+    return f"{kind} {name!r}"
+
+
 @dataclass(frozen=True)
 class InvocationGraph:
     """Interchange value object between Pipeline and PipelineJob.
@@ -143,6 +169,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._invocation_input_keys: dict[str, tuple[str, ...]] = {}
         # Maps node key → raw stream for each unregistered upstream.
         self._source_streams: dict[str, Any] = {}
+        self._capture_leaves: dict[str, StreamProtocol] = {}
         # Topology graph — vertices and edges are node-key strings.
         # Additive: persists and grows across multiple with-blocks.
         self._capture_graph: "nx.DiGraph[str]" = nx.DiGraph()
@@ -335,12 +362,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def _record_invocation(self, invocation: PodInvocation) -> None:
         """Validate the invocation and record it immediately."""
-        key, input_keys = self._validate_invocation(invocation)
+        key, input_keys, leaves = self._validate_invocation(invocation)
         inputs = tuple(zip(input_keys, invocation.input_streams, strict=True))
         captured: dict[str, PodInvocation | StreamProtocol] = {key: invocation}
         for upstream_key, upstream in inputs:
             captured.setdefault(upstream_key, upstream)
         self._remember_wire_keys(captured)
+        self._capture_leaves.update(leaves)
         self._remember_invocation(key, invocation, input_keys)
         self._record_edges(key)
         for upstream_key, upstream in inputs:
@@ -383,7 +411,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def _validate_invocation(
         self, invocation: PodInvocation
-    ) -> tuple[str, tuple[str, ...]]:
+    ) -> tuple[str, tuple[str, ...], dict[str, StreamProtocol]]:
         """Check whether a capture can be recorded and resolve its graph keys.
 
         Args:
@@ -402,6 +430,18 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         inputs = tuple(invocation.input_streams)
         self._validate_capture_sources(inputs)
+        own_nodes = {id(node) for node in self._persistent_node_map.values()}
+        named = [
+            (
+                stream.name
+                if isinstance(stream, SourceNodeBase)
+                else slot_name_for(stream),
+                stream,
+            )
+            for stream in inputs
+            if id(stream) not in own_nodes
+            and not (isinstance(stream, StreamBase) and stream._was_recorded_by(self))
+        ]
         uses = tuple(self._source_uses(invocation))
         require_live_source_bindings(stream for _, stream in uses)
         # Checked before anything is recorded, so a refused invocation leaves the
@@ -412,6 +452,33 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # slot rebound since the last invocation changes what they read).
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
+
+        leaves = self._capture_leaves.copy()
+        for name, stream in named:
+            previous = leaves.setdefault(name, stream)
+            if previous is stream:
+                continue
+            _refuse_sources_sharing_a_slot_name(name, [previous, stream])
+            if isinstance(previous, SourceNodeBase) and isinstance(
+                stream, SourceNodeBase
+            ):
+                if previous.output_schema() != stream.output_schema():
+                    raise InconsistentSourceError(
+                        f"Pipeline '{'.'.join(self._name)}' has 2 source nodes all named "
+                        f"{name!r} but with different schemas. Assign distinct source_id "
+                        "values to the conflicting sources so each slot has a unique, "
+                        "stable identity."
+                    )
+            if _leaf_object(previous) is not _leaf_object(stream):
+                raise InconsistentSourceError(
+                    f"Slot {name!r} already holds {_leaf_description(previous, name)}; "
+                    f"{_leaf_description(stream, name)} is another object under the same "
+                    "name. A slot holds exactly one source object until source equivalence "
+                    "is defined (ITL-1553). Pass the same object again, or declare the "
+                    "second one under its own slot name with "
+                    "SourceNode.from_stream(stream, name=...)."
+                )
+        self._validate_leaf_bindings(leaves)
 
         # Raw leaves acquire implicit slot names in the name chain before
         # either the invocation or any of its upstreams can share a graph key.
@@ -439,17 +506,20 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     upstream.source_name, [previous, upstream]
                 )
 
-        return key, input_keys
+        return key, input_keys, leaves
+
+    def _validate_leaf_bindings(self, leaves: dict[str, StreamProtocol]) -> None:
+        """Check job-specific constraints before publishing the named leaves."""
 
     def _remember_invocation(
         self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]
     ) -> None:
-        """Keep the most recent explicit label when invocations share a node."""
+        """Keep the smallest explicit label when invocations share a node."""
         previous = self._invocation_lut.get(key)
         if (
             previous is not None
             and previous.label is not None
-            and invocation.label is None
+            and (invocation.label is None or previous.label < invocation.label)
         ):
             return
         self._invocation_lut[key] = invocation

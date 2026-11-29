@@ -226,23 +226,14 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         return cache[cache_key]
 
     def __hash__(self) -> int:
-        """Hash a compiled node by its graph key, or another object by content."""
-        if not _use_content_equality.get():
-            key = getattr(self, "_compiled_graph_key", None)
-            if key is not None:
-                return hash(key)
+        """Hash this object by content."""
         return self.content_hash().to_int()
 
     def __eq__(self, other: object) -> bool:
-        """Compare compiled graph keys or the objects' identity structures."""
+        """Compare the objects' identity structures."""
         if not isinstance(other, ContentIdentifiableBase):
             return NotImplemented
 
-        if not _use_content_equality.get():
-            key = getattr(self, "_compiled_graph_key", None)
-            other_key = getattr(other, "_compiled_graph_key", None)
-            if key is not None or other_key is not None:
-                return key == other_key
         with content_equality():
             return self.identity_structure() == other.identity_structure()
 

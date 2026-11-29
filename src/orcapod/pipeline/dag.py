@@ -299,6 +299,7 @@ class OrcaDAG(Generic[NodeT]):
     def __init__(self) -> None:
         self._key: Callable[[NodeT], Hashable] | None = None
         self._nodes: dict[Hashable, NodeT] = {}
+        self._pipeline_node_keys: dict[int, Hashable] = {}
         self._has_pipeline_nodes = False
         self._attrs: dict[Hashable, dict[str, Any]] = {}
         self._successors: dict[Hashable, dict[Hashable, None]] = {}
@@ -307,6 +308,8 @@ class OrcaDAG(Generic[NodeT]):
 
     def _key_for(self, node: NodeT) -> Hashable:
         """Return the identity used for this node in the graph."""
+        if isinstance(node, IdentityChainsMixin):
+            return self._pipeline_node_keys[id(node)]
         return default_node_key(node) if self._key is None else self._key(node)
 
     def _nodes_at(self, keys: Iterable[Hashable]) -> tuple[NodeT, ...]:
@@ -326,11 +329,12 @@ class OrcaDAG(Generic[NodeT]):
             node: The node to add.
             **attrs: Attribute key/value pairs to store on the node.
         """
-        key = self._key_for(node)
+        key = default_node_key(node) if self._key is None else self._key(node)
         if key not in self._attrs:
             self._nodes[key] = node
             if isinstance(node, IdentityChainsMixin):
                 self._has_pipeline_nodes = True
+                self._pipeline_node_keys[id(node)] = key
             self._attrs[key] = {}
             self._successors[key] = {}
             self._predecessors[key] = {}

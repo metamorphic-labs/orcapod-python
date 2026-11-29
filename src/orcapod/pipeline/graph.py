@@ -127,6 +127,26 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
     # Serialization
     # ------------------------------------------------------------------
 
+    def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
+        from orcapod.core.nodes.source_node import SourceJobNode
+        from orcapod.errors import InconsistentSourceError
+        from orcapod.pipeline.restrictions import streams_beneath
+
+        pending = list(streams)
+        seen: set[int] = set()
+        while pending:
+            stream = pending.pop()
+            if id(stream) in seen:
+                continue
+            seen.add(id(stream))
+            if isinstance(stream, SourceJobNode):
+                raise InconsistentSourceError(
+                    f"Capturing source slot {stream.name!r} from outside this pipeline "
+                    "is not supported yet (ITL-1559). Pass the source itself, or "
+                    "use node.as_source() to read another job's stored results."
+                )
+            pending.extend(streams_beneath(stream))
+
     def _remember_wire_keys(
         self, captured: dict[str, PodInvocation | cp.StreamProtocol]
     ) -> None:
