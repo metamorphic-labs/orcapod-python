@@ -948,7 +948,10 @@ class SideEffectNode(StreamBase):
     ) -> None:
         self._pod = side_effect_pod
         self._input_stream = input_stream
-        super().__init__(label=label, data_context=side_effect_pod.data_context)
+        # Read-only nodes have no live pod and restore their context from the descriptor.
+        super().__init__(
+            label=label, data_context=getattr(side_effect_pod, "data_context", None)
+        )
 
     # ------------------------------------------------------------------
     # StreamBase interface
