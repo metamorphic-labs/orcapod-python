@@ -209,12 +209,14 @@ def test_delta_refuses_nested_logical_storage_in_function_output(
                 pa.large_string(),
                 metadata={
                     b"ARROW:extension:name": b"itl1372.nested-leaf",
-                    b"ARROW:extension:metadata": b"{}",
+                    b"ARROW:extension:metadata": b'{"value_hash":"stored"}',
                 },
             )
         ]
     )
-    arrow_extension: Any = make_arrow_extension_type(label, storage, b"{}")
+    arrow_extension: Any = make_arrow_extension_type(
+        label, storage, b'{"value_hash":"stored"}'
+    )
     polars_extension: Any = make_polars_extension_type(
         label, pa.struct([("leaf", pa.large_string())])
     )
