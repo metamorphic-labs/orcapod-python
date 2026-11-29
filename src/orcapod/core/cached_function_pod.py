@@ -78,7 +78,6 @@ class CachedFunctionPod(WrappedFunctionPod):
         declaration = function_pod.data_function.declaration
         self._cache = ResultCache(
             result_database=result_database,
-            data_context=self.data_context,
             record_path=context_result_path(self.uri, self.ctx_arg_name),
             revision=declaration.revision_component,
             variation_columns=declaration.variation,
@@ -201,7 +200,9 @@ class CachedFunctionPod(WrappedFunctionPod):
             The cached output ``Data`` (with ``RESULT_COMPUTED_FLAG=False``
             appended), or ``None`` if no cached result exists for this input.
         """
-        cached = self._cache.lookup(data, data_context_key=self.data_context_key)
+        cached = self._cache.lookup(
+            data, data_context_key=self.data_context_key, data_context=self.data_context
+        )
         if cached is None:
             return None
         return cached.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})
@@ -233,7 +234,9 @@ class CachedFunctionPod(WrappedFunctionPod):
             A ``(tag, output_data)`` tuple; output_data is ``None``
             if the inner function filters the data out.
         """
-        cached = self._cache.lookup(data, data_context_key=self.data_context_key)
+        cached = self._cache.lookup(
+            data, data_context_key=self.data_context_key, data_context=self.data_context
+        )
         if cached is not None:
             module_logger.info("Pod-level cache hit")
             cached = cached.with_meta_columns(**{self.RESULT_COMPUTED_FLAG: False})

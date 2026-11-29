@@ -1598,7 +1598,6 @@ class SourceNode(SourceNodeBase):
             name=slot_name,
             tag_schema=tag_schema,
             data_schema=data_schema,
-            data_context=getattr(stream, "data_context", stream.data_context_key),
             arrow_schemas=(
                 stream._given_arrow_schemas  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                 if isinstance(stream, SourceNodeBase)
@@ -1929,17 +1928,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         tag_table = form.apply(tag.as_table(columns={"system_tags": True}))
         data_table = form.apply(data.as_table(columns={"source": True, "meta": True}))
         new_tag = (
-            Tag(
-                tag_table,
-                data_context=getattr(tag, "data_context", tag.data_context_key),
-            )
+            Tag(tag_table, data_context=tag.data_context_key)
             if tag_table.num_columns
             else tag
         )
-        return new_tag, Data(
-            data_table,
-            data_context=getattr(data, "data_context", data.data_context_key),
-        )
+        return new_tag, Data(data_table, data_context=data.data_context_key)
 
     def _declared_stream(
         self, source: StreamProtocol, form: _DeclaredForm, table: pa.Table
@@ -2312,7 +2305,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=stream.data_schema,
                     arrow_schemas=stream._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                     bound_source=stream.bound_source,
-                    data_context=stream.data_context,
                 )
                 node._take_saved_state_of(stream)
                 return node
@@ -2324,7 +2316,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=stream.data_schema,
                     arrow_schemas=stream._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                     bound_source=None,
-                    data_context=stream.data_context,
                 )
                 node._take_saved_state_of(stream)
                 return node
@@ -2377,7 +2368,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             name=slot.name,
             tag_schema=slot.tag_schema,
             data_schema=slot.data_schema,
-            data_context=slot.data_context,
             arrow_schemas=slot._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
         )
         node._take_saved_state_of(slot)
@@ -2395,7 +2385,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             name=self._name,
             tag_schema=self._tag_schema,
             data_schema=self._data_schema,
-            data_context=self.data_context,
             arrow_schemas=self._given_arrow_schemas,
         )
         node._take_saved_state_of(self)

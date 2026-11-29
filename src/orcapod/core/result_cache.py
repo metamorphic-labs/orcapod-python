@@ -246,7 +246,6 @@ class ResultCache:
         name_path: tuple[str, ...] | None = None,
         *,
         variation_columns: tuple[StoredColumn, ...] = (),
-        data_context: DataContext | None = None,
     ) -> None:
         """Create a result cache over one result table.
 
@@ -268,8 +267,6 @@ class ResultCache:
                 ``None`` looks at the paths computed from ``record_path`` only.
             variation_columns: The type's declared variation columns and their
                 stored nullability. Undeclared columns are nullable.
-            data_context: Context used to reconstruct cached data when its key
-                matches the lookup key.
         """
         self._result_database = result_database
         self._record_path = record_path
@@ -277,7 +274,6 @@ class ResultCache:
         self._auto_flush = auto_flush
         self._delivers_side_effects = delivers_side_effects
         self._name_path = name_path
-        self._data_context = data_context
         self._variation_nullability = {
             column.name: column.nullable for column in variation_columns
         }
@@ -374,6 +370,7 @@ class ResultCache:
         additional_constraints: dict[str, Any] | None = None,
         *,
         data_context_key: str,
+        data_context: DataContext | None = None,
     ) -> DataProtocol | None:
         """Look up a cached output data for *input_data*.
 
@@ -395,6 +392,8 @@ class ResultCache:
                 for ``function_name``).
             data_context_key: Key of the caller's data context. Only rows written
                 under it are matched, and the returned data carries it.
+            data_context: The caller's live context, if available, for decoding
+                the cached data without resolving its key through the registry.
 
         Returns:
             The cached output data with ``RESULT_COMPUTED_FLAG: False``
@@ -455,16 +454,11 @@ class ResultCache:
         if self._records_output_keys:
             result_table = with_recorded_output_keys(result_table)
 
-        context = self._data_context
         return Data(
             result_table,
             record_uuid=record_uuid,
             meta_info={self.RESULT_COMPUTED_FLAG: False},
-            data_context=(
-                context
-                if context is not None and context.context_key == data_context_key
-                else data_context_key
-            ),
+            data_context=data_context if data_context is not None else data_context_key,
         )
 
     def store(

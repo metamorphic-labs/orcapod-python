@@ -27,7 +27,6 @@ from orcapod.logical_types.identifier import (
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from orcapod.contexts import DataContext
     from orcapod.pipeline.composite_observer import CompositeObserver
     from orcapod.pipeline.logging_observer import LoggingObserver
     from orcapod.pipeline.status_observer import StatusObserver
@@ -597,7 +596,6 @@ def resolve_data_function_from_config(
     config: dict[str, Any],
     *,
     fallback_to_proxy: bool = False,
-    data_context: str | DataContext | None = None,
 ) -> Any:
     """Reconstruct a data function from a config dict.
 
@@ -607,7 +605,6 @@ def resolve_data_function_from_config(
         fallback_to_proxy: If ``True`` and reconstruction fails (unknown type,
             ``ImportError``, ``AttributeError``, etc.), return a
             ``DataFunctionProxy`` instead of raising.
-        data_context: Context for the reconstructed function or proxy.
 
     Returns:
         A new data function instance constructed from the config, or a
@@ -624,16 +621,14 @@ def resolve_data_function_from_config(
         if fallback_to_proxy:
             from orcapod.core.data_function_proxy import DataFunctionProxy
 
-            return DataFunctionProxy.from_config(config, data_context=data_context)
+            return DataFunctionProxy.from_config(config)
         raise ValueError(
             f"Unknown data function type: {type_id!r}. "
             f"Known types: {sorted(DATA_FUNCTION_REGISTRY.keys())}"
         )
     cls = DATA_FUNCTION_REGISTRY[type_id]
     try:
-        if data_context is None:
-            return cls.from_config(config)
-        return cls.from_config(config, data_context=data_context)
+        return cls.from_config(config)
     except (ImportError, ModuleNotFoundError, AttributeError) as exc:
         if fallback_to_proxy:
             logger.warning(
@@ -643,7 +638,7 @@ def resolve_data_function_from_config(
             )
             from orcapod.core.data_function_proxy import DataFunctionProxy
 
-            return DataFunctionProxy.from_config(config, data_context=data_context)
+            return DataFunctionProxy.from_config(config)
         raise
 
 

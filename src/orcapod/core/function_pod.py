@@ -134,20 +134,11 @@ class _FunctionPodBase(TraceableBase):
         config: OrcapodConfig | None = None,
         ctx_arg_name: str | None = None,
     ) -> None:
-        function_context = getattr(data_function, "data_context", None)
-        if data_context is None:
-            data_context = function_context
         super().__init__(
             label=label,
             data_context=data_context,
             config=config,
         )
-        if function_context is not None and self.data_context != function_context:
-            raise ValueError(
-                f"The pod's data context {self.data_context_key!r} differs from "
-                f"the data function's context {function_context.context_key!r}. "
-                "Use the same data context for both."
-            )
         self.tracker_manager = tracker_manager or DEFAULT_TRACKER_MANAGER
         self._data_function = data_function
         self._post_run_hooks: list[PostRunHook] = []
@@ -1006,6 +997,7 @@ class FunctionPod(_FunctionPodBase):
             pod_config=pod_config,
             ctx_arg_name=ctx_arg_name,
             label=label,
+            data_context=data_context,
             **kwargs,
         )
 
@@ -1041,6 +1033,7 @@ class FunctionPod(_FunctionPodBase):
             function_pod=self,
             input_stream=input_stream,
             label=label,
+            data_context=self.data_context,
         )
         return output_stream._mark_recorded(self.tracker_manager)
 
@@ -1093,7 +1086,6 @@ class FunctionPod(_FunctionPodBase):
         config: dict[str, Any],
         *,
         fallback_to_proxy: bool = False,
-        data_context: str | contexts.DataContext | None = None,
     ) -> "FunctionPod":
         """Reconstruct a ``FunctionPod`` from a config dict.
 
@@ -1101,8 +1093,6 @@ class FunctionPod(_FunctionPodBase):
             config: A dict as produced by ``to_config``.
             fallback_to_proxy: If ``True`` and the data function cannot be
                 resolved, use a ``DataFunctionProxy`` instead of raising.
-            data_context: Context used to rebuild the function and pod. Supply
-                the original context when restoring a custom-context pod.
 
         Returns:
             A new ``FunctionPod`` instance.
@@ -1118,7 +1108,7 @@ class FunctionPod(_FunctionPodBase):
 
         pf_config = config["data_function"]
         data_function = resolve_data_function_from_config(
-            pf_config, fallback_to_proxy=fallback_to_proxy, data_context=data_context
+            pf_config, fallback_to_proxy=fallback_to_proxy
         )
 
         pod_config = None
@@ -1258,10 +1248,6 @@ class FunctionPodStream(StreamBase):
     ) -> None:
         self._function_pod = function_pod
         self._input_stream = input_stream
-        if "data_context" not in kwargs:
-            kwargs["data_context"] = getattr(
-                function_pod, "data_context", function_pod.data_context_key
-            )
         super().__init__(**kwargs)
 
         # Iterator acquired lazily on first use to avoid triggering upstream
@@ -1994,7 +1980,6 @@ def function_pod(
     pod_cache_database: ArrowDatabaseProtocol | None = None,
     executor: DataFunctionExecutorProtocol | None = None,
     post_run_hooks: Sequence[PostRunHook] | None = None,
-    data_context: str | contexts.DataContext | None = None,
     **kwargs: Any,
 ) -> Callable[..., CallableWithPodProtocol]:
     """Decorator that attaches a ``FunctionPod`` as a ``pod`` attribute.
@@ -2015,7 +2000,6 @@ def function_pod(
         post_run_hooks: Optional list of post-run hooks to register on the
             pod after construction. Each entry is either a plain callable
             ``(PostRunPayload) -> None`` or a ``HookConfig``.
-        data_context: Context for the pod, its data function and its caches.
         **kwargs: Forwarded to ``PythonDataFunction``.
 
     Returns:
@@ -2034,7 +2018,6 @@ def function_pod(
             version=version,
             label=label,
             executor=executor,
-            data_context=data_context,
             **kwargs,
         )
 
@@ -2084,6 +2067,7 @@ class WrappedFunctionPod(_FunctionPodBase):
         data_context: str | contexts.DataContext | None = None,
         **kwargs,
     ) -> None:
+        # if data_context is not explicitly given, use that of the contained pod
         if data_context is None:
             data_context = getattr(
                 function_pod, "data_context", function_pod.data_context_key
@@ -2229,18 +2213,13 @@ class FallThroughPod(WrappedFunctionPod):
 
     @classmethod
     def from_config(
-        cls,
-        config: dict[str, Any],
-        *,
-        fallback_to_proxy: bool = False,
-        data_context: str | contexts.DataContext | None = None,
+        cls, config: dict[str, Any], *, fallback_to_proxy: bool = False
     ) -> "FallThroughPod":
         """Rebuild the pod from ``to_config``'s output.
 
         Args:
             config: A config written by ``to_config``.
             fallback_to_proxy: Passed to ``FunctionPod.from_config``.
-            data_context: Context passed to ``FunctionPod.from_config``.
 
         Returns:
             The fall-through pod over the rebuilt plain pod.
@@ -2257,9 +2236,7 @@ class FallThroughPod(WrappedFunctionPod):
             )
         plain = {k: v for k, v in config.items() if k != FALL_THROUGH_TAGS_KEY}
         return cls(
-            FunctionPod.from_config(
-                plain, fallback_to_proxy=fallback_to_proxy, data_context=data_context
-            ),
+            FunctionPod.from_config(plain, fallback_to_proxy=fallback_to_proxy),
             config[FALL_THROUGH_TAGS_KEY],
         )
 

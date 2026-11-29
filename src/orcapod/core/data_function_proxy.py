@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from orcapod.contexts import resolve_context
 from orcapod.core.data_function import DataFunctionBase
 from orcapod.errors import DataFunctionUnavailableError
 from orcapod.protocols.core_protocols import DataFunctionProtocol
@@ -20,13 +19,11 @@ from orcapod.types import ContentHash, Schema
 from orcapod.utils.canonical_type_names import stabilize_type_names
 
 if TYPE_CHECKING:
-    from orcapod.contexts import DataContext
     from orcapod.protocols.core_protocols import (
         DataFunctionExecutorProtocol,
         DataProtocol,
     )
     from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
-    from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
 
 class DataFunctionProxy(DataFunctionBase):
@@ -41,7 +38,6 @@ class DataFunctionProxy(DataFunctionBase):
             ``PythonDataFunction.to_config()``).
         content_hash_str: Optional stored content hash string.
         pipeline_hash_str: Optional stored pipeline hash string.
-        data_context: Context used to restore schemas and interpret data.
     """
 
     def __init__(
@@ -49,29 +45,26 @@ class DataFunctionProxy(DataFunctionBase):
         config: dict[str, Any],
         content_hash_str: str | None = None,
         pipeline_hash_str: str | None = None,
-        *,
-        data_context: str | DataContext | None = None,
     ) -> None:
         inner = config["config"]
         self._original_config = config
         self._data_function_type_id = config["data_function_type_id"]
         self._canonical_function_name = inner["callable_name"]
-        context = resolve_context(data_context)
 
         # Eagerly deserialize schemas.
         self._raw_input_schema_dict = inner["input_data_schema"]
         self._raw_output_schema_dict = inner["output_data_schema"]
         self._input_data_schema = _deserialize_schema_from_config(
-            self._raw_input_schema_dict, context.type_converter
+            self._raw_input_schema_dict
         )
         self._output_data_schema = _deserialize_schema_from_config(
-            self._raw_output_schema_dict, context.type_converter
+            self._raw_output_schema_dict
         )
 
         # Call super().__init__ so that major_version and
         # output_data_schema_hash are available for URI fallback.
         version = inner["version"]
-        super().__init__(version=version, data_context=context)
+        super().__init__(version=version)
 
         # URI: read from config if present, otherwise compute from metadata.
         uri_list = config.get("uri")
@@ -226,12 +219,7 @@ class DataFunctionProxy(DataFunctionBase):
         return self._original_config
 
     @classmethod
-    def from_config(
-        cls,
-        config: dict[str, Any],
-        *,
-        data_context: str | DataContext | None = None,
-    ) -> DataFunctionProxy:
+    def from_config(cls, config: dict[str, Any]) -> DataFunctionProxy:
         """Construct a proxy from a serialized config dict.
 
         The URI is read from the config's ``"uri"`` field if present;
@@ -239,12 +227,11 @@ class DataFunctionProxy(DataFunctionBase):
 
         Args:
             config: A dict as produced by ``PythonDataFunction.to_config()``.
-            data_context: Context used to restore schemas and interpret data.
 
         Returns:
             A new ``DataFunctionProxy`` instance.
         """
-        return cls(config=config, data_context=data_context)
+        return cls(config=config)
 
     # ==================== Bind / unbind ====================
 
@@ -335,9 +322,7 @@ class DataFunctionProxy(DataFunctionBase):
         self._bound_function = None
 
 
-def _deserialize_schema_from_config(
-    schema_dict: dict[str, str], type_converter: TypeConverterProtocol
-) -> Schema:
+def _deserialize_schema_from_config(schema_dict: dict[str, str]) -> Schema:
     """Reconstruct a Schema from a to_config() schema dict.
 
     Handles both ``str(python_type)`` format (e.g. ``"<class 'int'>"``),
@@ -348,7 +333,6 @@ def _deserialize_schema_from_config(
 
     Args:
         schema_dict: Dict mapping field names to type strings.
-        type_converter: Converter from the proxy's data context.
 
     Returns:
         A Schema with Python types reconstructed from the strings.
@@ -369,7 +353,7 @@ def _deserialize_schema_from_config(
 
     if needs_arrow_fallback:
         arrow_result = deserialize_schema(
-            {k: schema_dict[k] for k in needs_arrow_fallback}, type_converter
+            {k: schema_dict[k] for k in needs_arrow_fallback}
         )
         for k, v in arrow_result.items():
             # If deserialize_schema fell back to a raw string, coerce to object
