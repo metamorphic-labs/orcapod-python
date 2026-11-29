@@ -2176,6 +2176,8 @@ def test_r76_public_graph_preserves_capture_keys_and_attributes(graph_type) -> N
         view.nodes[keys[0]]["label"] = "changed"
     with pytest.raises(TypeError):
         view.edges[keys[1], keys[0]]["changed"] = True
+    with pytest.raises(TypeError):
+        view.get_edge_data(keys[1], keys[0])["changed"] = True
     copy = view.copy()
     copy.remove_edge(keys[1], keys[0])
     copy.nodes[keys[0]]["label"] = "changed"

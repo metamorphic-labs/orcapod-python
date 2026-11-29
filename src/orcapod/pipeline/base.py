@@ -384,7 +384,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # NetworkX freezes structure but shares writable attribute dictionaries.
         view.graph = _ReadOnlyAttributes(view.graph)
         view._node = _ReadOnlyValues(view._node, _ReadOnlyAttributes)  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # NetworkX views use these backing mappings
-        view._succ = _ReadOnlyValues(  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # also sets the view's _adj
+        # NetworkX 2.x stores _adj and _succ separately, even in a graph view.
+        view._adj = view._succ = _ReadOnlyValues(  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # both names expose the outgoing edges
             view._succ,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
             lambda edges: _ReadOnlyValues(edges, _ReadOnlyAttributes),
         )
