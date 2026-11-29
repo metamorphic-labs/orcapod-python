@@ -128,7 +128,6 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
 
 
 if TYPE_CHECKING:
-    from orcapod.protocols.node_protocols import OperatorNodeProtocol
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 
@@ -203,13 +202,11 @@ def job_input_stream(
     return reader.stream if type(reader) is _InputTap else None
 
 
-def ordered_operator_inputs(
-    node: OperatorNodeProtocol, predecessors: Iterable[Any]
-) -> list[Any]:
+def ordered_operator_inputs(node: Any, predecessors: Iterable[Any]) -> list[Any]:
     """Order graph predecessors by operand position, retaining repeats for Join."""
     from orcapod.core.operators.join import Join
 
-    upstreams = node.upstreams
+    upstreams: tuple[StreamProtocol, ...] = node.upstreams
     if not isinstance(getattr(node, "producer", None), Join):
         positions = {id(upstream): i for i, upstream in enumerate(upstreams)}
         return sorted(

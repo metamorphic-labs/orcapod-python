@@ -140,11 +140,6 @@ class OperatorNodeProtocol(_NodeIdentityProtocol, Protocol):
     node_type: str
 
     @property
-    def upstreams(self) -> tuple[StreamProtocol, ...]:
-        """Return the declared inputs in operand order."""
-        ...
-
-    @property
     def node_uri(self) -> tuple[str, ...]:
         """Canonical URI tuple identifying this node's computation."""
         ...
