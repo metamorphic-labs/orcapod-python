@@ -133,6 +133,16 @@ class InvocationGraph:
     outputs: tuple[object, ...] = ()
 
 
+@dataclass(frozen=True)
+class _CaptureName:
+    """A graph slot name or a step's candidate display label."""
+
+    key: str
+    stream: StreamProtocol
+    step: bool = False
+    explicit: bool = False
+
+
 class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, ABC):
     """Shared recording mechanism and graph state for Pipeline and PipelineJob.
 
@@ -174,6 +184,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # Maps node key → raw stream for each unregistered upstream.
         self._source_streams: dict[str, Any] = {}
         self._capture_leaves: dict[str, tuple[str, StreamProtocol]] = {}
+        self._capture_owner = object()
         self._capture_nodes: dict[str, StreamProtocol] = {}
         self._captured_calls: dict[tuple[int, tuple[int, ...]], str] = {}
         # Topology graph — vertices and edges are node-key strings.
@@ -366,15 +377,25 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         captured: dict[str, PodInvocation | StreamProtocol] = {key: invocation}
         captured.update((leaf_key, stream) for leaf_key, stream, _ in leaves.values())
         self._remember_wire_keys(captured)
+        for stream in invocation.input_streams:
+            if isinstance(stream, SourceNode) and (
+                stream._compiled_graph_key is None
+                and (imported is None or id(stream) not in imported)
+            ):
+                stream._capture_owner = self._capture_owner
         for name, (leaf_key, stream, slot) in leaves.items():
             self._capture_leaves[name] = (leaf_key, stream)
             self._source_streams[leaf_key] = stream
             self._capture_nodes[leaf_key] = slot
-        self._capture_nodes.setdefault(key, node)
         self._captured_calls[
             self._call_id(invocation.pod, invocation.input_streams)
         ] = key
         self._remember_invocation(key, invocation, input_keys)
+        previous_node = self._capture_nodes.get(key)
+        if self._invocation_lut[key] is invocation and (
+            previous_node is None or previous_node.label != node.label
+        ):
+            self._capture_nodes[key] = node
         self._record_edges(key)
         return key
 
@@ -415,10 +436,16 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Check receiver-specific requirements for a root source."""
 
     def _capture_input_key(
-        self, stream: StreamProtocol, imported: dict[int, str]
+        self, stream: StreamProtocol, imported: dict[int, str], *, binding: bool = False
     ) -> str | None:
         """Classify a capture input and check wrappers before choosing a slot."""
+        from orcapod.core.function_pod import FunctionPodStream
+        from orcapod.core.nodes.function_node import FunctionJobNode
+        from orcapod.core.nodes.operator_node import OperatorJobNode
+        from orcapod.core.operators.static_output_pod import DynamicPodStream
+        from orcapod.core.streams.arrow_table_stream import ArrowTableStream
         from orcapod.pipeline.restrictions import streams_beneath
+        from orcapod.side_effects import SideEffectJobNode, SideEffectPodStream
 
         receiver = "job" if self.source_node_class is SourceJobNode else "pipeline"
         pending = [(stream, False)]
@@ -439,7 +466,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 if isinstance(current, (StreamBase, SourceNodeBase))
                 else None
             )
-            if held is not None:
+            if held is not None and not binding:
                 if prebuilt:
                     name = self._capture_boundary_name(current)
                     raise InconsistentSourceError(
@@ -450,7 +477,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 if current is stream:
                     resolved = held
             elif (
-                isinstance(current, SourceJobNode)
+                held is not None
+                or isinstance(current, SourceJobNode)
+                or isinstance(current, SourceNode)
+                and current._capture_owner is not None
+                and (binding or current._capture_owner is not self._capture_owner)
                 or isinstance(current, IdentityChainsMixin)
                 and current._compiled_graph_key is not None
                 or isinstance(current, StreamBase)
@@ -467,7 +498,18 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     pending.append((current._declared_stream, prebuilt))
             elif isinstance(current, RootSource):
                 self._validate_capture_root(current)
-            elif isinstance(current, StreamBase):
+            elif isinstance(
+                current,
+                (
+                    ArrowTableStream,
+                    DynamicPodStream,
+                    FunctionJobNode,
+                    FunctionPodStream,
+                    OperatorJobNode,
+                    SideEffectJobNode,
+                    SideEffectPodStream,
+                ),
+            ):
                 prebuilt = True
             else:
                 raise InconsistentSourceError(
@@ -549,13 +591,30 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         new_leaves: dict[str, tuple[str, StreamProtocol, SourceNodeBase]] = {}
         leaves = self._capture_leaves.copy()
+        namespace = self._capture_namespace()
         for index, (name, stream) in enumerate(zip(names, inputs, strict=True)):
             if name is None:
                 continue
+            if self.source_node_class is SourceNode:
+                for other_name, (_, other) in leaves.items():
+                    if (
+                        name != other_name
+                        and isinstance(stream, SourceNode)
+                        != isinstance(other, SourceNode)
+                        and _leaf_object(stream) is _leaf_object(other)
+                    ):
+                        require_distinct_slot_bindings(
+                            (
+                                (other_name, _leaf_object(other)),
+                                (name, _leaf_object(stream)),
+                            )
+                        )
             previous = leaves.get(name)
             if previous is not None:
                 leaf_key, first = previous
-                self._check_leaf(name, first, stream)
+                self._claim_capture_name(
+                    namespace, name, _CaptureName(leaf_key, stream)
+                )
                 if isinstance(first, SourceNode) and not isinstance(stream, SourceNode):
                     # A later concrete capture supplies the binding for this same
                     # leaf. Keep the original slot key and its frozen wire key.
@@ -563,21 +622,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     leaves[name] = (leaf_key, stream)
                     new_leaves[name] = (leaf_key, stream, slot)
             else:
-                if self.source_node_class is SourceNode:
-                    for other_name, (_, other) in leaves.items():
-                        if isinstance(stream, SourceNode) != isinstance(
-                            other, SourceNode
-                        ) and _leaf_object(stream) is _leaf_object(other):
-                            require_distinct_slot_bindings(
-                                (
-                                    (other_name, _leaf_object(other)),
-                                    (name, _leaf_object(stream)),
-                                )
-                            )
+                self._claim_capture_name(namespace, name, _CaptureName("", stream))
                 slot = self._capture_slot(stream, name)
                 leaf_key = graph_key(slot, use_published=False)
                 leaves[name] = (leaf_key, stream)
                 new_leaves[name] = (leaf_key, stream, slot)
+                namespace[name] = [_CaptureName(leaf_key, stream)]
             resolved[index] = leaf_key
         self._validate_leaf_bindings(
             {name: stream for name, (_, stream) in leaves.items()}
@@ -589,7 +639,137 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             for name, key in zip(names, input_keys, strict=True)
         )
         node = self._node_from_invocation(invocation, upstreams)
-        return graph_key(node, use_published=False), input_keys, node, new_leaves
+        key = graph_key(node, use_published=False)
+        self._claim_capture_name(
+            namespace,
+            node.label,
+            _CaptureName(key, node, step=True, explicit=invocation.label is not None),
+            input_keys,
+        )
+        self._validate_legacy_roles(invocation, new_leaves)
+        return key, input_keys, node, new_leaves
+
+    def _capture_namespace(self) -> dict[str, list[_CaptureName]]:
+        names = {
+            name: [_CaptureName(key, stream)]
+            for name, (key, stream) in self._capture_leaves.items()
+        }
+        for key, invocation in self._invocation_lut.items():
+            node = self._capture_nodes[key]
+            names.setdefault(node.label, []).append(
+                _CaptureName(
+                    key, node, step=True, explicit=invocation.label is not None
+                )
+            )
+        return names
+
+    def _claim_capture_name(
+        self,
+        namespace: dict[str, list[_CaptureName]],
+        name: str,
+        incoming: _CaptureName,
+        input_keys: tuple[str, ...] = (),
+    ) -> None:
+        """Validate one slot name or step label against every existing owner."""
+        owners = namespace.get(name, ())
+        if incoming.step and any(
+            held.step and held.key == incoming.key for held in owners
+        ):
+            return
+        for held in owners:
+            if held.step and incoming.step:
+                # A repeated graph key is the same step. Main numbers distinct
+                # steps that share a display label, including explicit labels.
+                continue
+            if not held.step and not incoming.step:
+                self._check_leaf(name, held.stream, incoming.stream)
+                return
+            if incoming.step and incoming.explicit and held.key in input_keys:
+                # Row 39: the step names its own input slot. The slot keeps its
+                # binding name and main gives its display label a suffix.
+                continue
+            self._taken_capture_name(name, held, incoming)
+
+        base, _, suffix = name.rpartition("_")
+        # Main reserves explicit display labels before allocating automatic
+        # ones. An explicit step can still claim a suffix before compilation.
+        can_reserve = incoming.step and incoming.explicit and name not in self._nodes
+        if not owners and not can_reserve and suffix.isascii() and suffix.isdecimal():
+            group = namespace.get(base, ())
+            if len(group) > 1:
+                explicit = sum(claim.explicit for claim in group)
+                count = len(group) - 1 if explicit == 1 else len(group)
+                if name in self._numbered_labels(base, set(namespace), count):
+                    self._taken_capture_name(name, group[0], incoming)
+        if not incoming.step and not owners:
+            namespace[name] = [incoming]
+
+    @staticmethod
+    def _numbered_labels(base: str, reserved: set[str], count: int) -> Iterator[str]:
+        """Yield the available display suffixes in the compiler's order."""
+        index = 1
+        for _ in range(count):
+            name = f"{base}_{index}"
+            while name in reserved:
+                index += 1
+                name = f"{base}_{index}"
+            yield name
+            index += 1
+
+    @staticmethod
+    def _taken_capture_name(
+        name: str, held: _CaptureName, incoming: _CaptureName
+    ) -> None:
+        first = (
+            f"step {held.stream.label!r}"
+            if held.step
+            else _leaf_description(held.stream, name)
+        )
+        second = (
+            f"step {incoming.stream.label!r}"
+            if incoming.step
+            else _leaf_description(incoming.stream, name)
+        )
+        raise InconsistentSourceError(
+            f"Name {name!r} already holds {first}; {second} is another object under "
+            "the same name. Use the original object or choose a distinct name (ITL-1559)."
+        )
+
+    def _validate_legacy_roles(
+        self,
+        invocation: PodInvocation,
+        new_leaves: dict[str, tuple[str, StreamProtocol, SourceNodeBase]],
+    ) -> None:
+        """Refuse a wire identity shared by a prebuilt leaf and a computed step."""
+        added = {name: stream for name, (_, stream, _) in new_leaves.items()}
+        existing = {name: stream for name, (_, stream) in self._capture_leaves.items()}
+        for name, stream in (existing | added).items():
+            leaf = _leaf_object(stream)
+            if isinstance(leaf, (RootSource, SourceNodeBase)) or (
+                leaf.producer is None and not leaf.upstreams
+            ):
+                continue
+            digest = leaf.content_hash()
+            candidates = (
+                chain((invocation,), self._invocation_lut.values())
+                if name in added
+                else (invocation,)
+            )
+            for step in candidates:
+                try:
+                    matches = step.content_hash() == digest
+                except NotImplementedError:
+                    # A custom operator does not expose PodInvocation identity.
+                    # The concrete stream still identifies the original call.
+                    matches = self._call_id(
+                        step.pod, step.input_streams
+                    ) == self._call_id(leaf.producer, leaf.upstreams)
+                if matches:
+                    raise InconsistentSourceError(
+                        f"Slot {name!r} and an in-graph step share a legacy execution "
+                        "identity. Capture the step inside the graph and reuse its "
+                        "output (ITL-1559)."
+                    )
 
     @staticmethod
     def _leaf_name(stream: StreamProtocol) -> str:
@@ -858,15 +1038,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     )
                 else:
                     candidates = sorted(automatic, key=graph_key)
-                i = 1
-                for node in candidates:
-                    key = f"{label}_{i}"
-                    while key in reserved_names:
-                        i += 1
-                        key = f"{label}_{i}"
+                numbered = self._numbered_labels(label, reserved_names, len(candidates))
+                for node, key in zip(candidates, numbered, strict=True):
                     reserved_names.add(key)
                     node._label = key
-                    i += 1
 
         node_map = self._ordered_node_map(node_map, self._hash_graph)
         self._persistent_node_map = node_map
@@ -1062,12 +1237,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """
         instance = cls(name=name)
         imported: dict[int, str] = {}
+        namespace = instance._capture_namespace()
         for original in graph.source_streams.values():
             stream = original
             if graph.outputs and isinstance(original, SourceNode):
                 # The exports carry the declarations, and every graph owns its slots.
                 stream = copy(original)
                 stream._compiled_graph_key = None
+                stream._capture_owner = None
             else:
                 instance._capture_input_key(stream, {})
             name = instance._leaf_name(stream)
@@ -1081,8 +1258,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 and isinstance(stream, SourceNode)
                 else stream
             )
-            leaf_key, first = instance._capture_leaves.setdefault(name, (key, leaf))
-            instance._check_leaf(name, first, leaf)
+            instance._claim_capture_name(namespace, name, _CaptureName(key, leaf))
+            leaf_key, _ = instance._capture_leaves.setdefault(name, (key, leaf))
             imported[id(original)] = leaf_key
             instance._source_streams.setdefault(leaf_key, stream)
             instance._capture_nodes.setdefault(leaf_key, slot)
@@ -1101,4 +1278,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if graph.outputs:
                 imported[id(graph.outputs[index])] = key
         instance.compile()
+        if not graph.outputs:
+            for stream in graph.source_streams.values():
+                if isinstance(stream, SourceNode):
+                    stream._capture_owner = instance._capture_owner
         return instance

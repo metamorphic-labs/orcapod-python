@@ -172,6 +172,17 @@ the existing binding. Mixing an explicit and an implicit capture of the same obj
 separate names is refused (row 66). Separate explicit blueprint slots remain declarations
 and can be bound to distinct objects (row 6).
 
+**Names share one namespace.** The receiving graph checks root names, explicit
+and implicit slot names, and explicit, automatic and numbered step labels at
+capture. Reusing the object that holds a name leaves the existing entry in place.
+A different slot or step that would take the name is refused (row 72). Main's
+suffix allocation still applies to step display labels, including duplicate
+explicit labels (Q6b) and reserving explicit step labels before numbering
+automatic step labels. Row 39 keeps the display label of a step's own input
+slot as on main. An independent stream and an in-graph computation sharing a legacy
+execution identity are also refused at capture (row 67). Their capture names can
+differ, but scheduling them under one legacy key can displace the computation.
+
 **R3. Keys are fixed at capture, and only this graph's keys are used.** A graph key published
 by another graph (a compiled key, another job's node hash) is never used as this graph's
 key, and an object this graph did not record is not one of its members. A key is not
@@ -179,6 +190,9 @@ recomputed after a bind, a rebind or a recompile. The wire key is `main`'s conte
 at capture and kept. The saved file, the run URI and the run's stored rows are projected
 from the graph exactly as `main` builds them: the same representative node for each wire
 key, the same edge set, the same execution grouping, and `main`'s label choice (Q6).
+Rows 53 and 54 are an existing exception for graphs that combine a declaration
+with its exact leaf. Sharing one bound slot makes the second branch runnable
+and changes those cases' saved bytes, run URI and stored rows relative to main.
 
 **R4. What this document does not decide is refused.** Where `main` refuses, step 3 keeps
 `main`'s error. The classifier resolves each input before deriving a name or computing a
@@ -200,6 +214,12 @@ direct record calls and to calls routed through a tracker. An invocation graph e
 for reconstruction transfers declarations and mapped argument positions. The receiver
 creates its own slots and nodes. An in-graph filter and capture from a live node after
 a run are instances of rows 1 and 2. A loaded graph is read-only for capture (61–62).
+An exported blueprint projected from a job is also read-only for capture (70).
+A slot declaration belongs to its receiver as soon as capture succeeds, even
+before compile (71). The live-input provenance check also applies when a job
+prepares a binding through instantiation, `bind` or its slot setter (69).
+An executable job node constructed independently of any graph is a prebuilt
+stream and can still be bound as such (73).
 
 ### 5.1 Refusal errors
 
@@ -210,6 +230,8 @@ Every new refusal raises `InconsistentSourceError` before anything is recorded o
 | Foreign object | 20–28, 52, 55–59 | `Capturing source slot 'slot' from outside this pipeline is not supported yet (ITL-1559). Pass the source itself, or use node.as_source() to read another job's stored results.` (use "job" for a job receiver, as on `main`. For a node, use the slot reached below it when available.) |
 | Second leaf object under a taken slot name | 12, 19, 35, 37, 38 | `Slot 'x' already holds <first leaf>; <second leaf> is another object under the same name. A slot holds exactly one source object until source equivalence is defined (ITL-1553). Pass the same object again, or declare the second one under its own slot name with SourceNode.from_stream(stream, name=...).` |
 | One source object on two slots in a job, or mixed explicit and implicit names in a blueprint | 6, 7, 66 | `Source 'dict_v1:a' would be read by slots 'x' and 'y'. One source object on two slots is not supported yet (ITL-1559, step 6). Read it through one slot and branch from that slot.` |
+| Step and slot name clash, or taking an allocated numbered label | 72 | `Name 'x' already holds <first object>; <second object> is another object under the same name. Use the original object or choose a distinct name (ITL-1559).` |
+| A slot and a step share a legacy execution identity | 67 | `Slot 'x' and an in-graph step share a legacy execution identity. Capture the step inside the graph and reuse its output (ITL-1559).` |
 
 The unknown-input error is `Capturing an input of type '<type>' is not supported yet
 (ITL-1559). Pass a source or a supported stream.` The loaded graph error is `Capturing into
@@ -302,6 +324,13 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 64 | Stored-result source with `tags_as_data` and a custom source ID | Promoted tag is data downstream | Same | Wrapper's `source_name` | Same wrapped source object | = main | Accept as row 29 |
 | 65 | Two distinct job steps sharing an explicit label | Both run with labels `d_1` and `d_2` | Context exit raises | Each root's `source_name` | Distinct steps | = main | Accept; assign suffixes by main's content-hash order |
 | 66 | Explicit declaration from a leaf with a different name from that leaf's implicit name, in either order | Separate slots | Separate blueprint slots; job refuses | Two names for one object | — | Nothing | **Refuse** with the row 7 diagnostic |
+| 67 | A prebuilt stream would share a legacy execution identity with an in-graph step, in either order | One legacy computation and downstream branch run | The slot can displace the step and the run succeeds with empty rows | Implicit slot name | Distinct roles, same wire identity | Nothing | **Refuse** the second capture |
+| 68 | Implicit source capture matches one of two existing explicit names for the same leaf | Capture succeeds | Capture succeeds | Both explicit names already held | Same source, mixed names | Nothing | **Refuse** the implicit capture with the row 7 diagnostic |
+| 69 | Bind another graph's live invocation stream, compiled node or prebuilt wrapper | Accepts some forms and refuses live job-slot dependencies | Same | Receiving slot | Foreign | Nothing | **Refuse** through instantiation, bind and setter. Keep main's error when it already refuses |
+| 70 | Add a step to a job-derived blueprint, using an independent root or the blueprint's own slot | Compile can discard the original branch | The original branch can be discarded or capture raises a graph-key error | — | — | Existing blueprint | **Refuse** at capture and keep the compiled blueprint |
+| 71 | Capture a declaration already captured by a different blueprint, before or after that blueprint compiles | Accepts | Accepts before compile and refuses after compile | Declaration's slot name | Foreign in either order | Nothing | **Refuse** after the first successful capture, irrespective of compile |
+| 72 | An unrelated slot and step claim one name, or a new object claims a numbered label | Labels can be renumbered | Labels can be renumbered | Taken name | Distinct objects | Nothing | **Refuse** the second claim, with the row 39 and 65 numbering behavior |
+| 73 | Bind a standalone executable function job node over an independent root | Binding keeps the node's metadata columns | Binding keeps the metadata columns | Receiving slot | Independent prebuilt stream | = main | Accept through the existing binding path |
 
 Rows 1–52 retain their earlier decisions. Rows 53–66 record the additional cases from the
 capture review. Section 7.2 lists the three public membership and adjacency exceptions.
@@ -456,6 +485,13 @@ The follow-up examples use the same notation:
 | 64 | Read a stored result through `as_source(source_id="derived", tags_as_data={"id": "tag_copy"})` and add one to `tag_copy`. | `[2,3]`. |
 | 65 | Capture distinct steps under `d`, one over `a` and one over a projection of `b`. | Both run and are indexed under their original content-hash-ordered labels `d_1` and `d_2`. |
 | 66 | Repeat 53 or 54 with `name="alias"`. | Both graph types refuse, naming both slot names. |
+| 67 | Build a projection outside the graph and the equivalent step inside it, in either order. | Refuses during capture with the legacy-identity error. |
+| 68 | Declare the same leaf as `a` and `alias`, then pass the leaf directly as `a`. | Refuses with the two-slot diagnostic before adding the third branch. |
+| 69 | Try each foreign form through instantiation, bind and the setter. | Refuses before changing bindings. |
+| 70 | Capture inside `job.pipeline` from a separate root or its own slot. | Refuses and keeps the original branch on compile. |
+| 71 | Capture the same slot declaration in two receivers with and without compiling the first receiver. | Refuses in the second receiver. |
+| 72 | Clash a natural implicit slot name against a step label in both orders and try a numbered label. | Refuses the second object and preserves existing entries. |
+| 73 | Bind a standalone job node over an independent root to a narrower slot. | Direct and async reads keep the node's metadata columns. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -626,6 +662,13 @@ sync and async where the graph runs.
 | 64 | `test_r64_stored_source_with_promoted_tags` | Accept, both rows |
 | 65 | `test_r65_duplicate_explicit_labels_and_public_lifecycle_match_main` | Main's labels, listings, rows and observer addresses |
 | 66 | `test_r66_same_leaf_different_mixed_slot_names_refused` | Refused in both orders |
+| 67 | `test_r67_slot_and_step_legacy_alias_refused` | Refused in both orders and receivers |
+| 68 | `test_r68_implicit_name_matches_one_of_two_explicit_slots` | Refused before a third branch |
+| 69 | `test_r69_foreign_live_binding_refused` | Refused through all three binding entry points |
+| 70 | `test_r70_capture_into_job_derived_blueprint_refused` | Refused and compiled blueprint preserved |
+| 71 | `test_r71_foreign_declaration_refused_at_capture` | Refused before and after compile. `test_schema_declaration_gives_each_job_its_own_binding` gives each job a fresh declaration of the same schema |
+| 72 | `test_r72_slot_and_step_name_collision_refused`, `test_r72_generated_step_name_is_reserved` | Refused before changing the graph |
+| 73 | `test_meta_columns_of_a_narrower_stream_are_kept` | Binding preserves metadata through both read forms |
 
 Property tests:
 
@@ -643,8 +686,14 @@ Property tests:
 - `test_public_equality_equals_main`: for rows 43 to 51, `==` and `hash()` equal `main`'s.
 - `test_keys_fixed_at_capture`: for rows 3, 34 and a custom operator, the graph keys and
   wire keys are equal before and after a bind, a rebind and a recompile.
-- `test_names_before_comparison`: for every pair of rows that `main` keeps apart, the receiving
-  graph's slot names differ before any key is computed.
+- `test_capture_namespace_cross_product` crosses every ordered pair of fourteen
+  capture kinds and reuses the exact same object for each kind. It runs in sync
+  and async modes for 420 cases. Each accepted pair checks both branches against
+  main's non-empty rows. Each rejected pair checks the named capture error and
+  the preserved graph. A foreign object offered first is refused before it can
+  hold the name. In the matrix, hash-derived candidates share a test name so
+  dissimilar kinds can clash. Rows 12, 19, 67 and 72 exercise natural names and
+  hashes without overriding name derivation.
 - `test_refusals_record_nothing`: for every refused row, the graph's nodes, edges, labels and
   bindings after the refused call equal those before it.
 

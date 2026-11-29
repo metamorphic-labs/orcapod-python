@@ -18,7 +18,11 @@ from orcapod.core.operators import MergeJoin, SelectDataColumns
 from orcapod.core.nodes.source_node import SourceJobNode, slot_name_for
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import InconsistentSourceError, SourceSpecMismatchError
+from orcapod.errors import (
+    InconsistentSourceError,
+    SourceSlotNameCollisionError,
+    SourceSpecMismatchError,
+)
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.side_effects import SideEffectPod
@@ -26,6 +30,7 @@ from orcapod.sources import CachedSource, DictSource
 from orcapod.types import Schema, SchemaLike
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 
@@ -37,6 +42,11 @@ def double(x: int) -> int:
 @function_pod(output_keys="tripled")
 def triple(x: int) -> int:
     return 3 * x
+
+
+@function_pod(output_keys="x")
+def echo(x: int) -> int:
+    return x
 
 
 @function_pod(output_keys="plus")
@@ -1168,20 +1178,312 @@ def test_keys_fixed_at_capture(tmp_path: Path) -> None:
         assert set(json.loads(path.read_text())["pipeline"]["nodes"]) == wire_keys
 
 
-def test_names_before_comparison() -> None:
+@pytest.mark.parametrize("outside_first", [False, True])
+def test_r67_slot_and_step_legacy_alias_refused(receiver, outside_first: bool) -> None:
+    graph, _ = receiver
     source = src()
     outside = double.pod(source)
-    with new_job() as job:
-        inside = double.pod(source, label="inside")
-        plus.pod(inside, label="after_inside")
-        plus.pod(outside, label="after_outside")
-    assert {node.name for node in job.source_pods.values()} == {
-        "a",
-        slot_name_for(outside),
+    with graph:
+        inside = partial(double.pod, source, label="inside")
+        use_outside = partial(plus.pod, outside, label="after_outside")
+        if outside_first:
+            use_outside()
+        else:
+            plus.pod(inside(), label="after_inside")
+        refused(
+            graph,
+            inside if outside_first else use_outside,
+            f"Slot {slot_name_for(outside)!r} and an in-graph step share a legacy execution "
+            "identity. Capture the step inside the graph and reuse its output (ITL-1559).",
+        )
+
+
+def test_r68_implicit_name_matches_one_of_two_explicit_slots() -> None:
+    source = src()
+    with Pipeline("outer") as graph:
+        double.pod(SourceNode.from_stream(source, name="a"), label="first")
+        double.pod(SourceNode.from_stream(source, name="alias"), label="second")
+        refused(graph, lambda: triple.pod(source), shared("alias", "a"))
+
+
+@pytest.mark.parametrize("owner", ["pipeline", "job"])
+@pytest.mark.parametrize("form", ["recorded", "prebuilt", "compiled"])
+@pytest.mark.parametrize("entry", ["from_pipeline", "bind", "setter"])
+def test_r69_foreign_live_binding_refused(owner: str, form: str, entry: str) -> None:
+    project = SelectDataColumns(["x"])
+    # Each case has a different receiver and a live producer over an independent root.
+    with Pipeline("inner") if owner == "pipeline" else new_job() as inner:
+        recorded = project(src("foreign_root"), label="step")
+    upstream = {
+        "recorded": recorded,
+        "prebuilt": project(recorded),
+        "compiled": inner.step,
+    }[form]
+    outer = blueprint()
+    job = PipelineJob.from_pipeline(outer)
+    captures = {
+        "from_pipeline": lambda: PipelineJob.from_pipeline(
+            outer, sources={"slot": upstream}
+        ),
+        "bind": lambda: job.bind(sources={"slot": upstream}),
+        "setter": lambda: setattr(job.slot, "bound_source", upstream),
     }
-    assert job.after_inside.upstreams[0] is job.inside
-    assert job.after_outside.upstreams[0] is job.source_pods[slot_name_for(outside)]
-    assert job.after_inside.node_hash() != job.after_outside.node_hash()
+    if owner == "job" and form == "compiled":
+        refused(
+            job,
+            captures[entry],
+            "Binding source slot 'slot' to a source that depends on source slot "
+            "'foreign_root' is not supported yet (ITL-1559). Pass the underlying "
+            "source, or use a non-slot node's as_source() to read stored results.",
+            SourceSpecMismatchError,
+        )
+    else:
+        refused(job, captures[entry], foreign("foreign_root", "job"))
+
+
+@pytest.mark.parametrize("own_slot", [False, True])
+def test_r70_capture_into_job_derived_blueprint_refused(own_slot: bool) -> None:
+    with new_job() as job:
+        SelectDataColumns(["x"])(src(), label="first")
+    graph = job.pipeline
+    before = snapshot(graph)
+    with graph:
+        refused(
+            graph,
+            lambda: double.pod(graph.a if own_slot else src("b")),
+            "Capturing into a job-derived pipeline is not supported yet "
+            "(ITL-1559). Rebuild the pipeline from its original code before adding steps.",
+        )
+    graph.compile()
+    assert snapshot(graph) == before
+
+
+@pytest.mark.parametrize("compile_first", [False, True])
+def test_r71_foreign_declaration_refused_at_capture(
+    receiver, compile_first: bool
+) -> None:
+    outer, kind = receiver
+    slot = SourceNode.from_stream(src(), name="slot")
+    with Pipeline("inner", auto_compile=compile_first) as inner:
+        double.pod(slot)
+    refused(
+        outer,
+        lambda: outer.record_function_pod_invocation(double.pod, slot),
+        foreign(graph=kind),
+    )
+    if not compile_first:
+        inner.compile()
+    assert inner.slot in inner.dag
+
+
+@pytest.mark.parametrize("prebuilt_first", [False, True])
+def test_r72_slot_and_step_name_collision_refused(
+    receiver, prebuilt_first: bool
+) -> None:
+    graph, _ = receiver
+    outside = SelectDataColumns(["x"])(src())
+    name = slot_name_for(outside)
+    slot = partial(double.pod, outside, label="output")
+    step = partial(double.pod, src("b", 8), label=name)
+    with graph:
+        first, second = (slot, step) if prebuilt_first else (step, slot)
+        first()
+        before = snapshot(graph)
+        with pytest.raises(
+            InconsistentSourceError, match="another object under the same name"
+        ):
+            second()
+        assert snapshot(graph) == before
+
+
+def test_r72_generated_step_name_is_reserved(receiver) -> None:
+    graph, _ = receiver
+    with graph:
+        double.pod(src("left"), label="shared")
+        double.pod(src("right", 8), label="shared")
+        before = snapshot(graph)
+        with pytest.raises(
+            InconsistentSourceError, match="Name 'shared_1' already holds step"
+        ):
+            triple.pod(src("shared_1"))
+        assert snapshot(graph) == before
+    assert {"shared_1", "shared_2"} <= set(graph.nodes)
+
+
+CAPTURE_NAME = echo.pod.label
+CAPTURE_KINDS = (
+    "root",
+    "prebuilt",
+    "arrow",
+    "node",
+    "automatic_node",
+    "explicit_slot",
+    "implicit_slot",
+    "foreign_job_node",
+    "foreign_job_slot",
+    "foreign_blueprint_node",
+    "foreign_blueprint_slot",
+    "derived",
+    "cached",
+    "loaded_node",
+)
+FOREIGN_CAPTURE_KINDS = {
+    kind for kind in CAPTURE_KINDS if kind.startswith("foreign")
+} | {"loaded_node"}
+STEP_CAPTURE_KINDS = {"node", "automatic_node"}
+
+
+def claim_named_capture(
+    job: PipelineJob, kind: str, ordinal: int, mode: str, tmp_path: Path
+) -> tuple[StreamProtocol, DictSource | None]:
+    """Offer a stream with the matrix's shared name and return any binding needed for execution."""
+    value = 3 + 5 * ordinal
+    project = SelectDataColumns(["x"])
+    if kind == "root":
+        return src(CAPTURE_NAME, value), None
+    source = src(f"matrix_upstream_{ordinal}", value)
+    if kind == "prebuilt":
+        return project(source), None
+    if kind == "arrow":
+        return raw(source), None
+    if kind == "node":
+        with job:
+            return project(source, label=CAPTURE_NAME), None
+    if kind == "automatic_node":
+        with job:
+            return echo.pod(source), None
+    if kind == "explicit_slot":
+        return SourceNode.from_stream(source, name=CAPTURE_NAME), source
+    if kind == "implicit_slot":
+        stream = raw(source)
+        with job:
+            project(stream, label="claim_implicit_slot")
+        return next(
+            node for node in job.source_pods.values() if node.bound_source is stream
+        ), None
+    if kind == "cached":
+        return CachedSource(
+            src(CAPTURE_NAME, value), cache_database=InMemoryArrowDatabase()
+        ), None
+    foreign_graph = Pipeline("foreign") if "blueprint" in kind else new_job()
+    with foreign_graph:
+        if kind == "derived":
+            echo.pod(source, label=CAPTURE_NAME)
+        elif kind.endswith("_slot"):
+            project(src(CAPTURE_NAME, value), label="upstream")
+        else:
+            project(source, label=CAPTURE_NAME)
+    if kind == "derived":
+        run(cast(PipelineJob, foreign_graph), mode)
+        return foreign_graph.nodes[CAPTURE_NAME].as_source(source_id=CAPTURE_NAME), None
+    if kind == "loaded_node":
+        path = tmp_path / f"foreign-{ordinal}.json"
+        foreign_graph.save(path)
+        foreign_graph = PipelineJob.load(path)
+    return foreign_graph.nodes[CAPTURE_NAME], None
+
+
+CAPTURE_PAIRS = [
+    pytest.param(
+        holder,
+        incoming,
+        False,
+        id=(
+            f"accepted-{holder}-then-{incoming}"
+            if {holder, incoming} <= STEP_CAPTURE_KINDS
+            else f"{holder}-then-{incoming}"
+        ),
+    )
+    for holder in CAPTURE_KINDS
+    for incoming in CAPTURE_KINDS
+] + [
+    pytest.param(
+        kind,
+        kind,
+        True,
+        id=f"same-{kind}" if kind in FOREIGN_CAPTURE_KINDS else f"accepted-same-{kind}",
+    )
+    for kind in CAPTURE_KINDS
+]
+
+
+@pytest.mark.parametrize(("holder", "incoming", "same"), CAPTURE_PAIRS)
+def test_capture_namespace_cross_product(
+    holder: str,
+    incoming: str,
+    same: bool,
+    mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orcapod.pipeline import base
+
+    both_steps = {holder, incoming} <= STEP_CAPTURE_KINDS
+    if not same and not both_steps:
+        # Distinct non-root kinds normally derive different hash suffixes.
+        # Give them the same candidate name without equating their contents.
+        monkeypatch.setattr(
+            base,
+            "slot_name_for",
+            lambda stream: (
+                slot_name_for(stream)
+                if isinstance(stream, base.RootSource)
+                else CAPTURE_NAME
+            ),
+        )
+    job = new_job()
+    held, binding = claim_named_capture(job, holder, 0, mode, tmp_path)
+    if holder in FOREIGN_CAPTURE_KINDS:
+        with pytest.raises(InconsistentSourceError, match="from outside this job"):
+            with job:
+                double.pod(held, label="first_branch")
+        assert not job.graph.nodes
+        return
+
+    with job:
+        double.pod(held, label="first_branch")
+        if same:
+            triple.pod(held, label="second_branch")
+    if not same:
+        assert CAPTURE_NAME in job.nodes
+    if not same:
+        if both_steps:
+            candidate, _ = claim_named_capture(job, incoming, 1, mode, tmp_path)
+            with job:
+                triple.pod(candidate, label="second_branch")
+        else:
+            before = snapshot(job)
+            message = (
+                "from outside this job"
+                if incoming in FOREIGN_CAPTURE_KINDS
+                else "already holds|different sources would take|distinct source objects"
+            )
+            with pytest.raises(
+                (InconsistentSourceError, SourceSlotNameCollisionError), match=message
+            ):
+                candidate, _ = claim_named_capture(job, incoming, 1, mode, tmp_path)
+                with job:
+                    triple.pod(candidate, label="second_branch")
+            assert snapshot(job) == before
+
+    if binding is not None:
+        job.bind(sources={CAPTURE_NAME: binding})
+    run(job, mode)
+    # Main returns these values for the accepted same-object cases and for
+    # independently named computations with duplicate step display labels.
+    assert job.first_branch.as_table(columns={"sort_by_tags": True})[
+        "doubled"
+    ].to_pylist() == [6, 8]
+    if same or both_steps:
+        expected = [9, 12] if same else [24, 27]
+        assert (
+            job.second_branch.as_table(columns={"sort_by_tags": True})[
+                "tripled"
+            ].to_pylist()
+            == expected
+        )
+    else:
+        assert "second_branch" not in job.nodes
 
 
 @pytest.mark.parametrize(

@@ -1542,6 +1542,7 @@ class SourceNode(SourceNodeBase):
     """
 
     _declared_stream: StreamProtocol | None = None
+    _capture_owner: object | None = None
 
     def _typed_zero_row_table(self) -> "pa.Table | None":
         """The slot's zero-row table from its own Arrow schemas (ITL-640).

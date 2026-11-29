@@ -1484,9 +1484,14 @@ def test_schema_declaration_gives_each_job_its_own_binding(
     assert first_slot.bound_source is None
     first.bind(sources={"a": original})
 
+    second_declaration = SourceNode(
+        name=declaration.name,
+        tag_schema=declaration.tag_schema,
+        data_schema=declaration.data_schema,
+    )
     with PipelineJob(database=InMemoryArrowDatabase()) as second:
-        total.pod(declaration, label="result")
-        product.pod(declaration, label="reused")
+        total.pod(second_declaration, label="result")
+        product.pod(second_declaration, label="reused")
     second_slot = second.nodes["a"]
     assert isinstance(second_slot, SourceJobNode)
     assert second_slot is not first_slot

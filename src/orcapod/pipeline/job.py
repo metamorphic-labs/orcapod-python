@@ -761,6 +761,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             chain((slot for slot, _ in rebinding), nodes),
             rebinding=rebinding,
         )
+        for _, source in rebinding:
+            if source is not None:
+                self._capture_input_key(source, {}, binding=True)
         require_consistent_sources(
             ((f"node {node.label!r}", node) for node in nodes), rebinding
         )
@@ -1073,6 +1076,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         )
 
         pipeline = Pipeline(name=self._name, auto_compile=False)
+        pipeline._from_compiled_job = True
         pipeline._hash_graph = bp_hash_graph
         pipeline._graph_edges = new_graph_edges
         pipeline._persistent_node_map = new_node_map

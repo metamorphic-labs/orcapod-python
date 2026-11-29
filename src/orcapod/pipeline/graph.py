@@ -106,6 +106,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         super().__init__(name=name, tracker_manager=tracker_manager)
         self._auto_compile = auto_compile
         self._loaded = False
+        self._from_compiled_job = False
         # A loaded blueprint's operator input keys in argument order (ITL-1417).
         self._loaded_input_keys: dict[str, list[str]] = {}
         self._saved_keys: dict[str, str] = {}
@@ -129,13 +130,23 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
     # ------------------------------------------------------------------
 
     def _validate_capture_state(self) -> None:
-        if self._loaded:
-            from orcapod.errors import InconsistentSourceError
+        from orcapod.errors import InconsistentSourceError
 
+        if self._loaded:
             raise InconsistentSourceError(
                 "Capturing into a loaded pipeline is not supported yet (ITL-1559). "
                 "Rebuild the pipeline from its original code before adding steps."
             )
+        if self._from_compiled_job:
+            raise InconsistentSourceError(
+                "Capturing into a job-derived pipeline is not supported yet "
+                "(ITL-1559). Rebuild the pipeline from its original code before adding steps."
+            )
+
+    def compile(self) -> None:
+        """Compile live captures. A blueprint projected from a job is already compiled."""
+        if not self._from_compiled_job:
+            super().compile()
 
     def _remember_wire_keys(
         self, captured: dict[str, PodInvocation | cp.StreamProtocol]
