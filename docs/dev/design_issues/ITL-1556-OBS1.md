@@ -32,12 +32,12 @@ A filter that promotes `ObserverEventsLostWarning` to an error still raises it.
 The run issues one `ObserverEventsLostWarning` after
 keeping the completed summary. The warning points to the `run()` call, the
 `run_async()` await, or the event loop's resumption site for a separately scheduled
-coroutine. A run with successful rows still issues the warning from Orcapod if
-caller frame access is denied. A completed run reports observer losses even when
-preparing or issuing the row-failure warning raises. When both warnings raise ordinary exceptions, the
-row-warning error propagates. An interrupt during delivery of the observer warning
-logs the totals and propagates. If a `KeyboardInterrupt` or `SystemExit` follows an
-ordinary row-warning error, it propagates with the row-warning error as its cause.
+coroutine. If caller frame access is denied, the run issues the observer warning
+from Orcapod. A completed run reports observer losses even when preparing or
+issuing the row-failure warning raises. When both warnings raise ordinary
+exceptions, the row-warning error propagates. An interrupt or cancellation during
+delivery of the observer warning logs the totals and propagates, with an earlier
+ordinary row-warning error as its cause.
 
 A run that raises before keeping a summary reports the losses in the logs. A job
 node's own `run()` takes no observer. Observers passed directly to an orchestrator or

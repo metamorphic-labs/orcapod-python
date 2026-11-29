@@ -68,6 +68,7 @@ SCENARIOS = (
     "loss-frame-audit",
     "loss-frame-audit-error",
     "row-and-loss",
+    "row-and-loss-frame-audit",
     "custom",
     "composite",
 )
@@ -89,20 +90,29 @@ class _RunRecord(TypedDict):
 
 
 class _StyledLine(str):
+    """A line whose custom formatter raises."""
+
     @override
     def __format__(self, format_spec: str, /) -> str:
+        """Fail when interpolated into a warning message."""
         raise RuntimeError("custom line formatter")
 
 
 class _StyledMessage(str):
+    """An error message that yields styled lines."""
+
     @override
     def splitlines(self, keepends: bool = False) -> list[str]:
+        """Preserve the raising formatter on each line."""
         return [_StyledLine(line) for line in super().splitlines(keepends)]
 
 
 class _RowError(ValueError):
+    """A row failure with a custom multiline message."""
+
     @override
     def __str__(self) -> str:
+        """Return the message that exercises warning formatting."""
         return _StyledMessage("first line\nsecond line")
 
 
@@ -142,6 +152,7 @@ class _Recorder:
     def __init__(
         self, calls: list[list[object]], name: str, path: tuple[str, ...] = ()
     ) -> None:
+        """Share the call log with observers created for nested scopes."""
         self.calls: list[list[object]] = calls
         self.name: str = name
         self.path: tuple[str, ...] = path
@@ -152,10 +163,12 @@ class _Recorder:
         return _Recorder(self.calls, self.name, self.path + path)
 
     def __getattr__(self, method: str) -> Callable[..., _RecordedLogger | None]:
+        """Expose only observer hooks and the data logger factory."""
         if not (method.startswith("on_") or method == "create_data_logger"):
             raise AttributeError(method)
 
         def call(*args: object, **kwargs: object) -> _RecordedLogger | None:
+            """Record the hook arguments and provide a logger when requested."""
             self.calls.append(
                 [
                     self.name,
@@ -178,12 +191,14 @@ class _RecordedLogger(NoOpLogger):
     def __init__(
         self, calls: list[list[object]], name: str, path: tuple[str, ...]
     ) -> None:
+        """Keep the same scope and call log as the creating observer."""
         self.calls: list[list[object]] = calls
         self.name: str = name
         self.path: tuple[str, ...] = path
 
     @override
     def record(self, **kwargs: object) -> None:
+        """Record the captured output without writing it to a store."""
         self.calls.append([self.name, self.path, "record", _record_value(kwargs)])
 
 
@@ -196,6 +211,7 @@ class _ObserverStore:
         refuse: bool,
         path: tuple[str, ...] = (),
     ) -> None:
+        """Carry the shared call log and write policy into this scope."""
         self.calls: list[list[object]] = calls
         self.refuse: bool = refuse
         self.path: tuple[str, ...] = path
@@ -236,6 +252,7 @@ def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
         "loss-frame-audit",
         "loss-frame-audit-error",
         "row-and-loss",
+        "row-and-loss-frame-audit",
     )
     store = cast(
         "ArrowDatabaseProtocol",
@@ -261,7 +278,12 @@ def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
         MAIN, columns={key: col.slice(0, 1) for key, col in MAIN.columns.items()}
     )
     job = PipelineJob(name="observer-comparison", database=InMemoryArrowDatabase())
-    fails = scenario in ("continue", "fail_fast", "row-and-loss")
+    fails = scenario in (
+        "continue",
+        "fail_fast",
+        "row-and-loss",
+        "row-and-loss-frame-audit",
+    )
     with job:
         _ = (_fail if fails else _succeed).pod(
             make_source(spec, arrangement), label="result"
@@ -269,6 +291,7 @@ def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
     policy = "fail_fast" if scenario == "fail_fast" else "continue"
 
     async def run_async() -> RunSummary:
+        """Call the async entry point from its own auditable caller frame."""
         return await job.run_async(
             orchestrator=AsyncPipelineOrchestrator(error_policy=policy),
             observer=observer,
@@ -341,6 +364,7 @@ def _probe() -> None:
     audit_caller = False
 
     def audit(event: str, args: tuple[object, ...]) -> None:
+        """Deny only caller attribution for the selected job run."""
         if event == "sys._getframe" and audit_caller:
             (frame,) = args
             assert isinstance(frame, FrameType)
@@ -431,6 +455,7 @@ def test_run_behavior_matches_reviewed_main(tmp_path: Path, path: str) -> None:
             "loss-frame-audit",
             "loss-frame-audit-error",
             "row-and-loss",
+            "row-and-loss-frame-audit",
         ):
             assert {kind: entry["count"] for kind, entry in losses.items()} == {
                 "status": 2,
@@ -445,6 +470,12 @@ def test_run_behavior_matches_reviewed_main(tmp_path: Path, path: str) -> None:
                 actual["outcome"] = expected["outcome"]
             else:
                 assert recorded and recorded[-1][1] == "ObserverEventsLostWarning"
+                if scenario == "row-and-loss-frame-audit":
+                    assert expected["outcome"] == [
+                        "raised",
+                        ["PermissionError", "caller frame access denied"],
+                    ]
+                    assert recorded[-1][3] == "orcapod/utils/warning_utils.py"
                 assert recorded[:-1] == warnings_before
                 _ = recorded.pop()
         else:

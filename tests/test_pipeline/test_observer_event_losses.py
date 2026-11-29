@@ -692,7 +692,9 @@ def test_completion_warning_interrupt_propagates_after_report(
         assert caplog.text.count("Observer events were not recorded in this run:") == 1
 
 
-@pytest.mark.parametrize("interrupt_type", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize(
+    "interrupt_type", [KeyboardInterrupt, SystemExit, asyncio.CancelledError]
+)
 def test_observer_warning_interrupt_takes_precedence_over_promoted_row_warning(
     arrangement: Arrangement,
     run_job: Callable[[PipelineJob, Any], RunSummary],

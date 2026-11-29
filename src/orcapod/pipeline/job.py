@@ -150,16 +150,17 @@ def _with_counter(
 
 def _warn_run_completion(summary: RunSummary) -> None:
     """Issue both completion warnings, preserving interrupts and reporting errors."""
+    row_error: BaseException | None = None
     caller: FrameType | None
     try:
         caller = sys._getframe(2)  # pyright: ignore[reportPrivateUsage]  # the frame that called, awaited or resumed the run
-    except Exception:
+    except Exception as error:
         if not summary.ok:
-            raise
-        # A loss-only run still reports its losses if caller attribution is denied.
+            if not summary.lost_observer_events:
+                raise
+            row_error = error
         caller = None
 
-    row_error: BaseException | None = None
     if not summary.ok and caller is not None:
         try:
             warn_row_failures(summary, caller)
@@ -171,9 +172,7 @@ def _warn_run_completion(summary: RunSummary) -> None:
         except BaseException as error:
             if row_error is None:
                 raise
-            if isinstance(error, (KeyboardInterrupt, SystemExit)) and isinstance(
-                row_error, Exception
-            ):
+            if not isinstance(error, Exception) and isinstance(row_error, Exception):
                 raise error from row_error
             raise row_error from error
     if row_error is not None:
