@@ -1078,6 +1078,28 @@ def test_raw_arrow_chains_reuse_warm_legacy_content_hash(
     assert raw.content_hash()
 
 
+@pytest.mark.parametrize("explicit_hasher", [False, True])
+def test_raw_arrow_content_hash_uses_the_same_hasher_for_the_leaf(
+    explicit_hasher: bool,
+) -> None:
+    """An explicit hasher supplies the leaf digest without changing default hashes."""
+    import pyarrow as pa
+
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+
+    raw = ArrowTableStream(pa.table({"x": [1, 2]}))
+    hasher = (
+        SemanticAwarePythonHasher(hasher_id="raw_stream_test_v1")
+        if explicit_hasher
+        else raw.data_context.semantic_hasher
+    )
+    source_chain = _source_leaf(hasher.hash_object(raw.identity_structure()))
+    expected = SemanticAwarePythonHasher(hasher_id=CONTENT_HASH_LABEL).hash_object(
+        (raw.pipeline_hash(hasher), source_chain)
+    )
+    assert raw.content_hash(hasher if explicit_hasher else None) == expected
+
+
 @pytest.mark.parametrize("cached", [False, True])
 def test_plain_derived_binding_has_no_content_when_origin_is_unbound(
     cached: bool,

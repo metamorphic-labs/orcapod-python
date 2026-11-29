@@ -400,7 +400,7 @@ class ArrowTableStream(StreamBase):
         """Use the canonical table digest as the source entry of a raw stream."""
         if self.producer is None:
             digest = (
-                ContentIdentifiableBase.content_hash(self)
+                ContentIdentifiableBase.content_hash(self, walk.hasher)
                 if walk.include_sources
                 else None
             )
