@@ -24,10 +24,17 @@ import pandas as pd
 import polars as pl
 import pyarrow as pa
 
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    capture_output_bindings,
+    require_current_bindings,
+    require_current_outputs,
+)
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
+    graph_hash,
     reading_identity_chains,
     require_builtin_operator_identity,
 )
@@ -499,6 +506,7 @@ class CompleteStreamFeed:
         """
         self._stream = stream
         self._batches: deque[pa.RecordBatch] | None = None
+        self._bindings: OutputBindings | None = None
         self._failure: BaseException | None = None
 
     async def next(self) -> pa.RecordBatch | None:
@@ -507,22 +515,28 @@ class CompleteStreamFeed:
         The stream's table is read on the first call, not when the channel is opened;
         batches with no rows are skipped.
         """
+        if self._bindings is None:
+            self._bindings = capture_output_bindings(self._stream)
+        else:
+            require_current_bindings(self._bindings)
         if self._failure is not None:
             # The stream was read once and preparing its batches failed: the same
             # error again, never a second read of the stream.
             raise self._failure
         if self._batches is None:
             try:
-                self._batches = deque(
+                batches = deque(
                     batch
                     for batch in self._row_built_table().to_batches(
                         max_chunksize=SOURCE_BATCH_ROWS
                     )
                     if batch.num_rows
                 )
+                require_current_bindings(self._bindings)
             except BaseException as failure:
                 self._failure = failure
                 raise
+            self._batches = batches
         return self._batches.popleft() if self._batches else None
 
     def _row_built_table(self) -> pa.Table:
@@ -715,6 +729,21 @@ def _rename_map(
 class StreamBase(TraceableBase, IdentityChainsMixin):
     _recording_trackers: tuple[ReferenceType[TrackerProtocol], ...] = ()
 
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Return the pipeline's identity with its current sources."""
+        return IdentityChainsMixin.content_hash(self, hasher)
+
+    def pipeline_hash(
+        self, hasher: SemanticHasherProtocol | None = None
+    ) -> ContentHash:
+        """Return the structure hash after checking for stale materialized inputs."""
+        require_current_outputs(self)
+        return super().pipeline_hash(hasher)
+
+    def _object_hash(self) -> ContentHash:
+        """Keep unbound stream declarations usable in graph sets and dictionaries."""
+        return graph_hash(self)
+
     def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
         """Remember recording provenance where a tracker supports weak references."""
         recordings: list[ReferenceType[TrackerProtocol]] = []
@@ -781,6 +810,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def upstreams(self) -> tuple[StreamProtocol, ...]: ...
 
     def identity_structure(self) -> Any:
+        require_current_outputs(self)
         producer = self.producer
         if producer is not None:
             if reading_identity_chains():
@@ -1513,6 +1543,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         Returns:
             The input channel.
         """
+        require_current_outputs(self)
         return InputChannel(self, CompleteStreamFeed(self))
 
     async def async_iter_data(

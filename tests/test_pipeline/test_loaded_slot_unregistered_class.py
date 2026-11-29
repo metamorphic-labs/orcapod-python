@@ -152,7 +152,7 @@ _SCRIPT = textwrap.dedent(
         from orcapod.core.nodes.source_node import SourceJobNode
 
         unbound_slots = {
-            label: [node.pipeline_hash().to_string(), node.content_hash().to_string()]
+            label: [node.pipeline_hash().to_string(), node.node_hash().to_string()]
             for label, node in job.nodes.items()
             if isinstance(node, SourceJobNode)
         }
@@ -207,8 +207,8 @@ def test_a_job_loaded_before_its_class_is_registered_reads_like_the_saved_job(
     assert "bind_error" not in loaded, loaded.get("bind_error")
     assert loaded.pop("_reused") == {"add": 2, "read_u": 2}
     # Each source slot has its saved hashes as soon as it is loaded, before any bind:
-    # the saving run's pipeline hash, and the content hash the job file records for
-    # the slot (a bound slot's content hash is its source's, compared below).
+    # the saving run's pipeline hash and the declaration hash the job file records.
+    # A bound slot's combined content hash is compared below.
     job_file = json.loads((tmp_path / "work" / "job.json").read_text())
     file_content_hashes = {
         descriptor["label"]: descriptor["content_hash"]
@@ -343,8 +343,8 @@ _NULLABLE_SCRIPT = textwrap.dedent(
         bound = SourceJobNode.from_stream(wrapped)
         bound.bound_source = exact
         print(json.dumps({
-            "renamed_keeps_content_hash": renamed.content_hash() == slot.content_hash(),
-            "same_name_keeps_content_hash": same_name.content_hash() == slot.content_hash(),
+            "renamed_keeps_node_hash": renamed.node_hash() == slot.node_hash(),
+            "same_name_keeps_node_hash": same_name.node_hash() == slot.node_hash(),
             "renamed_keeps_pipeline_hash": renamed.pipeline_hash() == slot.pipeline_hash(),
             "wrapped_keeps_pipeline_hash": wrapped.pipeline_hash() == slot.pipeline_hash(),
             "wrapped_then_bound_schema": str(bound.output_schema()[1]["p"]),
@@ -393,12 +393,12 @@ def test_saving_a_loaded_job_again_keeps_a_pending_columns_nullability(
 def test_copies_of_a_loaded_slot_keep_its_pending_types_and_name_bound_hashes(
     nullable_job,
 ) -> None:
-    """A copy keeps pending types; only a copy of the same name keeps its content hash."""
+    """A copy keeps pending types; only a copy of the same name keeps its node hash."""
     _, run = nullable_job
     copies = run("copies")
     assert copies == {
-        "renamed_keeps_content_hash": False,
-        "same_name_keeps_content_hash": True,
+        "renamed_keeps_node_hash": False,
+        "same_name_keeps_node_hash": True,
         "renamed_keeps_pipeline_hash": True,
         "wrapped_keeps_pipeline_hash": True,
         "wrapped_then_bound_schema": "classes.Exact | None",

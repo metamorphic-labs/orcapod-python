@@ -50,7 +50,7 @@ def _tables() -> dict[str, pa.Table]:
 
 
 _FLAT_HASHES: dict[str, object] = {
-    "stream_content": "e34f7e47f388b93db0403fe3e882ea4c2c7ce30cdcf7937eb928868e6aeaf93a",
+    "stream_content": "86460e734be42343da463a937d38d43a8a270620e9bbd462626856ee292c83e1",
     "stream_pipeline": "747ee6e5014ea0a4a4da0f444f4279aa2019e47e519885a40e04b96faff3d74e",
     # Moved once for ITL-1425: the source id gained its kind part and the class name
     # left the source identity. Nothing else here moved.
@@ -70,7 +70,7 @@ MAIN_HASHES: dict[str, dict[str, object]] = {
     "small": _FLAT_HASHES,
     "large": _FLAT_HASHES,
     "nested": {
-        "stream_content": "413fa479269c7957fef99caca81336f0d94c0cb240160c831e4b7b719c0a3ff1",
+        "stream_content": "603263d8aa0f37022f0d38cb1ffd8b0e74849201c4aea405802c55fa97dc418f",
         "stream_pipeline": "89426b05815ca2e3ec349814707b2651e9f7e1aa7157ce4775e8111323511f19",
         "source_content": "9851cc289be4a79695c34e56eacc7076101f1398bea0a246fa4ff076d90f2a4d",
         "source_pipeline": "89426b05815ca2e3ec349814707b2651e9f7e1aa7157ce4775e8111323511f19",
@@ -80,7 +80,7 @@ MAIN_HASHES: dict[str, dict[str, object]] = {
         ],
     },
     "list_of_struct": {
-        "stream_content": "145c0f2bdd30c6ded9e29067f7d6fa7649b18712ee75cb9a6c5eb6582500075e",
+        "stream_content": "fdcc8b67a0c73a9c16d9c9aca3357f44ebd812d29782ae25655344380e146967",
         "stream_pipeline": "9a7003a144808be6f9809ae7fe15411197bf88b634c14248ff5dee1bdce0134a",
         "source_content": "91ad02d3713495a846c48efcdb80b04dcc1796a9d3b68864d4665e0b9dd1e436",
         "source_pipeline": "9a7003a144808be6f9809ae7fe15411197bf88b634c14248ff5dee1bdce0134a",

@@ -37,27 +37,36 @@ class StreamsOnRead(Mapping[Any, "StreamProtocol"]):
             build: Builds a node's stream from its rows, given ``(rows, node)``.
             keep: Keep a stream once built, so a second read returns it again.
         """
-        self._rows = dict(rows)
+        self._node_ids = {node: id(node) for node in rows}
+        # A live node's content hash can move after binding. The same node must
+        # still find the output of this run, including on its first lookup.
+        self._entries = {
+            id(node): (node, node_rows) for node, node_rows in rows.items()
+        }
         self._build = build
         self._keep = keep
-        self._built: dict[Any, StreamProtocol] = {}
+        self._built: dict[int, StreamProtocol] = {}
 
     def __getitem__(self, node: Any) -> "StreamProtocol":
-        if node in self._built:
-            return self._built[node]
-        stream = self._build(self._rows[node], node)
+        key = id(node)
+        if key not in self._entries:
+            key = self._node_ids[node]
+        if key in self._built:
+            return self._built[key]
+        original_node, rows = self._entries[key]
+        stream = self._build(rows, original_node)
         if self._keep:
-            self._built[node] = stream
+            self._built[key] = stream
         return stream
 
     def __contains__(self, node: object) -> bool:
-        return node in self._rows
+        return id(node) in self._entries or node in self._node_ids
 
     def __iter__(self) -> Iterator[Any]:
-        return iter(self._rows)
+        return (node for node, _ in self._entries.values())
 
     def __len__(self) -> int:
-        return len(self._rows)
+        return len(self._entries)
 
 
 @dataclass

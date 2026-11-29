@@ -937,9 +937,9 @@ keeps its old identity; do not change it (ITL-956).
 The tags_as_data argument is provisional and may be removed (ITL-1020), so when in
 doubt start with a data-tag, or start with data and promote it to a data-tag if needed.
 
-### Two identity chains
+### Three identity chains
 
-Every pipeline element has two parallel hashes:
+Pipeline structure, bound sources, and slot names contribute to three hashes:
 
 1. content_hash() — the pipeline bound to its named sources: schema, topology and source
    identity. For a source it is a stable address, not a digest of its rows (developer,
@@ -956,9 +956,9 @@ Every pipeline element has two parallel hashes:
    in the order given, or sorted by the key columns with hash_in_key_order=True, ITL-1272). A
    ListSource has no rule of its own (developer, November 21, 2026, ITL-1272): its elements
    and tag function enter only through that default and its output schema (their types), and
-   with a given source_id it is an address like every other source (the review of every source's identity is ITL-1311). A downstream stream or node hashes its
-   pod's identity plus its upstreams' content hashes; a function pod's identity is its uri,
-   not its body. The uri holds the hash of the output schema, a set of named, typed outputs
+   with a given source_id it is an address like every other source (the review of every source's identity is ITL-1311). A downstream stream or node hashes the pair of its pipeline hash and
+   source chain under the label defined in `core/identity_chains.py`. A function pod's
+   identity is its uri, not its body. The uri holds the hash of the output schema, a set of named, typed outputs
    in no order (developer, November 17, 2026, ITL-1244): reordering output_keys changes it
    only when a key's type changes; when a name now receives another value (same-typed keys
    reordered without the returned values, or the reverse), what the function computes
@@ -970,6 +970,9 @@ Every pipeline element has two parallel hashes:
    pipelines bound to different sources (__node_content_hash).
 2. pipeline_hash() — schema + topology only. Ignores data content. Used for DB path scoping
    so that different sources with identical Arrow schemas share database tables.
+3. node_hash() — the pipeline hash with its name chain. The name chain still exists
+   when a contributing slot is unbound. Bound graph keys use content identity while
+   unbound graph declarations use name-based identity.
 
 Base case: RootSource.pipeline_identity_structure() returns the Arrow schema identity of
 its tag and data schemas (below, "Schemas are hashed as Arrow schemas").

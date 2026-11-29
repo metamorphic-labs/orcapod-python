@@ -661,6 +661,10 @@ class UnboundSourceError(RuntimeError):
     """
 
 
+class StaleOutputError(InputValidationError):
+    """A materialized output was produced under an earlier source-slot binding."""
+
+
 class SourceSpecMismatchError(InputValidationError, ValueError):
     """Raised for an incompatible source binding or a cycle in live inputs.
 

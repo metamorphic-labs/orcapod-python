@@ -16,22 +16,22 @@ from typing import TYPE_CHECKING, Any
 
 from typing_extensions import override
 
+from orcapod.core.output_bindings import identity_lock, invalidate_output_lineage
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import validate_source_table
-from orcapod.core.streams.view import (
-    ViewStatus,
-    StreamView,
-    head_of,
-)
-from orcapod.errors import live_input_cycle_error
-from orcapod.types import ColumnConfig
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
 )
+from orcapod.core.streams.view import (
+    StreamView,
+    ViewStatus,
+    head_of,
+)
+from orcapod.errors import live_input_cycle_error
 from orcapod.protocols.core_protocols import SourceProtocol
-from orcapod.types import ContentHash, Schema
+from orcapod.types import ColumnConfig, ContentHash, Schema
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -172,9 +172,11 @@ class SourceProxy(RootSource):
             raise ValueError(f"Cannot bind source to SourceProxy: {'; '.join(errors)}")
 
         self._validate_delegate_schema(source)
-        self._delegate = source
-        # Another source's data now stands behind the proxy (ITL-1102).
-        self._update_modified_time()
+        with identity_lock:
+            self._delegate = source
+            invalidate_output_lineage()
+            # Another source's data now stands behind the proxy (ITL-1102).
+            self._update_modified_time()
 
     def unbind(self) -> SourceProtocol | None:
         """Remove and return the bound source, reverting to proxy behavior.
@@ -182,10 +184,12 @@ class SourceProxy(RootSource):
         Returns:
             The previously bound source, or ``None`` if none was bound.
         """
-        delegate = self._delegate
-        self._delegate = None
-        self._update_modified_time()
-        return delegate
+        with identity_lock:
+            delegate = self._delegate
+            self._delegate = None
+            invalidate_output_lineage()
+            self._update_modified_time()
+            return delegate
 
     @property
     @override

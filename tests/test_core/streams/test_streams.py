@@ -404,16 +404,19 @@ class TestArrowTableStreamIdentityStructure:
     # -- with-source branch (source is not None) -----------------------------
 
     def _make_named_producer(self, name: str) -> PodProtocol:
-        """Return a minimal ContentIdentifiableBase with a fixed identity."""
-        from orcapod.core.base import ContentIdentifiableBase
+        """Return a producer with both a content and pipeline identity."""
+        from orcapod.core.base import TraceableBase
 
-        class NamedProducer(ContentIdentifiableBase):
+        class NamedProducer(TraceableBase):
             def __init__(self, n: str) -> None:
                 super().__init__()
                 self._name = n
 
             def identity_structure(self):
                 return (self._name,)
+
+            def pipeline_identity_structure(self):
+                return self.identity_structure()
 
             def argument_symmetry(self, streams):
                 return tuple(streams)

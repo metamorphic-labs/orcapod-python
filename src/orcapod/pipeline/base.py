@@ -8,8 +8,9 @@ from collections.abc import Callable, Hashable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
+from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes.function_node import FunctionNodeBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.dag import OrcaDAG
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.protocols.hashing_protocols import IdentityChainProtocol
 else:
     nx = LazyModule("networkx")
 
@@ -359,20 +361,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Check whether a capture can be recorded and resolve its graph keys.
 
         Non-source nodes in ``_persistent_node_map`` are keyed by the
-        corresponding ``PodInvocation.content_hash()`` string.  For
-        ``PipelineJob`` (where ``source_node_class`` is ``SourceJobNode``),
-        a bound ``SourceJobNode`` delegates its ``content_hash()`` to the
-        underlying concrete source, so invocation and compiled-node hashes
-        agree throughout the graph.
-
-        For ``Pipeline`` (where ``source_node_class`` is ``SourceNode``), a
-        concrete ``RootSource`` upstream is promoted to a ``SourceNode`` whose
-        identity is ``("source_node", name, tag_schema, data_schema)`` — a
-        different structure from the raw source.  As a result the compiled
-        ``FunctionNode`` / ``OperatorNode``'s own ``content_hash()`` may
-        diverge from the invocation hash used as its key.  This is intentional:
-        the hash-graph topology is always built from raw stream hashes, and
-        ``_persistent_node_map`` uses those same keys for consistent lookup.
+        corresponding invocation's content hash while bound, and its node
+        hash while unbound. A ``Pipeline`` promotes concrete inputs to
+        unbound source declarations when it compiles. The persistent node map
+        keeps the keys from capture so its topology can still be resolved.
 
         Args:
             invocation: The pod invocation to record.
@@ -392,8 +384,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._validate_capture_sources(inputs)
         uses = tuple(self._source_uses(invocation))
         require_live_source_bindings(stream for _, stream in uses)
-        key = invocation.content_hash().to_string()
-        input_keys = tuple(upstream.content_hash().to_string() for upstream in inputs)
+        key = graph_hash(invocation).to_string()
+        input_keys = tuple(self._input_graph_key(upstream) for upstream in inputs)
         # Checked before anything is recorded, so a refused invocation leaves the
         # graph as it was. A restriction does not change a source's identity, so the
         # pipeline keeps one restriction (or none) per source identity, whatever
@@ -404,6 +396,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_one_restriction(stream for _, stream in uses)
 
         return key, input_keys
+
+    def _input_graph_key(self, upstream: StreamProtocol) -> str:
+        """Return the capture graph key for an invocation input."""
+        return graph_hash(upstream).to_string()
 
     def _remember_invocation(
         self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]
@@ -664,7 +660,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 if len(explicitly_named) == 1:
                     # A computed label can coincide with an otherwise unique explicit one.
                     nodes = [node for node in nodes if node is not explicitly_named[0]]
-                sorted_nodes = sorted(nodes, key=lambda n: n.content_hash().to_string())
+                sorted_nodes = sorted(nodes, key=lambda n: graph_hash(n).to_string())
                 i = 1
                 for node in sorted_nodes:
                     key = f"{label}_{i}"
@@ -780,7 +776,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         for node_hash, node in self._persistent_node_map.items():
             if isinstance(node, source_node_cls):
-                source_streams[node.content_hash().to_string()] = node
+                source_streams[
+                    graph_hash(cast("IdentityChainProtocol", node)).to_string()
+                ] = node
             elif isinstance(node, fn_node_cls):
                 if node._function_pod is None:
                     raise RuntimeError(
@@ -869,10 +867,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_consistent_sources(invocation_source_uses(graph.invocations))
         instance._source_streams = dict(graph.source_streams)
         for inv in graph.invocations:
-            key = inv.content_hash().to_string()
-            input_keys = tuple(
-                up.content_hash().to_string() for up in inv.input_streams
-            )
+            key = graph_hash(inv).to_string()
+            input_keys = tuple(graph_hash(up).to_string() for up in inv.input_streams)
             instance._remember_invocation(key, inv, input_keys)
             instance._hash_graph.add_node(key)
             for input_key in input_keys:
