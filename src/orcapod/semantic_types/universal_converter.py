@@ -152,7 +152,7 @@ def _override_builder_value(value: pa.Scalar[Any] | None) -> Any:
             pa.DurationScalar,
         ),
     ):
-        return value.value
+        return value.value  # pyright: ignore[reportAttributeAccessIssue]  # Date32Scalar.value is present at runtime; the stubs omit it.
     if isinstance(value, pa.StructScalar):
         return {name: _override_builder_value(child) for name, child in value.items()}
     if isinstance(value, pa.ListScalar):
