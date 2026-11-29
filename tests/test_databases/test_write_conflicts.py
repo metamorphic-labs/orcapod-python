@@ -6,7 +6,7 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from sqlite3 import IntegrityError
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pyarrow as pa
 import pytest
@@ -207,6 +207,15 @@ class _NativeIdType(pa.ExtensionType):
         return cls(storage_type)
 
 
+class _NativeCompositeIdType(_NativeIdType):
+    """Expose a hashable tuple while retaining the supplied storage type."""
+
+    @override
+    def __arrow_ext_scalar_class__(self) -> type[_CompositeKeyScalar]:
+        """Decode nested storage to a hashable tuple."""
+        return _CompositeKeyScalar
+
+
 _PRIMITIVE_IDS = [
     pytest.param(pa.bool_(), True, id="bool"),
     *[
@@ -366,17 +375,98 @@ def test_delta_skip_pending_timestamp_extension_id_preserves_nanoseconds(
         pa.unregister_extension_type(extension.extension_name)
 
 
-@pytest.mark.parametrize("tick", [1001, -1001])
-def test_delta_strict_add_rejects_persisted_timestamp_extension_id(
-    tmp_path: Path, tick: int
+@pytest.mark.parametrize("handle", ["writer", "reopened"])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+@pytest.mark.parametrize("layout", ["root", "struct", "list"])
+@pytest.mark.parametrize(
+    ("unit", "tick", "stored_tick", "tz"),
+    [
+        ("ns", 1001, 1, None),
+        ("ns", -1001, -1, "America/New_York"),
+        ("ns", 1000, 1, None),
+        ("ms", 1, 1000, None),
+        ("s", 1, 1_000_000, None),
+    ],
+)
+def test_delta_duplicate_policy_for_persisted_timestamp_extension_id(
+    tmp_path: Path,
+    handle: str,
+    skip_duplicates: bool,
+    layout: str,
+    unit: Literal["s", "ms", "ns"],
+    tick: int,
+    stored_tick: int,
+    tz: str | None,
 ) -> None:
-    """The writer and a fresh handle both recognize the ID read from storage."""
-    extension = _NativeIdType(pa.timestamp("ns"))
-    ids = pa.ExtensionArray.from_storage(
-        extension, pa.array([tick], type=extension.storage_type)
+    """Both handles recognize the committed ID and still write a distinct ID."""
+
+    def extension_for(timestamp: pa.DataType) -> _NativeIdType:
+        """Wrap the timestamp in the layout under test."""
+        if layout == "struct":
+            return _NativeCompositeIdType(pa.struct([("ts", timestamp)]))
+        if layout == "list":
+            return _NativeCompositeIdType(pa.large_list(timestamp))
+        return _NativeIdType(timestamp)
+
+    def ids_at(ext: pa.ExtensionType, value: int) -> "pa.ExtensionArray[Any]":
+        """Build an ID with the given physical timestamp tick."""
+        item = (
+            {"ts": value}
+            if layout == "struct"
+            else [value]
+            if layout == "list"
+            else value
+        )
+        return pa.ExtensionArray.from_storage(
+            ext, pa.array([item], type=ext.storage_type)
+        )
+
+    extension = extension_for(
+        pa.timestamp(unit) if tz is None else pa.timestamp(unit, tz)
     )
+    first = pa.table({"id": ids_at(extension, tick), "v": ["first"]})
+    pa.register_extension_type(cast(Any, extension))
+    try:
+        writer = DeltaTableDatabase(tmp_path)
+        writer.add_records(PATH, first, flush=True)
+        reopened = DeltaTableDatabase(tmp_path)
+        persisted = reopened.get_all_records(PATH, record_id_column="id")
+        assert persisted is not None
+        held_type = persisted["id"].type
+        assert isinstance(held_type, pa.ExtensionType)
+        held_timestamp = pa.timestamp("us") if tz is None else pa.timestamp("us", "UTC")
+        assert held_type == extension_for(held_timestamp)
+        assert persisted["id"].equals(
+            pa.chunked_array([ids_at(held_type, stored_tick)])
+        )
+
+        db = reopened if handle == "reopened" else writer
+        repeat = persisted.set_column(1, "v", pa.array(["repeat"]))
+        if not skip_duplicates:
+            with pytest.raises(ValueError, match="already exist.*stored"):
+                db.add_records(PATH, repeat)
+        distinct = pa.table({"id": ids_at(held_type, tick), "v": ["distinct"]})
+        db.add_records(PATH, distinct, skip_duplicates=skip_duplicates, flush=True)
+        if skip_duplicates:
+            db.add_records(PATH, repeat, skip_duplicates=True, flush=True)
+        stored = DeltaTableDatabase(tmp_path).get_all_records(
+            PATH, record_id_column="id"
+        )
+        assert stored is not None
+        assert stored.num_rows == 2
+        assert set(stored["v"].to_pylist()) == {"distinct", "first"}
+    finally:
+        pa.unregister_extension_type(extension.extension_name)
+
+
+def test_delta_strict_add_rejects_persisted_nested_date_extension_id(
+    tmp_path: Path,
+) -> None:
+    """A nested date written as milliseconds is compared as committed days."""
+    extension = _NativeCompositeIdType(pa.struct([("day", pa.date64())]))
+    storage = pa.array([{"day": 86_400_001}], type=extension.storage_type)
     first = pa.table(
-        {"id": ids, "tag_a": ["a"], "tag_b": ["b"], "v": ["first"], "w": [1]}
+        {"id": pa.ExtensionArray.from_storage(extension, storage), "v": [1]}
     )
     pa.register_extension_type(cast(Any, extension))
     try:
@@ -385,17 +475,11 @@ def test_delta_strict_add_rejects_persisted_timestamp_extension_id(
         reopened = DeltaTableDatabase(tmp_path)
         persisted = reopened.get_all_records(PATH, record_id_column="id")
         assert persisted is not None
-        assert persisted["id"].type == _NativeIdType(pa.timestamp("us"))
-        repeat = persisted.set_column(3, "v", pa.array(["repeat"]))
-        for db in (reopened, writer):
-            with pytest.raises(ValueError, match="already exist.*stored"):
-                db.add_records(PATH, repeat)
-        writer.flush()
-        stored = DeltaTableDatabase(tmp_path).get_all_records(
-            PATH, record_id_column="id"
+        assert persisted["id"].type == _NativeCompositeIdType(
+            pa.struct([("day", pa.date32())])
         )
-        assert stored is not None
-        assert stored.equals(persisted)
+        with pytest.raises(ValueError, match="already exist.*stored"):
+            writer.add_records(PATH, persisted)
     finally:
         pa.unregister_extension_type(extension.extension_name)
 

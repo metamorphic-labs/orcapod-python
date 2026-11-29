@@ -1865,6 +1865,25 @@ def _primitive_id_value(scalar: pa.Scalar[Any]) -> Hashable:
         return _ArrowIdKey(scalar)
 
 
+def _delta_changes_id_keys(arrow_type: pa.DataType) -> bool:
+    """Whether Delta's native temporal conversions can change an ID key."""
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        return _delta_changes_id_keys(arrow_type.storage_type)
+    if pa.types.is_dictionary(arrow_type):
+        return _delta_changes_id_keys(arrow_type.value_type)
+    if pa.types.is_timestamp(arrow_type):
+        # Even exact conversions can change the integer ticks used by nested keys.
+        return arrow_type.unit != "us" or arrow_type.tz not in (None, "UTC")
+    if pa.types.is_date64(arrow_type):
+        # Delta's Arrow schema maps native dates to day counts.
+        return True
+    # Struct fields, list items, and the key and value of a map's entries struct.
+    return any(
+        _delta_changes_id_keys(arrow_type.field(i).type)
+        for i in range(arrow_type.num_fields)
+    )
+
+
 def _composite_id_value(scalar: pa.Scalar[Any] | None) -> object:
     """Represent a nested Arrow value independently of its physical layout."""
     if scalar is None or not scalar.is_valid:
@@ -4287,21 +4306,14 @@ class DeltaTableDatabase:
             )
 
         if delta_table is None:
-            inserted_ids = self._non_null_ids(combined_table)
-            id_type = self._id_storage_type(
-                combined_table.schema.field(self.RECORD_ID_COLUMN).type
+            # Use the written layout: plain nanosecond timestamps and dates
+            # requiring a type record have already become integer ticks.
+            id_type = combined_table.schema.field(self.RECORD_ID_COLUMN).type
+            inserted_ids = (
+                None
+                if _delta_changes_id_keys(id_type)
+                else self._non_null_ids(combined_table)
             )
-            if pa.types.is_timestamp(id_type) and id_type.unit == "ns":
-                # Plain nanosecond timestamps have already become integer ticks.
-                # Delta writes native timestamps inside extensions at microsecond
-                # precision. A lossy cast requires a fresh scan of the written IDs.
-                try:
-                    _ = pc.cast(
-                        self._id_storage(combined_table),
-                        pa.timestamp("us", tz=id_type.tz),
-                    )
-                except pa.ArrowInvalid:
-                    inserted_ids = None
             # Tells this create's table from one another writer creates again at the
             # path before it is reloaded (``_CommittedSnapshot.create_token``).
             create_token = uuid.uuid4().hex
