@@ -49,7 +49,7 @@ class PendingCommits:
         self._guards: dict[str, dict[bytes, PendingCommit]] = {}
         self._schema_checks: dict[str, Callable[[pa.Schema], None]] = {}
         self._receipts: dict[str, set[bytes]] = {}
-        self._durable_receipts: dict[str, set[bytes]] = {}
+        self._peer_receipts: dict[str, dict[bytes, bool]] = {}
         self._receipt_lock = Lock()
 
     def record_receipts(self, key: str, ids: set[bytes]) -> None:
@@ -58,17 +58,23 @@ class PendingCommits:
             with self._receipt_lock:
                 self._receipts.setdefault(key, set()).update(ids)
 
-    def note_durable_receipts(self, key: str, ids: set[bytes]) -> None:
-        """Remember a peer's successful commit only for our queued receipts."""
+    def note_peer_receipts(
+        self, key: str, ids: set[bytes], *, same_connection: bool
+    ) -> None:
+        """Remember peer commits for queued receipts, preferring the same connection."""
         with self._receipt_lock:
             matching = ids & self._receipts.get(key, set())
             if matching:
-                self._durable_receipts.setdefault(key, set()).update(matching)
+                evidence = self._peer_receipts.setdefault(key, {})
+                for record_id in matching:
+                    evidence[record_id] = same_connection or evidence.get(
+                        record_id, False
+                    )
 
-    def has_durable_receipt(self, key: str, record_id: bytes) -> bool:
-        """Return whether a peer has committed this queued receipt."""
+    def receipt_peer_evidence(self, key: str, record_id: bytes) -> bool | None:
+        """Return whether the peer used our connection, or None without evidence."""
         with self._receipt_lock:
-            return record_id in self._durable_receipts.get(key, ())
+            return self._peer_receipts.get(key, {}).get(record_id)
 
     def has_receipts(self, key: str, ids: set[bytes]) -> bool:
         """Return whether this batch contains completed deliveries."""
@@ -183,11 +189,17 @@ class PendingCommits:
     def forget(self, key: str, ids: set[bytes]) -> None:
         """Forget dependencies for records that are leaving the queue."""
         with self._receipt_lock:
-            for receipts in (self._receipts, self._durable_receipts):
-                if key in receipts:
-                    receipts[key].difference_update(ids)
-                    if not receipts[key]:
-                        del receipts[key]
+            receipts = self._receipts.get(key)
+            if receipts is not None:
+                receipts.difference_update(ids)
+                if not receipts:
+                    del self._receipts[key]
+            evidence = self._peer_receipts.get(key)
+            if evidence is not None:
+                for record_id in ids:
+                    _ = evidence.pop(record_id, None)
+                if not evidence:
+                    del self._peer_receipts[key]
         if key not in self._batches:
             self._schema_checks.pop(key, None)
         guards = self._guards.get(key)
@@ -215,6 +227,11 @@ _recording_receipt: ContextVar[bool] = ContextVar("recording_receipt", default=F
 _record_observer: ContextVar[RecordObserver | None] = ContextVar(
     "_record_observer", default=None
 )
+
+
+def observing_records() -> bool:
+    """Return whether the caller needs record acceptance or durability evidence."""
+    return _record_observer.get() is not None
 
 
 @contextmanager

@@ -24,7 +24,7 @@ from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from threading import Lock
 from typing import Any, cast
-from weakref import WeakSet, WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -32,6 +32,7 @@ import pyarrow.compute as pc
 from orcapod.databases._pending_commits import (
     PendingCommit,
     PendingCommits,
+    observing_records,
     report_queue,
     report_records,
 )
@@ -76,9 +77,10 @@ CONNECTOR_DATABASE_TYPE = "connector_arrow_database"
 _SQL_HINT_LENGTH = 27
 _SQL_DIGEST_LENGTH = 32
 
-# Peers pass commit evidence only to live queues for the same database. The
-# queued table key also carries the schema. Nothing records receipt history.
-_receipt_queues: WeakValueDictionary[tuple[str, int, str], WeakSet[PendingCommits]] = (
+# A shared endpoint identifies candidates for peer evidence. The queued table
+# key also carries the schema. Nothing records receipt history.
+_ReceiptPeers = WeakKeyDictionary[PendingCommits, PostgreSQLConnector]
+_receipt_queues: WeakValueDictionary[tuple[str, int, str], _ReceiptPeers] = (
     WeakValueDictionary()
 )
 _receipt_queue_lock = Lock()
@@ -86,14 +88,14 @@ _receipt_queue_lock = Lock()
 
 def _connect_receipt_queue(
     connector: PostgreSQLConnector, pending: PendingCommits
-) -> WeakSet[PendingCommits]:
+) -> _ReceiptPeers:
     """Register a pending queue for commits by another local PostgreSQL handle."""
     identity = connector._receipt_store_identity()  # pyright: ignore[reportPrivateUsage]  # private store tracking
     with _receipt_queue_lock:
         queues = _receipt_queues.get(identity)
         if queues is None:
-            queues = _receipt_queues[identity] = WeakSet()
-        queues.add(pending)
+            queues = _receipt_queues[identity] = WeakKeyDictionary()
+        queues[pending] = connector
     return queues
 
 
@@ -216,7 +218,7 @@ class ConnectorArrowDatabase:
                 on_empty=self._discard_pending_duplicate_policy,
             )
         )
-        self._receipt_peers: WeakSet[PendingCommits] | None = None
+        self._receipt_peers: _ReceiptPeers | None = None
         if _root is not None:
             self._receipt_peers = _root._receipt_peers
         elif isinstance(connector, PostgreSQLConnector):
@@ -971,10 +973,14 @@ class ConnectorArrowDatabase:
             self._pending_commits.finish(record_key, committed=True)
             if self._receipt_peers is not None:
                 with _receipt_queue_lock:
-                    peers = tuple(self._receipt_peers)
-                for peer in peers:
+                    peers = tuple(self._receipt_peers.items())
+                for peer, connector in peers:
                     if peer is not self._pending_commits:
-                        peer.note_durable_receipts(record_key, ids)
+                        peer.note_peer_receipts(
+                            record_key,
+                            ids,
+                            same_connection=connector is self._connector,
+                        )
         finally:
             if record_key not in self._pending_batches:
                 self._discard_pending_duplicate_policy(record_key)
@@ -1068,10 +1074,18 @@ class ConnectorArrowDatabase:
                     table = self._find_committed_table(
                         self._path_to_table_name(full_path), full_path, schema=schema
                     )
-                if table is not None and self._pending_commits.has_durable_receipt(
-                    record_key, record_id
-                ):
-                    report_records(record_key, added=set(), durable={record_id})
+                if table is not None and observing_records():
+                    evidence = self._pending_commits.receipt_peer_evidence(
+                        record_key, record_id
+                    )
+                    if evidence is True or (
+                        evidence is False
+                        and isinstance(self._connector, PostgreSQLConnector)
+                        and self._connector._has_committed_record(  # pyright: ignore[reportPrivateUsage]  # confirm peer evidence on the writer session
+                            table, self.RECORD_ID_COLUMN, record_id
+                        )
+                    ):
+                        report_records(record_key, added=set(), durable={record_id})
                 return self._handle_record_id_column(filtered, record_id_column)
 
         # Check committed

@@ -12,6 +12,7 @@ import pyarrow as pa
 import pytest
 from typing_extensions import override
 
+import orcapod.pipeline.job as job_module
 from orcapod import PipelineJob, function_pod
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
@@ -1067,7 +1068,7 @@ async def test_failed_attachment_write_preserves_original_error(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", JOB_RUNNERS)
-async def test_load_only_ignores_transient_opaque_queue_probe_failure(
+async def test_load_only_skips_opaque_queue_probe(
     runner: str, source: ArrowTableSource, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A forwarding wrapper needs no queue identity for a load-only run."""
@@ -1076,11 +1077,10 @@ async def test_load_only_ignores_transient_opaque_queue_probe_failure(
     with job:
         total.pod(source, label="sum")
 
-    def fail_guard(*args: object) -> None:
-        raise psycopg.OperationalError("could not read the current schema")
-
-    monkeypatch.setattr(ConnectorArrowDatabase, "guard_record", fail_guard)
+    probe = Mock(wraps=job_module._shared_queue)  # pyright: ignore[reportPrivateUsage]  # observe the job's queue probe
+    monkeypatch.setattr(job_module, "_shared_queue", probe)
     await _run(job, runner, load_only=True)
+    probe.assert_not_called()
 
 
 @pytest.mark.asyncio

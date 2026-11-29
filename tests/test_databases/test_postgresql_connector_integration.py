@@ -769,6 +769,81 @@ async def test_postgresql_attachment_receipt_retry(
 
 
 @pytest.mark.postgres
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", JOB_RUNNERS)
+async def test_attachment_receipt_replay_checks_the_writer_backend(
+    connector: PostgreSQLConnector,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: str,
+) -> None:
+    """A proxy endpoint can route two open connections to different backends."""
+    delivered: list[int] = []
+
+    def deliver(ctx: InvocationContext, value: int) -> None:
+        delivered.append(value)
+
+    def job_for(value: int) -> PipelineJob:
+        source = DictSource(
+            data=[{"tag": value, "value": value}],
+            tag_columns=["tag"],
+            tag_only_columns=True,
+            source_id="input",
+        )
+        job = PipelineJob(name="job", database=InMemoryArrowDatabase())
+        with job:
+            _ = SideEffectPod(deliver)(source, label="sink")
+        job.nodes["sink"].attach_databases(pipeline_database=attached)
+        return job
+
+    # Model the libpq endpoint reported by a routing proxy. The actual
+    # connectors still have independent tables and transactions.
+    monkeypatch.setattr(
+        PostgreSQLConnector, "_receipt_store_identity", lambda _: ("proxy", 5432, "db")
+    )
+    attached = ConnectorArrowDatabase(connector)
+    await _run(job_for(0), runner)
+    (path,) = attached.list_table_paths()
+    job = job_for(1)
+    with patch.object(
+        attached, "flush", side_effect=OSError("temporary flush failure")
+    ):
+        with pytest.raises(OrcapodDatabaseWriteError):
+            await _run(job, runner)
+    receipts = attached.get_all_records(path, record_id_column="receipt_id")
+    assert receipts is not None and receipts.num_rows == 2
+
+    _, _, _, schema = connector.current_location()
+    other_name = f"test_{uuid.uuid4().hex[:12]}"
+    other_database = sql.Identifier(other_name)
+    base_dsn = _base_dsn()
+    other_dsn = f"{base_dsn} dbname={other_name} options=-csearch_path={schema}"
+    with psycopg.connect(base_dsn, autocommit=True) as admin:
+        _ = admin.execute(sql.SQL("CREATE DATABASE {}").format(other_database))
+        try:
+            with psycopg.connect(other_dsn, autocommit=True) as other_admin:
+                _ = other_admin.execute(
+                    sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema))
+                )
+            with PostgreSQLConnector(other_dsn) as other_connector:
+                peer = ConnectorArrowDatabase(other_connector)
+                peer.add_records(
+                    path, receipts, record_id_column="receipt_id", flush=True
+                )
+
+            # Use a fresh queue to verify what is actually durable on the writer.
+            committed = ConnectorArrowDatabase(connector)
+            rows = committed.get_all_records(path)
+            assert rows is not None and rows.num_rows == 1
+            job.nodes["sink"].clear_cache()
+            await _run(job, runner)
+            rows = committed.get_all_records(path)
+            assert rows is not None and rows.num_rows == 2
+            assert delivered == [0, 1]
+        finally:
+            _ = admin.execute(sql.SQL("DROP DATABASE {}").format(other_database))
+
+
+@pytest.mark.postgres
 def test_attachment_retry_survives_replay_in_a_different_schema(
     connector: PostgreSQLConnector, monkeypatch: pytest.MonkeyPatch
 ) -> None:
