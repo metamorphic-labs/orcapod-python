@@ -245,6 +245,12 @@ nodes (sources, operators, function pods, side-effect pods) and the streams betw
 laid out left to right. Here is `job` as the last line of a cell, after its run, with the
 `rates` node selected:
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 ![The diagram of the tutorial job in JupyterLab: the sources sessions and units on the left, through column selections and a join into the function pod rates, then GroupBy, a selection and the function pod session_means on the right; the sources are marked bound and every other node current, the vertical and collapse checkboxes next to the zoom buttons are unticked, and the details panel of the selected node rates lists its tag and data columns, the node it reads from and the row counts of the last run](notebooks-diagram-light.png#gh-light-mode-only)
 ![The diagram of the tutorial job in JupyterLab's dark theme: the sources sessions and units on the left, through column selections and a join into the function pod rates, then GroupBy, a selection and the function pod session_means on the right; the sources are marked bound and every other node current, the vertical and collapse checkboxes next to the zoom buttons are unticked, and the details panel of the selected node rates lists its tag and data columns, the node it reads from and the row counts of the last run](notebooks-diagram-dark.png#gh-dark-mode-only)
 

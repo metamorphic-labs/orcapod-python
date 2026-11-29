@@ -94,6 +94,13 @@
       "name": "git_hash",
       "nullable": true,
       "python_type": "str"
+    },
+    {
+      "arrow_type": "large_list<item: large_string>",
+      "meaning": "the output names in declared order on every new row. Null means the row predates this column. Nothing compares this column today",
+      "name": "output_keys",
+      "nullable": true,
+      "python_type": "list[str] | None"
     }
   ]
 }

@@ -1176,6 +1176,12 @@ IDs, and a `sink_pod` delivers it again. Because every key includes the hash of 
 data, no result is ever paired with the wrong row; a function's stored result for that data
 is reused rather than recomputed.
 
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 Every source accepts `record_id_columns`, one or several key columns whose values name the
 row instead (`{"unit":"u1","time":1700000000}`), so the record ID follows the row. Both
 system tags must be stable: when you omit `source_id` an in-memory source is named after a

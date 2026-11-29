@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import pathlib
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -20,12 +21,15 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.databases import DeltaTableDatabase
+from orcapod.errors import ProvisionalHashWarning
+from orcapod.invocation import InvocationContext
 from orcapod.pipeline import Pipeline
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.side_effects import SideEffectPod, SideEffectPodConfig
 from orcapod.sources import DictSource
 from orcapod.streams import ViewStatus
+from orcapod.utils.provisional import reset_provisional_use_warnings
 
 ROWS = 3
 SIDE_EFFECT_NODES = ("delivered", "tail")
@@ -121,6 +125,37 @@ def test_a_loaded_job_lists_its_side_effect_nodes(
     assert set(loaded.nodes) == set(job.nodes) == {"s", "delivered", "down", "tail"}
     for label in SIDE_EFFECT_NODES:
         assert loaded.nodes[label].label == label
+
+
+@pytest.mark.parametrize("load_job_first", [True, False])
+def test_loading_side_effect_nodes_shares_the_pod_construction_warning(
+    saved: tuple[PipelineJob, list[int], pathlib.Path], load_job_first: bool
+) -> None:
+    """Either loader warns once, shared by further loads and live construction."""
+    job, _, job_path = saved
+    blueprint_path = job_path.with_name("blueprint.json")
+    job.compiled_pipeline.save(blueprint_path)
+    routes = [(PipelineJob.load, job_path), (Pipeline.load, blueprint_path)]
+    if not load_job_first:
+        routes.reverse()
+
+    def deliver(_ctx: InvocationContext, _x: int) -> None:
+        """Accept a delivery."""
+
+    reset_provisional_use_warnings()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ProvisionalHashWarning)
+            for load, path in routes:
+                _ = load(path)
+                assert len(caught) == 1
+            _ = SideEffectPod(deliver)
+        assert len(caught) == 1
+        assert caught[0].category is ProvisionalHashWarning
+        assert str(caught[0].message).startswith("SideEffectPod is provisional.")
+        assert caught[0].filename == __file__
+    finally:
+        reset_provisional_use_warnings()
 
 
 def test_a_restored_side_effect_node_has_its_saved_identity_and_position(
