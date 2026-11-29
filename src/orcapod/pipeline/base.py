@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections import ChainMap
-from collections.abc import Callable, Hashable, Iterable, Iterator
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -426,7 +426,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # Stage new entries until validation succeeds.
         return ChainMap({}, self._capture_stream_keys)
 
-    def _remember_capture_stream_keys(self, keys: dict[int, CaptureStreamKeys]) -> None:
+    def _remember_capture_stream_keys(
+        self, keys: Mapping[int, CaptureStreamKeys]
+    ) -> None:
         """Memoize keys without holding on to streams that coalesced at capture."""
         owner = ref(self)
         for identity, (stream, legacy, key) in keys.items():
