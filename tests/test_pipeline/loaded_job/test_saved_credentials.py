@@ -41,6 +41,7 @@ PASSWORD = "synthetic-postgres-password"
 SSL_PASSWORD = "synthetic-ssl-password"
 CLEAN_DSN = "postgresql://user@localhost:5432/mydb?application_name=app%20name"
 PUBLIC_OPTIONS = {
+    "AWS_ACCESS_KEY_ID": "synthetic-access-key-id",
     "AWS_REGION": "us-east-1",
     "aws_DEFAULT_region": "us-east-2",
     "AWS_ENDPOINT_URL": "https://storage.example.test",
@@ -48,7 +49,6 @@ PUBLIC_OPTIONS = {
     "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "true",
 }
 PRIVATE_OPTIONS = {
-    "AWS_ACCESS_KEY_ID": "synthetic-access-key",
     "AWS_SECRET_ACCESS_KEY": SECRET,
     "AWS_SESSION_TOKEN": "synthetic-session-token",
     "AZURE_STORAGE_SAS_KEY": "synthetic-sas",
@@ -114,7 +114,7 @@ def test_delta_job_and_cached_source(
 ) -> None:
     if via_upath:
         upath_options = {
-            "key": PRIVATE_OPTIONS["AWS_ACCESS_KEY_ID"],
+            "key": PUBLIC_OPTIONS["AWS_ACCESS_KEY_ID"],
             "secret": SECRET,
             "token": PRIVATE_OPTIONS["AWS_SESSION_TOKEN"],
             "client_kwargs": {"endpoint_url": PUBLIC_OPTIONS["AWS_ENDPOINT_URL"]},
@@ -124,7 +124,10 @@ def test_delta_job_and_cached_source(
         database = DeltaTableDatabase(
             UPath("s3://test-bucket/data", **cast("dict[str, Any]", upath_options))
         )
-        public = {"AWS_ENDPOINT_URL": PUBLIC_OPTIONS["AWS_ENDPOINT_URL"]}
+        public = {
+            key: PUBLIC_OPTIONS[key]
+            for key in ("AWS_ACCESS_KEY_ID", "AWS_ENDPOINT_URL")
+        }
     else:
         options = PUBLIC_OPTIONS | PRIVATE_OPTIONS
         if reverse:
@@ -211,9 +214,9 @@ def test_delta_job_and_cached_source(
                 "aws_skip_signature": "false",
                 "aws_sse_kms_key_id": "alias/test-key",
                 "aws_connect_timeout": "5s",
+                "access_key_id": "fixture-key-id",
             },
             (
-                "access_key_id",
                 "secret_access_key",
                 "aws_token",
                 "aws_sse_customer_key_base64",
@@ -290,7 +293,7 @@ def test_delta_omits_credential_options_from_upstream_parsers(
     # FromStr parsers in object_store 0.13.2 (aws/azure/gcp src/*/builder.rs)
     # and delta-rs (crates/catalog-unity/src/lib.rs) on dependency upgrades.
     native_keys = """
-        access_key_id aws_access_key_id secret_access_key aws_secret_access_key
+        secret_access_key aws_secret_access_key
         token session_token aws_token aws_session_token
         sse_customer_key_base64 aws_sse_customer_key_base64
         access_key account_key master_key azure_storage_access_key
@@ -304,7 +307,7 @@ def test_delta_omits_credential_options_from_upstream_parsers(
         unity_client_secret databricks_client_secret
     """.split()
     legacy_secret_keys = """
-        aws_access_key_id_dynamodb aws_secret_access_key_dynamodb
+        aws_secret_access_key_dynamodb
         aws_session_token_dynamodb
         certificate_password google_bearer_token
     """.split()
@@ -312,7 +315,7 @@ def test_delta_omits_credential_options_from_upstream_parsers(
     # Each opendal-service-<service>/src/config.rs declares fields and aliases.
     opendal_keys = {
         "s3": """
-            access_key_id aws_access_key_id secret_access_key aws_secret_access_key
+            secret_access_key aws_secret_access_key
             session_token aws_session_token aws_token token
             server_side_encryption_customer_key aws_sse_customer_key_base64
         """,
@@ -325,15 +328,14 @@ def test_delta_omits_credential_options_from_upstream_parsers(
         "gcs": """
             credential google_service_account_key service_account_key token
         """,
-        "oss": "access_key_id access_key_secret security_token",
-        "obs": "access_key_id secret_access_key",
-        "cos": "secret_id secret_key",
+        "oss": "access_key_secret security_token",
+        "obs": "secret_access_key",
+        "cos": "secret_key",
         "tos": """
-            access_key_id tos_access_key_id volcengine_access_key_id
             secret_access_key tos_secret_access_key volcengine_secret_access_key
             security_token tos_security_token volcengine_session_token
         """,
-        "b2": "application_key_id application_key",
+        "b2": "application_key",
         "swift": "token temp_url_key",
         "webhdfs": "delegation",
         "webdav": "password token",
@@ -437,6 +439,67 @@ def test_delta_preserves_credential_locators_and_role_options(
     resaved_path = tmp_path / "resaved.json"
     job.save(resaved_path)
     assert saved["database"]["storage_options"] == options
+    assert resaved_path.read_bytes() == path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("uri", "keys"),
+    [
+        (
+            "s3://fixtures/data",
+            "access_key_id aws_access_key_id aws_access_key_id_dynamodb",
+        ),
+        (
+            "az://fixtures/data",
+            "account_name azure_storage_account_name client_id azure_client_id "
+            "azure_storage_client_id tenant_id azure_tenant_id azure_storage_tenant_id "
+            "authority_id azure_authority_id azure_storage_authority_id "
+            "azure_object_id object_id azure_msi_resource_id msi_resource_id",
+        ),
+        (
+            "uc://catalog/schema/fixture",
+            "client_id unity_client_id databricks_client_id",
+        ),
+        (
+            "opendal+s3://fixtures/data",
+            "opendal.access_key_id opendal.aws_access_key_id",
+        ),
+        (
+            "opendal+tos://fixtures/data",
+            "opendal.access_key_id opendal.tos_access_key_id opendal.volcengine_access_key_id",
+        ),
+        ("opendal+b2://fixtures/data", "opendal.application_key_id"),
+        ("opendal+cos://fixtures/data", "opendal.secret_id"),
+        (
+            "opendal+azblob://fixtures/data",
+            "opendal.account_name opendal.azure_storage_account_name",
+        ),
+        (
+            "opendal+azdls://fixtures/data",
+            "opendal.account_name opendal.client_id opendal.tenant_id",
+        ),
+        ("opendal+webhdfs://fixtures/data", "opendal.user_name"),
+        ("opendal+webdav://fixtures/data", "opendal.username"),
+        ("opendal+ftp://fixtures/data", "opendal.user"),
+        ("opendal+sftp://localhost/data", "opendal.user"),
+    ],
+)
+def test_delta_preserves_identifiers_as_on_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uri: str, keys: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    options = {
+        spelling: f"  fixture-λ/{spelling}  "
+        for key in keys.split()
+        for spelling in (key, key.upper(), key.title())
+    }
+    path = tmp_path / "job.json"
+    saved = _save(path, _arrow_source(), DeltaTableDatabase(uri, options))
+    assert saved["database"]["storage_options"] == options
+
+    job = PipelineJob.load(path)
+    resaved_path = tmp_path / "resaved.json"
+    job.save(resaved_path)
     assert resaved_path.read_bytes() == path.read_bytes()
 
 

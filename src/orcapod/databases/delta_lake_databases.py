@@ -1831,17 +1831,14 @@ class _CommittedSnapshot:
 # crates/opendal/src/config.rs strips "opendal." and forwards the remainder to the
 # services enabled in python/Cargo.toml. Their OpenDAL 0.56.0 config.rs fields and
 # serde aliases supply the prefixed spellings below. Include a key only when
-# its value is itself secret material (including access-key credentials and
-# inline service-account keys). Preserve file locators, role identifiers
-# including AWS external IDs, and other non-secret configuration verbatim.
+# its value carries secret material, such as the signing half of an access-key
+# pair or an inline service-account key. Preserve identifiers such as access-key
+# IDs and role ARNs, file locators, and other non-secret values verbatim.
 _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
     {
         "access_key",
-        "access_key_id",
         "access_token",
         "account_key",
-        "aws_access_key_id",
-        "aws_access_key_id_dynamodb",
         "aws_secret_access_key",
         "aws_secret_access_key_dynamodb",
         "aws_session_token",
@@ -1868,12 +1865,9 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
         "google_service_account_key",
         "master_key",
         "opendal.access_key",
-        "opendal.access_key_id",
         "opendal.access_key_secret",
         "opendal.account_key",
         "opendal.application_key",
-        "opendal.application_key_id",
-        "opendal.aws_access_key_id",
         "opendal.aws_secret_access_key",
         "opendal.aws_session_token",
         "opendal.aws_sse_customer_key_base64",
@@ -1893,7 +1887,6 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
         "opendal.sas_key",
         "opendal.sas_token",
         "opendal.secret_access_key",
-        "opendal.secret_id",
         "opendal.secret_key",
         "opendal.security_token",
         "opendal.server_side_encryption_customer_key",
@@ -1901,10 +1894,8 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
         "opendal.session_token",
         "opendal.temp_url_key",
         "opendal.token",
-        "opendal.tos_access_key_id",
         "opendal.tos_secret_access_key",
         "opendal.tos_security_token",
-        "opendal.volcengine_access_key_id",
         "opendal.volcengine_secret_access_key",
         "opendal.volcengine_session_token",
         "sas_key",
