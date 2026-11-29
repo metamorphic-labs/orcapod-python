@@ -210,7 +210,7 @@ class IdentityWalk:
         pending = [element]
         active = {id(element)}
         try:
-            while pending:
+            while True:
                 current = pending[-1]
                 self._consumer = current
                 try:
@@ -225,7 +225,8 @@ class IdentityWalk:
                     pending.append(upstream)
                 else:
                     active.remove(id(pending.pop()))
-            return chains
+                    if not pending:
+                        return chains
         finally:
             self._consumer = None
 
