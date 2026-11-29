@@ -664,7 +664,7 @@ def test_zero_width_lists_keep_the_original_converter_validation() -> None:
         (PlainPoint, f"Unsupported Python type: {PlainPoint}."),
         (
             Annotated[PlainPoint, _METADATA],
-            "Unsupported generic type: <class 'typing.Annotated'>",
+            f"Unsupported generic type: {Annotated}",
         ),
         (PlainPoint | None, f"Unsupported Python type: {PlainPoint}."),
     ],
