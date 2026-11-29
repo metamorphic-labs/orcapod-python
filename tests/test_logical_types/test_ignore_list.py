@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pyarrow as pa
 import pytest
@@ -66,10 +66,10 @@ def test_invalid_value_hash_does_not_reserve_ignore_list_name(
     """A corrected declaration can register in the same process."""
 
     class CorrectedLabelled(LogicalLabelled):
-        EXTENSION_NAME = "orcapod.test.corrected_labelled"
+        EXTENSION_NAME: ClassVar[str] = "orcapod.test.corrected_labelled"
 
     class InvalidLabelled(CorrectedLabelled):
-        VALUE_HASH = "labelled"
+        VALUE_HASH: ClassVar[str] = "labelled"
 
     monkeypatch.setattr(contexts_package, "_registry", JSONDataContextRegistry())
     default = _converter(contexts_package.get_default_context())

@@ -341,9 +341,12 @@ def _family(
     with _LOCK:
         family = _FAMILIES.get(extension_name)
         if family is None:
-            validate_value_hash(value_hash)
             family = _ExtensionFamily(
-                extension_name, storage_type, version, options, value_hash
+                extension_name,
+                storage_type,
+                version,
+                options,
+                validate_value_hash(value_hash),
             )
             _FAMILIES[extension_name] = family
         elif (
