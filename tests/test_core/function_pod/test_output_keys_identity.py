@@ -9,8 +9,8 @@ type, in no order (the schema hash sorts field names, as for every schema). So:
   When a name then receives another value (the keys swapped without the returned
   values, or the reverse), it is like an edit of the body: it changes what the
   function computes, so it needs a major version bump (the uri holds only the
-  major); a check of the stored function variation data on a cache hit is ITL-1253
-  (strict xfail below). Swapping the keys with the returned values changes nothing;
+  major). Reuse stays the default while the declared order is recorded for a later
+  opt-in check (ITL-1253). Swapping the keys with the returned values changes nothing;
 * the input parameters are in no part of the uri (names and order);
 * a function with one output key has the identity the golden values pin.
 
@@ -509,55 +509,37 @@ def test_a_saved_and_loaded_job_keeps_the_declared_order(
     assert _values(node.as_source(), keys) == _expected_values(mixed3, keys)
 
 
-# ---------------------------------------------------------------------------
-# Open issues
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="ITL-1253 (needs ITL-1256: the output keys in the stored signature hash): "
-    + "a cache hit whose stored function variation data differs from the current "
-    + "function is served silently",
+@pytest.mark.parametrize(
+    "orchestrator",
+    [SyncPipelineOrchestrator, AsyncPipelineOrchestrator],
+    ids=["sync", "async"],
 )
 @pytest.mark.parametrize("shape", list(SHAPES))
 @pytest.mark.parametrize("n", [2, 3])
-def test_a_same_typed_swap_is_never_served_the_other_orders_rows_silently(
-    n: int, shape: str
+def test_a_same_typed_swap_reuses_the_first_orders_rows_by_default(
+    n: int, shape: str, orchestrator: type
 ) -> None:
-    """Same-typed keys swapped without the returned values share a uri: the second job
-    finds the first's rows, which give each name the other value.
-
-    What the safety net must do: either compute the second order's own values, or
-    say so (a warning or an error); never serve the first order's values under the
-    second order's names without a word. It needs two changes: the stored variation
-    data must tell the two orders apart (ITL-1256: the output keys enter the stored
-    signature hash) and a cache hit must compare it (ITL-1253). Only the assertion is
-    the expected failure (``raises=AssertionError``): an error from the run, such as a
-    future mismatch error, fails the test instead of hiding as an expected failure.
-    """
+    """ITL-1253 keeps reuse without an output-order check as the decided default."""
     fn = FUNCTIONS[("same", n)]
     first, second = _orders(n)[0], _orders(n)[-1]
     database = InMemoryArrowDatabase()
-    warned = False
-    job = None
-    for keys in (first, second):
+
+    def build_job(keys: tuple[str, ...]) -> PipelineJob:
         job = PipelineJob(name="outputs", database=database)
         with job:
             FunctionPod.from_fn(fn, output_keys=list(keys))(
                 _source(PLAIN, shape), label="outputs"
             )
-        with warnings.catch_warnings(record=True) as recorded:
-            warnings.simplefilter("always")
-            job.run()
-        # Only the last (second) run's warnings count.
-        warned = bool(recorded)
-    assert job is not None
-    served_its_own = _values(job.nodes_by_label["outputs"], second) == _expected_values(
-        fn, second
-    )
-    assert served_its_own or warned
+        return job
+
+    build_job(first).run(orchestrator=orchestrator())
+    job = build_job(second)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        counts = job.run(orchestrator=orchestrator()).nodes_by_label["outputs"]
+    assert not recorded
+    assert (counts.computed, counts.reused) == (0, 6)
+    assert _values(job.nodes_by_label["outputs"], first) == _expected_values(fn, first)
 
 
 def test_a_dict_returned_for_a_tuple_annotation_is_refused() -> None:

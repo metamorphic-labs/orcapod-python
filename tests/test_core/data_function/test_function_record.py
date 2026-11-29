@@ -3,6 +3,7 @@
 Every result row records, beside the function's name and version:
 
 * ``function_module``: the function's ``__module__``;
+* ``output_keys``: the output names in declared order;
 * ``function_signature_hash`` (``function_signature_v1``): the declared interface, one
   hash over ``{"inputs": {<name>: {"type", "default"?}}, "outputs": [{"key", "type"}]}``
   from the effective types: inputs by name in no order, outputs in declared order; no
@@ -523,6 +524,7 @@ def test_swapped_same_typed_keys_store_different_signature_hashes(
             "function_signature_hash"
         ]
         row = by_signature[expected_signature]
+        assert row["__pf_var_output_keys"] == list(order)
         values = fn(index + 1, 2)
         assert {key: row[key] for key in order} == dict(zip(order, values)), order
 

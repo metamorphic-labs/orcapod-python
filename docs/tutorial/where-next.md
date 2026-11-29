@@ -20,7 +20,13 @@ durations = sessions.select_data_columns(["duration_s"])
 
 ## Side effects
 
-**Side-effect pods** are steps that exist for their effect: send a notification, upload a
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
+**Provisional side-effect pods** are steps that exist for their effect: send a notification, upload a
 file, write a row to another database. One kind is the **sink**, made with `@sink_pod`: it
 runs once for each row and remembers which rows it has already handled, so a re-run does not
 repeat the effect for them. A row counts as handled once its function has returned and that
@@ -30,6 +36,8 @@ key columns that are unique per row (`record_id_columns`). Reordering the rows o
 without them can make the sink handle them again, and so can a source whose name changes: an
 in-memory source without a `source_id` is named after its content, so adding a row renames it.
 For a sink, give the source both a `source_id` and key columns.
+
+The first sink built in these examples emits `ProvisionalHashWarning` on stderr.
 
 ```python
 from orcapod import InvocationContext, sink_pod

@@ -267,7 +267,8 @@ def test_a_value_in_another_zone_is_stored_as_the_same_instant(zone: Any) -> Non
 
 def _assert_naive_message(message: str) -> None:
     """The message names the time zone and how to attach one, and no value."""
-    assert "no timezone info" in message
+    assert "Naive datetimes are refused" in message
+    assert "timezone policy" not in message
     assert "instant" in message
     assert UTC_HINT in message
     assert "astimezone" in message
@@ -345,7 +346,7 @@ def test_nested_values_follow_the_same_rule() -> None:
             table = stream.as_table()
             assert len(table.column("many")[0].as_py()) == 2
             continue
-        with pytest.raises(OutputTypeError, match="no timezone info"):
+        with pytest.raises(OutputTypeError, match="Naive datetimes are refused"):
             _ = stream.as_table()
     with pytest.raises(OutputTypeError, match="below one microsecond"):
         _ = nested.pod(_source("ns", "UTC", nanos=NANOS_SUB_MICRO)).as_table()
@@ -381,7 +382,10 @@ def test_a_job_stores_instants_and_reads_them_back(
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
 @pytest.mark.parametrize(
     ("zone", "nanos", "words"),
-    [(None, 0, "no timezone info"), ("UTC", NANOS_SUB_MICRO, "below one microsecond")],
+    [
+        (None, 0, "Naive datetimes are refused"),
+        ("UTC", NANOS_SUB_MICRO, "below one microsecond"),
+    ],
     ids=["naive", "sub_microsecond"],
 )
 def test_a_refused_value_fails_its_row_in_a_job(

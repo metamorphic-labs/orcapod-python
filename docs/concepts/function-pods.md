@@ -36,7 +36,7 @@ Key points:
   `OutputTypeError`): to keep the value, declare an output key with its type (a return
   annotation or `output_schema`), or return nothing. Such a pod is
   limited for now: in a job its rows fail, over data-tags and before an operator it
-  raises (ITL-1260); for a function run for its effect, use a `SideEffectPod`. An
+  raises (ITL-1260). For a function run for its effect, use a provisional `SideEffectPod`. An
   output that may be
   missing is not "no outputs": it is one output key typed `T | None`, and a returned
   `None` is stored as a null.
@@ -384,7 +384,7 @@ try:
     list(end_naive.pod(sessions).iter_data())
 except OutputTypeError as err:
     print(err)
-# Function 'end_naive' returned datetime.datetime for output 'ended', which is declared datetime.datetime: Naive datetime (no timezone info) is not supported under the current 'strict' timezone policy: a datetime is stored as an instant, in UTC, and a value without a time zone names no instant. The output does not conform. Use a timezone-aware datetime: attach the time zone its wall time is in, e.g. value.replace(tzinfo=timezone.utc) when it is UTC or value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone (value.astimezone() takes this machine's local time zone).
+# Function 'end_naive' returned datetime.datetime for output 'ended', which is declared datetime.datetime: Naive datetimes are refused because storing an instant in UTC requires a time zone. The output does not conform. Attach the time zone of the wall time. Use value.replace(tzinfo=timezone.utc) when it is UTC or value.replace(tzinfo=ZoneInfo("Europe/Berlin")) for another zone (value.astimezone() takes this machine's local time zone).
 
 @function_pod(output_keys="ended")
 def end(started: datetime) -> datetime:
@@ -1019,7 +1019,39 @@ re-run would fail at the same row. Both orchestrators handle these rows the same
 This is the contract for now. An opt-in mode that tolerates database failures may be added
 later.
 
+### Functions that take the invocation context
+
+!!! warning "Provisional"
+    In 0.4.0, function pods that take the invocation context (`ctx_arg`) are provisional.
+    Their identity, when they are called, and where their results are stored may change
+    in a later version. Stored tables at the pod and downstream may move, and a side
+    effect may be repeated once after an upgrade.
+
+Set `ctx_arg` to the parameter that receives the invocation context. The parameter
+is supplied by Orcapod and needs no input column.
+
+```python
+from orcapod import InvocationContext, function_pod
+
+reports = []
+
+@function_pod(output_keys="rounded_weight", ctx_arg="ctx")
+def report_weight(weight: float, ctx: InvocationContext) -> int:
+    rounded = round(weight)
+    reports.append((ctx.invocation_hash, rounded))  # stands for sending a report
+    return rounded
+```
+
+See [Sharing function results between jobs](pipeline-job.md#sharing-function-results-between-jobs) for when a job
+calls the function.
+
 ### Side effects in a job: delivered by a run, never by a read
+
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
 
 A `SideEffectPod` (or `side_effect_pod`, `sink_pod`, `tap_pod`) calls its function for every
 row for what the call does outside Orcapod (send an email, write a file) and passes the row

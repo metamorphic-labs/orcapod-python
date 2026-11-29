@@ -95,6 +95,15 @@ units have the same spike count and the same session duration. Orcapod stores a 
 the function and the *values* of its inputs, so the second of those two units found its result
 already stored.
 
+Use a provisional [`SideEffectPod`](../concepts/function-pods.md#side-effects-in-a-job-delivered-by-a-run-never-by-a-read)
+when an action needs to run once per row instead.
+
+!!! warning "Provisional"
+    In 0.4.0, `SideEffectPod` and its decorators are provisional: the pod's identity,
+    when it delivers, and the layout of its delivery log may change in a later version.
+    Stored tables at the pod and downstream may move, and a delivery may be repeated once
+    after an upgrade.
+
 ## Nodes
 
 Each recorded step is a **node** of the job. `job.nodes_by_label` lists them by name:

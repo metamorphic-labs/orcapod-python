@@ -20,6 +20,7 @@ import pytest
 
 from orcapod.contexts import get_default_context
 from orcapod.errors import ProvisionalHashWarning
+from orcapod.invocation import InvocationContext
 from orcapod.operators import Batch, MergeJoin
 from tests.test_hashing.golden import cases, store
 from tests.test_hashing.golden.generate_golden_hashes import dump, main
@@ -1098,6 +1099,117 @@ def test_a_case_using_an_undeclared_provisional_operator_is_refused(
     monkeypatch.setitem(cases._CASES, "semantic", [("both", _using(_B, _A), declared)])
     with pytest.raises(ValueError, match=re.escape(f"uses the provisional {missing}")):
         _ = cases.compute_group_kinds("semantic")
+
+
+def test_a_case_using_a_sink_requires_a_provisional_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orcapod.side_effects import SideEffectPod, sink_pod
+    from orcapod.sources import DictSource
+
+    def sink_case() -> dict[str, str]:
+        def deliver(_ctx: InvocationContext, _age: int) -> None:
+            pass
+
+        sink = sink_pod(deliver)
+        assert isinstance(sink, SideEffectPod)
+        source = DictSource([{"age": 2}], source_id="sink_input")
+        downstream = sink(source).select_data_columns(["age"])
+        return {"hash": downstream.pipeline_hash().to_string()}
+
+    monkeypatch.setitem(cases._CASES, "pipeline", [("sink", sink_case, ())])
+    with pytest.raises(
+        ValueError, match=re.escape("uses the provisional ['SideEffectPod']")
+    ):
+        _ = cases.compute_group_kinds("pipeline")
+
+    monkeypatch.setitem(
+        cases._CASES, "pipeline", [("sink", sink_case, ("SideEffectPod",))]
+    )
+    values, provisional = cases.compute_group_kinds("pipeline")
+    assert set(values) == provisional == {"sink.hash"}
+
+
+@pytest.mark.parametrize("load_job", [True, False], ids=["job", "blueprint"])
+def test_a_case_loading_a_sink_requires_a_provisional_declaration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, load_job: bool
+) -> None:
+    """A saved sink's hash is provisional even when the pod is built outside the case."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.pipeline import Pipeline
+    from orcapod.side_effects import SideEffectPod, sink_pod
+    from orcapod.sources import DictSource
+
+    def deliver(ctx: InvocationContext, age: int) -> None:
+        """Accept a delivery."""
+        del ctx, age
+
+    source = DictSource([{"age": 2}], source_id="sink_input")
+    job = PipelineJob(name="sink_job", database=DeltaTableDatabase(tmp_path / "store"))
+    sink = sink_pod(deliver)
+    assert isinstance(sink, SideEffectPod)
+    with job:
+        _ = sink(source, label="sink")
+    _ = job.run()
+    graph = job if load_job else job.compiled_pipeline
+    path = tmp_path / "saved.json"
+    graph.save(path)
+    saved_hash = graph.nodes["sink"].pipeline_hash().to_string()
+    load = PipelineJob.load if load_job else Pipeline.load
+
+    def load_case() -> dict[str, str]:
+        return {"hash": load(path).nodes["sink"].pipeline_hash().to_string()}
+
+    monkeypatch.setitem(cases._CASES, "pipeline", [("sink", load_case, ())])
+    with pytest.raises(
+        ValueError, match=re.escape("uses the provisional ['SideEffectPod']")
+    ):
+        _ = cases.compute_group_kinds("pipeline")
+
+    monkeypatch.setitem(
+        cases._CASES, "pipeline", [("sink", load_case, ("SideEffectPod",))]
+    )
+    values, provisional = cases.compute_group_kinds("pipeline")
+    assert values == {"sink.hash": saved_hash}
+    assert provisional == {"sink.hash"}
+
+
+@pytest.mark.filterwarnings(
+    "ignore:A function pod with a context argument is provisional:orcapod.errors.ProvisionalHashWarning"
+)
+@pytest.mark.parametrize("declare", [False, True])
+def test_a_case_using_a_context_function_requires_a_provisional_declaration(
+    monkeypatch: pytest.MonkeyPatch, declare: bool
+) -> None:
+    from orcapod import function_pod
+    from orcapod.operators import SelectDataColumns
+    from orcapod.sources import DictSource
+
+    def context_case() -> dict[str, str]:
+        @function_pod(output_keys="next_age", ctx_arg="ctx")
+        def next_age(age: int, ctx: InvocationContext) -> int:
+            assert isinstance(ctx, InvocationContext)
+            return age + 1
+
+        source = DictSource([{"age": 2}], source_id="context_input")
+        downstream = SelectDataColumns(columns=["next_age"])(next_age.pod(source))
+        return {"hash": downstream.pipeline_hash().to_string()}
+
+    name = "FunctionPod with a context argument"
+    monkeypatch.setitem(
+        cases._CASES,
+        "pipeline",
+        [("context_function", context_case, (name,) if declare else ())],
+    )
+    if declare:
+        _, provisional = cases.compute_group_kinds("pipeline")
+        assert provisional == {"context_function.hash"}
+    else:
+        with pytest.raises(
+            ValueError, match=re.escape(f"uses the provisional {[name]}")
+        ):
+            _ = cases.compute_group_kinds("pipeline")
 
 
 def _prebuilt_inputs() -> tuple[Any, Any]:
