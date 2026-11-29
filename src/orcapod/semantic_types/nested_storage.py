@@ -13,9 +13,11 @@ declared type.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 import typing
 from types import UnionType
-from typing import TYPE_CHECKING, Any, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, get_args, get_origin
+
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -30,19 +32,46 @@ class NestedTypeNotStorableError(ValueError):
     """A nested type is declared where storage cannot represent it faithfully."""
 
 
+_checking_declarations: ContextVar[bool] = ContextVar(
+    "_checking_declarations", default=True
+)
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def checking_declarations() -> bool:
+    """Return whether a constructor is receiving a new declaration."""
+    return _checking_declarations.get()
+
+
+def build_from_existing(
+    build: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
+) -> _T:
+    """Build an object from schemas that are saved, derived or already checked."""
+    token = _checking_declarations.set(False)
+    try:
+        return build(*args, **kwargs)
+    finally:
+        _checking_declarations.reset(token)
+
+
 def require_supported_sets(
-    annotation: object,
-    get_logical_type: Callable[[type], LogicalTypeProtocol | None],
+    resolve: Callable[[type], LogicalTypeProtocol | None],
+    *schemas: SchemaLike,
+    annotation: object = None,
 ) -> None:
-    """Refuse declared sets of struct-stored user classes (ITL-922).
+    """Refuse sets of struct-stored user classes in one Python declaration (ITL-922).
 
     Args:
-        annotation: A declared Python type, possibly a nested container or union.
-        get_logical_type: Look up existing logical types without registering new ones.
+        resolve: Resolve an element using the converter's registry and factories.
+        *schemas: Declared column types.
+        annotation: A Python type declared directly, outside a schema.
 
     Raises:
         NestedTypeNotStorableError: If a set has a struct-stored user class element.
     """
+    import pyarrow as pa
+
     from orcapod.logical_types import user_class_identity as uci
     from orcapod.logical_types.user_class_logical_type import UserClassLogicalType
     from orcapod.semantic_types.nested_none import with_context
@@ -62,10 +91,8 @@ def require_supported_sets(
                 if len(members) == 1:
                     element = members[0]
             if isinstance(element, type) and uci.class_kind(element) is not None:
-                import pyarrow as pa
-
-                logical_type = get_logical_type(element)
-                if logical_type is None or pa.types.is_struct(
+                logical_type = resolve(element)
+                if logical_type is not None and pa.types.is_struct(
                     logical_type.get_arrow_extension_type().storage_type
                 ):
                     raise NestedTypeNotStorableError(
@@ -82,41 +109,38 @@ def require_supported_sets(
             or uci.class_kind(declared) is None
         ):
             return
-        seen.add(declared)
-        logical_type = get_logical_type(declared)
-        if logical_type is not None and not isinstance(
-            logical_type, UserClassLogicalType
-        ):
-            return
         try:
             hints = uci.type_hints(declared)
         except ValueError:
             # Class registration reports unresolved hints when it builds the type.
             return
-        for name in uci.stored_field_names(declared):
-            field: object = hints.get(name, Any)
-            try:
-                visit(field)
-            except NestedTypeNotStorableError as exc:
-                raise with_context(
-                    f"{declared.__qualname__}.{name} ({field})", exc
-                ) from exc
-
-    visit(annotation)
-
-
-def require_supported_schema_sets(
-    schema: SchemaLike,
-    get_logical_type: Callable[[type], LogicalTypeProtocol | None],
-) -> None:
-    """Check set declarations in a Python schema, naming the affected column."""
-    from orcapod.semantic_types.nested_none import with_context
-
-    for name, annotation in schema.items():
+        seen.add(declared)
         try:
-            require_supported_sets(annotation, get_logical_type)
-        except NestedTypeNotStorableError as exc:
-            raise with_context(f"Column {name!r} ({annotation})", exc) from exc
+            for name in uci.stored_field_names(declared):
+                field: object = hints.get(name, Any)
+                try:
+                    visit(field)
+                except NestedTypeNotStorableError as exc:
+                    # A custom logical type can store a class without using its fields.
+                    logical_type = resolve(declared)
+                    if logical_type is not None and not isinstance(
+                        logical_type, UserClassLogicalType
+                    ):
+                        return
+                    raise with_context(
+                        f"{declared.__qualname__}.{name} ({field})", exc
+                    ) from exc
+        finally:
+            seen.remove(declared)
+
+    if annotation is not None:
+        visit(annotation)
+    for schema in schemas:
+        for name, declared in schema.items():
+            try:
+                visit(declared)
+            except NestedTypeNotStorableError as exc:
+                raise with_context(f"Column {name!r} ({declared})", exc) from exc
 
 
 def require_storable_in_struct_field(arrow_type: pa.DataType) -> None:

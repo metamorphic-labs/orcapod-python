@@ -497,7 +497,7 @@ def _type_token(
     if isinstance(annotation, type) and origin is None:
         if class_kind(annotation) is not None:
             return {"class": class_record(annotation, converter, path)}
-        _ = converter.register_python_class(annotation)  # raises for unsupported types
+        _ = converter._register_python_class(annotation)  # raises for unsupported types
         lt = converter.get_logical_type_for_python_type(annotation)
         if lt is not None:
             return {"logical": logical_type_identifier(lt).text}

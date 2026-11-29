@@ -487,7 +487,7 @@ class ListLogicalTypeFactory:
             # A set of a plain Arrow type is a native container too (ITL-611). Its
             # element Python type is that of the element Arrow type, as on the read
             # path, never the annotation (``Literal[1, 2]`` reads as ``int``).
-            element_arrow_type = converter.register_python_class(element_annotation)
+            element_arrow_type = converter._register_python_class(element_annotation)
             return ListLogicalType(
                 ArrowElement(
                     converter.arrow_type_to_python_type(element_arrow_type),

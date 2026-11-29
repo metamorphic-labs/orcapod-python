@@ -345,6 +345,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         )
         from orcapod.core.nodes import FunctionNode, OperatorNode
         from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
+        from orcapod.semantic_types.nested_storage import build_from_existing
         from orcapod.types import Schema
 
         path = Path(path)
@@ -478,13 +479,13 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         )
                     except (ValueError, TypeError, KeyError):
                         arrow_schemas = None
-                    node = SourceNodeClass(
+                    node = build_from_existing(
+                        SourceNodeClass,
                         name=node_name,
                         tag_schema=tag_schema,
                         data_schema=data_schema,
                         data_context=saved_context,
                         arrow_schemas=arrow_schemas,
-                        _from_saved=True,
                     )
                     # The saved hashes, and the saved type text of a column whose
                     # class this process has not registered yet (ITL-1138).

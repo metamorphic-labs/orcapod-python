@@ -10,6 +10,10 @@ from orcapod.core.sources._float_narrowing import (
     float32_column_names,
     warn_first_python_float,
 )
+from orcapod.semantic_types.nested_storage import (
+    checking_declarations,
+    require_supported_sets,
+)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
@@ -64,6 +68,15 @@ class DictSource(RootSource):
         **kwargs: Any,
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
+        if (
+            data_schema is not None
+            and not isinstance(data_schema, pa.Schema)
+            and checking_declarations()
+        ):
+            require_supported_sets(
+                self.data_context.type_converter.get_logical_type_for_python_type,
+                data_schema,
+            )
         tag_columns = _normalize_column_list(tag_columns)
 
         # Read the first input row before its origin is erased by dict(row).

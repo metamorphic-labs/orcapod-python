@@ -37,7 +37,10 @@ from orcapod.errors import CanonicalOrderError
 from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.semantic_types.canonical_order import canonical_python_value
-from orcapod.semantic_types.nested_storage import require_supported_schema_sets
+from orcapod.semantic_types.nested_storage import (
+    checking_declarations,
+    require_supported_sets,
+)
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, DataType, DataValue, Schema, SchemaLike
 from orcapod.utils import arrow_utils
@@ -151,6 +154,28 @@ class Datagram(ContentIdentifiableBase):
                 data, python_schema, meta_info, data_context, record_uuid
             )
 
+        if python_schema is not None and checking_declarations():
+            self._check_declared_schema(python_schema)
+
+    def _check_declared_schema(self, python_schema: SchemaLike) -> None:
+        """Validate a Python schema passed to a public constructor."""
+        require_supported_sets(
+            self.data_context.type_converter.get_logical_type_for_python_type,
+            python_schema,
+        )
+
+    @classmethod
+    def _from_typed_dict(
+        cls,
+        data: Mapping[str, DataValue],
+        python_schema: SchemaLike,
+        data_context: str | contexts.DataContext | None = None,
+    ) -> Self:
+        """Build a datagram with its already established Python types."""
+        datagram = cls.__new__(cls)
+        datagram._init_from_dict(data, python_schema, None, data_context, None)
+        return datagram
+
     def _init_from_dict(
         self,
         data: Mapping[str, DataValue],
@@ -173,10 +198,6 @@ class Datagram(ContentIdentifiableBase):
                 data_columns[k] = v
 
         super().__init__(data_context=data_context or extracted_context)
-        if python_schema is not None:
-            require_supported_schema_sets(
-                python_schema, self.data_context.type_converter.get_logical_type
-            )
         self._datagram_uuid = record_uuid
 
         self._data_dict: dict[str, DataValue] | None = data_columns

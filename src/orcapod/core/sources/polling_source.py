@@ -47,7 +47,11 @@ from orcapod.errors import (
     RowIdentifierError,
     SchemaInconsistencyError,
 )
-from orcapod.semantic_types.nested_storage import require_supported_schema_sets
+from orcapod.semantic_types.nested_storage import (
+    build_from_existing,
+    checking_declarations,
+    require_supported_sets,
+)
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash, ColumnConfig, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
@@ -370,9 +374,11 @@ class PollingSource(RootSource, Generic[T]):
                 {k: v for k, v in unified_schema.items() if k not in tag_cols_set}
             )
             if self._declared_arrow is None:
-                require_supported_schema_sets(
-                    unified_schema, self.data_context.type_converter.get_logical_type
-                )
+                if checking_declarations():
+                    require_supported_sets(
+                        self.data_context.type_converter.get_logical_type_for_python_type,
+                        unified_schema,
+                    )
                 self._declared_arrow = declared_arrow_schema(
                     unified_schema, self.data_context.type_converter
                 )
@@ -755,7 +761,7 @@ class PollingSource(RootSource, Generic[T]):
         """
         import importlib
 
-        module = importlib.import_module(config["impl_module"])
+        module = build_from_existing(importlib.import_module, config["impl_module"])
         # Walk dotted qualname to support nested classes (e.g. "Outer.Inner")
         impl_class: Any = module
         for part in config["impl_class"].split("."):
@@ -763,14 +769,15 @@ class PollingSource(RootSource, Generic[T]):
 
         impl_config = config.get("impl_config")
         if impl_config is None:
-            impl = impl_class()
+            impl = build_from_existing(impl_class)
         else:
-            impl = impl_class.from_config(impl_config)
+            impl = build_from_existing(impl_class.from_config, impl_config)
 
         polling_config = PollingConfig(**config.get("polling_config", {}))
         return cls._from_saved_name(
             config,
-            lambda name: cls(
+            lambda name: build_from_existing(
+                cls,
                 impl=impl,
                 tag_columns=config["tag_columns"],
                 polling_config=polling_config,

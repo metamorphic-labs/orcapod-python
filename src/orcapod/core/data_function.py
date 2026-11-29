@@ -52,6 +52,11 @@ from orcapod.semantic_types.output_conformance import (
     check_conformance,
     normalize_output_numbers,
 )
+from orcapod.semantic_types.nested_storage import (
+    build_from_existing,
+    checking_declarations,
+    require_supported_sets,
+)
 from orcapod.types import ContentHash, DataValue, Schema, SchemaLike
 from orcapod.utils import schema_utils
 from orcapod.utils.canonical_type_names import stabilize_type_names
@@ -919,6 +924,13 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             output_typespec=output_schema,
         )
 
+        if checking_declarations():
+            require_supported_sets(
+                self.data_context.type_converter.get_logical_type_for_python_type,
+                self._input_schema,
+                self._output_schema,
+            )
+
         # get git info for the function
         # TODO: turn this into optional addition
         env_info = get_git_info_for_python_object(self._function, try_cwd=True)
@@ -1106,7 +1118,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         source_info = output_source_info(self.uri, new_record_uuid.hex, output_data)
 
         if not output_data:
-            return Data(
+            return Data._from_function_output(
                 output_data,
                 source_info=source_info,
                 record_uuid=new_record_uuid,
@@ -1122,7 +1134,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             )
             for key, value in output_data.items()
         }
-        return Data(
+        return Data._from_function_output(
             normalized,
             python_schema=output_schema,
             source_info=source_info,
@@ -1418,9 +1430,10 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         import importlib
 
         inner = config.get("config", config)
-        module = importlib.import_module(inner["module_path"])
+        module = build_from_existing(importlib.import_module, inner["module_path"])
         func = getattr(module, inner["callable_name"])
-        return cls(
+        return build_from_existing(
+            cls,
             function=func,
             output_keys=inner.get("output_keys"),
             version=inner.get("version", "v0.0"),
@@ -1627,12 +1640,12 @@ class CachedDataFunction(DataFunctionWrapper):
 
     def _build_metadata_datagrams(self) -> tuple[Datagram, Datagram]:
         """Build variation and execution Datagrams for cache storage."""
-        variation_datagram = Datagram(
+        variation_datagram = Datagram._from_typed_dict(
             self.get_function_variation_data(),
             python_schema=self.get_function_variation_data_schema(),
             data_context=self.data_context,
         )
-        execution_datagram = Datagram(
+        execution_datagram = Datagram._from_typed_dict(
             self.get_execution_data(),
             python_schema=self.get_execution_data_schema(),
             data_context=self.data_context,

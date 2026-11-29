@@ -243,12 +243,12 @@ class CachedFunctionPod(WrappedFunctionPod):
         )
         if output is not None:
             pf = self._function_pod.data_function
-            var_dg = Datagram(
+            var_dg = Datagram._from_typed_dict(
                 pf.get_function_variation_data(),
                 python_schema=pf.get_function_variation_data_schema(),
                 data_context=pf.data_context,
             )
-            exec_dg = Datagram(
+            exec_dg = Datagram._from_typed_dict(
                 pf.get_execution_data(),
                 python_schema=pf.get_execution_data_schema(),
                 data_context=pf.data_context,
@@ -312,12 +312,12 @@ class CachedFunctionPod(WrappedFunctionPod):
         )
         if output is not None:
             pf = self._function_pod.data_function
-            var_dg = Datagram(
+            var_dg = Datagram._from_typed_dict(
                 pf.get_function_variation_data(),
                 python_schema=pf.get_function_variation_data_schema(),
                 data_context=pf.data_context,
             )
-            exec_dg = Datagram(
+            exec_dg = Datagram._from_typed_dict(
                 pf.get_execution_data(),
                 python_schema=pf.get_execution_data_schema(),
                 data_context=pf.data_context,

@@ -20,7 +20,6 @@ Read path (``reconstruct_from_arrow``):
 from __future__ import annotations
 
 import logging
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -30,6 +29,7 @@ from orcapod.errors import RecursiveTypeError, TypeIdentityError
 import orcapod.logical_types.user_class_identity as uci
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.structural_class import class_for_record
+from orcapod.logical_types.protocols import python_type_resolution
 from orcapod.semantic_types.nested_none import (
     NestedNoneNotRestorableError,
     require_restorable_none,
@@ -37,6 +37,7 @@ from orcapod.semantic_types.nested_none import (
 )
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
+    checking_declarations,
     require_supported_sets,
 )
 from orcapod.logical_types.registry import (
@@ -48,10 +49,6 @@ if TYPE_CHECKING:
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
 logger = logging.getLogger(__name__)
-
-_reconstructing_user_class: ContextVar[bool] = ContextVar(
-    "_reconstructing_user_class", default=False
-)
 
 # Extension type classes per (identity string, storage type, metadata). Two class objects
 # with one identity (a class defined again, two structural classes of one type) must
@@ -289,8 +286,12 @@ class UserClassLogicalTypeFactory:
             TypeError: If the class refers back to itself (directly or through other
                 classes), naming the field path, or a field type cannot be stored.
         """
-        if not _reconstructing_user_class.get():
-            require_supported_sets(python_type, converter.get_logical_type)
+        # A direct factory call declares a class. A converter dispatch is
+        # resolving a type for either an already-checked declaration or storage.
+        if python_type_resolution.get() is None and checking_declarations():
+            require_supported_sets(
+                converter.get_logical_type_for_python_type, annotation=python_type
+            )
         record = uci.class_record(python_type, converter)
         storage_type, field_annotations = self._storage(python_type, converter)
         identity = uci.identity_string(record)
@@ -329,7 +330,7 @@ class UserClassLogicalTypeFactory:
         for field_name in uci.stored_field_names(python_type):
             annotation = hints.get(field_name, Any)
             try:
-                arrow_type = converter.register_python_class(annotation)
+                arrow_type = converter._register_python_class(annotation)
                 # A field is a nested position: its None must be readable (ITL-1144).
                 require_restorable_none(
                     annotation,
@@ -407,13 +408,7 @@ class UserClassLogicalTypeFactory:
             raise
         except (TypeError, ValueError) as exc:
             raise TypeIdentityError(str(exc)) from exc
-        # Rebuilding an existing logical type uses the same factory registration
-        # as a new declaration, including registration of any nested classes.
-        token = _reconstructing_user_class.set(True)
-        try:
-            _ = converter.register_python_class(cls)
-        finally:
-            _reconstructing_user_class.reset(token)
+        _ = converter._register_python_class(cls)
         lt = converter.get_logical_type_for_python_type(cls)
         if not isinstance(lt, UserClassLogicalType):
             raise TypeIdentityError(

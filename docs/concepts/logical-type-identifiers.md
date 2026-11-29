@@ -153,6 +153,8 @@ name names is refused with `LogicalTypeIdentifierError`.
 Orcapod 0.4.0 refuses `set[T]` of a user class stored as a struct when the type is declared,
 including declarations nested inside other types. Use `list[T]` for these classes.
 Sets of primitives and scalar-stored logical types such as `Path` and `UUID` are supported.
+The declaration rule uses the storage type selected by the registered logical type or factory.
+Existing Arrow data and saved schemas can still be read.
 
 ```python
 from orcapod.sources import DictSource

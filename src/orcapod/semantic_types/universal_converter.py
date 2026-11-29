@@ -11,7 +11,6 @@ This provides a comprehensive, self-contained system that:
 
 from __future__ import annotations
 
-import contextvars
 import hashlib
 import logging
 import types
@@ -33,6 +32,7 @@ from orcapod.errors import (
     SubMicrosecondDatetimeError,
     UnsupportedValueError,
 )
+from orcapod.logical_types.protocols import python_type_resolution
 from orcapod.semantic_types.canonical_order import (
     sort_dict_entries,
     sort_set_elements,
@@ -46,6 +46,7 @@ from orcapod.semantic_types.nested_none import (
 )
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
+    checking_declarations,
     require_storable_in_struct_field,
     require_supported_sets,
 )
@@ -69,17 +70,9 @@ logger = logging.getLogger(__name__)
 # referencing _PYTHON_TO_ARROW_MAP directly.
 _PYTHON_TO_ARROW_MAP: "dict | None" = None
 
-# Context variable for cycle detection in register_python_class.
-# Using a ContextVar (rather than an instance attribute) keeps it thread-safe,
-# coroutine-safe, and explicitly scoped to the active call chain without
-# polluting the converter instance with temporary state.
 _FROZENSET_UNSUPPORTED = (
     "{annotation!r} is not supported: declare set[T] instead. Support for frozenset "
     "is to be evaluated in ITL-1140."
-)
-
-_register_in_progress: contextvars.ContextVar[set[type] | None] = (
-    contextvars.ContextVar("_register_in_progress", default=None)
 )
 
 
@@ -303,8 +296,8 @@ class UniversalTypeConverter:
     def ensure_types_registered_for_schemas(self, *schemas: Schema) -> None:
         """Ensure a LogicalType is registered for every annotation in schemas.
 
-        Calls ``register_python_class`` for each annotation, which recursively
-        resolves nested types and synthesises via factory if needed.
+        Resolves nested annotations recursively and synthesises logical types via
+        their factories as needed.
         When no ``LogicalTypeRegistry`` is configured, this is a no-op.
 
         Union-typed annotations (e.g. ``str | Path``) are handled by registering
@@ -335,7 +328,6 @@ class UniversalTypeConverter:
         for schema in schemas:
             for name, annotation in schema.items():
                 try:
-                    require_supported_sets(annotation, self.get_logical_type)
                     self._register_annotation(annotation)
                 except (
                     NestedNoneNotRestorableError,
@@ -354,18 +346,26 @@ class UniversalTypeConverter:
             # Arrow representation.
             for branch in get_args(annotation):
                 if branch is not type(None):
-                    self.register_python_class(branch)
+                    self._register_python_class(branch)
         else:
-            self.register_python_class(annotation)
+            self._register_python_class(annotation)
 
     def register_python_class(self, annotation: Any) -> "pa.DataType":
+        """Register an explicit Python type declaration and return its Arrow type."""
+        if python_type_resolution.get() is None and checking_declarations():
+            require_supported_sets(
+                self.get_logical_type_for_python_type, annotation=annotation
+            )
+        return self._register_python_class(annotation)
+
+    def _register_python_class(self, annotation: Any) -> "pa.DataType":
         """Register a Python type annotation and return its Arrow type.
 
         Traverses generic annotations recursively. For each concrete class found,
         either returns from the primitive map or registry (cache hit), or
         synthesises via factory and registers the result.
 
-        Cycle detection uses a ``ContextVar`` (``_register_in_progress``) rather
+        Cycle detection uses a ``ContextVar`` (``python_type_resolution``) rather
         than instance state, so it is thread-safe, coroutine-safe, and correctly
         detects cycles that cross factory call-backs (e.g. a dataclass with a
         field of its own type).
@@ -385,16 +385,16 @@ class UniversalTypeConverter:
                 declared ``X | None`` and a stored None there cannot be read back
                 (ITL-1144).
         """
-        in_progress = _register_in_progress.get()
+        in_progress = python_type_resolution.get()
         if in_progress is None:
             # Top-level call: initialize a fresh in-progress set and register it
             # in the context so recursive calls (including factory call-backs) reuse it.
             fresh: set[type] = set()
-            token = _register_in_progress.set(fresh)
+            token = python_type_resolution.set(fresh)
             try:
                 return self._register_python_class_impl(annotation, fresh)
             finally:
-                _register_in_progress.reset(token)
+                python_type_resolution.reset(token)
         # Nested call (direct recursion or factory call-back): reuse the existing set.
         return self._register_python_class_impl(annotation, in_progress)
 
@@ -406,7 +406,7 @@ class UniversalTypeConverter:
         Args:
             annotation: The annotation to resolve.
             in_progress: The mutable cycle-detection set for the current call chain.
-                Shared across factory call-backs via ``_register_in_progress`` ContextVar.
+                Shared across factory call-backs via ``python_type_resolution`` ContextVar.
         """
         import types as _types_mod
 
@@ -423,7 +423,7 @@ class UniversalTypeConverter:
         if origin is typing.Union or origin is _types_mod.UnionType:
             non_none = [a for a in args if a is not type(None)]
             if len(non_none) == 1:
-                return self.register_python_class(non_none[0])
+                return self._register_python_class(non_none[0])
             # Direct callers must not pass complex unions here — there is no
             # Arrow type for str | Path.  For schema-level registration
             # (where union-typed input args are valid), use
@@ -452,7 +452,7 @@ class UniversalTypeConverter:
                     f"Mixed-type Literal is not supported: {annotation!r}. "
                     f"All members must share one type (e.g. Literal['a', 'b'])."
                 )
-            return self.register_python_class(next(iter(value_types)))
+            return self._register_python_class(next(iter(value_types)))
 
         # list[T] → large_list(T storage) when T is a plain type, or a top-level
         # ListLogicalType extension when T has a registered LogicalType.
@@ -465,7 +465,7 @@ class UniversalTypeConverter:
                     "Unparameterized 'list' is not supported. Use 'list[T]' with a concrete "
                     "element type (e.g. list[int], list[str])."
                 )
-            inner = self.register_python_class(args[0])
+            inner = self._register_python_class(args[0])
             require_restorable_none(args[0], inner, self._is_user_class_extension)
             if self._logical_type_registry is not None and hasattr(
                 inner, "extension_name"
@@ -485,7 +485,7 @@ class UniversalTypeConverter:
                     "Unparameterized 'set' is not supported. Use 'set[T]' with a concrete "
                     "element type (e.g. set[int], set[str])."
                 )
-            inner = self.register_python_class(args[0])
+            inner = self._register_python_class(args[0])
             require_restorable_none(args[0], inner, self._is_user_class_extension)
             if self._logical_type_registry is not None and hasattr(
                 inner, "extension_name"
@@ -510,8 +510,8 @@ class UniversalTypeConverter:
                     "Unparameterized 'dict' is not supported. Use 'dict[K, V]' with concrete "
                     "key and value types (e.g. dict[str, int])."
                 )
-            key_arrow = self.register_python_class(args[0])
-            val_arrow = self.register_python_class(args[1])
+            key_arrow = self._register_python_class(args[0])
+            val_arrow = self._register_python_class(args[1])
             require_storable_in_struct_field(key_arrow)
             require_storable_in_struct_field(val_arrow)
             require_restorable_none(args[1], val_arrow, self._is_user_class_extension)
@@ -1235,7 +1235,7 @@ class UniversalTypeConverter:
         # Slow path: try registering (synthesises via factory if applicable).
         # Primitives return without raising and produce no registry entry.
         try:
-            self.register_python_class(annotation)
+            self._register_python_class(annotation)
         except (TypeError, ValueError):
             return None
         return self._logical_type_registry.get_by_python_type(annotation)

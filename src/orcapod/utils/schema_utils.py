@@ -274,9 +274,9 @@ def extract_function_schemas_with_container(
         >>> dict(output_types)
         {'count': <class 'int'>, 'total': <class 'float'>, 'repr': <class 'str'>}
     """
-    verified_output_types: Schema = {}
+    verified_output_types: SchemaLike = {}
     if output_typespec is not None:
-        if isinstance(output_typespec, dict):
+        if isinstance(output_typespec, Mapping):
             verified_output_types = output_typespec
         elif isinstance(output_typespec, Sequence):
             # If output_types is a collection, convert it to a dict with keys from return_keys

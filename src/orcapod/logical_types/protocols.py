@@ -9,6 +9,7 @@ from Arrow schema metadata.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from orcapod.types import DataType
@@ -18,6 +19,13 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 
+# Share cycle detection with factory callbacks. An active resolution has already
+# passed its declaration check, or was requested by storage without one.
+python_type_resolution: ContextVar[set[type] | None] = ContextVar(
+    "python_type_resolution", default=None
+)
+
+
 @runtime_checkable
 class TypeConverterProtocol(Protocol):
     """Minimal protocol exposing what factories and logical types need from the converter.
@@ -25,10 +33,6 @@ class TypeConverterProtocol(Protocol):
     Placed in ``logical_types/protocols.py`` to avoid circular imports.
     ``UniversalTypeConverter`` is the canonical implementation.
     """
-
-    def get_logical_type(self, python_type: type) -> "LogicalTypeProtocol | None":
-        """Look up an existing logical type without synthesizing one."""
-        ...
 
     def register_python_class(self, annotation: Any) -> "pa.DataType":
         """Ensure a ``LogicalType`` is registered for ``annotation`` and return the Arrow column data type.
@@ -52,6 +56,10 @@ class TypeConverterProtocol(Protocol):
             A ``pa.DataType`` for the Arrow column. May be ``pa.ExtensionType`` at the
             top level; never contains nested extension types in struct/list fields.
         """
+        ...
+
+    def _register_python_class(self, annotation: Any) -> "pa.DataType":
+        """Resolve a Python type for conversion or restoration."""
         ...
 
     def register_storage_type(self, arrow_type: "pa.DataType") -> "pa.DataType":

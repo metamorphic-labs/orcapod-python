@@ -483,7 +483,9 @@ A class a user defines is one of two kinds (developer, November 12, 2026, ITL-97
   only the declared class fields enter storage. Unrelated look-alike classes are refused.
 - For 0.4.0, refuse `set[T]` of a struct-stored user class at definition, including nested
   declarations (`nested_storage.require_supported_sets`, ITL-922). Name the column or field
-  and direct users to `list[T]`. Canonical ordering for those sets is deferred.
+  and direct users to `list[T]`. Resolve storage through the active converter and its
+  factories. Run the guard once at a user declaration. Inferred, converted and restored
+  schemas go through their existing storage paths. Canonical ordering is deferred.
 - The identity record (`logical_types/user_class_identity.py`) is `{kind, name, fields}`
   with JSON type tokens. The Arrow extension name is `name@<SHA-256 of the record>` and the
   record is the extension metadata; together they are the logical type identifier. A nested
