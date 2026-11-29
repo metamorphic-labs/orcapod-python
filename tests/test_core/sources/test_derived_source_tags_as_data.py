@@ -32,6 +32,10 @@ from orcapod.sources import ArrowTableSource, DictSource, SQLiteTableSource
 
 from ..operators.several_items import MAIN, TAGS_FIRST, Arrangement, make_source
 
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:tags_as_data is provisional:orcapod.errors.ProvisionalHashWarning"
+)
+
 UTC = dt.timezone.utc
 TS = pa.timestamp("us", tz="UTC")
 S1 = dt.datetime(2026, 1, 5, 9, 0, tzinfo=UTC)

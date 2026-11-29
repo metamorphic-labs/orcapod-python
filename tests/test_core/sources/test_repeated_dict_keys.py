@@ -60,6 +60,7 @@ from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.operators import SelectDataColumns
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.types import CacheMode, Cursor, PollingConfig
+from orcapod.utils.arrow_utils import normalize_extension_columns
 from tests.test_databases import fake_spiral_sdk
 
 KV = pa.struct([("key", pa.large_string()), ("value", pa.int64())])
@@ -184,6 +185,36 @@ def test_a_source_refuses_a_dict_column_with_a_repeated_key(
     with pytest.raises(RepeatedDictKeyError) as info:
         _source(table, role)
     _refused(info, "d", "a")
+
+
+@pytest.mark.parametrize(
+    ("stored", "repeated"),
+    [(True, False), (False, True), (True, True)],
+    ids=["stored-form", "repeated-key", "both"],
+)
+def test_stored_logical_form_is_refused_before_repeated_dict_keys(
+    stored: bool, repeated: bool
+) -> None:
+    """An invalid logical annotation is rejected before the dict value scan."""
+    table = _table(REPEATS["start"] if repeated else GOOD)
+    converter = get_default_context().type_converter
+    paths = converter.python_dicts_to_arrow_table(
+        [{"path": Path("a")}, {"path": Path("b")}, {"path": Path("c")}]
+    )
+    if stored:
+        paths = normalize_extension_columns(paths)
+    table = table.append_column(paths.schema.field("path"), paths["path"])
+
+    if stored:
+        with pytest.raises(
+            InputValidationError, match=r"'path'.*orcapod\.path.*stored form"
+        ) as error:
+            _source(table)
+        assert type(error.value) is InputValidationError
+    else:
+        with pytest.raises(RepeatedDictKeyError) as info:
+            _source(table)
+        _refused(info, "d", "a")
 
 
 @pytest.mark.parametrize("layout", sorted(LAYOUTS))
@@ -354,8 +385,9 @@ class LogicalOrderedSamples(BaseLogicalType):
 
     logical_type_name = "test.itl907.ordered_samples"
     python_type = OrderedSamples
-    _arrow_type = make_arrow_extension_type(logical_type_name, DICT, b"v1")
-    _polars_type = make_polars_extension_type(logical_type_name, DICT, "v1")
+    _metadata = '{"value_hash":"stored"}'
+    _arrow_type = make_arrow_extension_type(logical_type_name, DICT, _metadata.encode())
+    _polars_type = make_polars_extension_type(logical_type_name, DICT, _metadata)
 
     def get_arrow_extension_type(self) -> pa.ExtensionType:
         """Return the Arrow type of the stored pairs."""

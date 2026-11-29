@@ -239,6 +239,10 @@ EQUAL: dict[str, tuple[Any, Any]] = {
         pd.DataFrame({"s": [{"u": 1, "v": "x"}]}),
         pd.DataFrame({"s": [{"v": "x", "u": 1}]}),
     ),
+    "dict key order inside nested lists and structs": (
+        pd.Series([[{"a": {"u": 1, "v": "x"}, "b": 2}], None], dtype=object),
+        pd.Series([[{"b": 2, "a": {"v": "x", "u": 1}}], None], dtype=object),
+    ),
     "chunked copy": (_frame(), pd.concat([_frame().iloc[:1], _frame().iloc[1:]])),
 }
 
@@ -363,6 +367,7 @@ PROPERTY_OF_PAIR: dict[str, str] = {
     "object ints with None vs float64": "object_dtype",
     "object int index vs int64 index": "object_dtype",
     "dict key order in an object column": "dict_key_order",
+    "dict key order inside nested lists and structs": "dict_key_order",
     "flags": "flags",
     "-0.0 vs 0.0": "signed_zero",
 }

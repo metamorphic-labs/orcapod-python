@@ -60,9 +60,11 @@ from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.source_ids import joined_location, location_source_name
 from orcapod.core.sources.derived_source import validate_tags_as_data
+from orcapod.core.sources.provisional import warn_provisional_tags_as_data
 from orcapod.core.sources.stream_builder import (
     require_custom_system_tags,
     require_supported_nullable_types,
+    require_live_logical_types,
     SourceStreamBuilder,
     key_column_type_allowed,
     normalize_record_id_columns,
@@ -279,6 +281,12 @@ class SpiralDBTableSource(RootSource):
             name of a data column that receives a copy of it, as in
             ``DerivedSource``. ``None`` (default) or an empty mapping copies nothing.
 
+            :::caution[Provisional]
+            `tags_as_data` may change or be removed in a later version. Start
+            with a data-tag at the source, or start with data and promote it
+            to a data-tag if needed.
+            :::
+
     Raises:
         ValueError: If the table is not found, has no key schema, a tag column or a
             ``where`` column is not in the table, a ``where`` value is ``None``, or
@@ -368,6 +376,8 @@ class SpiralDBTableSource(RootSource):
         self._batch_rows = batch_rows
         self._given_asof = asof
         self._tags_as_data: dict[str, str] = dict(tags_as_data) if tags_as_data else {}
+        if self._tags_as_data:
+            warn_provisional_tags_as_data("SpiralDBTableSource")
         location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
 
         try:
@@ -937,6 +947,7 @@ class SpiralDBTableSource(RootSource):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
                 require_supported_nullable_types(raw.schema)
+                require_live_logical_types(raw.schema)
                 rows = arrow_utils.drop_system_columns(raw)
                 # Metadata too: field metadata is how a column's logical type is
                 # recorded, and the schema hash was computed at construction.

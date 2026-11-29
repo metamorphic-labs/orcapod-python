@@ -27,7 +27,8 @@ from orcapod.sources import ArrowTableSource, DictSource
 from tests.test_arrays.array_cases import ARRAYS, assert_arrays_identical
 
 IDENTIFIER_TEXT = (
-    b"orcapod.numpy.ndarray;" + b'{"ignore":[],"version":1}'.hex().encode()
+    b"orcapod.numpy.ndarray;"
+    + b'{"ignore":[],"value_hash":"ndarray_v1","version":1}'.hex().encode()
 )
 """The identifier text of the default array type, as it enters a cell token."""
 
@@ -74,7 +75,10 @@ def test_column_type_is_orcapod_numpy_ndarray_over_large_binary() -> None:
     assert isinstance(ext, pa.ExtensionType)
     assert ext.extension_name == "orcapod.numpy.ndarray"
     assert ext.storage_type == pa.large_binary()
-    assert ext.__arrow_ext_serialize__() == b'{"ignore":[],"version":1}'
+    assert (
+        ext.__arrow_ext_serialize__()
+        == b'{"ignore":[],"value_hash":"ndarray_v1","version":1}'
+    )
 
 
 def test_older_extension_names_are_not_registered() -> None:

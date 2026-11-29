@@ -409,6 +409,8 @@ def test_factory_reconstruct_from_arrow():
 
     storage = pa.struct([pa.field("x", pa.int64()), pa.field("y", pa.int64())])
     metadata = _metadata(_RoundTripPoint)
+    assert set(metadata) == {"category", "identity", "value_hash"}
+    assert metadata["value_hash"] == "stored"
     type_name = _identity(_RoundTripPoint)
 
     factory = DataclassLogicalTypeFactory()
