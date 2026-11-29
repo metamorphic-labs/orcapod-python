@@ -379,7 +379,7 @@ NODE_RUNS: dict[str, tuple[Callable[[], PipelineJob], str, type[Warning], str]] 
         _failing_job,
         "evens",
         RowFailuresWarning,
-        'job.nodes_by_label["evens"].last_run.print_traceback("evens")',
+        'job.nodes["evens"].last_run.print_traceback("evens")',
     ),
     "operator_node_over_failed_rows": (
         _failing_job,

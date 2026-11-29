@@ -71,8 +71,6 @@ def _refuse_sources_sharing_a_slot_name(
     Raises:
         SourceSlotNameCollisionError: Naming every full source id and the remedy.
     """
-    from orcapod.core.sources.base import RootSource
-
     sources = [s for s in streams if isinstance(s, RootSource)]
     if len(sources) < 2:
         return
@@ -475,10 +473,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 leaves[name] = (leaf_key, stream)
                 new_leaves[name] = (leaf_key, stream, slot)
             resolved[index] = leaf_key
-        if imported is None:
-            self._validate_leaf_bindings(
-                {name: stream for name, (_, stream) in leaves.items()}
-            )
+        self._validate_leaf_bindings(
+            {name: stream for name, (_, stream) in leaves.items()}
+        )
 
         input_keys = tuple(key for key in resolved if key is not None)
         upstreams = tuple(
@@ -708,54 +705,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             sorted(sources, key=lambda item: (item[1].label, item[0]))
         )
 
-        # 2. Validate source-node name uniqueness.
-        # Source node names are identity-forming (used as bind() keys and
-        # included in node_hash()).  Two distinct source nodes with the
-        # same name are refused: with different schemas by InconsistentSourceError,
-        # and when two or more are sources (RootSource), whatever their schemas, by
-        # SourceSlotNameCollisionError (ITL-1425: a slot is named by the source's
-        # name without its kind part, so another kind, version, key or id would
-        # otherwise share the slot). Only streams that are not sources, with equal
-        # schemas and colliding label:hash names, are left as they are.
-        name_to_hashes: dict[str, list[str]] = {}
-        for h, node in node_map.items():
-            name_to_hashes.setdefault(node._name, []).append(h)
-        for node_name, hashes in name_to_hashes.items():
-            if len(hashes) <= 1:
-                continue
-            nodes = [node_map[h] for h in hashes]
-            first = nodes[0]
-            schemas_differ = any(
-                n._tag_schema != first._tag_schema
-                or n._data_schema != first._data_schema
-                for n in nodes[1:]
-            )
-            if schemas_differ:
-                from orcapod.core.sources.base import RootSource
-                from orcapod.errors import InconsistentSourceError
-
-                ids = sorted(
-                    {
-                        s.source_id
-                        for s in (self._source_streams[h] for h in hashes)
-                        if isinstance(s, RootSource)
-                    }
-                )
-                named = f" ({', '.join(repr(i) for i in ids)})" if ids else ""
-                raise InconsistentSourceError(
-                    f"Pipeline '{'.'.join(self._name)}' has {len(hashes)} source "
-                    f"nodes all named {node_name!r}{named} but with different "
-                    f"schemas. Assign distinct source_id values to the conflicting "
-                    f"sources so each slot has a unique, stable identity."
-                )
-            _refuse_sources_sharing_a_slot_name(
-                node_name, [self._source_streams[h] for h in hashes]
-            )
-
-        # 3. Topological pass with independent invocations ordered by hash.
+        # 2. Topological pass with independent invocations ordered by hash.
         for key in _nx.lexicographical_topological_sort(self._capture_graph):
             if key in node_map:
-                continue  # already added as a source node in step 2
+                continue  # already added as a source node
             if key not in self._invocation_lut:
                 continue  # vertex with no invocation (e.g. pure source hash)
             inv = self._invocation_lut[key]
@@ -766,7 +719,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             assign_graph_key(node, key)
         self._hash_graph = self._capture_graph
 
-        # 4. Reserve every original label before generating any suffixes.
+        # 3. Reserve every original label before generating any suffixes.
         name_candidates: dict[str, list] = {}
         for node in node_map.values():
             name_candidates.setdefault(node.label, []).append(node)
@@ -793,7 +746,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._nodes.clear()
         self._nodes.update((node.label, node) for node in node_map.values())
 
-        # 5. Build node_graph (OrcaDAG with node objects as vertices).
+        # 4. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
         node_dag: OrcaDAG[NodeT] = keyed_dag(default_node_key)
         for node in node_map.values():
@@ -805,7 +758,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 node_dag.add_edge(up_node, down_node)
         self._node_graph = node_dag
 
-        # 6. Enrich hash_graph node attributes (used by serialization).
+        # 5. Enrich hash_graph node attributes (used by serialization).
         for node_hash, node in node_map.items():
             if node_hash not in self._hash_graph:
                 continue
@@ -816,7 +769,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if not attrs.get("pipeline_hash"):
                 attrs["pipeline_hash"] = node.pipeline_hash().to_string()
 
-        # 7. Populate fields used by is_runnable(), run(), and save().
+        # 6. Populate fields used by is_runnable(), run(), and save().
         self._node_lut = {
             h: n for h, n in node_map.items() if not isinstance(n, source_node_cls)
         }
@@ -852,7 +805,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         nodes: dict[str, Any], graph: nx.DiGraph[str]
     ) -> dict[str, Any]:
         """Order compiled or restored nodes with slots first and dependencies intact."""
-        from orcapod.core.nodes.source_node import SourceNodeBase
 
         def order_key(key: str) -> tuple[int, str, str, str]:
             node = nodes.get(key)
@@ -998,12 +950,23 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             name = instance._leaf_name(stream)
             slot = instance._capture_slot(stream, name)
             key = graph_key(slot, use_published=False)
-            leaf_key, first = instance._capture_leaves.setdefault(name, (key, stream))
-            instance._check_leaf(name, first, stream)
+            # Importing a blueprint gives the job unbound slots. The blueprint's
+            # original input objects are only relevant to its own captures.
+            leaf = (
+                slot
+                if instance.source_node_class is SourceJobNode
+                and isinstance(stream, SourceNode)
+                else stream
+            )
+            leaf_key, first = instance._capture_leaves.setdefault(name, (key, leaf))
+            instance._check_leaf(name, first, leaf)
             imported[id(stream)] = leaf_key
             instance._source_streams.setdefault(leaf_key, stream)
             instance._capture_nodes.setdefault(leaf_key, slot)
             instance._capture_graph.add_node(leaf_key)
+        instance._validate_leaf_bindings(
+            {name: stream for name, (_, stream) in instance._capture_leaves.items()}
+        )
         instance._remember_wire_keys(dict(instance._source_streams))
         for index, inv in enumerate(graph.invocations):
             key = instance._record_invocation(inv, imported)

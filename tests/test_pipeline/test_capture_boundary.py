@@ -14,7 +14,7 @@ import pytest
 import orcapod
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
-from orcapod.core.operators import MergeJoin
+from orcapod.core.operators import MergeJoin, SelectDataColumns
 from orcapod.core.nodes.source_node import SourceJobNode, slot_name_for
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
@@ -226,6 +226,9 @@ def test_r28_loaded_job_node_refused(tmp_path: Path) -> None:
     loaded = PipelineJob.load(path, database=job.database)
     with Pipeline("p") as graph:
         refused(graph, lambda: plus.pod(loaded.output), foreign())
+    prebuilt = SelectDataColumns(["doubled"])(loaded.output)
+    with graph:
+        refused(graph, lambda: plus.pod(prebuilt), foreign())
 
 
 def test_r35_slot_name_other_leaf_refused() -> None:
@@ -952,3 +955,84 @@ def test_names_before_comparison() -> None:
     assert job.after_inside.upstreams[0] is job.inside
     assert job.after_outside.upstreams[0] is job.source_pods[slot_name_for(outside)]
     assert job.after_inside.node_hash() != job.after_outside.node_hash()
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "01",
+        "02",
+        "03",
+        "04",
+        "05",
+        "10",
+        "11",
+        "13",
+        "14",
+        "17",
+        "18-blueprint",
+        "18-job",
+        "29",
+        "32",
+        "34",
+        "39",
+        "40",
+        "41",
+    ],
+)
+def test_public_listings_equal_main(row: str) -> None:
+    baseline = Path(__file__).with_name("fixtures") / "itl_1559_capture"
+    path = baseline / f"{row}.json"
+    expected = json.loads((baseline / f"{row}.listings.json").read_text())
+    if "orcapod_pipeline_job_version" in json.loads(path.read_text()):
+        graph = PipelineJob.load(path, database=InMemoryArrowDatabase())
+    else:
+        graph = Pipeline.load(path)
+    assert listings(graph) == expected
+    assert sorted(node.label for node in graph.dag) == expected["dag_nodes"]
+    assert (
+        sorted(node.label for node in graph.dag.topological_sort())
+        == expected["dag_nodes"]
+    )
+    for label, node in graph.nodes.items():
+        assert getattr(graph, label) is node
+        assert node in graph.dag
+        assert node in graph.dag.nodes()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["different", "same_object", "equal_objects", "unbound", "mixed"],
+)
+def test_public_equality_equals_main(kind: str) -> None:
+    source = src()
+    first = None if kind == "unbound" else source
+    second = {
+        "different": src("other", 7),
+        "same_object": source,
+        "equal_objects": src(),
+        "unbound": None,
+        "mixed": None,
+    }[kind]
+    left, right = instance(first).output, instance(second).output
+    same_content = kind in {"same_object", "equal_objects", "unbound"}
+    assert (left == right) == same_content
+    assert (hash(left) == hash(right)) == same_content
+    assert hash(left) == hash(left.content_hash().to_int())
+    assert hash(right) == hash(right.content_hash().to_int())
+
+
+def test_refusals_record_nothing() -> None:
+    source = src()
+    with new_job() as job:
+        double.pod(source, label="before")
+        refused(
+            job,
+            lambda: triple.pod(src(), label="refused"),
+            "Source 'dict_v1:a' has distinct source objects with one content hash "
+            "in step 'before' and step 'refused'. Build the source once and reuse the object. "
+            "If the source ID contributes to the hash, give each source its own source_id.",
+        )
+        triple.pod(source, label="after")
+    assert set(job.nodes) == {"a", "before", "after"}
+    assert job.sources["a"] is source

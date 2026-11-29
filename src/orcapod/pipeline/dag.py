@@ -228,7 +228,9 @@ class NodeSet(Set[NodeT]):
     def __le__(self, other: Set[object]) -> bool:
         if not isinstance(other, Set):
             return NotImplemented
-        return self._nodes.keys() <= {self._key(cast(NodeT, node)) for node in other}
+        return len(self) <= len(other) and sum(node in self for node in other) == len(
+            self
+        )
 
     def __ge__(self, other: Set[object]) -> bool:
         if not isinstance(other, Set):
@@ -247,7 +249,14 @@ class NodeSet(Set[NodeT]):
 
     @classmethod
     def _from_iterable(cls, it: Iterable[NodeT]) -> NodeSet[NodeT]:
-        return cls({default_node_key(node): node for node in it}, default_node_key)
+        def key(node: NodeT) -> Hashable:
+            return (
+                (IdentityChainsMixin, id(node))
+                if isinstance(node, IdentityChainsMixin)
+                else node
+            )
+
+        return cls({key(node): node for node in it}, key)
 
 
 class EdgeView(Collection[tuple[NodeT, NodeT]]):
