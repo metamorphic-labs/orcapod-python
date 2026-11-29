@@ -395,51 +395,99 @@ def _parse_dsn(dsn: str) -> list[psycopg.pq.ConninfoOption]:
     raise ProgrammingError("Invalid PostgreSQL connection string.")
 
 
-# libpq's password parameters through version 18. With psycopg installed, use
-# libpq's own classification so later parameters are covered too.
+# Secret parameters through libpq 18. Saving must also work with older libpq
+# versions that reject newer non-secret options, or without psycopg installed.
 _DSN_SECRET_KEYS = frozenset({"password", "sslpassword", "oauth_client_secret"})
 _CONNINFO_OPTION = re.compile(
     r"""
-    (?P<key>[^=\s]+)\s*=\s*
-    (?:
-        '(?:[^'\\]|\\(?:.|\Z))*(?:'|\Z)  # Single-quoted value.
-        | (?!')(?:[^\s\\]|\\(?:.|\Z))*  # Unquoted value.
+    \s*(?:
+        (?P<key>[a-zA-Z_][a-zA-Z_0-9-]*)\s*=\s*
+        (?:
+            '(?:[^'\\]|\\.)*'  # Single-quoted value.
+            | (?!')(?:[^\s\\]|\\(?:.|\Z))*(?=\s|\Z)  # Unquoted value.
+        )
+        | \Z
     )
     """,
     re.ASCII | re.DOTALL | re.VERBOSE,
 )
+_MALFORMED_URI_ESCAPE = re.compile(r"%(?:00|(?![0-9a-fA-F]{2}))")
 
 
-def _dsn_without_psycopg(dsn: str) -> str:
-    """Strip known secrets from a libpq URI or keyword/value connection string."""
-    if not dsn.startswith(("postgresql://", "postgres://")):
-        # Match whole options so a quoted or escaped public value can contain
-        # any text, including what looks like a separate password parameter.
-        return _CONNINFO_OPTION.sub(
-            lambda option: (
-                "" if option["key"].lower() in _DSN_SECRET_KEYS else option[0]
-            ),
-            dsn,
-        )
+def _redact_conninfo(dsn: str) -> str | None:
+    """Remove secret keyword/value options, or return None on invalid syntax."""
+    parts: list[str] = []
+    offset = kept_from = 0
+    while offset < len(dsn):
+        option = _CONNINFO_OPTION.match(dsn, offset)
+        if option is None:
+            return None
+        offset = option.end()
+        key = option["key"]
+        if key is not None and key.lower() in _DSN_SECRET_KEYS:
+            parts.append(dsn[kept_from : option.start("key")])
+            kept_from = offset
+    parts.append(dsn[kept_from:])
+    return "".join(parts)
 
+
+def _redact_dsn_uri(dsn: str) -> str | None:
+    """Remove secrets from URI user info and query fields, preserving their encoding."""
+    if _MALFORMED_URI_ESCAPE.search(dsn):
+        return None
     scheme, separator, location = dsn.partition("://")
     # Like libpq, look for the first @ before the first slash. A raw question
     # mark in user info does not start the query.
     userinfo, at, _ = location.partition("/")[0].partition("@")
-    user, _, password = userinfo.partition(":")
     prefix = scheme + separator
     if at:
-        prefix += (user if password else userinfo) + at
+        prefix += userinfo.partition(":")[0] + at
         location = location[len(userinfo) + 1 :]
     address, question, query = location.partition("?")
-    public_query = "&".join(
-        field
-        for field in query.split("&")
-        if unquote(field.partition("=")[0]).lower() not in _DSN_SECRET_KEYS
-    )
-    if public_query or public_query == query:
-        return prefix + address + question + public_query
+    fields = query.removesuffix("&").split("&") if query else []
+    public_fields: list[str] = []
+    for field in fields:
+        name, equals, value = field.partition("=")
+        if not equals or "=" in value:
+            return None
+        # libpq trims raw whitespace before decoding URI query parameter names.
+        if unquote(name.strip(" \t\n\r\v\f")).lower() not in _DSN_SECRET_KEYS:
+            public_fields.append(field)
+    if len(public_fields) == len(fields):
+        return prefix + address + question + query
+    if public_fields:
+        trailing_separator = "&" if query.endswith("&") else ""
+        return (
+            prefix + address + question + "&".join(public_fields) + trailing_separator
+        )
     return prefix + address
+
+
+def _dsn_for_save(dsn: str) -> str | None:
+    """Remove connection secrets without validating options against installed libpq."""
+    redacted = None
+    if "\0" not in dsn:
+        if dsn.startswith(("postgresql://", "postgres://")):
+            redacted = _redact_dsn_uri(dsn)
+        else:
+            redacted = _redact_conninfo(dsn)
+    if redacted is not None:
+        return redacted
+
+    # If token boundaries are unclear, omit a potentially secret DSN without
+    # logging its text. Keep malformed strings that show no sign of credentials.
+    decoded = unquote(dsn).lower()
+    before_at, at, _ = decoded.partition("@")
+    if (
+        "password" not in decoded
+        and "oauth_client_secret" not in decoded
+        and not (at and ":" in before_at)
+    ):
+        return dsn
+    logger.warning(
+        "Omitting malformed PostgreSQL connection string that may contain credentials."
+    )
+    return None
 
 
 def _psycopg_server(dsn: str) -> tuple[str, str]:
@@ -1099,22 +1147,8 @@ class PostgreSQLConnector:
 
     def to_config(self) -> dict[str, Any]:
         """Serialize libpq connection settings with secret parameters omitted."""
-        return {"connector_type": "postgresql", "dsn": self._dsn_for_save(self._dsn)}
-
-    @staticmethod
-    def _dsn_for_save(dsn: str, *, preserve_clean: bool = False) -> str:
-        """Keep libpq parameters that it does not mark as passwords."""
-        from psycopg.conninfo import make_conninfo
-
-        options = [option for option in _parse_dsn(dsn) if option.val is not None]
-        if preserve_clean and all(option.dispchar != b"*" for option in options):
-            return dsn
-        return make_conninfo(
-            **{
-                option.keyword.decode(): option.val.decode()
-                for option in options
-                if option.val is not None and option.dispchar != b"*"
-            }
+        return self.config_for_resave(
+            {"connector_type": "postgresql", "dsn": self._dsn}
         )
 
     @classmethod
@@ -1123,18 +1157,10 @@ class PostgreSQLConnector:
         if "dsn" not in config:
             return config
         dsn: object = config["dsn"]
-        if not isinstance(dsn, str):
+        saved_dsn = _dsn_for_save(dsn) if isinstance(dsn, str) else None
+        if saved_dsn is None:
             del config["dsn"]
-            return config
-        try:
-            saved_dsn = cls._dsn_for_save(dsn, preserve_clean=True)
-        except ImportError:
-            # Handle a missing psycopg before looking up its exception type.
-            saved_dsn = _dsn_without_psycopg(dsn)
-        except (UnicodeError, psycopg.ProgrammingError):
-            del config["dsn"]
-            return config
-        if saved_dsn != dsn:
+        elif saved_dsn != dsn:
             config["dsn"] = saved_dsn
         return config
 

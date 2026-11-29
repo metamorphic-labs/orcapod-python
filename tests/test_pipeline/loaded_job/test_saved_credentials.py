@@ -10,6 +10,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
+import psycopg
 import pytest
 from deltalake.exceptions import TableNotFoundError
 from deltalake.fs import DeltaStorageHandler
@@ -24,6 +25,7 @@ from orcapod.databases import (
     DeltaTableDatabase,
     PostgreSQLConnector,
 )
+from orcapod.databases import postgresql_connector
 from orcapod.databases.storage_utils import parse_base_path
 from orcapod.errors import InconsistentSourceError
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
@@ -612,6 +614,77 @@ def test_resaving_without_postgresql_extra_keeps_rebuildable_dsn(
 
     actual = json.loads(target.read_text())["bindings"]["sources"][slot]["dsn"]
     assert actual == saved_dsn
+    restored = PipelineJob.load(target)
+    assert list(restored.sources) == [slot]
+    postgres.assert_called_with(saved_dsn, autocommit=False)
+
+
+@pytest.mark.parametrize(
+    ("dsn", "saved_dsn"),
+    [
+        pytest.param(
+            "  host = localhost sslmode=require sslnegotiation=direct  ",
+            "  host = localhost sslmode=require sslnegotiation=direct  ",
+            id="clean-conninfo",
+        ),
+        pytest.param(
+            "postgresql://u%3As@localhost/mydb?sslmode=require&sslnegotiation=direct",
+            "postgresql://u%3As@localhost/mydb?sslmode=require&sslnegotiation=direct",
+            id="clean-uri",
+        ),
+        pytest.param(
+            "host=localhost password='secret\\' word' sslmode=require sslnegotiation=direct",
+            "host=localhost  sslmode=require sslnegotiation=direct",
+            id="credential-conninfo",
+        ),
+        pytest.param(
+            "postgresql://u%3As:secret%2Fword@localhost/mydb?"
+            "sslmode=require&%70assword=query-secret&sslnegotiation=direct",
+            "postgresql://u%3As@localhost/mydb?sslmode=require&sslnegotiation=direct",
+            id="credential-uri",
+        ),
+    ],
+)
+def test_resaving_with_older_libpq_keeps_rebuildable_dsn(
+    tmp_path: Path,
+    postgres: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    dsn: str,
+    saved_dsn: str,
+) -> None:
+    original_parse = postgresql_connector._parse_dsn
+
+    def modern_parse(conninfo: str) -> list[psycopg.pq.ConninfoOption]:
+        # Allow the newer option even on test installations with older libpq.
+        compatible = conninfo.replace("&sslnegotiation=direct", "").replace(
+            " sslnegotiation=direct", ""
+        )
+        return original_parse(compatible)
+
+    def older_parse(conninfo: str) -> list[psycopg.pq.ConninfoOption]:
+        if "sslnegotiation=direct" in conninfo:
+            raise psycopg.ProgrammingError("Invalid PostgreSQL connection string.")
+        return original_parse(conninfo)
+
+    monkeypatch.setattr(postgresql_connector, "_parse_dsn", modern_parse)
+    path = tmp_path / "original.json"
+    source = PostgreSQLTableSource(CLEAN_DSN, "records", tag_only_columns=True)
+    _ = _save(path, source)
+    data = json.loads(path.read_text())
+    (slot,) = data["bindings"]["sources"]
+    data["bindings"]["sources"][slot]["dsn"] = dsn
+    _ = path.write_text(json.dumps(data))
+
+    target = tmp_path / "resaved.json"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(postgresql_connector, "_parse_dsn", older_parse)
+        loaded = PipelineJob.load(path)
+        assert loaded.unbound_sources == [slot]
+        loaded.save(target)
+
+    assert (
+        json.loads(target.read_text())["bindings"]["sources"][slot]["dsn"] == saved_dsn
+    )
     restored = PipelineJob.load(target)
     assert list(restored.sources) == [slot]
     postgres.assert_called_with(saved_dsn, autocommit=False)
