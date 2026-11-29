@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import psycopg
 import pyarrow as pa
 import pytest
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from orcapod.databases.postgresql_connector import (
     PostgreSQLConnector,
@@ -218,11 +218,14 @@ class TestConfig:
             config = connector.to_config()
             assert config["connector_type"] == "postgresql"
             options = conninfo_to_dict(dsn)
-            assert conninfo_to_dict(config["dsn"]) == {
+            public = {
                 key: value
                 for key, value in options.items()
                 if key not in {"password", "sslpassword"}
             }
+            assert config["dsn"] == (
+                make_conninfo(**public) if public != options else dsn
+            )
             mock_connect.assert_called_once_with(dsn, autocommit=False)
             mock_connect.reset_mock()
             rebuilt = PostgreSQLConnector.from_config(config)

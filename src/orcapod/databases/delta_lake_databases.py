@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
-from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 import polars as pl
 import pyarrow as pa
@@ -1873,85 +1872,6 @@ _CREDENTIAL_STORAGE_OPTION_KEYS = frozenset(
     }
 )
 
-# URL-valued endpoints and proxies may embed credentials in their authority or query.
-_URL_STORAGE_OPTION_KEYS = (
-    {prefix + "proxy_url" for prefix in ("", "aws_", "azure_", "google_")}
-    | {
-        prefix + key
-        for prefix in ("", "aws_")
-        for key in (
-            "container_credentials_full_uri",
-            "container_credentials_relative_uri",
-            "endpoint",
-            "endpoint_url",
-            "endpoint_url_sts",
-            "metadata_endpoint",
-        )
-    }
-    | {
-        "aws_endpoint_url_s3",
-        "azure_storage_endpoint",
-        "azure_endpoint",
-        "azure_storage_authority_host",
-        "azure_authority_host",
-        "authority_host",
-        "azure_msi_endpoint",
-        "azure_identity_endpoint",
-        "identity_endpoint",
-        "msi_endpoint",
-        "azure_fabric_token_service_url",
-        "fabric_token_service_url",
-        "google_base_url",
-        "base_url",
-    }
-)
-
-_CREDENTIAL_QUERY_KEYS = frozenset(
-    {
-        "access_token",
-        "awsaccesskeyid",
-        "googleaccessid",
-        "password",
-        "sig",
-        "signature",
-        "token",
-        "x-amz-credential",
-        "x-amz-security-token",
-        "x-amz-signature",
-        "x-goog-credential",
-        "x-goog-security-token",
-        "x-goog-signature",
-    }
-)
-
-
-def _has_url_credentials(value: object, *, storage_root: bool = False) -> bool:
-    """Detect embedded credentials in Delta URL values.
-
-    Check a storage root only when ``urlsplit`` finds a scheme other than
-    ``file`` and a network location, with Windows drive paths treated as local.
-    """
-    if not isinstance(value, str):
-        return False
-
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        if storage_root:
-            return False
-        decoded = unquote_plus(value).lower()
-        return "@" in value or any(key in decoded for key in _CREDENTIAL_QUERY_KEYS)
-
-    # A one-letter scheme can be a Windows drive, even in a path like C://dir.
-    if storage_root and (
-        len(parsed.scheme) <= 1 or parsed.scheme == "file" or not parsed.netloc
-    ):
-        return False
-
-    return bool(parsed.password) or any(
-        key.lower() in _CREDENTIAL_QUERY_KEYS for key, _ in parse_qsl(parsed.query)
-    )
-
 
 class DeltaTableDatabase:
     """
@@ -3731,29 +3651,17 @@ class DeltaTableDatabase:
 
     @classmethod
     def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
-        """Apply the same save policy to live and retained Delta configurations."""
-        root_uri: object = config.get("root_uri", config.get("base_path"))
-        if _has_url_credentials(root_uri, storage_root=True):
-            raise ValueError(
-                "Cannot save Delta root_uri with embedded credentials. "
-                "Supply credentials through the environment or dedicated storage options."
-            )
-
+        """Omit dedicated credential options from live and retained configurations."""
         options: object = config.get("storage_options")
         if isinstance(options, dict):
-            saved: dict[str, object] = {}
-            for name, value in cast("dict[str, object]", options).items():
-                key = name.lower()
-                if key in _CREDENTIAL_STORAGE_OPTION_KEYS:
-                    continue
-                if key in _URL_STORAGE_OPTION_KEYS and _has_url_credentials(value):
-                    raise ValueError(
-                        f"Cannot save Delta storage option {name!r} with embedded "
-                        "credentials. Supply credentials through the environment or "
-                        "dedicated storage options."
-                    )
-                saved[name] = value
-            config = {**config, "storage_options": saved}
+            config = {
+                **config,
+                "storage_options": {
+                    name: value
+                    for name, value in cast("dict[str, object]", options).items()
+                    if name.lower() not in _CREDENTIAL_STORAGE_OPTION_KEYS
+                },
+            }
         return config
 
     @classmethod

@@ -397,32 +397,25 @@ def _parse_dsn(dsn: str) -> list[psycopg.pq.ConninfoOption]:
 _DSN_SECRET_KEYS = frozenset({"password", "sslpassword", "oauth_client_secret"})
 
 
-def _dsn_for_save(dsn: object) -> str:
-    """Use psycopg to parse and serialize settings without secret parameters."""
+def _dsn_for_save(dsn: str) -> str:
+    """Omit secret parameters when psycopg can parse the full string."""
+    # libpq stops at a NUL, so parsing it would lose the rest of the string.
+    if "\0" in dsn:
+        return dsn
     try:
         from psycopg import Error
         from psycopg.conninfo import conninfo_to_dict, make_conninfo
     except ImportError:
-        pass
-    else:
-        if isinstance(dsn, str) and "\0" not in dsn:
-            try:
-                options = conninfo_to_dict(dsn)
-                return make_conninfo(
-                    "",
-                    **{
-                        key: value
-                        for key, value in options.items()
-                        if key not in _DSN_SECRET_KEYS
-                    },
-                )
-            except (Error, UnicodeError):
-                pass
+        return dsn
 
-    raise ValueError(
-        "Cannot save PostgreSQL dsn without parsing it with psycopg. "
-        "Install psycopg with a compatible libpq or provide a valid dsn. "
-        "Supply credentials through the environment or a password file."
+    try:
+        options = conninfo_to_dict(dsn)
+    except (Error, UnicodeError):
+        return dsn
+    if _DSN_SECRET_KEYS.isdisjoint(options):
+        return dsn
+    return make_conninfo(
+        **{key: value for key, value in options.items() if key not in _DSN_SECRET_KEYS}
     )
 
 
@@ -1089,10 +1082,11 @@ class PostgreSQLConnector:
 
     @classmethod
     def config_for_resave(cls, config: dict[str, Any]) -> dict[str, Any]:
-        """Make a legacy config safe to retain when its connection could not open."""
-        if "dsn" not in config:
+        """Apply the connection string save policy to a retained config."""
+        dsn: object = config.get("dsn")
+        if not isinstance(dsn, str):
             return config
-        return {**config, "dsn": _dsn_for_save(config["dsn"])}
+        return {**config, "dsn": _dsn_for_save(dsn)}
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> PostgreSQLConnector:

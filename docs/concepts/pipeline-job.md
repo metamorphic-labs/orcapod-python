@@ -546,20 +546,18 @@ the **Nodes** table below the picture for each node's columns and status.
 ## Saving and loading
 
 `job.save(path)` writes the graph, database locations and source settings to a JSON file.
-Delta omits its known credential options and saves all other option values verbatim.
-Keep credentials in the backend's dedicated credential options or environment. Saving
-refuses a Delta storage root, endpoint or proxy URL with an embedded password or a
-known credential query parameter, such as a SAS signature. To save the job, remove the
-embedded credential from the URL and supply it separately.
-A Delta storage root is checked for embedded credentials only if it parses as a URL
-with a scheme other than `file` and a network location, and local paths including
-relative paths, Windows drive paths and `file:` URLs are saved verbatim.
+Delta omits its listed credential option keys and saves all other values verbatim.
+For PostgreSQL, when psycopg parses the connection string and finds `password`,
+`sslpassword`, or `oauth_client_secret`, it serializes the remaining settings. This
+includes omitting a URI password that psycopg returns as the `password` keyword.
+If psycopg is unavailable, cannot parse the string, or finds no secret keywords,
+the connection string is saved as given. A user-written `PollingSource` implementer
+is responsible for keeping credentials out of its `to_config()` return value.
 
-PostgreSQL uses psycopg to parse the connection string, omit secret parameters and
-serialize the remaining settings, including any password-file path. Saving requires
-psycopg with a libpq version that understands the connection string. A user-written
-`PollingSource` implementer is responsible for keeping credentials out of its
-`to_config()` return value.
+**Known limitation (ITL-1708).** A credential embedded in a URL or path value is saved
+as given. Pass credentials through the dedicated options or the environment.
+Save a job backed by `DeltaTableDatabase("az://fixtures/data?sig=example")` to see
+`?sig=example` in the saved `root_uri`.
 
 `PipelineJob.load(path)` reads the job back, for example in a later Python session.
 Supply omitted credentials again through the backend's environment or its usual
