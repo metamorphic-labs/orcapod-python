@@ -993,10 +993,12 @@ of its identity (GroupBy's member_order), never the input's column order.
 
 ### Column naming conventions
 
-  __ prefix       — System metadata (ColumnConfig meta)
-  _source_ prefix — Source info provenance (ColumnConfig source)
-  _tag:: prefix   — System tag (ColumnConfig system_tags)
-  _context_key    — Data context (ColumnConfig context)
+  __ prefix            — System metadata (ColumnConfig meta)
+  _source_ prefix      — Source info provenance (ColumnConfig source)
+  _input_source_ prefix — Source-info provenance of an input data column as stored by a
+                         function node, e.g. _input_source_age (ColumnConfig(source=True))
+  _tag:: prefix         — System tag (ColumnConfig system_tags)
+  _context_key          — Data context (ColumnConfig context)
 
 Prefixes are computed from SystemConstant in system_constants.py.
 

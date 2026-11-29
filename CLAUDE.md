@@ -1020,6 +1020,7 @@ of its identity (GroupBy's `member_order`), never the input's column order.
 |--------|---------|---------|---------------|
 | `__` | System metadata | `__data_id`, `__pod_version` | `ColumnConfig(meta=True)` |
 | `_source_` | Source info provenance | `_source_age` | `ColumnConfig(source=True)` |
+| `_input_source_` | Source-info provenance of an input data column as stored by a function node | `_input_source_age` | `ColumnConfig(source=True)` |
 | `_tag::` | System tag | `_tag::source:abc123` | `ColumnConfig(system_tags=True)` |
 | `_context_key` | Data context | `_context_key` | `ColumnConfig(context=True)` |
 
