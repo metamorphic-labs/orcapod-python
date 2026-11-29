@@ -486,13 +486,15 @@ def warn_restricted_aggregation(dag: OrcaDAG[StreamProtocol]) -> None:
     from orcapod.errors import RestrictedAggregationWarning
     from orcapod.utils.warning_utils import outside_orcapod_stacklevel, warn_at_frame
 
-    position = {node: index for index, node in enumerate(dag.nodes())}
+    position = {dag.key_for(node): index for index, node in enumerate(dag.nodes())}
     pairs: list[tuple[str, str, str]] = []
-    for node in position:
+    for node in dag.nodes():
         step = node.producer
         if not isinstance(step, (GroupBy, Batch, MergeJoin)):
             continue
-        ancestors = sorted(dag.ancestors(node), key=position.__getitem__)
+        ancestors = sorted(
+            dag.ancestors(node), key=lambda upstream: position[dag.key_for(upstream)]
+        )
         pairs.extend(
             (slot, node.label, type(step).__name__)
             for slot in restrictions_in_force(ancestors)

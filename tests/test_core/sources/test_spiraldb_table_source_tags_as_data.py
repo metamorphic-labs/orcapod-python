@@ -347,7 +347,7 @@ class TestSaveAndLoad:
         assert saved["tags_as_data"] == _COPY
 
         loaded = PipelineJob.load(str(path))
-        stored = loaded.nodes["to_ms"].get_all_records()
+        stored = loaded.nodes_by_label["to_ms"].get_all_records()
         assert stored is not None
         assert sorted(_column("ms", stored)) == sorted(t / 1000 for _, t, _ in _SPIKES)
 

@@ -86,7 +86,8 @@ def _run(job: PipelineJob, orchestrator: str, **kwargs: Any) -> Any:
 def _totals(job: PipelineJob) -> list[tuple[int, int]]:
     """The ``(g, total)`` rows of ``summed``, sorted."""
     return sorted(
-        (r["g"], r["total"]) for r in job.nodes["summed"].as_table().to_pylist()
+        (r["g"], r["total"])
+        for r in job.nodes_by_label["summed"].as_table().to_pylist()
     )
 
 
@@ -117,9 +118,9 @@ def test_a_second_run_of_an_unchanged_job_does_nothing(orchestrator: str) -> Non
     assert CALLS == []
     assert DELIVERED == []
     assert _totals(job) == [(0, 63), (1, 93)]
-    rowwise = summary.nodes["rowwise"]
+    rowwise = summary.nodes_by_label["rowwise"]
     assert (rowwise.computed, rowwise.reused, rowwise.held) == (0, 0, 6)
-    assert summary.nodes["summed"].held == 2
+    assert summary.nodes_by_label["summed"].held == 2
     assert "rowwise: 6 rows: held from the previous run" in repr(summary)
 
 
@@ -130,12 +131,12 @@ def test_a_cleared_node_runs_again_with_the_nodes_below_it(orchestrator: str) ->
     _run(job, orchestrator)
     CALLS.clear()
     DELIVERED.clear()
-    job.nodes["summed"].clear_cache()
+    job.nodes_by_label["summed"].clear_cache()
     summary = _run(job, orchestrator)
     assert CALLS == []  # its results are stored: read, not computed
     assert DELIVERED == []
-    assert summary.nodes["summed"].reused == 2
-    assert summary.nodes["rowwise"].held == 6
+    assert summary.nodes_by_label["summed"].reused == 2
+    assert summary.nodes_by_label["rowwise"].held == 6
     assert _totals(job) == [(0, 63), (1, 93)]
 
 
@@ -145,7 +146,7 @@ def test_clearing_a_side_effect_node_delivers_it_again(orchestrator: str) -> Non
     job = _build(ROWS, InMemoryArrowDatabase())
     _run(job, orchestrator)
     DELIVERED.clear()
-    job.nodes["tap"].clear_cache()
+    job.nodes_by_label["tap"].clear_cache()
     _run(job, orchestrator)
     assert len(DELIVERED) == 6
     assert CALLS.count("inc") == 6  # only the first run computed
@@ -189,7 +190,7 @@ def test_a_load_only_run_after_a_full_run_does_nothing(orchestrator: str) -> Non
     CALLS.clear()
     summary = _run(job, orchestrator, load_only=True)
     assert CALLS == []
-    assert summary.nodes["rowwise"].held == 6
+    assert summary.nodes_by_label["rowwise"].held == 6
 
 
 def test_run_async_follows_the_rule() -> None:
@@ -200,7 +201,7 @@ def test_run_async_follows_the_rule() -> None:
     DELIVERED.clear()
     summary = asyncio.run(job.run_async())
     assert CALLS == [] and DELIVERED == []
-    assert summary.nodes["summed"].held == 2
+    assert summary.nodes_by_label["summed"].held == 2
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
@@ -208,7 +209,7 @@ def test_a_failed_commit_clears_only_the_nodes_that_ran(orchestrator: str) -> No
     """A failed end-of-run commit clears the nodes that ran; held nodes keep rows."""
     job = _build(ROWS, InMemoryArrowDatabase())
     _run(job, orchestrator)
-    job.nodes["summed"].clear_cache()
+    job.nodes_by_label["summed"].clear_cache()
 
     def fail(self: Any) -> None:
         """A flush that always fails."""
@@ -219,9 +220,9 @@ def test_a_failed_commit_clears_only_the_nodes_that_ran(orchestrator: str) -> No
         pytest.raises(OrcapodDatabaseWriteError),
     ):
         _run(job, orchestrator)
-    assert job.nodes["summed"].as_table().num_rows == 0
-    assert job.nodes["rowwise"].as_table().num_rows == 6
-    assert job.nodes["grouped"].as_table().num_rows == 2
+    assert job.nodes_by_label["summed"].as_table().num_rows == 0
+    assert job.nodes_by_label["rowwise"].as_table().num_rows == 6
+    assert job.nodes_by_label["grouped"].as_table().num_rows == 2
 
 
 @pytest.mark.parametrize("error_policy", ["continue", "fail_fast"])
@@ -234,9 +235,9 @@ def test_a_partly_held_run_under_each_error_policy(
     kind = ORCHESTRATORS[orchestrator]
     job.run(orchestrator=kind(error_policy=error_policy))
     CALLS.clear()
-    job.nodes["summed"].clear_cache()
+    job.nodes_by_label["summed"].clear_cache()
     summary = job.run(orchestrator=kind(error_policy=error_policy))
     assert CALLS == []
-    assert summary.nodes["rowwise"].held == 6
-    assert summary.nodes["summed"].reused == 2
+    assert summary.nodes_by_label["rowwise"].held == 6
+    assert summary.nodes_by_label["summed"].reused == 2
     assert _totals(job) == [(0, 63), (1, 93)]

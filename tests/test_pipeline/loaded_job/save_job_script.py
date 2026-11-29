@@ -114,7 +114,7 @@ def main(root: pathlib.Path) -> None:
     expected = root / "expected"
     expected.mkdir()
     for label in FUNCTION_NODES:
-        node = job.nodes[label]
+        node = job.nodes_by_label[label]
         pq.write_table(node.as_table(), expected / f"{label}.parquet")
         pq.write_table(
             node.as_table(all_info=True), expected / f"{label}.all_info.parquet"

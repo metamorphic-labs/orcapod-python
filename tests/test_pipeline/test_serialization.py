@@ -100,7 +100,7 @@ def test_saved_pipeline_accepts_old_default_hashing_settings(
     path.write_text(json.dumps(saved))
 
     loaded = Pipeline.load(path)
-    assert loaded.nodes["joiner"].orcapod_config.display.max_rows == 17
+    assert loaded.nodes_by_label["joiner"].orcapod_config.display.max_rows == 17
     loaded.save(path)
     resaved = json.loads(path.read_text())
     operator = next(
@@ -188,7 +188,7 @@ class TestPipelineBlueprintSave:
             other = tmp_path / f"pipeline_{variant}.json"
             other.write_text(json.dumps(edited))
             loaded = Pipeline.load(str(other))
-            assert set(loaded.nodes) == set(pipeline.nodes)
+            assert set(loaded.nodes_by_label) == set(pipeline.nodes)
 
     def test_save_no_databases_block(self, spec_pipeline):
         """Pure blueprint save must not contain a 'databases' block."""
@@ -258,7 +258,7 @@ class TestPipelineBlueprintLoad:
         path = tmp_path / "pipeline.json"
         pipeline.save(str(path))
         loaded = Pipeline.load(str(path))
-        assert "joiner" in loaded.nodes
+        assert "joiner" in loaded.nodes_by_label
 
     def test_load_version_mismatch_raises(self, spec_pipeline, tmp_path):
         """Loading a file with an unsupported version raises ValueError."""

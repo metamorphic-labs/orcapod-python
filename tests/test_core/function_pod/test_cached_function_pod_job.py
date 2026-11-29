@@ -138,15 +138,21 @@ def test_cached_pod_is_recorded_and_run_like_an_uncached_pod(
     )
     job = run_job(cached_pod, make_db(kind, tmp_path, "cached"), orchestrator)
 
-    assert list(job.nodes) == list(plain.nodes) == ["s", "add"]
-    assert job.nodes["add"].pipeline_hash() == plain.nodes["add"].pipeline_hash()
-    assert job.nodes["add"].content_hash() == plain.nodes["add"].content_hash()
-    assert columns(job.nodes["add"].as_table()) == columns(
-        plain.nodes["add"].as_table()
+    assert list(job.nodes_by_label) == list(plain.nodes_by_label) == ["s", "add"]
+    assert (
+        job.nodes_by_label["add"].pipeline_hash()
+        == plain.nodes_by_label["add"].pipeline_hash()
     )
     assert (
-        job.nodes["add"].as_table().to_pylist()
-        == plain.nodes["add"].as_table().to_pylist()
+        job.nodes_by_label["add"].content_hash()
+        == plain.nodes_by_label["add"].content_hash()
+    )
+    assert columns(job.nodes_by_label["add"].as_table()) == columns(
+        plain.nodes_by_label["add"].as_table()
+    )
+    assert (
+        job.nodes_by_label["add"].as_table().to_pylist()
+        == plain.nodes_by_label["add"].as_table().to_pylist()
     )
 
 
@@ -242,7 +248,7 @@ def test_saved_job_equals_the_uncached_pods_and_loads(
     # A loaded job's stored results are read through the stored view (its nodes are
     # empty until it runs, ITL-1095); the pod cache is not part of it.
     loaded = PipelineJob.load(tmp_path / "cached.json", database=store)
-    assert loaded.nodes["add"].as_source().as_table().to_pylist() == [
+    assert loaded.nodes_by_label["add"].as_source().as_table().to_pylist() == [
         {"k": 1, "total": 5},
         {"k": 2, "total": 10},
     ]

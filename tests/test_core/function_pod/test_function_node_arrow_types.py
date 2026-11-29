@@ -172,7 +172,7 @@ def test_as_table_after_run_keeps_tag_type(
     job = _build(_new_store(store, tmp_path), _source_table(name))
     _run(job, mode)
 
-    table = job.nodes["double"].as_table()
+    table = job.nodes_by_label["double"].as_table()
 
     assert table.schema.field("k").type == _expected(name)
     assert table.num_rows == 3
@@ -208,7 +208,7 @@ def test_as_table_all_info_matches_the_pod_outside_a_job(name: str) -> None:
     job = _build(InMemoryArrowDatabase(), table)
     job.run()
 
-    inside = job.nodes["double"].as_table(all_info=True)
+    inside = job.nodes_by_label["double"].as_table(all_info=True)
 
     assert inside.schema == outside.schema
     # A source-info token names the result record, which each computation makes anew.
@@ -229,7 +229,7 @@ def test_join_after_a_function_node_on_a_typed_tag(name: str) -> None:
         tag_only_columns=True,
     )
 
-    joined = job.nodes["double"].join(other).as_table()
+    joined = job.nodes_by_label["double"].join(other).as_table()
 
     assert joined.num_rows == 3
     assert joined.schema.field("k").type == _expected(name)
@@ -243,7 +243,7 @@ def test_as_table_mixing_stored_and_new_rows_keeps_tag_type() -> None:
     second = _build(store, _source_table("uint32"))
     second.run()
 
-    table = second.nodes["double"].as_table()
+    table = second.nodes_by_label["double"].as_table()
 
     assert table.num_rows == 3
     assert table.schema.field("k").type == pa.uint32()
@@ -269,7 +269,7 @@ def test_store_read_back_keeps_tag_type(
         database = _new_store(store, tmp_path)
 
     fresh_job = _build(database, table)
-    fresh = fresh_job.nodes["double"]
+    fresh = fresh_job.nodes_by_label["double"]
 
     records = fresh.get_all_records()
     assert records is not None
@@ -328,7 +328,7 @@ def test_new_rows_over_a_store_written_before_the_fix_raise_naming_the_column(
     job.run()
 
     with pytest.raises(InputValidationError) as raised:
-        job.nodes["double"].as_table()
+        job.nodes_by_label["double"].as_table()
 
     message = str(raised.value)
     assert "'k'" in message
@@ -355,7 +355,7 @@ def test_rows_over_a_store_written_before_the_fix_fail_at_the_successor(
         job.run()
 
     stored = _build(DeltaTableDatabase(tmp_path), _source_table("uint32"))
-    records = stored.nodes["double"].get_all_records()
+    records = stored.nodes_by_label["double"].get_all_records()
     assert records is not None
     assert records.num_rows == 3
 
@@ -368,7 +368,7 @@ def test_new_rows_over_a_store_written_after_the_fix_keep_the_tag_type(
     job = _build(DeltaTableDatabase(tmp_path), _source_table("uint32"))
     job.run()
 
-    table = job.nodes["double"].as_table()
+    table = job.nodes_by_label["double"].as_table()
 
     assert table.num_rows == 3
     assert table.schema.field("k").type == pa.uint32()
@@ -440,7 +440,7 @@ def test_an_async_run_over_a_store_written_before_the_fix_finishes(
         materialize_results=materialize_results,
     )
 
-    node = job.nodes["double"]
+    node = job.nodes_by_label["double"]
     assert len(list(node.iter_data())) == 3
     with pytest.raises(InputValidationError, match="'k'"):
         node.as_table()

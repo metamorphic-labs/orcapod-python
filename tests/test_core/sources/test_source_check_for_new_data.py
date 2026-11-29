@@ -91,7 +91,7 @@ def _keys(source: Any) -> list[int]:
 
 
 def _ys(job: PipelineJob) -> list[int]:
-    return sorted(r["y"] for r in job.nodes["rowwise"].as_table().to_pylist())
+    return sorted(r["y"] for r in job.nodes_by_label["rowwise"].as_table().to_pylist())
 
 
 # ---------------------------------------------------------------------------
@@ -185,12 +185,12 @@ def test_delta_job_runs_only_the_new_rows(delta_path: Path, orchestrator: str) -
     job = _job(_delta(delta_path))
     _run(job, orchestrator)
     CALLS.clear()
-    assert _run(job, orchestrator).nodes["rowwise"].held == 3
+    assert _run(job, orchestrator).nodes_by_label["rowwise"].held == 3
     assert CALLS == []
     deltalake.write_deltalake(str(delta_path), _rows([3]), mode="append")
     summary = _run(job, orchestrator)
     assert CALLS == [30]
-    assert summary.nodes["rowwise"].computed == 1
+    assert summary.nodes_by_label["rowwise"].computed == 1
     assert _ys(job) == [1, 11, 21, 31]
 
 
@@ -306,12 +306,12 @@ def test_spiral_job_runs_only_the_new_rows(spiral: Any, orchestrator: str) -> No
     job = _job(_spiral())
     _run(job, orchestrator)
     CALLS.clear()
-    assert _run(job, orchestrator).nodes["rowwise"].held == 3
+    assert _run(job, orchestrator).nodes_by_label["rowwise"].held == 3
     assert CALLS == []
     spiral.table("default.t").write(_rows([3]))
     summary = _run(job, orchestrator)
     assert CALLS == [30]  # keyed record ids: the other rows' entries are stored
-    assert summary.nodes["rowwise"].computed == 1
+    assert summary.nodes_by_label["rowwise"].computed == 1
     assert _ys(job) == [1, 11, 21, 31]
 
 
@@ -377,7 +377,7 @@ def test_csv_job_runs_only_the_new_rows(csv_path: Path, orchestrator: str) -> No
     job = _job(_csv(csv_path))
     _run(job, orchestrator)
     CALLS.clear()
-    assert _run(job, orchestrator).nodes["rowwise"].held == 3
+    assert _run(job, orchestrator).nodes_by_label["rowwise"].held == 3
     _write_csv(csv_path, [0, 1, 2, 3])
     _run(job, orchestrator)
     assert CALLS == [30]
@@ -462,7 +462,7 @@ def test_sqlite_job_runs_only_the_new_rows(
     )
     _run(job, orchestrator)
     CALLS.clear()
-    assert _run(job, orchestrator).nodes["rowwise"].held == 3
+    assert _run(job, orchestrator).nodes_by_label["rowwise"].held == 3
     _insert(sqlite_path, 3)
     _run(job, orchestrator)
     assert CALLS == [30]
@@ -531,7 +531,7 @@ def test_cached_source_job_runs_only_the_new_rows(
     job = _job(CachedSource(_delta(delta_path), cache_database=InMemoryArrowDatabase()))
     _run(job, orchestrator)
     CALLS.clear()
-    assert _run(job, orchestrator).nodes["rowwise"].held == 3
+    assert _run(job, orchestrator).nodes_by_label["rowwise"].held == 3
     deltalake.write_deltalake(str(delta_path), _rows([3]), mode="append")
     _run(job, orchestrator)
     assert CALLS == [30]
@@ -550,7 +550,7 @@ def test_derived_source_follows_its_source_origin(delta_path: Path) -> None:
 
 def test_derived_source_follows_its_job_node(csv_path: Path) -> None:
     job = _job(_csv(csv_path))
-    stored = job.nodes["rowwise"].as_source()
+    stored = job.nodes_by_label["rowwise"].as_source()
     assert stored.as_table().num_rows == 0  # nothing stored before the first run
     before = stored.last_modified
     _run(job, "sync")
@@ -684,7 +684,7 @@ def test_two_derived_sources_over_one_source_both_take_in_its_change(
 def test_a_derived_source_retries_a_read_that_raised(csv_path: Path) -> None:
     job = _job(_csv(csv_path))
     _run(job, "sync")
-    stored = job.nodes["rowwise"].as_source()
+    stored = job.nodes_by_label["rowwise"].as_source()
     assert _values(stored, "y") == [1, 11, 21]
     _write_csv(csv_path, [0, 1, 2, 3])
     _run(job, "sync")
@@ -795,7 +795,7 @@ def test_a_derived_source_that_held_no_rows_moves_when_its_origin_runs(
 ) -> None:
     upstream = _job(_csv(csv_path))
     derived = DerivedSource(
-        upstream.nodes["rowwise"],
+        upstream.nodes_by_label["rowwise"],
         tags_as_data={"k": "k_value"},
         source_id="with_tags_as_data",
     )
@@ -803,10 +803,12 @@ def test_a_derived_source_that_held_no_rows_moves_when_its_origin_runs(
     with downstream:
         twice.pod(derived, label="doubled")
     _run(downstream, "sync")
-    assert downstream.nodes["doubled"].as_table().num_rows == 0
+    assert downstream.nodes_by_label["doubled"].as_table().num_rows == 0
     _run(upstream, "sync")
     _run(downstream, "sync")
-    zs = sorted(r["z"] for r in downstream.nodes["doubled"].as_table().to_pylist())
+    zs = sorted(
+        r["z"] for r in downstream.nodes_by_label["doubled"].as_table().to_pylist()
+    )
     assert zs == [2, 22, 42]
 
 
@@ -1009,7 +1011,7 @@ def test_a_reorder_with_positional_ids_reruns_and_reuses_every_result(
     else:
         deltalake.write_deltalake(str(delta_path), _rows([2, 0, 1]), mode="overwrite")
     summary = _run(job, orchestrator)
-    assert summary.nodes["rowwise"].held == 0  # the node ran again
+    assert summary.nodes_by_label["rowwise"].held == 0  # the node ran again
     assert CALLS == []  # every function result was reused
     assert _ys(job) == [1, 11, 21]
 
@@ -1026,4 +1028,4 @@ def test_a_reorder_with_explicit_record_ids_keeps_the_job_current(
         _write_csv(csv_path, [2, 0, 1])
     else:
         deltalake.write_deltalake(str(delta_path), _rows([2, 0, 1]), mode="overwrite")
-    assert _run(job, orchestrator).nodes["rowwise"].held == 3
+    assert _run(job, orchestrator).nodes_by_label["rowwise"].held == 3

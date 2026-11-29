@@ -47,7 +47,7 @@ def _make_job_node(label: str) -> Any:
         doubled = double.pod(_source(), label="double")
         _ = SelectDataColumns(["y"])(doubled, label="sel")
     _ = job.run()
-    return job.nodes[label]
+    return job.nodes_by_label[label]
 
 
 SUBJECTS = {

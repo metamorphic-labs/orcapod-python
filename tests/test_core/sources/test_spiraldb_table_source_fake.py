@@ -188,7 +188,7 @@ class TestWorkshopPath:
         calls: list[int] = []
         job = self._job(store, calls)
         job.run()
-        rows = job.nodes["accuracy"].as_table().to_pylist()
+        rows = job.nodes_by_label["accuracy"].as_table().to_pylist()
         assert sorted((r["subject_id"], r["experiment_index"]) for r in rows) == [
             ("m1", 0),
             ("m1", 1),
@@ -211,7 +211,7 @@ class TestWorkshopPath:
         loaded = PipelineJob.load(path, database=DeltaTableDatabase(store))
         # Both Spiral sources were rebuilt from the saved config, not left unbound.
         assert loaded.unbound_sources == []
-        records = loaded.nodes["accuracy"].get_all_records()
+        records = loaded.nodes_by_label["accuracy"].get_all_records()
         assert records is not None
         assert records.num_rows == 3
 
@@ -554,18 +554,19 @@ class TestNonNullableColumns:
             )
             score.pod(trials, label="score")
         job.run()
-        result = job.nodes["score"].as_table()
+        result = job.nodes_by_label["score"].as_table()
         assert sorted(result.column("score").to_pylist()) == [25.0, 80.0]
         assert not result.schema.field("subject_id").nullable
-        assert job.nodes["joined"].output_schema()[0]["subject_id"] is str
+        assert job.nodes_by_label["joined"].output_schema()[0]["subject_id"] is str
 
         path = tmp_path / "job.json"
         job.save(path)
         loaded = PipelineJob.load(path, database=DeltaTableDatabase(store))
         assert loaded.unbound_sources == []
         assert (
-            loaded.nodes["score"].pipeline_hash() == job.nodes["score"].pipeline_hash()
+            loaded.nodes_by_label["score"].pipeline_hash()
+            == job.nodes_by_label["score"].pipeline_hash()
         )
-        records = loaded.nodes["score"].get_all_records()
+        records = loaded.nodes_by_label["score"].get_all_records()
         assert records is not None
         assert sorted(records.column("score").to_pylist()) == [25.0, 80.0]

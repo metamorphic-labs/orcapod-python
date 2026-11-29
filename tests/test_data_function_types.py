@@ -262,7 +262,7 @@ def _run_and_fingerprint(name: str) -> dict[str, Any]:
     with job:
         pod(_source(), label="fn")
     job.run()
-    node = job.nodes["fn"]
+    node = job.nodes_by_label["fn"]
     paths = database.list_table_paths()
     result_path = next(p for p in paths if "_result" in p)
     pipeline_path = next(p for p in paths if "_result" not in p)
@@ -342,7 +342,7 @@ def test_a_saved_job_names_the_type_and_major_and_loads_with_the_librarys_revisi
     loaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "store"))
     rows = sorted(
         tuple(data[k] for k in keys)
-        for _, data in loaded.nodes["fn"].as_source().iter_data()
+        for _, data in loaded.nodes_by_label["fn"].as_source().iter_data()
     )
     assert rows == sorted(three(x, y) for x, y in ((3, 4), (5, 6)))
 
@@ -351,7 +351,7 @@ def test_a_saved_job_names_the_type_and_major_and_loads_with_the_librarys_revisi
     rev2 = dataclasses.replace(PYTHON_FUNCTION, revision=2)
     monkeypatch.setitem(data_function.DECLARATIONS, rev2.type_id, rev2)
     reloaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "store"))
-    assert list(reloaded.nodes["fn"].as_source().iter_data()) == []
+    assert list(reloaded.nodes_by_label["fn"].as_source().iter_data()) == []
 
 
 # ---------------------------------------------------------------------------
@@ -603,7 +603,7 @@ def test_a_plain_pod_reports_results_of_another_revision_and_recomputes(
         job = _revision_job(database, compute, ctx=False)
         job.run(orchestrator=orchestrator())
     assert sorted(DELIVERED) == [1, 1, 2, 2]
-    assert sorted(d["y"] for _, d in job.nodes["fn"].iter_data()) == [2, 4]
+    assert sorted(d["y"] for _, d in job.nodes_by_label["fn"].iter_data()) == [2, 4]
     assert any("rev1/rdb_v1" in record.getMessage() for record in caplog.records)
 
 

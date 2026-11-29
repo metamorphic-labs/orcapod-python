@@ -248,7 +248,7 @@ def test_a_job_stores_and_reads_back_every_float_bit(orchestrator: str) -> None:
         else AsyncPipelineOrchestrator
     )
     job.run(orchestrator=run())
-    node = job.nodes["kept"]
+    node = job.nodes_by_label["kept"]
     for table in (node.as_table(), node.as_source().as_table()):
         order = table.column("i").to_pylist()
         for name, expected in (("x", names), ("y", list(reversed(names)))):

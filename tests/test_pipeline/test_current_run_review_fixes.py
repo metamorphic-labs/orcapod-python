@@ -139,8 +139,8 @@ def test_an_observer_failing_at_the_end_of_a_load_only_node_leaves_it_empty() ->
     job = _grouped_job(ROWS, db)
     with pytest.raises(RuntimeError, match="observer failed"):
         job.run(load_only=True, observer=FailsAtNodeEnd("rowwise"))
-    assert job.nodes["rowwise"].as_table().num_rows == 0
-    assert job.nodes["rowwise"].is_stale
+    assert job.nodes_by_label["rowwise"].as_table().num_rows == 0
+    assert job.nodes_by_label["rowwise"].is_stale
 
 
 def test_a_failed_commit_of_a_node_run_alone_leaves_it_empty() -> None:
@@ -185,8 +185,8 @@ def test_a_failed_run_clears_every_node_it_ran() -> None:
         fails_on_21.pod(inc.pod(_source(), label="up"), label="down")
     with pytest.raises(ValueError, match="y is 21"):
         job.run(orchestrator=SyncPipelineOrchestrator(error_policy="fail_fast"))
-    assert job.nodes["up"].as_table().num_rows == 0
-    assert job.nodes["up"].is_stale
+    assert job.nodes_by_label["up"].as_table().num_rows == 0
+    assert job.nodes_by_label["up"].is_stale
 
 
 def test_a_failed_cascade_clears_every_node_it_ran() -> None:
@@ -203,9 +203,9 @@ def test_a_failed_cascade_clears_every_node_it_ran() -> None:
         mock.patch.object(InMemoryArrowDatabase, "flush", fail),
         pytest.raises(OrcapodDatabaseWriteError),
     ):
-        job.nodes["down"].run()
+        job.nodes_by_label["down"].run()
     for label in ("up", "down"):
-        assert job.nodes[label].as_table().num_rows == 0, label
+        assert job.nodes_by_label[label].as_table().num_rows == 0, label
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
@@ -215,7 +215,7 @@ def test_a_failed_operator_store_leaves_the_operator_empty(orchestrator: str) ->
     job = PipelineJob(name="o", database=db)
     with job:
         SelectDataColumns(["x"])(_source(), label="sel")
-    job.nodes["sel"].attach_databases(
+    job.nodes_by_label["sel"].attach_databases(
         pipeline_database=db.at("o"), cache_mode=CacheMode.LOG
     )
     with (
@@ -225,8 +225,8 @@ def test_a_failed_operator_store_leaves_the_operator_empty(orchestrator: str) ->
         pytest.raises((OrcapodDatabaseWriteError, ExceptionGroup)),
     ):
         job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    assert job.nodes["sel"].as_table().num_rows == 0
-    assert job.nodes["sel"].is_stale
+    assert job.nodes_by_label["sel"].as_table().num_rows == 0
+    assert job.nodes_by_label["sel"].is_stale
 
 
 def _tap_job(db: Any) -> PipelineJob:
@@ -244,14 +244,14 @@ def test_a_failed_side_effect_run_makes_the_nodes_below_it_stale() -> None:
     """A failed side-effect run makes it and every node below it stale."""
     job = _tap_job(InMemoryArrowDatabase())
     job.run()
-    assert job.nodes["down"].as_table().num_rows == 6
-    job.nodes["tap"].clear_cache()
+    assert job.nodes_by_label["down"].as_table().num_rows == 6
+    job.nodes_by_label["tap"].clear_cache()
     FAIL["tap"] = True
     with pytest.raises(RuntimeError, match="delivery failed"):
-        job.nodes["tap"].run()
-    assert job.nodes["tap"].is_stale
-    assert job.nodes["down"].is_stale
-    assert job.nodes["down"].as_table().num_rows == 0
+        job.nodes_by_label["tap"].run()
+    assert job.nodes_by_label["tap"].is_stale
+    assert job.nodes_by_label["down"].is_stale
+    assert job.nodes_by_label["down"].as_table().num_rows == 0
 
 
 def test_a_side_effect_node_whose_output_cannot_close_holds_nothing() -> None:
@@ -260,7 +260,7 @@ def test_a_side_effect_node_whose_output_cannot_close_holds_nothing() -> None:
 
     job = _tap_job(InMemoryArrowDatabase())
     job.run()
-    node = job.nodes["tap"]
+    node = job.nodes_by_label["tap"]
     node.clear_cache()
 
     class CloseFails:
@@ -276,7 +276,7 @@ def test_a_side_effect_node_whose_output_cannot_close_holds_nothing() -> None:
     async def run() -> None:
         """Run the node's channel entry point."""
         inputs: Channel[Any] = Channel(buffer_size=16)
-        for item in job.nodes["rows"].iter_data():
+        for item in job.nodes_by_label["rows"].iter_data():
             await inputs.writer.send(item)
         await inputs.writer.close()
         # The node's channel entry point is what this test is about.
@@ -324,9 +324,9 @@ def test_a_load_only_run_leaves_pending_writes_as_it_found_them(
     ):
         job.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
         cascade = _grouped_job(ROWS, db)
-        cascade.nodes["summed"].run(load_only=True)
+        cascade.nodes_by_label["summed"].run(load_only=True)
     assert _pending(db) == before
-    assert job.nodes["summed"].as_table().num_rows == 2
+    assert job.nodes_by_label["summed"].as_table().num_rows == 2
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +392,7 @@ def test_an_operator_filled_by_a_load_only_run_says_so(orchestrator: str) -> Non
     _grouped_job(ROWS, db).run()
     job = _grouped_job(ROWS, db)
     job.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
-    grouped = job.nodes["grouped"]
+    grouped = job.nodes_by_label["grouped"]
     assert grouped.head().status is ViewStatus.LOADED_ONLY
     assert grouped.run(load_only=True).status is ViewStatus.LOADED_ONLY
 
@@ -478,7 +478,7 @@ def test_freshness_of_shared_ancestors_is_checked_once_per_traversal() -> None:
         return original(self)
 
     with mock.patch.object(StreamBase, "is_stale", property(counting)):
-        assert job.nodes["back4"].holds_current_run()
+        assert job.nodes_by_label["back4"].holds_current_run()
     # One own-staleness check per job node of the ancestry (26 nodes), not per path.
     assert calls <= 26
 
@@ -489,9 +489,9 @@ def test_a_held_dependency_keeps_its_incomplete_inputs_in_the_summary() -> None:
     _chain_job(ROWS[:3], db).run()
     job = _chain_job(ROWS, db)
     job.run(load_only=True)
-    job.nodes["c"].clear_cache()
+    job.nodes_by_label["c"].clear_cache()
     summary = job.run(load_only=True)
-    assert summary.nodes["c"].inputs_incomplete == ("a",)
+    assert summary.nodes_by_label["c"].inputs_incomplete == ("a",)
 
 
 def test_a_run_with_every_node_held_says_so() -> None:
@@ -533,7 +533,7 @@ def test_a_loaded_job_without_a_node_names_the_node_below_it(tmp_path: Path) -> 
             descriptor["node_type"] = "a_kind_this_version_does_not_know"
     (tmp_path / "job.json").write_text(json.dumps(saved))
     loaded = PipelineJob.load(tmp_path / "job.json", database=db)
-    assert "delivered" not in loaded.nodes
+    assert "delivered" not in loaded.nodes_by_label
     loaded.bind(sources={"s": _source()})
     with pytest.raises(RuntimeError, match=r"'down'.*lost 1 of its input nodes"):
         loaded.run(load_only=True)
@@ -565,17 +565,20 @@ def test_a_run_with_failed_rows_is_retried_by_the_next_run(orchestrator: str) ->
         flaky.pod(_source(), label="node")
     with pytest.warns(Warning):
         job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    assert job.nodes["node"].as_table().num_rows == 5
+    assert job.nodes_by_label["node"].as_table().num_rows == 5
     CALLS.clear()
     FLAKY["fail"] = False
     summary = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert CALLS == ["flaky"]
-    assert (summary.nodes["node"].computed, summary.nodes["node"].reused) == (1, 5)
-    assert job.nodes["node"].as_table().num_rows == 6
+    assert (
+        summary.nodes_by_label["node"].computed,
+        summary.nodes_by_label["node"].reused,
+    ) == (1, 5)
+    assert job.nodes_by_label["node"].as_table().num_rows == 6
     CALLS.clear()
     summary = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert CALLS == []
-    assert summary.nodes["node"].held == 6
+    assert summary.nodes_by_label["node"].held == 6
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
@@ -600,7 +603,7 @@ def test_a_held_load_only_node_keeps_its_missing_inputs_in_the_summary() -> None
     job = _grouped_job(ROWS, db)
     job.run(load_only=True)
     summary = job.run(load_only=True)
-    rowwise = summary.nodes["rowwise"]
+    rowwise = summary.nodes_by_label["rowwise"]
     assert (rowwise.held, rowwise.not_stored) == (3, 3)
     assert "held from the previous run (3 inputs without a stored result)" in repr(
         summary
@@ -633,8 +636,8 @@ def test_an_interrupted_run_clears_the_nodes_it_ran() -> None:
     job = _grouped_job(ROWS, InMemoryArrowDatabase())
     with pytest.raises(_Stop):
         job.run(observer=StopsAtNodeEnd("summed"))
-    assert job.nodes["rowwise"].as_table().num_rows == 0
-    assert job.nodes["rowwise"].is_stale
+    assert job.nodes_by_label["rowwise"].as_table().num_rows == 0
+    assert job.nodes_by_label["rowwise"].is_stale
 
 
 def test_a_load_only_run_reaches_an_operator_below_a_loaded_side_effect_node(
@@ -663,7 +666,7 @@ def test_a_load_only_run_reaches_an_operator_below_a_loaded_side_effect_node(
     loaded = PipelineJob.load(tmp_path / "job.json", database=db)
     loaded.bind(sources={"s": _source(), "w": other()})
     loaded.run(load_only=True)
-    assert loaded.nodes["joined"].as_table().num_rows == len(ROWS)
+    assert loaded.nodes_by_label["joined"].as_table().num_rows == len(ROWS)
     assert DELIVERED == []
 
 
@@ -720,9 +723,11 @@ def test_every_node_a_load_only_run_fills_says_so(orchestrator: str) -> None:
     job = _tap_job(db)
     job.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
     for label in ("rows", "tap", "down"):
-        assert job.nodes[label].head().status is ViewStatus.LOADED_ONLY, label
-    assert job.nodes["tap"].run(load_only=True).status is ViewStatus.LOADED_ONLY
-    assert job.nodes["s"].head().status is ViewStatus.ROWS
+        assert job.nodes_by_label[label].head().status is ViewStatus.LOADED_ONLY, label
+    assert (
+        job.nodes_by_label["tap"].run(load_only=True).status is ViewStatus.LOADED_ONLY
+    )
+    assert job.nodes_by_label["s"].head().status is ViewStatus.ROWS
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +746,9 @@ def test_a_direct_async_run_drains_the_inputs_of_a_held_node(
     rows = [{"g": i % 2, "k": i, "x": i} for i in range(64)]
     job = _grouped_job(rows, InMemoryArrowDatabase())
     job.run()
-    rowwise, grouped, summed = (job.nodes[n] for n in ("rowwise", "grouped", "summed"))
+    rowwise, grouped, summed = (
+        job.nodes_by_label[n] for n in ("rowwise", "grouped", "summed")
+    )
     source = rowwise.upstreams[0]
     dag: OrcaDAG[Any] = OrcaDAG()
     for upstream, downstream in (
@@ -796,7 +803,7 @@ def test_a_loaded_job_runs_its_bound_branch_beside_a_broken_unbound_one(
             descriptor["node_type"] = "a_kind_this_version_does_not_know"
     (tmp_path / "job.json").write_text(json.dumps(saved))
     loaded = PipelineJob.load(tmp_path / "job.json", database=db)
-    assert "delivered" not in loaded.nodes
+    assert "delivered" not in loaded.nodes_by_label
     loaded.bind(
         sources={
             "other": DictSource(
@@ -808,8 +815,8 @@ def test_a_loaded_job_runs_its_bound_branch_beside_a_broken_unbound_one(
         }
     )
     loaded.run(load_only=True)
-    assert loaded.nodes["bound_branch"].as_table().num_rows == 1
-    assert loaded.nodes["broken"].as_table().num_rows == 0
+    assert loaded.nodes_by_label["bound_branch"].as_table().num_rows == 1
+    assert loaded.nodes_by_label["broken"].as_table().num_rows == 0
 
 
 def test_a_cache_only_node_keeps_its_rows_over_an_input_with_no_modified_time() -> None:
@@ -870,7 +877,7 @@ def test_a_commit_interrupted_by_a_non_exception_clears_the_nodes_it_ran() -> No
         original(self)
 
     with mock.patch.object(InMemoryArrowDatabase, "flush", counting):
-        _grouped_job(ROWS, InMemoryArrowDatabase()).nodes["summed"].run()
+        _grouped_job(ROWS, InMemoryArrowDatabase()).nodes_by_label["summed"].run()
     total, calls = calls, 0
 
     def interrupt_last(self: Any) -> None:
@@ -886,9 +893,9 @@ def test_a_commit_interrupted_by_a_non_exception_clears_the_nodes_it_ran() -> No
         mock.patch.object(InMemoryArrowDatabase, "flush", interrupt_last),
         pytest.raises(_Stop),
     ):
-        job.nodes["summed"].run()
+        job.nodes_by_label["summed"].run()
     for label in ("rowwise", "grouped", "summed"):
-        assert job.nodes[label].as_table().num_rows == 0, label
+        assert job.nodes_by_label[label].as_table().num_rows == 0, label
 
 
 def test_a_job_run_whose_final_commit_is_interrupted_clears_the_nodes_it_ran() -> None:
@@ -922,5 +929,5 @@ def test_a_job_run_whose_final_commit_is_interrupted_clears_the_nodes_it_ran() -
     ):
         job.run()
     for label in ("rowwise", "grouped", "summed"):
-        assert job.nodes[label].as_table().num_rows == 0, label
-        assert job.nodes[label].is_stale, label
+        assert job.nodes_by_label[label].as_table().num_rows == 0, label
+        assert job.nodes_by_label[label].is_stale, label

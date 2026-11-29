@@ -297,7 +297,7 @@ def test_data_lists_are_bit_exact_in_a_job(orchestrator: Any) -> None:
             "g", label="grouped"
         )
     job.run(orchestrator=orchestrator())
-    table = job.nodes["grouped"].as_table()
+    table = job.nodes_by_label["grouped"].as_table()
     assert table.column("g").to_pylist() == [1, 2]
     for name in DATA_NAMES:
         assert _exact(table.column(name)) == _expected_lists(name), name

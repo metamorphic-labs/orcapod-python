@@ -61,7 +61,7 @@ This is the pipeline of [Part 5](05-pipeline-job.md): the first stage.
 ## A source from stored results
 
 ```python
-session_means = job.nodes["session_means"].as_source()
+session_means = job.nodes_by_label["session_means"].as_source()
 print(type(session_means).__name__)
 # DerivedSource
 print(session_means.keys())
@@ -131,7 +131,7 @@ stages that can be owned by different people.
         return sum(mean_rate_hz) / len(mean_rate_hz)
 
 
-    means = job.nodes["session_means"].as_source()
+    means = job.nodes_by_label["session_means"].as_source()
     result = mean_of_means.pod(means.group_by(["subject_id"])).as_pandas_df()
     print(result.sort_values("subject_id", ignore_index=True))
     #   subject_id  animal_mean_hz
@@ -142,11 +142,11 @@ stages that can be owned by different people.
     ```
 
 **2.** The `rates` node is also downstream of the join. How many rows and which columns does
-`job.nodes["rates"].as_source()` have?
+`job.nodes_by_label["rates"].as_source()` have?
 
 ??? success "Solution"
     ```python
-    rates_source = job.nodes["rates"].as_source()
+    rates_source = job.nodes_by_label["rates"].as_source()
     print(rates_source.keys())
     # (('subject_id', 'session', 'probe', 'unit'), ('rate_hz',))
     print(rates_source.as_table().num_rows)

@@ -239,33 +239,43 @@ def test_every_read_of_stored_results_gives_the_tag_exactly(
     first = _job(database, values)
     first.run(orchestrator=make())
     for label in ("one", "two"):
-        assert _k(first.nodes[label]) == want, f"after a run: {label}"
-        assert _k(first.nodes[label].as_source()) == want, f"as_source: {label}"
+        assert _k(first.nodes_by_label[label]) == want, f"after a run: {label}"
+        assert _k(first.nodes_by_label[label].as_source()) == want, (
+            f"as_source: {label}"
+        )
 
     reuse = _job(database, values)
     summary = reuse.run(orchestrator=make())
     for label in ("one", "two"):
-        assert (summary.nodes[label].computed, summary.nodes[label].reused) == (0, 2)
-        assert _k(reuse.nodes[label]) == want, f"reuse run: {label}"
+        assert (
+            summary.nodes_by_label[label].computed,
+            summary.nodes_by_label[label].reused,
+        ) == (0, 2)
+        assert _k(reuse.nodes_by_label[label]) == want, f"reuse run: {label}"
 
     loading = _job(database, values)
     loading.run(orchestrator=make(), load_only=True)
     for label in ("one", "two"):
-        assert _k(loading.nodes[label]) == want, f"load_only: {label}"
+        assert _k(loading.nodes_by_label[label]) == want, f"load_only: {label}"
 
     saved = tmp_path / "job.json"
     reuse.save(saved)
     loaded = PipelineJob.load(saved, database=database)
     for label in ("one", "two"):
-        assert _k(loaded.nodes[label].as_source()) == want, f"loaded job: {label}"
-        records = loaded.nodes[label].get_all_records()
+        assert _k(loaded.nodes_by_label[label].as_source()) == want, (
+            f"loaded job: {label}"
+        )
+        records = loaded.nodes_by_label[label].get_all_records()
         assert sorted(map(repr, _exact(records.column("k")))) == want
 
     # The outputs are the function's results, on every read.
-    outputs = reuse.nodes["one"].as_table()
+    outputs = reuse.nodes_by_label["one"].as_table()
     assert sorted(outputs.column("y").to_pylist()) == [11, 21]
     assert sorted(outputs.column("w").to_pylist()) == ["w10", "w20"]
-    assert sorted(reuse.nodes["two"].as_table().column("z").to_pylist()) == [22, 42]
+    assert sorted(reuse.nodes_by_label["two"].as_table().column("z").to_pylist()) == [
+        22,
+        42,
+    ]
 
 
 # ── downstream consequences ──────────────────────────────────────────────────
@@ -285,11 +295,17 @@ def test_a_node_added_over_a_reused_node_stores_the_exact_tag(
     )
     second = _job(database, values)
     summary = second.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    assert (summary.nodes["one"].computed, summary.nodes["one"].reused) == (0, 2)
-    assert (summary.nodes["two"].computed, summary.nodes["two"].reused) == (2, 0)
+    assert (
+        summary.nodes_by_label["one"].computed,
+        summary.nodes_by_label["one"].reused,
+    ) == (0, 2)
+    assert (
+        summary.nodes_by_label["two"].computed,
+        summary.nodes_by_label["two"].reused,
+    ) == (2, 0)
     stored = _stored_rows(database, "double")
     assert sorted(map(repr, _exact(stored.column("k")))) == _want(values)
-    assert _k(second.nodes["two"]) == _want(values)
+    assert _k(second.nodes_by_label["two"]) == _want(values)
 
 
 @DOWNSTREAM
@@ -323,7 +339,7 @@ def test_a_join_of_a_reused_node_finds_the_rows_of_the_first_run(
             one = split.pod(_source(values), label="one")
             Join()(one, _source(values, name="other", data="v"), label="joined")
         job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-        joined = job.nodes["joined"].as_table()
+        joined = job.nodes_by_label["joined"].as_table()
         rows.append(
             sorted(
                 zip(

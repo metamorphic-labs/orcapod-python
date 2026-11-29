@@ -280,8 +280,8 @@ class RunPlan:
     dag: Any
     held: Mapping[Any, Any]
     to_run: list[Any]
-    held_counts: dict[Any, int]
-    held_rows: dict[Any, list[Any]]
+    held_counts: Mapping[Any, int]
+    held_rows: Mapping[Any, list[Any]]
 
 
 def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> RunPlan:
@@ -308,7 +308,7 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.nodes.staleness import RunHoldingNode
-    from orcapod.pipeline.dag import OrcaDAG
+    from orcapod.pipeline.dag import NodeMap, OrcaDAG, node_key_in
 
     order = list(graph.topological_sort())
 
@@ -347,7 +347,7 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
         )
         if any(node is r for r in to_run) or feeds_a_run:
             included.append(node)
-    dag: OrcaDAG[Any] = OrcaDAG()
+    dag: OrcaDAG[Any] = OrcaDAG(key=lambda node: node_key_in(graph, node))
     for node in included:
         dag.add_node(node)
     for node in to_run:
@@ -355,19 +355,20 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
             dag.add_edge(upstream, node)
     # A held node's output stream: what the sync orchestrator built from its rows for
     # the nodes after it, exactly (ITL-1347, stage 2).
-    held_rows = {
-        node: list(node.iter_data())
-        for node in included
-        if not any(node is r for r in to_run) and not is_source(node)
-    }
+    held_rows: NodeMap[Any, list[Any]] = NodeMap(dag)
+    for node in included:
+        if not any(node is r for r in to_run) and not is_source(node):
+            held_rows[node] = list(node.iter_data())
     # The rows main held, built where a successor reads them (``RowsOnRead``,
     # ``at_edge``), never while planning; an async run reads only the rows.
     # The plan keeps no output it handed out (``keep=False``): the orchestrator drops
     # each once the node's successors ran.
-    held = StreamsOnRead(held_rows, _rows_on_read, keep=False)
+    held = StreamsOnRead(held_rows, _rows_on_read, keep=False, graph=dag)
     # Counted from what each node holds: iterating an operator's rows would build a
     # (Tag, Data) pair per row only to count them (ITL-1351).
-    held_counts = {node: node.held_row_count() for node in current}
+    held_counts: NodeMap[Any, int] = NodeMap(graph)
+    for node in current:
+        held_counts[node] = node.held_row_count()
     return RunPlan(dag, held, to_run, held_counts, held_rows)
 
 
@@ -428,7 +429,10 @@ def run_with_dependencies(
     from orcapod.pipeline.dag import OrcaDAG
     from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 
-    graph: OrcaDAG[Any] = OrcaDAG()
+    from orcapod.core.identity_chains import graph_key
+
+    keys: dict[int, str] = {}
+    graph: OrcaDAG[Any] = OrcaDAG(key=lambda node: keys[id(node)])
     active: set[int] = set()
     seen: set[int] = set()
     outside: list[Any] = []
@@ -441,6 +445,7 @@ def run_with_dependencies(
         if key in seen:
             return
         seen.add(key)
+        keys[key] = graph_key(node)
         graph.add_node(node)
         if isinstance(node, SourceJobNode):
             return

@@ -126,7 +126,7 @@ def _job(pipeline: str, groups: tuple[str, ...] = WITH_ROWS) -> PipelineJob:
 
 def _op(job: PipelineJob) -> OperatorJobNode:
     """The job's operator node labelled ``op``."""
-    node = job.nodes["op"]
+    node = job.nodes_by_label["op"]
     assert isinstance(node, OperatorJobNode)
     return node
 
@@ -291,18 +291,18 @@ def test_function_node_zero_row_tables_have_the_computed_types(
     """
     ran = _function_job()
     _ = ran.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    expected_fn = ran.nodes["fn"].as_table(all_info=True).schema
+    expected_fn = ran.nodes_by_label["fn"].as_table(all_info=True).schema
     expected_op = _op(ran).as_table(all_info=True).schema
     CALLS.clear()
 
     not_run = _function_job()
-    assert not_run.nodes["fn"].as_table(all_info=True).schema == expected_fn
+    assert not_run.nodes_by_label["fn"].as_table(all_info=True).schema == expected_fn
     assert _op(not_run).as_table(all_info=True).schema == expected_op
     assert CALLS == []
 
     no_rows = _function_job(NO_MATCH)
     _ = no_rows.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    fn_table = no_rows.nodes["fn"].as_table(all_info=True)
+    fn_table = no_rows.nodes_by_label["fn"].as_table(all_info=True)
     op_table = _op(no_rows).as_table(all_info=True)
     assert fn_table.num_rows == op_table.num_rows == 0
     assert fn_table.schema == expected_fn
@@ -459,11 +459,11 @@ def test_a_side_effect_node_not_run_reads_as_zero_rows_typed_as_its_rows(
     """
     ran, _ = _side_effect_job()
     _ = ran.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    after_run = ran.nodes["delivered"].as_table(all_info=True)
+    after_run = ran.nodes_by_label["delivered"].as_table(all_info=True)
     assert after_run.num_rows > 0
 
     job, sent = _side_effect_job()
-    not_run = job.nodes["delivered"].as_table(all_info=True)
+    not_run = job.nodes_by_label["delivered"].as_table(all_info=True)
 
     assert not_run.num_rows == 0
     assert not_run.schema == after_run.schema
@@ -518,7 +518,7 @@ def test_head_of_a_node_not_run_has_the_types_of_its_table(
     options: dict[str, Any] = (
         {"all_info": True} if columns is None else {"columns": columns}
     )
-    stream = _every_kind_job(_source(NO_MATCH)).nodes[node]
+    stream = _every_kind_job(_source(NO_MATCH)).nodes_by_label[node]
 
     head = stream.head(**options).table
     table = stream.as_table(**options)
@@ -534,7 +534,7 @@ def test_head_of_a_node_not_run_reads_no_source_row(node: str) -> None:
         _table(WITH_ROWS), tag_columns=["id", "grp"], source_id="a"
     )
 
-    head = _every_kind_job(source).nodes[node].head(all_info=True).table
+    head = _every_kind_job(source).nodes_by_label[node].head(all_info=True).table
 
     assert head.num_rows == 0
     assert head.schema.field("id").type == pa.int8()

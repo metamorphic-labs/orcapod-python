@@ -131,19 +131,19 @@ def test_a_restored_side_effect_node_has_the_live_schema_under_every_column_conf
     """
     live, loaded = _run_save_load(_side_effect_job, tmp_path)
     kwargs = COLUMN_CONFIGS[config]
-    restored = loaded.nodes["delivered"]
-    assert restored.output_schema(**kwargs) == loaded.nodes["left"].output_schema(
-        **kwargs
-    )
-    assert restored.keys(**kwargs) == loaded.nodes["left"].keys(**kwargs)
+    restored = loaded.nodes_by_label["delivered"]
+    assert restored.output_schema(**kwargs) == loaded.nodes_by_label[
+        "left"
+    ].output_schema(**kwargs)
+    assert restored.keys(**kwargs) == loaded.nodes_by_label["left"].keys(**kwargs)
     for _ in ("before the run", "after a load-only run"):
         for label in ("delivered", "joined", "grouped", "batched"):
-            assert loaded.nodes[label].output_schema(**kwargs) == live.nodes[
-                label
-            ].output_schema(**kwargs), label
-            assert loaded.nodes[label].keys(**kwargs) == live.nodes[label].keys(
+            assert loaded.nodes_by_label[label].output_schema(
                 **kwargs
-            ), label
+            ) == live.nodes_by_label[label].output_schema(**kwargs), label
+            assert loaded.nodes_by_label[label].keys(**kwargs) == live.nodes_by_label[
+                label
+            ].keys(**kwargs), label
         _ = _run_load_only(live, "sync")
         _ = _run_load_only(loaded, "sync")
 
@@ -156,13 +156,13 @@ def test_a_load_only_run_below_a_restored_side_effect_node_matches_the_live_job(
     live, loaded = _run_save_load(_side_effect_job, tmp_path)
     _ = _run_load_only(live, orchestrator)
     summary = _run_load_only(loaded, orchestrator)
-    assert summary.nodes["summed"].reused == ROWS
-    assert summary.nodes["summed"].not_stored == 0
+    assert summary.nodes_by_label["summed"].reused == ROWS
+    assert summary.nodes_by_label["summed"].not_stored == 0
     for label in ("delivered", "joined", "summed", "grouped", "batched"):
         assert (
-            loaded.nodes[label]
+            loaded.nodes_by_label[label]
             .as_table(all_info=True)
-            .equals(live.nodes[label].as_table(all_info=True))
+            .equals(live.nodes_by_label[label].as_table(all_info=True))
         ), label
 
 
@@ -175,13 +175,13 @@ def test_a_load_only_run_below_a_loaded_function_node_loads_every_stored_entry(
     live, loaded = _run_save_load(_function_job, tmp_path)
     _ = _run_load_only(live, orchestrator)
     summary = _run_load_only(loaded, orchestrator)
-    assert summary.nodes["summed"].reused == ROWS
-    assert summary.nodes["summed"].not_stored == 0
+    assert summary.nodes_by_label["summed"].reused == ROWS
+    assert summary.nodes_by_label["summed"].not_stored == 0
     for label in ("joined", "summed"):
         assert (
-            loaded.nodes[label]
+            loaded.nodes_by_label[label]
             .as_table(all_info=True)
-            .equals(live.nodes[label].as_table(all_info=True))
+            .equals(live.nodes_by_label[label].as_table(all_info=True))
         ), label
 
 
@@ -200,8 +200,16 @@ def test_an_upstreams_rebuilt_rows_report_its_pipeline_hash(
         _ = _run_load_only(job, "sync")
     upstreams = [
         _left(),
-        *(job.nodes[label] for job in (live, loaded) for label in live.nodes),
-        *(job.nodes[label] for job in (fn_live, fn_loaded) for label in fn_live.nodes),
+        *(
+            job.nodes_by_label[label]
+            for job in (live, loaded)
+            for label in live.nodes_by_label
+        ),
+        *(
+            job.nodes_by_label[label]
+            for job in (fn_live, fn_loaded)
+            for label in fn_live.nodes_by_label
+        ),
     ]
     for upstream in upstreams:
         rows = list(upstream.iter_data()) if with_rows else []
@@ -223,9 +231,17 @@ def test_as_pipeline_of_a_loaded_job_keeps_its_restored_side_effect_node(
     job.save(tmp_path / "job.json")
     blueprint = PipelineJob.load(tmp_path / "job.json").as_pipeline()
     live_blueprint = job.as_pipeline()
-    node = blueprint.nodes["delivered"]
-    assert node.content_hash() == live_blueprint.nodes["delivered"].content_hash()
-    assert node.pipeline_hash() == live_blueprint.nodes["delivered"].pipeline_hash()
-    assert node.output_schema() == live_blueprint.nodes["delivered"].output_schema()
+    node = blueprint.nodes_by_label["delivered"]
+    assert (
+        node.content_hash() == live_blueprint.nodes_by_label["delivered"].content_hash()
+    )
+    assert (
+        node.pipeline_hash()
+        == live_blueprint.nodes_by_label["delivered"].pipeline_hash()
+    )
+    assert (
+        node.output_schema()
+        == live_blueprint.nodes_by_label["delivered"].output_schema()
+    )
     with pytest.raises(RuntimeError, match="cannot deliver"):
         _ = list(node.iter_data())

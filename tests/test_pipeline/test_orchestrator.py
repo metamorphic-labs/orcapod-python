@@ -185,7 +185,7 @@ class TestOrchestratorLinearPipeline:
         # explicit pipeline.flush() is no longer required.
         job.run(orchestrator=AsyncPipelineOrchestrator())
 
-        records = job.nodes["doubler"].get_all_records()
+        records = job.nodes_by_label["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 3
 
@@ -203,7 +203,7 @@ class TestOrchestratorLinearPipeline:
         with sync_job:
             pod(src, label="doubler")
         sync_job.run()
-        sync_records = sync_job.nodes["doubler"].get_all_records()
+        sync_records = sync_job.nodes_by_label["doubler"].get_all_records()
         sync_values = sorted(sync_records.column("result").to_pylist())
 
         # Async
@@ -211,7 +211,7 @@ class TestOrchestratorLinearPipeline:
         with async_job:
             pod(src, label="doubler")
         async_job.run(orchestrator=AsyncPipelineOrchestrator())
-        async_records = async_job.nodes["doubler"].get_all_records()
+        async_records = async_job.nodes_by_label["doubler"].get_all_records()
         async_values = sorted(async_records.column("result").to_pylist())
 
         assert sync_values == async_values
@@ -241,7 +241,7 @@ class TestOrchestratorOperatorPipeline:
             pod(mapped, label="doubler")
         job.run(orchestrator=AsyncPipelineOrchestrator())
 
-        records = job.nodes["doubler"].get_all_records()
+        records = job.nodes_by_label["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 3
         values = sorted(records.column("result").to_pylist())
@@ -267,7 +267,7 @@ class TestOrchestratorDiamondDag:
             pod(joined, label="adder")
         job.run(orchestrator=AsyncPipelineOrchestrator())
 
-        records = job.nodes["adder"].get_all_records()
+        records = job.nodes_by_label["adder"].get_all_records()
         assert records is not None
         assert records.num_rows == 2
         values = sorted(records.column("total").to_pylist())
@@ -286,11 +286,14 @@ class TestOrchestratorDiamondDag:
             pod(joined, label="adder")
         sync_job.run()
         sync_values = sorted(
-            sync_job.nodes["adder"].get_all_records().column("total").to_pylist()
+            sync_job.nodes_by_label["adder"]
+            .get_all_records()
+            .column("total")
+            .to_pylist()
         )
         # Attribute-based access (sync_job.adder) is equivalent to
         # sync_job.nodes["adder"] via AbstractPipelineBase.__getattr__.
-        assert sync_job.adder is sync_job.nodes["adder"]
+        assert sync_job.adder is sync_job.nodes_by_label["adder"]
 
         # Async
         async_job = PipelineJob(name="async_diamond", database=InMemoryArrowDatabase())
@@ -299,7 +302,10 @@ class TestOrchestratorDiamondDag:
             pod(joined, label="adder")
         async_job.run(orchestrator=AsyncPipelineOrchestrator())
         async_values = sorted(
-            async_job.nodes["adder"].get_all_records().column("total").to_pylist()
+            async_job.nodes_by_label["adder"]
+            .get_all_records()
+            .column("total")
+            .to_pylist()
         )
 
         assert sync_values == async_values
@@ -349,7 +355,7 @@ class TestOrchestratorRunAsync:
         orchestrator = AsyncPipelineOrchestrator()
         await orchestrator.run_async(exec_dag)
 
-        records = job.nodes["doubler"].get_all_records()
+        records = job.nodes_by_label["doubler"].get_all_records()
         assert records is not None
         values = sorted(records.column("result").to_pylist())
         assert values == [2, 4]
@@ -372,7 +378,7 @@ class TestBufferSizeConfiguration:
             pod(src, label="doubler")
         job.run(orchestrator=AsyncPipelineOrchestrator(buffer_size=4))
 
-        records = job.nodes["doubler"].get_all_records()
+        records = job.nodes_by_label["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 2  # source has 2 rows
 
@@ -403,8 +409,8 @@ class TestAsyncOrchestratorFanOut:
             pod2(src, label="tripler")
         job.run(orchestrator=AsyncPipelineOrchestrator())
 
-        doubler_records = job.nodes["doubler"].get_all_records()
-        tripler_records = job.nodes["tripler"].get_all_records()
+        doubler_records = job.nodes_by_label["doubler"].get_all_records()
+        tripler_records = job.nodes_by_label["tripler"].get_all_records()
         assert doubler_records is not None
         assert tripler_records is not None
 
@@ -620,7 +626,7 @@ class TestAsyncOrchestratorObserverInjection:
             pod(src, label="doubler")
         job.run(orchestrator=AsyncPipelineOrchestrator())  # no observer
 
-        records = job.nodes["doubler"].get_all_records()
+        records = job.nodes_by_label["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 1
 

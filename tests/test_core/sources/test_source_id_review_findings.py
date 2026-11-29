@@ -247,8 +247,8 @@ class TestFinding2SourcesSharingASlotName:
             ratio.pod(csv_source, label="second")
         job.run(orchestrator=orchestrator)
         assert set(job.sources) == {"from_sqlite", "from_csv"}
-        first = job.nodes["first"].as_table().column("subject").to_pylist()
-        second = job.nodes["second"].as_table().column("subject").to_pylist()
+        first = job.nodes_by_label["first"].as_table().column("subject").to_pylist()
+        second = job.nodes_by_label["second"].as_table().column("subject").to_pylist()
         assert sorted(first) == ["s1", "s1", "s2"]
         assert sorted(second) == ["s7", "s8"]
 
@@ -275,7 +275,7 @@ class TestFinding3CachedDefaultDerivedSource:
             with job:
                 ratio.pod(_csv(csv_path, tags, source_id="subjects"), label="calc")
             job.run()
-            derived = job.nodes["calc"].as_source()
+            derived = job.nodes_by_label["calc"].as_source()
             cached = CachedSource(
                 derived, cache_database=DeltaTableDatabase(tmp_path / "cache")
             )
@@ -634,7 +634,7 @@ class TestThirdReview:
             with job:
                 ratio.pod(_csv(csv_path, tags, source_id="subjects"), label="calc")
             job.run()
-            plain = job.nodes["calc"].as_source().to_config()
+            plain = job.nodes_by_label["calc"].as_source().to_config()
             assert plain["source_name"] is None
             assert plain["source_name_given"] is False
 

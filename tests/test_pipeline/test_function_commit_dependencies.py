@@ -73,7 +73,7 @@ def source(start: int, *, reversed_tags: bool = False) -> DictSource:
 
 def node_of(job: PipelineJob, name: str) -> FunctionJobNode:
     """Get a public function node with its narrowed type."""
-    node = job.nodes[name]
+    node = job.nodes_by_label[name]
     assert isinstance(node, FunctionJobNode)
     return node
 

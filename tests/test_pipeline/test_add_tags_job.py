@@ -41,10 +41,10 @@ def _job(database: InMemoryArrowDatabase) -> PipelineJob:
 def test_job_runs_the_operator() -> None:
     job = _job(InMemoryArrowDatabase())
     _ = job.run()
-    table = job.nodes["labelled"].as_table()
+    table = job.nodes_by_label["labelled"].as_table()
     assert table.column("cohort").to_pylist() == ["A", "A"]
     assert table.column("run").to_pylist() == [3, 3]
-    assert job.nodes["labelled"].output_schema()[0] == {
+    assert job.nodes_by_label["labelled"].output_schema()[0] == {
         "subject": str,
         "cohort": str,
         "run": int,
@@ -72,9 +72,9 @@ def test_job_save_and_load_round_trips_the_operator(tmp_path: Path) -> None:
     }
 
     loaded = PipelineJob.load(str(path), database=database)
-    node = loaded.nodes["labelled"]
+    node = loaded.nodes_by_label["labelled"]
     assert node.output_schema() == (
         {"subject": str, "cohort": str, "run": int},
         {"x": int},
     )
-    assert node.content_hash() == job.nodes["labelled"].content_hash()
+    assert node.content_hash() == job.nodes_by_label["labelled"].content_hash()

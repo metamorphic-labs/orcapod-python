@@ -93,7 +93,7 @@ def _join_job(
             _source("b", "z", ids, tag_only),
             label="joined",
         )
-    job.nodes["joined"].attach_databases(
+    job.nodes_by_label["joined"].attach_databases(
         pipeline_database=store.at(JOB), cache_mode=mode
     )
     return job
@@ -132,7 +132,7 @@ def test_the_operator_table_marks_only_its_data_tags(
     store = make_store(tmp_path)
     job = _join_job(store, [1, 2])
     job.run(orchestrator=orchestrator())
-    node = job.nodes["joined"]
+    node = job.nodes_by_label["joined"]
     assert node.keys() == (("id", "t"), ("id", "x", "z"))
     table = _operator_table(store)
     # Stored once, marked; the plain tag and the data columns carry no marker.
@@ -164,7 +164,7 @@ def test_a_data_tag_the_operator_materializes_is_not_marked() -> None:
     with job, warnings.catch_warnings():
         warnings.simplefilter("ignore", DataTagMaterializationWarning)
         _ = _source("a", "x", [1, 2]).select_data_columns(["x"], label="selected")
-    node = job.nodes["selected"]
+    node = job.nodes_by_label["selected"]
     node.attach_databases(pipeline_database=store.at(JOB), cache_mode=CacheMode.LOG)
     job.run()
     assert node.keys() == (("id", "t"), ("x",))
@@ -186,11 +186,11 @@ def test_replay_reads_the_binding_back(
     store = make_store(tmp_path)
     logged = _join_job(store, [1, 2])
     logged.run(orchestrator=orchestrator())
-    expected = _rows(logged.nodes["joined"].as_table())
+    expected = _rows(logged.nodes_by_label["joined"].as_table())
 
     replayed = _join_job(store, [1, 2], mode=CacheMode.REPLAY)
     replayed.run(orchestrator=orchestrator())
-    node = replayed.nodes["joined"]
+    node = replayed.nodes_by_label["joined"]
     table = node.as_table(all_info=True)
     assert table.column_names.count("id") == 1
     assert _marked(table.schema) == []
@@ -209,7 +209,7 @@ def test_replayed_rows_carry_the_node_data_context(
     test is about ``_stream_over_stored``, which every replay read goes through.
     """
     job = _join_job(_in_memory(tmp_path), [1, 2], mode=CacheMode.REPLAY)
-    node = cast(OperatorJobNode, job.nodes["joined"])
+    node = cast(OperatorJobNode, job.nodes_by_label["joined"])
     other = dataclasses.replace(node.data_context, context_key="std:v1:test-other")
 
     def other_context(_: OperatorJobNode) -> DataContext:
@@ -243,7 +243,7 @@ def test_the_raw_records_keep_the_marker(
     store = make_store(tmp_path)
     job = _join_job(store, [1, 2])
     job.run()
-    records = job.nodes["joined"].get_all_records()
+    records = job.nodes_by_label["joined"].get_all_records()
     assert records is not None
     assert stored_data_tags(records.schema) == ("id",)
 
@@ -288,7 +288,7 @@ def test_a_marker_with_another_value_is_refused() -> None:
             table.columns, schema=table.schema.set(index, field)
         )
         tampered.add_records(path, table, record_id_column="__copy_id", flush=True)
-    node = _join_job(tampered, [1, 2]).nodes["joined"]
+    node = _join_job(tampered, [1, 2]).nodes_by_label["joined"]
     with pytest.raises(InputValidationError, match="the only valid value"):
         _ = node.get_all_records()
 
@@ -317,7 +317,9 @@ def test_the_marker_survives_an_append_and_a_repeated_run(
     assert stored_data_tags(table.schema) == ("id",)
     replayed = _join_job(store, [1, 2, 3], mode=CacheMode.REPLAY)
     replayed.run()
-    assert sorted(replayed.nodes["joined"].as_table().column("id").to_pylist()) == [
+    assert sorted(
+        replayed.nodes_by_label["joined"].as_table().column("id").to_pylist()
+    ) == [
         1,
         2,
         3,
@@ -363,11 +365,11 @@ def test_a_run_with_no_rows_keeps_the_binding(
     with job:
         # Disjoint ids: the join has no rows.
         _ = Join()(_source("a", "x", [1]), _source("b", "z", [2]), label="joined")
-    job.nodes["joined"].attach_databases(
+    job.nodes_by_label["joined"].attach_databases(
         pipeline_database=store.at(JOB), cache_mode=CacheMode.LOG
     )
     job.run(orchestrator=orchestrator())
-    node = job.nodes["joined"]
+    node = job.nodes_by_label["joined"]
     table = node.as_table(all_info=True)
     assert table.num_rows == 0
     assert table.column_names.count("id") == 1
@@ -393,7 +395,7 @@ def test_a_database_without_field_metadata_is_refused_before_any_write(
     job = PipelineJob(name=JOB, database=InMemoryArrowDatabase())
     with job:
         _ = Join()(_source("a", "x", [1]), _source("b", "z", [1]), label="joined")
-    node = job.nodes["joined"]
+    node = job.nodes_by_label["joined"]
     with pytest.raises(InputValidationError) as raised:
         node.attach_databases(pipeline_database=database, cache_mode=mode)
     message = str(raised.value)
@@ -421,9 +423,11 @@ def test_a_plain_operator_or_an_uncached_one_asks_nothing_of_the_database() -> N
             )
 
     database = ConnectorArrowDatabase(KeepsTimestamps(":memory:"))
-    plain = _join_job(InMemoryArrowDatabase(), [1], tag_only=True).nodes["joined"]
+    plain = _join_job(InMemoryArrowDatabase(), [1], tag_only=True).nodes_by_label[
+        "joined"
+    ]
     plain.attach_databases(pipeline_database=database, cache_mode=CacheMode.LOG)
-    with_data_tags = _join_job(InMemoryArrowDatabase(), [1]).nodes["joined"]
+    with_data_tags = _join_job(InMemoryArrowDatabase(), [1]).nodes_by_label["joined"]
     # OFF writes nothing, so there is nothing to refuse.
     with_data_tags.attach_databases(
         pipeline_database=database, cache_mode=CacheMode.OFF

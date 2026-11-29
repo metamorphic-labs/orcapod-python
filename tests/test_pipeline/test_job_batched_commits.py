@@ -132,7 +132,7 @@ def test_each_table_is_committed_once_per_batch(
     for kind, table in table_dirs(tmp_path).items():
         assert operations(table) == ["WRITE"] + ["MERGE"] * (commits - 1), kind
         assert stored_rows(table) == n_rows, kind
-    assert job.nodes["dbl"].as_table().num_rows == n_rows
+    assert job.nodes_by_label["dbl"].as_table().num_rows == n_rows
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "10", None])
@@ -151,7 +151,7 @@ def test_commit_every_rows_must_be_a_positive_integer(
 def test_a_node_run_on_its_own_commits_every_row(tmp_path: Path) -> None:
     """Outside ``PipelineJob.run`` a node's results are committed row by row."""
     job = build_job(DeltaTableDatabase(tmp_path), 5)
-    job.nodes["dbl"].run()
+    job.nodes_by_label["dbl"].run()
     result_table = table_dirs(tmp_path)["result"]
     assert operations(result_table) == ["WRITE"] + ["MERGE"] * 4
 
@@ -338,7 +338,7 @@ def test_a_node_cancelled_by_a_failure_commits_its_ephemeral_results(
     job.set_ephemeral_database(DeltaTableDatabase(tmp_path / "ephemeral"))
     # Only the cancelled node keeps its results in the ephemeral database, so the failing
     # node's own commit after its failure does not flush that database for it.
-    job.nodes["inc"].node_config = NodeConfig(is_result_ephemeral=True)
+    job.nodes_by_label["inc"].node_config = NodeConfig(is_result_ephemeral=True)
 
     with pytest.raises(ValueError, match="last row"):
         job.run(
@@ -480,9 +480,9 @@ def test_records_read_right_after_the_run_are_complete(
         )
         double.pod(source, label="double")
     job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    records = job.nodes["double"].get_all_records()
+    records = job.nodes_by_label["double"].get_all_records()
     assert records is not None and records.num_rows == 2
-    assert job.nodes["double"].as_table().num_rows == 2
+    assert job.nodes_by_label["double"].as_table().num_rows == 2
 
 
 @pytest.mark.parametrize("store", ["in_memory", "delta"])
@@ -522,7 +522,7 @@ def test_rerun_of_an_ephemeral_node_recomputes_and_records_every_row(
         job.set_ephemeral_database(InMemoryArrowDatabase())
         job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert len(_DOUBLE_CALLS) - calls_before == 10
-    node = jobs[-1].nodes["dbl"]
+    node = jobs[-1].nodes_by_label["dbl"]
     assert node.as_table().num_rows == 5
     records = node.get_all_records()
     assert records is not None and records.num_rows == 5
@@ -553,14 +553,14 @@ def test_commit_every_rows_must_be_below_the_delta_batch_size(
         assert not list(tmp_path.rglob("_delta_log"))
     else:
         job.run(commit_every_rows=every)
-        assert job.nodes["dbl"].as_table().num_rows == 3
+        assert job.nodes_by_label["dbl"].as_table().num_rows == 3
 
 
 def test_a_store_without_batch_size_takes_any_commit_size() -> None:
     """The in-memory database commits only when asked: any positive size works."""
     job = build_job(InMemoryArrowDatabase(), 3)
     job.run(commit_every_rows=5000)
-    assert job.nodes["dbl"].as_table().num_rows == 3
+    assert job.nodes_by_label["dbl"].as_table().num_rows == 3
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))

@@ -40,7 +40,11 @@ from orcapod.core.data_tags import (
 )
 from orcapod.channels import Channel, ChannelClosed, ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
-from orcapod.core.identity_chains import require_builtin_operator_identity
+from orcapod.core.identity_chains import (
+    UndefinedIdentityError,
+    graph_key,
+    require_builtin_operator_identity,
+)
 from orcapod.core.operators.static_output_pod import (
     StaticOutputOperatorPod,
     produced_stream,
@@ -321,7 +325,7 @@ class OperatorNodeBase(StreamBase):
         ):
             # Built-ins add no chain terms, and a single input needs no grouping.
             return None
-        raise ValueError(
+        raise UndefinedIdentityError(
             "Cannot compute operator identity chains because the saved form "
             "does not carry input symmetry yet and the operator is unavailable."
         )
@@ -1832,7 +1836,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         refuse_restricted_operator_cache(self, self._cache_mode, streams=input_streams)
 
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_key(self)
 
         obs = observer if observer is not None else NoOpObserver()
         ctx_obs = obs.contextualize(*self.node_identity_path)
@@ -2426,7 +2430,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         obs = observer if observer is not None else NoOpObserver()
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_key(self)
         ctx_obs = obs.contextualize(*self.node_identity_path)
 
         try:

@@ -98,7 +98,7 @@ the `units` source it holds the source id, the row's record id (its position, co
 zero) and the column:
 
 ```python
-table = job.nodes["units"].as_table(columns={"source": True})
+table = job.nodes_by_label["units"].as_table(columns={"source": True})
 print(table.column_names)
 # ['subject_id', 'session', 'probe', 'unit', 'region', 'depth_um', 'n_spikes', '_source_region', '_source_depth_um', '_source_n_spikes']
 print(table.column("_source_n_spikes").to_pylist()[5])
@@ -115,7 +115,7 @@ function pod, and a joined row carries the system tags of both inputs:
 ```python
 import polars as pl
 
-table = pl.from_arrow(job.nodes["rates"].as_table(columns={"system_tags": True}))
+table = pl.from_arrow(job.nodes_by_label["rates"].as_table(columns={"system_tags": True}))
 source_columns = [c for c in table.columns if c.startswith("_tag_source_id")]
 print(len(source_columns))
 # 2
@@ -130,7 +130,7 @@ pipeline, so the sample selects them by prefix.
 The `_tag_record_id::...` columns hold the record id of the source row, as text:
 
 ```python
-units_table = job.nodes["units"].as_table(columns={"system_tags": True})
+units_table = job.nodes_by_label["units"].as_table(columns={"system_tags": True})
 record_id_column = next(
     name for name in units_table.column_names if name.startswith("_tag_record_id::")
 )
@@ -145,7 +145,7 @@ columns and their values, in the order you declared them.
     A grouped row comes from many source rows. Its system tags are folded into one digest per
     column, so they tell one group from another and no longer name the individual rows. To see
     which rows went into a group, look at the stream before the grouping
-    (`job.nodes["rates"]`). The list is made up of every row with the same `subject_id` and
+    (`job.nodes_by_label["rates"]`). The list is made up of every row with the same `subject_id` and
     `session`.
 
 `as_table(all_info=True)` shows every hidden column at once.
@@ -156,7 +156,7 @@ For each function, the database holds one record per computed result.
 `get_all_records(columns={"meta": True})` returns them with the details of the call:
 
 ```python
-records = pl.from_arrow(job.nodes["rates"].get_all_records(columns={"meta": True}))
+records = pl.from_arrow(job.nodes_by_label["rates"].get_all_records(columns={"meta": True}))
 meta = [c for c in records.columns if c.startswith("__")]
 print(meta)
 # ['__data_id', '__input_data_hash', '__output_data_hash', '__data_context', '__computed', '__is_ephemeral', '__pipeline_run_id', '__recorded_at', '__input_data_hash_right', '__pf_var_function_name', '__pf_var_function_version', '__pf_var_function_module', '__pf_var_function_signature_hash', '__pf_var_function_content_hash', '__pf_var_git_hash', '__pf_exec_executor_type', '__pf_exec_executor_info', '__pf_exec_python_version', '__pf_exec_extra_info', '__pod_ts']
@@ -231,7 +231,7 @@ Use the source-info column of the `sessions` node.
 
 ??? success "Solution"
     ```python
-    table = pl.from_arrow(job.nodes["sessions"].as_table(columns={"source": True}))
+    table = pl.from_arrow(job.nodes_by_label["sessions"].as_table(columns={"source": True}))
     row = table.filter((pl.col("subject_id") == "mouse_03") & (pl.col("session") == "s2"))
     print(row["_source_duration_s"].to_list())
     # ['csv_v1:sessions::row_5::duration_s']

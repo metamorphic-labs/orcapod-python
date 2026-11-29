@@ -248,14 +248,16 @@ DERIVED_FORMS: dict[str, Any] = {
         tags_as_data=dict(reversed(list(AS_DATA.items()))),
         source_id="copied",
     ),
-    "plain over the function node": lambda job: job.nodes["total"].as_source(),
-    "plain over the operator node": lambda job: job.nodes["picked"].as_source(),
-    "tags_as_data over the function node": lambda job: job.nodes["total"].as_source(
-        tags_as_data=AS_DATA, source_id="total_copied"
-    ),
-    "tags_as_data over the operator node": lambda job: job.nodes["picked"].as_source(
-        tags_as_data=AS_DATA, source_id="picked_copied"
-    ),
+    "plain over the function node": lambda job: job.nodes_by_label["total"].as_source(),
+    "plain over the operator node": lambda job: job.nodes_by_label[
+        "picked"
+    ].as_source(),
+    "tags_as_data over the function node": lambda job: job.nodes_by_label[
+        "total"
+    ].as_source(tags_as_data=AS_DATA, source_id="total_copied"),
+    "tags_as_data over the operator node": lambda job: job.nodes_by_label[
+        "picked"
+    ].as_source(tags_as_data=AS_DATA, source_id="picked_copied"),
 }
 
 
@@ -450,11 +452,13 @@ def test_reading_a_polling_sources_identity_structure_is_a_use() -> None:
 # no origin, so the loader cannot rebuild it (the slot stays unbound) and never reaches
 # the constructor. Both forms, both node kinds.
 NODE_BACKED: dict[str, Any] = {
-    "plain over the function node": lambda job: job.nodes["total"].as_source(),
-    "plain over the operator node": lambda job: job.nodes["picked"].as_source(),
-    "tags_as_data over the operator node": lambda job: job.nodes["picked"].as_source(
-        tags_as_data=AS_DATA, source_id="picked_copied"
-    ),
+    "plain over the function node": lambda job: job.nodes_by_label["total"].as_source(),
+    "plain over the operator node": lambda job: job.nodes_by_label[
+        "picked"
+    ].as_source(),
+    "tags_as_data over the operator node": lambda job: job.nodes_by_label[
+        "picked"
+    ].as_source(tags_as_data=AS_DATA, source_id="picked_copied"),
 }
 
 

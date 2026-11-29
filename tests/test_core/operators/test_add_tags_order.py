@@ -132,8 +132,8 @@ def _job_record(tags: dict[str, Any], roles: str, orchestrator: Any) -> dict[str
     record: dict[str, Any] = {
         "table_paths": sorted("/".join(p) for p in db.list_sources()),
     }
-    for label in sorted(job.nodes):
-        node = job.nodes[label]
+    for label in sorted(job.nodes_by_label):
+        node = job.nodes_by_label[label]
         record[label] = (
             node.content_hash().to_string(),
             node.pipeline_hash().to_string(),

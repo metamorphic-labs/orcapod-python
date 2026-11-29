@@ -13,6 +13,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
+from orcapod.core.identity_chains import graph_key
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -313,8 +314,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for key, stream in self._source_streams.items():
             if key in self._invocation_lut:
                 continue
-            slot = self._persistent_node_map.get(key)
-            if key in self._rebound_source_keys and isinstance(slot, SourceJobNode):
+            compiled_key = self._compiled_keys.get(key, key)
+            slot = self._persistent_node_map.get(compiled_key)
+            if compiled_key in self._rebound_source_keys and isinstance(
+                slot, SourceJobNode
+            ):
                 yield f"node {slot.label!r}", slot
             else:
                 yield f"source {stream.label!r}", stream
@@ -324,8 +328,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _source_node_from_recording(self, key: str) -> SourceJobNode:
         """Preserve an explicit binding when recompiling its slot."""
         stream = self._source_streams[key]
-        if key in self._rebound_source_keys:
-            slot = self._persistent_node_map.get(key)
+        compiled_key = self._compiled_keys.get(key, key)
+        if compiled_key in self._rebound_source_keys:
+            slot = self._persistent_node_map.get(compiled_key)
             if isinstance(slot, SourceJobNode):
                 stream = slot
         source = stream.bound_source if isinstance(stream, SourceJobNode) else stream
@@ -390,6 +395,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache
     # ------------------------------------------------------------------
+
+    @property
+    def nodes(self) -> dict[str, Any]:
+        """Copy of the compiled nodes keyed by graph identity."""
+        return self._persistent_node_map.copy()
 
     @property
     def last_run(self) -> RunSummary | None:
@@ -875,10 +885,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         Walks ``_persistent_node_map`` topologically and rewires each job
         node to a fresh blueprint node whose upstreams point at the
-        already-built blueprint nodes in ``node_map`` (not at job nodes).
-        This ensures that the content_hash of every node in the returned
-        ``Pipeline`` is consistent with the hash keys in
-        ``_persistent_node_map``.
+        already-built blueprint nodes in ``node_map``. Their slot names and
+        structure remain available independently of the job's bindings.
 
         Returns:
             A compiled ``Pipeline`` whose ``_persistent_node_map`` contains
@@ -915,7 +923,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             id(job_node): bp_hash for bp_hash, job_node in persistent.items()
         }
 
-        node_map: dict[str, object] = {}
+        node_map: dict[str, Any] = {}
 
         for node_hash, job_node in persistent.items():
             if isinstance(job_node, SourceJobNode):
@@ -963,13 +971,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             else:
                 node_map[node_hash] = job_node.as_node()
 
-        # Translate old (concrete) hash keys → new (schema-based) node content hashes.
-        # Blueprint nodes use schema-based content_hash() (SourceNode is schema-only,
-        # so FunctionNode/OperatorNode upstreaming SourceNodes are also schema-based).
-        old_to_new: dict[str, str] = {
-            h: bp_node.content_hash().to_string() for h, bp_node in node_map.items()
-        }
-        # Re-key node_map with schema-based hashes.
+        # The blueprint shares the job's name-based identity. Legacy nodes
+        # can still acquire the blueprint's schema-based content identity.
+        old_to_new = {h: graph_key(bp_node) for h, bp_node in node_map.items()}
         new_node_map: dict[str, object] = {
             new_h: node_map[h] for h, new_h in old_to_new.items()
         }
@@ -989,7 +993,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             for u, v in self._graph_edges
             if u in old_to_new and v in old_to_new
         )
-        bp_hash_graph.add_edges_from(new_graph_edges)
+        bp_hash_graph.add_edges_from(
+            (old_to_new[up], old_to_new[down], dict(self._hash_graph[up][down]))
+            for up, down in self._graph_edges
+            if up in old_to_new and down in old_to_new
+        )
 
         pipeline = Pipeline(name=self._name, auto_compile=False)
         pipeline._hash_graph = bp_hash_graph
@@ -1010,7 +1018,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         # Build _node_graph (OrcaDAG with node objects as vertices).
         # node_map here contains GraphNode objects (blueprint nodes).
-        bp_dag: OrcaDAG = OrcaDAG()
+        keys_by_object = {id(node): key for key, node in new_node_map.items()}
+        bp_dag: OrcaDAG = OrcaDAG(key=lambda node: keys_by_object[id(node)])
         for node in pipeline._persistent_node_map.values():
             bp_dag.add_node(node)
         for up_h, down_h in new_graph_edges:
@@ -1073,43 +1082,33 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         return self._database is not None and not self.unbound_sources
 
     def is_runnable(self, node_label: str) -> bool:
-        """Return whether a live job has all upstream inputs of *node_label* resolved.
-
-        A loaded job is read-only and always returns ``False``.
-
-        Uses hash-based traversal of ``_hash_graph`` combined with
-        ``_persistent_node_map`` to check whether every upstream source slot
-        is bound.  This avoids relying on the object-identity graph
-        (``_node_graph``), which breaks after ``bind()`` because
-        ``SourceJobNode.__hash__()`` changes when ``bound_source`` is mutated.
+        """Return whether a compiled node has all its sources bound.
 
         Args:
-            node_label: Label of the node to check.
+            node_label: A graph key or a display label.
 
         Returns:
-            ``True`` if the node can be executed with current bindings.
+            Whether the node can execute with the current bindings.
         """
         if self._loaded or not self._compiled:
             return False
 
-        target = self._nodes.get(node_label)
-        if target is None:
-            return False
-
-        # Build a reverse lookup: node object id → hash key.
-        # _persistent_node_map covers SourceJobNode slots (all compiled paths)
-        # and all node types for directly-compiled jobs.
-        # _node_lut covers non-source nodes for loaded jobs, where
-        # _persistent_node_map only holds SourceJobNodes.
-        node_id_to_hash: dict[int, str] = {}
-        for h, node in self._node_lut.items():
-            node_id_to_hash[id(node)] = h
-        for h, node in self._persistent_node_map.items():
-            # _persistent_node_map wins on collision (it contains live job nodes)
-            node_id_to_hash[id(node)] = h
-
-        target_hash = node_id_to_hash.get(id(target))
-        if target_hash is None:
+        target_hash = node_label
+        if target_hash not in self._persistent_node_map:
+            target = self._nodes.get(node_label)
+            if target is None:
+                return False
+            target_hash = graph_key(target)
+            if target_hash not in self._persistent_node_map:
+                target_hash = next(
+                    (
+                        key
+                        for key, node in self._persistent_node_map.items()
+                        if node is target
+                    ),
+                    "",
+                )
+        if target_hash not in self._hash_graph:
             return False
 
         import networkx as nx
@@ -1167,7 +1166,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 released as soon as the node completes, reducing peak memory.
                 This setting does not affect database persistence or post-run
                 result access: DB records are written regardless, and
-                ``job.nodes["label"]`` returns the same rows from
+                ``job.nodes_by_label["label"]`` returns the same rows from
                 ``as_table()`` and ``iter_data()`` in either case, on either
                 orchestrator. An operator node with the default
                 ``cache_mode=OFF`` (the only mode a job sets) keeps its output
@@ -1513,7 +1512,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     )
 
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
-        exec_dag: OrcaDAG = OrcaDAG()
+        exec_dag: OrcaDAG = OrcaDAG(key=self.dag.key_for)
         for node_hash, node in self._persistent_node_map.items():
             if node_hash not in excluded_hashes:
                 exec_dag.add_node(node)
@@ -1919,7 +1918,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         A loaded job is for reading the results its saved run stored; it cannot be
         run again, because function pods are not saved with the job. Its nodes have
         not run in this process, so they are empty (ITL-1095): read a node's stored
-        results through its stored view, ``job.nodes[label].as_source()``, or with
+        results through its stored view, ``job.nodes_by_label[label].as_source()``, or with
         ``get_all_records()``. Operators store outputs only when caching is enabled;
         the stored view of a loaded operator whose run's rows cannot be named raises
         ``RuntimeError``.
@@ -2235,7 +2234,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # and update them in-place.  FunctionJobNode and OperatorJobNode stubs must
         # also be present so that:
         #   • _distribute_databases() wires their databases correctly
-        #   • job.nodes["label"].get_all_records() works after loading a completed job
+        #   • job.nodes_by_label["label"].get_all_records() works after loading a completed job
         #   • run() includes them in the execution DAG
         from orcapod.core.nodes.function_node import FunctionNode as _FunctionNode
         from orcapod.core.nodes.operator_node import OperatorNode as _OperatorNode
@@ -2346,7 +2345,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
 
         # Update _nodes to point to job nodes (FunctionJobNode/OperatorJobNode stubs)
-        # rather than blueprint nodes, so that job.nodes["label"].get_all_records()
+        # rather than blueprint nodes, so that job.nodes_by_label["label"].get_all_records()
         # works on a loaded job.
         bp_id_to_hash: dict[int, str] = {
             id(bp): h for h, bp in pipeline._persistent_node_map.items()
@@ -2362,7 +2361,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # node map.  This makes job.dag consistent with the compiled-job path
         # (where compile() builds _node_graph from job nodes).
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
-        job_dag: OrcaDAG = OrcaDAG()
+        keys_by_object = {
+            id(node): key for key, node in job._persistent_node_map.items()
+        }
+        job_dag: OrcaDAG = OrcaDAG(key=lambda node: keys_by_object[id(node)])
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance

@@ -434,7 +434,7 @@ with job:
 
 job.run()
 
-print(job.nodes["bmi"].as_table().to_pandas())
+print(job.nodes_by_label["bmi"].as_table().to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
@@ -444,7 +444,7 @@ print("function calls:", len(calls))
 
 Inside the `with` block nothing is computed; the job only records which pods are applied to
 which streams. `job.run()` executes the recorded graph and writes every result to the
-database. Each recorded step becomes a node, available afterwards as `job.nodes[label]`
+database. Each recorded step becomes a node, available afterwards as `job.nodes_by_label[label]`
 (pass `label=` when you apply the pod, otherwise the function's name is used; a source is
 listed under its `source_id`). A node is a
 stream, so `as_table()`, `iter_data()` and `output_schema()` all work on it.
@@ -483,7 +483,7 @@ with job:
 
 job.run()
 
-print(job.nodes["bmi"].as_table().to_pandas())
+print(job.nodes_by_label["bmi"].as_table().to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
@@ -556,7 +556,7 @@ with job:
 job.run(orchestrator=AsyncPipelineOrchestrator())
 
 # The async run stores rows as they finish: sort them to print in a fixed order.
-print(job.nodes["bmi"].as_table().sort_by("subject_id").to_pandas())
+print(job.nodes_by_label["bmi"].as_table().sort_by("subject_id").to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
@@ -598,7 +598,7 @@ async def main():
 
 
 asyncio.run(main())
-print(job.nodes["bmi"].as_table().num_rows)
+print(job.nodes_by_label["bmi"].as_table().num_rows)
 # 3
 ```
 
@@ -653,7 +653,7 @@ the rest. The pool is shared across pods on the loop.
 `job.run()` (and `await job.run_async()`) returns a `RunSummary`: for each function node, how
 many rows were computed, how many were read from the database, and how many failed. At the end
 of a notebook cell it is shown as a table; `print` shows the same as text. The job keeps it as
-`job.last_run`. The results themselves are read from `job.nodes`, as above.
+`job.last_run`. The results themselves are read from `job.nodes_by_label`, as above.
 
 The computed and from-store counts describe the work each node actually did in that run.
 In an async run, equal inputs arriving during a call wait for it to finish. After a
@@ -710,7 +710,7 @@ failed row" below.
 The counts are also available one by one, for example in a test:
 
 ```python
-node = summary.nodes["bmi"]
+node = summary.nodes_by_label["bmi"]
 print(node.computed, node.reused, node.failed, type(node.first_error).__name__)
 # 0 0 3 NameError
 print(summary.ok, summary.failed_rows)
@@ -735,19 +735,19 @@ with load_job:
     source = DictSource(data=more_mice, tag_columns=["subject_id"], tag_only_columns=True, source_id="mice")
     compute_bmi.pod(source, label="bmi")
 
-print(load_job.nodes["bmi"].as_table().num_rows)  # not run in this process: empty
+print(load_job.nodes_by_label["bmi"].as_table().num_rows)  # not run in this process: empty
 # 0
 calls.clear()
 summary = load_job.run(load_only=True)
 print(summary)
 # Load-only run of job 'bmi_demo': 1 row without a stored result skipped.
 #   bmi: 4 rows: 3 loaded, 1 not stored (skipped)
-print(load_job.nodes["bmi"].as_table().num_rows, "rows; function calls:", len(calls))
+print(load_job.nodes_by_label["bmi"].as_table().num_rows, "rows; function calls:", len(calls))
 # 3 rows; function calls: 0
 ```
 
-`summary.nodes["bmi"].not_stored` is the number of skipped inputs, and
-`summary.nodes[label].inputs_incomplete` names the function nodes above a node that skipped
+`summary.nodes_by_label["bmi"].not_stored` is the number of skipped inputs, and
+`summary.nodes_by_label[label].inputs_incomplete` names the function nodes above a node that skipped
 inputs. A function node passes on only the rows it loaded, so the rows below it are
 incomplete: a group formed after it may lack members, and the result stored for a smaller
 group by an earlier run may then be loaded for it. `run_async(load_only=True)` does the same
@@ -763,7 +763,7 @@ it.)
 
 ### Running again: what a run runs
 
-`job.run()`, `await job.run_async()` and `job.nodes[label].run()` decide what to run from
+`job.run()`, `await job.run_async()` and `job.nodes_by_label[label].run()` decide what to run from
 each node's state (developer, November 13 and 14, 2026). `node.run()` runs that node
 together with the job nodes it depends on and returns a view of its rows; `job.run()` does
 the same for every node of the job.
@@ -777,7 +777,7 @@ the same for every node of the job.
 A node that is held is not run: its rows feed the nodes after it, and nothing is computed,
 read from the database, written or delivered for it. So running an unchanged job again does
 nothing, also on the asynchronous orchestrator, and the summary says so per node:
-"rowwise: 6 rows: held from the previous run" (`summary.nodes["rowwise"].held`). A load-only
+"rowwise: 6 rows: held from the previous run" (`summary.nodes_by_label["rowwise"].held`). A load-only
 run's rows are never held by a full run, nor are the rows of any node below them. A source
 is read only when a node that runs reads it.
 
@@ -1043,7 +1043,7 @@ with notify_job:
     SideEffectPod(notify)(mice_source, label="notify")
 
 notify_job.run()
-node = notify_job.nodes["notify"]
+node = notify_job.nodes_by_label["notify"]
 print(node.as_table().num_rows, len(list(node.iter_data())), len(sent))
 # 3 3 3
 node.run()  # holds a current run: runs nothing and delivers nothing
@@ -1098,9 +1098,9 @@ job.run()
 job.save(workdir / "bmi_job.json")
 
 loaded = PipelineJob.load(workdir / "bmi_job.json")  # its nodes are empty until it runs
-print(loaded.nodes["bmi"].as_table().num_rows)  # not run in this process: empty
+print(loaded.nodes_by_label["bmi"].as_table().num_rows)  # not run in this process: empty
 # 0
-print(loaded.nodes["bmi"].as_source().as_table().sort_by("subject_id").to_pandas())
+print(loaded.nodes_by_label["bmi"].as_source().as_table().sort_by("subject_id").to_pandas())
 #   subject_id          bmi
 # 0   mouse_01  1756.944444
 # 1   mouse_02  2210.000000
@@ -1119,7 +1119,7 @@ the results stored for those inputs. Nodes below a source that is not available 
 ```python
 loaded.bind(sources={"mice": DictSource(data=mice, tag_columns=["subject_id"], tag_only_columns=True, source_id="mice")})
 summary = loaded.run(load_only=True)
-print(loaded.nodes["bmi"].as_table().num_rows, summary.nodes["bmi"].not_stored)
+print(loaded.nodes_by_label["bmi"].as_table().num_rows, summary.nodes_by_label["bmi"].not_stored)
 # 3 0
 ```
 
@@ -1138,7 +1138,7 @@ from that database, and no rows under that key is an empty result, not an error.
 - Operators (a join, a filter) store outputs only when caching is enabled, under `odb_v3`.
   The saved file does not record an operator's cache mode (follow-up ITL-977), so attach a
   loaded operator node in `CacheMode.REPLAY` to read the rows its run stored:
-  `loaded.nodes["joined"].attach_databases(pipeline_database=store.at("<job name>"),
+  `loaded.nodes_by_label["joined"].attach_databases(pipeline_database=store.at("<job name>"),
   cache_mode=CacheMode.REPLAY)`, then read its stored view, `as_source()`, which reads
   exactly as the same node built from your code would; when the database holds no rows under
   the node's key (no table, or none of its rows), the answer is an empty result, as for that

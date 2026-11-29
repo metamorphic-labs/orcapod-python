@@ -95,7 +95,7 @@ def test_a_bound_raw_source_with_nested_tokens_reads_its_rows_once() -> None:
         for label in ("s", "selected", "batched")
         for event in ("start", "end")
     ]
-    batched = job.nodes["batched"].as_table(columns={"source": True})
+    batched = job.nodes_by_label["batched"].as_table(columns={"source": True})
     assert batched.schema.field("_source_x").type == pa.large_list(_UNCONVERTIBLE)
     assert batched.column("_source_x").to_pylist() == [[[[], [[]]], [[], [[]]]]]
 
@@ -110,7 +110,7 @@ def test_a_fallback_source_nobody_reads_completes() -> None:
         _nested().select_data_columns(["x"], label="selected")
     job.bind(sources={"s": _unconvertible()})
     dag: OrcaDAG[Any] = OrcaDAG()
-    dag.add_node(job.nodes["s"])
+    dag.add_node(job.nodes_by_label["s"])
     observer = _NodeEvents()
     SyncPipelineOrchestrator().run(dag, observer=observer, materialize_results=False)
     assert observer.events == [("start", "s"), ("end", "s")]
@@ -141,12 +141,12 @@ def test_a_narrower_raw_bind_keeps_the_slots_system_tag_order() -> None:
             source_id="s",
         )
         Batch(batch_size=2)(declared, label="batched")
-    job.nodes["batched"].attach_databases(
+    job.nodes_by_label["batched"].attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
     job.bind(sources={"s": raw})
     job.run()
-    node = job.nodes["batched"]
+    node = job.nodes_by_label["batched"]
     kept = node.as_table(columns={"system_tags": True}).column_names
     system_tags = [n for n in kept if n.startswith(constants.SYSTEM_TAG_PREFIX)]
     assert ["source_id" in n for n in system_tags] == [True, False]
@@ -185,9 +185,9 @@ def test_a_narrower_bind_is_described_from_its_declared_schema() -> None:
     job = PipelineJob(name="narrower_description", database=InMemoryArrowDatabase())
     with job:
         source(True).select_data_columns(["y", "x"], label="selected")
-    slot = next(label for label in job.nodes if label != "selected")
+    slot = next(label for label in job.nodes_by_label if label != "selected")
     job.bind(sources={slot: source(False)})
-    node = job.nodes[slot]
+    node = job.nodes_by_label[slot]
     schema = node.arrow_schema()
     assert not node.arrow_types_declared
     assert set(node.keys()[0]) <= set(schema.names)
@@ -225,9 +225,9 @@ def test_a_narrower_bind_channel_delivers_its_rows() -> None:
     job = PipelineJob(name="narrower_channel", database=InMemoryArrowDatabase())
     with job:
         source(True).select_data_columns(["y", "x"], label="selected")
-    slot = next(label for label in job.nodes if label != "selected")
+    slot = next(label for label in job.nodes_by_label if label != "selected")
     job.bind(sources={slot: source(False)})
-    node: Any = job.nodes[slot]
+    node: Any = job.nodes_by_label[slot]
     batches = asyncio.run(node.open_channel().collect())
     delivered = pa.Table.from_batches(batches)
     expected = StaticOutputOperatorPod._rows_to_table(list(node.iter_data()))[0]  # pyright: ignore[reportPrivateUsage]  # main's row path
@@ -242,7 +242,7 @@ def _replay_job(database: InMemoryArrowDatabase, *, with_successor: bool) -> Any
         selected = _nested().select_data_columns(["x"], label="selected")
         if with_successor:
             Batch(batch_size=2)(selected, label="batched")
-    job.nodes["selected"].attach_databases(
+    job.nodes_by_label["selected"].attach_databases(
         pipeline_database=database, cache_mode=CacheMode.REPLAY
     )
     return job
@@ -262,7 +262,7 @@ def test_replay_of_a_table_the_whole_table_build_cannot_use(
     job = PipelineJob(name="replay_odd", database=InMemoryArrowDatabase())
     with job:
         _nested().select_data_columns(["x"], label="selected")
-    node: Any = job.nodes["selected"]
+    node: Any = job.nodes_by_label["selected"]
     node.attach_databases(pipeline_database=logged, cache_mode=CacheMode.LOG)
     job.run()
     path = node._stored_table_path  # pyright: ignore[reportPrivateUsage]  # the table to seed
@@ -283,7 +283,7 @@ def test_replay_of_a_table_the_whole_table_build_cannot_use(
     assert ("end", "selected") in observer.events
     if with_successor:
         assert ("end", "batched") in observer.events
-        batched = replay.nodes["batched"].as_table(columns={"source": True})
+        batched = replay.nodes_by_label["batched"].as_table(columns={"source": True})
         assert batched.schema.field("_source_x").type == pa.large_list(_UNCONVERTIBLE)
         assert batched.column("_source_x").to_pylist() == [
             [[[], [[]]]] * stored.num_rows
@@ -303,7 +303,7 @@ def _deliver(x: NestedX, ctx: Any) -> None:
 def _leaf_run(job: PipelineJob, label: str) -> _NodeEvents:
     """Run only ``label`` (a source node), as a leaf of a direct sync DAG."""
     dag: OrcaDAG[Any] = OrcaDAG()
-    dag.add_node(job.nodes[label])
+    dag.add_node(job.nodes_by_label[label])
     observer = _NodeEvents()
     SyncPipelineOrchestrator().run(dag, observer=observer, materialize_results=False)
     return observer
@@ -347,7 +347,7 @@ def test_a_bound_stream_that_is_not_a_source_kind_hands_on_its_rows(make: Any) -
     with job:
         _plain().select_data_columns(["x"], label="selected")
     job.bind(sources={"s": make()})
-    assert isinstance(job.nodes["s"].execute(), RowsOnRead)
+    assert isinstance(job.nodes_by_label["s"].execute(), RowsOnRead)
 
 
 def test_a_library_source_kind_is_eager() -> None:
@@ -356,7 +356,7 @@ def test_a_library_source_kind_is_eager() -> None:
     job = PipelineJob(name="eager_kind", database=InMemoryArrowDatabase())
     with job:
         _plain().select_data_columns(["x"], label="selected")
-    assert not isinstance(job.nodes["s"].execute(), RowsOnRead)
+    assert not isinstance(job.nodes_by_label["s"].execute(), RowsOnRead)
 
 
 def test_an_empty_output_is_derived_at_the_edge(
@@ -377,7 +377,7 @@ def test_an_empty_output_is_derived_at_the_edge(
         ArrowTableSource(
             table, tag_columns=["k"], tag_only_columns=True, source_id="s"
         ).select_data_columns(["x"], label="selected")
-    slot = next(label for label in job.nodes if label != "selected")
+    slot = next(label for label in job.nodes_by_label if label != "selected")
     observer = _NodeEvents()
     original = StaticOutputOperatorPod._materialize_upstream  # pyright: ignore[reportPrivateUsage]  # the row path, watched
 
@@ -392,7 +392,7 @@ def test_an_empty_output_is_derived_at_the_edge(
     events = observer.events
     built = events.index(("build", slot))
     assert events.index(("end", slot)) < built < events.index(("start", "selected"))
-    assert job.nodes["selected"].as_table().num_rows == 0
+    assert job.nodes_by_label["selected"].as_table().num_rows == 0
 
 
 def test_an_operator_with_an_empty_result_is_not_called_again() -> None:
@@ -437,12 +437,12 @@ def test_returned_function_rows_keep_their_meta(asynchronous: bool) -> None:
     with job:
         plus.pod(_plain(), label="plus")
     dag: OrcaDAG[Any] = OrcaDAG()
-    dag.add_edge(job.nodes["s"], job.nodes["plus"])
+    dag.add_edge(job.nodes_by_label["s"], job.nodes_by_label["plus"])
     orchestrator: Any = (
         AsyncPipelineOrchestrator() if asynchronous else SyncPipelineOrchestrator()
     )
     result = orchestrator.run(dag)
-    rows = list(result.node_outputs[job.nodes["plus"]].iter_data())
+    rows = list(result.node_outputs[job.nodes_by_label["plus"]].iter_data())
     assert rows
     assert all("__computed" in data.keys(columns={"meta": True}) for _, data in rows)
 
@@ -463,7 +463,7 @@ def test_a_lazy_output_is_described_and_opened_without_reading() -> None:
     with job:
         _nested().select_data_columns(["x"], label="selected")
     job.bind(sources={"s": _unconvertible()})
-    out: Any = job.nodes["s"].execute()
+    out: Any = job.nodes_by_label["s"].execute()
     assert isinstance(out, RowsOnRead)
     assert isinstance(out, StreamProtocol)
     assert not out.arrow_types_declared
@@ -537,7 +537,7 @@ def test_a_filtering_subclass_delivers_only_its_rows() -> None:
         }
     )
     job.run()
-    assert job.nodes["selected"].as_table()["x"].to_pylist() == [20]
+    assert job.nodes_by_label["selected"].as_table()["x"].to_pylist() == [20]
 
 
 def test_an_operator_result_keeps_its_own_column_order() -> None:
@@ -567,17 +567,20 @@ def test_an_operator_result_keeps_its_own_column_order() -> None:
             source_id="s",
         )
         Batch(batch_size=2)(Reordered(["x", "y"])(source, label="reordered"), label="b")
-    job.nodes["reordered"].attach_databases(
+    job.nodes_by_label["reordered"].attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
     job.run()
     expected = ["k", "y", "x", "_source_y", "_source_x"]
-    node = job.nodes["reordered"]
+    node = job.nodes_by_label["reordered"]
     assert node.as_table(columns={"source": True}).column_names == expected
     stored = node.get_all_records(columns={"source": True})
     assert stored is not None
     assert [n for n in stored.column_names if not n.startswith("__")] == expected
-    assert job.nodes["b"].as_table(columns={"source": True}).column_names == expected
+    assert (
+        job.nodes_by_label["b"].as_table(columns={"source": True}).column_names
+        == expected
+    )
 
 
 # ── final check: the eager route is positive and exact ────────────────────────
@@ -617,7 +620,7 @@ def _bound_selection(source: Any) -> list[int]:
         ).select_data_columns(["x"], label="selected")
     job.bind(sources={"s": source})
     job.run()
-    return job.nodes["selected"].as_table()["x"].to_pylist()
+    return job.nodes_by_label["selected"].as_table()["x"].to_pylist()
 
 
 @pytest.mark.parametrize("how", ["instance_reader", "property", "plain_subclass"])
@@ -704,7 +707,7 @@ def test_a_composed_operator_result_keeps_its_own_order(
             source_id="s",
         )
         Batch(batch_size=2)(Composed(["x", "y"])(source, label="composed"), label="b")
-    node: Any = job.nodes["composed"]
+    node: Any = job.nodes_by_label["composed"]
     node.attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
@@ -728,7 +731,9 @@ def test_a_composed_operator_result_keeps_its_own_order(
     stored = node.get_all_records(columns={"source": True})
     assert stored is not None
     assert [n for n in stored.column_names if not n.startswith("__")] == in_store
-    assert job.nodes["b"].as_table(columns={"source": True}).column_names == kept
+    assert (
+        job.nodes_by_label["b"].as_table(columns={"source": True}).column_names == kept
+    )
 
 
 def test_a_result_of_another_stream_kind_takes_mains_row_path() -> None:
@@ -752,7 +757,7 @@ def test_a_result_of_another_stream_kind_takes_mains_row_path() -> None:
             source_id="s",
         )
         Batch(batch_size=2)(Filtering(["x"])(source, label="filtered"), label="b")
-    node: Any = job.nodes["filtered"]
+    node: Any = job.nodes_by_label["filtered"]
     node.attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
@@ -761,7 +766,7 @@ def test_a_result_of_another_stream_kind_takes_mains_row_path() -> None:
     stored = node.get_all_records()
     assert stored is not None
     assert stored["x"].to_pylist() == [20]
-    assert job.nodes["b"].as_table()["x"].to_pylist() == [[20]]
+    assert job.nodes_by_label["b"].as_table()["x"].to_pylist() == [[20]]
 
 
 # ── CodeRabbit on 352ce7b9: every wrapper proven, and the rows' data context ─────
@@ -801,7 +806,7 @@ def test_a_dynamic_stream_that_is_not_proven_stops_the_chain(how: str) -> None:
             source_id="s",
         )
         Batch(batch_size=2)(Outer(["x", "y"])(source, label="outer"), label="b")
-    node: Any = job.nodes["outer"]
+    node: Any = job.nodes_by_label["outer"]
     node.attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
@@ -810,7 +815,7 @@ def test_a_dynamic_stream_that_is_not_proven_stops_the_chain(how: str) -> None:
     stored = node.get_all_records()
     assert stored is not None
     assert stored["x"].to_pylist() == [20]
-    assert job.nodes["b"].as_table()["x"].to_pylist() == [[20]]
+    assert job.nodes_by_label["b"].as_table()["x"].to_pylist() == [[20]]
 
 
 OTHER_CONTEXT = "std:v1:test-rows-on-read-other"
@@ -937,7 +942,7 @@ def _system_tag_job(values: list[int | None], exact: bool) -> tuple[Any, Any]:
             source_id="s",
         )
         _AddSystemTag.operator(values, exact)(source, label="marked")
-    job.nodes["marked"].attach_databases(
+    job.nodes_by_label["marked"].attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
     return job, database
@@ -952,7 +957,7 @@ def test_a_narrow_raw_system_tag_is_stored_with_its_declared_field() -> None:
     for exact in (True, False):
         job, database = _system_tag_job([1, 2], exact)
         job.run()
-        node: Any = job.nodes["marked"]
+        node: Any = job.nodes_by_label["marked"]
         kept = node.as_table(columns={"system_tags": True}).schema.field(name)
         assert kept.equals(pa.field(name, pa.int16()), check_metadata=True)
         stored[exact] = database.at("log").get_all_records(
@@ -975,7 +980,7 @@ def test_an_operator_keeps_null_values_in_a_nullable_raw_system_tag() -> None:
     job.run(observer=observer)
     assert ("start", "marked") in observer.events
     assert ("end", "marked") in observer.events
-    table = job.nodes["marked"].as_table(columns={"system_tags": True})
+    table = job.nodes_by_label["marked"].as_table(columns={"system_tags": True})
     assert table.schema.field("_tag_region").equals(pa.field("_tag_region", pa.int16()))
     assert table.column("_tag_region").to_pylist() == [None, 2]
 
@@ -1047,7 +1052,7 @@ def test_a_retained_output_keeps_only_its_rows_once_read(
     graph = job._node_graph  # pyright: ignore[reportPrivateUsage]  # the job's graph
     assert graph is not None
     result = SyncPipelineOrchestrator().run(graph)
-    output: Any = result.node_outputs[job.nodes["computed"]]
+    output: Any = result.node_outputs[job.nodes_by_label["computed"]]
     assert isinstance(output, RowsOnRead)
     gc.collect()
     assert built
@@ -1127,7 +1132,7 @@ def test_a_lazy_output_describes_itself_without_converting_python_types(
     with job:
         source.select_data_columns(["x"], label="selected")
     job.bind(sources={"s": raw})
-    out: Any = job.nodes["s"].execute()
+    out: Any = job.nodes_by_label["s"].execute()
     assert out.arrow_schema().field("x").type == kind
 
 
@@ -1170,7 +1175,7 @@ def test_a_held_output_reads_its_node_s_upstreams_when_read() -> None:
     job = PipelineJob(name="lineage", database=InMemoryArrowDatabase())
     with job:
         _plain().select_data_columns(["x"], label="selected")
-    node: Any = job.nodes["selected"]
+    node: Any = job.nodes_by_label["selected"]
     output = RowsOnRead(list(_plain().iter_data()), node)
     assert output.upstreams == node.upstreams
     assert output.built().upstreams == node.upstreams
@@ -1215,7 +1220,7 @@ def _system_tag_outcome(case: str, asynchronous: bool) -> Any:
             source_id="s",
         )
         Batch(batch_size=2)(AddSystemTag(["x"])(source, label="marked"), label="b")
-    node: Any = job.nodes["marked"]
+    node: Any = job.nodes_by_label["marked"]
     node.attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
@@ -1234,7 +1239,9 @@ def _system_tag_outcome(case: str, asynchronous: bool) -> Any:
     if stored is not None:
         # The insertion time differs between two runs; everything else is compared.
         stored = stored.drop(["__recorded_at"])
-    successor = job.nodes["b"].as_table(columns={"system_tags": True, "source": True})
+    successor = job.nodes_by_label["b"].as_table(
+        columns={"system_tags": True, "source": True}
+    )
     return (
         str(kept.schema),
         [
@@ -1311,9 +1318,9 @@ def _held_job() -> tuple[Any, Any, Any]:
     with other:
         _nested().select_data_columns(["x"], label="independent")
     independent = next(
-        n for n in other.nodes.values() if type(n).__name__ == "SourceJobNode"
+        n for n in other.nodes_by_label.values() if type(n).__name__ == "SourceJobNode"
     )
-    return job.nodes["selected"], job.nodes["after"], independent
+    return job.nodes_by_label["selected"], job.nodes_by_label["after"], independent
 
 
 def _stored_by_after(after: Any) -> pa.Table:

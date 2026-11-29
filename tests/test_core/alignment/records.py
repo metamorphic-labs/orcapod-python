@@ -51,7 +51,7 @@ def node_outputs(job: PipelineJob) -> dict[str, tuple[bytes, str]]:
     must match.
     """
     outputs: dict[str, tuple[bytes, str]] = {}
-    for tag, data in job.nodes["scaled"].iter_data():
+    for tag, data in job.nodes_by_label["scaled"].iter_data():
         system_tags = tag.as_dict(columns={"system_tags": True})
         (record_id,) = [
             v
@@ -76,7 +76,7 @@ def assert_records_aligned(
         records: The records to check; by default the node's stored records (a test of
             this checker passes a tampered copy).
     """
-    node = job.nodes["scaled"]
+    node = job.nodes_by_label["scaled"]
     if records is None:
         records = node.get_all_records(all_info=True)
     assert records is not None and records.num_rows > 0, "no records stored"

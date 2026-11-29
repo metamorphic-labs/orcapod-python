@@ -184,7 +184,7 @@ class TestSectionFiveCases:
             _units().filter(col("t") >= 1.0, label="late").drop_nulls(
                 ["rate", "t"], label="clean"
             )
-        text = job.nodes["clean"].explain().text()
+        text = job.nodes_by_label["clean"].explain().text()
         assert text.splitlines()[1:] == [
             "  source 'arrow_table_v1:units' (ArrowTableSource)",
             "    applied by the source: nothing (the whole table is read)",
@@ -198,7 +198,7 @@ class TestSectionFiveCases:
         job = PipelineJob(name="unbound", database=InMemoryArrowDatabase())
         with job:
             Filter(col("t") >= 1.0)(slot, label="late")
-        reading = job.nodes["late"].explain().sources[0]
+        reading = job.nodes_by_label["late"].explain().sources[0]
         assert not reading.bound
         assert reading.lines() == [
             "slot 'units': no source bound",
@@ -410,10 +410,10 @@ def test_explaining_a_job_writes_and_computes_nothing():
     job = PipelineJob(name="quiet", database=database)
     with job:
         _units().filter(col("t") >= 1.0, label="late")
-    for node in job.nodes.values():
+    for node in job.nodes_by_label.values():
         node.explain()
     assert list(database.list_table_paths()) == []
-    assert job.nodes["late"].head().status.value == "not_computed"
+    assert job.nodes_by_label["late"].head().status.value == "not_computed"
 
 
 class TestReviewOfPr503:

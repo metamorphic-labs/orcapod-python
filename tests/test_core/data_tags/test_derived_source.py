@@ -103,7 +103,7 @@ def _operator_job(
     with job:
         doubled = double.pod(source, label="double")
         _ = Join()(doubled, source.select_data_columns(["unit"]), label="joined")
-    job.nodes["joined"].attach_databases(
+    job.nodes_by_label["joined"].attach_databases(
         pipeline_database=store.at(JOB), cache_mode=CacheMode.LOG
     )
     job.run(orchestrator=orchestrator())
@@ -131,7 +131,7 @@ def test_as_source_of_a_function_node_keeps_its_bindings(
     orchestrator: Orchestrator,
 ) -> None:
     job = _function_job(make_store(tmp_path), orchestrator)
-    node = job.nodes["double"]
+    node = job.nodes_by_label["double"]
     source = node.as_source()
     assert source.keys() == node.keys() == DATA_TAG_KEYS
     assert source.output_schema() == node.output_schema()
@@ -151,7 +151,7 @@ def test_as_source_keeps_the_bindings_when_results_are_ephemeral() -> None:
     job = PipelineJob(name=JOB, database=store)
     with job:
         double.pod(_source(), label="double")
-    node = job.nodes["double"]
+    node = job.nodes_by_label["double"]
     node.node_config = NodeConfig(is_result_ephemeral=True)
     job.set_ephemeral_database(InMemoryArrowDatabase())
     job.run()
@@ -172,7 +172,7 @@ def test_as_source_of_an_operator_node_keeps_its_bindings(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DataTagMaterializationWarning)
         job = _operator_job(make_store(tmp_path), orchestrator)
-    node = job.nodes["joined"]
+    node = job.nodes_by_label["joined"]
     source = node.as_source()
     assert source.keys() == node.keys()
     assert "unit" in source.keys()[0] and "unit" in source.keys()[1]
@@ -182,7 +182,7 @@ def test_as_source_of_an_operator_node_keeps_its_bindings(
 
 def test_a_derived_source_before_its_node_ran_has_the_binding_and_no_rows() -> None:
     job = _function_job(InMemoryArrowDatabase(), run=False)
-    source = job.nodes["double"].as_source()
+    source = job.nodes_by_label["double"].as_source()
     assert source.keys() == DATA_TAG_KEYS
     assert source.as_table().num_rows == 0
     assert source.as_table().column_names.count("unit") == 1
@@ -201,7 +201,7 @@ def test_a_derived_source_refuses_records_that_disagree_with_the_node() -> None:
             record_id_column="__copy_id",
             flush=True,
         )
-    source = _function_job(tampered, run=False).nodes["double"].as_source()
+    source = _function_job(tampered, run=False).nodes_by_label["double"].as_source()
     # The node checks its own table first and names it.
     with pytest.raises(
         InputValidationError,
@@ -215,7 +215,7 @@ def test_a_derived_source_checks_the_records_it_reads_itself(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The derived source reads the binding from the records, not from the node alone."""
-    node = _function_job(InMemoryArrowDatabase()).nodes["double"]
+    node = _function_job(InMemoryArrowDatabase()).nodes_by_label["double"]
     records = node.get_all_records()
     assert records is not None
     # Records that mark one tag more than the node shares between tag and data.
@@ -237,7 +237,7 @@ def test_a_derived_source_checks_the_records_it_reads_itself(
 @ORCHESTRATORS
 def test_tags_as_data_over_a_data_tag_node(orchestrator: Orchestrator) -> None:
     job = _function_job(InMemoryArrowDatabase(), orchestrator)
-    node = job.nodes["double"]
+    node = job.nodes_by_label["double"]
     source = node.as_source(
         tags_as_data={"time": "start", "unit": "unit_copy"},
         source_id="with_tags_as_data",
@@ -269,10 +269,12 @@ def test_tags_as_data_over_a_data_tag_source() -> None:
 
 
 def test_the_binding_enters_the_identity_through_the_origin_and_the_schema() -> None:
-    with_data_tags = _function_job(InMemoryArrowDatabase()).nodes["double"].as_source()
+    with_data_tags = (
+        _function_job(InMemoryArrowDatabase()).nodes_by_label["double"].as_source()
+    )
     plain = (
         _function_job(InMemoryArrowDatabase(), tag_only=True)
-        .nodes["double"]
+        .nodes_by_label["double"]
         .as_source()
     )
     assert plain.keys() == (("unit", "time"), ("y",))
@@ -296,8 +298,8 @@ def test_the_binding_enters_the_identity_through_the_origin_and_the_schema() -> 
 
 
 def test_equal_origins_give_equal_derived_sources() -> None:
-    first = _function_job(InMemoryArrowDatabase()).nodes["double"].as_source()
-    second = _function_job(InMemoryArrowDatabase()).nodes["double"].as_source()
+    first = _function_job(InMemoryArrowDatabase()).nodes_by_label["double"].as_source()
+    second = _function_job(InMemoryArrowDatabase()).nodes_by_label["double"].as_source()
     assert first.content_hash() == second.content_hash()
     assert first.pipeline_hash() == second.pipeline_hash()
 
@@ -312,10 +314,10 @@ def test_a_job_over_a_derived_source_reads_the_data_tag(
     orchestrator: Orchestrator,
 ) -> None:
     upstream = _function_job(InMemoryArrowDatabase(), orchestrator)
-    derived = upstream.nodes["double"].as_source()
+    derived = upstream.nodes_by_label["double"].as_source()
     job = PipelineJob(name="downstream", database=InMemoryArrowDatabase())
     with job:
         scale.pod(derived, label="scale")
     job.run(orchestrator=orchestrator())
-    rows = _by_unit(job.nodes["scale"].as_table())
+    rows = _by_unit(job.nodes_by_label["scale"].as_table())
     assert [row["w"] for row in rows] == [1 * 1.0, 2 * 3.0]

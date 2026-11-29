@@ -159,7 +159,7 @@ def test_every_read_after_a_run_delivers_nothing(
     job, sent = _job(track_completion=track_completion)
     _run(job, orchestrator)
     assert len(sent) == ROWS
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     for name, read in _reads(node).items():
         _ = read()
         assert len(sent) == ROWS, f"{name} delivered again"
@@ -179,7 +179,7 @@ def test_node_run_delivers_what_the_log_does_not_record(
     """With ``track_completion``, ``node.run()`` after a run delivers nothing."""
     job, sent = _job(track_completion=True)
     _run(job, orchestrator)
-    view = job.nodes["delivered"].run()
+    view = job.nodes_by_label["delivered"].run()
     assert len(sent) == ROWS
     assert len(view) == ROWS
     _run(job, orchestrator)
@@ -195,22 +195,22 @@ def test_node_run_without_track_completion_delivers_again_only_after_clear_cache
     ``job.run()`` does."""
     job, sent = _job(track_completion=False)
     _run(job, orchestrator)
-    view = job.nodes["delivered"].run()
+    view = job.nodes_by_label["delivered"].run()
     assert len(sent) == ROWS
     assert len(view) == ROWS
-    job.nodes["delivered"].clear_cache()
-    view = job.nodes["delivered"].run()
+    job.nodes_by_label["delivered"].clear_cache()
+    view = job.nodes_by_label["delivered"].run()
     assert len(sent) == 2 * ROWS
     assert len(view) == ROWS
     # job.run() follows the same rule: the node holds a current run, so it delivers
     # nothing; cleared, it delivers every row again.
     _run(job, orchestrator)
     assert len(sent) == 2 * ROWS
-    job.nodes["delivered"].clear_cache()
+    job.nodes_by_label["delivered"].clear_cache()
     _run(job, orchestrator)
     assert len(sent) == 3 * ROWS
     # The reads after either kind of run deliver nothing.
-    for name, read in _reads(job.nodes["delivered"]).items():
+    for name, read in _reads(job.nodes_by_label["delivered"]).items():
         _ = read()
         assert len(sent) == 3 * ROWS, f"{name} delivered again"
 
@@ -218,7 +218,7 @@ def test_node_run_without_track_completion_delivers_again_only_after_clear_cache
 def test_node_run_on_a_job_never_run_delivers_and_logs_as_a_job_run() -> None:
     """``node.run()`` before any ``job.run()`` delivers once; the job run then delivers nothing."""
     job, sent = _job(track_completion=True)
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     view = node.run()
     assert len(sent) == ROWS
     assert len(view) == ROWS
@@ -233,9 +233,9 @@ def test_an_async_run_holds_exactly_its_own_rows(track_completion: bool) -> None
     job, sent = _job(track_completion=track_completion)
     _run(job, "async")
     # A node holding a current run is not run again (ITL-1095): clear it first.
-    job.nodes["delivered"].clear_cache()
+    job.nodes_by_label["delivered"].clear_cache()
     _run(job, "async")
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     assert len(node.as_table()) == ROWS
     assert len(list(node.iter_data())) == ROWS
     assert len(sent) == (ROWS if track_completion else 2 * ROWS)
@@ -254,12 +254,12 @@ def test_downstream_reads_deliver_nothing(
     """A function node after the side-effect node reads it without delivering."""
     job, sent = _job(track_completion=track_completion, downstream=True)
     _run(job, orchestrator)
-    down = job.nodes["down"]
+    down = job.nodes_by_label["down"]
     _ = down.as_table()
     _ = down.run()
     assert len(sent) == ROWS
     assert sorted(down.as_table()["k"].to_pylist()) == sorted(
-        job.nodes["delivered"].as_table()["k"].to_pylist()
+        job.nodes_by_label["delivered"].as_table()["k"].to_pylist()
     )
     assert len(sent) == ROWS
 
@@ -279,10 +279,10 @@ def test_rows_whose_delivery_failed_keep_todays_row_set(
     )
     _run(job, orchestrator)
     assert sorted(sent) == [0, 1, 4, 5]
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     passed = sorted(node.as_table()["k"].to_pylist())
     assert passed == ([0, 1, 4, 5] if drop_on_failure else list(range(ROWS)))
-    assert sorted(job.nodes["down"].as_table()["k"].to_pylist()) == passed
+    assert sorted(job.nodes_by_label["down"].as_table()["k"].to_pylist()) == passed
     assert sorted(sent) == [0, 1, 4, 5]
 
 
@@ -293,7 +293,7 @@ def test_a_run_that_raises_leaves_no_rows_to_read(orchestrator: Orchestrator) ->
     with pytest.raises(RuntimeError):
         _run(job, orchestrator)
     count = len(sent)
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     for name, read in _reads(node).items():
         _ = read()
         assert len(sent) == count, f"{name} delivered again"
@@ -314,7 +314,7 @@ def test_a_read_before_any_run_delivers_nothing(track_completion: bool) -> None:
     _ = first.run()
     assert len(first_sent) == ROWS
     job, sent = _job(track_completion=track_completion, database=database)
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     for name, read in _reads(node).items():
         _ = read()
         assert sent == [], f"{name} delivered"
@@ -333,12 +333,12 @@ def test_rows_held_from_a_run_are_dropped_when_an_upstream_changes(
     """An upstream node that ran since the run makes the held rows out of date: no rows."""
     job, sent = _job(upstream=True)
     _run(job, orchestrator)
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     assert len(node.as_table()) == ROWS
     # The upstream runs again: a node that holds a current run runs nothing (ITL-1095),
     # so it is cleared first.
-    job.nodes["up"].clear_cache()
-    _ = job.nodes["up"].run()
+    job.nodes_by_label["up"].clear_cache()
+    _ = job.nodes_by_label["up"].run()
     for name, read in _reads(node).items():
         _ = read()
         assert len(sent) == ROWS, f"{name} delivered again"
@@ -354,7 +354,7 @@ def test_rows_held_from_a_run_are_dropped_when_an_upstream_changes(
 def test_node_run_commits_the_invocation_log(tmp_path: Path) -> None:
     """The deliveries ``node.run()`` logged are found by a new job over the same store."""
     job, sent = _job(database=DeltaTableDatabase(tmp_path / "store"))
-    _ = job.nodes["delivered"].run()
+    _ = job.nodes_by_label["delivered"].run()
     assert len(sent) == ROWS
     # A new database object reads only what was committed to the database.
     again, again_sent = _job(database=DeltaTableDatabase(tmp_path / "store"))
@@ -421,7 +421,7 @@ class _FailingFlushDatabase(InMemoryArrowDatabase):
 def test_node_run_whose_log_commit_fails_leaves_no_rows() -> None:
     """A ``node.run()`` that raises at its commit leaves the node no rows to read."""
     job, sent = _job()
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     # The job hands its nodes scoped views of its database; attach the failing one
     # to the node itself.
     node.attach_databases(pipeline_database=_FailingFlushDatabase())

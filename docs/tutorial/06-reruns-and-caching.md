@@ -44,7 +44,7 @@ def run(pod, units_file="units.csv"):
             label="rates",
         )
     job.run()
-    rates = job.nodes["rates"].as_pandas_df()
+    rates = job.nodes_by_label["rates"].as_pandas_df()
     return rates.sort_values(["subject_id", "session", "probe", "unit"], ignore_index=True)
 
 

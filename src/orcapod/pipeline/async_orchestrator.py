@@ -14,7 +14,6 @@ import logging
 import threading
 import uuid
 import warnings
-from collections import defaultdict
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
@@ -24,6 +23,7 @@ from orcapod.errors import (
     OrcapodDatabaseWriteError,
     TypeIdentityError,
 )
+from orcapod.pipeline.dag import NodeMap, node_key_in
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
 from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
@@ -227,26 +227,32 @@ class AsyncPipelineOrchestrator:
             buf = self._buffer_size
 
             # Build edge maps
-            out_edges: dict[Any, list[Any]] = defaultdict(list)
-            in_edges: dict[Any, list[Any]] = defaultdict(list)
+            out_edges: NodeMap[Any, list[Any]] = NodeMap(graph)
+            in_edges: NodeMap[Any, list[Any]] = NodeMap(graph)
             for upstream_node, downstream_node in graph.edges():
-                out_edges[upstream_node].append(downstream_node)
-                in_edges[downstream_node].append(upstream_node)
+                out_edges.setdefault(upstream_node, []).append(downstream_node)
+                in_edges.setdefault(downstream_node, []).append(upstream_node)
 
             # Create channels for each edge
-            node_output_channels: dict[Any, Channel | BroadcastChannel] = {}
+            node_output_channels: NodeMap[Any, Channel | BroadcastChannel] = NodeMap(
+                graph
+            )
             edge_readers: dict[tuple[Any, Any], Any] = {}
 
             for node, downstreams in out_edges.items():
                 if len(downstreams) == 1:
                     ch = Channel(buffer_size=buf)
                     node_output_channels[node] = ch
-                    edge_readers[(node, downstreams[0])] = ch.reader
+                    edge_readers[
+                        (node_key_in(graph, node), node_key_in(graph, downstreams[0]))
+                    ] = ch.reader
                 else:
                     bch = BroadcastChannel(buffer_size=buf)
                     node_output_channels[node] = bch
                     for ds in downstreams:
-                        edge_readers[(node, ds)] = bch.add_reader()
+                        edge_readers[
+                            (node_key_in(graph, node), node_key_in(graph, ds))
+                        ] = bch.add_reader()
 
             # Terminal nodes need sink channels
             terminal_channels: list[Channel] = []
@@ -257,7 +263,9 @@ class AsyncPipelineOrchestrator:
                     terminal_channels.append(ch)
 
             # Result collection
-            collectors: dict[Any, list[tuple[TagProtocol, DataProtocol]]] = {}
+            collectors: NodeMap[Any, list[tuple[TagProtocol, DataProtocol]]] = NodeMap(
+                graph
+            )
             if materialize_results:
                 for node in topo_order:
                     collectors[node] = []
@@ -276,7 +284,16 @@ class AsyncPipelineOrchestrator:
                         # own inputs are read and discarded, so no producer blocks on
                         # a channel nobody reads.
                         for upstream in in_edges.get(node, []):
-                            tg.create_task(_drain(edge_readers[(upstream, node)]))
+                            tg.create_task(
+                                _drain(
+                                    edge_readers[
+                                        (
+                                            node_key_in(graph, upstream),
+                                            node_key_in(graph, node),
+                                        )
+                                    ]
+                                )
+                            )
                         _start_node(
                             tg,
                             failed_nodes,
@@ -297,7 +314,12 @@ class AsyncPipelineOrchestrator:
                             raise ValueError(
                                 f"FunctionNode expects exactly 1 upstream, got {len(predecessors)}"
                             )
-                        input_reader = edge_readers[(predecessors[0], node)]
+                        input_reader = edge_readers[
+                            (
+                                node_key_in(graph, predecessors[0]),
+                                node_key_in(graph, node),
+                            )
+                        ]
                         _start_node(
                             tg,
                             failed_nodes,
@@ -322,7 +344,10 @@ class AsyncPipelineOrchestrator:
                             key=lambda p: upstream_order.get(id(p), 0),
                         )
                         input_readers = [
-                            edge_readers[(upstream, node)] for upstream in sorted_preds
+                            edge_readers[
+                                (node_key_in(graph, upstream), node_key_in(graph, node))
+                            ]
+                            for upstream in sorted_preds
                         ]
                         _start_node(
                             tg,
@@ -341,7 +366,12 @@ class AsyncPipelineOrchestrator:
                             raise ValueError(
                                 "SideEffectNode expects exactly 1 upstream, got 0"
                             )
-                        input_reader = edge_readers[(predecessors[0], node)]
+                        input_reader = edge_readers[
+                            (
+                                node_key_in(graph, predecessors[0]),
+                                node_key_in(graph, node),
+                            )
+                        ]
                         # In a load-only run the node passes its rows on and delivers
                         # nothing.
                         _start_node(
@@ -367,7 +397,7 @@ class AsyncPipelineOrchestrator:
 
             return OrchestratorResult(
                 node_outputs=(
-                    StreamsOnRead(collectors, rows_on_read)
+                    StreamsOnRead(collectors, rows_on_read, graph=graph)
                     if materialize_results
                     else {}
                 )

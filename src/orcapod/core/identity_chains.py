@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from itertools import groupby
 from threading import RLock
-from typing import TYPE_CHECKING, ClassVar, final
+from typing import TYPE_CHECKING, ClassVar, Protocol, final
 from weakref import WeakValueDictionary
 
 from orcapod.errors import UnboundSourceError
@@ -31,6 +31,30 @@ NAME_CHAIN_HASH_LABEL = "name_chain_v1"
 CONTENT_HASH_LABEL = "content_hash_v1"
 NODE_HASH_LABEL = "node_hash_v1"
 
+
+class UndefinedIdentityError(ValueError):
+    """A legacy pipeline element cannot supply its three-chain identity."""
+
+
+class _GraphIdentity(Protocol):
+    def node_hash(self) -> ContentHash: ...
+    def content_hash(self) -> ContentHash: ...
+
+
+def graph_key(element: _GraphIdentity | None, *, legacy_key: str | None = None) -> str:
+    """Use the node hash or retain a separately namespaced legacy graph key."""
+    if element is not None:
+        try:
+            return element.node_hash().to_string()
+        except UndefinedIdentityError:
+            if legacy_key is None:
+                legacy_key = element.content_hash().to_string()
+    if legacy_key is None:
+        raise ValueError("A graph entry without a node must have a saved key.")
+    # The node hash method is always node_hash_v1, a disjoint namespace.
+    return f"legacy:{legacy_key}"
+
+
 _reading_chains: ContextVar[bool] = ContextVar("reading_identity_chains", default=False)
 
 
@@ -47,7 +71,7 @@ def _identity_read() -> Iterator[None]:
 def refuse_identity_io(reason: str = "this source requires a schema") -> None:
     """Report why an identity read would need rows or a source callback."""
     if reading_identity_chains():
-        raise ValueError(f"Pipeline identity is undefined: {reason}.")
+        raise UndefinedIdentityError(f"Pipeline identity is undefined: {reason}.")
 
 
 def reading_identity_chains() -> bool:
@@ -61,7 +85,7 @@ def require_builtin_operator_identity(operator: object) -> None:
         from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
 
         if type(operator) not in BUILTIN_OPERATOR_TYPES:
-            raise ValueError(
+            raise UndefinedIdentityError(
                 "Pipeline identity is undefined for a custom operator in this step."
             )
 
@@ -300,7 +324,9 @@ def _pool_group(
 def _require_complete_symmetry(chains: IdentityChains) -> None:
     """Refuse to combine chains if a commutative ancestor lost input order."""
     if chains.collapsed_input_symmetry:
-        raise ValueError("A commutative group dropped content-equal inputs (ITL-1590).")
+        raise UndefinedIdentityError(
+            "A commutative group dropped content-equal inputs (ITL-1590)."
+        )
 
 
 class IdentityChainsMixin(ABC):

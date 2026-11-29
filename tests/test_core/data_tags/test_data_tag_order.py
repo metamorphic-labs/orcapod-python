@@ -157,7 +157,7 @@ def test_a_job_node_rows_follow_its_keys(
     job = PipelineJob(name=JOB, database=store)
     with job:
         _ = make_op()(_source(), label=label)
-    node = job.nodes[label]
+    node = job.nodes_by_label[label]
     node.attach_databases(pipeline_database=store.at(JOB), cache_mode=mode)
     job.run(orchestrator=orchestrator())
     keys = node.keys()[1]
@@ -181,6 +181,6 @@ def test_a_fall_through_function_node_rows_follow_its_keys(
     with job:
         _ = half.pod(_source(), label="half")
     job.run(orchestrator=orchestrator())
-    node = job.nodes["half"]
+    node = job.nodes_by_label["half"]
     assert node.keys() == (("x",), ("x", "half"))
     _assert_order_is_row_order(node, ("x", "half"))

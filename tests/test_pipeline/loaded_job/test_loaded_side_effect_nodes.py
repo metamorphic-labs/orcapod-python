@@ -118,9 +118,13 @@ def test_a_loaded_job_lists_its_side_effect_nodes(
     """The node in the middle and the node at the end are both restored."""
     job, _, path = saved
     loaded = PipelineJob.load(path)
-    assert set(loaded.nodes) == set(job.nodes) == {"s", "delivered", "down", "tail"}
+    assert (
+        set(loaded.nodes_by_label)
+        == set(job.nodes_by_label)
+        == {"s", "delivered", "down", "tail"}
+    )
     for label in SIDE_EFFECT_NODES:
-        assert loaded.nodes[label].label == label
+        assert loaded.nodes_by_label[label].label == label
 
 
 def test_a_restored_side_effect_node_has_its_saved_identity_and_position(
@@ -130,16 +134,16 @@ def test_a_restored_side_effect_node_has_its_saved_identity_and_position(
     job, _, path = saved
     loaded = PipelineJob.load(path)
     for label in SIDE_EFFECT_NODES:
-        node = loaded.nodes[label]
+        node = loaded.nodes_by_label[label]
         # The saved job's (bound) hash, as a loaded function node has; not the
         # blueprint's hash in the node's descriptor.
-        assert node.content_hash() == job.nodes[label].content_hash()
+        assert node.content_hash() == job.nodes_by_label[label].content_hash()
         # The pipeline hash names the invocation log: the run's, unchanged.
-        assert node.pipeline_hash() == job.nodes[label].pipeline_hash()
-        assert node.output_schema() == job.nodes[label].output_schema()
-        assert node.keys() == job.nodes[label].keys()
-    assert loaded.nodes["delivered"].upstreams == (loaded.nodes["s"],)
-    assert loaded.nodes["tail"].upstreams == (loaded.nodes["down"],)
+        assert node.pipeline_hash() == job.nodes_by_label[label].pipeline_hash()
+        assert node.output_schema() == job.nodes_by_label[label].output_schema()
+        assert node.keys() == job.nodes_by_label[label].keys()
+    assert loaded.nodes_by_label["delivered"].upstreams == (loaded.nodes_by_label["s"],)
+    assert loaded.nodes_by_label["tail"].upstreams == (loaded.nodes_by_label["down"],)
 
 
 def test_the_node_below_keeps_its_identity_and_its_upstream(
@@ -148,10 +152,10 @@ def test_the_node_below_keeps_its_identity_and_its_upstream(
     """``down`` hangs below the restored ``delivered`` with the run's hashes."""
     job, _, path = saved
     loaded = PipelineJob.load(path)
-    down = loaded.nodes["down"]
-    assert down.upstreams == (loaded.nodes["delivered"],)
-    assert down.content_hash() == job.nodes["down"].content_hash()
-    assert down.pipeline_hash() == job.nodes["down"].pipeline_hash()
+    down = loaded.nodes_by_label["down"]
+    assert down.upstreams == (loaded.nodes_by_label["delivered"],)
+    assert down.content_hash() == job.nodes_by_label["down"].content_hash()
+    assert down.pipeline_hash() == job.nodes_by_label["down"].pipeline_hash()
 
 
 def test_no_read_or_run_of_a_loaded_job_delivers(
@@ -162,7 +166,7 @@ def test_no_read_or_run_of_a_loaded_job_delivers(
     delivered_before = list(sent)
     loaded = PipelineJob.load(path)
     for label in SIDE_EFFECT_NODES:
-        node = loaded.nodes[label]
+        node = loaded.nodes_by_label[label]
         for name, read in _reads(node).items():
             _ = read()
             assert sent == delivered_before, f"{label}.{name} delivered"
@@ -192,7 +196,12 @@ def test_saving_a_loaded_job_keeps_its_side_effect_nodes(
             assert second["nodes"][key] == descriptor
     assert set(second["nodes"]) == set(first["nodes"])
     assert sorted(map(tuple, second["edges"])) == sorted(map(tuple, first["edges"]))
-    assert set(PipelineJob.load(again).nodes) == {"s", "delivered", "down", "tail"}
+    assert set(PipelineJob.load(again).nodes_by_label) == {
+        "s",
+        "delivered",
+        "down",
+        "tail",
+    }
 
 
 def test_pipeline_load_restores_side_effect_nodes(
@@ -206,9 +215,9 @@ def test_pipeline_load_restores_side_effect_nodes(
     saved_nodes = json.loads(blueprint.read_text())["nodes"]
     by_label = {descriptor["label"]: descriptor for descriptor in saved_nodes.values()}
     loaded = Pipeline.load(blueprint)
-    assert set(loaded.nodes) == {"s", "delivered", "down", "tail"}
+    assert set(loaded.nodes_by_label) == {"s", "delivered", "down", "tail"}
     for label in SIDE_EFFECT_NODES:
-        node = loaded.nodes[label]
+        node = loaded.nodes_by_label[label]
         assert node.content_hash().to_string() == by_label[label]["content_hash"]
         assert node.pipeline_hash().to_string() == by_label[label]["pipeline_hash"]
         with pytest.raises(RuntimeError, match="cannot deliver"):
@@ -231,27 +240,27 @@ def test_a_load_only_run_passes_rows_through_and_delivers_nothing(
     loaded.bind(sources={"s": _source()})
     # The same job built from code, run load-only, is what the loaded job must match.
     for label in SIDE_EFFECT_NODES:
-        job.nodes[label].clear_cache()
+        job.nodes_by_label[label].clear_cache()
     for each in (job, loaded):
         if orchestrator == "sync":
             _ = each.run(load_only=True)
         else:
             _ = each.run(orchestrator=AsyncPipelineOrchestrator(), load_only=True)
     assert sent == delivered_before
-    assert sorted(loaded.nodes["down"].as_table()["y"].to_pylist()) == [
+    assert sorted(loaded.nodes_by_label["down"].as_table()["y"].to_pylist()) == [
         100 + i for i in range(ROWS)
     ]
     for label in SIDE_EFFECT_NODES:
-        node = loaded.nodes[label]
-        assert node.as_table().equals(job.nodes[label].as_table())
-        assert node.head(100).status is job.nodes[label].head(100).status
+        node = loaded.nodes_by_label[label]
+        assert node.as_table().equals(job.nodes_by_label[label].as_table())
+        assert node.head(100).status is job.nodes_by_label[label].head(100).status
         assert node.head(100).status is ViewStatus.LOADED_ONLY
     # A run that is not load-only still raises, and still delivers nothing.
     with pytest.raises(RuntimeError):
         _ = loaded.run()
     for label in SIDE_EFFECT_NODES:
         with pytest.raises(RuntimeError, match="cannot deliver"):
-            _ = loaded.nodes[label].run()
+            _ = loaded.nodes_by_label[label].run()
     assert sent == delivered_before
 
 
@@ -263,11 +272,11 @@ def test_a_load_only_node_run_of_a_loaded_side_effect_node(
     delivered_before = list(sent)
     loaded = PipelineJob.load(path)
     loaded.bind(sources={"s": _source()})
-    view = loaded.nodes["tail"].run(load_only=True)
+    view = loaded.nodes_by_label["tail"].run(load_only=True)
     assert view.status is ViewStatus.LOADED_ONLY
     assert view.as_table().num_rows == ROWS
-    assert loaded.nodes["delivered"].as_table().num_rows == ROWS
-    assert loaded.nodes["down"].as_table().num_rows == ROWS
+    assert loaded.nodes_by_label["delivered"].as_table().num_rows == ROWS
+    assert loaded.nodes_by_label["down"].as_table().num_rows == ROWS
     assert sent == delivered_before
 
 
@@ -276,16 +285,24 @@ def test_a_loaded_side_effect_node_keeps_the_content_hash_of_the_job_it_was_save
 ) -> None:
     """Before bind, after bind and a load-only run, and after saving and loading again."""
     job, _, path = saved
-    live = {label: job.nodes[label].content_hash() for label in SIDE_EFFECT_NODES}
+    live = {
+        label: job.nodes_by_label[label].content_hash() for label in SIDE_EFFECT_NODES
+    }
     loaded = PipelineJob.load(path)
-    assert {label: loaded.nodes[label].content_hash() for label in live} == live
+    assert {
+        label: loaded.nodes_by_label[label].content_hash() for label in live
+    } == live
     loaded.bind(sources={"s": _source()})
     _ = loaded.run(load_only=True)
-    assert {label: loaded.nodes[label].content_hash() for label in live} == live
+    assert {
+        label: loaded.nodes_by_label[label].content_hash() for label in live
+    } == live
     again = tmp_path / "again.json"
     loaded.save(again)
     reloaded = PipelineJob.load(again)
-    assert {label: reloaded.nodes[label].content_hash() for label in live} == live
+    assert {
+        label: reloaded.nodes_by_label[label].content_hash() for label in live
+    } == live
 
 
 @pytest.mark.parametrize("defect", ["missing", "null", "number"])
@@ -331,7 +348,7 @@ def test_a_load_only_run_of_a_loaded_job_records_the_live_jobs_pipeline_uri(
     loaded = PipelineJob.load(path)
     loaded.bind(sources={"s": _source()})
     for label in SIDE_EFFECT_NODES:
-        job.nodes[label].clear_cache()
+        job.nodes_by_label[label].clear_cache()
     live_uris, loaded_uris = _RunUris(), _RunUris()
     _ = job.run(load_only=True, observer=live_uris)
     _ = loaded.run(load_only=True, observer=loaded_uris)
@@ -359,7 +376,7 @@ def test_a_side_effect_node_below_a_node_not_restored_is_skipped_with_a_warning(
 
     with caplog.at_level(logging.WARNING):
         loaded = PipelineJob.load(unknown)
-    assert set(loaded.nodes) == {"s", "delivered"}
+    assert set(loaded.nodes_by_label) == {"s", "delivered"}
     assert any("'tail'" in record.getMessage() for record in caplog.records)
 
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from orcapod.pipeline.dag import NodeMap
+
 if TYPE_CHECKING:
+    from orcapod.pipeline.dag import GraphProtocol
     from orcapod.protocols.core_protocols import StreamProtocol
 
 
@@ -29,6 +32,7 @@ class StreamsOnRead(Mapping[Any, "StreamProtocol"]):
         build: Callable[[Any, Any], "StreamProtocol"],
         *,
         keep: bool = True,
+        graph: GraphProtocol[Any] | None = None,
     ) -> None:
         """Hold each node's rows and how a stream is built from them.
 
@@ -37,10 +41,12 @@ class StreamsOnRead(Mapping[Any, "StreamProtocol"]):
             build: Builds a node's stream from its rows, given ``(rows, node)``.
             keep: Keep a stream once built, so a second read returns it again.
         """
-        self._rows = dict(rows)
+        self._rows = rows
         self._build = build
         self._keep = keep
-        self._built: dict[Any, StreamProtocol] = {}
+        self._built: MutableMapping[Any, StreamProtocol] = (
+            NodeMap(graph) if graph is not None else {}
+        )
 
     def __getitem__(self, node: Any) -> "StreamProtocol":
         if node in self._built:

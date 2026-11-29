@@ -82,14 +82,14 @@ def stored_rows(
     job: PipelineJob, *, independent_run: bool = False
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Sort comparable rows by tag, keeping entry metadata for same-store rereads."""
-    records = job.nodes["doubled"].get_all_records(all_info=True)
+    records = job.nodes_by_label["doubled"].get_all_records(all_info=True)
     assert records is not None
     if independent_run:
         records = records.drop_columns(ENTRY_RECORDING_COLUMNS)
     records = records.drop_columns(
         [c for c in PER_RUN_COLUMNS if c in records.column_names]
     )
-    table = job.nodes["doubled"].as_table(all_info=True)
+    table = job.nodes_by_label["doubled"].as_table(all_info=True)
     table = table.drop_columns([c for c in PER_RUN_COLUMNS if c in table.column_names])
 
     def by_tag(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -113,7 +113,9 @@ def test_run_inside_running_loop_stores_what_a_script_run_stores(
     assert stored_rows(notebook_job, independent_run=True) == stored_rows(
         script_job, independent_run=True
     )
-    ys = sorted(notebook_job.nodes["doubled"].as_table().column("y").to_pylist())
+    ys = sorted(
+        notebook_job.nodes_by_label["doubled"].as_table().column("y").to_pylist()
+    )
     assert ys == [0, 2, 4, 6, 8]
 
 

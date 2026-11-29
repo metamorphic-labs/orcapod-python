@@ -326,7 +326,7 @@ def test_sync_and_async_runs_see_the_declared_values(
         with job:
             tag_name.pod(source.select_data_columns(["name"]), label="tag")
         job.run(orchestrator=orchestrator())
-        rows = job.nodes["tag"].as_table().to_pylist()
+        rows = job.nodes_by_label["tag"].as_table().to_pylist()
         results.append(sorted(rows, key=lambda r: r["row"]))
     assert results[0] == results[1]
     assert [r["tagged"] for r in results[0]] == ["<007>", None, "<>"]

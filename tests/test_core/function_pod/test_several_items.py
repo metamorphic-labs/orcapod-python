@@ -116,7 +116,7 @@ def test_a_job_over_the_inputs_in_another_order_finds_every_result_stored(
         with job:
             combine.pod(*(inputs[i] for i in permutation), label="combine")
         summary = job.run(orchestrator=orchestrator())
-        node = job.nodes["combine"]
+        node = job.nodes_by_label["combine"]
         stored[permutation] = (
             rows_fingerprint(list(node.iter_data()), source_info=False),
             node.pipeline_hash(),
@@ -124,8 +124,8 @@ def test_a_job_over_the_inputs_in_another_order_finds_every_result_stored(
             presentation(node),
         )
         if permutation != (0, 1, 2):
-            assert summary.nodes["combine"].computed == 0, permutation
-            assert summary.nodes["combine"].reused == 6, permutation
+            assert summary.nodes_by_label["combine"].computed == 0, permutation
+            assert summary.nodes_by_label["combine"].reused == 6, permutation
     first = stored[(0, 1, 2)]
     assert all(result == first for result in stored.values())
 
@@ -168,7 +168,7 @@ def test_a_function_over_several_data_tags_gives_the_same_rows_on_both_orchestra
                 make_source(MAIN, Arrangement(order, layout, role)), label="labels"
             )
         job.run(orchestrator=orchestrator())
-        node = job.nodes["labels"]
+        node = job.nodes_by_label["labels"]
         tables.append(
             (
                 presentation(node),

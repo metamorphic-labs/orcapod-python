@@ -429,8 +429,8 @@ def test_two_async_job_readers_use_the_restricted_sources_endpoint(
             SelectColumns(["k", "x"])(restricted, label="right")
         start = len(fake_spiral_sdk.scan_log)
         job.run(orchestrator=AsyncPipelineOrchestrator())
-        assert job.nodes["left"].as_table()["x"].to_pylist() == [14]
-        assert job.nodes["right"].as_table()["x"].to_pylist() == [14]
+        assert job.nodes_by_label["left"].as_table()["x"].to_pylist() == [14]
+        assert job.nodes_by_label["right"].as_table()["x"].to_pylist() == [14]
         # The async job fans one scan out to both readers of this source.
         assert len(fake_spiral_sdk.scan_log) - start == 1
 
@@ -448,7 +448,7 @@ def test_job_reuses_client_but_refreshes_table_each_run(
 
     calls.clear()
     job.run(orchestrator=runner)
-    assert job.nodes["read"].as_table().num_rows == 3
+    assert job.nodes_by_label["read"].as_table().num_rows == 3
     assert calls == {
         "lookup": 2,
         "open_schemas": 2,

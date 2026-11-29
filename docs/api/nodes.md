@@ -17,7 +17,7 @@ graph of a `Pipeline` blueprint; the job node classes below add database-backed 
 
 ## Job nodes
 
-The database-backed nodes a `PipelineJob` builds; these are what `job.nodes[label]` returns.
+The database-backed nodes a `PipelineJob` builds; these are what `job.nodes_by_label[label]` returns.
 
 ::: orcapod.core.nodes.FunctionJobNode
 

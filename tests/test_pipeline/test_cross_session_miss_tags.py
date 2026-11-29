@@ -135,7 +135,7 @@ def _job(
     if config == BOTH_EPHEMERAL:
         job.apply_node_config(NodeConfig(is_result_ephemeral=True))
     else:
-        job.nodes["one"].node_config = NodeConfig(is_result_ephemeral=True)  # pyright: ignore[reportAttributeAccessIssue]
+        job.nodes_by_label["one"].node_config = NodeConfig(is_result_ephemeral=True)  # pyright: ignore[reportAttributeAccessIssue]
     return job
 
 
@@ -183,7 +183,7 @@ def _fields(tag: TagProtocol) -> list[tuple[Any, ...]]:
 def _presented(job: PipelineJob, label: str) -> dict[str, tuple[Any, ...]]:
     return {
         _record_id(tag): (*_tag_facts(tag)[1:], repr(sorted(data.as_dict().items())))
-        for tag, data in job.nodes[label].iter_data()
+        for tag, data in job.nodes_by_label[label].iter_data()
     }
 
 
@@ -235,13 +235,17 @@ def test_a_cross_session_miss_keeps_its_stored_tag(
     first = _job(database, InMemoryArrowDatabase(), tags, role, config, layout)
     summary = first.run(orchestrator=run())
     assert {
-        label: (summary.nodes[label].computed, summary.nodes[label].reused)
+        label: (
+            summary.nodes_by_label[label].computed,
+            summary.nodes_by_label[label].reused,
+        )
         for label in ("one", "two")
     } == {"one": (2, 0), "two": (2, 0)}
     presented = {label: _presented(first, label) for label in ("one", "two")}
     first_fields = {
         label: {
-            _record_id(tag): _fields(tag) for tag, _ in first.nodes[label].iter_data()
+            _record_id(tag): _fields(tag)
+            for tag, _ in first.nodes_by_label[label].iter_data()
         }
         for label in ("one", "two")
     }
@@ -267,7 +271,7 @@ def test_a_cross_session_miss_keeps_its_stored_tag(
         # The public cache facade returns a miss row as (tag, EmptyData), without
         # computing it.
         entries = sorted(set(before[function]))
-        cached = second.nodes[label].get_cached_results(entries)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        cached = second.nodes_by_label[label].get_cached_results(entries)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         pairs = cast(dict[bytes, tuple[TagProtocol, Any]], cached)
         # ``one`` reads the source: one instance per row. In the mixed scenario
         # ``two`` holds two instances of row 0 (ITL-1471): session 1's, whose
@@ -304,7 +308,10 @@ def test_a_cross_session_miss_keeps_its_stored_tag(
     summary = second.run(orchestrator=run())
     recomputed = 2 if scenario == ALL_MISSING else 1
     assert {
-        label: (summary.nodes[label].computed, summary.nodes[label].reused)
+        label: (
+            summary.nodes_by_label[label].computed,
+            summary.nodes_by_label[label].reused,
+        )
         for label in ("one", "two")
     } == {
         "one": (recomputed, 2 - recomputed),

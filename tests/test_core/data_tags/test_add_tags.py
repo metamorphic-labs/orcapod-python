@@ -95,7 +95,7 @@ def test_a_job_keeps_the_data_tags(
     job = PipelineJob(name="add", database=store)
     with job:
         _ = _spikes().add_tags(cohort="A", label="added")
-    node = job.nodes["added"]
+    node = job.nodes_by_label["added"]
     node.attach_databases(pipeline_database=store.at("add"), cache_mode=mode)
     job.run(orchestrator=orchestrator())
     assert node.keys() == (("unit", "time", "cohort"), ("unit", "time", "amp"))

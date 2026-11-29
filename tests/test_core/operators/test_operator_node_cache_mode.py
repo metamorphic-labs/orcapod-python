@@ -74,7 +74,7 @@ def test_a_job_node_without_a_database_answers_off() -> None:
 def test_a_plain_operator_node_answers_off() -> None:
     job = _job(InMemoryArrowDatabase())
     for label in ("joined", "rename"):
-        plain = job.nodes[label].as_node()
+        plain = job.nodes_by_label[label].as_node()
         assert isinstance(plain, OperatorNode)
         assert plain.cache_mode is CacheMode.OFF
 
@@ -84,11 +84,11 @@ def test_attach_databases_sets_the_mode_of_every_node(mode: CacheMode) -> None:
     database = InMemoryArrowDatabase()
     job = _job(database)
     for label in ("rename", "joined"):  # not in graph order
-        assert job.nodes[label].cache_mode is CacheMode.OFF
-        job.nodes[label].attach_databases(
+        assert job.nodes_by_label[label].cache_mode is CacheMode.OFF
+        job.nodes_by_label[label].attach_databases(
             pipeline_database=database.at("ops"), cache_mode=mode
         )
-    assert [job.nodes[label].cache_mode for label in ("joined", "rename")] == [
+    assert [job.nodes_by_label[label].cache_mode for label in ("joined", "rename")] == [
         mode,
         mode,
     ]
@@ -99,7 +99,7 @@ def test_attach_databases_sets_the_mode_of_every_node(mode: CacheMode) -> None:
 def test_a_later_attach_replaces_the_mode(first: CacheMode, second: CacheMode) -> None:
     database = InMemoryArrowDatabase()
     job = _job(database)
-    node = job.nodes["joined"]
+    node = job.nodes_by_label["joined"]
     node.attach_databases(pipeline_database=database.at("ops"), cache_mode=first)
     node.attach_databases(pipeline_database=database.at("ops"), cache_mode=second)
     assert node.cache_mode is second
@@ -156,7 +156,7 @@ def test_a_refused_attach_leaves_the_mode_unchanged(
             _data_tag_source("d", ("z", "w")),
             label="joined",
         )
-    node = job.nodes["joined"]
+    node = job.nodes_by_label["joined"]
     node.attach_databases(pipeline_database=database.at("tags"), cache_mode=before)
 
     with pytest.raises(InputValidationError, match="cannot store"):
@@ -171,7 +171,7 @@ def test_a_refused_attach_leaves_the_mode_unchanged(
 def test_a_loaded_job_node_answers_the_mode_the_load_attached(tmp_path: Path) -> None:
     database = InMemoryArrowDatabase()
     job = _job(database)
-    job.nodes["rename"].attach_databases(
+    job.nodes_by_label["rename"].attach_databases(
         pipeline_database=database.at("ops"), cache_mode=CacheMode.LOG
     )
     job.run()
@@ -181,6 +181,6 @@ def test_a_loaded_job_node_answers_the_mode_the_load_attached(tmp_path: Path) ->
 
     # A saved job records no cache mode: the load attaches its databases with OFF.
     for label in ("joined", "rename"):
-        node = loaded.nodes[label]
+        node = loaded.nodes_by_label[label]
         assert isinstance(node, OperatorJobNode)
         assert node.cache_mode is CacheMode.OFF

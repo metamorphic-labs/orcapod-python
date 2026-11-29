@@ -131,7 +131,7 @@ def _node(job: PipelineJob, label: str, column: str, key: str = "k") -> dict[str
     """Map each row's ``key`` tag to ``column`` of the node labelled ``label``."""
     return {
         str(t.as_dict()[key]): d.as_dict()[column]
-        for t, d in job.nodes[label].iter_data()
+        for t, d in job.nodes_by_label[label].iter_data()
     }
 
 

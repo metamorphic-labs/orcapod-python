@@ -413,7 +413,7 @@ _RUN_SCRIPT = textwrap.dedent(
         double.pod(slot, label="double")
     database = DeltaTableDatabase(store)
     job = PipelineJob.from_pipeline(pipeline, database=database.at("job"))
-    job.nodes["rename"].attach_databases(
+    job.nodes_by_label["rename"].attach_databases(
         pipeline_database=database.at("operators"),
         cache_mode=CacheMode.LOG,
     )
@@ -424,7 +424,7 @@ _RUN_SCRIPT = textwrap.dedent(
         bound = source()
     job.bind(sources={"slot": bound})
     job.run()
-    summary = job.last_run.nodes["double"]
+    summary = job.last_run.nodes_by_label["double"]
     print(json.dumps({"computed": summary.computed, "from_store": summary.reused}))
     """
 )

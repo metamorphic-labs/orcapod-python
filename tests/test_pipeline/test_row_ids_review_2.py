@@ -256,7 +256,7 @@ def test_two_jobs_binding_one_slot_each_keep_their_stored_rows(
         jobs[session] = job
     assert calls["add"] == 4
     for session, job in jobs.items():
-        node: Any = job.nodes["f"]
+        node: Any = job.nodes_by_label["f"]
         assert sorted(_values(node.as_table(), "y")) == sums[session], session
         stored = node.get_all_records()
         assert stored is not None
@@ -313,7 +313,7 @@ def test_a_trace_over_the_source_finds_the_record_of_the_rows_own_instance(
         _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
         jobs.append(job)
     assert calls["add"] == 3
-    first: Any = jobs[0].nodes["f"]
+    first: Any = jobs[0].nodes_by_label["f"]
     stored = first.get_all_records()
     assert stored is not None and stored.num_rows == 6
 
@@ -339,7 +339,7 @@ def test_a_trace_over_the_source_finds_the_record_of_the_rows_own_instance(
 
     records: list[set[str]] = []
     for index, job in enumerate(jobs):
-        node: Any = job.nodes["f"]
+        node: Any = job.nodes_by_label["f"]
         trace = node.trace({}, "y")
         assert trace.matched == 3 and len(trace.roots) == 3, index
         found = set()
@@ -359,7 +359,7 @@ def test_a_trace_over_the_source_finds_the_record_of_the_rows_own_instance(
         assert len(held) == 3
         assert {instance_of_record[record] for record in found} == held
     assert records[0].isdisjoint(records[1])
-    (root,) = jobs[0].nodes["f"].trace({"k": 2, "j": 4}, "y").roots  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "f" is a function node
+    (root,) = jobs[0].nodes_by_label["f"].trace({"k": 2, "j": 4}, "y").roots  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "f" is a function node
     assert root.value == 12
 
 

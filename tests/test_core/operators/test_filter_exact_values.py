@@ -371,7 +371,7 @@ def _job_differences(
     with job:
         _ = _filters(given)[which](source, label="kept")
     _ = job.run(orchestrator=orchestrator() if orchestrator else None)
-    node = job.nodes["kept"]
+    node = job.nodes_by_label["kept"]
     out = node.as_table(columns=EVERYTHING)
     expected = source.as_table(columns=EVERYTHING)
     # A job node lays its columns out in row order (tags, system tags, data, source

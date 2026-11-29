@@ -394,11 +394,14 @@ class TestPipelineStores:
             frame_height.pod(frames, label="height")
         job.run(orchestrator=_ORCHESTRATORS[orchestrator_name]())
 
-        got = {tag["k"]: data["df"] for tag, data in job.nodes["make"].iter_data()}
+        got = {
+            tag["k"]: data["df"] for tag, data in job.nodes_by_label["make"].iter_data()
+        }
         _assert_exact(got["a"], _frame(1))
         _assert_exact(got["b"], _frame(3))
         heights = {
-            tag["k"]: data["height"] for tag, data in job.nodes["height"].iter_data()
+            tag["k"]: data["height"]
+            for tag, data in job.nodes_by_label["height"].iter_data()
         }
         assert heights == {"a": 1, "b": 3}
 
@@ -418,13 +421,16 @@ class TestPipelineStores:
             leading_names.pod(frames, label="names")
         job.run(orchestrator=_ORCHESTRATORS[orchestrator_name]())
 
-        got = {tag["k"]: data["df"] for tag, data in job.nodes["make"].iter_data()}
+        got = {
+            tag["k"]: data["df"] for tag, data in job.nodes_by_label["make"].iter_data()
+        }
         for k, (columns, fields) in _ORDERS.items():
             _assert_exact(
                 got[k], _ordered_frame(swap_columns=columns, swap_fields=fields)
             )
         names = {
-            tag["k"]: data["names"] for tag, data in job.nodes["names"].iter_data()
+            tag["k"]: data["names"]
+            for tag, data in job.nodes_by_label["names"].iter_data()
         }
         assert names == {
             "none": "a/u",
@@ -445,11 +451,14 @@ class TestPipelineStores:
             struct_is_null.pod(frames, label="is_null")
         job.run(orchestrator=_ORCHESTRATORS[orchestrator_name]())
 
-        got = {tag["k"]: data["df"] for tag, data in job.nodes["make"].iter_data()}
+        got = {
+            tag["k"]: data["df"] for tag, data in job.nodes_by_label["make"].iter_data()
+        }
         for k, whole in (("null_struct", True), ("struct_of_nulls", False)):
             _assert_exact(got[k], _null_struct_frame(whole_struct_null=whole))
         is_null = {
-            tag["k"]: data["is_null"] for tag, data in job.nodes["is_null"].iter_data()
+            tag["k"]: data["is_null"]
+            for tag, data in job.nodes_by_label["is_null"].iter_data()
         }
         assert is_null == {"null_struct": True, "struct_of_nulls": False}
 
@@ -467,7 +476,7 @@ class TestPipelineStores:
         loaded = PipelineJob.load(
             str(saved), database=DeltaTableDatabase(database_path)
         )
-        node = loaded.nodes["make"]
+        node = loaded.nodes_by_label["make"]
         _, data_schema = node.output_schema()
         assert data_schema["df"] is pl.DataFrame
         # A loaded job's nodes are empty until it runs (ITL-1095); its stored results
@@ -486,7 +495,7 @@ class TestPipelineStores:
         _assert_exact(stored["a"], _frame(1))
         heights = {
             tag["k"]: data["height"]
-            for tag, data in loaded.nodes["height"].as_source().iter_data()
+            for tag, data in loaded.nodes_by_label["height"].as_source().iter_data()
         }
         assert heights == {"a": 1, "b": 3}
 
@@ -506,7 +515,9 @@ class TestPipelineStores:
             make_frame.pod(_int_source(), label="make")
         job.run()
 
-        got = {tag["k"]: data["df"] for tag, data in job.nodes["make"].iter_data()}
+        got = {
+            tag["k"]: data["df"] for tag, data in job.nodes_by_label["make"].iter_data()
+        }
         _assert_exact(got["a"], _frame(1))
         _assert_exact(got["b"], _frame(3))
 
@@ -548,11 +559,11 @@ _CROSS_PROCESS_SCRIPT = textwrap.dedent(
         frames = make_frame.pod(source, label="make")
         frame_height.pod(frames, label="height")
     job.run()
-    frames = {t["k"]: d["df"] for t, d in job.nodes["make"].iter_data()}
+    frames = {t["k"]: d["df"] for t, d in job.nodes_by_label["make"].iter_data()}
     print(json.dumps({
         "frames": {k: f.write_json() for k, f in frames.items()},
         "schemas": {k: str(f.schema) for k, f in frames.items()},
-        "heights": {t["k"]: d["height"] for t, d in job.nodes["height"].iter_data()},
+        "heights": {t["k"]: d["height"] for t, d in job.nodes_by_label["height"].iter_data()},
     }))
     """
 )
@@ -610,12 +621,18 @@ class TestSeriesValues:
             series_sum.pod(columns, label="sum")
         job.run()
 
-        got = {tag["k"]: data["column"] for tag, data in job.nodes["first"].iter_data()}
+        got = {
+            tag["k"]: data["column"]
+            for tag, data in job.nodes_by_label["first"].iter_data()
+        }
         for key, n in (("a", 1), ("b", 3)):
             series = got[key]
             assert isinstance(series, pl.Series)
             assert series.name == "i"
             assert series.dtype == pl.Int8
             assert series.to_list() == list(range(n))
-        totals = {tag["k"]: data["total"] for tag, data in job.nodes["sum"].iter_data()}
+        totals = {
+            tag["k"]: data["total"]
+            for tag, data in job.nodes_by_label["sum"].iter_data()
+        }
         assert totals == {"a": 0, "b": 3}

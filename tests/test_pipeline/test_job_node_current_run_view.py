@@ -63,7 +63,7 @@ def _build(
         grouped = rowwise.group_by("g", label="grouped")
         total.pod(grouped, label="summed")
     if cache_mode is not None:
-        job.nodes["grouped"].attach_databases(
+        job.nodes_by_label["grouped"].attach_databases(
             pipeline_database=db.at("j"), cache_mode=cache_mode
         )
     return job
@@ -112,11 +112,11 @@ class TestFreshJobOverAPopulatedStore:
         db = _populated_store(orchestrator)
         job = _build(ROWS[:3], db)
         expected_columns = {
-            label: _build(ROWS[:3], db).nodes[label].as_table().column_names
+            label: _build(ROWS[:3], db).nodes_by_label[label].as_table().column_names
             for label in JOB_NODES
         }
         for label in JOB_NODES:
-            node = job.nodes[label]
+            node = job.nodes_by_label[label]
             _assert_empty(node, expected_columns[label])
             _assert_points_to_run_and_stored_view(node)
         assert CALLS == []
@@ -125,14 +125,14 @@ class TestFreshJobOverAPopulatedStore:
         db = _populated_store()
         job = _build(ROWS[:3], db)
         # Both earlier runs' rows: 6 rowwise results, 2 + 2 group totals.
-        assert job.nodes["rowwise"].as_source().as_table().num_rows == 6
-        assert job.nodes["summed"].as_source().as_table().num_rows == 4
-        assert job.nodes["rowwise"].as_table().num_rows == 0
+        assert job.nodes_by_label["rowwise"].as_source().as_table().num_rows == 6
+        assert job.nodes_by_label["summed"].as_source().as_table().num_rows == 4
+        assert job.nodes_by_label["rowwise"].as_table().num_rows == 0
 
     def test_every_node_of_a_fresh_job_is_stale(self) -> None:
         job = _build(ROWS[:3], _populated_store())
         for label in JOB_NODES:
-            assert job.nodes[label].is_stale, label
+            assert job.nodes_by_label[label].is_stale, label
 
     @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
     def test_a_run_fills_the_nodes_with_this_runs_rows(self, orchestrator: str) -> None:
@@ -140,13 +140,14 @@ class TestFreshJobOverAPopulatedStore:
         job = _build(ROWS[:3], db)
         job.run(orchestrator=ORCHESTRATORS[orchestrator]())
         assert CALLS == []  # every result was stored
-        assert job.nodes["rowwise"].as_table().num_rows == 3
+        assert job.nodes_by_label["rowwise"].as_table().num_rows == 3
         assert sorted(
-            (r["g"], r["total"]) for r in job.nodes["summed"].as_table().to_pylist()
+            (r["g"], r["total"])
+            for r in job.nodes_by_label["summed"].as_table().to_pylist()
         ) == [(0, 22), (1, 11)]
         for label in JOB_NODES:
-            assert not job.nodes[label].is_stale, label
-            assert job.nodes[label].head().status is ViewStatus.ROWS, label
+            assert not job.nodes_by_label[label].is_stale, label
+            assert job.nodes_by_label[label].head().status is ViewStatus.ROWS, label
 
 
 @pytest.mark.parametrize("mode", [CacheMode.OFF, CacheMode.LOG, CacheMode.REPLAY])
@@ -157,7 +158,7 @@ def test_an_operator_node_reads_empty_before_a_run_in_every_cache_mode(
     # LOG runs fill the operator cache, so REPLAY has stored rows to (not) show.
     db = _populated_store(cache_mode=CacheMode.LOG)
     job = _build(ROWS[:3], db, cache_mode=mode)
-    node = job.nodes["grouped"]
+    node = job.nodes_by_label["grouped"]
     _assert_empty(node, ["g", "y"])
     _assert_points_to_run_and_stored_view(node)
     assert node.is_stale
@@ -170,7 +171,7 @@ class TestAfterARun:
     def test_clear_cache_empties_the_node_and_makes_it_stale(self, label: str) -> None:
         job = _build(ROWS[:3], InMemoryArrowDatabase())
         job.run()
-        node = job.nodes[label]
+        node = job.nodes_by_label[label]
         columns = node.as_table().column_names
         node.clear_cache()
         assert node.is_stale
@@ -188,7 +189,7 @@ class TestAfterARun:
             }
         )
         for label in JOB_NODES:
-            node = job.nodes[label]
+            node = job.nodes_by_label[label]
             assert node.is_stale, label
             assert node.as_table().num_rows == 0, label
             assert node.head().status is ViewStatus.NOT_COMPUTED, label
@@ -202,9 +203,9 @@ def test_a_loaded_job_reads_empty_until_it_runs(tmp_path: Path) -> None:
     job.save(tmp_path / "job.json")
     loaded = PipelineJob.load(tmp_path / "job.json", database=db)
     for label in JOB_NODES:
-        node = loaded.nodes[label]
+        node = loaded.nodes_by_label[label]
         assert node.as_table().num_rows == 0, label
         assert list(node.iter_data()) == [], label
         assert node.head().status is ViewStatus.NOT_COMPUTED, label
         assert "not run" in node.head().header(), label
-    assert loaded.nodes["rowwise"].as_source().as_table().num_rows == 6
+    assert loaded.nodes_by_label["rowwise"].as_source().as_table().num_rows == 6

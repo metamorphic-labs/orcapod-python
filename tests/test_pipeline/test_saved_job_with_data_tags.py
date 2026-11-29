@@ -74,7 +74,7 @@ def _hashes(job: PipelineJob) -> dict[str, tuple[str, str, Any]]:
             node.pipeline_hash().to_string(),
             node.keys(),
         )
-        for label, node in job.nodes.items()
+        for label, node in job.nodes_by_label.items()
     }
 
 
@@ -97,18 +97,20 @@ def test_a_data_tag_job_saves_and_loads_with_its_hashes_and_bindings(
 ) -> None:
     job = _job(tmp_path)
     job.run(orchestrator=orchestrator())
-    assert job.nodes["double"].keys() == (("unit", "time"), ("unit", "y"))
-    rows = sorted(job.nodes["shift"].as_table().to_pylist(), key=lambda r: r["unit"])
+    assert job.nodes_by_label["double"].keys() == (("unit", "time"), ("unit", "y"))
+    rows = sorted(
+        job.nodes_by_label["shift"].as_table().to_pylist(), key=lambda r: r["unit"]
+    )
     job.save(tmp_path / "job.json")
 
     loaded = PipelineJob.load(tmp_path / "job.json")
     assert _hashes(loaded) == _hashes(job)
     # A loaded job reads its stored rows; the binding comes back with them.
     loaded.run(load_only=True, orchestrator=orchestrator())
-    table = loaded.nodes["shift"].as_table()
+    table = loaded.nodes_by_label["shift"].as_table()
     assert table.column_names.count("unit") == 1
     assert sorted(table.to_pylist(), key=lambda r: r["unit"]) == rows
-    records = loaded.nodes["double"].get_all_records()
+    records = loaded.nodes_by_label["double"].get_all_records()
     assert records is not None and sorted(records.column("y").to_pylist()) == [1.0, 3.0]
 
 
@@ -155,10 +157,10 @@ def test_a_pipeline_saves_and_loads_its_bindings(tmp_path: Path) -> None:
     job.compiled_pipeline.save(tmp_path / "pipeline.json")
     loaded = Pipeline.load(tmp_path / "pipeline.json")
     for label in ("spikes", "double", "shift"):
-        assert loaded.nodes[label].keys() == job.nodes[label].keys()
+        assert loaded.nodes_by_label[label].keys() == job.nodes_by_label[label].keys()
         assert (
-            loaded.nodes[label].pipeline_hash().to_string()
-            == job.nodes[label].pipeline_hash().to_string()
+            loaded.nodes_by_label[label].pipeline_hash().to_string()
+            == job.nodes_by_label[label].pipeline_hash().to_string()
         )
 
 
@@ -262,7 +264,7 @@ def test_the_table_is_checked_against_the_saved_job(tmp_path: Path) -> None:
     tampered.flush()
     loaded = PipelineJob.load(tmp_path / "job.json", database=tampered)
     with pytest.raises(InputValidationError, match="saved job declares \\['unit'\\]"):
-        loaded.nodes["double"].get_all_records()
+        loaded.nodes_by_label["double"].get_all_records()
 
 
 @pytest.mark.parametrize(

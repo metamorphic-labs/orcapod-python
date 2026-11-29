@@ -52,7 +52,7 @@ with job:
     )
 job.run()
 
-trace = job.nodes["per_animal"].trace({"animal": "a2"}, "mean_accuracy")
+trace = job.nodes_by_label["per_animal"].trace({"animal": "a2"}, "mean_accuracy")
 print(trace)
 # trace of mean_accuracy at node per_animal, for animal='a2': 1 row matches
 # per_animal (animal='a2'): mean_accuracy = 0.55
@@ -182,7 +182,7 @@ node before a run:
 fresh = PipelineJob(name="behaviour", database=InMemoryArrowDatabase())
 with fresh:
     fresh_scores = score.pod(trials, label="scores")
-print(fresh.nodes["scores"].trace({"animal": "a1", "trial": 1}, "accuracy"))
+print(fresh.nodes_by_label["scores"].trace({"animal": "a1", "trial": 1}, "accuracy"))
 # trace of accuracy at node scores, for animal='a1', trial=1: the node holds no rows to trace here
 # scores: accuracy = None
 #   not computed: run() the job first
@@ -216,7 +216,7 @@ It answers in two steps:
   says what the store holds.
 
 ```python
-answer = job.nodes["per_animal"].why_missing("trials", '{"animal":"a3","trial":1}')
+answer = job.nodes_by_label["per_animal"].why_missing("trials", '{"animal":"a3","trial":1}')
 print(answer)
 # why record {"animal":"a3","trial":1} of trials is missing at node per_animal
 # trials {"animal":"a3","trial":1} does not reach per_animal: source 'trials' holds no record '{"animal":"a3","trial":1}'
@@ -278,7 +278,7 @@ print(again.run())
 # Run of job 'behaviour': all rows succeeded.
 #   scores: 4 rows: 0 computed, 4 from store, 0 failed
 #   per_animal: 2 rows: 0 computed, 2 from store, 0 failed
-warm = again.nodes["per_animal"].trace({"animal": "a2"}, "mean_accuracy")
+warm = again.nodes_by_label["per_animal"].trace({"animal": "a2"}, "mean_accuracy")
 print([run.computed_here for _, run in warm.function_runs()])
 # [True, False, True]
 print(warm.highlight().marks == trace.highlight().marks)

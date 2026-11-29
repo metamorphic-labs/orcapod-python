@@ -113,7 +113,7 @@ def test_chain_agrees_across_plain_recorded_and_job_forms(
     recorded = next(
         inv for inv in blueprint._invocation_lut.values() if inv.label == "last"
     )
-    node = job.nodes["last"]
+    node = job.nodes_by_label["last"]
     assert plain.pipeline_hash() == recorded.pipeline_hash() == node.pipeline_hash()
     assert _hashes(plain) == _hashes(recorded) == _hashes(node)
     assert source.source_chain() == _source_leaf(source.content_hash())
@@ -194,7 +194,7 @@ def test_empty_slot_name_can_run_and_save(tmp_path: Path) -> None:
         pipeline, database=InMemoryArrowDatabase(), sources={"": source}
     )
     job.run()
-    node = job.nodes["add"]
+    node = job.nodes_by_label["add"]
     assert sorted(node.as_table()["total"].to_pylist()) == [12, 24]
     assert node.name_chain() == _chain(NAME_CHAIN_HASH_LABEL, None, slot_chain)
     assert node.name_chain() != slot_chain
@@ -274,7 +274,7 @@ def test_diamond_pools_both_occurrences(
         y_node = base.select_data_columns(right, label="right")
         Rejoin()(x_node, y_node, label="diamond_result")
     _run(job, run_async)
-    assert _hashes(job.nodes["diamond_result"]) == hashes
+    assert _hashes(job.nodes_by_label["diamond_result"]) == hashes
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -301,7 +301,10 @@ def test_slots_keep_their_names_across_bindings(reverse: bool, run_async: bool) 
         assert invocation.label is not None
         with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
             _ = invocation.source_chain()
-        assert invocation.node_hash() == blueprint.nodes[invocation.label].node_hash()
+        assert (
+            invocation.node_hash()
+            == blueprint.nodes_by_label[invocation.label].node_hash()
+        )
 
     job = PipelineJob.from_pipeline(
         blueprint,
@@ -309,15 +312,15 @@ def test_slots_keep_their_names_across_bindings(reverse: bool, run_async: bool) 
         sources={"x_slot": source, "y_slot": other},
     )
     _run(job, run_async)
-    x_node, y_node = job.nodes["x_last"], job.nodes["y_last"]
+    x_node, y_node = job.nodes_by_label["x_last"], job.nodes_by_label["y_last"]
     structure = x_node.pipeline_hash()
     x_content, x_name = _hashes(x_node)
     y_content, y_name = _hashes(y_node)
     assert structure == y_node.pipeline_hash()
     assert x_content != y_content
     assert x_name != y_name
-    assert x_name == blueprint.nodes["x_last"].node_hash()
-    assert y_name == blueprint.nodes["y_last"].node_hash()
+    assert x_name == blueprint.nodes_by_label["x_last"].node_hash()
+    assert y_name == blueprint.nodes_by_label["y_last"].node_hash()
 
     # Step 1 still uses legacy keys. Compare the two chains on the extant
     # nodes after the bind, without relying on execution of content-equal nodes.
@@ -326,8 +329,8 @@ def test_slots_keep_their_names_across_bindings(reverse: bool, run_async: bool) 
     assert _hashes(x_node) == (x_content, x_name)
     assert _hashes(y_node) == (x_content, y_name)
     assert (
-        job.nodes["x_first"]._chain_content_hash()
-        == job.nodes["y_first"]._chain_content_hash()
+        job.nodes_by_label["x_first"]._chain_content_hash()
+        == job.nodes_by_label["y_first"]._chain_content_hash()
     )
 
 
@@ -356,9 +359,9 @@ def test_ordered_and_commutative_operators(reverse: bool, run_async: bool) -> No
         MergeJoin()(right, left, label="swapped")
         Join()(right, left, label="commutative")
     _run(job, run_async)
-    assert _hashes(job.nodes["ordered"]) == _hashes(ordered)
-    assert _hashes(job.nodes["swapped"]) == _hashes(swapped)
-    assert _hashes(job.nodes["commutative"]) == _hashes(commutative)
+    assert _hashes(job.nodes_by_label["ordered"]) == _hashes(ordered)
+    assert _hashes(job.nodes_by_label["swapped"]) == _hashes(swapped)
+    assert _hashes(job.nodes_by_label["commutative"]) == _hashes(commutative)
 
 
 def test_unbound_blueprint_names_all_upstream_slots() -> None:
@@ -400,13 +403,13 @@ def test_loaded_blueprint_chains_use_saved_unary_structure(tmp_path: Path) -> No
     path = tmp_path / "blueprint.json"
     pipeline.save(path)
     loaded = Pipeline.load(path)
-    function = loaded.nodes["first"]
+    function = loaded.nodes_by_label["first"]
     assert function.producer is None
     assert function.node_hash() == expected
     with pytest.raises(UnboundSourceError, match="unbound.*reading"):
         function._chain_content_hash()
 
-    operator = loaded.nodes["picked"]
+    operator = loaded.nodes_by_label["picked"]
     assert operator.producer is None
     assert operator.pipeline_hash() == pipeline.nodes["picked"].pipeline_hash()
     assert operator.name_chain() == pipeline.nodes["picked"].name_chain()
@@ -435,7 +438,7 @@ def test_loaded_index_job_chains_survive_rebinding(tmp_path: Path) -> None:
     path = tmp_path / "job.json"
     job.save(path)
     loaded = PipelineJob.load(path, database=job.database)
-    original, restored = job.nodes["picked"], loaded.nodes["picked"]
+    original, restored = job.nodes_by_label["picked"], loaded.nodes_by_label["picked"]
     assert isinstance(original, OperatorJobNode)
     assert isinstance(restored, OperatorJobNode)
     assert restored.producer is None
@@ -482,7 +485,7 @@ def test_loaded_pick_job_chains_survive_rebinding(tmp_path: Path) -> None:
     path = tmp_path / "job.json"
     job.save(path)
     loaded = PipelineJob.load(path, database=job.database)
-    original, restored = job.nodes["answer"], loaded.nodes["answer"]
+    original, restored = job.nodes_by_label["answer"], loaded.nodes_by_label["answer"]
     assert restored.producer is None
     assert restored.pipeline_hash() == original.pipeline_hash()
     assert restored.content_hash() == original.content_hash()
@@ -595,7 +598,7 @@ def test_commutative_equal_structure_sorts_the_chains_independently(
     with job:
         Join()(right, left, label="joined")
     _run(job, run_async)
-    assert _hashes(job.nodes["joined"]) == _hashes(result)
+    assert _hashes(job.nodes_by_label["joined"]) == _hashes(result)
 
 
 @pytest.mark.xfail(strict=True, reason="ITL-1590: legacy P drops content-equal inputs")
@@ -628,14 +631,14 @@ def test_loaded_commutative_stub_requires_unsaved_symmetry(
     with job:
         (Join() if missing_builtin else UnregisteredJoin())(*inputs, label="joined")
     job.run()
-    original = job.nodes["joined"]
+    original = job.nodes_by_label["joined"]
     path = tmp_path / "job.json"
     job.save(path)
     if missing_builtin:
         monkeypatch.delitem(OPERATOR_REGISTRY, "Join")
     for _ in range(2):
         loaded = PipelineJob.load(path, database=job.database)
-        node = loaded.nodes["joined"]
+        node = loaded.nodes_by_label["joined"]
         assert node.producer is None
         assert node.pipeline_hash() == original.pipeline_hash()
         assert node.content_hash() == original.content_hash()
@@ -767,7 +770,7 @@ def collapsed_nested_pair(
                 SourceNode.from_stream(source, name=name), label=f"out_{name}"
             )
     job.bind(dict.fromkeys("abcd", source))
-    a, b, c, d = (cast("StreamProtocol", job.nodes[name]) for name in "abcd")
+    a, b, c, d = (cast("StreamProtocol", job.nodes_by_label[name]) for name in "abcd")
     assert a == b == c == d
     symmetry = ReversedPairJoin().argument_symmetry((a, b, c, d))
     assert isinstance(symmetry, frozenset) and len(symmetry) == 1
@@ -995,8 +998,8 @@ def test_plain_derived_binding_has_no_content_when_origin_is_unbound(
     inner = PipelineJob(name="inner", database=database)
     with inner:
         _ = source.select_data_columns(["x"], label="projection")
-    origin = inner.nodes["projection"]
-    slot = inner.nodes["inner_input"]
+    origin = inner.nodes_by_label["projection"]
+    slot = inner.nodes_by_label["inner_input"]
     assert isinstance(origin, OperatorJobNode)
     assert isinstance(slot, SourceJobNode)
     derived = DerivedSource(origin, source_id="derived")
@@ -1004,7 +1007,7 @@ def test_plain_derived_binding_has_no_content_when_origin_is_unbound(
     outer = PipelineJob(name="outer", database=database)
     with outer:
         _ = binding.select_data_columns(["x"], label="result")
-    result = outer.nodes["result"]
+    result = outer.nodes_by_label["result"]
     assert isinstance(result, OperatorJobNode)
     before = result.source_chain(), *_hashes(result)
 
@@ -1032,7 +1035,7 @@ def test_chain_hashes_are_memoized_through_a_long_chain(
         plain = source
         for index in range(50):
             plain = plain.select_data_columns(["x"], label=f"project_{index}")
-    result = job.nodes["project_49"]
+    result = job.nodes_by_label["project_49"]
     hashes: list[str] = []
     visits: list[IdentityChainProtocol] = []
     original_hash = identity_chains._hash  # pyright: ignore[reportPrivateUsage]  # Count hash computations.
@@ -1054,9 +1057,7 @@ def test_chain_hashes_are_memoized_through_a_long_chain(
     assert len({id(element) for element in visits}) == 51
     assert Counter(hashes) == {
         SOURCE_CHAIN_HASH_LABEL: 51,
-        NAME_CHAIN_HASH_LABEL: 51,
         identity_chains.CONTENT_HASH_LABEL: 1,
-        NODE_HASH_LABEL: 1,
     }
     hashes.clear()
     visits.clear()
@@ -1091,15 +1092,18 @@ def test_unbound_slot_binding_has_no_source_chain(inner_job: bool) -> None:
             add.pod(source, label="unused")
         from orcapod.core.nodes.source_node import SourceJobNode
 
-        slot = inner.nodes["reading"]
+        slot = inner.nodes_by_label["reading"]
         assert isinstance(slot, SourceJobNode)
         slot.bound_source = None
         with pytest.raises(SourceSpecMismatchError, match="depends on source slot"):
             outer.bind(sources={"reading": slot})
-        assert outer.nodes["result"].source_chain() == add.pod(source).source_chain()
+        assert (
+            outer.nodes_by_label["result"].source_chain()
+            == add.pod(source).source_chain()
+        )
         return
     outer.bind(sources={"reading": SourceNode.from_stream(source, name="inner_slot")})
-    result = outer.nodes["result"]
+    result = outer.nodes_by_label["result"]
     with pytest.raises(UnboundSourceError, match="Source chain is undefined"):
         _ = result.source_chain()
     with pytest.raises(UnboundSourceError, match="unbound.*reading"):
@@ -1127,8 +1131,8 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
         job = PipelineJob(name="inner", database=database)
         with job:
             _ = source.select_data_columns(["x"], label="projection")
-        slot = job.nodes["reading"]
-        projection = job.nodes["projection"]
+        slot = job.nodes_by_label["reading"]
+        projection = job.nodes_by_label["projection"]
         assert isinstance(slot, SourceJobNode)
         assert isinstance(projection, OperatorJobNode)
         stored = projection.as_source(source_id="inner_result")
@@ -1145,7 +1149,7 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
             SourceNode.from_stream(bound, name="middle_input"), label="projection"
         )
     middle.bind(sources={"middle_input": bound})
-    middle_slot = middle.nodes["middle_input"]
+    middle_slot = middle.nodes_by_label["middle_input"]
     assert isinstance(middle_slot, SourceJobNode)
     outer = PipelineJob(name="outer", database=database)
     with outer:
@@ -1154,11 +1158,11 @@ def test_rebind_under_nested_composite_bindings(threaded: bool, wrapped: bool) -
     assert isinstance(live, StreamProtocol)
     with pytest.raises(SourceSpecMismatchError, match="depends on source slot"):
         outer.bind(sources={"outer_input": live})
-    middle_projection = middle.nodes["projection"]
+    middle_projection = middle.nodes_by_label["projection"]
     assert isinstance(middle_projection, OperatorJobNode)
     outer_bound = middle_projection.as_source(source_id="middle_result")
     outer.bind(sources={"outer_input": outer_bound})
-    result = outer.nodes["result"]
+    result = outer.nodes_by_label["result"]
     assert isinstance(result, OperatorJobNode)
     before = result.source_chain(), *_hashes(result)
 
@@ -1228,7 +1232,7 @@ def test_async_batch_input_keeps_both_chains() -> None:
     with job:
         InspectBatch(2)(source)
     _run(job, run_async=True)
-    assert seen == [_hashes(job.nodes["reading"])]
+    assert seen == [_hashes(job.nodes_by_label["reading"])]
 
 
 def test_copying_a_slot_under_a_new_name_recomputes_the_name_chain() -> None:
@@ -1278,7 +1282,7 @@ def test_custom_operator_symmetry_receives_streams(tmp_path: Path) -> None:
     job.save(path)
     assert path.is_file()
     _ = left.content_hash(), right.content_hash()
-    for element in (plain, invocation, job.nodes["joined"]):
+    for element in (plain, invocation, job.nodes_by_label["joined"]):
         legacy = element.pipeline_hash()
         before = operator.calls
         assert element.pipeline_hash() == legacy
@@ -1305,7 +1309,7 @@ def test_overlapping_identity_read_cannot_publish_stale_chain(
     job = PipelineJob(name="overlapping_read", database=InMemoryArrowDatabase())
     with job:
         source.select_data_columns(["x"], label="projection")
-    result = job.nodes["projection"]
+    result = job.nodes_by_label["projection"]
     computed, resume, binding = Event(), Event(), Event()
     main_thread = get_ident()
     original = result._compute_identity_chains  # pyright: ignore[reportPrivateUsage]  # Pause immediately before memo publication.
@@ -1359,8 +1363,8 @@ def test_identity_memo_is_invalidated_before_binding_is_visible(
     job = PipelineJob(name="binding_visibility", database=InMemoryArrowDatabase())
     with job:
         source.select_data_columns(["x"], label="projection")
-    result = job.nodes["projection"]
-    slot = job.nodes["reading"]
+    result = job.nodes_by_label["projection"]
+    slot = job.nodes_by_label["reading"]
     assert isinstance(slot, SourceJobNode)
     assert result.source_chain() == source.select_data_columns(["x"]).source_chain()
     original = slot._invalidate_identity_chains  # pyright: ignore[reportPrivateUsage]  # Inspect the binding at the invalidation boundary.
@@ -1414,14 +1418,16 @@ def test_name_entry_memo_respects_semantic_types_after_rebind(
     job = PipelineJob(name="name_entrys", database=InMemoryArrowDatabase())
     with job:
         _ = source.select_data_columns(["x"], label="result")
-    result = job.nodes["result"]
+    result = job.nodes_by_label["result"]
     term: bool | int = True
     monkeypatch.setattr(result, "_identity_entries", lambda: (None, ("test", term)))
     first = result.name_chain()
     term = 1
     job.bind({"reading": _source("rebound", False)})
     expected = _chain(
-        NAME_CHAIN_HASH_LABEL, ("test", term), job.nodes["reading"].name_chain()
+        NAME_CHAIN_HASH_LABEL,
+        ("test", term),
+        job.nodes_by_label["reading"].name_chain(),
     )
     assert first != expected
     assert result.name_chain() == expected

@@ -140,7 +140,7 @@ class TestEqualFramesHashEqual:
                 label="m",
             )
         job.run()
-        ((_, data),) = list(job.nodes["m"].iter_data())
+        ((_, data),) = list(job.nodes_by_label["m"].iter_data())
         assert data.content_hash().to_hex() == _data_hash(expected)
 
 

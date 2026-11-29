@@ -209,16 +209,16 @@ def test_function_not_reading_the_data_tag_keeps_its_result_identity() -> None:
         half_amp.pod(_source(), label="half")
     data_tag_job.run()
     assert CALLS == []
-    plain_rows = plain_job.nodes["half"].as_table().to_pylist()
-    data_tag_rows = data_tag_job.nodes["half"].as_table().to_pylist()
+    plain_rows = plain_job.nodes_by_label["half"].as_table().to_pylist()
+    data_tag_rows = data_tag_job.nodes_by_label["half"].as_table().to_pylist()
     assert sorted(plain_rows, key=lambda r: r["t"]) == sorted(
         data_tag_rows, key=lambda r: r["t"]
     )
-    assert data_tag_job.nodes["half"].keys() == (("t",), ("t", "half"))
+    assert data_tag_job.nodes_by_label["half"].keys() == (("t",), ("t", "half"))
     # The pipelines differ: the binding is part of pipeline structure (section 12.3).
     assert (
-        plain_job.nodes["half"].pipeline_hash()
-        != data_tag_job.nodes["half"].pipeline_hash()
+        plain_job.nodes_by_label["half"].pipeline_hash()
+        != data_tag_job.nodes_by_label["half"].pipeline_hash()
     )
 
 

@@ -2319,8 +2319,10 @@ def pipeline_job() -> dict[str, Any]:
     job.run()
 
     out: dict[str, Any] = {}
-    for label in sorted(job.nodes):
-        out.update(_prefixed(f"node[{label}]", stream_summary(job.nodes[label])))
+    for label in sorted(job.nodes_by_label):
+        out.update(
+            _prefixed(f"node[{label}]", stream_summary(job.nodes_by_label[label]))
+        )
 
     paths = sorted(db.list_sources())
     out["table_paths"] = ["/".join(p) for p in paths]
@@ -2605,8 +2607,10 @@ def pipeline_polars_filter_expr_job() -> dict[str, Any]:
     job.run()
 
     out: dict[str, Any] = {}
-    for label in sorted(job.nodes):
-        out.update(_prefixed(f"node[{label}]", stream_summary(job.nodes[label])))
+    for label in sorted(job.nodes_by_label):
+        out.update(
+            _prefixed(f"node[{label}]", stream_summary(job.nodes_by_label[label]))
+        )
     paths = sorted(db.list_sources())
     out["table_paths"] = ["/".join(p) for p in paths]
     for path in paths:
@@ -2719,8 +2723,10 @@ def pipeline_filter_job() -> dict[str, Any]:
     job.run()
 
     out: dict[str, Any] = {}
-    for label in sorted(job.nodes):
-        out.update(_prefixed(f"node[{label}]", stream_summary(job.nodes[label])))
+    for label in sorted(job.nodes_by_label):
+        out.update(
+            _prefixed(f"node[{label}]", stream_summary(job.nodes_by_label[label]))
+        )
     paths = sorted(db.list_sources())
     out["table_paths"] = ["/".join(p) for p in paths]
     for path in paths:
@@ -2867,8 +2873,10 @@ def _rejoin_job(run_async: bool) -> dict[str, Any]:
         _ = job.run()
 
     out: dict[str, Any] = {}
-    for label in sorted(job.nodes):
-        out.update(_prefixed(f"node[{label}]", stream_summary(job.nodes[label])))
+    for label in sorted(job.nodes_by_label):
+        out.update(
+            _prefixed(f"node[{label}]", stream_summary(job.nodes_by_label[label]))
+        )
     paths = sorted(db.list_sources())
     out["table_paths"] = ["/".join(p) for p in paths]
     for path in paths:
@@ -3000,7 +3008,8 @@ def pipeline_rejoin_arrangement() -> dict[str, Any]:
                     _ = job.run()
                 out.update(
                     _prefixed(
-                        f"{kind}.{role}.{name}", _role_summary(job.nodes["rejoined"])
+                        f"{kind}.{role}.{name}",
+                        _role_summary(job.nodes_by_label["rejoined"]),
                     )
                 )
     return out
@@ -3167,8 +3176,10 @@ def pipeline_drop_nulls_job() -> dict[str, Any]:
     job.run()
 
     out: dict[str, Any] = {}
-    for label in sorted(job.nodes):
-        out.update(_prefixed(f"node[{label}]", stream_summary(job.nodes[label])))
+    for label in sorted(job.nodes_by_label):
+        out.update(
+            _prefixed(f"node[{label}]", stream_summary(job.nodes_by_label[label]))
+        )
     paths = sorted(db.list_sources())
     out["table_paths"] = ["/".join(p) for p in paths]
     for path in paths:
@@ -3248,10 +3259,10 @@ def pipeline_default_source_ids_as_source() -> dict[str, Any]:
         golden_adjust.pod(joined, label="adjust")
     job.run()
     out["as_source[operator_node].source_id"] = (
-        job.nodes["joined"].as_source().source_id
+        job.nodes_by_label["joined"].as_source().source_id
     )
     out["as_source[function_node].source_id"] = (
-        job.nodes["adjust"].as_source().source_id
+        job.nodes_by_label["adjust"].as_source().source_id
     )
     return out
 

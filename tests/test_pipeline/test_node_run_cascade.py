@@ -107,7 +107,7 @@ def _build(
         grouped = rows.group_by("g", label="grouped")
         total.pod(grouped, label="summed")
     if cache_mode is not None:
-        job.nodes["grouped"].attach_databases(
+        job.nodes_by_label["grouped"].attach_databases(
             pipeline_database=db.at("j"), cache_mode=cache_mode
         )
     return job
@@ -131,17 +131,17 @@ class TestCascade:
 
     def test_a_node_of_a_fresh_job_runs_its_inputs_first(self) -> None:
         job = _build(ROWS, InMemoryArrowDatabase())
-        view = job.nodes["summed"].run()
+        view = job.nodes_by_label["summed"].run()
         assert sorted(CALLS) == ["inc"] * 6 + ["total"] * 2
         assert _totals(view.as_table()) == [(0, 63), (1, 93)]
         # Every node of the cascade holds its run, as after job.run().
         for label in ("rowwise", "grouped", "summed"):
-            assert job.nodes[label].head().status is ViewStatus.ROWS, label
+            assert job.nodes_by_label[label].head().status is ViewStatus.ROWS, label
         expected = _build(ROWS, InMemoryArrowDatabase())
         expected.run()
         for label in ("rowwise", "summed"):
             assert (
-                job.nodes[label]
+                job.nodes_by_label[label]
                 .as_table()
                 .sort_by("g")
                 .equals(expected.nodes[label].as_table().sort_by("g"))
@@ -152,13 +152,13 @@ class TestCascade:
         _build(ROWS[:3], db).run()
         CALLS.clear()
         job = _build(ROWS, db)
-        _ = job.nodes["summed"].run()
-        summary = job.nodes["summed"].last_run
+        _ = job.nodes_by_label["summed"].run()
+        summary = job.nodes_by_label["summed"].last_run
         assert summary is not None
         assert not summary.load_only
-        rowwise = summary.nodes["rowwise"]
+        rowwise = summary.nodes_by_label["rowwise"]
         assert (rowwise.computed, rowwise.reused) == (3, 3)
-        assert summary.nodes["summed"].computed == 2
+        assert summary.nodes_by_label["summed"].computed == 2
         assert "summed" in repr(summary)
 
     def test_a_diamond_runs_each_ancestor_once(self) -> None:
@@ -168,7 +168,7 @@ class TestCascade:
             left = dbl.pod(top, label="left")
             right = neg.pod(top, label="right")
             Join()(left, right, label="joined")
-        view = job.nodes["joined"].run()
+        view = job.nodes_by_label["joined"].run()
         assert view.as_table().num_rows == 6
         assert sorted(CALLS) == sorted(["inc"] * 6 + ["dbl"] * 6 + ["neg"] * 6)
 
@@ -179,7 +179,7 @@ class TestCascade:
         with pytest.warns(
             RowFailuresWarning, match="1 of 6 rows failed in node 'node'"
         ):
-            view = job.nodes["node"].run()
+            view = job.nodes_by_label["node"].run()
         assert view.as_table().num_rows == 5
 
 
@@ -189,7 +189,7 @@ class TestState:
     def test_a_second_run_of_an_unchanged_node_does_nothing(self) -> None:
         db = InMemoryArrowDatabase()
         job = _build(ROWS, db)
-        first = job.nodes["summed"].run()
+        first = job.nodes_by_label["summed"].run()
         CALLS.clear()
         with (
             mock.patch.object(
@@ -203,26 +203,26 @@ class TestState:
                 side_effect=AssertionError("database write"),
             ),
         ):
-            second = job.nodes["summed"].run()
+            second = job.nodes_by_label["summed"].run()
         assert CALLS == []
         assert second.as_table().equals(first.as_table())
 
     def test_a_held_ancestor_is_not_run_again(self) -> None:
         job = _build(ROWS, InMemoryArrowDatabase())
-        _ = job.nodes["rowwise"].run()
-        stamped = job.nodes["rowwise"].last_modified
+        _ = job.nodes_by_label["rowwise"].run()
+        stamped = job.nodes_by_label["rowwise"].last_modified
         CALLS.clear()
-        _ = job.nodes["summed"].run()
-        assert job.nodes["rowwise"].last_modified == stamped
+        _ = job.nodes_by_label["summed"].run()
+        assert job.nodes_by_label["rowwise"].last_modified == stamped
         assert sorted(CALLS) == ["total", "total"]
 
     def test_a_node_runs_again_after_its_source_changed(self) -> None:
         job = _build(ROWS[:3], InMemoryArrowDatabase())
-        _ = job.nodes["summed"].run()
+        _ = job.nodes_by_label["summed"].run()
         CALLS.clear()
         job.bind(sources={next(iter(job.sources)): _source(ROWS)})
-        assert job.nodes["summed"].is_stale
-        view = job.nodes["summed"].run()
+        assert job.nodes_by_label["summed"].is_stale
+        view = job.nodes_by_label["summed"].run()
         assert CALLS.count("inc") == 3
         assert _totals(view.as_table()) == [(0, 63), (1, 93)]
 
@@ -236,17 +236,17 @@ class TestLoadOnly:
         CALLS.clear()
         before = _snapshot(db)
         job = _build(ROWS, db)
-        view = job.nodes["summed"].run(load_only=True)
+        view = job.nodes_by_label["summed"].run(load_only=True)
         assert CALLS == []
         assert _snapshot(db) == before
         assert _totals(view.as_table()) == [(0, 22), (1, 11)]
-        summary = job.nodes["summed"].last_run
+        summary = job.nodes_by_label["summed"].last_run
         assert summary is not None and summary.load_only
-        assert summary.nodes["rowwise"].not_stored == 3
-        rowwise_head = job.nodes["rowwise"].head()
+        assert summary.nodes_by_label["rowwise"].not_stored == 3
+        rowwise_head = job.nodes_by_label["rowwise"].head()
         assert rowwise_head.status is ViewStatus.LOADED_ONLY
         assert "3 loaded, 3 inputs without a stored result" in rowwise_head.header()
-        summed_head = job.nodes["summed"].head()
+        summed_head = job.nodes_by_label["summed"].head()
         assert summed_head.status is ViewStatus.LOADED_ONLY
         assert "inputs incomplete: rowwise" in summed_head.header()
 
@@ -255,36 +255,36 @@ class TestLoadOnly:
         _build(ROWS[:3], db).run()
         CALLS.clear()
         job = _build(ROWS, db)
-        _ = job.nodes["summed"].run(load_only=True)
+        _ = job.nodes_by_label["summed"].run(load_only=True)
         assert CALLS == []
-        view = job.nodes["summed"].run()
+        view = job.nodes_by_label["summed"].run()
         assert CALLS.count("inc") == 3
         assert _totals(view.as_table()) == [(0, 63), (1, 93)]
-        assert job.nodes["rowwise"].head().status is ViewStatus.ROWS
+        assert job.nodes_by_label["rowwise"].head().status is ViewStatus.ROWS
 
     def test_a_load_only_run_of_a_load_only_node_returns_what_it_holds(self) -> None:
         db = InMemoryArrowDatabase()
         _build(ROWS[:3], db).run()
         job = _build(ROWS, db)
-        first = job.nodes["summed"].run(load_only=True)
-        stamped = job.nodes["rowwise"].last_modified
-        second = job.nodes["summed"].run(load_only=True)
-        assert job.nodes["rowwise"].last_modified == stamped
+        first = job.nodes_by_label["summed"].run(load_only=True)
+        stamped = job.nodes_by_label["rowwise"].last_modified
+        second = job.nodes_by_label["summed"].run(load_only=True)
+        assert job.nodes_by_label["rowwise"].last_modified == stamped
         assert second.as_table().equals(first.as_table())
 
     def test_a_load_only_cascade_uses_a_fully_run_ancestor(self) -> None:
         job = _build(ROWS, InMemoryArrowDatabase())
-        _ = job.nodes["rowwise"].run()
-        stamped = job.nodes["rowwise"].last_modified
-        _ = job.nodes["summed"].run(load_only=True)
-        assert job.nodes["rowwise"].last_modified == stamped
+        _ = job.nodes_by_label["rowwise"].run()
+        stamped = job.nodes_by_label["rowwise"].last_modified
+        _ = job.nodes_by_label["summed"].run(load_only=True)
+        assert job.nodes_by_label["rowwise"].last_modified == stamped
 
     def test_a_load_only_run_that_found_everything_stays_loaded_only(self) -> None:
         db = InMemoryArrowDatabase()
         _build(ROWS, db).run()
         job = _build(ROWS, db)
-        _ = job.nodes["rowwise"].run(load_only=True)
-        head = job.nodes["rowwise"].head()
+        _ = job.nodes_by_label["rowwise"].run(load_only=True)
+        head = job.nodes_by_label["rowwise"].head()
         assert head.status is ViewStatus.LOADED_ONLY
         assert "6 loaded, 0 inputs without a stored result" in head.header()
 
@@ -293,17 +293,17 @@ class TestSideEffects:
     def test_a_side_effect_node_follows_the_state_rule(self) -> None:
         """Stale before a run; while it holds a current run nothing re-delivers it."""
         job = _build(ROWS, InMemoryArrowDatabase(), with_tap=True)
-        tap = job.nodes["tap"]
+        tap = job.nodes_by_label["tap"]
         assert tap.is_stale
-        _ = job.nodes["summed"].run()
+        _ = job.nodes_by_label["summed"].run()
         assert len(DELIVERED) == 6
         assert tap.holds_current_run()
-        _ = job.nodes["summed"].run()
+        _ = job.nodes_by_label["summed"].run()
         _ = tap.run()
         assert len(DELIVERED) == 6
         tap.clear_cache()
-        assert job.nodes["summed"].is_stale
-        _ = job.nodes["summed"].run()
+        assert job.nodes_by_label["summed"].is_stale
+        _ = job.nodes_by_label["summed"].run()
         assert len(DELIVERED) == 12
 
     def test_a_load_only_run_of_a_side_effect_node_holds_its_rows(self) -> None:
@@ -311,8 +311,8 @@ class TestSideEffects:
         _build(ROWS, db, with_tap=True).run()
         DELIVERED.clear()
         job = _build(ROWS, db, with_tap=True)
-        _ = job.nodes["summed"].run(load_only=True)
-        tap = job.nodes["tap"]
+        _ = job.nodes_by_label["summed"].run(load_only=True)
+        tap = job.nodes_by_label["tap"]
         assert DELIVERED == []
         assert tap.as_table().num_rows == 6
         assert tap.holds_current_run(load_only=True)
@@ -321,9 +321,9 @@ class TestSideEffects:
     def test_a_full_cascade_delivers_a_load_only_cascade_does_not(self) -> None:
         db = InMemoryArrowDatabase()
         job = _build(ROWS, db, with_tap=True)
-        _ = job.nodes["summed"].run(load_only=True)
+        _ = job.nodes_by_label["summed"].run(load_only=True)
         assert DELIVERED == []
-        _ = job.nodes["summed"].run()
+        _ = job.nodes_by_label["summed"].run()
         assert sorted(DELIVERED) == sorted(r["x"] + 1 for r in ROWS)
 
 
@@ -331,17 +331,17 @@ def test_the_cascade_commits_every_write(tmp_path: Path) -> None:
     """A store opened again through a new object holds every result and record."""
     path = tmp_path / "store"
     job = _build(ROWS, DeltaTableDatabase(path), cache_mode=CacheMode.LOG)
-    _ = job.nodes["summed"].run()
+    _ = job.nodes_by_label["summed"].run()
     CALLS.clear()
     probe = _build(ROWS, DeltaTableDatabase(path), cache_mode=CacheMode.LOG)
     for label, rows in (("rowwise", 6), ("grouped", 2), ("summed", 2)):
-        records = probe.nodes[label].get_all_records()
+        records = probe.nodes_by_label[label].get_all_records()
         assert records is not None and records.num_rows == rows, label
     again = _build(ROWS, DeltaTableDatabase(path))
     summary = again.run()
     assert CALLS == []
-    assert summary.nodes["rowwise"].reused == 6
-    assert summary.nodes["summed"].reused == 2
+    assert summary.nodes_by_label["rowwise"].reused == 6
+    assert summary.nodes_by_label["summed"].reused == 2
 
 
 class TestFailedFinalCommit:
@@ -394,24 +394,24 @@ class TestFailedFinalCommit:
         with self._failing_last_flush(total), pytest.raises(OrcapodDatabaseWriteError):
             job.run(orchestrator=kinds[orchestrator]())
         for label in ("rowwise", "grouped", "summed"):
-            node = job.nodes[label]
+            node = job.nodes_by_label[label]
             assert node.as_table().num_rows == 0, label
             assert node.head().status is ViewStatus.NOT_COMPUTED, label
             assert node.is_stale, label
         job.run(orchestrator=kinds[orchestrator]())
-        assert _totals(job.nodes["summed"].as_table()) == [(0, 63), (1, 93)]
+        assert _totals(job.nodes_by_label["summed"].as_table()) == [(0, 63), (1, 93)]
 
     def test_a_cascade_whose_commit_fails_leaves_every_node_empty(self) -> None:
         from orcapod.errors import OrcapodDatabaseWriteError
 
         total = self._flush_calls(
-            lambda: _build(ROWS, InMemoryArrowDatabase()).nodes["summed"].run()
+            lambda: _build(ROWS, InMemoryArrowDatabase()).nodes_by_label["summed"].run()
         )
         job = _build(ROWS, InMemoryArrowDatabase())
         with self._failing_last_flush(total), pytest.raises(OrcapodDatabaseWriteError):
-            job.nodes["summed"].run()
+            job.nodes_by_label["summed"].run()
         for label in ("rowwise", "grouped", "summed"):
-            assert job.nodes[label].as_table().num_rows == 0, label
-            assert job.nodes[label].is_stale, label
-        view = job.nodes["summed"].run()
+            assert job.nodes_by_label[label].as_table().num_rows == 0, label
+            assert job.nodes_by_label[label].is_stale, label
+        view = job.nodes_by_label["summed"].run()
         assert _totals(view.as_table()) == [(0, 63), (1, 93)]

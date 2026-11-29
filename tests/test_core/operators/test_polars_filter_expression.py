@@ -141,7 +141,7 @@ def test_filter_upstream_of_join_inside_pipeline_job(kind, orchestrator):
     # Read through the function pod's node: after an async run an operator node reads back
     # empty for every operator (pre-existing, reported separately), while a function node
     # serves its stored results on both paths.
-    table = job.nodes["score"].as_table()
+    table = job.nodes_by_label["score"].as_table()
     ids, scores = expected[kind]
     assert sorted(table.column("id").to_pylist()) == ids
     assert sorted(table.column("score").to_pylist()) == scores
@@ -223,9 +223,9 @@ _JOB_SCRIPT = textwrap.dedent("""\
         score.pod(joined, label="score")
     recorder = Recorder()
     job.run(observer=recorder)
-    scores = sorted(job.nodes["score"].as_table().column("score").to_pylist())
+    scores = sorted(job.nodes_by_label["score"].as_table().column("score").to_pylist())
     print(json.dumps({
-        "pipeline_hash": job.nodes["score"].pipeline_hash().to_string(),
+        "pipeline_hash": job.nodes_by_label["score"].pipeline_hash().to_string(),
         "scores": scores,
         "score_events": [cached for label, cached in recorder.events if label == "score"],
     }))

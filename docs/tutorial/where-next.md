@@ -113,12 +113,12 @@ job.run()
 job.save("durations_job.json")
 
 loaded = PipelineJob.load("durations_job.json", database=database)
-print("minutes" in loaded.nodes)
+print("minutes" in loaded.nodes_by_label)
 # True
-print(loaded.nodes["minutes"].as_table().num_rows)  # not run in this process: empty
+print(loaded.nodes_by_label["minutes"].as_table().num_rows)  # not run in this process: empty
 # 0
 loaded.run(load_only=True)
-print(loaded.nodes["minutes"].as_table().num_rows)
+print(loaded.nodes_by_label["minutes"].as_table().num_rows)
 # 8
 ```
 

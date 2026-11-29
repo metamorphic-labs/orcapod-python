@@ -418,7 +418,7 @@ def _build_model(
     # A job's ``last_run`` is a property of ``PipelineJob``; read only for a job.
     last_run = getattr(pipeline, "last_run", None) if is_job else None
     summaries: Mapping[str, NodeRunSummary] = (
-        last_run.nodes if last_run is not None else {}
+        last_run.nodes_by_label if last_run is not None else {}
     )
     by_label: dict[str, Any] = {node.label: node for node in dag.nodes()}
     # From the edge list, never by looking a node up: a source node's hash changes

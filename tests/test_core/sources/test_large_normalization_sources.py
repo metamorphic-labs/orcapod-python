@@ -60,7 +60,7 @@ def _job_node_tables(source: StreamProtocol, orchestrator: str) -> list[pa.Table
     with job:
         _ = SelectTagColumns(["t"])(source, label="selected")
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    return [node.as_table(columns=ALL_COLUMNS) for node in job.nodes.values()]
+    return [node.as_table(columns=ALL_COLUMNS) for node in job.nodes_by_label.values()]
 
 
 @pytest.mark.parametrize(("name", "n_rows"), SOURCE_CASES)
@@ -215,7 +215,7 @@ def test_function_nodes_and_derived_sources_are_large(
         _ = SelectTagColumns(["t"])(source, label="selected")
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     for label in ("upper", "selected"):
-        node = job.nodes[label]
+        node = job.nodes_by_label[label]
         assert non_large_columns(node.as_table(columns=ALL_COLUMNS)) == []
         derived = node.as_source()
         assert non_large_columns(derived.as_table(columns=ALL_COLUMNS)) == []

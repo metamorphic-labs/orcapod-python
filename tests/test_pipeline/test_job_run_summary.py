@@ -52,13 +52,13 @@ def run(job: PipelineJob, orchestrator: Any) -> RunSummary:
 
 def node_counts(summary: RunSummary, label: str) -> tuple[int, int, int]:
     """``(computed, from store, failed)`` rows of node ``label`` in ``summary``."""
-    node = summary.nodes[label]
+    node = summary.nodes_by_label[label]
     return node.computed, node.reused, node.failed
 
 
 def first_error(summary: RunSummary, label: str) -> BaseException | None:
     """The first error raised in node ``label`` during the run."""
-    return summary.nodes[label].first_error
+    return summary.nodes_by_label[label].first_error
 
 
 def last_run(job: PipelineJob) -> RunSummary:
@@ -142,7 +142,7 @@ def test_some_rows_fail(store: Any, orchestrator: Any) -> None:
     assert 'job.last_run.print_traceback("evens")' in message
     assert last_run(job) is summary
     # The rows that succeeded were computed and stored as before.
-    ys = sorted(job.nodes["evens"].as_table().column("y").to_pylist())
+    ys = sorted(job.nodes_by_label["evens"].as_table().column("y").to_pylist())
     assert ys == [0, 2]
 
 
@@ -307,7 +307,7 @@ def test_equal_inputs_report_the_work_each_source_did(
     expected = [("a", 2, "m:7"), ("b", 1, "n:8")]
     for source_id in source_ids:
         label = f"reading_{source_id}"
-        node = job.nodes[label]
+        node = job.nodes_by_label[label]
         assert isinstance(node, FunctionJobNode)
         computed = source_id == computed_source
         assert node_counts(summary, label) == ((2, 0, 0) if computed else (0, 2, 0))
@@ -353,7 +353,7 @@ def test_node_with_empty_input_counts_zero_rows(store: Any, orchestrator: Any) -
     with pytest.warns(RowFailuresWarning, match="4 of 4 rows failed in node 'broken'"):
         summary = run(job, orchestrator)
 
-    assert list(summary.nodes) == ["broken", "after"]
+    assert list(summary.nodes_by_label) == ["broken", "after"]
     assert node_counts(summary, "broken") == (0, 0, 4)
     assert node_counts(summary, "after") == (0, 0, 0)
     assert "after: 0 rows: 0 computed, 0 from store, 0 failed" in repr(summary)

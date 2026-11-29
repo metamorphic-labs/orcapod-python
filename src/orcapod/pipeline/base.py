@@ -10,6 +10,7 @@ from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
+from orcapod.core.identity_chains import graph_key
 from orcapod.core.nodes.function_node import FunctionNodeBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.dag import OrcaDAG
@@ -86,14 +87,14 @@ class InvocationGraph:
     """Interchange value object between Pipeline and PipelineJob.
 
     Carries a topologically ordered tuple of ``PodInvocation`` objects and a
-    mapping from content-hash string to the corresponding source stream.
+    mapping from node-key string to the corresponding source stream.
     Both classes exchange representations by converting to this neutral form
     via ``to_invocations()`` and reconstructing via ``from_invocations()``.
 
     Args:
         invocations: Topologically ordered sequence of pod invocations
             (sources excluded).
-        source_streams: Mapping of content-hash string → source stream
+        source_streams: Mapping of node-key string → source stream
             (nodes whose invocation was not recorded in the pipeline).
     """
 
@@ -135,15 +136,19 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._name: tuple[str, ...] = (name,) if isinstance(name, str) else tuple(name)
 
         # --- Additive recording state (never cleared) -----------------
-        # Maps content-hash-string → PodInvocation for each recorded invocation.
+        # Maps node key → PodInvocation for each recorded invocation.
         self._invocation_lut: dict[str, PodInvocation] = {}
         # Ordered graph keys chosen at capture, which stay fixed across rebindings.
         self._invocation_input_keys: dict[str, tuple[str, ...]] = {}
-        # Maps content-hash-string → raw stream for each unregistered upstream.
+        # Maps node key → raw stream for each unregistered upstream.
         self._source_streams: dict[str, Any] = {}
-        # Topology graph — vertices and edges are content-hash strings.
+        # Topology graph — vertices and edges are node-key strings.
         # Additive: persists and grows across multiple with-blocks.
-        self._hash_graph: "nx.DiGraph" = nx.DiGraph()
+        self._capture_graph: "nx.DiGraph[str]" = nx.DiGraph()
+        self._hash_graph: "nx.DiGraph[str]" = self._capture_graph
+        # A captured leaf can be promoted to a named slot during compilation.
+        self._capture_keys: dict[str, str] = {}
+        self._compiled_keys: dict[str, str] = {}
 
         # --- Compiled state (populated / replaced by compile()) --------
         self._persistent_node_map: dict[str, NodeT] = {}
@@ -174,6 +179,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     @property
     def nodes(self) -> dict[str, Any]:
         """Copy of the compiled nodes dict (label → node)."""
+        return self._nodes.copy()
+
+    @property
+    def nodes_by_label(self) -> dict[str, Any]:
+        """Copy of the display-label index of the compiled nodes."""
         return self._nodes.copy()
 
     @property
@@ -326,12 +336,21 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Validate the invocation and record it immediately."""
         key, input_keys = self._validate_invocation(invocation)
         self._remember_invocation(key, invocation, input_keys)
-        self._hash_graph.add_node(key)
-        for upstream, upstream_hash in zip(
+        self._record_edges(key)
+        for upstream, upstream_key in zip(
             invocation.input_streams, input_keys, strict=True
         ):
-            self._hash_graph.add_edge(upstream_hash, key)
-            self._source_streams.setdefault(upstream_hash, upstream)
+            self._source_streams.setdefault(upstream_key, upstream)
+
+    def _record_edges(self, key: str) -> None:
+        """Record each input occurrence with its argument position."""
+        self._capture_graph.add_node(key)
+        self._capture_graph.remove_edges_from(tuple(self._capture_graph.in_edges(key)))
+        for position, upstream in enumerate(self._invocation_input_keys[key]):
+            if not self._capture_graph.has_edge(upstream, key):
+                self._capture_graph.add_edge(upstream, key, positions=())
+            edge = self._capture_graph[upstream][key]
+            edge["positions"] += (position,)
 
     def _validate_capture_sources(self, streams: Iterable[StreamProtocol]) -> None:
         """Check the streams of a new capture before recording it."""
@@ -358,22 +377,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     ) -> tuple[str, tuple[str, ...]]:
         """Check whether a capture can be recorded and resolve its graph keys.
 
-        Non-source nodes in ``_persistent_node_map`` are keyed by the
-        corresponding ``PodInvocation.content_hash()`` string.  For
-        ``PipelineJob`` (where ``source_node_class`` is ``SourceJobNode``),
-        a bound ``SourceJobNode`` delegates its ``content_hash()`` to the
-        underlying concrete source, so invocation and compiled-node hashes
-        agree throughout the graph.
-
-        For ``Pipeline`` (where ``source_node_class`` is ``SourceNode``), a
-        concrete ``RootSource`` upstream is promoted to a ``SourceNode`` whose
-        identity is ``("source_node", name, tag_schema, data_schema)`` — a
-        different structure from the raw source.  As a result the compiled
-        ``FunctionNode`` / ``OperatorNode``'s own ``content_hash()`` may
-        diverge from the invocation hash used as its key.  This is intentional:
-        the hash-graph topology is always built from raw stream hashes, and
-        ``_persistent_node_map`` uses those same keys for consistent lookup.
-
         Args:
             invocation: The pod invocation to record.
 
@@ -392,8 +395,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._validate_capture_sources(inputs)
         uses = tuple(self._source_uses(invocation))
         require_live_source_bindings(stream for _, stream in uses)
-        key = invocation.content_hash().to_string()
-        input_keys = tuple(upstream.content_hash().to_string() for upstream in inputs)
         # Checked before anything is recorded, so a refused invocation leaves the
         # graph as it was. A restriction does not change a source's identity, so the
         # pipeline keeps one restriction (or none) per source identity, whatever
@@ -403,16 +404,41 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
 
+        key = graph_key(invocation)
+        input_keys = tuple(
+            self._capture_keys.get(upstream_key, upstream_key)
+            for upstream_key in map(graph_key, inputs)
+        )
+        # The original slot-name collision check ran before the inputs were
+        # merged into compiled slots. Check roots that would now share a key.
+        from orcapod.core.sources.base import RootSource
+
+        seen = dict(self._source_streams)
+        for upstream_key, upstream in zip(input_keys, inputs, strict=True):
+            previous = seen.setdefault(upstream_key, upstream)
+            if (
+                isinstance(upstream, RootSource)
+                and isinstance(previous, RootSource)
+                and previous is not upstream
+                and previous.content_hash() != upstream.content_hash()
+            ):
+                _refuse_sources_sharing_a_slot_name(
+                    upstream.source_name, [previous, upstream]
+                )
+
         return key, input_keys
 
     def _remember_invocation(
         self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]
     ) -> None:
-        """Keep the smallest explicit label when identical invocations share a node."""
+        """Keep the most recent explicit label when invocations share a node."""
         previous = self._invocation_lut.get(key)
-        if previous is not None and previous.label is not None:
-            if invocation.label is None or previous.label < invocation.label:
-                return
+        if (
+            previous is not None
+            and previous.label is not None
+            and invocation.label is None
+        ):
+            return
         self._invocation_lut[key] = invocation
         self._invocation_input_keys[key] = input_keys
 
@@ -582,7 +608,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 2. Validate source-node name uniqueness.
         # Source node names are identity-forming (used as bind() keys and
-        # included in content_hash()).  Two distinct source nodes with the
+        # included in node_hash()).  Two distinct source nodes with the
         # same name are refused: with different schemas by InconsistentSourceError,
         # and when two or more are sources (RootSource), whatever their schemas, by
         # SourceSlotNameCollisionError (ITL-1425: a slot is named by the source's
@@ -626,7 +652,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             )
 
         # 3. Topological pass with independent invocations ordered by hash.
-        for key in _nx.lexicographical_topological_sort(self._hash_graph):
+        for key in _nx.lexicographical_topological_sort(self._capture_graph):
             if key in node_map:
                 continue  # already added as a source node in step 2
             if key not in self._invocation_lut:
@@ -652,6 +678,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     label=inv.label,
                 )
 
+        # Raw streams that were promoted to slots can acquire a new node hash.
+        compiled_keys = {key: graph_key(node) for key, node in node_map.items()}
+        self._compiled_keys = compiled_keys
+        self._capture_keys = {key: captured for captured, key in compiled_keys.items()}
+        self._hash_graph = _nx.relabel_nodes(self._capture_graph, compiled_keys)
+        node_map = {compiled_keys[key]: node for key, node in node_map.items()}
+
         # 4. Reserve every original label before generating any suffixes.
         name_candidates: dict[str, list] = {}
         for node in node_map.values():
@@ -664,7 +697,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 if len(explicitly_named) == 1:
                     # A computed label can coincide with an otherwise unique explicit one.
                     nodes = [node for node in nodes if node is not explicitly_named[0]]
-                sorted_nodes = sorted(nodes, key=lambda n: n.content_hash().to_string())
+                sorted_nodes = sorted(nodes, key=graph_key)
                 i = 1
                 for node in sorted_nodes:
                     key = f"{label}_{i}"
@@ -682,7 +715,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 5. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
-        node_dag: OrcaDAG[NodeT] = OrcaDAG()
+        keys_by_object = {id(node): key for key, node in node_map.items()}
+        node_dag: OrcaDAG[NodeT] = OrcaDAG(key=lambda node: keys_by_object[id(node)])
         for node in node_map.values():
             node_dag.add_node(node)
         for up_hash, down_hash in graph_edges:
@@ -699,12 +733,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             attrs = self._hash_graph.nodes[node_hash]
             if not attrs.get("node_type"):
                 attrs["node_type"] = node.node_type
-            if not attrs.get("label"):
-                computed = node._label or (
-                    node.computed_label() if hasattr(node, "computed_label") else None
-                )
-                if computed:
-                    attrs["label"] = computed
+            attrs["label"] = node.label
             if not attrs.get("pipeline_hash"):
                 attrs["pipeline_hash"] = node.pipeline_hash().to_string()
 
@@ -773,14 +802,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         source_node_cls = self.source_node_class
         fn_node_cls = self.function_node_class
         source_streams: dict[str, Any] = {}
-        # Map node_hash (from _persistent_node_map / _hash_graph) → invocation.
-        # Using node_hash (not inv.content_hash()) so the topological sort keys
-        # from _hash_graph align with inv_by_node_hash.
         inv_by_node_hash: dict[str, PodInvocation] = {}
 
         for node_hash, node in self._persistent_node_map.items():
             if isinstance(node, source_node_cls):
-                source_streams[node.content_hash().to_string()] = node
+                source_streams[node_hash] = node
             elif isinstance(node, fn_node_cls):
                 if node._function_pod is None:
                     raise RuntimeError(
@@ -869,17 +895,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_consistent_sources(invocation_source_uses(graph.invocations))
         instance._source_streams = dict(graph.source_streams)
         for inv in graph.invocations:
-            key = inv.content_hash().to_string()
-            input_keys = tuple(
-                up.content_hash().to_string() for up in inv.input_streams
-            )
+            key = graph_key(inv)
+            input_keys = tuple(map(graph_key, inv.input_streams))
             instance._remember_invocation(key, inv, input_keys)
-            instance._hash_graph.add_node(key)
-            for input_key in input_keys:
-                instance._hash_graph.add_edge(input_key, key)
+            instance._record_edges(key)
         # Also add source hashes as isolated nodes (no incoming edges)
         for h in graph.source_streams:
-            if h not in instance._hash_graph:
-                instance._hash_graph.add_node(h)
+            if h not in instance._capture_graph:
+                instance._capture_graph.add_node(h)
         instance.compile()
         return instance

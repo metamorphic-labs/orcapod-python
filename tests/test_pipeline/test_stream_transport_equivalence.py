@@ -221,7 +221,7 @@ def test_a_replayed_operator_output_equals_the_row_rebuild(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProvisionalHashWarning)
         job = build_job(arrangements(MAIN)[0], store)
-    node = job.nodes["joined"]
+    node = job.nodes_by_label["joined"]
     node.attach_databases(
         pipeline_database=store.at("replay"), cache_mode=CacheMode.LOG
     )
@@ -246,7 +246,7 @@ def test_a_held_node_hands_on_the_stream_built_from_its_rows(
     _run(job)
     first = sorted(DELIVERED)
     assert first
-    job.nodes["noted"].clear_cache()
+    job.nodes_by_label["noted"].clear_cache()
     outputs.clear()
     DELIVERED.clear()
     _run(job)
@@ -292,7 +292,7 @@ def test_declared_arrow_schema_equals_the_output(
         job = build_job(arrangement)
     _run(job)
     for label, stream in outputs.items():
-        node = job.nodes[label]
+        node = job.nodes_by_label[label]
         output = stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
         assert _without_exceptions(node.arrow_schema()) == _without_exceptions(
             output.schema
@@ -339,7 +339,7 @@ def test_a_loaded_job_describes_its_nodes(
         loaded.run(load_only=True)
     assert {"joined", "doubled", "noted", "semi", "batched"} <= set(outputs)
     for label, stream in outputs.items():
-        node = loaded.nodes[label]
+        node = loaded.nodes_by_label[label]
         output = stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
         assert _without_exceptions(node.arrow_schema()) == _without_exceptions(
             output.schema
@@ -398,13 +398,13 @@ def test_a_poller_fetching_in_another_order_hands_on_its_rows(
     job = PipelineJob(name="poller_order", database=database)
     with job:
         SelectDataColumns(["a", "b"])(poller, label="selected")
-    job.nodes["selected"].attach_databases(
+    job.nodes_by_label["selected"].attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
     _run(job)
-    node = job.nodes["selected"]
+    node = job.nodes_by_label["selected"]
     rows_order = [
-        *job.nodes["selected"].keys()[0],
+        *job.nodes_by_label["selected"].keys()[0],
         *(name for name in fetched_order if name in ("a", "b")),
     ]
     source_order = [f"{constants.SOURCE_PREFIX}{n}" for n in rows_order[2:]]
@@ -456,10 +456,10 @@ def test_an_async_held_node_sends_the_rows_the_plan_took() -> None:
         )
         plus_one.pod(doubled.pod(source, label="twice"), label="plus")
     job.run()
-    job.nodes["plus"].clear_cache()
+    job.nodes_by_label["plus"].clear_cache()
     observer = _CountsDataStarts("plus")
     summary = job.run(orchestrator=AsyncPipelineOrchestrator(), observer=observer)
-    assert summary.nodes["twice"].held == 3
+    assert summary.nodes_by_label["twice"].held == 3
     assert observer.data_starts == 3
 
 

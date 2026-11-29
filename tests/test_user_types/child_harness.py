@@ -155,7 +155,7 @@ def run_job(point_cls, pod_and_calls=None, rows=None):
     with job:
         pod.pod(DictSource(data=data, tag_columns=["k"], tag_only_columns=True, source_id="s"), label="shift")
     job.run()
-    node = job.nodes["shift"]
+    node = job.nodes_by_label["shift"]
     values = [d.as_dict()["q"] for _, d in node.iter_data()]
     return {
         "calls": len(calls) - before,

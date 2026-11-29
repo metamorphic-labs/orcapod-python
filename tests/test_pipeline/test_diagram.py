@@ -104,7 +104,7 @@ def test_the_model_lists_every_node_with_its_kind_schema_and_inputs() -> None:
     job = _job()
     model = job.diagram().to_dict()
     nodes = {node["label"]: node for node in model["nodes"]}
-    assert sorted(nodes) == sorted(job.nodes)
+    assert sorted(nodes) == sorted(job.nodes_by_label)
     assert nodes["units"]["kind"] == "source"
     assert nodes["units"]["detail"] == "DictSource"
     assert nodes["rates"]["kind"] == "function"
@@ -181,7 +181,7 @@ def test_job_status_follows_the_run() -> None:
     assert _facts(job.diagram(), "rates") == {"job's last run": "4 rows, 4 held"}
 
     # A cleared node reads as never run; its successors are stale.
-    job.nodes["rates"].clear_cache()
+    job.nodes_by_label["rates"].clear_cache()
     statuses = _statuses(job.diagram())
     assert statuses["rates"] == "not run"
     assert statuses["sums"] == "stale"
@@ -225,7 +225,7 @@ def test_a_node_s_own_run_sets_its_status_not_the_job_s_last_run() -> None:
     try:
         job = _job()
         with pytest.warns(Warning):
-            job.nodes["rates"].run()
+            job.nodes_by_label["rates"].run()
         assert job.last_run is None
         assert _statuses(job.diagram())["rates"] == "failed"
 
@@ -236,11 +236,11 @@ def test_a_node_s_own_run_sets_its_status_not_the_job_s_last_run() -> None:
             retried.run()
     finally:
         FAIL_ON.clear()
-    retried.nodes["rates"].run()
+    retried.nodes_by_label["rates"].run()
     diagram = retried.diagram()
     assert _statuses(diagram)["rates"] == "current"
     assert _facts(diagram, "rates")["job's last run"] == "4 rows, 3 computed, 1 failed"
-    job.nodes["rates"].clear_cache()
+    job.nodes_by_label["rates"].clear_cache()
     assert _statuses(job.diagram())["rates"] == "not run"
 
 
@@ -299,7 +299,7 @@ def test_a_tags_as_data_source_is_drawn_without_reading_its_origin(
 ) -> None:
     """A source over a job node that has stored nothing yet: its columns are predicted."""
     origin = _job()
-    derived = origin.nodes["rates"].as_source(
+    derived = origin.nodes_by_label["rates"].as_source(
         tags_as_data={"k": "k_copy"}, source_id="with_tags_as_data"
     )
     job = PipelineJob(name="second", database=InMemoryArrowDatabase())
@@ -414,8 +414,8 @@ def test_no_warning_without_a_diagram() -> None:
         _ = str(job)
         _ = pipeline._repr_mimebundle_()
         job.run()
-        _ = job.nodes["sums"].head()
-        _ = job.nodes["sums"]._repr_html_()
+        _ = job.nodes_by_label["sums"].head()
+        _ = job.nodes_by_label["sums"]._repr_html_()
     assert _in_development(record) == []
 
 
@@ -1114,7 +1114,7 @@ def test_a_loaded_node_whose_types_cannot_be_restored_is_drawn(tmp_path: Any) ->
     subprocess.run([sys.executable, str(script), str(tmp_path)], check=True)
     loaded = PipelineJob.load(tmp_path / "job.json")
     with pytest.raises(ValueError, match="producer"):
-        loaded.nodes["producer"].output_schema()
+        loaded.nodes_by_label["producer"].output_schema()
     diagram = loaded.diagram()
     nodes = {node["label"]: node for node in diagram.to_dict()["nodes"]}
     assert set(nodes) == {"numbers", "producer"}
@@ -1244,7 +1244,7 @@ def test_the_output_holds_the_other_layouts_for_the_controls(
 
 def test_without_folding_only_the_other_direction_is_embedded() -> None:
     job = _job()  # a GroupBy only: nothing to fold
-    assert len(job.diagram(collapse=True).to_dict()["nodes"]) == len(job.nodes)
+    assert len(job.diagram(collapse=True).to_dict()["nodes"]) == len(job.nodes_by_label)
     views = _views(job.diagram().to_html())
     assert views is not None
     assert [(v["direction"], v["collapse"]) for v in views["views"]] == [("TB", False)]

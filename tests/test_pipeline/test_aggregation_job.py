@@ -112,7 +112,7 @@ class TestGroupByInJob:
         job = _run(
             store, session_source_factory(), GroupBy(by=["subject", "date"]), "gb"
         )
-        counter = job.nodes["counter"]
+        counter = job.nodes_by_label["counter"]
         assert counter.keys() == (("subject", "date"), ("n",))
         records = counter.get_all_records()
         assert records is not None
@@ -310,18 +310,18 @@ class TestStoreWrittenByV020:
             store, session_source_factory(), _LegacyGroupBy(by=["subject", "date"])
         )
         assert len(_CALLS["path"]) == 2
-        old_counter = before.nodes["counter"]
+        old_counter = before.nodes_by_label["counter"]
         assert old_counter.keys()[0] == ("subject", "date")
 
         _CALLS["path"].clear()
         after = self._run(
             store, session_source_factory(), GroupBy(by=["subject", "date"])
         )
-        counter = after.nodes["counter"]
+        counter = after.nodes_by_label["counter"]
 
         assert counter.pipeline_hash() == old_counter.pipeline_hash()
         assert _CALLS["path"] == [], "stored results must be reused, not recomputed"
-        assert after.nodes["agg"].keys() == (("subject", "date"), ("path",))
+        assert after.nodes_by_label["agg"].keys() == (("subject", "date"), ("path",))
         # The stored shape of v0.2.0 is the shape of today (ITL-1070).
         assert counter.keys() == old_counter.keys() == (("subject", "date"), ("n",))
         rows = sorted(counter.as_table().to_pylist(), key=lambda r: r["date"])

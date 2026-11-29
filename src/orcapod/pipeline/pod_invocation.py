@@ -1,9 +1,8 @@
 """PodInvocation — minimal recording primitives for pipeline invocations.
 
 These lightweight value objects capture a pod-plus-streams invocation at
-recording time.  Their ``content_hash()`` is structurally identical to the
-corresponding compiled node's ``content_hash()``, which means the same hash
-key can be used in both ``_invocation_lut`` and ``_persistent_node_map``.
+recording time. Their graph addresses are computed from structure and upstream
+slot names, independently of display labels.
 """
 
 from __future__ import annotations

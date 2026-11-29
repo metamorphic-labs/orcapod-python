@@ -87,9 +87,9 @@ def test_the_diagram_draws_the_label_and_gives_the_id_in_the_details() -> None:
 
 def test_the_node_preview_shows_the_label() -> None:
     job = _job(_left(), _right(label=None))
-    job_html: Any = job.nodes["left"]._repr_html_()
+    job_html: Any = job.nodes_by_label["left"]._repr_html_()
     assert "units" in job_html
-    plain: Any = _job(_left(None), _right(None)).nodes["left"]._repr_html_()
+    plain: Any = _job(_left(None), _right(None)).nodes_by_label["left"]._repr_html_()
     assert "units" not in plain and "left" in plain
 
 
@@ -97,7 +97,7 @@ def test_explain_and_trace_values_are_those_without_a_label() -> None:
     jobs = [_job(_left(), _right()), _job(_left(None), _right(None))]
     for job in jobs:
         job.run()
-    labelled, plain = (job.nodes["sum"] for job in jobs)
+    labelled, plain = (job.nodes_by_label["sum"] for job in jobs)
     assert labelled.explain() == plain.explain()
     assert labelled.explain().text() == plain.explain().text()
     ours, theirs = (n.trace({"k": 1}, "z") for n in (labelled, plain))
@@ -112,7 +112,7 @@ def test_a_line_break_in_a_label_stays_on_one_line() -> None:
     job = _job(_left("a\nb\u2028c"), _right())
     lines = str(job.diagram()).splitlines()
     assert "  a\\nb\\u2028c (source · DictSource · bound)" in lines
-    assert len(lines) == 1 + len(job.nodes)
+    assert len(lines) == 1 + len(job.nodes_by_label)
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -121,20 +121,20 @@ def test_only_the_shown_text_changes(swap: bool) -> None:
     labelled_db, plain_db = InMemoryArrowDatabase(), InMemoryArrowDatabase()
     labelled = _job(_left(), _right(), database=labelled_db, swap=swap)
     plain = _job(_left(None), _right(None), database=plain_db, swap=swap)
-    assert list(labelled.nodes) == list(plain.nodes)
-    for name, node in plain.nodes.items():
-        other: Any = labelled.nodes[name]
+    assert list(labelled.nodes_by_label) == list(plain.nodes_by_label)
+    for name, node in plain.nodes_by_label.items():
+        other: Any = labelled.nodes_by_label[name]
         assert other.label == node.label
         assert other.content_hash() == node.content_hash()
         assert other.pipeline_hash() == node.pipeline_hash()
         assert other.node_uri == node.node_uri
         assert other.output_schema(all_info=True) == node.output_schema(all_info=True)
     labelled.run(), plain.run()
-    for name, node in plain.nodes.items():
+    for name, node in plain.nodes_by_label.items():
         # A function's source info holds a random result id, so it is not compared.
         info = {"system_tags": True, "source": node.node_type != "function"}
         want = node.as_table(columns=info)
-        got = labelled.nodes[name].as_table(columns=info)
+        got = labelled.nodes_by_label[name].as_table(columns=info)
         assert got.equals(want)
     assert sorted(labelled_db.list_table_paths(())) == sorted(
         plain_db.list_table_paths(())
@@ -145,7 +145,7 @@ def test_only_the_shown_text_changes(swap: bool) -> None:
         a.pop("text", None)
         a["facts"] = [f for f in a["facts"] if f[0] != "source id"]
         assert a == b
-    assert labelled.left is labelled.nodes["left"]
+    assert labelled.left is labelled.nodes_by_label["left"]
     labelled.bind(sources={"left": _left("renamed")})
     assert _texts(labelled)["left"] == "renamed"
 
@@ -157,7 +157,7 @@ def test_binding_two_sources_in_either_order_changes_the_texts_only(
     job = _job(_left(), _right())
     before = {
         name: (node.label, node.content_hash(), node.pipeline_hash())
-        for name, node in job.nodes.items()
+        for name, node in job.nodes_by_label.items()
     }
     sources = {"left": _left("new"), "right": _right("new")}
     job.bind(sources={name: sources[name] for name in order})
@@ -165,7 +165,7 @@ def test_binding_two_sources_in_either_order_changes_the_texts_only(
     assert (texts["left"], texts["right"]) == ("new (left)", "new (right)")
     assert before == {
         name: (node.label, node.content_hash(), node.pipeline_hash())
-        for name, node in job.nodes.items()
+        for name, node in job.nodes_by_label.items()
     }
 
 
@@ -185,7 +185,7 @@ def test_a_loaded_job_shows_the_slot_names(tmp_path: Path) -> None:
     path = str(tmp_path / "job.json")
     job.save(path)
     loaded = PipelineJob.load(path)
-    assert set(_texts(loaded)) == {"left", "right", *job.nodes}
+    assert set(_texts(loaded)) == {"left", "right", *job.nodes_by_label}
     assert _texts(loaded)["left"] == "left" and _texts(loaded)["right"] == "right"
 
 
@@ -284,7 +284,7 @@ def test_one_table_of_two_datasets_or_projects(
         first.join(second, label="both")
     texts = _texts(job)
     assert {t for n, t in texts.items() if n != "both"} == shown
-    assert not {"units (d1)", "units (p1)"} & set(job.nodes)
+    assert not {"units (d1)", "units (p1)"} & set(job.nodes_by_label)
 
 
 @pytest.mark.parametrize("use_async", [False, True])
@@ -407,7 +407,7 @@ def test_no_metaclass_hook_runs(
         source.select_data_columns(["x"], label="selected")
     monkeypatch.setattr(_HookedMeta, "armed", True)
     found = labelled_source(source)
-    trace = job.nodes["left"].trace({"k": 1}, "x")
+    trace = job.nodes_by_label["left"].trace({"k": 1}, "x")
     monkeypatch.setattr(_HookedMeta, "armed", False)
     assert trace.status == "unavailable"
     assert (found and (found.label, found.source_id)) == (
@@ -495,5 +495,5 @@ def test_a_label_that_cannot_be_read_falls_back(
 
     monkeypatch.setattr("orcapod.core.sources.source_ids.build_source_id", fail)
     assert "  left (source · DictSource · bound)" in str(job.diagram()).splitlines()
-    html: Any = job.nodes["left"]._repr_html_()
+    html: Any = job.nodes_by_label["left"]._repr_html_()
     assert "SourceJobNode[left]" in html

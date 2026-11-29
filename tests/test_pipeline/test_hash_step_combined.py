@@ -61,7 +61,7 @@ def _operator_job(store: InMemoryArrowDatabase) -> PipelineJob:
         out = double.pod(source, label="dbl")
         SelectDataColumns(["double"])(out, label="sel")
     # OperatorNode.attach_databases is the public way to turn on LOG / REPLAY mode.
-    job.nodes["sel"].attach_databases(
+    job.nodes_by_label["sel"].attach_databases(
         pipeline_database=store.at(JOB_NAME), cache_mode=CacheMode.LOG
     )
     return job
@@ -168,7 +168,7 @@ class TestReadOnlyOperatorNode:
         # "content_hash". A saved job file carries no "pipeline_path" today and a
         # content hash that differs from the one the run stored (ITL-904), so both
         # are taken from the node that ran.
-        ran = job.nodes["sel"]
+        ran = job.nodes_by_label["sel"]
         descriptor["pipeline_path"] = list(ran.node_identity_path)
         descriptor["content_hash"] = ran.content_hash().to_string()
         # from_descriptor with no operator is how a job file whose operator cannot be
@@ -241,7 +241,7 @@ class TestSideEffectNodeChecksEveryRun:
         # The same job object runs the sink again (a node holding a current run is not
         # run, ITL-1095, so it is cleared first): the check is not remembered from the
         # first run.
-        job.nodes["sink"].clear_cache()
+        job.nodes_by_label["sink"].clear_cache()
         with pytest.raises(SideEffectLogDataContextError) as info:
             _ = job.run()
         assert old_path in info.value.record_paths
@@ -254,13 +254,15 @@ class TestSideEffectNodeChecksEveryRun:
         _ = job.run()
         assert sorted(delivered) == [1, 2]
         delivered.clear()
-        job.nodes["notify"].clear_cache()  # a current node is not run again (ITL-1095)
+        job.nodes_by_label[
+            "notify"
+        ].clear_cache()  # a current node is not run again (ITL-1095)
         _ = job.run()  # nothing new in the database: runs, and delivers nothing again
         assert delivered == []
 
         old_path = _add_table_written_before_v03(store, "pdb_v2", "pdb_v1")
 
-        job.nodes["notify"].clear_cache()
+        job.nodes_by_label["notify"].clear_cache()
         with pytest.raises(SideEffectLogDataContextError) as info:
             _ = job.run()
         assert old_path in info.value.record_paths

@@ -718,7 +718,7 @@ class TestJobs:
         summary = job.run(orchestrator=orchestrator() if orchestrator else None)
 
         assert summary.conditions == {"events": window}
-        assert sorted(job.nodes["half"].as_table()["half"].to_pylist()) == [
+        assert sorted(job.nodes_by_label["half"].as_table()["half"].to_pylist()) == [
             0.0,
             0.5,
             1.0,
@@ -735,11 +735,11 @@ class TestJobs:
 
         calls.clear()
         job.bind(sources={"events": events.where(col("unit") >= 2)})
-        assert job.nodes["half"].is_stale
+        assert job.nodes_by_label["half"].is_stale
         job.run()
 
         assert sorted(calls) == [5, 6, 7, 8, 9, 10]
-        assert len(job.nodes["half"].as_table()) == 9
+        assert len(job.nodes_by_label["half"].as_table()) == 9
 
     def test_one_table_under_two_windows_in_one_job_is_refused(self, project, tmp_path):
         events = _source(source_id="events")
@@ -757,7 +757,7 @@ class TestJobs:
                 InconsistentSourceError, match="distinct source objects"
             ):
                 events.where(col("unit") >= 2).select_data_columns(["n"], label="b")
-        assert {"a", "b"} & job.nodes.keys() == {"a"}
+        assert {"a", "b"} & job.nodes_by_label.keys() == {"a"}
 
     def test_a_saved_job_keeps_the_window_in_canonical_order(self, project, tmp_path):
         store = tmp_path / "store"
@@ -774,7 +774,7 @@ class TestJobs:
         terms = saved[":condition"]["all"]
         assert [t["column"] for t in terms] == sorted(t["column"] for t in terms)
         loaded = PipelineJob.load(path, database=DeltaTableDatabase(store))
-        loaded_source = loaded.nodes["events"].bound_source
+        loaded_source = loaded.nodes_by_label["events"].bound_source
         assert isinstance(loaded_source, SpiralDBTableSource)
         assert loaded_source.condition == source.condition
         assert _keys(loaded_source) == _keys(source)

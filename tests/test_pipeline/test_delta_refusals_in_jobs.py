@@ -78,7 +78,7 @@ def test_an_operator_whose_result_type_follows_its_data_fails_before_the_write(
         job = PipelineJob(name="itl1403", database=database)
         with job:
             _ItemNullabilityFromValues()(_source(keys, values), label="shape")
-        job.nodes["shape"].attach_databases(database, cache_mode=CacheMode.LOG)
+        job.nodes_by_label["shape"].attach_databases(database, cache_mode=CacheMode.LOG)
         _run(job, use_async)
         database.flush()
 

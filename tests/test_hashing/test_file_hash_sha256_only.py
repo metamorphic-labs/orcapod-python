@@ -414,4 +414,4 @@ def test_file_columns_hash_as_sha256_in_every_arrangement(
             asyncio.run(job.run_async())
         else:
             job.run()
-        assert _rows_of(job.nodes["sizes"].as_table()) == want
+        assert _rows_of(job.nodes_by_label["sizes"].as_table()) == want

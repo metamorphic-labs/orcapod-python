@@ -73,7 +73,7 @@ def _assert_reads_with(
 ) -> None:
     """Each node reads rows (or none) and has exactly the ``expected`` schema."""
     for label in NODES:
-        table = job.nodes[label].as_table(all_info=True)
+        table = job.nodes_by_label[label].as_table(all_info=True)
         assert (table.num_rows > 0) is rows, label
         assert table.schema.equals(expected[label]), (
             label,
@@ -93,7 +93,7 @@ def _run_schemas(orchestrator: str) -> dict[str, pa.Schema]:
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     schemas: dict[str, pa.Schema] = {}
     for label in NODES:
-        table = job.nodes[label].as_table(all_info=True)
+        table = job.nodes_by_label[label].as_table(all_info=True)
         assert table.num_rows > 0, label
         schemas[label] = table.schema
     return schemas
@@ -129,7 +129,7 @@ class TestOneSchemaInEveryState:
         _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
         _assert_reads_with(job, expected, rows=True)
         for label in NODES:
-            job.nodes[label].clear_cache()
+            job.nodes_by_label[label].clear_cache()
         _assert_empty_with(job, expected)
 
     def test_after_a_failed_run(self, orchestrator: str) -> None:
@@ -152,7 +152,7 @@ class TestOneSchemaInEveryState:
         slot = next(name for name, src in job.sources.items() if "x" in src.keys()[1])
         job.bind(sources={slot: _source("x", "a")})
         for label in NODES:
-            assert job.nodes[label].is_stale, label
+            assert job.nodes_by_label[label].is_stale, label
         _assert_empty_with(job, expected)
 
     def test_after_a_load_only_run(self, orchestrator: str) -> None:
@@ -173,7 +173,7 @@ class TestOneSchemaInEveryState:
         expected = _run_schemas(orchestrator)
         job = _load_only_over_an_empty_store(orchestrator)
         for label in NODES:
-            table = job.nodes[label].as_table(all_info=True)
+            table = job.nodes_by_label[label].as_table(all_info=True)
             assert table.num_rows == 0, label
             assert table.schema.equals(expected[label]), label
 
@@ -183,7 +183,9 @@ class TestOneSchemaInEveryState:
         """The join that received no rows has its populated schema, in order (ITL-1131)."""
         expected = _run_schemas(orchestrator)["joined"]
         job = _load_only_over_an_empty_store(orchestrator)
-        assert job.nodes["joined"].as_table(all_info=True).schema.equals(expected)
+        assert (
+            job.nodes_by_label["joined"].as_table(all_info=True).schema.equals(expected)
+        )
 
 
 def _load_only_over_an_empty_store(orchestrator: str) -> PipelineJob:

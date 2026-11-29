@@ -822,7 +822,7 @@ def test_rejoin_over_job_nodes_with_rows_of_two_data_contexts(
         branch = operators.MapData({"x": "u", "y": "v"})(raw, label="branch")
         _ = operators.Rejoin()(raw, branch, label="rejoin")
     _ = job.run(orchestrator=SyncPipelineOrchestrator())
-    rejoin = job.nodes["rejoin"]
+    rejoin = job.nodes_by_label["rejoin"]
     assert rejoin.as_table().num_rows == 2
     upstreams = rejoin.upstreams
 

@@ -110,12 +110,12 @@ def test_saved_text_is_the_arrow_type_and_a_loaded_node_reads_it(
 
     loaded = PipelineJob.load(path, database=database)
     loaded.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
-    expected_twice = job.nodes["twice"].as_source().as_table()
-    got_twice = loaded.nodes["twice"].as_source().as_table()
+    expected_twice = job.nodes_by_label["twice"].as_source().as_table()
+    got_twice = loaded.nodes_by_label["twice"].as_source().as_table()
     assert _types(got_twice, ["k1", "k2"]) == {"k1": arrow_type, "k2": arrow_type}
     assert got_twice.sort_by("y").equals(expected_twice.sort_by("y"))
 
-    got_renamed = loaded.nodes["renamed"].as_table()
+    got_renamed = loaded.nodes_by_label["renamed"].as_table()
     assert _types(got_renamed, ["k1", "k2", "e1", "e2"]) == dict.fromkeys(
         ["k1", "k2", "e1", "e2"], arrow_type
     )
@@ -137,9 +137,9 @@ def test_an_older_file_with_null_text_loads_and_refuses_only_the_stored_read(
     path.write_text(json.dumps(data))
 
     loaded = PipelineJob.load(path, database=database)
-    assert loaded.nodes["twice"].label == "twice"
+    assert loaded.nodes_by_label["twice"].label == "twice"
     with pytest.raises(ValueError, match="'k1' has the saved type 'null'"):
-        loaded.nodes["twice"].as_source().as_table()
+        loaded.nodes_by_label["twice"].as_source().as_table()
 
 
 # ---------------------------------------------------------------------------
@@ -207,13 +207,13 @@ def test_decimal32_and_decimal64_save_and_load_at_their_own_width(
     assert slot["tag_schema"] == {n: str(types[n]) for n in ("t32", "t64")}
     assert slot["data_schema"] == {n: str(types[n]) for n in ("d32", "d64")}
     loaded = PipelineJob.load(path, database=database)
-    assert loaded.nodes["decimals"].arrow_schemas == source.arrow_schemas
+    assert loaded.nodes_by_label["decimals"].arrow_schemas == source.arrow_schemas
     loaded.bind(sources={"decimals": _decimal_source(arrangement)})
     loaded.run(load_only=True)
     assert (
-        loaded.nodes["renamed"]
+        loaded.nodes_by_label["renamed"]
         .as_table()
-        .schema.equals(job.nodes["renamed"].as_table().schema)
+        .schema.equals(job.nodes_by_label["renamed"].as_table().schema)
     )
 
 

@@ -372,7 +372,7 @@ def _batched_job(
     job = PipelineJob(name="source_info_types", database=database)
     with job:
         Batch(batch_size=2)(source.select_data_columns(["x"]), label="batched")
-    job.nodes["batched"].attach_databases(
+    job.nodes_by_label["batched"].attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
     return job
@@ -420,7 +420,7 @@ def test_a_job_keeps_and_stores_the_token_type_of_a_batch_of_null_tokens() -> No
     job = _batched_job(database)
     job.bind(sources={"s": _with_source_x([None, None], pa.large_string())})
     job.run()
-    node = job.nodes["batched"]
+    node = job.nodes_by_label["batched"]
     kept = node.as_table(columns={"source": True})
     assert kept.schema.field("_source_x").type == _STRINGS
     assert kept.column("_source_x").to_pylist() == [[None, None]]
@@ -458,9 +458,9 @@ def test_a_job_over_tokens_no_value_could_type_alike_completes(
     )
     job.run(observer=observer, orchestrator=orchestrator)
     assert sorted(observer.events) == sorted(
-        (event, label) for label in job.nodes for event in ("start", "end")
+        (event, label) for label in job.nodes_by_label for event in ("start", "end")
     )
-    kept = job.nodes["batched"].as_table(columns={"source": True})
+    kept = job.nodes_by_label["batched"].as_table(columns={"source": True})
     assert kept.schema.field("_source_x").type == pa.large_list(kind)
     assert kept.column("_source_x").to_pylist() == [values]
 
@@ -497,6 +497,6 @@ def test_a_source_with_a_nullable_system_tag_is_not_bound() -> None:
         pa.field(record_id, pa.large_string(), nullable=True),
         pa.array(["row_0", None], pa.large_string()),
     )
-    slot = next(label for label in job.nodes if label != "selected")
+    slot = next(label for label in job.nodes_by_label if label != "selected")
     with pytest.raises(SourceSpecMismatchError, match="record_id"):
         job.bind(sources={slot: ArrowTableStream(with_null, tag_columns=["k"])})

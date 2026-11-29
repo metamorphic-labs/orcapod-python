@@ -27,6 +27,7 @@ from orcapod.config import OrcapodConfig
 from orcapod.core.base import TraceableBase
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import (
+    graph_key,
     IdentityChainsMixin,
     reading_identity_chains,
     track_binding_dependency,
@@ -1418,7 +1419,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         )
 
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_key(self)
         if observer is not None:
             observer.on_node_start(node_label, node_hash)
         # The table and keys of this node's rows, when F of the table is provably the
@@ -1458,7 +1459,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             UnboundSourceError: When no concrete data is available.
         """
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_key(self)
         try:
             if observer is not None:
                 observer.on_node_start(node_label, node_hash)

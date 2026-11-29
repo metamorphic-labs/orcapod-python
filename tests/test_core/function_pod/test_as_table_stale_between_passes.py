@@ -122,9 +122,9 @@ def test_job_node_stale_between_two_calls_keeps_rows_and_hashes_aligned() -> Non
     with job:
         plus_one.pod(stamp.pod(source(), label="st"), label="n")
     _ = job.run()
-    node = job.nodes["n"]
+    node = job.nodes_by_label["n"]
     _ = node.as_table()
-    job.nodes["st"].clear_cache()  # public: the node goes stale
+    job.nodes_by_label["st"].clear_cache()  # public: the node goes stale
     assert node.is_stale
 
     table = node.as_table(columns={"content_hash": True})

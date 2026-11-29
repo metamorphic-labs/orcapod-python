@@ -148,14 +148,14 @@ def test_load_does_not_crash_when_an_operator_consumes_a_function_node(
 ) -> None:
     """A job whose Join consumes a function node loads."""
     job = _load(saved)
-    assert {"dbl", "joined", "inc", "half", "sq"} <= set(job.nodes)
+    assert {"dbl", "joined", "inc", "half", "sq"} <= set(job.nodes_by_label)
 
 
 def test_loaded_function_node_output_schema_has_python_types(
     saved: pathlib.Path,
 ) -> None:
     """A loaded node reports Python types, not saved type strings."""
-    tag_schema, data_schema = _load(saved).nodes["dbl"].output_schema()
+    tag_schema, data_schema = _load(saved).nodes_by_label["dbl"].output_schema()
     assert dict(tag_schema) == {"id": int}
     assert dict(data_schema) == {"dbl": int}
 
@@ -181,7 +181,7 @@ def test_datetime_output_feeding_an_operator_loads_with_its_type(
         _ = Join()(stamp.pod(_dict_source(), label="stamp"), other, label="joined")
 
     path = _save_small_job(tmp_path, record)
-    node = PipelineJob.load(path).nodes["stamp"]
+    node = PipelineJob.load(path).nodes_by_label["stamp"]
     assert dict(node.output_schema()[1]) == {"t": datetime.datetime}
     # A loaded node is empty until it runs (ITL-1095); its stored view reads the rows.
     assert node.as_source().as_table().num_rows == 2
@@ -208,7 +208,7 @@ def test_datetime_output_with_nothing_stored_returns_typed_zero_rows(
     _ = pathlib.Path(path).write_text(json.dumps(data))
     table = (
         PipelineJob.load(path, database=InMemoryArrowDatabase())
-        .nodes["stamp"]
+        .nodes_by_label["stamp"]
         .as_table()
     )
     assert table.num_rows == 0
@@ -229,7 +229,7 @@ def test_logical_type_output_schema_fails_naming_the_column_and_saved_type(
         """Record the pipeline under test."""
         _ = to_path.pod(_dict_source(), label="paths")
 
-    node = PipelineJob.load(_save_small_job(tmp_path, record)).nodes["paths"]
+    node = PipelineJob.load(_save_small_job(tmp_path, record)).nodes_by_label["paths"]
     assert node.output_schema()[1]["p"] is pathlib.Path
     # The stored rows are still readable, with their stored logical type (through the
     # stored view: a loaded node is empty until it runs, ITL-1095).
@@ -263,7 +263,7 @@ def test_path_output_feeding_join_still_allows_job_load(tmp_path: pathlib.Path) 
         Join()(paths, other, label="joined")
 
     loaded = PipelineJob.load(_save_small_job(tmp_path, record))
-    assert loaded.nodes["paths"].as_source().as_table().num_rows == 2
+    assert loaded.nodes_by_label["paths"].as_source().as_table().num_rows == 2
 
 
 @pytest.mark.parametrize("label", FUNCTION_NODES)
@@ -272,7 +272,7 @@ def test_loaded_function_node_as_table_returns_stored_rows(
 ) -> None:
     """A loaded node's stored view equals the live table: schema and values."""
     expected = pq.read_table(saved / "expected" / f"{label}.parquet")
-    table = _load(saved).nodes[label].as_source().as_table()
+    table = _load(saved).nodes_by_label[label].as_source().as_table()
     assert table.schema == expected.schema
     assert _sorted(table, TAG_OF[label]).equals(_sorted(expected, TAG_OF[label]))
 
@@ -288,8 +288,8 @@ def test_loaded_function_node_as_table_all_info_has_stream_columns(
     # source-info columns. (The live FunctionJobNode.as_table() drops those two
     # groups -- a separate, pre-existing bug the loaded node does not copy.)
     expected = pq.read_table(saved / "expected" / f"{label}.all_info.parquet")
-    table = _loaded_and_filled(saved).nodes[label].as_table(all_info=True)
-    data_column = next(iter(_load(saved).nodes[label].output_schema()[1]))
+    table = _loaded_and_filled(saved).nodes_by_label[label].as_table(all_info=True)
+    data_column = next(iter(_load(saved).nodes_by_label[label].output_schema()[1]))
     assert "_context_key" in table.column_names
     assert f"_source_{data_column}" in table.column_names
     for name in expected.column_names:
@@ -303,7 +303,7 @@ def test_loaded_function_node_iter_data_yields_stored_rows(saved: pathlib.Path) 
     rows = sorted(
         (
             (tag.as_dict(), data.as_dict())
-            for tag, data in _load(saved).nodes["dbl"].as_source().iter_data()
+            for tag, data in _load(saved).nodes_by_label["dbl"].as_source().iter_data()
         ),
         key=lambda row: row[0]["id"],
     )
@@ -314,14 +314,14 @@ def test_loaded_function_node_get_all_records_returns_stored_rows(
     saved: pathlib.Path,
 ) -> None:
     """``get_all_records()`` still returns the stored rows."""
-    records = _load(saved).nodes["dbl"].get_all_records()
+    records = _load(saved).nodes_by_label["dbl"].get_all_records()
     assert records is not None
     assert records.num_rows == 2
 
 
 def test_loaded_function_node_with_store_is_read_only(saved: pathlib.Path) -> None:
     """With a database attached, a loaded node is READ_ONLY."""
-    assert _load(saved).nodes["dbl"].load_status == LoadStatus.READ_ONLY
+    assert _load(saved).nodes_by_label["dbl"].load_status == LoadStatus.READ_ONLY
 
 
 def _append_recomputed_record(
@@ -435,7 +435,7 @@ def test_other_context_records_do_not_satisfy_saved_expectation(
         other.add_records(table_path, rows, record_id_column="__rid")
     other.flush()
 
-    node = PipelineJob.load(path, database=other).nodes["dbl"]
+    node = PipelineJob.load(path, database=other).nodes_by_label["dbl"]
     # The database is the source of truth (ITL-1043): it holds none of the run's
     # records, so none is read; the job file's count makes it a warning.
     # A loaded node is empty until it runs (ITL-1095): its stored view reads the database.
@@ -452,7 +452,7 @@ def test_recomputed_entry_is_read_once_with_its_latest_result(
     """A loaded node's load-only run reads one row per entry: the record recorded
     last wins."""
     path = _save_small_job(tmp_path, _record_double)
-    node = PipelineJob.load(path).nodes["dbl"]
+    node = PipelineJob.load(path).nodes_by_label["dbl"]
     # A loaded node is empty until it runs (ITL-1095): read its stored view.
     entry_id = next(iter(node.as_source().iter_data()))[0].as_dict()["id"]
     # The later record is stored before the earlier one, so "last row wins" would
@@ -463,7 +463,7 @@ def test_recomputed_entry_is_read_once_with_its_latest_result(
     reloaded_job = PipelineJob.load(path)
     reloaded_job.bind(sources={"dsrc": _dict_source()})
     _ = reloaded_job.run(load_only=True)
-    reloaded = reloaded_job.nodes["dbl"]
+    reloaded = reloaded_job.nodes_by_label["dbl"]
     table = reloaded.as_table()
     assert table.num_rows == 2
     rows = {row["id"]: row["dbl"] for row in table.to_pylist()}
@@ -483,7 +483,7 @@ def test_live_node_hot_load_reads_the_latest_recomputed_result(
     with job:
         _record_double()
     _ = job.run()
-    node = job.nodes["dbl"]
+    node = job.nodes_by_label["dbl"]
     entry_id = next(iter(node.iter_data()))[0].as_dict()["id"]
     _append_recomputed_record(node, entry_id, minutes_later=2, value=222)
     _append_recomputed_record(node, entry_id, minutes_later=1, value=111)
@@ -494,7 +494,8 @@ def test_live_node_hot_load_reads_the_latest_recomputed_result(
     # A node shows rows only after a run (ITL-1095): the run loads every stored entry.
     _ = fresh.run()
     values = {
-        t.as_dict()["id"]: d.as_dict()["dbl"] for t, d in fresh.nodes["dbl"].iter_data()
+        t.as_dict()["id"]: d.as_dict()["dbl"]
+        for t, d in fresh.nodes_by_label["dbl"].iter_data()
     }
     assert len(values) == 2
     assert values[entry_id] == 222
@@ -517,7 +518,7 @@ def test_loaded_node_with_ephemeral_results_does_not_crash(
 
     def make_ephemeral(job: PipelineJob) -> None:
         """Keep the node's results in an in-memory ephemeral database."""
-        node = job.nodes["dbl"]
+        node = job.nodes_by_label["dbl"]
         node.node_config = NodeConfig(is_result_ephemeral=True)
         node.set_ephemeral_database(InMemoryArrowDatabase())
 
@@ -525,9 +526,9 @@ def test_loaded_node_with_ephemeral_results_does_not_crash(
     loaded = PipelineJob.load(path)
     loaded.bind(sources={"dsrc": _dict_source()})
     summary = loaded.run(load_only=True)
-    assert summary.nodes["dbl"].not_stored == 2
-    assert summary.nodes["dbl"].reused == 0
-    assert loaded.nodes["dbl"].as_table().num_rows == 0
+    assert summary.nodes_by_label["dbl"].not_stored == 2
+    assert summary.nodes_by_label["dbl"].reused == 0
+    assert loaded.nodes_by_label["dbl"].as_table().num_rows == 0
 
 
 def test_newer_unavailable_result_does_not_expose_old_persistent_result(
@@ -588,8 +589,8 @@ def test_newer_unavailable_result_does_not_expose_old_persistent_result(
     loaded = PipelineJob.load(path)
     loaded.bind(sources={"dsrc": _dict_source()})
     summary = loaded.run(load_only=True)
-    assert summary.nodes["dbl"].not_stored == 2
-    assert loaded.nodes["dbl"].as_table().num_rows == 0
+    assert summary.nodes_by_label["dbl"].not_stored == 2
+    assert loaded.nodes_by_label["dbl"].as_table().num_rows == 0
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +607,7 @@ def test_loaded_function_node_warns_once_on_a_store_without_its_runs_records(
     The job file's advisory count makes the difference a ``OrcapodDatabaseContentWarning``,
     issued once per node.
     """
-    node = _load(saved, database=InMemoryArrowDatabase()).nodes["dbl"]
+    node = _load(saved, database=InMemoryArrowDatabase()).nodes_by_label["dbl"]
     # A loaded node is empty until it runs (ITL-1095): the database is read through its
     # stored view, which warns once.
     stored = node.as_source()
@@ -639,7 +640,7 @@ def test_store_content_warning_names_a_delta_stores_location(
 ) -> None:
     """The warning names a Delta database's location."""
     other = tmp_path / "other_store"
-    node = _load(saved, database=DeltaTableDatabase(str(other))).nodes["dbl"]
+    node = _load(saved, database=DeltaTableDatabase(str(other))).nodes_by_label["dbl"]
     with pytest.warns(
         OrcapodDatabaseContentWarning, match="the database at '"
     ) as record:
@@ -674,7 +675,7 @@ def test_store_with_only_another_runs_records_reads_none_with_a_warning(
     path = _save_small_job(tmp_path / "this_run", _record_double)
     _ = _save_small_job(tmp_path / "other_run", record_other_source)
     other_store = DeltaTableDatabase(str(tmp_path / "other_run" / "store"))
-    node = PipelineJob.load(path, database=other_store).nodes["dbl"]
+    node = PipelineJob.load(path, database=other_store).nodes_by_label["dbl"]
     # Non-public on purpose: confirm the shared table exists, so this test checks
     # the per-record count, not the missing-table case.
     assert node._pipeline_database is not None
@@ -708,7 +709,9 @@ def test_saving_a_loaded_job_keeps_the_expected_rows(
     original = json.loads((saved / "job.json").read_text())["run"]["expected_rows"]
     run = json.loads(resaved.read_text())["run"]
     assert run["expected_rows"] == original
-    node = PipelineJob.load(str(resaved), database=InMemoryArrowDatabase()).nodes["dbl"]
+    node = PipelineJob.load(
+        str(resaved), database=InMemoryArrowDatabase()
+    ).nodes_by_label["dbl"]
     with pytest.warns(OrcapodDatabaseContentWarning, match="records 2 rows"):
         assert node.as_source().as_table().num_rows == 0
 
@@ -760,7 +763,7 @@ original, target, rebind, *slots = sys.argv[1:]
 job = PipelineJob.load(original)
 assert set(job.unbound_sources) == set(slots) - {"csv"}
 for slot in slots:
-    assert job.nodes[f"double_{slot}"].as_source().as_table().num_rows == 1
+    assert job.nodes_by_label[f"double_{slot}"].as_source().as_table().num_rows == 1
 if rebind == "True":
     job.bind(sources={"xs": ListSource("x", [99], source_id="replacement")})
     assert job.unbound_sources == ["ys"]
@@ -915,7 +918,9 @@ def test_loaded_function_node_with_nothing_stored_returns_zero_rows(
         data["run"]["expected_rows"]["dbl"] = 0
 
     path = _rewrite_job_file(saved, tmp_path, nothing_stored)
-    node = PipelineJob.load(path, database=InMemoryArrowDatabase()).nodes["dbl"]
+    node = PipelineJob.load(path, database=InMemoryArrowDatabase()).nodes_by_label[
+        "dbl"
+    ]
     with warnings.catch_warnings():
         # Zero expected and zero found: nothing to warn about.
         warnings.simplefilter("error", OrcapodDatabaseContentWarning)
@@ -938,8 +943,8 @@ def test_file_without_the_expected_rows_section_reads_without_a_check(
     with warnings.catch_warnings():
         warnings.simplefilter("error", OrcapodDatabaseContentWarning)
         job = PipelineJob.load(path, database=InMemoryArrowDatabase())
-        assert job.nodes["dbl"].as_source().as_table().num_rows == 0
-        stored = PipelineJob.load(path).nodes["dbl"].as_source()
+        assert job.nodes_by_label["dbl"].as_source().as_table().num_rows == 0
+        stored = PipelineJob.load(path).nodes_by_label["dbl"].as_source()
         assert stored.as_table().num_rows == 2
 
 
@@ -956,7 +961,9 @@ def test_a_file_with_the_old_stored_records_flag_loads_without_a_check(
     path = _rewrite_job_file(saved, tmp_path, old_flag)
     with warnings.catch_warnings():
         warnings.simplefilter("error", OrcapodDatabaseContentWarning)
-        node = PipelineJob.load(path, database=InMemoryArrowDatabase()).nodes["dbl"]
+        node = PipelineJob.load(path, database=InMemoryArrowDatabase()).nodes_by_label[
+            "dbl"
+        ]
         assert node.as_table().num_rows == 0
 
 
@@ -970,7 +977,7 @@ def test_loaded_function_node_without_store_says_how_to_attach_one(
         data["bindings"]["database"] = None
 
     job = PipelineJob.load(_rewrite_job_file(saved, tmp_path, drop_store))
-    node = job.nodes["dbl"]
+    node = job.nodes_by_label["dbl"]
     assert node.load_status == LoadStatus.UNAVAILABLE
     reads = (node.as_table, lambda: list(node.iter_data()), node.get_all_records)
     for read in reads:
@@ -994,7 +1001,7 @@ def test_binding_a_store_makes_a_storeless_loaded_node_readable(
 
     job = PipelineJob.load(_rewrite_job_file(saved, tmp_path, drop_store))
     job.bind(database=DeltaTableDatabase(str(saved / "store")))
-    assert job.nodes["dbl"].as_source().as_table().num_rows == 2
+    assert job.nodes_by_label["dbl"].as_source().as_table().num_rows == 2
 
 
 def test_loaded_job_still_cannot_run(saved: pathlib.Path) -> None:
@@ -1047,7 +1054,7 @@ def test_loaded_operator_rejects_direct_execution(
     from orcapod.channels import Channel
 
     job = _loaded_operator_only_job(tmp_path)
-    node = job.nodes["joined"]
+    node = job.nodes_by_label["joined"]
     if method == "async_execute":
         output: Channel[Any] = Channel()
 
@@ -1059,7 +1066,11 @@ def test_loaded_operator_rejects_direct_execution(
 
         assert asyncio.run(asyncio.wait_for(run(), timeout=5)) == []
     else:
-        args = (job.nodes["a"], job.nodes["b"]) if method == "execute" else ()
+        args = (
+            (job.nodes_by_label["a"], job.nodes_by_label["b"])
+            if method == "execute"
+            else ()
+        )
         with pytest.raises(RuntimeError, match="loaded.*cannot compute"):
             getattr(node, method)(*args)
 
@@ -1082,7 +1093,7 @@ def test_loaded_function_node_cannot_execute(saved: pathlib.Path) -> None:
     """``execute()`` on a loaded node raises: it has no function pod."""
     job = _load(saved)
     with pytest.raises(RuntimeError) as excinfo:
-        _ = job.nodes["dbl"].execute(job.nodes["dsrc"])
+        _ = job.nodes_by_label["dbl"].execute(job.nodes_by_label["dsrc"])
     assert str(excinfo.value) == (
         "FunctionJobNode 'dbl' was loaded by PipelineJob.load and has no function "
         "pod, so it cannot compute; fill it from the database with run(load_only=True), "
@@ -1096,7 +1107,7 @@ def test_loaded_function_node_cannot_async_execute(saved: pathlib.Path) -> None:
 
     from orcapod.channels import Channel
 
-    node = _load(saved).nodes["dbl"]
+    node = _load(saved).nodes_by_label["dbl"]
     inputs: Channel[Any] = Channel()
     output: Channel[Any] = Channel()
 
@@ -1121,7 +1132,7 @@ def test_loaded_operator_node_reads_empty_and_says_it_has_not_run(
     read raises, and its head points to ``run()`` and ``as_source()``."""
     from orcapod.core.streams import ViewStatus
 
-    node = _load(saved).nodes["joined"]
+    node = _load(saved).nodes_by_label["joined"]
     assert node.as_table().num_rows == 0
     assert list(node.iter_data()) == []
     head = node.head()
@@ -1181,7 +1192,7 @@ def test_unreconstructable_file_source_is_a_warning_with_the_reason(
         "source node 'csrc' itself, bind a source: job.bind(sources={'csrc': <source>})."
     )
     # The stored results downstream of the missing source are still readable.
-    assert job.nodes["inc"].as_source().as_table().num_rows == 2
+    assert job.nodes_by_label["inc"].as_source().as_table().num_rows == 2
 
 
 def test_unreconstructable_store_is_a_warning_with_the_remedy(
@@ -1213,15 +1224,15 @@ def test_unreconstructable_store_is_a_warning_with_the_remedy(
 def test_file_source_nodes_are_readable_after_load(saved: pathlib.Path) -> None:
     """CSV and Delta sources are rebuilt, so their nodes are readable."""
     job = _load(saved)
-    assert job.nodes["csrc"].as_table().num_rows == 2
-    assert job.nodes["tsrc"].as_table().num_rows == 2
+    assert job.nodes_by_label["csrc"].as_table().num_rows == 2
+    assert job.nodes_by_label["tsrc"].as_table().num_rows == 2
 
 
 def test_in_memory_source_node_is_readable_after_bind(saved: pathlib.Path) -> None:
     """An in-memory source node is readable once a source is bound to it."""
     job = _load(saved)
     job.bind(sources={"dsrc": _dict_source()})
-    assert job.nodes["dsrc"].as_table().num_rows == 2
+    assert job.nodes_by_label["dsrc"].as_table().num_rows == 2
 
 
 @pytest.mark.parametrize("method", ["as_table", "iter_data"])
@@ -1236,7 +1247,7 @@ def test_loaded_replay_operator_reads_an_absent_cache_table_as_no_rows(
     """
     from orcapod.types import CacheMode
 
-    node = _loaded_operator_only_job(tmp_path).nodes["joined"]
+    node = _loaded_operator_only_job(tmp_path).nodes_by_label["joined"]
     node.attach_databases(InMemoryArrowDatabase(), cache_mode=CacheMode.REPLAY)
     result = getattr(node, method)()
     if method == "iter_data":
@@ -1254,7 +1265,7 @@ def test_loaded_job_is_never_runnable(tmp_path: pathlib.Path) -> None:
 def test_loaded_function_run_rejects_computation(saved: pathlib.Path) -> None:
     """A loaded function's run entry point rejects before setting up a run."""
     with pytest.raises(RuntimeError, match="loaded.*cannot compute"):
-        _load(saved).nodes["dbl"].run()
+        _load(saved).nodes_by_label["dbl"].run()
 
 
 @pytest.mark.parametrize(

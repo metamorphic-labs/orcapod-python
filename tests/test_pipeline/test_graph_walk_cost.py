@@ -485,7 +485,7 @@ class TestPipelineJob:
     ) -> None:
         """Every job node's ``repr`` names its upstreams by class and label only."""
         job = _guarded_build_job(shape, monkeypatch)
-        for node in job.nodes.values():
+        for node in job.nodes_by_label.values():
             with _count_schema_queries(monkeypatch, _budget(shape)):
                 text = repr(node)
             assert len(text) < 500
@@ -495,7 +495,7 @@ class TestPipelineJob:
     ) -> None:
         """Asking the last node for its schema asks each node a bounded number of times."""
         job = _guarded_build_job(shape, monkeypatch)
-        last = list(job.nodes.values())[-1]
+        last = list(job.nodes_by_label.values())[-1]
         with _count_schema_queries(monkeypatch, _budget(shape)) as counter:
             last.output_schema()
             last.keys()
@@ -550,25 +550,29 @@ class TestMemoInvalidation:
         job = _rename_job()
         configs: list[dict[str, bool]] = [{}, {"system_tags": True}, {"meta": True}]
         before = {
-            (label, str(config)): job.nodes[label].output_schema(columns=config)
+            (label, str(config)): job.nodes_by_label[label].output_schema(
+                columns=config
+            )
             for label in ("renamed", "renamed_again")
             for config in configs
         }
-        assert job.nodes["renamed_again"].output_schema()[1]["z"] is int
+        assert job.nodes_by_label["renamed_again"].output_schema()[1]["z"] is int
 
         with pytest.raises(SourceSpecMismatchError, match="declared int"):
             if how == "bind":
                 job.bind(sources={"src": _one_row_source("a")})
             else:
-                job.nodes["src"].bound_source = _one_row_source("a")  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
+                job.nodes_by_label["src"].bound_source = _one_row_source("a")  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
 
         for label in ("renamed", "renamed_again"):
-            node = job.nodes[label]
+            node = job.nodes_by_label[label]
             assert isinstance(node, StreamBase)
             # Predict afresh: the test is about the schemas, not the memo.
             node._forget_output_schema()  # pyright: ignore[reportPrivateUsage]
         after = {
-            (label, str(config)): job.nodes[label].output_schema(columns=config)
+            (label, str(config)): job.nodes_by_label[label].output_schema(
+                columns=config
+            )
             for label in ("renamed", "renamed_again")
             for config in configs
         }
@@ -577,7 +581,7 @@ class TestMemoInvalidation:
     def test_setting_an_operator_nodes_upstreams_changes_its_schema(self) -> None:
         """Setting an operator node's ``upstreams`` changes its own schema."""
         job = _rename_job()
-        node = job.nodes["renamed"]
+        node = job.nodes_by_label["renamed"]
         assert node.output_schema()[1]["y"] is int
 
         node.upstreams = (_one_row_source(1.5),)
@@ -587,7 +591,7 @@ class TestMemoInvalidation:
     def test_setting_a_function_nodes_upstreams_changes_its_schema(self) -> None:
         """Setting a function node's ``upstreams`` changes its own schema."""
         job = _function_job()
-        node = job.nodes["plus_one"]
+        node = job.nodes_by_label["plus_one"]
         assert node.output_schema()[0]["id"] is int
         other = DictSource(
             [{"id": "one", "x": 1}],
@@ -611,8 +615,8 @@ class TestMemoInvalidation:
     def test_setting_upstreams_changes_downstream_schemas(self) -> None:
         """Setting a node's ``upstreams`` should change the schemas downstream of it."""
         job = _rename_job()
-        assert job.nodes["renamed_again"].output_schema()[1]["z"] is int
+        assert job.nodes_by_label["renamed_again"].output_schema()[1]["z"] is int
 
-        job.nodes["renamed"].upstreams = (_one_row_source(1.5),)
+        job.nodes_by_label["renamed"].upstreams = (_one_row_source(1.5),)
 
-        assert job.nodes["renamed_again"].output_schema()[1]["z"] is float
+        assert job.nodes_by_label["renamed_again"].output_schema()[1]["z"] is float

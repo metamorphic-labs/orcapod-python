@@ -91,7 +91,7 @@ def make_job(
             label="out",
         )
     if results is not None:
-        job.nodes["out"].attach_databases(
+        job.nodes_by_label["out"].attach_databases(
             pipeline_database=pipeline.at("mixed"), result_database=results
         )
     return job
@@ -234,9 +234,9 @@ def test_mixed_database_batches_keep_main_cadence(
         # The one promotion exception: main left these rows pending, even after
         # publishing their references. The fix promotes them at the batch boundary.
         assert promotions[RESULT] == result_batches
-    assert job.nodes["out"].as_table().num_rows == 5
+    assert job.nodes_by_label["out"].as_table().num_rows == 5
     if pipeline_kind != "noop":
-        assert job.nodes["out"].as_source().as_table().num_rows == 5
+        assert job.nodes_by_label["out"].as_source().as_table().num_rows == 5
 
 
 @pytest.mark.parametrize(("every", "batches"), [(1, [1] * 5), (3, [3, 2])])
@@ -284,7 +284,7 @@ def test_low_async_concurrency_preserves_durable_rows_and_pipeline_commits(
 
         assert delta_history(pipeline, PIPELINE) == commits_of(batches)
         reopened = make_job(DeltaTableDatabase(pipeline), DeltaTableDatabase(results))
-        table = reopened.nodes["out"].as_source().as_table()
+        table = reopened.nodes_by_label["out"].as_source().as_table()
         durable_rows[concurrency] = {
             (row["tag"], row["group"], row["y"]) for row in table.to_pylist()
         }
@@ -326,8 +326,8 @@ def test_noop_result_store_keeps_pipeline_records(
     run(job, asynchronous, 3)
     assert delta_history(tmp_path, PIPELINE) == commits_of([3, 2])
     assert not results.list_table_paths()
-    assert job.nodes["out"].as_table().num_rows == 5
-    assert job.nodes["out"].as_source().as_table().num_rows == 0
+    assert job.nodes_by_label["out"].as_table().num_rows == 5
+    assert job.nodes_by_label["out"].as_source().as_table().num_rows == 0
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -367,7 +367,7 @@ def test_promoting_memory_results_preserves_public_read_views(
     job = make_job(DeltaTableDatabase(tmp_path), memory)
     run(job, asynchronous, 3)
     assert observed == ([5, 5] if asynchronous else [3, 5])
-    joined = job.nodes["out"].get_all_records()
+    joined = job.nodes_by_label["out"].get_all_records()
     assert joined is not None and joined.num_rows == 5
 
 
@@ -599,7 +599,7 @@ def test_complete_protocol_database_preserves_main_rows_and_flushes(
         None if placement == "shared" else result_store,
     )
     run(job, asynchronous, every=2)
-    node = job.nodes["out"]
+    node = job.nodes_by_label["out"]
     assert sorted(cast(list[int], node.as_table()["y"].to_pylist())) == [
         10,
         13,

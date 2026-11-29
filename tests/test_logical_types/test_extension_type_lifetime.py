@@ -1595,9 +1595,9 @@ _CHILD = '''
         job = PipelineJob.load(work + "/job.json", database=database)
         job.bind({"readings": source()})
         summary = run(job, load_only=True)
-        produced = summary.nodes["produce"]
+        produced = summary.nodes_by_label["produce"]
         assert (produced.reused, produced.computed, produced.failed) == (4, 0, 0), summary
-    node = job.nodes["produce"]
+    node = job.nodes_by_label["produce"]
     assert node.keys()[1] == OUTPUT_KEYS, node.keys()
     columns = node.as_table().column_names
     assert tuple(column for column in columns if column in OUTPUT_KEYS) == OUTPUT_KEYS, columns

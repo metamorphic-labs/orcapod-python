@@ -182,8 +182,8 @@ def test_nested_output_nullability(
         )
         with pytest.warns(RowFailuresWarning):
             job.run(orchestrator=orchestrator, observer=observer)
-        assert job.nodes["bad"].as_table().num_rows == 0
-        assert job.nodes["good"].as_table().num_rows == 1
+        assert job.nodes_by_label["bad"].as_table().num_rows == 0
+        assert job.nodes_by_label["good"].as_table().num_rows == 1
         [error] = observer.crashes
         assert isinstance(error, OutputTypeError)
         assert f"{position} is NoneType" in str(error)

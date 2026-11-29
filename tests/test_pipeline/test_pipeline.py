@@ -235,7 +235,7 @@ class TestCompileMutatesNodes:
         _ = job.run()
 
         # After run, nodes["adder"] is the exec node
-        exec_node = job.nodes["adder"]
+        exec_node = job.nodes_by_label["adder"]
         assert isinstance(exec_node, FunctionJobNode)
         assert exec_node._pipeline_database is not None
 
@@ -247,7 +247,7 @@ class TestCompileMutatesNodes:
             Join()(src_a, src_b, label="joiner")
         _ = job.run()
 
-        exec_node = job.nodes["joiner"]
+        exec_node = job.nodes_by_label["joiner"]
         assert isinstance(exec_node, OperatorJobNode)
         assert exec_node._pipeline_database is not None
 
@@ -269,7 +269,7 @@ class TestFunctionDatabaseHandling:
             pod(joined, label="adder")
         _ = job.run()
 
-        exec_node = job.nodes["adder"]
+        exec_node = job.nodes_by_label["adder"]
         assert isinstance(exec_node, FunctionJobNode)
         # Verify the exec node has databases attached
         assert exec_node._pipeline_database is not None
@@ -373,7 +373,7 @@ class TestAutoCompileAndRun:
         _ = job.run()
 
         # After run, function node should have records
-        node = job.nodes["adder"]
+        node = job.nodes_by_label["adder"]
         records = node.get_all_records()
         assert records is not None
         assert records.num_rows == 2  # two input rows (a, b)
@@ -420,11 +420,11 @@ class TestEndToEnd:
 
         _ = job.run()
 
-        fn_records = job.nodes["adder"].get_all_records()
+        fn_records = job.nodes_by_label["adder"].get_all_records()
         assert fn_records is not None
         assert fn_records.num_rows == 2
 
-        table = job.nodes["adder"].as_table()
+        table = job.nodes_by_label["adder"].as_table()
         totals = sorted(cast(list[int], table.column("total").to_pylist()))
         assert totals == [110, 220]
 
@@ -447,7 +447,7 @@ class TestHashChainDetaching:
             joined = Join()(src_a, src_b)
             pod(joined, label="adder")
         _ = job.run()
-        fn_node = job.nodes["adder"]
+        fn_node = job.nodes_by_label["adder"]
         derived = fn_node.as_source()
         # DerivedSource uses RootSource hash (schema-only), not topology hash
         assert derived.pipeline_hash() != fn_node.pipeline_hash()
@@ -462,7 +462,7 @@ class TestHashChainDetaching:
             joined = Join()(src_a, src_b)
             pod(joined, label="adder")
         _ = job.run()
-        fn_node = job.nodes["adder"]
+        fn_node = job.nodes_by_label["adder"]
         derived = fn_node.as_source()
         assert derived.content_hash() != fn_node.content_hash()
 
@@ -476,7 +476,7 @@ class TestHashChainDetaching:
             joined = Join()(src_a, src_b)
             pod(joined, label="adder")
         _ = job.run()
-        fn_node = job.nodes["adder"]
+        fn_node = job.nodes_by_label["adder"]
         derived1 = fn_node.as_source()
         derived2 = fn_node.as_source()
         assert derived1.pipeline_hash() == derived2.pipeline_hash()
@@ -505,7 +505,7 @@ class TestHashGraph:
         pipeline = job.pipeline
         g = pipeline.graph
         assert len(g.edges) > 0
-        joiner_hash = job.pipeline.nodes["joiner"].content_hash().to_string()
+        joiner_hash = job.pipeline.nodes["joiner"].node_hash().to_string()
         assert joiner_hash in g.nodes
 
     def test_graph_multi_node_has_more_edges_than_single_node(self, pipeline_db):
@@ -535,7 +535,7 @@ class TestHashGraph:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
         g = pipeline.graph
-        joiner_hash = pipeline.joiner.content_hash().to_string()
+        joiner_hash = pipeline.joiner.node_hash().to_string()
         # Predecessors of joiner are source nodes
         for src_hash in g.predecessors(joiner_hash):
             assert g.nodes[src_hash].get("node_type") == "source"
@@ -547,7 +547,7 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        joiner_hash = pipeline.joiner.content_hash().to_string()
+        joiner_hash = pipeline.joiner.node_hash().to_string()
         assert pipeline.graph.nodes[joiner_hash].get("node_type") == "operator"
 
     def test_graph_node_type_function(self, pipeline_db):
@@ -560,7 +560,7 @@ class TestHashGraph:
             joined = Join()(src_a, src_b)
             pod(joined, label="adder")
         pipeline = job.pipeline
-        adder_hash = pipeline.adder.content_hash().to_string()
+        adder_hash = pipeline.adder.node_hash().to_string()
         assert pipeline.graph.nodes[adder_hash].get("node_type") == "function"
 
     def test_graph_label_attribute(self, pipeline_db):
@@ -570,7 +570,7 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="my_join")
         pipeline = job.pipeline
-        joiner_hash = pipeline.my_join.content_hash().to_string()
+        joiner_hash = pipeline.my_join.node_hash().to_string()
         assert pipeline.graph.nodes[joiner_hash].get("label") == "my_join"
 
     def test_graph_pipeline_hash_attribute(self, pipeline_db):
@@ -580,7 +580,7 @@ class TestHashGraph:
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        joiner_hash = pipeline.joiner.content_hash().to_string()
+        joiner_hash = pipeline.joiner.node_hash().to_string()
         stored_ph = pipeline.graph.nodes[joiner_hash].get("pipeline_hash")
         assert stored_ph is not None
         assert stored_ph == pipeline.joiner.pipeline_hash().to_string()
@@ -610,7 +610,7 @@ class TestCompileDoesNotTriggerExecution:
         assert not isinstance(pre_run_node, FunctionJobNode)
         # Running should work correctly
         _ = job.run()
-        table = job.nodes["adder"].as_table()
+        table = job.nodes_by_label["adder"].as_table()
         assert table.num_rows == 2
 
 
@@ -679,7 +679,7 @@ class TestSourceNodeNoCaching:
             joined = Join()(src_a, src_b)
             pod(joined, label="adder")
         _ = job.run()
-        records = job.nodes["adder"].get_all_records()
+        records = job.nodes_by_label["adder"].get_all_records()
         assert records is not None
         assert records.num_rows == 2
         source_nodes = [
@@ -702,7 +702,7 @@ class TestSourceNodeNoCaching:
             joined = Join()(cached_a, cached_b)
             pod(joined, label="adder")
         _ = job.run()
-        records = job.nodes["adder"].get_all_records()
+        records = job.nodes_by_label["adder"].get_all_records()
         assert records is not None
         assert records.num_rows == 2
 

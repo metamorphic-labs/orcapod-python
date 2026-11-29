@@ -43,7 +43,7 @@ def build(store: InMemoryArrowDatabase) -> PipelineJob:
 
 def stored_ids(job: PipelineJob) -> dict[str, uuid.UUID]:
     """Stored ``__data_id`` by tag ``k``."""
-    records = job.nodes["node"].get_all_records(all_info=True)
+    records = job.nodes_by_label["node"].get_all_records(all_info=True)
     assert records is not None
     return {
         k: uuid.UUID(bytes=bytes(i))
@@ -59,7 +59,7 @@ def read_back_ids(job: PipelineJob) -> dict[str, uuid.UUID]:
     """Datagram id of each row the node yields, by tag ``k``."""
     return {
         str(tag.as_dict()["k"]): data.datagram_uuid
-        for tag, data in job.nodes["node"].iter_data()
+        for tag, data in job.nodes_by_label["node"].iter_data()
     }
 
 
@@ -130,9 +130,11 @@ def test_a_read_back_row_is_the_same_row_apart_from_its_id() -> None:
     store = InMemoryArrowDatabase()
     first = build(store)
     _ = first.run(orchestrator=SyncPipelineOrchestrator())
-    computed = {t.as_dict()["k"]: d for t, d in first.nodes["node"].iter_data()}
+    computed = {
+        t.as_dict()["k"]: d for t, d in first.nodes_by_label["node"].iter_data()
+    }
     second = build(store)
-    for tag, data in second.nodes["node"].iter_data():
+    for tag, data in second.nodes_by_label["node"].iter_data():
         before = computed[tag.as_dict()["k"]]
         assert data.content_hash() == before.content_hash()
         assert data.source_info() == before.source_info()

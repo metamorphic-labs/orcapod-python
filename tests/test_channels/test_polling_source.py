@@ -1911,7 +1911,7 @@ def test_join_name_and_node_hashes_use_warm_polling_digest(
     for method in ("identity", "schema", "poll", "fetch"):
         monkeypatch.setattr(impl, method, unexpected_callback)
     assert direct.name_chain() and direct.node_hash()
-    joined = job.nodes["joined"]
+    joined = job.nodes_by_label["joined"]
     assert joined.name_chain() and joined.node_hash()
 
 
@@ -1964,8 +1964,8 @@ def test_derived_polling_chains_reuse_bound_source_digest(
     job = PipelineJob(name="polling_origin", database=database)
     with job:
         _ = initial.select_data_columns(["v"], label="projection")
-    slot = job.nodes["input"]
-    origin = job.nodes["projection"]
+    slot = job.nodes_by_label["input"]
+    origin = job.nodes_by_label["projection"]
     assert isinstance(slot, SourceJobNode)
     assert isinstance(origin, OperatorJobNode)
     derived = origin.as_source(source_id="derived")

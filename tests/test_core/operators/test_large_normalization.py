@@ -131,7 +131,8 @@ def _job_tables(
         OPERATORS[operator](build_source(source, n_rows, tmp_path), n_rows, "op")
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     tables = {
-        label: node.as_table(columns=ALL_COLUMNS) for label, node in job.nodes.items()
+        label: node.as_table(columns=ALL_COLUMNS)
+        for label, node in job.nodes_by_label.items()
     }
     return tables.pop("op"), list(tables.values())
 

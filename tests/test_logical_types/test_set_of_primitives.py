@@ -112,11 +112,11 @@ class TestJobRoundTrip:
         job = _run_job(
             _database(database_kind, tmp_path), declared, value, use_async=use_async
         )
-        node = job.nodes["produce"]
+        node = job.nodes_by_label["produce"]
         assert _out_values(node) == [value]
         assert all(isinstance(v, set) for v in _out_values(node))
 
-        got = job.nodes["consume"].as_table().column("got").to_pylist()
+        got = job.nodes_by_label["consume"].as_table().column("got").to_pylist()
         assert got == ["set"]
 
         stored = node.as_source()
@@ -130,7 +130,7 @@ def test_stored_arrow_type_is_the_set_container(element: str) -> None:
     """The stored column is ``extension<set[<element Arrow type>]>`` over ``large_list``."""
     element_type, value, element_text = PRIMITIVE_SETS[element]
     job = _run_job(InMemoryArrowDatabase(), set[element_type], value, use_async=False)
-    arrow_type = job.nodes["produce"].as_table().schema.field("out").type
+    arrow_type = job.nodes_by_label["produce"].as_table().schema.field("out").type
     assert isinstance(arrow_type, pa.ExtensionType)
     assert arrow_type.extension_name == f"set[{element_text}]"
     assert json.loads(arrow_type.__arrow_ext_serialize__()) == {
@@ -205,11 +205,11 @@ def test_list_of_a_primitive_is_unchanged(
 ) -> None:
     """``list[T]`` of a primitive stays a plain ``large_list`` and reads back as a list."""
     job = _run_job(InMemoryArrowDatabase(), declared, value, use_async=False)
-    node = job.nodes["produce"]
+    node = job.nodes_by_label["produce"]
     assert node.as_table().schema.field("out").type == arrow_type
     assert _out_values(node) == [value]
     assert _out_values(node.as_source()) == [value]
-    assert job.nodes["consume"].as_table().column("got").to_pylist() == [
+    assert job.nodes_by_label["consume"].as_table().column("got").to_pylist() == [
         "list[" + ",".join(type(x).__name__ for x in value) + "]"
     ]
 
@@ -249,8 +249,10 @@ def test_nested_and_optional_sets_reach_a_downstream_pod_as_sets(
 ) -> None:
     """A set inside a list, and an optional set, reach a downstream pod as sets."""
     job = _run_job(InMemoryArrowDatabase(), declared, value, use_async=False)
-    assert job.nodes["consume"].as_table().column("got").to_pylist() == [expected]
-    assert _out_values(job.nodes["produce"].as_source()) == [value]
+    assert job.nodes_by_label["consume"].as_table().column("got").to_pylist() == [
+        expected
+    ]
+    assert _out_values(job.nodes_by_label["produce"].as_source()) == [value]
 
 
 def test_a_set_inside_a_dict_value_is_refused() -> None:
@@ -276,7 +278,7 @@ _FRESH_READ = textwrap.dedent(
     from orcapod.databases import DeltaTableDatabase
 
     job = PipelineJob.load(sys.argv[1], database=DeltaTableDatabase(sys.argv[2]))
-    stored = job.nodes["produce"].as_source()
+    stored = job.nodes_by_label["produce"].as_source()
     _, data = next(iter(stored.iter_data()))
     value = data.as_dict()["out"]
     print(json.dumps({
@@ -305,7 +307,7 @@ def test_a_loaded_job_in_a_fresh_process_reads_a_set(case: str, tmp_path: Path) 
     job = _run_job(DeltaTableDatabase(store), declared, value, use_async=False)
     saved = tmp_path / "job.json"
     job.save(saved)
-    _, data = next(iter(job.nodes["produce"].as_source().iter_data()))
+    _, data = next(iter(job.nodes_by_label["produce"].as_source().iter_data()))
     in_process_hash = data.content_hash().to_string()
 
     result = subprocess.run(
@@ -445,7 +447,7 @@ _LOAD_THEN_DECLARE = textwrap.dedent(
     from orcapod.sources import DictSource
 
     job = PipelineJob.load(sys.argv[1], database=DeltaTableDatabase(sys.argv[2]))
-    stored = job.nodes["produce"].as_source()
+    stored = job.nodes_by_label["produce"].as_source()
     _, data = next(iter(stored.iter_data()))
     loaded = data.as_dict()["out"]
     source = DictSource(

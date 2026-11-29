@@ -77,7 +77,7 @@ def _save(tmp_path: Path, db: Any, cache_mode: CacheMode | None = None) -> Path:
             label="inc",
         )
     if cache_mode is not None:
-        job.nodes["joined"].attach_databases(
+        job.nodes_by_label["joined"].attach_databases(
             pipeline_database=db.at(JOB), cache_mode=cache_mode
         )
     job.run()
@@ -110,23 +110,25 @@ def test_a_load_only_run_fills_a_loaded_job_and_writes_nothing(
     before = _snapshot(db)
     loaded = _bound(path, db)
     for label in ("dbl", "joined", "inc"):
-        assert loaded.nodes[label].as_table().num_rows == 0, label
+        assert loaded.nodes_by_label[label].as_table().num_rows == 0, label
     if orchestrator == "sync":
         summary = loaded.run(load_only=True)
     else:
         summary = asyncio.run(loaded.run_async(load_only=True))
     assert summary.load_only
-    assert summary.nodes["dbl"].reused == 2
-    assert summary.nodes["inc"].reused == 2
+    assert summary.nodes_by_label["dbl"].reused == 2
+    assert summary.nodes_by_label["inc"].reused == 2
     assert _snapshot(db) == before
-    dbl = {r["id"]: r["dbl"] for r in loaded.nodes["dbl"].as_table().to_pylist()}
+    dbl = {
+        r["id"]: r["dbl"] for r in loaded.nodes_by_label["dbl"].as_table().to_pylist()
+    }
     assert dbl == {0: 10, 1: 20}
-    joined = loaded.nodes["joined"].as_table().to_pylist()
+    joined = loaded.nodes_by_label["joined"].as_table().to_pylist()
     assert sorted((r["id"], r["dbl"], r["y"]) for r in joined) == [
         (0, 10, 3),
         (1, 20, 4),
     ]
-    assert loaded.nodes["dbl"].head().status is ViewStatus.LOADED_ONLY
+    assert loaded.nodes_by_label["dbl"].head().status is ViewStatus.LOADED_ONLY
 
 
 def test_nodes_below_an_unbound_source_stay_empty(tmp_path: Path) -> None:
@@ -134,10 +136,10 @@ def test_nodes_below_an_unbound_source_stay_empty(tmp_path: Path) -> None:
     loaded = PipelineJob.load(_save(tmp_path, db), database=db)
     summary = loaded.run(load_only=True)
     # The CSV source is rebuilt from its file; the in-memory ones are not saved.
-    assert loaded.nodes["inc"].as_table().num_rows == 2
-    assert loaded.nodes["dbl"].as_table().num_rows == 0
-    assert loaded.nodes["joined"].as_table().num_rows == 0
-    assert "dbl" not in summary.nodes
+    assert loaded.nodes_by_label["inc"].as_table().num_rows == 2
+    assert loaded.nodes_by_label["dbl"].as_table().num_rows == 0
+    assert loaded.nodes_by_label["joined"].as_table().num_rows == 0
+    assert "dbl" not in summary.nodes_by_label
 
 
 def test_a_loaded_job_still_cannot_compute(tmp_path: Path) -> None:
@@ -146,16 +148,16 @@ def test_a_loaded_job_still_cannot_compute(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match=r"run\(load_only=True\)"):
         loaded.run()
     with pytest.raises(RuntimeError, match=r"run\(load_only=True\)"):
-        loaded.nodes["dbl"].run()
+        loaded.nodes_by_label["dbl"].run()
 
 
 def test_a_loaded_node_runs_load_only_with_what_it_depends_on(tmp_path: Path) -> None:
     db = InMemoryArrowDatabase()
     loaded = _bound(_save(tmp_path, db), db)
-    view = loaded.nodes["joined"].run(load_only=True)
+    view = loaded.nodes_by_label["joined"].run(load_only=True)
     assert view.as_table().num_rows == 2
-    assert loaded.nodes["dbl"].as_table().num_rows == 2
-    summary = loaded.nodes["joined"].last_run
+    assert loaded.nodes_by_label["dbl"].as_table().num_rows == 2
+    summary = loaded.nodes_by_label["joined"].last_run
     assert summary is not None and summary.load_only
 
 
@@ -165,10 +167,10 @@ def test_a_loaded_replay_operator_replays_its_run_in_a_load_only_run(
     db = InMemoryArrowDatabase()
     path = _save(tmp_path, db, cache_mode=CacheMode.LOG)
     loaded = _bound(path, db)
-    loaded.nodes["joined"].attach_databases(
+    loaded.nodes_by_label["joined"].attach_databases(
         pipeline_database=db.at(JOB), cache_mode=CacheMode.REPLAY
     )
     before = _snapshot(db)
     loaded.run(load_only=True)
     assert _snapshot(db) == before
-    assert loaded.nodes["joined"].as_table().num_rows == 2
+    assert loaded.nodes_by_label["joined"].as_table().num_rows == 2

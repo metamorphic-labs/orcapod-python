@@ -57,13 +57,13 @@ def _bound_job(order: tuple[str, str], roles: Any) -> PipelineJob:
     job = PipelineJob(name="declared_one_data_tag", database=InMemoryArrowDatabase())
     with job:
         _source(True, order, roles).select_data_columns(["y", "x"], label="selected")
-    slot = next(label for label in job.nodes if label != "selected")
+    slot = next(label for label in job.nodes_by_label if label != "selected")
     job.bind(sources={slot: _source(False, order, roles)})
     return job
 
 
 def _rows(job: PipelineJob) -> list[dict[str, Any]]:
-    table = job.nodes["selected"].as_table()
+    table = job.nodes_by_label["selected"].as_table()
     return sorted(table.to_pylist(), key=lambda row: row["j"])
 
 

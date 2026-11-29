@@ -382,7 +382,7 @@ def test_multi_output_containers_are_checked_before_values_are_unpacked(
                 _ = asyncio.run(job.run_async(observer=observer))
             else:
                 _ = job.run(observer=observer)
-        node = job.nodes["result"]
+        node = job.nodes_by_label["result"]
         assert node.as_table().num_rows == 0
         stored = node.get_all_records()
         assert stored is None or stored.num_rows == 0
@@ -530,7 +530,7 @@ class TestPipelineJobRowFailure:
             half.pod(make_source((1, 2, 3)), label="half")
         job.run(orchestrator=orchestrator_cls(), observer=observer)
 
-        table = job.nodes["half"].as_table()
+        table = job.nodes_by_label["half"].as_table()
         assert sorted(zip(table["k"].to_pylist(), table["y"].to_pylist())) == [
             ("r1", 1),
             ("r3", 3),
@@ -557,7 +557,7 @@ class TestPipelineJobRowFailure:
         with job:
             pod.pod(make_source((1,)), label="nothing")
         job.run(orchestrator=orchestrator_cls())
-        assert job.nodes["nothing"].as_table().num_rows == 0
+        assert job.nodes_by_label["nothing"].as_table().num_rows == 0
 
 
 # Developer decision, November 12: former warning conversions now fail.
@@ -625,7 +625,7 @@ class TestRejectedConversions:
         assert len(recorder.crashes) == 1
         assert type(recorder.crashes[0]) is errors.OutputTypeError
         assert str(recorder.crashes[0]) == str(caught.value)
-        assert job.nodes["bad"].as_table().num_rows == 0
+        assert job.nodes_by_label["bad"].as_table().num_rows == 0
 
 
 class Count(enum.IntEnum):
@@ -739,7 +739,7 @@ class TestDownstreamSeesStoredValue:
             job.run(orchestrator=orchestrator_cls())
         # Stored rows decode numeric subclasses using their declared storage type.
         assert received == [expected]
-        stored = job.nodes["up"].as_table()["y"].to_pylist()
+        stored = job.nodes_by_label["up"].as_table()["y"].to_pylist()
         assert stored == [expected]
 
     @pytest.mark.parametrize(("declared", "returned", "expected"), DOWNSTREAM)
@@ -784,7 +784,7 @@ class TestRejectionInPipelineJob:
         with job:
             pod.pod(make_source((1,)), label="rejected")
         job.run(orchestrator=orchestrator_cls(), observer=observer)
-        assert job.nodes["rejected"].as_table().num_rows == 0
+        assert job.nodes_by_label["rejected"].as_table().num_rows == 0
         assert len(observer.crashes) == 1
         assert isinstance(observer.crashes[0], errors.OutputTypeError)
 
@@ -889,7 +889,7 @@ class TestUnifiedOutputBoundary:
         assert len(observer.crashes) == 1
         assert type(observer.crashes[0]) is errors.OutputTypeError
         assert str(observer.crashes[0]) == str(standalone.value) == str(table.value)
-        assert job.nodes["invalid"].as_table().num_rows == 0
+        assert job.nodes_by_label["invalid"].as_table().num_rows == 0
         assert "Cannot store" not in str(standalone.value)
 
     def test_structural_equivalence_still_checks_fields(self) -> None:
@@ -977,7 +977,7 @@ class TestSubclassOutputs:
         with job:
             first.pod(make_source(), label="base")
         job.run(orchestrator=orchestrator_cls())
-        table = job.nodes["base"].get_all_records()
+        table = job.nodes_by_label["base"].get_all_records()
         assert table is not None
         assert table.schema.field("y").type.storage_type.names == ["count"]
         stored = Data(table.select(["y"]))
@@ -1015,7 +1015,7 @@ class TestSubclassOutputs:
         with job:
             pod.pod(make_source(), label="result")
         job.run(orchestrator=orchestrator_cls())
-        assert job.nodes["result"].as_table()["y"].to_pylist() == [stored]
+        assert job.nodes_by_label["result"].as_table()["y"].to_pylist() == [stored]
 
 
 @dataclass
@@ -1066,7 +1066,7 @@ def test_declared_saver_for_nested_subclasses(
     with job:
         pod.pod(make_source(), label="base")
     job.run(orchestrator=orchestrator_cls())
-    table = job.nodes["base"].get_all_records()
+    table = job.nodes_by_label["base"].get_all_records()
     assert table is not None
     arrow_type = table.schema.field("y").type.storage_type
     decoded = cast(Any, Data(table.select(["y"])).as_dict()["y"])
@@ -1183,7 +1183,7 @@ class TestDeclaredLiteral:
         with job:
             make_pod(Literal[1], 1.5).pod(make_source(), label="node")
         job.run(orchestrator=orchestrator_cls())
-        table = job.nodes["node"].get_all_records()
+        table = job.nodes_by_label["node"].get_all_records()
         assert table is None or table.num_rows == 0
 
 
@@ -1212,7 +1212,7 @@ class TestSubclassOnlyFieldsDownstream:
             made = make_extended_reading.pod(make_source(xs), label="make")
             read_extra_field.pod(made, label="down")
         job.run(orchestrator=orchestrator_cls())
-        table = job.nodes["down"].get_all_records()
+        table = job.nodes_by_label["down"].get_all_records()
         assert table is not None
         return {row["k"]: row["z"] for row in table.select(["k", "z"]).to_pylist()}
 

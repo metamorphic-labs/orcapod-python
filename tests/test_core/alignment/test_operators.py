@@ -398,7 +398,7 @@ def run_case(case: OpCase, scenario: str, input_order: str, orchestrator: str) -
         output = case.build(sources)
     label = output.label
     job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    return job.nodes[label], sources
+    return job.nodes_by_label[label], sources
 
 
 def job_case_params() -> list[Any]:

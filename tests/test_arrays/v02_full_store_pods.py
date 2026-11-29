@@ -92,7 +92,7 @@ def build_job(
         if with_sink:
             sink: Any = sink_pod(deliver)
             sink.process(ones, label="sink")
-    job.nodes["select"].attach_databases(
+    job.nodes_by_label["select"].attach_databases(
         pipeline_database=store.at(JOB_NAME),
         cache_mode=CacheMode.LOG if cache_mode is None else cache_mode,
     )

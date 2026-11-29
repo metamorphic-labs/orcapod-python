@@ -96,7 +96,7 @@ class TestPipelineTracker:
         tracker.compile()
 
         # The tracker should have recorded at least one node
-        assert len(tracker.nodes) >= 1
+        assert len(tracker.nodes_by_label) >= 1
 
     def test_reset_clears_state(self):
         mgr = BasicTrackerManager()
@@ -109,7 +109,7 @@ class TestPipelineTracker:
         tracker.record_function_pod_invocation(pod, stream)
 
         tracker.reset()
-        assert len(tracker.nodes) == 0
+        assert len(tracker.nodes_by_label) == 0
 
     def test_compile_builds_graph(self):
         mgr = BasicTrackerManager()

@@ -87,7 +87,7 @@ def _run_labelled(db_root: Path) -> tuple[int, list[Labelled]]:
         )
     # One commit per row, so the result table has one file per row to compact.
     job.run(commit_every_rows=1)
-    values = [data.as_dict()["q"] for _, data in job.nodes["echo"].iter_data()]
+    values = [data.as_dict()["q"] for _, data in job.nodes_by_label["echo"].iter_data()]
     return len(calls), sorted(values, key=lambda v: v.n)
 
 

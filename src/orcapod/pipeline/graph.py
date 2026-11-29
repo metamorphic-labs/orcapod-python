@@ -16,6 +16,7 @@ from orcapod.core.nodes import (
 )
 from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
+from orcapod.core.identity_chains import graph_key
 from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.protocols import core_protocols as cp
@@ -92,6 +93,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         self._auto_compile = auto_compile
         # A loaded blueprint's operator input keys in argument order (ITL-1417).
         self._loaded_input_keys: dict[str, list[str]] = {}
+        self._saved_keys: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Context manager — respects auto_compile flag
@@ -172,8 +174,23 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         raise
                     retained[key] = stored
         nodes: dict[str, Any] = {}
-        key_of = {id(node): key for key, node in self._persistent_node_map.items()}
-        for content_hash_str, node in self._persistent_node_map.items():
+        # The file format still uses the legacy keys at every reference site.
+        file_keys = dict(self._saved_keys)
+        for key, node in self._persistent_node_map.items():
+            captured = self._capture_keys.get(key)
+            if key in self._saved_keys:
+                file_keys[key] = self._saved_keys[key]
+            elif captured is not None:
+                original = self._invocation_lut.get(captured)
+                if original is None:
+                    original = self._source_streams[captured]
+                file_keys[key] = original.content_hash().to_string()
+            else:
+                file_keys[key] = node.content_hash().to_string()
+        key_of = {
+            id(node): file_keys[key] for key, node in self._persistent_node_map.items()
+        }
+        for node_key, node in self._persistent_node_map.items():
             try:
                 type_converter = node.data_context.type_converter
             except (AttributeError, TypeError):
@@ -193,14 +210,12 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
 
             try:
                 output_schema: dict[str, Any] = (
-                    copy.deepcopy(slot_types[content_hash_str])
-                    if content_hash_str in slot_types
-                    else serialize_arrow_schemas(
-                        *arrow_types[content_hash_str], type_converter
-                    )
-                    if content_hash_str in arrow_types
-                    else dict(retained[content_hash_str])
-                    if content_hash_str in retained
+                    copy.deepcopy(slot_types[node_key])
+                    if node_key in slot_types
+                    else serialize_arrow_schemas(*arrow_types[node_key], type_converter)
+                    if node_key in arrow_types
+                    else dict(retained[node_key])
+                    if node_key in retained
                     # Only this branch reads the node's Python schema: a loaded node
                     # whose saved schema names an unregistered logical type keeps
                     # its retained texts above, and saving again never asks for a
@@ -233,7 +248,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     # The slot's column types from the one writer (ITL-640): its own
                     # Arrow pair, or, while unresolved, the Arrow type texts it was
                     # loaded with, every column (an int32 stays int32).
-                    saved = slot_types[content_hash_str]
+                    saved = slot_types[node_key]
                     descriptor["source_config"] = {
                         "source_type": "node",
                         "name": node.name,
@@ -298,14 +313,18 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         )
                     descriptor["table_scope"] = node._table_scope
 
-            nodes[content_hash_str] = descriptor
+            nodes[file_keys[node_key]] = descriptor
 
         output: dict[str, Any] = {
             "orcapod_pipeline_version": PIPELINE_FORMAT_VERSION,
             "orcapod_version": orcapod.__version__,
             "pipeline": {"name": list(self._name)},
             "nodes": nodes,
-            "edges": [list(edge) for edge in self._graph_edges],
+            "edges": sorted(
+                [file_keys[up], file_keys[down]]
+                for up, down in self._graph_edges
+                if up in file_keys and down in file_keys
+            ),
         }
 
         path = Path(path)
@@ -622,19 +641,35 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     descriptor, input_stream=upstream_node
                 )
 
-        # Keep old files' edge order only for the legacy input-order fallback above.
-        edges = sorted((up, down) for up, down in edges)
-        reconstructed = cls._ordered_node_map(reconstructed, edge_graph)
-
-        # Build Pipeline instance
-        pipeline = cls(name=name, auto_compile=False)
-        pipeline._loaded_output_schemas = {
-            node_hash: descriptor["output_schema"]
-            for node_hash, descriptor in nodes_data.items()
-            if isinstance(descriptor.get("output_schema"), dict)
+        # Reconstruct on the wire keys first, then translate every graph reference.
+        file_to_graph = {
+            key: graph_key(reconstructed.get(key), legacy_key=key) for key in edge_graph
         }
-        pipeline._persistent_node_map = dict(reconstructed)
-        pipeline._loaded_input_keys = loaded_input_keys
+        reconstructed = cls._ordered_node_map(reconstructed, edge_graph)
+        reconstructed = {
+            file_to_graph[key]: node for key, node in reconstructed.items()
+        }
+        edges = sorted(
+            (file_to_graph[up], file_to_graph[down])
+            for up, down in edges
+            if up in file_to_graph and down in file_to_graph
+        )
+
+        pipeline = cls(name=name, auto_compile=False)
+        pipeline._saved_keys = {value: key for key, value in file_to_graph.items()}
+        pipeline._loaded_output_schemas = {
+            file_to_graph[key]: descriptor["output_schema"]
+            for key, descriptor in nodes_data.items()
+            if key in file_to_graph
+            and isinstance(descriptor.get("output_schema"), dict)
+        }
+        pipeline._persistent_node_map = reconstructed
+        pipeline._loaded_input_keys = {
+            file_to_graph[key]: [
+                file_to_graph[up] for up in upstreams if up in file_to_graph
+            ]
+            for key, upstreams in loaded_input_keys.items()
+        }
 
         nodes_by_label: dict[str, GraphNode] = {}
         for node in reconstructed.values():
@@ -649,7 +684,10 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     nodes_by_label[node.label] = node
         pipeline._nodes = nodes_by_label
 
-        node_dag: OrcaDAG[GraphNode] = OrcaDAG()
+        keys_by_object = {id(node): key for key, node in reconstructed.items()}
+        node_dag: OrcaDAG[GraphNode] = OrcaDAG(
+            key=lambda node: keys_by_object[id(node)]
+        )
         for node in reconstructed.values():
             node_dag.add_node(node)
         for up_hash, down_hash in edges:
@@ -670,6 +708,12 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             attrs["node_type"] = node.node_type
             if node.label:
                 attrs["label"] = node.label
+
+        for up, down in edges:
+            ordered = pipeline._loaded_input_keys.get(down, [up])
+            pipeline._hash_graph[up][down]["positions"] = tuple(
+                position for position, key in enumerate(ordered) if key == up
+            )
 
         # Restore _node_lut and _upstreams so PipelineJob can substitute bound
         # sources and build a correct execution graph at run time.
@@ -714,6 +758,11 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         clone._graph_edges = self._graph_edges
         clone._hash_graph = self._hash_graph
         clone._persistent_node_map = self._persistent_node_map
+        clone._saved_keys = self._saved_keys
+        clone._capture_keys = self._capture_keys
+        clone._compiled_keys = self._compiled_keys
+        clone._capture_graph = self._capture_graph
+        clone._loaded_input_keys = self._loaded_input_keys
         clone._node_graph = self._node_graph
         clone._auto_compile = self._auto_compile
         clone._compiled = self._compiled

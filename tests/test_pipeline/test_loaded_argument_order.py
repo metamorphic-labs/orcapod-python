@@ -123,7 +123,7 @@ def _build(
         CASES[case](first, second, streams)
         if not other_use_first:
             second.select_data_columns(["y"], label="other_use")
-    job.nodes["step"].attach_databases(
+    job.nodes_by_label["step"].attach_databases(
         pipeline_database=db.at("ordered"), cache_mode=CacheMode.LOG
     )
     return job, db_path
@@ -403,7 +403,7 @@ def test_a_current_file_with_an_operator_kept_read_only_loads(
     _write_unregistered(tmp_path, "MergeJoin")
     path = tmp_path / ("pipeline.json" if blueprint else "job.json")
     loaded = Pipeline.load(path) if blueprint else PipelineJob.load(path)
-    assert "step" in loaded.nodes
+    assert "step" in loaded.nodes_by_label
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["a_b", "b_a"])

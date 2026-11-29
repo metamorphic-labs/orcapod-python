@@ -81,13 +81,13 @@ def test_run_summary_and_table_belong_to_the_rows_that_ran(
     failing = [x for x in completion if fails(x)]
     succeeding = [x for x in completion if not fails(x)]
     assert failing and succeeding, "the fixture must have both kinds of row"
-    summary = run.summary.nodes["scaled"]
+    summary = run.summary.nodes_by_label["scaled"]
     assert summary.failed == len(failing)
     assert summary.computed == len(succeeding)
     assert summary.reused == 0
     assert str(summary.first_error) == f"gated_fragile fails for x={failing[0]}"
 
-    node = run.job.nodes["scaled"]
+    node = run.job.nodes_by_label["scaled"]
     table = node.as_table(all_info=True)
     tags, data = node.keys()
     assert_rows_aligned(
@@ -128,7 +128,7 @@ def test_a_side_effect_node_gives_every_row_once_aligned(
         "the run did not deliver every row once"
     )
 
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     tags, data = node.keys()
     expected = rows(sources.oracle, "A")
     assert_rows_aligned(
@@ -187,7 +187,7 @@ def test_a_read_of_a_side_effect_node_after_its_run_delivers_nothing() -> None:
     job.run()
     once = sorted(keys_a("unique", "shuffled"))
     assert sorted(delivered) == once
-    node = job.nodes["delivered"]
+    node = job.nodes_by_label["delivered"]
     list(node.iter_data())
     node.as_table(all_info=True)
     assert sorted(delivered) == once, (

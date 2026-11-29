@@ -278,7 +278,7 @@ def test_a_job_with_batch_runs_and_a_second_run_computes_nothing(
     build(job)
     job.run(orchestrator=orchestrator())
     assert sorted(CALLS) == [[1], [5, 4]]
-    node = job.nodes["total"]
+    node = job.nodes_by_label["total"]
     assert stream_data_tags(node) == ("s", "x")
     table = node.as_table()
     assert table.column_names.count("x") == 1
@@ -289,7 +289,9 @@ def test_a_job_with_batch_runs_and_a_second_run_computes_nothing(
     build(job2)
     job2.run(orchestrator=orchestrator())
     assert CALLS == []
-    assert sorted(r["total"] for r in job2.nodes["total"].as_table().to_pylist()) == [
+    assert sorted(
+        r["total"] for r in job2.nodes_by_label["total"].as_table().to_pylist()
+    ) == [
         1,
         9,
     ]

@@ -396,7 +396,7 @@ plain form's content hash is the node's, which carries the binding already, and 
 pipeline hash is its output schema, where a data-tag is in both halves.
 
 ```python
-derived = job.nodes["scale"].as_source()
+derived = job.nodes_by_label["scale"].as_source()
 print(derived.keys())
 # (('unit', 'time'), ('unit', 'time', 'scaled'))
 print(derived.as_table().column_names)

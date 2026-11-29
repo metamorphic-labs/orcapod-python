@@ -745,7 +745,7 @@ def test_derived_source_refuses_stored_null_in_its_direct_table_view(
     job = PipelineJob(name="derived", database=InMemoryArrowDatabase())
     with job:
         DropNulls(["x", "y"])(source, label="origin")
-    node = job.nodes["origin"]
+    node = job.nodes_by_label["origin"]
     stored = (
         source.as_table()
         .slice(0, row_count)
@@ -785,7 +785,7 @@ def test_derived_source_checks_reserved_columns_before_filtering_storage(
     job = PipelineJob(name="derived", database=store)
     with job:
         DropNulls(["x", "y"])(source, label="origin")
-    node = job.nodes["origin"]
+    node = job.nodes_by_label["origin"]
     assert isinstance(node, OperatorJobNode)
     node.attach_databases(pipeline_database=store, cache_mode=CacheMode.LOG)
     job.run()

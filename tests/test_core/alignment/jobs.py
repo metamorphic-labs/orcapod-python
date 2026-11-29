@@ -98,7 +98,7 @@ def build_job(
         Join()(scaled, sources.b, label="joined")
         GroupBy(by=["g"])(scaled, label="grouped")
     # OperatorNode.attach_databases is the public way to store an operator's rows.
-    job.nodes["joined"].attach_databases(
+    job.nodes_by_label["joined"].attach_databases(
         pipeline_database=store.at(JOB_NAME), cache_mode=cache
     )
     return job, sources
@@ -142,7 +142,7 @@ def make_run(
 
 def function_tokens(job: PipelineJob) -> dict[tuple[str, str], str]:
     """The stored ``_source_y`` of every ``scaled`` record, keyed by its input record id."""
-    records = job.nodes["scaled"].get_all_records(all_info=True)
+    records = job.nodes_by_label["scaled"].get_all_records(all_info=True)
     assert records is not None, "the function node stored no records"
     (record_id,) = [
         c
@@ -195,7 +195,7 @@ VIEWS = (
 
 def produce(job: PipelineJob, view: View, config: dict[str, Any]) -> pa.Table:
     """The table ``view`` gives with the column configuration ``config``."""
-    node = job.nodes[view.node]
+    node = job.nodes_by_label[view.node]
     if view.call == "as_table":
         return node.as_table(**config)
     if view.call == "head":
@@ -207,7 +207,7 @@ def produce(job: PipelineJob, view: View, config: dict[str, Any]) -> pa.Table:
 
 def layout(job: PipelineJob, view: View, config: dict[str, Any]) -> Layout:
     """How the columns of ``view``'s table relate to the origin rows."""
-    tag_keys, data_keys = job.nodes[view.node].keys()
+    tag_keys, data_keys = job.nodes_by_label[view.node].keys()
     members: frozenset[str] = frozenset()
     if view.node == "grouped":
         # The key g is scalar; the other tag is dropped (ITL-1070); data are members.

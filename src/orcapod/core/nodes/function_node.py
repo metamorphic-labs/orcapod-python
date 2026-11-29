@@ -72,6 +72,7 @@ import orcapod.core.row_ids as row_ids
 from orcapod.core.data_function import output_source_info
 from orcapod.core.datagrams.tag_data import Data, EmptyData, Tag
 from orcapod.core.row_ids import INSTANCE_ID_COL, RECORD_ID_COL
+from orcapod.core.identity_chains import graph_key
 from orcapod.errors import (
     EphemeralResultMissingError,
     InputValidationError,
@@ -2120,7 +2121,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         from orcapod.pipeline.serialization import LoadStatus
 
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_key(self)
         obs = observer if observer is not None else NoOpObserver()
         ctx_obs = obs.contextualize(*self.node_identity_path)
         output: list[tuple[TagProtocol, DataProtocol]] = []
@@ -2183,7 +2184,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self._input_stream.data_context_key, self._stored_data_context_key
             )
             node_label = self.label
-            node_hash = self.content_hash().to_string()
+            node_hash = graph_key(self)
             obs = observer if observer is not None else NoOpObserver()
             ctx_obs = obs.contextualize(*self.node_identity_path)
             tag_schema = self._input_stream.output_schema(
@@ -2546,7 +2547,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             commit: ``_row_processed`` or ``_commit_at_node_end``.
             ctx_obs: The node's contextualized observer.
             node_label: The node's label, for the observer.
-            node_hash: The node's content hash, for the observer.
+            node_hash: The node's graph key, for the observer.
         """
         try:
             commit()
@@ -2676,7 +2677,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.clear_cache()
             raise
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_key(self)
 
         obs = observer if observer is not None else NoOpObserver()
         ctx_obs = obs.contextualize(*self.node_identity_path)
@@ -4161,7 +4162,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         obs = observer if observer is not None else NoOpObserver()
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_key(self)
         ctx_obs = obs.contextualize(*self.node_identity_path)
 
         ctx_obs.on_node_start(node_label, node_hash, tag_schema=None)
@@ -4576,7 +4577,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 await output.close()
                 raise
         node_label = self.label
-        node_hash = self.content_hash().to_string()
+        node_hash = graph_key(self)
 
         obs = observer if observer is not None else NoOpObserver()
         ctx_obs = obs.contextualize(*self.node_identity_path)

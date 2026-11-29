@@ -11,6 +11,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, Literal
 
 from orcapod.errors import OrcapodDatabaseError, TypeIdentityError
+from orcapod.pipeline.dag import NodeMap, node_key_in
 from orcapod.pipeline.result import OrchestratorResult
 from orcapod.utils.database_errors import keep_database_error
 from orcapod.protocols.node_protocols import (
@@ -22,7 +23,7 @@ from orcapod.protocols.node_protocols import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Hashable, Mapping, MutableMapping
 
     from orcapod.pipeline.dag import GraphProtocol
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
@@ -99,14 +100,17 @@ class SyncPipelineOrchestrator:
             # changes how the graph finds that node afterwards.
             neighbours = (
                 {
-                    id(n): (list(graph.predecessors(n)), list(graph.successors(n)))
+                    node_key_in(graph, n): (
+                        list(graph.predecessors(n)),
+                        list(graph.successors(n)),
+                    )
                     for n in topo_order
                 }
                 if materialize_results
                 else {}
             )
-            outputs: dict[Any, StreamProtocol] = {}
-            processed: set[Any] = set()
+            outputs: NodeMap[Any, StreamProtocol] = NodeMap(graph)
+            processed: set[Hashable] = set()
 
             held_streams = held if held is not None else {}
             for node in topo_order:
@@ -143,12 +147,14 @@ class SyncPipelineOrchestrator:
                         f"Unknown node type: {getattr(node, 'node_type', None)!r}"
                     )
 
-                processed.add(node)
+                processed.add(node_key_in(graph, node))
 
                 if not materialize_results:
                     self._gc_outputs(node, graph, outputs, processed)
                 else:
-                    self._release_built_inputs(node, neighbours, outputs, processed)
+                    self._release_built_inputs(
+                        node, graph, neighbours, outputs, processed
+                    )
 
             if not materialize_results:
                 outputs.clear()
@@ -174,7 +180,7 @@ class SyncPipelineOrchestrator:
     def _single_input(
         node: Any,
         graph: "GraphProtocol[Any]",
-        outputs: dict[Any, StreamProtocol],
+        outputs: MutableMapping[Any, StreamProtocol],
     ) -> StreamProtocol:
         """The output stream of a node's one predecessor (function and side-effect nodes)."""
         predecessors = list(graph.predecessors(node))
@@ -190,7 +196,7 @@ class SyncPipelineOrchestrator:
     def _ordered_inputs(
         node: Any,
         graph: "GraphProtocol[Any]",
-        outputs: dict[Any, StreamProtocol],
+        outputs: MutableMapping[Any, StreamProtocol],
     ) -> list[StreamProtocol]:
         """The output streams of an operator node's predecessors, in ``node.upstreams`` order."""
         predecessors = list(graph.predecessors(node))
@@ -206,9 +212,10 @@ class SyncPipelineOrchestrator:
     @staticmethod
     def _release_built_inputs(
         current_node: Any,
-        neighbours: dict[int, tuple[list[Any], list[Any]]],
-        outputs: dict[Any, StreamProtocol],
-        processed: set[Any],
+        graph: "GraphProtocol[Any]",
+        neighbours: dict[Hashable, tuple[list[Any], list[Any]]],
+        outputs: MutableMapping[Any, StreamProtocol],
+        processed: set[Hashable],
     ) -> None:
         """Keep a retained output read by all its successors as its rows only.
 
@@ -218,17 +225,18 @@ class SyncPipelineOrchestrator:
 
         Args:
             current_node: The node that just ran.
-            neighbours: Each node's predecessors and successors, by ``id``, taken
-                before the run.
+            graph: The graph whose keys index the nodes' results.
+            neighbours: Each node's predecessors and successors, taken before the run.
             outputs: The retained outputs.
             processed: The nodes that ran.
         """
         from orcapod.core.operators.static_output_pod import RowsOnRead
 
-        for pred in neighbours[id(current_node)][0]:
+        for pred in neighbours[node_key_in(graph, current_node)][0]:
             output = outputs.get(pred)
             if isinstance(output, RowsOnRead) and all(
-                succ in processed for succ in neighbours[id(pred)][1]
+                node_key_in(graph, succ) in processed
+                for succ in neighbours[node_key_in(graph, pred)][1]
             ):
                 output.release_built()
 
@@ -236,15 +244,15 @@ class SyncPipelineOrchestrator:
     def _gc_outputs(
         current_node: Any,
         graph: "GraphProtocol[Any]",
-        outputs: dict[Any, StreamProtocol],
-        processed: set[Any],
+        outputs: MutableMapping[Any, StreamProtocol],
+        processed: set[Hashable],
     ) -> None:
         """Drop output streams no unprocessed successor still needs."""
         for pred in graph.predecessors(current_node):
             if pred not in outputs:
                 continue
             all_successors_done = all(
-                succ in processed for succ in graph.successors(pred)
+                node_key_in(graph, succ) in processed for succ in graph.successors(pred)
             )
             if all_successors_done:
                 del outputs[pred]

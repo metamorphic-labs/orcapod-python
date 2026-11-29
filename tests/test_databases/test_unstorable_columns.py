@@ -262,7 +262,7 @@ class TestWriteRefuses:
         with job:
             _ = SelectDataColumns(["x"])(_source(), label="sel")
         with pytest.raises(UnstorableColumnError) as exc_info:
-            job.nodes["sel"].attach_databases(
+            job.nodes_by_label["sel"].attach_databases(
                 pipeline_database=database.at("p"), cache_mode=CacheMode.LOG
             )
         assert exc_info.value.node_label == "sel"
@@ -270,11 +270,11 @@ class TestWriteRefuses:
         assert exc_info.value.arrow_type == pa.timestamp("us", tz="UTC")
         assert database.list_table_paths() == []
         # Without caching nothing is stored, so the database is accepted.
-        job.nodes["sel"].attach_databases(
+        job.nodes_by_label["sel"].attach_databases(
             pipeline_database=database.at("p"), cache_mode=CacheMode.OFF
         )
         _ = job.run()
-        assert sorted(job.nodes["sel"].as_table()["x"].to_pylist()) == [1, 2]
+        assert sorted(job.nodes_by_label["sel"].as_table()["x"].to_pylist()) == [1, 2]
 
     def test_operator_cache_with_unstorable_column_refused_at_write(
         self, tmp_path: pathlib.Path
@@ -303,7 +303,7 @@ class TestWriteRefuses:
         job = PipelineJob(name="p", database=database)
         with job:
             _ = SelectDataColumns(["x"])(source, label="sel")
-        job.nodes["sel"].attach_databases(
+        job.nodes_by_label["sel"].attach_databases(
             pipeline_database=database.at("p"), cache_mode=CacheMode.LOG
         )
 
@@ -407,7 +407,7 @@ class TestEveryTableChecked:
         job = PipelineJob(name="p", database=InMemoryArrowDatabase())
         with job:
             _ = double.pod(_source(), label="dbl")
-        node = job.nodes["dbl"]
+        node = job.nodes_by_label["dbl"]
 
         with pytest.raises(UnstorableColumnError) as exc_info:
             node.attach_databases(
@@ -474,11 +474,14 @@ class TestRefusedBindLeavesJobAsItWas:
 
         assert exc_info.value.node_label == "dbl"
         # The job keeps its database: a new run reads the stored results.
-        job.nodes["dbl"].clear_cache()
+        job.nodes_by_label["dbl"].clear_cache()
         CALLS.clear()
         _ = job.run()
         assert CALLS == []
-        assert sorted(job.nodes["dbl"].as_table()["double"].to_pylist()) == [2, 4]
+        assert sorted(job.nodes_by_label["dbl"].as_table()["double"].to_pylist()) == [
+            2,
+            4,
+        ]
         assert sqlite.list_table_paths() == []
 
 
@@ -622,7 +625,7 @@ class TestPipelineRecordsAndEphemeralResults:
         assert exc_info.value.node_label == "dbl"
         assert exc_info.value.column == EXECUTOR_INFO
         # No node took the database: a run computes and stores as before.
-        assert job.nodes["dbl"].ephemeral_result_database is None
+        assert job.nodes_by_label["dbl"].ephemeral_result_database is None
         _ = job.run()
         assert sorted(CALLS) == [1, 2]
 
@@ -634,7 +637,7 @@ class TestPipelineRecordsAndEphemeralResults:
         with job:
             _ = double.pod(_source(), label="dbl")
         _ = job.run()
-        node = job.nodes["dbl"]
+        node = job.nodes_by_label["dbl"]
 
         with pytest.raises(UnstorableColumnError):
             node.attach_databases(

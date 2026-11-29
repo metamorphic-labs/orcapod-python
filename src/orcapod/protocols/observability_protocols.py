@@ -120,7 +120,7 @@ class ExecutionObserverProtocol(Protocol):
 
         Args:
             node_label: Human-readable label of the node.
-            node_hash: Content hash of the node.
+            node_hash: The node's graph key.
             tag_schema: The tag schema (including system tags) for this
                 node's input stream.
         """
@@ -135,7 +135,7 @@ class ExecutionObserverProtocol(Protocol):
 
         Args:
             node_label: Human-readable label of the node.
-            node_hash: Content hash of the node.
+            node_hash: The node's graph key.
         """
         ...
 

@@ -645,7 +645,7 @@ class TestValidation:
     def test_record_id_column_needs_tags_as_data(self):
         job = _upper_job()
         with pytest.raises(ValueError, match="record_id_columns"):
-            DerivedSource(job.nodes["upper"], record_id_columns="task_upper")
+            DerivedSource(job.nodes_by_label["upper"], record_id_columns="task_upper")
 
 
 # ---------------------------------------------------------------------------
@@ -686,7 +686,7 @@ class TestPipelineJob:
     def test_sync_and_async_runs_give_the_same_rows(self, tmp_path, orchestrator):
         job = _probe_job(_make_probe_db(tmp_path / "edi.db"))
         job.run(orchestrator=orchestrator)
-        node = job.nodes["len"]
+        node = job.nodes_by_label["len"]
         assert node.keys() == (("probe_id", "name"), ("n",))
         rows = {r["name"]: r["n"] for r in node.as_table().to_pylist()}
         assert rows == {"alpha": 5, "beta": 4, "gamma": 5}
@@ -706,7 +706,7 @@ class TestPipelineJob:
         job.run()
         # A slot is named by its source's name, the id without the kind part.
         assert set(job.sources) == {f"{db_path}:main.probe", derived.source_name}
-        assert job.nodes["back"].as_table().num_rows == 3
+        assert job.nodes_by_label["back"].as_table().num_rows == 3
 
     def test_saved_job_reloads_the_derived_source(self, tmp_path):
         job = _probe_job(_make_probe_db(tmp_path / "edi.db"))
@@ -725,9 +725,15 @@ class TestPipelineJob:
         assert reloaded.source_id == original.source_id
         assert reloaded.content_hash() == original.content_hash()
         assert reloaded.as_table(all_info=True).equals(original.as_table(all_info=True))
-        assert loaded.nodes["len"].pipeline_hash() == job.nodes["len"].pipeline_hash()
+        assert (
+            loaded.nodes_by_label["len"].pipeline_hash()
+            == job.nodes_by_label["len"].pipeline_hash()
+        )
         # The node identities include the mapping through the source's content hash.
-        assert loaded.nodes["len"].content_hash() == job.nodes["len"].content_hash()
+        assert (
+            loaded.nodes_by_label["len"].content_hash()
+            == job.nodes_by_label["len"].content_hash()
+        )
 
     def test_config_round_trip_keeps_an_explicit_source_id(self, tmp_path):
         db_path = _make_probe_db(tmp_path / "edi.db")
@@ -810,7 +816,7 @@ def _upper_job() -> PipelineJob:
 class TestNodeOrigin:
     def test_zero_rows_with_the_full_schema_before_the_node_has_run(self):
         job = _upper_job()
-        derived = job.nodes["upper"].as_source(
+        derived = job.nodes_by_label["upper"].as_source(
             tags_as_data=COPY, source_id="with_tags_as_data"
         )
         assert derived.keys() == (
@@ -824,7 +830,7 @@ class TestNodeOrigin:
 
     def test_rows_appear_on_the_same_object_after_the_run(self):
         job = _upper_job()
-        derived = job.nodes["upper"].as_source(
+        derived = job.nodes_by_label["upper"].as_source(
             tags_as_data=COPY, source_id="with_tags_as_data"
         )
         assert derived.as_table().num_rows == 0
@@ -839,7 +845,7 @@ class TestNodeOrigin:
         # through its Python schema (as for the plain form), so a narrow type such
         # as uint32 shows as int64 until the node has rows. Tracked with ITL-956.
         job = _upper_job()
-        node = job.nodes["upper"]
+        node = job.nodes_by_label["upper"]
         empty = node.as_source(
             tags_as_data=COPY, source_id="with_tags_as_data"
         ).as_table(all_info=True)
@@ -851,12 +857,12 @@ class TestNodeOrigin:
         assert filled.schema.field("experiment_index").type == pa.uint32()
 
     def test_as_source_needs_a_source_id_with_tags_as_data(self):
-        node = _upper_job().nodes["upper"]
+        node = _upper_job().nodes_by_label["upper"]
         with pytest.raises(ValueError, match="needs a source_id"):
             node.as_source(tags_as_data=COPY)
 
     def test_as_source_passes_the_source_id_through(self):
-        node = _upper_job().nodes["upper"]
+        node = _upper_job().nodes_by_label["upper"]
         for given in ("upper_with_start", "stage1.upper"):
             derived = node.as_source(tags_as_data=COPY, source_id=given)
             assert derived.source_id == f"derived_v1:{given}"
@@ -866,19 +872,19 @@ class TestNodeOrigin:
         job.run()
         stage2 = PipelineJob(name="stage2", database=InMemoryArrowDatabase())
         with stage2:
-            derived = job.nodes["upper"].as_source(
+            derived = job.nodes_by_label["upper"].as_source(
                 tags_as_data=COPY, source_id="with_tags_as_data"
             )
             Join()(
                 derived.select_data_columns(["session_start"]), _session(), label="j"
             )
         stage2.run()
-        assert stage2.nodes["j"].as_table().num_rows == 5
+        assert stage2.nodes_by_label["j"].as_table().num_rows == 5
 
     def test_plain_as_source_is_unchanged(self):
         job = _upper_job()
         job.run()
-        node = job.nodes["upper"]
+        node = job.nodes_by_label["upper"]
         plain = node.as_source()
         assert plain.keys() == node.keys()
         assert plain.identity_structure() == (node.content_hash(),)
@@ -986,7 +992,7 @@ def test_the_exported_config_is_a_copy_in_new_name_order(roles: str) -> None:
 
 def _function_node():
     """The ``upper`` function node over the ``experiment`` table."""
-    return _upper_job().nodes["upper"]
+    return _upper_job().nodes_by_label["upper"]
 
 
 def _operator_node():

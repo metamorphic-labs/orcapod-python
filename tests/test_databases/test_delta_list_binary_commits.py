@@ -67,7 +67,8 @@ def _stored_form(table: pa.Table) -> list[tuple[str, str, bool]]:
 
 def _values(job: PipelineJob) -> list[Any]:
     return sorted(
-        (row.as_dict()["ids"] for _, row in job.nodes["node"].iter_data()), key=repr
+        (row.as_dict()["ids"] for _, row in job.nodes_by_label["node"].iter_data()),
+        key=repr,
     )
 
 
@@ -115,7 +116,9 @@ def test_read_back_has_the_logical_type(tmp_path: Path) -> None:
     AsyncPipelineOrchestrator().run(job.dag)
     reopened = _build(tmp_path, make_uuids, N_ROWS)
     reopened.run()  # every row is stored: it reads them back
-    rows = [row.as_dict()["ids"] for _, row in reopened.nodes["node"].iter_data()]
+    rows = [
+        row.as_dict()["ids"] for _, row in reopened.nodes_by_label["node"].iter_data()
+    ]
     assert len(rows) == N_ROWS
     assert all(isinstance(u, uuid.UUID) for ids in rows for u in ids)
 

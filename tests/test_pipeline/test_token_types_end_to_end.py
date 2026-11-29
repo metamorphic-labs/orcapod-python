@@ -244,7 +244,7 @@ def _run_both(build: Any, function: str, given: str) -> dict[str, dict[str, Any]
         _ = job.run(orchestrator=orchestrator())
         stored = _stored(database, function)
         _check_record_ids(stored)
-        entries, instances = _ids_of_given_rows(job.nodes[given])
+        entries, instances = _ids_of_given_rows(job.nodes_by_label[given])
         assert set(stored.column("__pipeline_instance_id").to_pylist()) == instances
         seen[name] = {
             "stored": stored,
@@ -570,15 +570,18 @@ def test_held_rows_of_such_an_aggregation_reach_the_function_again(
     job = _null_token_job(database, aggregation, "as_declared")
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     first = _stored(database, "count_members")
-    job.nodes["f"].clear_cache()
+    job.nodes_by_label["f"].clear_cache()
     summary = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    assert summary.nodes["f"].reused == rows and summary.nodes["f"].computed == 0
+    assert (
+        summary.nodes_by_label["f"].reused == rows
+        and summary.nodes_by_label["f"].computed == 0
+    )
     again = _stored(database, "count_members")
     assert again.num_rows == first.num_rows == rows
     assert _instance_ids(again) == _instance_ids(first)
     assert again.schema.field("_source_x").type == STRINGS
     assert again.schema.field("_source_w").type == STRINGS
-    assert len(list(job.nodes["f"].iter_data())) == rows
+    assert len(list(job.nodes_by_label["f"].iter_data())) == rows
     assert calls["count_members"] == rows
 
 
@@ -689,7 +692,7 @@ def test_data_tags_fall_through_two_functions_with_their_tokens_unchanged(
         job = _data_tag_job(InMemoryArrowDatabase(), tags)
         _ = job.run(orchestrator=orchestrator())
         for label, returned in (("given", "total"), ("f", "twice")):
-            rows = list(job.nodes[label].iter_data())
+            rows = list(job.nodes_by_label[label].iter_data())
             assert len(rows) == 4
             for _, data in rows:
                 origin = before[_pair(data)].source_info_table()

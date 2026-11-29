@@ -48,7 +48,7 @@ def _store_bytes_per_row(
     job.run(
         orchestrator=AsyncPipelineOrchestrator() if orchestrator == "async" else None
     )
-    assert job.nodes["dbl"].as_table().num_rows == n_rows
+    assert job.nodes_by_label["dbl"].as_table().num_rows == n_rows
     return store.counter.bytes_allocated / n_rows
 
 

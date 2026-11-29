@@ -136,7 +136,7 @@ def test_an_async_job_over_a_limited_read(tmp_path: Path):
         job.run(orchestrator=AsyncPipelineOrchestrator())
         return job
 
-    assert run().nodes["double"].as_table().num_rows == 500
+    assert run().nodes_by_label["double"].as_table().num_rows == 500
     assert 0 < len(calls) <= 500
     calls.clear()
     run()

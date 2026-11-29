@@ -121,7 +121,7 @@ def _run(job: PipelineJob, orchestrator: str = "sync") -> None:
 
 def _function_node(job: PipelineJob, label: str) -> FunctionJobNode:
     """Return the job's function node named ``label``."""
-    node = job.nodes[label]
+    node = job.nodes_by_label[label]
     assert isinstance(node, FunctionJobNode)
     return node
 

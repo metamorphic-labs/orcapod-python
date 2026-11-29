@@ -118,7 +118,7 @@ class TestPollingSourcePipelineJobIntegration:
         _database_of(job).at(*job._name).flush()
         _database_of(job).at(*job._name).at("_result").flush()
 
-        records = job.nodes["doubled"].get_all_records()
+        records = job.nodes_by_label["doubled"].get_all_records()
         assert records is not None
         # Both batches must be processed — static snapshot yields only 1 row
         assert records.num_rows == 2, (

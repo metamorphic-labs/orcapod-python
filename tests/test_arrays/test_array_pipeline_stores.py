@@ -75,7 +75,7 @@ RUNNERS: dict[str, Callable[[PipelineJob], None]] = {
 def _node(job: PipelineJob, label: str, column: str) -> dict[str, Any]:
     return {
         str(t.as_dict()["k"]): d.as_dict()[column]
-        for t, d in job.nodes[label].iter_data()
+        for t, d in job.nodes_by_label[label].iter_data()
     }
 
 
@@ -164,5 +164,7 @@ def test_batch_and_group_by_over_an_array_column(
         first_elements.pod(grouped, label="firsts")
     RUNNERS[runner](job)
 
-    firsts = sorted(d.as_dict()["firsts"] for _, d in job.nodes["firsts"].iter_data())
+    firsts = sorted(
+        d.as_dict()["firsts"] for _, d in job.nodes_by_label["firsts"].iter_data()
+    )
     assert firsts == [[0.0, 1.0], [2.0, 3.0]]

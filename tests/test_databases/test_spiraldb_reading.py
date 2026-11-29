@@ -724,7 +724,7 @@ def test_a_job_reads_a_source_and_stores_elsewhere(
             SpiralDBTableSource("p", "units", tag_only_columns=True), label="double"
         )
     job.run()
-    node = job.nodes["double"]
+    node = job.nodes_by_label["double"]
     assert isinstance(node, FunctionJobNode)
     assert sorted(cast("list[float]", node.as_table()["w"].to_pylist())) == [
         2.0,
@@ -734,7 +734,9 @@ def test_a_job_reads_a_source_and_stores_elsewhere(
     job.save(tmp_path / "job.json")
     loaded = PipelineJob.load(tmp_path / "job.json")
     (source,) = [
-        n.bound_source for n in loaded.nodes.values() if hasattr(n, "bound_source")
+        n.bound_source
+        for n in loaded.nodes_by_label.values()
+        if hasattr(n, "bound_source")
     ]
     assert isinstance(source, SpiralDBTableSource)
     assert (
