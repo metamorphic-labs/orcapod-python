@@ -28,6 +28,7 @@ from orcapod.core.sources.reload import keep_nullable_columns, same_rows
 from orcapod.core.sources.stream_builder import (
     require_custom_system_tags,
     require_supported_nullable_types,
+    require_live_logical_types,
     normalize_record_id_columns,
     SourceStreamBuilder,
     SourceStreamResult,
@@ -229,6 +230,7 @@ class DBTableSource(RootSource):
         if not batches:
             raise ValueError(f"Table {self._table_name!r} is empty.")
         table: pa.Table = pa.Table.from_batches(batches)
+        require_live_logical_types(table.schema, exclude=self._system_tag_columns)
         # Apply database-defined nullability: the connector's get_column_info
         # returns the authoritative nullable flag per column from the DB schema.
         col_infos = connector.get_column_info(self._table_name)

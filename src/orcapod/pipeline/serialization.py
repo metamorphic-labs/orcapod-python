@@ -971,7 +971,7 @@ def register_data_function(type_id: str, cls: type) -> None:
 
 
 class SavedSchemaVersionError(ValueError):
-    """A saved schema predates complete logical type identifiers."""
+    """A saved schema uses an obsolete logical type identifier format."""
 
 
 def _serialize_field_type(field: Any) -> str:
@@ -1223,7 +1223,9 @@ def deserialize_schema(
             )
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
-        except (SavedSchemaVersionError, Warning):
+        except SavedSchemaVersionError as exc:
+            raise SavedSchemaVersionError(f"Column {name!r}: {exc}") from exc
+        except Warning:
             # A warning turned into an error (a provisional library value type under an
             # error filter) propagates (ITL-1331).
             raise
@@ -1378,6 +1380,8 @@ def arrow_schema_from_texts(
             arrow_type = parse_arrow_type_string(type_str, type_converter)
         except LogicalTypeIdentifierError as exc:
             raise exc.for_column(name) from exc
+        except SavedSchemaVersionError as exc:
+            raise SavedSchemaVersionError(f"Column {name!r}: {exc}") from exc
         fields.append(
             pa.field(
                 name, arrow_type, nullable=nullable is not None and name in nullable
@@ -1799,11 +1803,16 @@ def _native_container_storage(
     """
     import pyarrow as pa
 
+    from orcapod.logical_types.dataclass_logical_type_factory import DATACLASS_CATEGORY
     from orcapod.logical_types.list_logical_type_factory import (
         ARROW_ELEMENT_KIND,
         ELEMENT_KIND_KEY,
         LIST_CATEGORY,
         SET_CATEGORY,
+    )
+    from orcapod.logical_types.pydantic_logical_type_factory import PYDANTIC_CATEGORY
+    from orcapod.logical_types.structural_logical_type_factory import (
+        STRUCTURAL_CATEGORY,
     )
 
     try:
@@ -1813,7 +1822,21 @@ def _native_container_storage(
     if not isinstance(description, dict):
         return None
     fields = cast("dict[str, object]", description)
-    if fields.get("category") not in (LIST_CATEGORY, SET_CATEGORY):
+    category = fields.get("category")
+    if (
+        category in (DATACLASS_CATEGORY, PYDANTIC_CATEGORY, STRUCTURAL_CATEGORY)
+        and "identity" in fields
+        and "value_hash" not in fields
+    ):
+        # A user class with a logical field can have a different extension name
+        # now, so lookup by name alone cannot distinguish it from an unknown class.
+        raise SavedSchemaVersionError(
+            f"Saved logical type {name!r} predates the value_hash declaration. "
+            "Open the original file with the Orcapod version that wrote it. "
+            "To migrate, rebuild the job or schema from the original pipeline "
+            "under the current version and save it again."
+        )
+    if category not in (LIST_CATEGORY, SET_CATEGORY):
         return None
     if fields.get(ELEMENT_KIND_KEY) == ARROW_ELEMENT_KIND:
         prefix = f"{SET_CATEGORY}["

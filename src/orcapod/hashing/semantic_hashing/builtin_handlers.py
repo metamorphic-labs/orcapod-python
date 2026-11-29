@@ -41,7 +41,11 @@ from orcapod.hashing.pandas_value_hash import (
 )
 from orcapod.hashing.semantic_hashing.encoded import Encoded
 from orcapod.hashing.semantic_hashing.function_info_extractors import ParameterDefault
-from orcapod.logical_types.array_format import NDARRAY_EXTENSION_NAME, NDARRAY_OPTIONS
+from orcapod.logical_types.array_format import (
+    NDARRAY_EXTENSION_NAME,
+    NDARRAY_HASH_LABEL,
+    NDARRAY_OPTIONS,
+)
 from orcapod.logical_types.identifier import logical_type_identifier
 from orcapod.logical_types.ignore_list import IgnoreListHandler
 from orcapod.logical_types.pandas_type import (
@@ -50,7 +54,9 @@ from orcapod.logical_types.pandas_type import (
 )
 from orcapod.logical_types.polars_type import (
     POLARS_DATAFRAME_EXTENSION_NAME,
+    POLARS_DATAFRAME_HASH_LABEL,
     POLARS_SERIES_EXTENSION_NAME,
+    POLARS_SERIES_HASH_LABEL,
 )
 from orcapod.types import ContentHash, Schema
 from orcapod.utils.canonical_type_names import canonical_type_name
@@ -243,8 +249,8 @@ class TypeObjectHandler:
     Resolves a type to its logical type in the ``LogicalTypeRegistry`` exposed by
     *type_converter* and hashes its logical type identifier, the Arrow extension
     name and extension metadata, written as ``LogicalTypeIdentifier.text``
-    (``"type:orcapod.file;7b2276657273696f6e223a317d"`` for ``op.File``:
-    the name, ``;``, then the metadata ``{"version":1}`` in hex). A change of
+    (``"type:orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"`` for ``op.File``:
+    the name, ``;``, then the metadata ``{"value_hash":"sha256","version":1}`` in hex). A change of
     either part of the identifier therefore changes every type, schema,
     function and pipeline hash the type takes part in.
 
@@ -568,7 +574,7 @@ class NumpyArrayHandler(IgnoreListHandler):
 
     EXTENSION_NAME = NDARRAY_EXTENSION_NAME
     OPTIONS = NDARRAY_OPTIONS
-    HASH_LABEL = "ndarray_v1"
+    HASH_LABEL = NDARRAY_HASH_LABEL
     """``ContentHash.method`` of an ndarray hash."""
 
     def digest(self, obj: Any, ignore: frozenset[str]) -> bytes:
@@ -778,7 +784,7 @@ class PolarsDataFrameHandler(IgnoreListHandler):
 
     EXTENSION_NAME = POLARS_DATAFRAME_EXTENSION_NAME
     OPTIONS = frozenset({"column_order", "struct_field_order"})
-    HASH_LABEL = "polars_dataframe_v1"
+    HASH_LABEL = POLARS_DATAFRAME_HASH_LABEL
     """``ContentHash.method`` of a ``pl.DataFrame`` hash."""
 
     def digest(self, obj: Any, ignore: frozenset[str]) -> bytes:
@@ -820,7 +826,7 @@ class PolarsSeriesHandler(IgnoreListHandler):
 
     EXTENSION_NAME = POLARS_SERIES_EXTENSION_NAME
     OPTIONS = frozenset({"series_name", "struct_field_order"})
-    HASH_LABEL = "polars_series_v1"
+    HASH_LABEL = POLARS_SERIES_HASH_LABEL
     """``ContentHash.method`` of a ``pl.Series`` hash."""
 
     def digest(self, obj: Any, ignore: frozenset[str]) -> bytes:
