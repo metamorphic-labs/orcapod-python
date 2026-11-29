@@ -190,7 +190,9 @@ def test_known_type_is_registered():
     factory = _make_stub_factory()
     converter = _make_converter(factory=factory, category="TestCat")
 
-    metadata_bytes = json.dumps({"category": "TestCat"}).encode()
+    metadata_bytes = json.dumps(
+        {"category": "TestCat", "value_hash": "stored"}
+    ).encode()
     schema = _make_ext_schema(arrow_name, metadata=metadata_bytes)
 
     register_discovered_logical_types(converter, schema)
@@ -210,7 +212,9 @@ def test_already_registered_is_skipped():
     factory = _make_stub_factory()
     converter = _make_converter(factory=factory, category="TestCat")
 
-    metadata_bytes = json.dumps({"category": "TestCat"}).encode()
+    metadata_bytes = json.dumps(
+        {"category": "TestCat", "value_hash": "stored"}
+    ).encode()
     schema = _make_ext_schema(arrow_name, metadata=metadata_bytes)
 
     register_discovered_logical_types(converter, schema)
@@ -234,7 +238,9 @@ def test_none_metadata_for_a_registered_type_that_does_not_read_it_raises():
     converter = _make_converter(factory=factory, category="TestCat")
 
     # First: register via metadata so it ends up in the registry.
-    metadata_bytes = json.dumps({"category": "TestCat"}).encode()
+    metadata_bytes = json.dumps(
+        {"category": "TestCat", "value_hash": "stored"}
+    ).encode()
     schema_with_meta = _make_ext_schema(arrow_name, metadata=metadata_bytes)
     register_discovered_logical_types(converter, schema_with_meta)
 
@@ -306,7 +312,9 @@ def test_nested_extension_type():
     factory = _make_stub_factory()
     converter = _make_converter(factory=factory, category="TestCat")
 
-    metadata_bytes = json.dumps({"category": "TestCat"}).encode()
+    metadata_bytes = json.dumps(
+        {"category": "TestCat", "value_hash": "stored"}
+    ).encode()
     inner_ext_cls = make_arrow_extension_type(
         arrow_name, pa.large_utf8(), metadata=metadata_bytes
     )

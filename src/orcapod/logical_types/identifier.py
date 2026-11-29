@@ -2,9 +2,10 @@
 
 A logical type's identifier is the pair (Arrow extension name, Arrow extension
 metadata) of the extension type it returns from ``get_arrow_extension_type``.
-The identifier is owned by the type's implementer and opaque to Orcapod: Orcapod
-stores it with the column, hashes all of it wherever the type is hashed, and
-compares stored metadata byte for byte with what the type says it can read.
+The type's implementer owns the metadata and declares the value hash in it.
+Orcapod stores the identifier with the column, hashes all of it wherever the
+type is hashed, and compares stored metadata byte for byte with what the type
+says it can read.
 
 The identifier must change whenever an existing value would be stored or hashed
 differently, and only then. It is not a package version: a type that learns to
@@ -16,6 +17,8 @@ This module must stay free of heavy imports; it is used by the hashing code.
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -23,6 +26,8 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from orcapod.logical_types.protocols import LogicalTypeProtocol
+
+_VALUE_HASH_LABEL = re.compile(r"[a-z][a-z0-9_]*_v[1-9][0-9]*")
 
 
 @dataclass(frozen=True)
@@ -43,9 +48,9 @@ class LogicalTypeIdentifier:
         """The identifier as text, as it enters hashed inputs.
 
         ``<extension name>;<lowercase hex of the metadata bytes>``, for example
-        ``orcapod.path;7b2276657273696f6e223a317d``. The metadata is opaque bytes,
-        hence hex; the hex contains no ``;``, and an extension name may not
-        contain one, so the text decodes to exactly one pair.
+        ``orcapod.path;7b2276616c75655f68617368223a2273746f726564222c2276657273696f6e223a317d``.
+        The hex and the extension name cannot contain ``;``, so the text decodes
+        to exactly one pair.
         """
         return f"{self.name};{self.metadata.hex()}"
 
@@ -111,19 +116,59 @@ class LogicalTypeIdentifierError(ValueError):
         return error
 
 
-def version_metadata(version: int) -> bytes:
-    """Return the extension metadata Orcapod's built-in types use for ``version``.
-
-    The convention of the built-in types is canonical JSON ``{"version":N}``.
-    Third-party types are free to use any bytes.
+def version_metadata(version: int, value_hash: str) -> bytes:
+    """Return canonical metadata for a built-in type's layout and value hash.
 
     Args:
-        version: The version number of the type's stored layout and hashing.
+        version: The version number of the type's stored layout.
+        value_hash: The value hash label or ``stored``.
 
     Returns:
-        The metadata bytes, for example ``b'{"version":1}'``.
+        The metadata bytes, for example ``b'{"value_hash":"stored","version":1}'``.
     """
-    return b'{"version":%d}' % version
+    return json.dumps(
+        {"value_hash": value_hash, "version": version}, separators=(",", ":")
+    ).encode("ascii")
+
+
+def read_value_hash(metadata: bytes) -> str:
+    """Return the value hash declared in a non-container type's metadata.
+
+    Args:
+        metadata: The logical type's Arrow extension metadata.
+
+    Returns:
+        The value hash label or ``stored``.
+
+    Raises:
+        ValueError: If the metadata is not a JSON object or its declaration is
+            missing or invalid.
+    """
+    try:
+        parsed = json.loads(metadata.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(
+            "extension metadata must be a JSON object with value_hash"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("extension metadata must be a JSON object with value_hash")
+    if "value_hash" not in parsed:
+        raise ValueError("extension metadata is missing the value_hash declaration")
+    return validate_value_hash(parsed["value_hash"])
+
+
+def validate_value_hash(value: object) -> str:
+    """Return a valid value hash declaration or raise ``ValueError``."""
+    from orcapod.hashing.hash_utils import SHA256_ALGORITHM
+
+    if isinstance(value, str) and (
+        value in ("stored", SHA256_ALGORITHM) or _VALUE_HASH_LABEL.fullmatch(value)
+    ):
+        return value
+    raise ValueError(
+        f"value_hash must be 'stored', {SHA256_ALGORITHM!r}, or a label of the form "
+        f"<algorithm>_v<N>; got {value!r}"
+    )
 
 
 def arrow_type_identifier(extension_type: "pa.ExtensionType") -> LogicalTypeIdentifier:

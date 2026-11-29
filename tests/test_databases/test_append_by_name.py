@@ -39,6 +39,7 @@ from orcapod.errors import (
     InputValidationError,
     UnstorableColumnError,
 )
+from orcapod.logical_types.identifier import arrow_type_identifier
 from tests.test_databases.type_matrix import open_database
 
 PATH = ("t",)
@@ -870,8 +871,8 @@ def test_two_logical_types_over_one_storage_type_are_not_reordered(
     permuted = rows(2, two, ["text", "b", "rid", "a"])
     with pytest.raises(InputValidationError) as refused:
         second.add_records(PATH, permuted, record_id_column="rid")
-    assert "'test.itl1367.other;'" in str(refused.value)
-    assert "'test.itl1367.held;'" in str(refused.value)
+    assert repr(arrow_type_identifier(two[1]).text) in str(refused.value)
+    assert repr(arrow_type_identifier(one[1]).text) in str(refused.value)
     inner.flush()
     stored_rows = inner.get_all_records(PATH, record_id_column="rid")
     assert stored_rows is not None

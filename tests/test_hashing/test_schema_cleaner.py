@@ -384,7 +384,7 @@ class TestCleanSchemaFixtures:
                     pa.binary(),
                     metadata={
                         _EXT_NAME: b"my_pkg.MyType",
-                        _EXT_META: b'{"version":1}',
+                        _EXT_META: b'{"value_hash":"stored","version":1}',
                     },
                 ),
             ]
@@ -392,7 +392,7 @@ class TestCleanSchemaFixtures:
         cleaned = clean_schema_for_hashing(schema)
         assert cleaned.field("t").metadata == {
             _EXT_NAME: b"my_pkg.MyType",
-            _EXT_META: b'{"version":1}',
+            _EXT_META: b'{"value_hash":"stored","version":1}',
         }
 
     def test_fixture_mixed_deep(self):

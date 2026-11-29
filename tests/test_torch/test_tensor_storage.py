@@ -74,7 +74,10 @@ def test_column_is_orcapod_torch_tensor_over_large_binary() -> None:
     assert isinstance(ext, pa.ExtensionType)
     assert ext.extension_name == EXTENSION_NAME == "orcapod.torch.tensor"
     assert ext.storage_type == pa.large_binary()
-    assert ext.__arrow_ext_serialize__() == b'{"ignore":[],"version":1}'
+    assert (
+        ext.__arrow_ext_serialize__()
+        == b'{"ignore":[],"value_hash":"torch_tensor_v1","version":1}'
+    )
 
 
 def test_a_cell_is_what_torch_save_writes() -> None:

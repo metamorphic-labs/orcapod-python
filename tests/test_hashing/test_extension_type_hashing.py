@@ -167,7 +167,10 @@ class TestSemanticHashingVisitorExtension:
         assert b"::" in hash_bytes
         type_prefix, hash_part = hash_bytes.split(b"::", 1)
         # Extension name "orcapod.file" → then ';' and the extension metadata in hex
-        assert type_prefix == b"orcapod.file;7b2276657273696f6e223a317d"
+        assert (
+            type_prefix
+            == b"orcapod.file;7b2276616c75655f68617368223a22736861323536222c2276657273696f6e223a317d"
+        )
         # hash_part is the value hash with its label: b"sha256:" + digest
         value_hash = ctx.semantic_hasher.hash_object(File(file))
         assert hash_part == value_hash.to_prefixed_digest()
