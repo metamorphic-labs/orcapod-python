@@ -54,9 +54,9 @@ def _slot(data_type: Any) -> SourceNode:
 
 
 def _slot_hashes(data_type: Any) -> tuple[str, str]:
-    """The pipeline hash and content hash of a slot holding ``data_type``."""
+    """The pipeline hash and node hash of a slot holding ``data_type``."""
     node = _slot(data_type)
-    return node.pipeline_hash().to_string(), node.content_hash().to_string()
+    return node.pipeline_hash().to_string(), node.node_hash().to_string()
 
 
 def _schema_hash(data_type: Any) -> str:

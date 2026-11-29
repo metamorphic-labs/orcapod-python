@@ -1261,6 +1261,11 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             SideEffectLogDataContextError: If the invocation log holds deliveries
                 logged under another data context; nothing is delivered then.
         """
+        from orcapod.core.output_bindings import capture_output_bindings
+
+        # The checker cannot match the side-effect node's mixin against the protocol.
+        node = cast("StreamProtocol", cast(object, self))
+        bindings = capture_output_bindings(node, input_stream)
         self._held_rows = None
         if load_only:
             try:
@@ -1270,7 +1275,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
                 self.clear_cache()
                 raise
             self._hold(rows, load_only=True)
-            return self._output_stream(rows)
+            return rows_as_output_stream(rows, node, bindings=bindings)
         try:
             results = self._deliver_rows(input_stream, run_id=run_id)
         except BaseException:
@@ -1279,20 +1284,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             self.clear_cache()
             raise
         self._hold(results)
-        return self._output_stream(results)
-
-    def _output_stream(
-        self, rows: list[tuple[TagProtocol, DataProtocol]]
-    ) -> StreamProtocol:
-        """The output stream of a run that passed ``rows`` on.
-
-        What the sync orchestrator built from a node's rows for its successors
-        (``StaticOutputOperatorPod._materialize_upstream``, through
-        ``rows_as_output_stream``).
-        """
-        # A side-effect job node is a ``StreamBase``; the checker cannot match its
-        # mixin members against ``StreamProtocol``, so the cast goes through object.
-        return rows_as_output_stream(rows, cast("StreamProtocol", cast(object, self)))
+        return rows_as_output_stream(results, node, bindings=bindings)
 
     def _deliver_rows(
         self, input_stream: StreamProtocol, *, run_id: str | None

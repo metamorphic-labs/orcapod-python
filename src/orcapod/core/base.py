@@ -210,8 +210,11 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         Returns:
             int: A hash value based on either content or identity
         """
-        # Get the identity structure
-        return self.content_hash().to_int()
+        return self._object_hash().to_int()
+
+    def _object_hash(self) -> ContentHash:
+        """Return the hash used when this object is a dictionary or set key."""
+        return self.content_hash()
 
     def __eq__(self, other: object) -> bool:
         """

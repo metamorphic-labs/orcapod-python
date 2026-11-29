@@ -1,0 +1,267 @@
+"""Retained execution outputs cannot be used across source-slot bindings."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+from typing_extensions import override
+
+from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod.channels import Channel
+from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.operators.static_output_pod import RowsOnRead
+from orcapod.core.streams.view import preview_html
+from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import StaleOutputError
+from orcapod.operators import Join, SelectDataColumns
+from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
+from orcapod.pipeline.result import OrchestratorResult
+from orcapod.sources import DictSource
+from orcapod.system_constants import OPERATOR_DB_SCHEMA_VERSION
+from orcapod.types import CacheMode
+
+if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols import (
+        DataProtocol,
+        StreamProtocol,
+        TagProtocol,
+    )
+    from orcapod.protocols.core_protocols.streams import StreamWithOperationsProtocol
+
+
+class CaptureOutputs(AsyncPipelineOrchestrator):
+    """Expose the stock orchestrator's collected outputs to the test."""
+
+    result: OrchestratorResult | None = None
+
+    @override
+    async def run_async(self, *args: Any, **kwargs: Any) -> OrchestratorResult:
+        self.result = await super().run_async(*args, **kwargs)
+        return self.result
+
+
+@function_pod(output_keys=("value", "other"))
+def add(x: int, y: int) -> tuple[int, int]:
+    """Return two data fields over the same tags."""
+    return x + y, y
+
+
+def _source(name: str, x: int) -> DictSource:
+    return DictSource(
+        [{"region": "north", "item": 1, "x": x, "y": 7}],
+        tag_columns=["region", "item"],
+        tag_only_columns=True,
+        source_id=name,
+    )
+
+
+def _job(
+    as_function: bool,
+) -> tuple[Pipeline, PipelineJob, DictSource, DictSource, str, str]:
+    a, b = _source("a", 5), _source("b", 105)
+    with Pipeline(name="retained") as pipeline:
+        slot = SourceNode.from_stream(a, name="input")
+        if as_function:
+            first = add.pod(slot, label="step")
+            name, other = "value", "other"
+        else:
+            first = SelectDataColumns(["x", "y"])(slot, label="step")
+            name, other = "x", "y"
+        SelectDataColumns([name, other])(first, label="consumer")
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"input": a}
+    )
+    return pipeline, job, a, b, name, other
+
+
+def _outputs(job: PipelineJob, run_async: bool) -> Callable[[], StreamProtocol]:
+    node = job.nodes["step"]
+    if run_async:
+        capture = CaptureOutputs()
+        _ = asyncio.run(job.run_async(orchestrator=capture))
+        result = capture.result
+        assert result is not None
+        return lambda: result.node_outputs[node]
+    assert isinstance(node, (FunctionJobNode, OperatorJobNode))
+    slot = job.nodes["input"]
+    assert isinstance(slot, SourceJobNode)
+    output = node.execute(slot.execute())
+    return lambda: output
+
+
+async def _read_async(stream: StreamProtocol) -> list[tuple[TagProtocol, DataProtocol]]:
+    return [row async for row in stream.async_iter_data()]
+
+
+async def _execute_async(
+    node: OperatorJobNode, stream: StreamProtocol
+) -> list[tuple[TagProtocol, DataProtocol]]:
+    inputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel()
+    outputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel()
+
+    async def send() -> None:
+        try:
+            async for row in stream.async_iter_data():
+                await inputs.writer.send(row)
+        finally:
+            await inputs.writer.close()
+
+    _, _, rows = await asyncio.gather(
+        send(),
+        node.async_execute([inputs.reader], outputs.writer),
+        outputs.reader.collect(),
+    )
+    return rows
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("run_async", [False, True])
+@pytest.mark.parametrize("as_function", [False, True])
+def test_retained_output_cannot_write_or_replay_as_a_new_binding(
+    as_function: bool, run_async: bool, warm: bool
+) -> None:
+    """Reject a retained A output before the downstream LOG path can write it as B."""
+    pipeline, job, _, b, name, _ = _job(as_function)
+    get_held = _outputs(job, run_async)
+    if warm:
+        held = get_held()
+        assert held.content_hash() == job.nodes["step"].content_hash()
+        assert held.as_table()[name].to_pylist() == [12 if as_function else 5]
+
+    job.bind(sources={"input": b})
+    fresh = _outputs(job, run_async)()
+    assert fresh.as_table()[name].to_pylist() == [112 if as_function else 105]
+    held = get_held()  # A cold async output is first accessed after the rebind.
+    db = InMemoryArrowDatabase()
+    writer = job.nodes["consumer"]
+    assert isinstance(writer, OperatorJobNode)
+    writer.attach_databases(db, cache_mode=CacheMode.LOG)
+    with pytest.raises(
+        StaleOutputError, match="slot 'input'.*rebound.*read the node again"
+    ):
+        if run_async:
+            _ = asyncio.run(_execute_async(writer, held))
+        else:
+            _ = writer.execute(held)
+    db.flush()
+    assert not any(
+        path[-1] == OPERATOR_DB_SCHEMA_VERSION for path in db.list_table_paths()
+    )
+
+    reader = PipelineJob.from_pipeline(pipeline, database=db, sources={"input": b})
+    replay = reader.nodes["consumer"]
+    assert isinstance(replay, OperatorJobNode)
+    replay.attach_databases(db, cache_mode=CacheMode.REPLAY)
+    assert replay.content_hash() == writer.content_hash()
+    if run_async:
+        assert asyncio.run(_execute_async(replay, fresh)) == []
+    else:
+        assert replay.execute(fresh).as_table().num_rows == 0
+
+
+@pytest.mark.parametrize("run_async", [False, True])
+@pytest.mark.parametrize("as_function", [False, True])
+def test_retained_output_accessors_after_binding_round_trip(
+    as_function: bool, run_async: bool
+) -> None:
+    """A→B→A invalidates outputs and already-built Arrow views, even with equal hashes."""
+    _, job, a, b, name, other = _job(as_function)
+    held = _outputs(job, run_async)()
+    old_hash = held.content_hash()
+    assert old_hash == job.nodes["step"].content_hash()
+    expected = [12 if as_function else 5]
+    assert held.as_table()[name].to_pylist() == expected
+    built = held.built() if isinstance(held, RowsOnRead) else held
+    downstream = SelectDataColumns([name, other])(built)
+    assert downstream.as_table()[name].to_pylist() == expected
+    _ = downstream.content_hash(), downstream.pipeline_hash(), downstream.node_hash()
+    channel = held.open_channel()
+
+    job.bind(sources={"input": b})
+    job.bind(sources={"input": a})
+    fresh = _outputs(job, run_async)()
+    assert fresh.as_table()[name].to_pylist() == expected
+    assert fresh.content_hash() == old_hash
+
+    async def read_channel() -> StreamProtocol:
+        return await channel.to_stream()
+
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        _ = asyncio.run(read_channel())
+    for stream in (held, built, downstream):
+        access = cast("StreamWithOperationsProtocol", stream)
+        for read in (
+            lambda: list(stream.iter_data()),
+            lambda: asyncio.run(_read_async(stream)),
+            lambda: access.as_table(),
+            lambda: access.as_df(),
+            lambda: access.as_polars_df(),
+            lambda: access.as_pandas_df(),
+            lambda: access.as_lazy_frame(),
+            lambda: access.flow(),
+            lambda: access.run(),
+            lambda: access.head(),
+            lambda: access.open_channel(),
+            lambda: stream.last_modified,
+            lambda: access.content_hash(),
+            lambda: access.pipeline_hash(),
+            lambda: access.node_hash(),
+            lambda: access.name_chain(),
+            lambda: access.source_chain(),
+            lambda: getattr(stream, "identity_structure")(),
+            lambda: access.pipeline_identity_structure(),
+        ):
+            with pytest.raises(
+                StaleOutputError, match="slot 'input'.*rebound.*read the node again"
+            ):
+                _ = read()
+        html = preview_html(stream)
+        assert "read the node again" in html and "<table" not in html
+
+
+@pytest.mark.parametrize("changed", ["left", "right"])
+def test_output_tracks_each_contributing_slot(changed: str) -> None:
+    """Either input invalidates the join output, while an independent output stays current."""
+    left = _source("left", 5)
+    right = DictSource(
+        [{"region": "north", "item": 1, "u": 11, "v": 13}],
+        tag_columns=["region", "item"],
+        tag_only_columns=True,
+        source_id="right",
+    )
+    with Pipeline(name="two_inputs") as pipeline:
+        left_slot = SourceNode.from_stream(left, name="left")
+        right_slot = SourceNode.from_stream(right, name="right")
+        Join()(left_slot, right_slot, label="join")
+    sources: dict[str, StreamProtocol] = {"left": left, "right": right}
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources=sources
+    )
+    left_input, right_input, join = (
+        job.nodes[label] for label in ("left", "right", "join")
+    )
+    assert isinstance(left_input, SourceJobNode)
+    assert isinstance(right_input, SourceJobNode)
+    assert isinstance(join, OperatorJobNode)
+    left_rows, right_rows = left_input.execute(), right_input.execute()
+    output = join.execute(left_rows, right_rows)
+    original = output.as_table()
+    original_hash = output.content_hash()
+    # Explicitly binding the same object is still a new generation.
+    job.bind(sources={changed: sources[changed]})
+
+    with pytest.raises(StaleOutputError, match=f"slot {changed!r}"):
+        _ = output.content_hash()
+    independent, name, value = (
+        (right_rows, "u", 11) if changed == "left" else (left_rows, "x", 5)
+    )
+    assert independent.as_table()[name].to_pylist() == [value]
+    assert sources[changed].as_table().num_rows == 1
+    current = join.execute(left_input.execute(), right_input.execute())
+    assert current.as_table() == original
+    assert current.content_hash() == original_hash

@@ -44,6 +44,13 @@ from orcapod.core.operators.provisional import (
     warn_provisional_operator,
 )
 from orcapod.utils.provisional import note_provisional_use, provisional_class_name
+from orcapod.core.output_bindings import (
+    MaterializedOutput,
+    OutputBindings,
+    capture_output_bindings,
+    require_current_outputs,
+    identity_lock,
+)
 from orcapod.core.streams.arrow_table_stream import (
     ArrowTableStream,
     stream_from_derived_table,
@@ -321,6 +328,7 @@ class StaticOutputOperatorPod(TraceableBase):
         Returns:
             A ``DynamicPodStream`` wrapping the computation.
         """
+        require_current_outputs(*streams)
         logger.debug("Invoking kernel %s on streams: %s", self, streams)
         self._note_provisional_identity_use()
 
@@ -568,6 +576,8 @@ class StaticOutputOperatorPod(TraceableBase):
         table: pa.Table,
         keys: tuple[Sequence[str], Sequence[str]],
         node: StreamProtocol,
+        *,
+        bindings: OutputBindings | None = None,
     ) -> StreamProtocol:
         """Return the stream a node hands its successors, given the table of its rows.
 
@@ -580,6 +590,7 @@ class StaticOutputOperatorPod(TraceableBase):
             table: The node's rows: user tags, system tags, data and source info.
             keys: The tag keys and the data keys of the stream the rows come from.
             node: The node (or stream) whose output this is.
+            bindings: The bindings at production, when already captured.
 
         Returns:
             The output stream, with ``node``'s identity.
@@ -587,13 +598,14 @@ class StaticOutputOperatorPod(TraceableBase):
         if table.num_rows == 0:
             # No row: the zero-row input is derived where a successor reads it, as on
             # main (``RowsOnRead``): nothing is prepared before then.
-            return rows_on_read([], node)
+            return rows_on_read([], node, bindings=bindings)
         tag_keys, data_keys = keys
         return StaticOutputOperatorPod._as_upstream_stream(
             StaticOutputOperatorPod._row_built_form(table, keys),
             tag_keys,
             data_tag_names(tag_keys, data_keys),
             node,
+            bindings=bindings,
         )
 
     @staticmethod
@@ -823,7 +835,9 @@ class StaticOutputOperatorPod(TraceableBase):
         tag_keys: Sequence[str],
         data_tags: Sequence[str],
         upstream: StreamProtocol,
-    ) -> StreamProtocol:
+        *,
+        bindings: OutputBindings | None = None,
+    ) -> ArrowTableStream:
         """Wrap a table of ``upstream``'s rows (or none) as ``upstream``'s stream.
 
         Args:
@@ -832,6 +846,7 @@ class StaticOutputOperatorPod(TraceableBase):
             tag_keys: The user tag columns.
             data_tags: The data-tags among ``tag_keys`` (ITL-1023).
             upstream: The node or stream the table stands for.
+            bindings: The bindings at production, when already captured.
 
         Returns:
             A stream with ``upstream``'s producer, upstreams and data context.
@@ -872,6 +887,9 @@ class StaticOutputOperatorPod(TraceableBase):
                 upstreams=upstream.upstreams,
                 data_context=context,
             )
+        stream._output_bindings = (  # pyright: ignore[reportPrivateUsage]  # This table holds a materialized output.
+            capture_output_bindings(upstream) if bindings is None else bindings
+        )
         stream._identity_origin = upstream  # pyright: ignore[reportPrivateUsage]  # This stream is a row representation.
         # Every complete node output in the row-built form ends here (the rows'
         # rebuild, F's output, a stored-table output) or, with no row, in
@@ -1016,6 +1034,7 @@ class StaticOutputOperatorPod(TraceableBase):
             output: The channel the result's record batches are sent into.
         """
         try:
+            require_current_outputs(*(channel.stream for channel in inputs))
             if self.ROW_BY_ROW:
                 (channel,) = inputs
                 # The input's token types across its batches: a batch that declares
@@ -1397,7 +1416,7 @@ def concatenate_batches(
     return pa.Table.from_batches(aligned)
 
 
-class RowsOnRead:
+class RowsOnRead(MaterializedOutput):
     """A node's output held as its rows, its table built on first read (ITL-1347).
 
     The one rule for every route where building the output from the whole table is
@@ -1422,25 +1441,37 @@ class RowsOnRead:
     _orcapod_row_built_output = False
 
     def __init__(
-        self, rows: Iterable[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
+        self,
+        rows: Iterable[tuple[TagProtocol, DataProtocol]],
+        node: StreamProtocol,
+        *,
+        bindings: OutputBindings | None = None,
     ) -> None:
         """Hold ``node``'s rows; nothing is built.
 
         Args:
             rows: The rows ``main`` would hold, in order (read once, here).
             node: The node (or stream) whose output they are.
+            bindings: The bindings at production, when already captured.
         """
+        self._output_bindings = (
+            capture_output_bindings(node) if bindings is None else bindings
+        )
         self._rows: list[tuple[TagProtocol, DataProtocol]] = list(rows)
         self._node = node
         self._stream: StreamProtocol | None = None
 
     def built(self) -> StreamProtocol:
         """The stream, built from the rows on the first call (``main``'s row path)."""
+        self._require_current_output()
         if self._stream is None:
             refuse_identity_io("this stream requires materializing rows")
-            self._stream = StaticOutputOperatorPod._materialize_upstream(
+            stream = StaticOutputOperatorPod._materialize_upstream(
                 self._rows, self._node
             )
+            assert isinstance(stream, ArrowTableStream)
+            stream._output_bindings = self._output_bindings  # pyright: ignore[reportPrivateUsage]  # The view represents these same rows.
+            self._stream = stream
         return self._stream
 
     def release_built(self) -> None:
@@ -1454,7 +1485,15 @@ class RowsOnRead:
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """The rows it holds, unchanged (their meta columns included), as ``main``."""
-        return iter(self._rows)
+        self._require_current_output()
+        if not self._output_bindings:
+            return iter(self._rows)
+        return self._iter_current_rows()
+
+    def _iter_current_rows(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        for row in self._rows:
+            self._require_current_output()
+            yield row
 
     def __iter__(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         return self.iter_data()
@@ -1463,7 +1502,7 @@ class RowsOnRead:
         self,
     ) -> AsyncIterator[tuple[TagProtocol, DataProtocol]]:
         """The rows it holds, unchanged."""
-        for row in self._rows:
+        for row in self.iter_data():
             yield row
 
     def arrow_schema(self) -> pa.Schema:
@@ -1473,6 +1512,7 @@ class RowsOnRead:
         description gives the node's names and declared types, with no guaranteed
         order.
         """
+        self._require_current_output()
         describe = getattr(self._node, "arrow_schema", None)
         if callable(describe):
             return cast(pa.Schema, describe())
@@ -1487,6 +1527,7 @@ class RowsOnRead:
 
     def open_channel(self) -> Any:
         """Open an input channel on this stream; its first read builds the table."""
+        self._require_current_output()
         from orcapod.core.streams.base import CompleteStreamFeed
         from orcapod.core.streams.record_batch_input import InputChannel
 
@@ -1504,6 +1545,7 @@ class RowsOnRead:
 
     @property
     def upstreams(self) -> tuple[StreamProtocol, ...]:
+        self._require_current_output()
         return self._node.upstreams
 
     @property
@@ -1517,32 +1559,60 @@ class RowsOnRead:
 
     @property
     def last_modified(self) -> Any:
+        self._require_current_output()
         source = self._stream if self._stream is not None else self._node
         return getattr(source, "last_modified", None)
 
     def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
         """Use the stream this output describes without building its rows."""
+        self._require_current_output()
         return walk.visit(self._node)
 
     def source_chain(self) -> ContentHash:
         """Return the underlying node's source chain."""
-        return self._node.source_chain()
+        with identity_lock:
+            self._require_current_output()
+            return self._node.source_chain()
 
     def name_chain(self) -> ContentHash:
         """Return the underlying node's name chain."""
-        return self._node.name_chain()
+        with identity_lock:
+            self._require_current_output()
+            return self._node.name_chain()
 
-    def _chain_content_hash(self) -> ContentHash:
-        """Return the underlying node's chain-based content hash."""
-        return self._node._chain_content_hash()  # pyright: ignore[reportPrivateUsage]  # Transparent stream wrapper.
+    def content_hash(self, hasher=None) -> ContentHash:
+        """Return the underlying node's content hash without building rows."""
+        with identity_lock:
+            self._require_current_output()
+            return self._node.content_hash(hasher)
+
+    def pipeline_hash(self, hasher=None) -> ContentHash:
+        """Return the underlying node's structure without building rows."""
+        with identity_lock:
+            self._require_current_output()
+            return self._node.pipeline_hash(hasher)
 
     def node_hash(self) -> ContentHash:
         """Return the underlying node's node hash."""
-        return self._node.node_hash()
+        with identity_lock:
+            self._require_current_output()
+            return self._node.node_hash()
 
     def __getattr__(self, name: str) -> Any:
         # Every other member (``join``, ``as_polars_df``, ...) is the built stream's.
         return getattr(self.built(), name)
+
+    def _display_name(self) -> str | None:
+        """Supply a preview label without building the stream, even on error."""
+        return getattr(
+            self._stream if self._stream is not None else self._node, "label", None
+        )
+
+    def _repr_html_(self) -> str:
+        """Preview the rows, or render the stale-output error."""
+        from orcapod.core.streams.view import preview_html
+
+        return preview_html(self)
 
     def __repr__(self) -> str:
         return f"RowsOnRead({short_stream_repr(self._node)})"
@@ -1579,20 +1649,24 @@ for _name in _stream_protocol_members():
 
 
 def rows_on_read(
-    rows: Iterable[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
+    rows: Iterable[tuple[TagProtocol, DataProtocol]],
+    node: StreamProtocol,
+    *,
+    bindings: OutputBindings | None = None,
 ) -> StreamProtocol:
     """``RowsOnRead`` of ``rows`` as a stream (it delegates every member to the built one).
 
     Args:
         rows: The rows ``main`` would hold, in order (read once, here).
         node: The node (or stream) whose output they are.
+        bindings: The bindings at production, when already captured.
 
     Returns:
         The output, built from the rows when first read.
     """
     # ``RowsOnRead`` stands for the stream it builds; the checker cannot see that
     # through its delegation, so the cast goes through object.
-    return cast(StreamProtocol, cast(object, RowsOnRead(rows, node)))
+    return cast(StreamProtocol, cast(object, RowsOnRead(rows, node, bindings=bindings)))
 
 
 def at_edge(stream: StreamProtocol) -> StreamProtocol:
@@ -1670,6 +1744,7 @@ class _RowsOfStream(ArrowTableStream):
         Returns:
             The input pipeline hash the operator node passed.
         """
+        self._require_current_output()
         return self._input_pipeline_hash
 
 
@@ -1751,6 +1826,7 @@ class DynamicPodStream(StreamBase):
         return super().pipeline_hash(hasher)
 
     def identity_structure(self) -> Any:
+        require_current_outputs(*self._upstreams)
         require_builtin_operator_identity(self._pod)
         self._pod._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
         structure = (self._pod,)
@@ -1759,6 +1835,7 @@ class DynamicPodStream(StreamBase):
         return structure
 
     def pipeline_identity_structure(self) -> Any:
+        require_current_outputs(*self._upstreams)
         require_builtin_operator_identity(self._pod)
         self._pod._note_provisional_identity_use()  # a direct read is a use (ITL-1279)
         structure = (self._pod,)
@@ -1870,6 +1947,7 @@ class DynamicPodStream(StreamBase):
         not a change (ITL-1083, the rule ITL-1065 set for pod streams). Any other upstream,
         and the operator, are changed when their modified time is unknown or newer.
         """
+        require_current_outputs(*self._upstreams)
         if self._cached_time is None:
             return
 

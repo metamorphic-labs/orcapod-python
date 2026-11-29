@@ -33,6 +33,7 @@ import polars as pl
 import pyarrow as pa
 
 from orcapod import contexts
+from orcapod.core.output_bindings import OutputBindings, capture_output_bindings
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.function_pod import (
     fall_through_tags,
@@ -279,7 +280,10 @@ def _with_datagram_id(data: Data, datagram_id: uuid.UUID) -> Data:
 
 
 def rows_as_output_stream(
-    rows: Sequence[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
+    rows: Sequence[tuple[TagProtocol, DataProtocol]],
+    node: StreamProtocol,
+    *,
+    bindings: OutputBindings | None = None,
 ) -> StreamProtocol:
     """Return ``rows`` as ``node``'s output stream: the rows, built when read.
 
@@ -290,13 +294,14 @@ def rows_as_output_stream(
     Args:
         rows: The node's output rows, in order.
         node: The node.
+        bindings: The bindings at production, when already captured.
 
     Returns:
         The node's output stream.
     """
     from orcapod.core.operators.static_output_pod import rows_on_read
 
-    return rows_on_read(rows, node)
+    return rows_on_read(rows, node, bindings=bindings)
 
 
 def _executor_supports_concurrent(
@@ -681,6 +686,13 @@ class FunctionNodeBase(StreamBase):
         deserialized descriptor is returned (empty tuple when absent).
         """
         if self._data_function is None:
+            if (
+                isinstance(self, FunctionJobNode)
+                and self._table_scope == "content_hash"
+            ):
+                return self._stored_pipeline_path + (
+                    f"instance:{self.content_hash().to_hex()}",
+                )
             return self._stored_pipeline_path
         if self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
@@ -688,7 +700,7 @@ class FunctionNodeBase(StreamBase):
         # Hashes inside a path are bare hex digests: a label never enters a name.
         path = pf.uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope != "pipeline_hash":
-            path += (f"instance:{self.content_hash().to_hex()}",)
+            return path + (f"instance:{self.content_hash().to_hex()}",)
         self._node_identity_path_cache = path
         return path
 
@@ -1011,6 +1023,12 @@ class FunctionNode(FunctionNodeBase):
 
     _saved_identity_inputs: tuple[StreamProtocol, ...] | None = None
 
+    def _object_hash(self) -> ContentHash:
+        """Key a read-only blueprint object by its recorded graph identity."""
+        if self._function_pod is None:
+            return ContentHash.from_string(self._descriptor["content_hash"])
+        return super()._object_hash()
+
     def _identity_inputs(self) -> tuple[StreamProtocol, ...]:
         """Retain a restored blueprint node's input for its identity walk."""
         if self._saved_identity_inputs is not None:
@@ -1152,9 +1170,9 @@ class FunctionNode(FunctionNodeBase):
         node._cached_content_hash_column = None
 
         # Descriptor metadata for read-only access
+        node._stored_content_hash = None
         node._descriptor = descriptor
         node._stored_schema = descriptor.get("output_schema", {})
-        node._stored_content_hash = descriptor.get("content_hash")
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_pipeline_path = tuple(descriptor.get("pipeline_path", ()))
         node._stored_node_uri = tuple(descriptor.get("node_uri") or [])
@@ -1899,14 +1917,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         # FunctionNodeBase descriptor fields (normally set by __init__)
         node._load_status = LoadStatus.UNAVAILABLE
-        # Restore the live content hash from the serialised descriptor so that
-        # ``content_hash()`` on the deserialised node matches the hash that was
-        # computed when the original node ran.
-        node._stored_content_hash = (
-            job_content_hash
-            if job_content_hash is not None
-            else descriptor.get("content_hash")
-        )
+        # A run hash names historical rows. An unbound branch has no run hash.
+        node._stored_content_hash = job_content_hash
         node._stored_pipeline_hash = descriptor.get("pipeline_hash")
         node._stored_schema = descriptor.get("output_schema", {})
         node._stored_node_uri = tuple(descriptor.get("node_uri") or ())
@@ -1933,15 +1945,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         node._stored_pipeline_path = pod_uri + (
             f"schema:{_bare_digest(pipeline_hash_str)}",
         )
-        if raw_table_scope != "pipeline_hash":
-            # Use _stored_content_hash (already set to job_content_hash when
-            # provided, otherwise falls back to the blueprint hash from the
-            # descriptor) so the instance fragment matches the DB path written
-            # during the original run for table_scope="content_hash".
-            content_hash_str = node._stored_content_hash or ""
-            node._stored_pipeline_path += (
-                f"instance:{_bare_digest(content_hash_str)}",
-            )
 
         # FunctionJobNode — stream-level caching state
         node._cached_output_datas = {}
@@ -2601,7 +2604,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
     # ------------------------------------------------------------------
 
     def _output_stream(
-        self, rows: list[tuple[TagProtocol, DataProtocol]]
+        self, rows: list[tuple[TagProtocol, DataProtocol]], bindings: OutputBindings
     ) -> StreamProtocol:
         """The output stream of a run whose output rows are ``rows``.
 
@@ -2609,7 +2612,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         (``RowsOnRead``): the sync orchestrator builds it where a successor reads it,
         as ``main`` rebuilt the rows there, and a leaf's is never built (ITL-1347).
         """
-        return rows_as_output_stream(rows, self)
+        return rows_as_output_stream(rows, self, bindings=bindings)
 
     def execute_data(
         self,
@@ -2680,8 +2683,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         from orcapod.pipeline.observer import NoOpObserver
 
+        bindings = capture_output_bindings(self, input_stream)
         if load_only:
-            return self._output_stream(self._execute_load_only(input_stream, observer))
+            return self._output_stream(
+                self._execute_load_only(input_stream, observer), bindings
+            )
         if self._function_pod is None:
             raise self._cannot_compute_error()
 
@@ -2809,7 +2815,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.clear_cache()
             raise
 
-        return self._output_stream(output)
+        return self._output_stream(output, bindings)
 
     def _persistent_result_in_ephemeral_mode(
         self, data: DataProtocol

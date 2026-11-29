@@ -1744,6 +1744,8 @@ def test_own_stored_results_introduced_by_proxy_rebind_are_refused(
     foreign = _stored_result_job(kind, offset=10, copy=True)
     foreign_results = foreign.nodes["result"].as_source()
     own_results = job.nodes["result"].as_source()
+    # Capture both root addresses before rebinding either origin.
+    assert own_results.content_hash() == foreign_results.content_hash()
     proxy = SourceProxy(
         foreign_results.source_id,
         foreign_results.content_hash().to_string(),
@@ -1942,6 +1944,7 @@ def test_cold_side_effect_held_reads_refuse_rebound_stored_results(
     foreign = _feedback_job("a", copy=True)
     own_rows = job.nodes["result"].as_source()
     foreign_rows = foreign.nodes["result"].as_source()
+    assert own_rows.content_hash() == foreign_rows.content_hash()
     disk = foreign_rows.cached(DeltaTableDatabase(tmp_path / "cache"))
     restored = CachedSource.from_config(disk.to_config())
     proxy = restored.cached_source
@@ -2023,6 +2026,7 @@ def test_reads_refuse_stored_result_feedback_introduced_by_proxy(entry: str) -> 
     result = left.nodes["result"]
     left_rows = result.as_source()
     independent_rows = independent.nodes["result"].as_source()
+    assert left_rows.content_hash() == independent_rows.content_hash()
     right_rows = right.nodes["result"].as_source()
     proxy = SourceProxy(
         independent_rows.source_id,
