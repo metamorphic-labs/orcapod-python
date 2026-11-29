@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Collection, Sequence
 from typing import Any, TYPE_CHECKING, cast
@@ -9,7 +10,7 @@ from typing import Any, TYPE_CHECKING, cast
 import pyarrow as pa
 
 from orcapod.errors import InputValidationError
-from orcapod.system_constants import constants, system_tag_id_role
+from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, SourceInfoValue
 
 if TYPE_CHECKING:
@@ -1586,23 +1587,13 @@ def add_system_tag_columns(
     return table
 
 
-def suffixed_system_tag_name(name: str, suffix: str) -> str:
-    """Append an operator suffix without turning a bare custom tag into an ID."""
-    renamed = f"{name}{constants.BLOCK_SEPARATOR}{suffix}"
-    if system_tag_id_role(name) is None and system_tag_id_role(renamed) is not None:
-        # A bare source_id or record_id followed by an aggregation hash would
-        # look like a source's ID. Keep the bare alias out of that namespace.
-        return f"{renamed}{constants.FIELD_SEPARATOR}aggregate"
-    return renamed
-
-
 def append_to_system_tags(table: "pa.Table", value: str) -> "pa.Table":
     """Append a value to the system tags column in an Arrow table."""
     if not table.column_names:
         raise ValueError("Table is empty")
 
     column_name_map = {
-        c: suffixed_system_tag_name(c, value)
+        c: f"{c}{constants.BLOCK_SEPARATOR}{value}"
         if c.startswith(constants.SYSTEM_TAG_PREFIX)
         else c
         for c in table.column_names
@@ -1771,18 +1762,232 @@ def aggregated_list_array(
     return pa.LargeListArray.from_arrays(offsets, values, type=list_type)
 
 
+def _parse_system_tag_column(
+    col_name: str,
+) -> tuple[str, str, str] | None:
+    """Parse a system tag column name into (field_type, provenance_path, position).
+
+    For example:
+        _tag_source_id::abc123::def456:0
+        → field_type="source_id", provenance_path="abc123::def456", position="0"
+
+        _tag_record_id::abc123::def456:0
+        → field_type="record_id", provenance_path="abc123::def456", position="0"
+
+    Returns None if the column doesn't end with a :position suffix.
+    """
+    # Strip the trailing :position
+    base, sep, position = col_name.rpartition(constants.FIELD_SEPARATOR)
+    if not sep or not position.isdigit():
+        return None
+
+    # Determine field type by checking known prefixes
+    prefix = constants.SYSTEM_TAG_PREFIX
+    if not base.startswith(prefix):
+        return None
+
+    after_prefix = base[len(prefix) :]  # e.g. "source_id::abc123::def456"
+
+    # Extract field_type and provenance_path
+    # field_type is everything before the first BLOCK_SEPARATOR
+    field_type, block_sep, provenance_path = after_prefix.partition(
+        constants.BLOCK_SEPARATOR
+    )
+    if not block_sep:
+        return None
+
+    return field_type, provenance_path, position
+
+
+def _system_tag_position_groups(
+    names: Collection[str],
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Group system-tag columns by provenance path, position, and field kind."""
+    groups: dict[str, dict[str, dict[str, str]]] = {}
+    for name in names:
+        if (parsed := _parse_system_tag_column(name)) is not None:
+            field_type, provenance_path, position = parsed
+            groups.setdefault(provenance_path, {}).setdefault(position, {})[
+                field_type
+            ] = name
+    return groups
+
+
+def legacy_system_tag_nullability(
+    nullable_by_name: Mapping[str, bool],
+) -> dict[str, bool]:
+    """Give each movable system-tag field the nullability of all its inputs."""
+    nullable = dict(nullable_by_name)
+    for positions in _system_tag_position_groups(nullable).values():
+        if len(positions) <= 1:
+            continue
+        for prefix in (
+            constants.SYSTEM_TAG_SOURCE_ID_PREFIX,
+            constants.SYSTEM_TAG_RECORD_ID_PREFIX,
+        ):
+            kind = prefix.removeprefix(constants.SYSTEM_TAG_PREFIX)
+            names = [fields[kind] for fields in positions.values() if kind in fields]
+            can_hold_null = len(names) != len(positions) or any(
+                nullable_by_name[name] for name in names
+            )
+            nullable.update(dict.fromkeys(names, can_hold_null))
+    return nullable
+
+
+def _sort_legacy_system_tag_values(
+    table: "pa.Table", names: Collection[str]
+) -> "pa.Table":
+    """Sort paired system tag values for columns that share the same provenance path.
+
+    System tag columns come in (source_id, record_id) pairs. Columns that differ
+    only by their canonical position (the final :N) represent streams with the same
+    pipeline_hash that were joined. For commutativity, paired (source_id, record_id)
+    tuples must be sorted together per row so that the result is independent of
+    input order.
+
+    Algorithm:
+    1. Parse each system tag column into (field_type, provenance_path, position)
+    2. Group by provenance_path — source_id and record_id at the same path+position
+       are paired
+    3. For each group with >1 position, sort per-row by (source_id, record_id) tuples
+    4. Assign sorted values back to both columns at each position
+    """
+    groups = _system_tag_position_groups(names)
+    nullable = legacy_system_tag_nullability(
+        {name: table.schema.field(name).nullable for name in names}
+    )
+
+    source_id_field = constants.SYSTEM_TAG_SOURCE_ID_PREFIX[
+        len(constants.SYSTEM_TAG_PREFIX) :
+    ]
+    record_id_field = constants.SYSTEM_TAG_RECORD_ID_PREFIX[
+        len(constants.SYSTEM_TAG_PREFIX) :
+    ]
+
+    # For each provenance_path group with >1 position, sort paired tuples per row
+    for positions in groups.values():
+        if len(positions) <= 1:
+            continue
+
+        # Sort positions numerically
+        sorted_positions = sorted(positions.keys(), key=int)
+
+        # Collect paired column names for each position
+        paired_cols: list[tuple[str | None, str | None]] = []
+        for pos in sorted_positions:
+            field_map = positions[pos]
+            sid_col = field_map.get(source_id_field)
+            rid_col = field_map.get(record_id_field)
+            paired_cols.append((sid_col, rid_col))
+
+        # Get values for all paired columns
+        sid_values = []
+        rid_values = []
+        for sid_col, rid_col in paired_cols:
+            sid_values.append(
+                table.column(sid_col).to_pylist()
+                if sid_col
+                else [None] * table.num_rows
+            )
+            rid_values.append(
+                table.column(rid_col).to_pylist()
+                if rid_col
+                else [None] * table.num_rows
+            )
+
+        # Sort per row by (source_id, record_id) tuples
+        n_positions = len(sorted_positions)
+        sorted_sid: list[list] = [[] for _ in range(n_positions)]
+        sorted_rid: list[list] = [[] for _ in range(n_positions)]
+
+        for row_idx in range(table.num_rows):
+            row_tuples = [
+                (sid_values[pos_idx][row_idx], rid_values[pos_idx][row_idx])
+                for pos_idx in range(n_positions)
+            ]
+            row_tuples.sort()
+            for pos_idx, (sid_val, rid_val) in enumerate(row_tuples):
+                sorted_sid[pos_idx].append(sid_val)
+                sorted_rid[pos_idx].append(rid_val)
+
+        # Replace columns with sorted values
+        for pos_idx, (sid_col, rid_col) in enumerate(paired_cols):
+            for name, values in (
+                (sid_col, sorted_sid[pos_idx]),
+                (rid_col, sorted_rid[pos_idx]),
+            ):
+                if name is not None:
+                    index = table.schema.get_field_index(name)
+                    field = pa.field(
+                        name, table.schema.field(index).type, nullable=nullable[name]
+                    )
+                    table = table.set_column(
+                        index, field, pa.array(values, type=field.type)
+                    )
+
+    return table
+
+
+_SOURCE_ID = constants.SYSTEM_TAG_SOURCE_ID_PREFIX
+_RECORD_ID = constants.SYSTEM_TAG_RECORD_ID_PREFIX
+_DIGEST = r"[0-9a-f]{64}"
+_PROVENANCE_PATH = re.compile(rf"{_DIGEST}(?:::{_DIGEST}(?::[0-9]+)?)*")
+
+
+def _tied_system_tag_roles(
+    positions: Collection[set[str]],
+) -> dict[str, int] | None:
+    """Find unambiguous ID roles, or retain per-path sorting for this tie.
+
+    Each generated provenance leaf contributes a complete pair. Its path
+    through ancestor operators identifies one leaf, so competing digests at
+    the same leaf or an unpaired digest-qualified tag are ambiguous. A raw
+    stream can use a complete pair at any path, including a non-digest name.
+    """
+    roles: dict[str, int] = {}
+    leaves: dict[tuple[str, ...], str] = {}
+    for names in positions:
+        paths: dict[str, set[str]] = {}
+        for name in names:
+            root, separator, path = name.partition(constants.BLOCK_SEPARATOR)
+            if separator and root in (_SOURCE_ID, _RECORD_ID):
+                paths.setdefault(path, set()).add(root)
+        for path, roots in paths.items():
+            if not _PROVENANCE_PATH.fullmatch(path):
+                if len(roots) == 2:
+                    return None
+                continue
+            digest, _, ancestors = path.partition(constants.BLOCK_SEPARATOR)
+            leaf = (
+                tuple(ancestors.split(constants.BLOCK_SEPARATOR)) if ancestors else ()
+            )
+            if len(roots) != 2 or leaves.setdefault(leaf, digest) != digest:
+                return None
+            roles[f"{_SOURCE_ID}::{path}"] = 0
+            roles[f"{_RECORD_ID}::{path}"] = 1
+    # A generated leaf cannot also be the ancestor of another leaf. This
+    # catches ID aliases extended by aggregation and lookalikes with extra
+    # path components, including inside a nested Join.
+    if any(
+        leaf[depth:] in leaves for leaf in leaves for depth in range(1, len(leaf) + 1)
+    ):
+        return None
+    return roles
+
+
 def tied_system_tag_columns(
     names: Collection[str],
     suffixes: Collection[str] = (),
-) -> Iterator[tuple[list[dict[str, str]], dict[str, int]]]:
+) -> Iterator[tuple[list[dict[str, str]], dict[str, int] | None]]:
     """Group whole operand bundles by their outermost pipeline hash.
 
     Each element maps an input's original field name (including any inner
     provenance path) to its joined column name. Explicit suffixes also describe
     inputs with no system tags, so a missing field can move with its input.
-    The second item maps joined ID columns to their role, source or record.
+    The second item maps joined IDs to their role, or is None for a legacy tie.
     """
     groups: dict[str, dict[int, set[str]]] = {}
+    input_suffixes = set(suffixes)
     for suffix in suffixes:
         digest, _, position = suffix.rpartition(constants.FIELD_SEPARATOR)
         groups.setdefault(digest, {})[int(position)] = set()
@@ -1791,7 +1996,11 @@ def tied_system_tag_columns(
             continue
         base, sep, suffix = name.rpartition(constants.BLOCK_SEPARATOR)
         digest, _, position = suffix.rpartition(constants.FIELD_SEPARATOR)
-        if sep and position.isdigit():
+        if (
+            sep
+            and position.isdecimal()
+            and (not input_suffixes or suffix in input_suffixes)
+        ):
             groups.setdefault(digest, {}).setdefault(int(position), set()).add(base)
 
     for digest, positions in groups.items():
@@ -1801,17 +2010,16 @@ def tied_system_tag_columns(
         def joined_name(base: str, position: int) -> str:
             return f"{base}{constants.BLOCK_SEPARATOR}{digest}{constants.FIELD_SEPARATOR}{position}"
 
-        roles = {
-            base: role
-            for present in positions.values()
-            for base in present
-            if (role := system_tag_id_role(base)) is not None
-        }
-        id_columns = {
-            joined_name(base, position): roles[base]
-            for position, present in positions.items()
-            for base in present & roles.keys()
-        }
+        roles = _tied_system_tag_roles(positions.values())
+        id_columns = (
+            {
+                joined_name(base, position): roles[base]
+                for position, present in positions.items()
+                for base in present & roles.keys()
+            }
+            if roles is not None
+            else None
+        )
         # Raw streams can carry the old bare tag names. Keep their historical
         # order among custom fields when the bundle has no built-in provenance.
         priority = roles or {
@@ -1852,6 +2060,8 @@ def require_tied_system_tag_type(
 def sort_system_tag_values(
     table: "pa.Table",
     suffixes: Collection[str] = (),
+    *,
+    legacy_names: set[str] | None = None,
 ) -> "pa.Table":
     """Sort a tied Join row by source and record ID, moving each operand intact.
 
@@ -1862,7 +2072,18 @@ def sort_system_tag_values(
     for bundles, id_columns in tied_system_tag_columns(table.column_names, suffixes):
         if not bundles[0]:
             continue
+        if id_columns is None:
+            present = set(table.column_names).intersection(
+                name for bundle in bundles for name in bundle.values()
+            )
+            table = _sort_legacy_system_tag_values(
+                table, [name for name in table.column_names if name in present]
+            )
+            if legacy_names is not None:
+                legacy_names.update(present)
+            continue
         names = list(bundles[0])
+        provenance_ids = id_columns
         extras = [
             base
             for base in names
@@ -1911,7 +2132,7 @@ def sort_system_tag_values(
                     ),
                     *(
                         repr(bundle.get(name, null_values)[row])
-                        if columns[name] not in id_columns
+                        if columns[name] not in provenance_ids
                         else "None"
                         for name in extras
                     ),

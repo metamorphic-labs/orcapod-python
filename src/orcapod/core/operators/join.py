@@ -3,8 +3,8 @@ import functools
 import itertools
 import json
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
-from typing import Any, ClassVar
+from collections.abc import Callable, Collection, Iterator, Sequence
+from typing import Any, ClassVar, get_args
 
 import polars as pl
 import pyarrow as pa
@@ -38,7 +38,10 @@ from orcapod.core.operators.key_nullability import (
     reconcile_key_nullability,
 )
 from orcapod.core.datagrams import Tag
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import shared_zero_row_memo
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
@@ -75,6 +78,17 @@ _PENDING_MEMBERS = "\x00join-pending-members\x00"
 # which a row whose key holds a top-level null matches nothing (a null list, struct or
 # ``decimal256`` key too, which a single-key Polars join would match with another null).
 _COMMON_JOIN_KEY = "_common"
+
+
+def repeated_system_tag_suffixes(suffixes: Sequence[str]) -> frozenset[str]:
+    """Return the printed positional suffixes whose hash prefix occurs twice or more."""
+    prefixes = [suffix.rsplit(constants.FIELD_SEPARATOR, 1)[0] for suffix in suffixes]
+    counts = Counter(prefixes)
+    return frozenset(
+        constants.BLOCK_SEPARATOR + suffix
+        for suffix, prefix in zip(suffixes, prefixes, strict=True)
+        if counts[prefix] > 1
+    )
 
 
 def _with_common_key(table: "pa.Table") -> "pa.Table":
@@ -603,6 +617,19 @@ class Join(NonZeroInputOperator):
         ):
             if not bundles[0]:
                 continue
+            if id_columns is None:
+                nullable = arrow_utils.legacy_system_tag_nullability(
+                    {
+                        name: kind is type(None) or type(None) in get_args(kind)
+                        for bundle in bundles
+                        for name in bundle.values()
+                        if (kind := system_tags.get(name)) is not None
+                    }
+                )
+                for name, flag in nullable.items():
+                    if flag:
+                        system_tags[name] = system_tags[name] | None
+                continue
             kinds: dict[str, DataType] = {}
             for base in bundles[0]:
                 present = [
@@ -768,7 +795,10 @@ class Join(NonZeroInputOperator):
             table = self._fold_source_column(table, name)
 
         # Sort system tag values for same-pipeline-hash streams to ensure commutativity
-        table = arrow_utils.sort_system_tag_values(table, suffixes)
+        legacy_names: set[str] = set()
+        table = arrow_utils.sort_system_tag_values(
+            table, suffixes, legacy_names=legacy_names
+        )
 
         # Lay the columns out in the order ``output_schema`` defines (see
         # ``_joined_user_schemas``): tags, then data, then the hidden columns.
@@ -784,6 +814,21 @@ class Join(NonZeroInputOperator):
             + data_order
             + [col for col in table.column_names if col not in listed]
         )
+        if any(
+            field.name in legacy_names
+            and (
+                field.nullable
+                or field.metadata
+                or not pa.types.is_large_string(field.type)
+            )
+            for field in result_table.schema
+        ):
+            return _TiedJoinStream(
+                result_table,
+                tag_columns=tuple(tag_order),
+                data_tags=data_tag_names(tag_schema, data_schema),
+                inferred_system_tags=frozenset(legacy_names),
+            )
         return stream_from_derived_table(
             result_table,
             tag_columns=tuple(tag_order),
@@ -1457,7 +1502,31 @@ class Join(NonZeroInputOperator):
             )
 
         if suffixes:
-            system_tags = arrow_utils.sort_system_tag_values(system_tags, suffixes)
+            legacy_names: set[str] = set()
+            system_tags = arrow_utils.sort_system_tag_values(
+                system_tags, suffixes, legacy_names=legacy_names
+            )
+            if legacy_names:
+                from orcapod.contexts import resolve_context
+
+                names = system_tags.column_names
+                converter = resolve_context(data_context_key).type_converter
+                fields = system_tags.select(
+                    [name for name in names if name in legacy_names]
+                )
+                values = converter.arrow_table_to_python_dicts(fields)[0]
+                if len(legacy_names) == len(names):
+                    return Tag(
+                        table if table is not None else {},
+                        system_tags=values,
+                        data_context=data_context_key,
+                    )
+                inferred = Tag({}, system_tags=values, data_context=data_context_key)
+                kept = system_tags.drop_columns(list(legacy_names))
+                inferred_table = inferred._ensure_system_tags_table()  # pyright: ignore[reportPrivateUsage]  # use Tag's system-field inference
+                system_tags = arrow_utils.hstack_tables(kept, inferred_table).select(
+                    names
+                )
         if table is not None:
             system_tags = arrow_utils.hstack_tables(table, system_tags)
         return Tag(
@@ -1785,3 +1854,29 @@ class Join(NonZeroInputOperator):
 
     def __repr__(self) -> str:
         return "Join()"
+
+
+class _TiedJoinStream(ArrowTableStream):
+    """A Join table whose tied system-tag fields are inferred on row reads."""
+
+    def __init__(
+        self,
+        table: pa.Table,
+        *,
+        tag_columns: Collection[str],
+        data_tags: Collection[str],
+        inferred_system_tags: frozenset[str],
+    ) -> None:
+        super().__init__(
+            table,
+            tag_columns=tag_columns,
+            data_tags=data_tags,
+            _system_tags_are_derived=True,
+            _allow_sparse_join_tags=True,
+        )
+        self._inferred_system_tags = inferred_system_tags
+
+    def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:
+        return Tag.rows_of(
+            table, self.data_context, infer_system_tags=self._inferred_system_tags
+        )

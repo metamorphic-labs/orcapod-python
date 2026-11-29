@@ -25,7 +25,7 @@ from orcapod.protocols.hashing_protocols import (
     IdentityWalkProtocol,
     PipelineElementProtocol,
 )
-from orcapod.system_constants import constants, system_tag_id_role
+from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, Schema, SourceInfoValue
 from orcapod.utils import arrow_utils, schema_utils
 
@@ -127,11 +127,6 @@ class ArrowTableStream(StreamBase):
         system_tag_renames = {
             name: f"{constants.SYSTEM_TAG_PREFIX}{name}" for name in system_tag_columns
         }
-        for name, renamed in system_tag_renames.items():
-            if system_tag_id_role(renamed) is not None:
-                raise InputValidationError(
-                    f"Custom system tag {name!r} uses a name reserved for provenance."
-                )
         # Check validity before a large-variant cast can reject a null under a
         # non-nullable field with an Arrow error that omits the column name.
         self._require_valid_system_tags(

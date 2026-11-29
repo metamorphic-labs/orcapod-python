@@ -1326,9 +1326,11 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
    through unchanged.
 2. **Name-extending** — multi-input ops (join, merge join). Each input's system tag column
    name gets `::{pipeline_hash}:{canonical_position}` appended. Commutative operators
-   canonically order inputs by pipeline hash. Inside a tie, each row sorts the complete
-   system-tag bundles by source and record IDs, keeping all custom tags with their input.
-   A field missing in an operand appears as null. `MergeJoin` uses argument positions (ITL-1281).
+   canonically order inputs by pipeline hash. Inside a tie with distinguishable ID roles,
+   each row sorts complete system-tag bundles by source and record IDs. Custom tags travel
+   with their input and a missing field appears as null. Competing provenance-shaped names
+   or complete pairs with non-hex paths retain historical per-path ordering.
+   `MergeJoin` uses argument positions (ITL-1281).
 3. **Reducing** — many→one ops (`Batch`, `GroupBy`). Data columns become `list[T]`; `Batch`
    makes every user tag `list[T]` and keeps it a tag, while `GroupBy` keeps its scalar keys and
    drops every other user tag (ITL-1070). No tag ever moves to the data group. Source-info
@@ -1553,7 +1555,7 @@ data. The rules:
   building the source. This restriction is a stopgap pending ITL-1561. System-tag fields on
   a raw ArrowTableStream keep their metadata. DataFrameSource uses an explicit schema for
   custom system-tag nullability and validates the raw values, types and metadata before casting.
-  Among Join inputs with one pipeline hash (tied), each row sorts the whole
+  Among Join inputs with one pipeline hash (tied) and distinguishable ID roles, each row sorts the whole
   system-tag bundles by source and record IDs, and custom tags and inner
   provenance paths move with their input, on the sync, row-channel and
   record-batch paths alike (ITL-1590). A tied position's field is nullable when

@@ -49,7 +49,7 @@ Row: TypeAlias = tuple[TagProtocol, DataProtocol]
 CUSTOM_ID_TAG_CASES = (
     (("source_id",), False),
     (("record_id",), True),
-    (("source_id::alias", "record_id::alias"), False),
+    (("source_id::alias",), False),
     (("tag_source_id",), False),
 )
 

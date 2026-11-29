@@ -740,9 +740,7 @@ class GroupBy(UnaryOperator):
         out_tag_types: dict[str, Any] = {}
         for name, col_type in tag_types.items():
             if name.startswith(constants.SYSTEM_TAG_PREFIX):
-                out_tag_types[arrow_utils.suffixed_system_tag_name(name, suffix)] = (
-                    col_type
-                )
+                out_tag_types[f"{name}{constants.BLOCK_SEPARATOR}{suffix}"] = col_type
             elif name in self.by:
                 out_tag_types[name] = col_type
             # Any other user tag is dropped (ITL-1070).

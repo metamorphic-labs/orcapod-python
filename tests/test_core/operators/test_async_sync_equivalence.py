@@ -1096,8 +1096,9 @@ def test_tied_join_table_keeps_declared_identifier_fields(
     metadata: str,
 ) -> None:
     """Keep the same declared identifier fields on every matched row."""
-    source_id = "_tag_source_id::seed"
-    record_id = "_tag_record_id::seed"
+    seed = "a" * 64
+    source_id = f"_tag_source_id::{seed}"
+    record_id = f"_tag_record_id::{seed}"
     schema = pa.schema(
         [
             pa.field("k", pa.int64(), False),
@@ -1282,6 +1283,125 @@ def _tied_join_outputs(
     )
     layout = stream.as_table(columns=columns).column_names
     return table.select(layout), list(stream.iter_data())
+
+
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tied_raw_non_hex_pair_keeps_main_order(mode: str, reverse: bool) -> None:
+    """Raw qualified pairs keep the historical source-first order and row ID."""
+    from orcapod.core.streams import ArrowTableStream
+
+    source_name = "_tag_source_id::origin"
+    record_name = "_tag_record_id::origin"
+    schema = pa.schema(
+        [
+            pa.field("k", pa.int64(), nullable=False),
+            pa.field("l", pa.int64(), nullable=False),
+            pa.field(source_name, pa.large_string(), nullable=False),
+            pa.field(record_name, pa.large_string(), nullable=False),
+        ]
+    )
+    inputs = [
+        ArrowTableStream(
+            pa.Table.from_pylist(
+                [{"k": 1, "l": 2, source_name: source, record_name: record}], schema
+            ),
+            tag_columns=["k", "l"],
+            data_tags=["k", "l"],
+        )
+        for source, record in (("z", "A"), ("az", "Z"))
+    ]
+    assert inputs[0].pipeline_hash() == inputs[1].pipeline_hash()
+    table, rows = _tied_join_outputs(mode, Join(), inputs[::-1] if reverse else inputs)
+    suffix = inputs[0].pipeline_hash().to_hex()
+    assert table[f"{source_name}::{suffix}:0"].to_pylist() == ["az"]
+    assert table[f"{record_name}::{suffix}:0"].to_pylist() == ["Z"]
+    [(tag, data)] = rows
+    assert entry_id(get_default_arrow_hasher(), tag, data).to_string() == (
+        "arrow_v1:0000027982a03fd039cbe052a0cf2b9d459a8022546dca2d4e3e45eed7a703b0a4edfb"
+    )
+
+
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("digest", ["0" * 64, "alias"])
+def test_tied_provenance_lookalikes_keep_main_order(
+    mode: str, reverse: bool, digest: str
+) -> None:
+    """Two candidate ID pairs leave legacy per-path sorting in effect."""
+    source_name, record_name = f"source_id::{digest}", f"record_id::{digest}"
+    inputs, _ = tied_join_custom_id_sources(
+        (source_name, record_name, "revision"),
+        same_source=False,
+        projection="reviewer_select_data",
+    )
+    table, _ = _tied_join_outputs(
+        mode, Join(), inputs[::-1] if reverse else inputs, projected=True
+    )
+    suffix = inputs[0].pipeline_hash().to_hex()
+    for name in (source_name, record_name):
+        assert table[f"_tag_{name}::{suffix}:0"].to_pylist() == ["custom-a"] * 2
+    revision = "custom-a" if reverse else "custom-z"
+    assert table[f"_tag_revision::{suffix}:0"].to_pylist() == [revision] * 2
+
+
+@pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_non_tied_join_keeps_aggregated_custom_tag_name(
+    mode: str, reverse: bool
+) -> None:
+    """A Batch or GroupBy suffix is preserved by a non-tied Join."""
+    custom = pa.Table.from_pylist(
+        [
+            {"k": 1, "l": 2, "source_id": "old"},
+            {"k": 1, "l": 3, "source_id": "new"},
+        ],
+        schema=pa.schema(
+            [
+                pa.field("k", pa.int64(), nullable=False),
+                pa.field("l", pa.int64(), nullable=False),
+                pa.field("source_id", pa.large_string(), nullable=False),
+            ]
+        ),
+    )
+    left = ArrowTableSource(
+        custom,
+        tag_columns=["k"],
+        tag_only_columns=True,
+        source_id="test",
+        system_tag_columns=["source_id"],
+    )
+    grouped_partner = ArrowTableSource(
+        pa.table({"k": [1, 2], "p": [7, 8]}),
+        tag_columns=["k"],
+        tag_only_columns=True,
+        source_id="az",
+    )
+    batched_partner = ArrowTableSource(
+        pa.table({"q": [1], "p": [7]}),
+        tag_columns=["q"],
+        tag_only_columns=True,
+        source_id="az",
+    )
+    for aggregate, partner in (
+        (GroupBy(by=["k"])(left), grouped_partner),
+        (Batch(batch_size=2)(left), batched_partner),
+    ):
+        assert aggregate.pipeline_hash() != partner.pipeline_hash()
+        inputs = [aggregate, partner]
+        order = inputs[::-1] if reverse else inputs
+        table, rows = _tied_join_outputs(mode, Join(), order)
+        digest = aggregate.pipeline_hash().to_hex()
+        position = int(partner.pipeline_hash().to_hex() < digest)
+        custom_name = f"_tag_source_id::{left.pipeline_hash().to_hex()}"
+        assert table[f"{custom_name}::{digest}:{position}"].to_pylist() == (
+            aggregate.as_table(columns={"system_tags": True})[custom_name].to_pylist()
+        )
+        if partner is grouped_partner:
+            [(tag, data)] = rows
+            assert entry_id(get_default_arrow_hasher(), tag, data).to_string() == (
+                "arrow_v1:0000027acadf7eaa938eec97199feb101dd535c80e5d3039e835275f994dd80a60f550"
+            )
 
 
 @pytest.mark.parametrize(("custom_names", "same_source"), CUSTOM_ID_TAG_CASES)
