@@ -415,7 +415,8 @@ def _dsn_for_save(dsn: str) -> str:
     if _DSN_SECRET_KEYS.isdisjoint(options):
         return dsn
     return make_conninfo(
-        **{key: value for key, value in options.items() if key not in _DSN_SECRET_KEYS}
+        "",
+        **{key: value for key, value in options.items() if key not in _DSN_SECRET_KEYS},
     )
 
 

@@ -224,7 +224,7 @@ class TestConfig:
                 if key not in {"password", "sslpassword"}
             }
             assert config["dsn"] == (
-                make_conninfo(**public) if public != options else dsn
+                make_conninfo("", **public) if public != options else dsn
             )
             mock_connect.assert_called_once_with(dsn, autocommit=False)
             mock_connect.reset_mock()
