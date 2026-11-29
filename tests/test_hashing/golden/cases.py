@@ -2053,6 +2053,60 @@ def pipeline_join_pod() -> dict[str, Any]:
     return out
 
 
+def tied_join_sources() -> tuple[Any, Any, Any, Any, Any]:
+    """Build two matching rows in each branch of the tied Join review example."""
+    from orcapod.sources import ArrowTableSource
+
+    table = pa.Table.from_arrays(
+        [pa.array([1, 2]), pa.array([3, 4])],
+        schema=pa.schema(
+            [pa.field("k", pa.int64(), False), pa.field("l", pa.int64(), False)]
+        ),
+    )
+
+    def source(name: str) -> Any:
+        return ArrowTableSource(table, tag_columns=["k", "l"], source_id=name)
+
+    return source("0"), source("a"), source("b"), source("c"), source("z")
+
+
+def _join_entry_ids_and_system_tags(stream: Any) -> dict[str, Any]:
+    """Pin the provenance fields of each row and the entry ID hashed from them."""
+    from orcapod.contexts import get_default_arrow_hasher
+    from orcapod.core.row_ids import entry_id
+    from orcapod.system_constants import constants
+
+    hasher = get_default_arrow_hasher()
+    out: dict[str, Any] = {}
+    for tag, data in stream.iter_data():
+        row = _row_key(tag.as_dict())
+        for name, value in tag.as_dict(columns={"system_tags": True}).items():
+            if name.startswith(constants.SYSTEM_TAG_PREFIX):
+                out[f"row[{row}].{name}"] = _jsonable(value)
+        out[f"row[{row}].entry_id"] = entry_id(hasher, tag, data).to_string()
+    return out
+
+
+@case("pipeline", "tied_join")
+def pipeline_tied_join() -> dict[str, Any]:
+    """Two equal-schema inputs preserve their system tags and row identities."""
+    from orcapod.operators import Join
+
+    _, a, b, _, _ = tied_join_sources()
+    return _join_entry_ids_and_system_tags(Join()(a, b))
+
+
+@case("pipeline", "tied_join_diamond")
+def pipeline_tied_join_diamond() -> dict[str, Any]:
+    """An outer tie keeps the two inner branches' provenance bundles intact."""
+    from orcapod.operators import Join
+
+    shared, a, b, c, z = tied_join_sources()
+    return _join_entry_ids_and_system_tags(
+        Join()(Join()(shared, a, z), Join()(shared, b, c))
+    )
+
+
 @case("pipeline", "merge_join", provisional=("MergeJoin",))
 def pipeline_merge_join() -> dict[str, Any]:
     from orcapod.operators import MergeJoin, SelectDataColumns

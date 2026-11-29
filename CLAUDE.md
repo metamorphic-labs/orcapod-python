@@ -1344,8 +1344,9 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
    through unchanged.
 2. **Name-extending** — multi-input ops (join, merge join). Each input's system tag column
    name gets `::{pipeline_hash}:{canonical_position}` appended. Commutative operators
-   canonically order inputs by `pipeline_hash` and sort system tag values per row. `MergeJoin`
-   is ordered (ITL-1281): the position is the argument index and nothing is sorted.
+   canonically order inputs by `pipeline_hash`. For tied inputs, `Join` orders each row's
+   complete provenance bundles, keeping all of an input's source and record IDs together.
+   `MergeJoin` is ordered (ITL-1281): the position is the argument index.
 3. **Reducing** — many→one ops (`Batch`, `GroupBy`). Data columns become `list[T]`; `Batch`
    makes every user tag `list[T]` and keeps it a tag, while `GroupBy` keeps its scalar keys and
    drops every other user tag (ITL-1070). No tag ever moves to the data group. Source-info

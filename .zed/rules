@@ -1314,8 +1314,9 @@ these preimages anywhere else.
 1. Name-preserving — single-stream ops. Column name/value pass through unchanged.
 2. Name-extending — multi-input ops. System tag column name gets
    ::{pipeline_hash}:{canonical_position} appended. Commutative operators sort by
-   pipeline_hash and sort system tag values per row. MergeJoin is ordered (ITL-1281): the
-   position is the argument index and nothing is sorted.
+   pipeline_hash. For tied inputs, Join orders each row's complete provenance bundles,
+   keeping all of an input's source and record IDs together. MergeJoin is ordered
+   (ITL-1281): the position is the argument index.
 3. Reducing — many→one ops (Batch, GroupBy). Data columns become list[T]; Batch makes every
    user tag list[T] and keeps it a tag, while GroupBy keeps its scalar keys and drops every
    other user tag (ITL-1070). No tag ever moves to the data group. Source-info columns become
