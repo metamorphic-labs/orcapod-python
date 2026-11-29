@@ -1397,6 +1397,26 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             _warn_run_completion(summary)
         return summary
 
+    def _legacy_run_uri(self, exec_dag: OrcaDAG) -> str:
+        """Compute the stored run URI using the former execution graph identity."""
+        import hashlib
+
+        # A run URI is a stored name. Keep main's content-based node equality
+        # for this snapshot until the developer decides what it should hash
+        # with the content-hash switch.
+        content_dag: OrcaDAG = OrcaDAG()
+        for node in exec_dag.nodes():
+            content_dag.add_node(node)
+        for upstream, downstream in exec_dag.edges():
+            content_dag.add_edge(upstream, downstream)
+        leaf_hashes = sorted(
+            node.content_hash().to_string()
+            for node in content_dag.nodes()
+            if not content_dag.successors(node) and hasattr(node, "content_hash")
+        )
+        snapshot_hash = hashlib.sha256("\n".join(leaf_hashes).encode()).hexdigest()[:16]
+        return "/".join(self._name) + "@" + snapshot_hash
+
     def _prepare_run(
         self, commit_every_rows: int, *, load_only: bool = False
     ) -> "_PreparedRun":
@@ -1414,7 +1434,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: As for ``run``.
             OrcapodDatabaseError: If writes still pending from before the run cannot be committed.
         """
-        import hashlib
         import uuid
 
         if (
@@ -1582,16 +1601,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         run_id = uuid.uuid4().hex[:16]
 
-        # Snapshot hash: SHA-256 of the sink nodes' content hashes, for the run URI.
-        # Each enters with its label (ITL-1154); the result is written into a name,
-        # the run URI, and so is bare hex.
-        leaf_hashes = sorted(
-            node.content_hash().to_string()
-            for node in exec_dag.nodes()
-            if not exec_dag.successors(node) and hasattr(node, "content_hash")
-        )
-        snapshot_hash = hashlib.sha256("\n".join(leaf_hashes).encode()).hexdigest()[:16]
-        pipeline_uri = "/".join(self._name) + "@" + snapshot_hash
+        pipeline_uri = self._legacy_run_uri(exec_dag)
 
         pipeline_db, result_db = self._database_views(
             self._database, self._result_database

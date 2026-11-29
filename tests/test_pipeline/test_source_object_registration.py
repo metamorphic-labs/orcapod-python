@@ -14,7 +14,11 @@ import pytest
 from orcapod import Pipeline, PipelineJob, function_pod, side_effect_pod
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError, SourceSpecMismatchError
-from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.pipeline import (
+    AsyncPipelineOrchestrator,
+    StatusObserver,
+    SyncPipelineOrchestrator,
+)
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import CSVSource, DictSource
@@ -299,6 +303,27 @@ def test_load_shares_repeated_configs_written_by_main(
     assert job.sources["a"] is job.sources["b"]
     assert job.nodes_by_label["a"].as_table().to_pylist() == ROWS
     assert job.nodes_by_label["b"].as_table().to_pylist() == ROWS
+
+
+@pytest.mark.parametrize("slots", [("a",), ("a", "b")], ids=["ordinary", "shared"])
+@pytest.mark.parametrize("orchestrator", ORCHESTRATORS)
+def test_status_keeps_main_run_uri(
+    tmp_path: Path, slots: tuple[str, ...], orchestrator: Orchestrator
+) -> None:
+    """Persist the URI measured on main (208ce487) for both graph shapes."""
+    db = InMemoryArrowDatabase()
+    with PipelineJob("check", database=db) as job:
+        for slot in slots:
+            total.pod(_source(tmp_path, "dict", slot), label=f"total_{slot}")
+    source = _source(tmp_path, "dict", "shared")
+    job.bind(sources=dict.fromkeys(slots, source))
+
+    observer = StatusObserver(status_database=db)
+    job.run(observer=observer, orchestrator=orchestrator())
+
+    status = observer.get_status()
+    assert status is not None
+    assert set(status["_status_pipeline_uri"].to_pylist()) == {"check@96d2b8dd9a7400ff"}
 
 
 def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> None:
