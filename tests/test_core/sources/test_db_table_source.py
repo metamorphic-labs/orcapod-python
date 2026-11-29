@@ -71,6 +71,12 @@ class MockDBConnector:
         for batch in table.to_batches(max_chunksize=batch_size):
             yield batch
 
+    def existing_record_ids(
+        self, table_name: str, id_column: str, ids: set[bytes]
+    ) -> set[bytes]:
+        """Refuse duplicate checks on this read-only connector."""
+        raise NotImplementedError
+
     def create_table_if_not_exists(self, *args: Any, **kwargs: Any) -> None:
         pass  # not used by DBTableSource
 

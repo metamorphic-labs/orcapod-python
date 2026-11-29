@@ -571,13 +571,19 @@ class PostgreSQLConnector:
             _require_persistent_store_schema(schema, row[1])
             return schema
 
-    def existing_store_ids(
-        self, table_name: str, id_column: str, ids: set[bytes], *, schema: str
+    def existing_record_ids(
+        self,
+        table_name: str,
+        id_column: str,
+        ids: set[bytes],
+        *,
+        schema: str | None = None,
     ) -> set[bytes]:
         """Look up existing record IDs using the table's primary key."""
         from psycopg import sql
 
-        table = sql.Identifier(schema.replace("%", "%%"), table_name.replace("%", "%%"))
+        relation = (table_name,) if schema is None else (schema, table_name)
+        table = sql.Identifier(*(part.replace("%", "%%") for part in relation))
         column = sql.Identifier(id_column.replace("%", "%%"))
         conn = cast("psycopg.Connection[tuple[object, ...]]", self._require_open())
         with self._lock, conn.transaction(force_rollback=True), conn.cursor() as cur:

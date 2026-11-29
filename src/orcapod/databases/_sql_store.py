@@ -67,7 +67,7 @@ class SQLStoreConnector(Protocol):
         """Create a record table in the verified schema."""
         ...
 
-    def existing_store_ids(
+    def existing_record_ids(
         self, table_name: str, id_column: str, ids: set[bytes], *, schema: str
     ) -> set[bytes]:
         """Return the supplied record IDs currently present in the verified table."""

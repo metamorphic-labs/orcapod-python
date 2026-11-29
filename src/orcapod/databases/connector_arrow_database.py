@@ -394,18 +394,10 @@ class ConnectorArrowDatabase:
         column = self.RECORD_ID_COLUMN
         if self._sql_store is not None:
             assert schema is not None
-            return self._sql_store.existing_store_ids(
+            return self._sql_store.existing_record_ids(
                 name, column, input_ids, schema=schema
             )
-        query = (
-            f"SELECT {sql_table_identifier(column)} FROM "
-            f"{sql_table_identifier(name, schema)}"
-        )
-        for batch in self._connector.iter_batches(query):
-            conflicts = input_ids.intersection(batch[column].to_pylist())
-            if conflicts:
-                return conflicts
-        return set()
+        return self._connector.existing_record_ids(name, column, input_ids)
 
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.

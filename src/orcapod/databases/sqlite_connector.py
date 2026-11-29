@@ -349,8 +349,13 @@ class SQLiteConnector:
         self._require_open()
         return "main"
 
-    def existing_store_ids(
-        self, table_name: str, id_column: str, ids: set[bytes], *, schema: str
+    def existing_record_ids(
+        self,
+        table_name: str,
+        id_column: str,
+        ids: set[bytes],
+        *,
+        schema: str | None = None,
     ) -> set[bytes]:
         """Look up existing record IDs using the table's primary key."""
         table = sql_table_identifier(table_name, schema)
