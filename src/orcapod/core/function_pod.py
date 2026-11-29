@@ -19,14 +19,12 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import pyarrow as pa
 
 from orcapod import contexts
-from orcapod.semantic_types.narrow_float_keys import (
-    require_python_schema_without_narrow_float_keys,
-)
 from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
 import orcapod.core.row_ids as row_ids
 from orcapod.core.base import TraceableBase
 from orcapod.core.data_function import CachedDataFunction, PythonDataFunction
+from orcapod.core.data_function_proxy import DataFunctionProxy
 from orcapod.core.datagrams import Data
 from orcapod.core.data_tags import (
     materialization_diagnostic_off,
@@ -69,6 +67,9 @@ from orcapod.protocols.core_protocols import (
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.system_constants import constants
 from orcapod.types import (
     ColumnConfig,
@@ -150,14 +151,16 @@ class _FunctionPodBase(TraceableBase):
             )
         self._ctx_arg_name: str | None = ctx_arg_name
         converter = self.data_context.type_converter
-        require_python_schema_without_narrow_float_keys(
-            self.input_data_schema, converter
-        )
-        require_python_schema_without_narrow_float_keys(
-            data_function.output_data_schema, converter
-        )
+        # A proxy's types come from its saved schema.
+        if not isinstance(data_function, DataFunctionProxy):
+            require_python_schema_without_narrow_float_keys(
+                self.input_data_schema, converter
+            )
+            require_python_schema_without_narrow_float_keys(
+                data_function.output_data_schema, converter
+            )
         # Register types for schema validation, excluding ctx (not a data column).
-        self.data_context.type_converter.ensure_types_registered_for_schemas(
+        converter.ensure_types_registered_for_schemas(
             self.input_data_schema,
             data_function.output_data_schema,
         )

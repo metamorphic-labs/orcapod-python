@@ -15,12 +15,15 @@ import pytest
 from typing_extensions import override
 
 from orcapod import contexts
+from orcapod.core.data_function import PYTHON_FUNCTION
+from orcapod.core.function_pod import FunctionPod
 from orcapod.core.sources import ArrowTableSource, DataFrameSource, PollingSource
 from orcapod.errors import SchemaInconsistencyError
 from orcapod.logical_types import make_arrow_extension_type, make_polars_extension_type
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.logical_types.protocols import TypeConverterProtocol
+from orcapod.pipeline.serialization import arrow_type_texts
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.semantic_types import UniversalTypeConverter
 from orcapod.types import Cursor, PollingConfig
@@ -274,3 +277,32 @@ def test_arrow_input_matches_main(
     observed = _source_result(case, kind, asynchronous)
     # Convert Arrow map tuples to JSON arrays before comparison.
     assert json.loads(json.dumps(observed)) == main_results[case][kind]
+
+
+@dataclass
+class _SavedPayload:
+    entries: dict[np.float32, int]
+
+
+def test_proxy_keeps_its_saved_arrow_schema() -> None:
+    converter = contexts.resolve_context(None).type_converter
+    table = converter.python_dicts_to_arrow_table(
+        [{"payload": cast(Any, _SavedPayload({np.float32(0.5): 4}))}]
+    )
+    pod = FunctionPod.from_config(
+        {
+            "data_function": {
+                "data_function_type_id": PYTHON_FUNCTION.type_id,
+                "uri": ["saved", "saved-schema-hash", "v1", PYTHON_FUNCTION.type_id],
+                "config": {
+                    "module_path": "missing_itl1591_function",
+                    "callable_name": "saved",
+                    "version": "v1.0",
+                    "input_data_schema": {},
+                    "output_data_schema": arrow_type_texts(table.schema),
+                },
+            }
+        },
+        fallback_to_proxy=True,
+    )
+    assert pod.data_function.output_data_schema["payload"] is _SavedPayload
