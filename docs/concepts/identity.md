@@ -44,6 +44,10 @@ per-row hash is what caching uses.
 row's content hash is checked against the database. If the hash already exists, the cached
 result is returned without recomputation.
 
+!!! warning "Provisional"
+    The [`tags_as_data` argument](sources.md#provisional-sources) may change or
+    be removed in a later version.
+
 ### `pipeline_hash()` -- schema and topology only
 
 The pipeline hash captures the pipeline's **structure** -- schemas, function identities, and

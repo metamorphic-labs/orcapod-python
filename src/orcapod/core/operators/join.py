@@ -38,7 +38,10 @@ from orcapod.core.operators.key_nullability import (
     reconcile_key_nullability,
 )
 from orcapod.core.datagrams import Tag
-from orcapod.core.streams import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
@@ -798,7 +801,7 @@ class Join(NonZeroInputOperator):
                 data_tags=data_tags,
                 inferred_system_tags=inferred,
             )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             result_table, tag_columns=tag_columns, data_tags=data_tags
         )
 
@@ -1860,7 +1863,12 @@ class _TiedJoinStream(ArrowTableStream):
         data_tags: Collection[str],
         inferred_system_tags: frozenset[str],
     ) -> None:
-        super().__init__(table, tag_columns=tag_columns, data_tags=data_tags)
+        super().__init__(
+            table,
+            tag_columns=tag_columns,
+            data_tags=data_tags,
+            _system_tags_are_derived=True,
+        )
         self._inferred_system_tags = inferred_system_tags
 
     def _iter_tags(self, table: pa.Table) -> Iterator[Tag]:
