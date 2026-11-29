@@ -1835,7 +1835,7 @@ def legacy_system_tag_nullability(
 
 
 def _sort_legacy_system_tag_values(
-    table: "pa.Table", names: Collection[str]
+    table: "pa.Table", names: Collection[str], *, row_order: bool
 ) -> "pa.Table":
     """Sort paired system tag values for columns that share the same provenance path.
 
@@ -1905,7 +1905,10 @@ def _sort_legacy_system_tag_values(
                 (sid_values[pos_idx][row_idx], rid_values[pos_idx][row_idx])
                 for pos_idx in range(n_positions)
             ]
-            row_tuples.sort()
+            if row_order:
+                row_tuples.sort(key=lambda pair: (pair[0] or "", pair[1] or b""))
+            else:
+                row_tuples.sort()
             for pos_idx, (sid_val, rid_val) in enumerate(row_tuples):
                 sorted_sid[pos_idx].append(sid_val)
                 sorted_rid[pos_idx].append(rid_val)
@@ -1934,7 +1937,7 @@ _DIGEST = r"[0-9a-f]{64}"
 _PROVENANCE_PATH = re.compile(rf"{_DIGEST}(?:::{_DIGEST}(?::[0-9]+)?)*")
 
 
-def _tied_system_tag_roles(
+def tied_system_tag_roles(
     positions: Collection[set[str]],
 ) -> dict[str, int] | None:
     """Find unambiguous ID roles, or retain per-path sorting for this tie.
@@ -2010,7 +2013,7 @@ def tied_system_tag_columns(
         def joined_name(base: str, position: int) -> str:
             return f"{base}{constants.BLOCK_SEPARATOR}{digest}{constants.FIELD_SEPARATOR}{position}"
 
-        roles = _tied_system_tag_roles(positions.values())
+        roles = tied_system_tag_roles(positions.values())
         id_columns = (
             {
                 joined_name(base, position): roles[base]
@@ -2062,6 +2065,7 @@ def sort_system_tag_values(
     suffixes: Collection[str] = (),
     *,
     legacy_names: set[str] | None = None,
+    legacy_row_order: bool = False,
 ) -> "pa.Table":
     """Sort a tied Join row by source and record ID, moving each operand intact.
 
@@ -2077,7 +2081,9 @@ def sort_system_tag_values(
                 name for bundle in bundles for name in bundle.values()
             )
             table = _sort_legacy_system_tag_values(
-                table, [name for name in table.column_names if name in present]
+                table,
+                [name for name in table.column_names if name in present],
+                row_order=legacy_row_order,
             )
             if legacy_names is not None:
                 legacy_names.update(present)

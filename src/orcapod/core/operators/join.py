@@ -1057,7 +1057,11 @@ class Join(NonZeroInputOperator):
                 output,
                 merge_fn,
                 check_first_pair=(
-                    self._check_tied_system_tag_types
+                    (
+                        lambda left, right: self._check_tied_system_tag_types(
+                            (left, right)
+                        )
+                    )
                     if pair_suffixes[0].rsplit(":", 1)[0]
                     == pair_suffixes[1].rsplit(":", 1)[0]
                     else None
@@ -1124,17 +1128,29 @@ class Join(NonZeroInputOperator):
         # matches (the sync path compares the inputs' tables before it joins).
         first_rows: dict[int, tuple[TagProtocol, DataProtocol]] = {}
 
+        positions_by_digest: dict[str, set[int]] = {}
+        for position, input_index in enumerate(canon_order):
+            digest = suffixes[input_index].rsplit(":", 1)[0]
+            positions_by_digest.setdefault(digest, set()).add(position)
+        ties = {
+            position: positions
+            for positions in positions_by_digest.values()
+            if len(positions) > 1
+            for position in positions
+        }
+
         def declare(position: int, tag: TagProtocol, data: DataProtocol) -> None:
             for other, (other_tag, other_data) in sorted(first_rows.items()):
-                if digests[position] == digests[other]:
-                    self._check_tied_system_tag_types(tag, other_tag)
                 if other < position:
                     self._check_merged_token_types(other_tag, other_data, tag, data)
                 else:
                     self._check_merged_token_types(tag, data, other_tag, other_data)
             first_rows[position] = (tag, data)
+            if (tied := ties.get(position)) and tied <= first_rows.keys():
+                self._check_tied_system_tag_types(
+                    [first_rows[i][0] for i in sorted(tied)]
+                )
 
-        digests = [suffixes[index].rsplit(":", 1)[0] for index in canon_order]
         async with asyncio.TaskGroup() as tg:
             # Pre-rename system tags for each input so binary joins
             # can pass them through without modification
@@ -1474,18 +1490,23 @@ class Join(NonZeroInputOperator):
         return tag.as_table(columns=columns).select(names) if names else None
 
     @staticmethod
-    def _check_tied_system_tag_types(left: TagProtocol, right: TagProtocol) -> None:
-        """Compare the Arrow declarations on the first row of two tied inputs."""
-        left_fields = Join._system_tag_table(left)
-        right_fields = Join._system_tag_table(right)
-        if left_fields is not None and right_fields is not None:
-            for name in sorted(
-                set(left_fields.column_names) & set(right_fields.column_names)
-            ):
+    def _check_tied_system_tag_types(tags: Collection[TagProtocol]) -> None:
+        """Compare declarations only for ties whose fields can move together."""
+        schemas = [
+            table.schema
+            for tag in tags
+            if (table := Join._system_tag_table(tag)) is not None
+        ]
+        if (
+            arrow_utils.tied_system_tag_roles([set(schema.names) for schema in schemas])
+            is None
+        ):
+            return
+        types: dict[str, pa.DataType] = {}
+        for schema in schemas:
+            for field in schema:
                 _ = arrow_utils.require_tied_system_tag_type(
-                    name,
-                    left_fields.schema.field(name).type,
-                    right_fields.schema.field(name).type,
+                    field.name, types.setdefault(field.name, field.type), field.type
                 )
 
     @staticmethod
@@ -1504,7 +1525,7 @@ class Join(NonZeroInputOperator):
         if suffixes:
             legacy_names: set[str] = set()
             system_tags = arrow_utils.sort_system_tag_values(
-                system_tags, suffixes, legacy_names=legacy_names
+                system_tags, suffixes, legacy_names=legacy_names, legacy_row_order=True
             )
             if legacy_names:
                 from orcapod.contexts import resolve_context

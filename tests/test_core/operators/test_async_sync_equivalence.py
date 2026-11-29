@@ -1287,7 +1287,10 @@ def _tied_join_outputs(
 
 @pytest.mark.parametrize("mode", ["sync", "rows", "batches"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_tied_raw_non_hex_pair_keeps_main_order(mode: str, reverse: bool) -> None:
+@pytest.mark.parametrize("distinct_custom_types", [False, True])
+def test_tied_raw_non_hex_pair_keeps_main_order(
+    mode: str, reverse: bool, distinct_custom_types: bool
+) -> None:
     """Raw qualified pairs keep the historical source-first order and row ID."""
     from orcapod.core.streams import ArrowTableStream
 
@@ -1301,21 +1304,31 @@ def test_tied_raw_non_hex_pair_keeps_main_order(mode: str, reverse: bool) -> Non
             pa.field(record_name, pa.large_string(), nullable=False),
         ]
     )
-    inputs = [
-        ArrowTableStream(
-            pa.Table.from_pylist(
-                [{"k": 1, "l": 2, source_name: source, record_name: record}], schema
-            ),
-            tag_columns=["k", "l"],
-            data_tags=["k", "l"],
+    inputs = []
+    for source, record, kind in (
+        ("z", "A", pa.string_view()),
+        ("az", "Z", pa.large_string()),
+    ):
+        operand = pa.Table.from_pylist(
+            [{"k": 1, "l": 2, source_name: source, record_name: record}], schema
         )
-        for source, record in (("z", "A"), ("az", "Z"))
-    ]
+        if distinct_custom_types:
+            operand = operand.append_column(
+                pa.field("_tag_revision", kind, nullable=False),
+                pa.array([source], type=kind),
+            )
+        inputs.append(
+            ArrowTableStream(operand, tag_columns=["k", "l"], data_tags=["k", "l"])
+        )
     assert inputs[0].pipeline_hash() == inputs[1].pipeline_hash()
     table, rows = _tied_join_outputs(mode, Join(), inputs[::-1] if reverse else inputs)
     suffix = inputs[0].pipeline_hash().to_hex()
     assert table[f"{source_name}::{suffix}:0"].to_pylist() == ["az"]
     assert table[f"{record_name}::{suffix}:0"].to_pylist() == ["Z"]
+    if distinct_custom_types:
+        first = "az" if reverse else "z"
+        assert table[f"_tag_revision::{suffix}:0"].to_pylist() == [first]
+        return
     [(tag, data)] = rows
     assert entry_id(get_default_arrow_hasher(), tag, data).to_string() == (
         "arrow_v1:0000027982a03fd039cbe052a0cf2b9d459a8022546dca2d4e3e45eed7a703b0a4edfb"
