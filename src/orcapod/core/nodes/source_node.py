@@ -555,8 +555,6 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         config: OrcapodConfig | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
     ) -> None:
-        if name == "":
-            raise ValueError("A source slot name cannot be empty.")
         super().__init__(label=label, data_context=data_context, config=config)
         if isinstance(tag_schema, pa.Schema) or isinstance(data_schema, pa.Schema):
             # A slot declared in Arrow holds exactly those types (ITL-640).

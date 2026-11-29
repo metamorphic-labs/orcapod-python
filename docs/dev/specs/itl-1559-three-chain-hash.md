@@ -101,10 +101,11 @@ hash. Step 1b uses the existing structural hash.
 
 **D36, closed.** An entry is typed. `None` encodes a semantic null when a node
 contributes nothing. A contribution uses a tagged pair. The leaf entries use
-`"slot"` and `"source"`. A node with an existing name contribution point uses
-`("name", name)` when given a name. A given name must be nonempty. The step 1
-implementation has no inner-node name contributions. A future tag can add a new
-entry kind without affecting existing hashes.
+`"slot"` and `"source"`. A slot named `""` contributes `("slot", "")`, which
+encodes differently from a semantic null. A node with an existing name
+contribution point uses `("name", name)` when given a name. A given name must be
+nonempty. The step 1 implementation has no inner-node name contributions. A
+future tag can add a new entry kind without affecting existing hashes.
 
 Use the order fixed by the pipeline hash. Keep every occurrence, including repeats.
 

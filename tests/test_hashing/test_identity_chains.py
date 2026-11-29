@@ -178,11 +178,34 @@ def test_name_entry_belongs_to_the_node_that_contributes_it(
         assert len({step.node_hash() for step in branches}) == 3
 
 
-def test_empty_names_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Slot names and test-only name entries must be nonempty."""
+def test_empty_slot_name_can_run_and_save(tmp_path: Path) -> None:
+    """An explicit empty slot name remains bindable and has a tagged entry."""
     source = _source("a", False)
-    with pytest.raises(ValueError, match="slot name cannot be empty"):
-        _ = SourceNode.from_stream(source, name="")
+    slot = SourceNode.from_stream(source, name="")
+    assert slot.name == ""
+    slot_chain = slot.name_chain()
+    assert slot_chain == _chain(NAME_CHAIN_HASH_LABEL, ("slot", ""))
+    assert slot_chain != _chain(NAME_CHAIN_HASH_LABEL, None)
+
+    pipeline = Pipeline(name="empty_slot")
+    with pipeline:
+        add.pod(slot, label="add")
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"": source}
+    )
+    job.run()
+    node = job.nodes["add"]
+    assert sorted(node.as_table()["total"].to_pylist()) == [12, 24]
+    assert node.name_chain() == _chain(NAME_CHAIN_HASH_LABEL, None, slot_chain)
+    assert node.name_chain() != slot_chain
+    path = tmp_path / "empty_slot.json"
+    job.save(path)
+    assert path.is_file()
+
+
+def test_empty_inner_name_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An inner node's explicit name contribution must be nonempty."""
+    source = _source("a", False)
     node = add.pod(source)
     monkeypatch.setattr(node, "_identity_entries", lambda: (None, ("name", "")))
     with pytest.raises(ValueError, match="node name cannot be empty"):
