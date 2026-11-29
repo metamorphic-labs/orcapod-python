@@ -294,17 +294,17 @@ class TestDataFrameSourceAdditional:
         assert "value" in data_keys
 
     def test_system_columns_stripped_from_polars_input(self):
-        """Polars DataFrames with system-prefix columns have those columns dropped."""
+        """Source-info columns in a Polars input are stripped."""
         df = pl.DataFrame(
             {
                 "x": [1, 2],
-                "_tag_something": ["a", "b"],
+                "_source_x": ["a", "b"],
             }
         )
         src = DataFrameSource(data=df)
         tag_keys, data_keys = src.keys()
-        assert "_tag_something" not in tag_keys
-        assert "_tag_something" not in data_keys
+        assert "_source_x" not in tag_keys
+        assert "_source_x" not in data_keys
 
     def test_source_id_in_provenance_tokens(self):
         df = pl.DataFrame({"id": [1, 2, 3], "value": ["a", "b", "c"]})

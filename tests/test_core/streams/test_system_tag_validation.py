@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import cast
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -25,9 +25,11 @@ def test_public_stream_refuses_system_tag_names(name: str) -> None:
 
 
 def test_public_stream_has_no_system_tag_columns_argument() -> None:
-    kwargs = {"system_tag_columns": ["tag"]}
+    constructor: Any = ArrowTableStream
     with pytest.raises(TypeError, match="system_tag_columns"):
-        ArrowTableStream(pa.table({"data": [1, 2], "tag": ["a", "b"]}), **kwargs)
+        constructor(
+            pa.table({"data": [1, 2], "tag": ["a", "b"]}), system_tag_columns=["tag"]
+        )
 
 
 @pytest.mark.parametrize(

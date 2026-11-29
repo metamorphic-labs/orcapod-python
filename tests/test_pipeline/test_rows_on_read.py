@@ -335,7 +335,10 @@ def test_a_bound_tap_stream_delivers_every_row_as_main_does() -> None:
     [
         pytest.param(lambda: _plain().select_data_columns(["x"]), id="operator"),
         pytest.param(
-            lambda: ArrowTableStream(_source_table(), tag_columns=["k"]), id="raw"
+            lambda: ArrowTableStream._from_derived_table(
+                _source_table(), tag_columns=["k"]
+            ),
+            id="raw",
         ),
     ],
 )
@@ -601,7 +604,7 @@ class _ReadsThroughAProperty(ArrowTableSource):
 
     @_stream.setter
     def _stream(self, base: Any) -> None:
-        self.saved_stream = _FilteringStream(
+        self.saved_stream = _FilteringStream._from_derived_table(
             base.as_table(columns={"source": True, "system_tags": True}),
             tag_columns=["k"],
         )
@@ -670,7 +673,7 @@ def _swapped(stream: Any, first: str, second: str, tags: list[str]) -> Any:
     names = list(table.column_names)
     a, b = names.index(first), names.index(second)
     names[a], names[b] = names[b], names[a]
-    return ArrowTableStream(table.select(names), tag_columns=tags)
+    return ArrowTableStream._from_derived_table(table.select(names), tag_columns=tags)
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["log", "replay"])
@@ -740,7 +743,7 @@ def test_a_result_of_another_stream_kind_takes_mains_row_path() -> None:
     class Filtering(SelectDataColumns):
         def unary_static_process(self, stream: Any) -> Any:
             table = stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
-            return _FilteringStream(table, tag_columns=["k"])
+            return _FilteringStream._from_derived_table(table, tag_columns=["k"])
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="other_kind", database=database)
@@ -921,7 +924,7 @@ class _AddSystemTag:
                     f"{constants.SYSTEM_TAG_PREFIX}region",
                     pa.array(values[: table.num_rows], pa.large_string()),
                 )
-                return kind(table, tag_columns=["k"])
+                return kind._from_derived_table(table, tag_columns=["k"])
 
         return AddSystemTag(["x"])
 
@@ -1075,7 +1078,7 @@ def test_an_operator_runs_once_over_an_undated_upstream(
             if route == "eager":
                 return out
             table = out.as_table(columns={"source": True, "system_tags": True})
-            return Unproven(table, tag_columns=["k"])
+            return Unproven._from_derived_table(table, tag_columns=["k"])
 
     table = pa.table({"k": [1, 2], "x": [10, 20], "y": [1, 2]})
     upstream = Undated(table, tag_columns=["k"])

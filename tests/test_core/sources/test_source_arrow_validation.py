@@ -124,7 +124,15 @@ def _source(
     tags: Collection[str] = TAGS,
     tag_only_columns: bool | Collection[str] = True,
     **kwargs: Any,
-) -> RootSource:
+) -> (
+    ArrowTableSource
+    | DictSource
+    | DataFrameSource
+    | CSVSource
+    | DeltaTableSource
+    | DBTableSource
+    | SpiralDBTableSource
+):
     """Build the named source over the same columns using its regular reader."""
     options: _SourceOptions = {
         "tag_columns": tags,
@@ -831,7 +839,7 @@ def test_native_arrow_logical_fields(
     offsets = pa.array([0, 1, 2], type=pa.int32())
     # All routes validate system columns before discarding them. Use one to
     # exercise the nested guard independently of existing hash and cast limits.
-    nested_name = f"{constants.SYSTEM_TAG_PREFIX}logical"
+    nested_name = f"{constants.META_PREFIX}logical"
     if layout == "struct":
         array = pa.StructArray.from_arrays([paths, others], fields=[path, other])
         table = pa.table({nested_name: array})

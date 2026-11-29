@@ -1309,7 +1309,9 @@ def test_standalone_tied_join_keeps_custom_tags_with_ids(arity: int) -> None:
         assert tag.system_tags() == expected
 
 
-def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
+def _tied_declaration_inputs(
+    arity: int, variant: str, *, revision_first: bool = False
+) -> list[StreamProtocol]:
     """Vary the declaration or values of the tied Join's custom revision tag.
 
     Nullable changes the first field's nullability, owner and extension add
@@ -1334,8 +1336,13 @@ def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
         ]
         for source in sources:
             table = source.as_table(columns={"system_tags": True, "source": True})
-            table = table.drop_columns(["_source_rev"]).rename_columns(
-                ["_tag_rev" if name == "rev" else name for name in table.column_names]
+            revision = table["rev"]
+            table = table.drop_columns(["rev", "_source_rev"])
+            # The historical table put the revision before the provenance pair.
+            # Its row schema put the pair first. Supply each mode its original order.
+            position = 1 if revision_first else table.num_columns
+            table = table.add_column(
+                position, pa.field("_tag_rev", pa.large_string(), False), revision
             )
             source._stream = ArrowTableStream._from_derived_table(
                 table, tag_columns=["k"], data_tags=["k"]
@@ -1398,7 +1405,8 @@ def _tied_declaration_snapshot(arity: int, variant: str, mode: str) -> str:
     hasher = get_default_arrow_hasher()
     snapshot = sha256()
     columns = {"system_tags": True}
-    for order in itertools.permutations(_tied_declaration_inputs(arity, variant)):
+    inputs = _tied_declaration_inputs(arity, variant, revision_first=mode != "rows")
+    for order in itertools.permutations(inputs):
         table, rows = _tied_join_outputs(mode, Join(), order)
         snapshot.update(_ipc_bytes(table.sort_by("k")))
         for tag, data in sorted(rows, key=lambda row: cast(int, row[0].as_dict()["k"])):

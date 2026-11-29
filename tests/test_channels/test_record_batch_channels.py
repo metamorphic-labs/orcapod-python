@@ -171,7 +171,7 @@ def shaped_source(kind: pa.DataType, n: int = 2) -> ArrowTableStream:
         [nested_value("seed", kind)] * n,
         kind,
     )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table, tag_columns=["subject", "trial"], data_tags=["trial"]
     )
 
@@ -2407,7 +2407,7 @@ def test_channel_keeps_first_system_tag_declaration_and_entry_id() -> None:
         [pa.array([1, 2]), pa.array([7, 8]), pa.array(["kept", "later"], field.type)],
         schema=pa.schema([pa.field("k", pa.int64()), pa.field("x", pa.int64()), field]),
     )
-    stream = _UntypedStream(table, tag_columns=["k"])
+    stream = _UntypedStream._from_derived_table(table, tag_columns=["k"])
     first, second = batches_of(
         ArrowTableStream._from_derived_table(table, tag_columns=["k"]), rows=1
     )

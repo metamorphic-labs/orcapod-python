@@ -461,15 +461,15 @@ class TestEdgeCases:
             DataFrameSource(data=df, tag_columns="nonexistent", tag_only_columns=True)
 
     def test_arrow_source_strips_system_columns_from_input(self):
-        """System columns in the input table are silently dropped."""
+        """Source-info columns in the input table are stripped."""
         table = pa.table(
             {
                 "x": pa.array([1, 2], type=pa.int64()),
-                "_tag_something": pa.array(["a", "b"], type=pa.large_string()),
+                "_source_x": pa.array(["a", "b"], type=pa.large_string()),
             }
         )
         src = ArrowTableSource(table=table, infer_nullable=True)
         # system columns should not appear in data keys
         tag_keys, data_keys = src.keys()
-        assert "_tag_something" not in tag_keys
-        assert "_tag_something" not in data_keys
+        assert "_source_x" not in tag_keys
+        assert "_source_x" not in data_keys

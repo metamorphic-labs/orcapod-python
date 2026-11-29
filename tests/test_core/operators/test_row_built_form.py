@@ -246,7 +246,7 @@ def _with_source_x(values: list[Any], kind: pa.DataType) -> ArrowTableStream:
     (the token-shape rule, ITL-1491). The stream keeps the source's system-tag pair,
     so a job slot accepts it (Codex on PR #485).
     """
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         with_token_column(_source_table(), "x", values, kind), tag_columns=["k"]
     )
 
