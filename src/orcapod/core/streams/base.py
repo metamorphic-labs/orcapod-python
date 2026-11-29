@@ -1303,21 +1303,20 @@ class StreamBase(TraceableBase):
         column: str,
         key: str,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         label: str | None = None,
     ) -> StreamBase:
         """Extract a value from a struct- or dict-typed data column by key.
 
-        For ``dict[K, V]`` columns the lookup is per-packet; if the key is absent
-        the packet is skipped (or an error is raised when ``fail_on_miss=True``).
+        For ``dict[K, V]`` columns the lookup is per row.
 
         Args:
             column: Name of the data column to project into.
             key: Dict key or struct field name to extract.
             out: Output column name. ``None`` (default) replaces ``column``
                 in-place; a string adds a new column alongside the original.
-            fail_on_miss: If ``True``, raise ``RuntimeError`` when the key is
-                absent in a packet instead of skipping.
+            fail_on_miss: Raise ``InputValidationError`` on a missing key (default).
+                ``False`` drops the row.
             label: Optional label for the operator node.
 
         Returns:
@@ -1332,22 +1331,20 @@ class StreamBase(TraceableBase):
         column: str,
         i: int,
         out: str | None = None,
-        fail_on_miss: bool = False,
+        fail_on_miss: bool = True,
         label: str | None = None,
     ) -> StreamBase:
         """Extract an element from a list-typed data column by position.
 
-        Out-of-bounds access causes the packet to be skipped (or an error
-        when ``fail_on_miss=True``). Negative indices follow Python semantics
-        (``-1`` is the last element).
+        Negative indices follow Python semantics (``-1`` is the last element).
 
         Args:
             column: Name of the data column to project into.
             i: Position to extract. Negative indices follow Python semantics.
             out: Output column name. ``None`` (default) replaces ``column``
                 in-place; a string adds a new column alongside the original.
-            fail_on_miss: If ``True``, raise ``RuntimeError`` on out-of-bounds
-                instead of skipping.
+            fail_on_miss: Raise ``InputValidationError`` on an out-of-bounds index
+                (default). ``False`` drops the row.
             label: Optional label for the operator node.
 
         Returns:
