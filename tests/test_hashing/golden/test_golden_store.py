@@ -20,6 +20,7 @@ import pytest
 
 from orcapod.contexts import get_default_context
 from orcapod.errors import ProvisionalHashWarning
+from orcapod.invocation import InvocationContext
 from orcapod.operators import Batch, MergeJoin
 from tests.test_hashing.golden import cases, store
 from tests.test_hashing.golden.generate_golden_hashes import dump, main
@@ -1103,7 +1104,6 @@ def test_a_case_using_an_undeclared_provisional_operator_is_refused(
 def test_a_case_using_a_sink_requires_a_provisional_declaration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from orcapod.invocation import InvocationContext
     from orcapod.side_effects import SideEffectPod, sink_pod
     from orcapod.sources import DictSource
 
@@ -1137,7 +1137,6 @@ def test_a_case_loading_a_sink_requires_a_provisional_declaration(
     """A saved sink's hash is provisional even when the pod is built outside the case."""
     from orcapod import PipelineJob
     from orcapod.databases import DeltaTableDatabase
-    from orcapod.invocation import InvocationContext
     from orcapod.pipeline import Pipeline
     from orcapod.side_effects import SideEffectPod, sink_pod
     from orcapod.sources import DictSource
@@ -1183,7 +1182,7 @@ def test_a_case_loading_a_sink_requires_a_provisional_declaration(
 def test_a_case_using_a_context_function_requires_a_provisional_declaration(
     monkeypatch: pytest.MonkeyPatch, declare: bool
 ) -> None:
-    from orcapod import InvocationContext, function_pod
+    from orcapod import function_pod
     from orcapod.operators import SelectDataColumns
     from orcapod.sources import DictSource
 
