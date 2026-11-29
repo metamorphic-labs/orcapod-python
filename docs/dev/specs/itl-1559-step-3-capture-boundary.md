@@ -181,9 +181,11 @@ publishing automatic suffixes. Row 39 keeps main's numbering when a step introdu
 own input slot with the same name as its explicit or automatic label. BL16 orders
 same-named unlabelled steps by node hash. An independent stream and an in-graph
 computation sharing a legacy execution identity are refused at capture and at bind
-(row 67). Distinct bindings for two slots must also have distinct legacy execution
-identities. All binding routes validate the full prospective state before changing
-the graph, its sources or its database.
+(row 67). Two slots cannot share a legacy execution identity, even when they have
+different inferred names (row 74). One validation function checks the prospective graph
+records before capture or binding publishes changes. Schema-only declarations
+have their own identities until a job binds them. The same check then uses the
+proposed bindings and their downstream identities.
 
 **R3. Keys are fixed at capture, and only this graph's keys are used.** A graph key published
 by another graph (a compiled key, another job's node hash) is never used as this graph's
@@ -233,7 +235,7 @@ Every new refusal raises `InconsistentSourceError` before anything is recorded o
 | One source object on two slots in a job, or mixed explicit and implicit names in a blueprint | 6, 7, 66 | `Source 'dict_v1:a' would be read by slots 'x' and 'y'. One source object on two slots is not supported yet (ITL-1559, step 6). Read it through one slot and branch from that slot.` |
 | Step and slot name clash, or taking an allocated numbered label | 72 | `Name 'x' already holds <first object>; <second object> is another object under the same name. Use the original object or choose a distinct name (ITL-1559).` |
 | A slot and a step share a legacy execution identity at capture or bind | 67 | `Slot 'x' and an in-graph step share a legacy execution identity. Capture the step inside the graph and reuse its output (ITL-1559).` |
-| Two slot bindings share a legacy execution identity | 6, 67 | `Slots 'x' and 'y' share a legacy execution identity. Bind distinct sources to the slots, or read through one slot and branch from it (ITL-1559).` |
+| Two slots share a legacy execution identity at capture or bind | 67, 74 | `Slots 'x' and 'y' share a legacy execution identity. Bind distinct sources to the slots, or read through one slot and branch from it (ITL-1559).` |
 | A declaration and a direct capture read the exact same source under one name | 53–54 | `The same source object is already declared under slot 'x'. Use the slot declaration or capture the source directly (ITL-1559).` |
 
 The unknown-input error is `Capturing an input of type '<type>' is not supported yet
@@ -334,8 +336,9 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 71 | Capture the same declaration in multiple receivers, in sequence or in one tracker call | Accepts stacked capture | Stacked call refuses after publication to one receiver | Declaration’s slot name | One owner | Nothing | **Refuse** the second use and publish nothing to any receiver for a refused tracker call |
 | 72 | An unrelated slot and step claim one name, or a new object claims a numbered label | Labels can be renumbered | Labels can be renumbered | Taken name | Distinct objects | Nothing | **Refuse** the second claim, with the row 39 and 65 numbering behavior |
 | 73 | Bind a standalone executable node over an independent stream | Function bindings keep metadata and load-only runs refuse side-effect delivery | Same | Receiving slot | Independent prebuilt stream | = main | Accept the binding and keep the existing run rules |
+| 74 | Capture equal-content prebuilt streams with different inferred names and branch from both | One legacy input and computation; the downstream output is `[70, 90]` in sync and async | The legacy projection can leave the downstream output empty | `first:<digest>` and `second:<digest>` | Two slots share one legacy execution identity | Nothing from the refused capture | **Refuse** the second capture, name both slots and preserve the first branch |
 
-Rows 1–52 retain their earlier decisions. Rows 53–73 record additional capture and binding
+Rows 1–52 retain their earlier decisions. Rows 53–74 record additional capture and binding
 cases. Section 7.2 lists the three public membership and adjacency exceptions.
 
 ## 7. Behaviour changes against `main` in step 3
@@ -352,7 +355,7 @@ cases. Section 7.2 lists the three public membership and adjacency exceptions.
 | 60–62 | Unknown input type or capture into a loaded graph | Pass a supported stream, or rebuild the receiving graph from live code | — |
 | 53–54 | One source object captured both directly and under its declaration | Choose one capture form and branch from it | Developer decision in section 10 |
 | 66, 68 | Mixed explicit and implicit names for the same object | Read the source through one slot and branch from it | Step 6 of ITL-1559 |
-| 67 | Binding or capture would give two slots, or a slot and a step, one legacy execution identity | Use distinct bindings, or capture the step inside the graph and reuse its output | Step 6 of ITL-1559 |
+| 67, 74 | Binding or capture would give two slots, or a slot and a step, one legacy execution identity | Use distinct bindings, or capture the step inside the graph and reuse its output | Step 6 of ITL-1559 |
 | 69 | Binding another graph’s live output | Pass the source itself or use `node.as_source()` for stored results | — |
 | 70–72 | Additive capture into a job-derived blueprint, reuse of a foreign declaration, or taking a held name | Rebuild from live code, create a declaration for each receiver, or choose a distinct name | — |
 
@@ -499,6 +502,7 @@ The follow-up examples use the same notation:
 | 71 | Capture one declaration in two receivers sequentially or under stacked contexts. | Sequential capture refuses in the second receiver, before or after compile. Stacked capture refuses without changing either graph. |
 | 72 | Clash a natural implicit slot name against a step label in both orders and try a numbered label. | Refuses the second object and preserves existing entries. |
 | 73 | Bind standalone function and side-effect nodes over independent streams. | Narrower reads keep metadata and load-only runs refuse delivery. |
+| 74 | Capture separately built `double` streams over one source, labelled `first` and `second`. Feed both into `plus` and feed the second result into `finish`. | The second capture raises with both inferred slot names. The first result remains `[7, 9]`. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -689,6 +693,7 @@ sync and async where the graph runs.
 | 71 | `test_r71_foreign_declaration_refused_at_capture`, `test_r71_stacked_capture_refuses_without_recording` | Sequential and stacked receivers, with graph and registry snapshots |
 | 72 | `test_r72_slot_and_step_name_collision_refused`, `test_r72_generated_step_name_is_reserved` | Refused before changing the graph |
 | 73 | `test_meta_columns_of_a_narrower_stream_are_kept`, `test_a_load_only_run_refuses_a_source_slot_bound_to_a_side_effect_node` | Binding preserves metadata and load-only runs refuse delivery |
+| 74 | `test_r74_equal_prebuilt_streams_with_different_inferred_names`, `test_r74_invocation_import_validates_its_slots`, `test_r74_prepared_invocation_validates_current_records`, `test_execution_identity_matrix` | Both receivers refuse the alias before publication, including imported slots and delayed recording. The first branch keeps main's rows in both modes. |
 
 Property tests:
 
@@ -716,8 +721,14 @@ Property tests:
   hashes without overriding name derivation.
 - `test_bind_namespace_cross_product` covers slot/step aliases, one object on two slots
   and equal or distinct prebuilt and raw streams, through instantiation, bind and setter.
-  These 36 sync and async cases take the combined matrix to 456. Rejected binds preserve
+  These 36 sync and async cases preserve
   registries, sources, modification times, the database and the previous branch outputs.
+- `test_execution_identity_matrix` adds 504 cases for inferred, explicit, and mixed
+  names, roots, prebuilt streams, and declarations, equal and distinct content,
+  both orders, both graph kinds, and sync and async. It covers direct capture,
+  instantiation from a blueprint, batch binding, and slot assignment. Accepted
+  cases compare both downstream branches with main. Refused cases compare the
+  prospective operation's before and after state. Together the matrices run 960 cases.
 - Refused capture rows compare snapshots with `refused` or equivalent assertions,
   covering graph nodes and edges, capture registries, labels and bindings. Stacked tracker
   refusals compare both receivers and show that the declaration can be used afterward.

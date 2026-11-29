@@ -38,7 +38,7 @@ from orcapod.errors import (
 from orcapod.pipeline.base import (
     AbstractPipelineBase,
     _leaf_object,
-    require_separate_legacy_roles,
+    require_distinct_execution_roles,
 )
 from orcapod.pipeline.dag import (
     OrcaDAG,
@@ -84,7 +84,7 @@ from orcapod.pipeline.source_consistency import (
 )
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
-from orcapod.types import ContentHash, NodeConfig
+from orcapod.types import NodeConfig
 from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
@@ -794,40 +794,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, SourceJobNode)
         }
         require_distinct_slot_bindings(slots.items())
-        if prepared:
-            with live_content_hashes():
-                self._validate_bound_execution_roles(slots, prepared)
+        with live_content_hashes():
+            self._validate_bound_execution_roles(prepared)
         return prepared
 
     def _validate_bound_execution_roles(
         self,
-        bindings: dict[str, cp.StreamProtocol | None],
         prepared: Sequence[
             tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]
         ],
     ) -> None:
         """Check live execution identities with the proposed bindings in isolation."""
-        bound = {
-            name: source for name, source in bindings.items() if source is not None
-        }
-        by_digest: dict[ContentHash, str] = {}
-        if len(bound) > 1:
-            for name, source in bound.items():
-                digest = source.content_hash()
-                first = by_digest.setdefault(digest, name)
-                if first != name:
-                    raise InconsistentSourceError(
-                        f"Slots {first!r} and {name!r} share a legacy execution identity. "
-                        "Bind distinct sources to the slots, or read through one slot "
-                        "and branch from it (ITL-1559)."
-                    )
-        if not any(
-            not isinstance(source, (RootSource, SourceNodeBase))
-            and (source.producer is not None or source.upstreams)
-            for source in bound.values()
-        ):
-            return
-
         # Use fresh copies for changed slots and affected steps. Inspecting the
         # proposal must not invalidate live caches or advance modification times.
         shadow: dict[int, cp.StreamProtocol] = {}
@@ -837,11 +814,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             shadow[id(slot)] = candidate
 
         steps: list[ContentIdentifiableProtocol] = []
+        slots: list[tuple[str, cp.StreamProtocol]] = []
         nodes = cast(
             "Iterable[JobNode | SideEffectJobNode]", self._persistent_node_map.values()
         )
         for node in nodes:
             if isinstance(node, SourceJobNode):
+                slots.append((node.name, shadow.get(id(node), node)))
                 continue
             candidate: ContentIdentifiableProtocol = node
             upstreams = node.upstreams
@@ -861,8 +840,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 shadow[id(node)] = replacement
                 candidate = replacement
             steps.append(candidate)
-        for name, source in bound.items():
-            require_separate_legacy_roles(name, source, steps)
+        require_distinct_execution_roles(slots, steps)
 
     def _apply_source_bindings(
         self,

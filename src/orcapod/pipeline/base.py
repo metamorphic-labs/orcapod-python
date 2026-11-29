@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
+from orcapod.core.base import live_content_hashes
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
     assign_graph_key,
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.hashing_protocols import ContentIdentifiableProtocol
+    from orcapod.types import ContentHash
     from orcapod.types.provenance import Highlight
 else:
     nx = LazyModule("networkx")
@@ -115,34 +117,50 @@ def _call_id(
     return id(pod), tuple(id(stream) for stream in inputs)
 
 
-def require_separate_legacy_roles(
-    name: str,
-    leaf: StreamProtocol,
+def require_distinct_execution_roles(
+    slots: Iterable[tuple[str, StreamProtocol]],
     steps: Iterable[ContentIdentifiableProtocol],
 ) -> None:
-    """Refuse an independent slot that would displace a computed step."""
-    if isinstance(leaf, (RootSource, SourceNodeBase)) or (
-        leaf.producer is None and not leaf.upstreams
-    ):
-        return
-    digest = leaf.content_hash()
-    for step in steps:
-        try:
-            matches = step.content_hash() == digest
-        except NotImplementedError:
-            # A custom operator may not expose its recorded invocation's identity.
-            # The concrete stream can still identify the original call.
-            if not isinstance(step, PodInvocation):
-                continue
-            matches = _call_id(step.pod, step.input_streams) == _call_id(
-                leaf.producer, leaf.upstreams
-            )
-        if matches:
-            raise InconsistentSourceError(
-                f"Slot {name!r} and an in-graph step share a legacy execution "
-                "identity. Capture the step inside the graph and reuse its "
-                "output (ITL-1559)."
-            )
+    """Refuse slot aliases in the legacy projection of prospective graph records."""
+    by_digest: dict[ContentHash, str] = {}
+    # A declaration has its own schema identity. Its example stream is only
+    # relevant to the separate check for a declaration of a captured computation.
+    computed_leaves: dict[ContentHash, str] = {}
+    calls: dict[tuple[int, tuple[int, ...]], str] = {}
+    with live_content_hashes():
+        for name, stream in slots:
+            digest = stream.content_hash()
+            first = by_digest.setdefault(digest, name)
+            if first != name:
+                raise InconsistentSourceError(
+                    f"Slots {first!r} and {name!r} share a legacy execution identity. "
+                    "Bind distinct sources to the slots, or read through one slot "
+                    "and branch from it (ITL-1559)."
+                )
+            leaf = _leaf_object(stream)
+            if leaf.producer is not None or leaf.upstreams:
+                computed_leaves.setdefault(leaf.content_hash(), name)
+                calls.setdefault(_call_id(leaf.producer, leaf.upstreams), name)
+
+        if not by_digest:
+            return
+        for step in steps:
+            try:
+                digest = step.content_hash()
+            except NotImplementedError:
+                # A custom operator may withhold its recorded invocation's hash.
+                # Its original pod and argument objects still identify the call.
+                if not isinstance(step, PodInvocation):
+                    continue
+                name = calls.get(_call_id(step.pod, step.input_streams))
+            else:
+                name = by_digest.get(digest, computed_leaves.get(digest))
+            if name is not None:
+                raise InconsistentSourceError(
+                    f"Slot {name!r} and an in-graph step share a legacy execution "
+                    "identity. Capture the step inside the graph and reuse its "
+                    "output (ITL-1559)."
+                )
 
 
 def _leaf_description(stream: cp.StreamProtocol, name: str) -> str:
@@ -725,7 +743,16 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 if name not in self._capture_leaves
             ),
         )
-        self._validate_legacy_roles(invocation, new_leaves)
+        # Validate the records that would survive publication. A repeated
+        # invocation key retains the smallest explicit label.
+        invocations = self._invocation_lut.copy()
+        previous = invocations.get(key)
+        if self._prefer_invocation(invocation, previous):
+            invocations[key] = invocation
+        require_distinct_execution_roles(
+            ((name, stream) for name, (_, stream) in leaves.items()),
+            invocations.values(),
+        )
         return key, input_keys, node, new_leaves
 
     def _capture_namespace(self) -> dict[str, list[_CaptureName]]:
@@ -803,23 +830,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             "the same name. Use the original object or choose a distinct name (ITL-1559)."
         )
 
-    def _validate_legacy_roles(
-        self,
-        invocation: PodInvocation,
-        new_leaves: dict[str, tuple[str, StreamProtocol, SourceNodeBase]],
-    ) -> None:
-        """Refuse a wire identity shared by a prebuilt leaf and a computed step."""
-        added = {name: stream for name, (_, stream, _) in new_leaves.items()}
-        existing = {name: stream for name, (_, stream) in self._capture_leaves.items()}
-        for name, stream in (existing | added).items():
-            leaf = _leaf_object(stream)
-            candidates = (
-                chain((invocation,), self._invocation_lut.values())
-                if name in added
-                else (invocation,)
-            )
-            require_separate_legacy_roles(name, leaf, candidates)
-
     @staticmethod
     def _leaf_name(stream: StreamProtocol) -> str:
         return (
@@ -888,15 +898,20 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]
     ) -> None:
         """Keep the smallest explicit label when invocations share a node."""
-        previous = self._invocation_lut.get(key)
-        if (
-            previous is not None
-            and previous.label is not None
-            and (invocation.label is None or previous.label < invocation.label)
-        ):
-            return
-        self._invocation_lut[key] = invocation
-        self._invocation_input_keys[key] = input_keys
+        if self._prefer_invocation(invocation, self._invocation_lut.get(key)):
+            self._invocation_lut[key] = invocation
+            self._invocation_input_keys[key] = input_keys
+
+    @staticmethod
+    def _prefer_invocation(
+        invocation: PodInvocation, previous: PodInvocation | None
+    ) -> bool:
+        return (
+            previous is None
+            or previous.label is None
+            or invocation.label is not None
+            and invocation.label <= previous.label
+        )
 
     def _source_uses(self, extra: PodInvocation | None = None) -> Iterator[SourceUse]:
         """Held inputs and, when supplied, the candidate's inputs before deduplication."""
@@ -1336,6 +1351,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         )
         instance._validate_leaf_bindings(
             {name: stream for name, (_, stream) in instance._capture_leaves.items()}
+        )
+        require_distinct_execution_roles(
+            ((name, stream) for name, (_, stream) in instance._capture_leaves.items()),
+            (),
         )
         instance._prepare_wire_keys(dict(instance._source_streams))()
         for index, inv in enumerate(graph.invocations):

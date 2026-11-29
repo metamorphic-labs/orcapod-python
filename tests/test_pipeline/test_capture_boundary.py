@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -24,7 +25,9 @@ from orcapod.errors import (
     SourceSpecMismatchError,
 )
 from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.base import InvocationGraph
 from orcapod.pipeline.observer import NoOpObserver
+from orcapod.pipeline.pod_invocation import OperatorInvocation
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import CachedSource, DictSource
 from orcapod.types import Schema, SchemaLike
@@ -1196,6 +1199,78 @@ def test_r67_slot_and_step_legacy_alias_refused(receiver, outside_first: bool) -
         )
 
 
+def test_r74_equal_prebuilt_streams_with_different_inferred_names(
+    receiver: tuple[Pipeline | PipelineJob, str], mode: str
+) -> None:
+    graph, _ = receiver
+    source = src()
+    first = double.pod(source, label="first")
+    second = double.pod(source, label="second")
+    first_name, second_name = slot_name_for(first), slot_name_for(second)
+    assert first_name != second_name
+    assert first.content_hash() == second.content_hash()
+
+    @function_pod(output_keys="final")
+    def finish(plus: int) -> int:
+        return 10 * plus
+
+    with graph:
+        _ = plus.pod(first, label="p")
+
+        def capture_second() -> None:
+            _ = finish.pod(plus.pod(second, label="t"), label="out")
+
+        refused(
+            graph,
+            capture_second,
+            f"Slots {first_name!r} and {second_name!r} share a legacy execution identity. "
+            "Bind distinct sources to the slots, or read through one slot "
+            "and branch from it (ITL-1559).",
+        )
+    job = (
+        graph
+        if isinstance(graph, PipelineJob)
+        else PipelineJob.from_pipeline(
+            graph, sources={first_name: first}, database=InMemoryArrowDatabase()
+        )
+    )
+    run(job, mode)
+    assert job.p.as_table(columns={"sort_by_tags": True})["plus"].to_pylist() == [7, 9]
+
+
+def test_r74_invocation_import_validates_its_slots(
+    receiver: tuple[Pipeline | PipelineJob, str],
+) -> None:
+    graph, _ = receiver
+    source = src()
+    first = double.pod(source, label="first")
+    second = double.pod(source, label="second")
+    records = InvocationGraph((), {"first": first, "second": second})
+    with pytest.raises(
+        InconsistentSourceError, match="share a legacy execution identity"
+    ):
+        _ = type(graph).from_invocations(records)
+
+
+def test_r74_prepared_invocation_validates_current_records(
+    receiver: tuple[Pipeline | PipelineJob, str],
+) -> None:
+    graph, _ = receiver
+    source = src()
+    first = double.pod(source, label="first")
+    second = double.pod(source, label="second")
+    select = SelectDataColumns(["doubled"])
+    publish = graph.prepare_invocation(OperatorInvocation(select, (second,), "t"))
+    graph.record_operator_pod_invocation(select, (first,), label="p")
+    refused(
+        graph,
+        publish,
+        f"Slots {slot_name_for(first)!r} and {slot_name_for(second)!r} share a legacy "
+        "execution identity. Bind distinct sources to the slots, or read through "
+        "one slot and branch from it (ITL-1559).",
+    )
+
+
 def test_r68_implicit_name_matches_one_of_two_explicit_slots() -> None:
     source = src()
     with Pipeline("outer") as graph:
@@ -1769,3 +1844,141 @@ def test_r67_rebind_checks_current_step_identity(entry: str, mode: str) -> None:
     assert job.after_outside.as_table(columns={"sort_by_tags": True})[
         "plus"
     ].to_pylist() == [23, 25]
+
+
+@pytest.mark.parametrize(
+    ("receiver_kind", "entry"),
+    [
+        ("pipeline", "capture"),
+        ("job", "capture"),
+        ("pipeline", "construct"),
+        ("pipeline", "bind"),
+        ("job", "bind"),
+        ("pipeline", "setter"),
+        ("job", "setter"),
+    ],
+)
+@pytest.mark.parametrize("form", ["source", "prebuilt", "declaration"])
+@pytest.mark.parametrize("names", ["inferred", "explicit", "mixed"])
+@pytest.mark.parametrize("equal", [False, True], ids=["distinct", "equal"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+def test_execution_identity_matrix(
+    receiver_kind: str,
+    entry: str,
+    form: str,
+    names: str,
+    equal: bool,
+    reverse: bool,
+    mode: str,
+) -> None:
+    """Each accepted branch must yield main's rows, including downstream."""
+    roots = (
+        src("left", 3),
+        src("left", 3) if equal and form == "source" else src("right", 8),
+    )
+    streams: tuple[StreamProtocol, StreamProtocol]
+    if form == "source":
+        streams = roots
+    else:
+        projection = SelectDataColumns(["x"])
+        streams = (
+            projection(roots[0], label="left_prebuilt"),
+            projection(roots[0] if equal else roots[1], label="right_prebuilt"),
+        )
+    assert (streams[0].content_hash() == streams[1].content_hash()) == equal
+    graph: Pipeline | PipelineJob = (
+        Pipeline("identity_matrix") if receiver_kind == "pipeline" else new_job()
+    )
+    database = InMemoryArrowDatabase()
+    order = (1, 0) if reverse else (0, 1)
+    requested_names = (
+        "left_explicit" if names in ("explicit", "mixed") else None,
+        "right_explicit" if names == "explicit" else None,
+    )
+    # A bind replaces values under existing names. Use independent template
+    # bindings so even two equal roots can be offered to distinct inferred slots.
+    templates = (
+        (src("template_left"), src("template_right"))
+        if form == "source"
+        else (streams[0], SelectDataColumns(["x"])(roots[1], label="template_right"))
+    )
+    source_slots: dict[str, StreamProtocol] = {}
+    case = "legacy execution identity|with one content hash|same source|already holds"
+
+    def record(index: int) -> None:
+        stream = streams[index] if entry == "capture" else templates[index]
+        explicit = requested_names[index]
+        if entry != "capture" or form == "declaration" or explicit is not None:
+            stream = SourceNode.from_stream(stream, name=explicit)
+        name = stream.name if isinstance(stream, SourceNode) else slot_name_for(stream)
+        double_value = double.pod(stream, label=f"double_{index}")
+        _ = plus.pod(double_value, label=f"result_{index}")
+        source_slots[name] = streams[index]
+
+    with graph:
+        record(order[0])
+        before_capture = snapshot(graph)
+        try:
+            record(order[1])
+        except InconsistentSourceError as exc:
+            assert equal and entry == "capture"
+            assert re.search(case, str(exc))
+            assert snapshot(graph) == before_capture
+            return
+
+    if entry == "construct" or entry == "capture" and isinstance(graph, Pipeline):
+        assert isinstance(graph, Pipeline)
+        before = snapshot(graph)
+        if equal:
+            with pytest.raises(InconsistentSourceError, match=case):
+                _ = PipelineJob.from_pipeline(
+                    graph, sources=source_slots, database=database
+                )
+            assert snapshot(graph) == before
+            return
+        job = PipelineJob.from_pipeline(graph, sources=source_slots, database=database)
+    else:
+        job = (
+            graph
+            if isinstance(graph, PipelineJob)
+            else PipelineJob.from_pipeline(graph, database=database)
+        )
+        pending = {
+            name: source
+            for name, source in source_slots.items()
+            if name not in job.sources
+        }
+        if entry == "setter":
+            name = next(iter(pending))
+            job.source_pods[name].bound_source = pending.pop(name)
+        before = snapshot(job)
+        before_bindings = [
+            (slot.bound_source, slot.last_modified) for slot in job.source_pods.values()
+        ]
+
+        def bind() -> None:
+            if entry == "setter":
+                name, source = next(iter(pending.items()))
+                job.source_pods[name].bound_source = source
+            else:
+                job.bind(sources=pending)
+
+        if equal:
+            with pytest.raises(InconsistentSourceError, match=case):
+                bind()
+            assert snapshot(job) == before
+            for slot, (source, modified) in zip(
+                job.source_pods.values(), before_bindings, strict=True
+            ):
+                assert slot.bound_source is source and slot.last_modified == modified
+            return
+        bind()
+
+    run(job, mode)
+    for index, expected in enumerate(([7, 9], [17, 19])):
+        assert (
+            job.nodes[f"result_{index}"]
+            .as_table(columns={"sort_by_tags": True})["plus"]
+            .to_pylist()
+            == expected
+        )
