@@ -34,8 +34,8 @@ class _NodeIdentityProtocol(Protocol):
         """Combine structure and slot names."""
         ...
 
-    def source_chain(self) -> ContentHash | None:
-        """Return the source chain, absent while a contributing slot is unbound."""
+    def source_chain(self) -> ContentHash:
+        """Return the source chain or raise if a contributing slot is unbound."""
         ...
 
     def name_chain(self) -> ContentHash:

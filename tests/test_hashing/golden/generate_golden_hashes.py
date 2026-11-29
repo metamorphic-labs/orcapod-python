@@ -49,14 +49,15 @@ The rules (developer, November 15, 2026, ITL-946; reopened November 17, 2026, IT
    unreleased file and records that file again in the open revision (it refuses an entry a
    release lists), then ``--add`` writes the new value.
 
-5. Provisional operators (``orcapod.operators.PROVISIONAL_OPERATORS``, ITL-1266) are outside
-   the freeze. A case that depends on one declares it (``@case(..., provisional=(...))``);
+5. Provisional features are outside the freeze, including provisional operators (ITL-1266)
+   and ``SideEffectPod`` (ITL-555). A case that depends on one declares it
+   (``@case(..., provisional=(...))``);
    its entries go to ``<folder>/provisional/<group>.json``, which the manifest lists in
    ``golden.provisional``, outside the history, so no release freezes them. Their values
    are checked like every other and change only with the developer's approval of the exact
    list (``--remove`` then ``--add``), without a new data context. ``--relocate`` moves
    pinned entries, values unchanged, to the kind of file their case declares: out of an
-   unreleased frozen file into the provisional file, or, when an operator leaves the group
+   unreleased frozen file into the provisional file, or, when a feature leaves the group
    before a release, into the open frozen file of its group.
 
 Never edit a golden file to make a failing test pass. If a test fails and you did not mean to
