@@ -7,6 +7,10 @@ import pyarrow as pa
 from orcapod.core.streams import ArrowTableStream
 from orcapod.side_effects import InvocationContext
 
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:A function pod with a context argument is provisional:orcapod.errors.ProvisionalHashWarning"
+)
+
 
 def _make_stream(n: int = 3) -> ArrowTableStream:
     """Simple stream: tag=id (int), data=value (int)."""
