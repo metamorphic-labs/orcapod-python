@@ -34,7 +34,7 @@ from orcapod.types import CacheMode
 CALLS: list[int] = []
 DELIVERED: list[int] = []
 
-EXECUTOR_INFO = "__pf_exec_executor_info"
+OUTPUT_KEYS = "__pf_var_output_keys"
 EXECUTOR_INFO_TYPE = pa.large_list(
     pa.struct([("key", pa.large_string()), ("value", pa.large_string())])
 )
@@ -113,12 +113,12 @@ class TestJobRefusesUpFront:
         err = exc_info.value
         assert err.node_label == "dbl"
         assert err.database_kind == "SQLiteConnector"
-        assert err.column == EXECUTOR_INFO
-        assert err.arrow_type == EXECUTOR_INFO_TYPE
+        assert err.column == OUTPUT_KEYS
+        assert err.arrow_type == pa.large_list(pa.large_string())
         message = str(err)
         assert "node 'dbl'" in message
         assert "SQLiteConnector" in message
-        assert EXECUTOR_INFO in message
+        assert OUTPUT_KEYS in message
         assert "InMemoryArrowDatabase" in message
         # Only the database that keeps every type is suggested (CodeRabbit on PR 471).
         assert "docs/reference/database-types.md" in message
@@ -145,7 +145,7 @@ class TestJobRefusesUpFront:
         assert database.list_table_paths() == []
 
     def test_function_node_on_postgresql_refused(self):
-        """PostgreSQL has no column type for the list-of-struct executor columns."""
+        """PostgreSQL cannot create the result table's output-key list column."""
         with patch("psycopg.connect") as mock_connect:
             mock_connect.return_value = MagicMock()
             connector = PostgreSQLConnector("postgresql://localhost/test")
@@ -159,7 +159,7 @@ class TestJobRefusesUpFront:
         err = exc_info.value
         assert err.node_label == "dbl"
         assert err.database_kind == "PostgreSQLConnector"
-        assert err.column == EXECUTOR_INFO
+        assert err.column == OUTPUT_KEYS
         assert CALLS == []
 
     def test_in_memory_database_still_runs_function_node(self):
@@ -620,7 +620,7 @@ class TestPipelineRecordsAndEphemeralResults:
             job.set_ephemeral_database(_sqlite_database(tmp_path))
 
         assert exc_info.value.node_label == "dbl"
-        assert exc_info.value.column == EXECUTOR_INFO
+        assert exc_info.value.column == OUTPUT_KEYS
         # No node took the database: a run computes and stores as before.
         assert job.nodes["dbl"].ephemeral_result_database is None
         _ = job.run()

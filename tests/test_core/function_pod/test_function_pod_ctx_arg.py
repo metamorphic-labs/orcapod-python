@@ -22,6 +22,10 @@ from orcapod.system_constants import (
     TRACKING_DB_SCHEMA_VERSION,
 )
 
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:A function pod with a context argument is provisional:orcapod.errors.ProvisionalHashWarning"
+)
+
 
 def _make_stream(n: int = 3) -> ArrowTableStream:
     """Simple stream: tag=id (int), data=value (int)."""
