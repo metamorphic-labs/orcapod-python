@@ -109,7 +109,7 @@ def _rebind(job: PipelineJob, sources: dict[str, StreamProtocol], setter: bool) 
     """Rebind by independent setter calls or one atomic batch."""
     if setter:
         for name, source in sources.items():
-            job.nodes_by_label[name].bound_source = source
+            job.nodes[name].bound_source = source
     else:
         job.bind(sources=dict(sources))
 
@@ -132,7 +132,7 @@ def test_capture_refuses_two_objects_with_one_hash(
             total.pod(second, label="second")
     for part in ("step 'first'", "step 'second'", "reuse", "source_id"):
         assert part in str(error.value)
-    assert "second" not in graph.nodes_by_label
+    assert "second" not in graph.nodes
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -167,8 +167,8 @@ def test_run_refuses_two_objects_with_one_hash(
     first, second = _pair(tmp_path, kind, reverse)
     job = _job(tmp_path)
     # Inject invalid job state to exercise the run-time check independently.
-    job.nodes_by_label["a"]._bind(first)
-    job.nodes_by_label["b"]._bind(second)
+    job.nodes["a"]._bind(first)
+    job.nodes["b"]._bind(second)
     with pytest.raises(
         InconsistentSourceError, match="distinct source objects"
     ) as error:
@@ -308,19 +308,19 @@ def test_slot_setter_refuses_duplicates_and_preserves_bindings(
 ) -> None:
     first, second = _pair(tmp_path, kind, False)
     job = _job(tmp_path)
-    job.nodes_by_label["a"].bound_source = first
-    original = job.nodes_by_label["b"].bound_source
+    job.nodes["a"].bound_source = first
+    original = job.nodes["b"].bound_source
     with pytest.raises(
         InconsistentSourceError, match="distinct source objects"
     ) as error:
-        job.nodes_by_label["b"].bound_source = second
+        job.nodes["b"].bound_source = second
     assert "slot 'a'" in str(error.value) and "slot 'b'" in str(error.value)
-    assert job.nodes_by_label["b"].bound_source is original
+    assert job.nodes["b"].bound_source is original
     assert job.sources["a"] is first
     assert job.sources["b"] is original
     job.compile()
-    assert job.nodes_by_label["a"].bound_source is first
-    assert job.nodes_by_label["b"].bound_source is original
+    assert job.nodes["a"].bound_source is first
+    assert job.nodes["b"].bound_source is original
 
 
 def test_slot_setter_same_hash_replacement_blocks_capture_but_runs(
@@ -330,23 +330,23 @@ def test_slot_setter_same_hash_replacement_blocks_capture_but_runs(
     replacement = _source(tmp_path, "dict", "a", change=True)
     with PipelineJob(database=InMemoryArrowDatabase()) as job:
         total.pod(first, label="first")
-    job.nodes_by_label["a"].bound_source = replacement
+    job.nodes["a"].bound_source = replacement
     with job:
         with pytest.raises(InconsistentSourceError, match="not as captured"):
             difference.pod(replacement, label="second")
-    assert "second" not in job.nodes_by_label
+    assert "second" not in job.nodes
     assert job.sources["a"] is replacement
-    assert job.nodes_by_label["a"].bound_source is replacement
+    assert job.nodes["a"].bound_source is replacement
     job.run()
     assert sorted(job.first.as_table()["out"].to_pylist()) == [3, 43]
 
 
 def test_slot_setter_can_unbind_and_recompile(tmp_path: Path) -> None:
     job = _job(tmp_path)
-    job.nodes_by_label["a"].bound_source = None
+    job.nodes["a"].bound_source = None
     assert "a" not in job.sources
     job.compile()
-    assert job.nodes_by_label["a"].bound_source is None
+    assert job.nodes["a"].bound_source is None
     assert job.unbound_sources == ["a"]
 
 
@@ -357,8 +357,8 @@ def test_job_binding_refuses_slot_cycles_atomically(
     from orcapod.core.nodes.source_node import SourceJobNode
 
     job = _job(tmp_path)
-    slot_a = cast(SourceJobNode, job.nodes_by_label["a"])
-    slot_b = cast(SourceJobNode, job.nodes_by_label["b"])
+    slot_a = cast(SourceJobNode, job.nodes["a"])
+    slot_b = cast(SourceJobNode, job.nodes["b"])
     original_a, original_b = slot_a.bound_source, slot_b.bound_source
     previous_modified = slot_a.last_modified, slot_b.last_modified
     original_database = job.database
@@ -395,7 +395,7 @@ def test_binding_refuses_projection_over_the_receiving_slot(
     slot = (
         SourceJobNode("a", bound_source=original)
         if path == "standalone_setter"
-        else cast(SourceJobNode, job.nodes_by_label["a"])
+        else cast(SourceJobNode, job.nodes["a"])
     )
     view = SelectDataColumns(["x", "y"])(slot)
     before = job.sources
@@ -412,7 +412,7 @@ def test_binding_refuses_projection_over_the_receiving_slot(
     assert slot.bound_source is original
     assert job.sources == before
     assert slot.run().table.to_pylist() == ROWS
-    assert job.nodes_by_label["b"].bound_source is before["b"]
+    assert job.nodes["b"].bound_source is before["b"]
 
 
 @pytest.mark.parametrize("load_only", [False, True])
@@ -427,7 +427,7 @@ def test_run_refuses_slot_cycle_created_by_upstream_replacement(
     from orcapod.operators import SelectDataColumns
 
     job = _job(tmp_path)
-    slot = cast(SourceJobNode, job.nodes_by_label["a"])
+    slot = cast(SourceJobNode, job.nodes["a"])
     source = job.sources["a"]
     projection = OperatorJobNode(SelectDataColumns(["x", "y"]), [source])
     job.bind(sources={"a": projection})
@@ -445,7 +445,7 @@ def test_run_refuses_slot_cycle_created_by_upstream_replacement(
         elif entry == "slot":
             _ = slot.run(load_only=load_only)
         elif entry == "node":
-            _ = job.nodes_by_label["result_a"].run(load_only=load_only)
+            _ = job.nodes["result_a"].run(load_only=load_only)
         else:
             orch = (
                 AsyncPipelineOrchestrator
@@ -526,7 +526,7 @@ def test_live_binding_refuses_foreign_slot_introduced_by_proxy_rebind(
     from orcapod.core.sources.source_proxy import SourceProxy
     from orcapod.sources import CachedSource, DerivedSource
 
-    foreign = _job(tmp_path).nodes_by_label["b"]
+    foreign = _job(tmp_path).nodes["b"]
     ordinary = DerivedSource(
         _shifted_source("ordinary", 10), source_id="copy", tags_as_data={"t1": "copy"}
     )
@@ -547,7 +547,7 @@ def test_live_binding_refuses_foreign_slot_introduced_by_proxy_rebind(
     outer = DerivedSource(proxy, source_id="outer", tags_as_data={"t2": "other"})
     with PipelineJob(database=InMemoryArrowDatabase()) as job:
         _ = total.pod(outer, label="result")
-    slot = job.nodes_by_label["outer"]
+    slot = job.nodes["outer"]
     if warm:
         assert slot.as_table()["x"].to_pylist() == [11, 13]
         if entry == "run":
@@ -558,7 +558,7 @@ def test_live_binding_refuses_foreign_slot_introduced_by_proxy_rebind(
     if entry == "preview":
         assert re.search(message, slot._repr_html_())
     elif entry == "run":
-        for run in (slot.run, job.nodes_by_label["result"].run, job.run):
+        for run in (slot.run, job.nodes["result"].run, job.run):
             with pytest.raises(SourceSpecMismatchError, match=message):
                 _ = run()
     else:
@@ -595,7 +595,7 @@ def test_warm_operator_read_validates_live_bindings_once(
     with PipelineJob(database=InMemoryArrowDatabase()) as job:
         _ = _source(tmp_path, "dict", "rows").map_data({"x": "value"}, label="mapped")
     _ = job.run()
-    mapped = job.nodes_by_label["mapped"]
+    mapped = job.nodes["mapped"]
     validate = source_consistency.require_live_source_bindings
     calls = 0
 
@@ -665,7 +665,7 @@ def test_from_stream_refuses_slot_dependency_before_inferring_name(
     from orcapod.operators import SelectDataColumns
     from orcapod.sources import CachedSource
 
-    foreign = cast(SourceJobNode, _job(tmp_path).nodes_by_label["b"])
+    foreign = cast(SourceJobNode, _job(tmp_path).nodes["b"])
     candidate = (
         CachedSource(
             cast(SourceProtocol, cast(object, foreign)),
@@ -692,7 +692,7 @@ def test_bind_refuses_other_slots_atomically_and_recompile_preserves_rows(
     from orcapod.sources import CachedSource, DerivedSource
 
     job = _job(tmp_path, ("a", "b", "c"))
-    slot_b, slot_c = job.nodes_by_label["b"], job.nodes_by_label["c"]
+    slot_b, slot_c = job.nodes["b"], job.nodes["c"]
     candidate: StreamProtocol = slot_b
     if kind == "projection":
         candidate = SelectDataColumns(["x", "y"])(slot_b)
@@ -719,23 +719,22 @@ def test_bind_refuses_other_slots_atomically_and_recompile_preserves_rows(
         job.bind(sources={"c": _shifted_source("replacement", 10), "a": candidate})
 
     for name, source in before.items():
-        assert job.sources[name] is job.nodes_by_label[name].bound_source is source
-        assert job.nodes_by_label[name].as_table().to_pylist() == ROWS
+        assert job.sources[name] is job.nodes[name].bound_source is source
+        assert job.nodes[name].as_table().to_pylist() == ROWS
     job.compile()
     assert all(
-        job.nodes_by_label[name].bound_source is source
-        for name, source in before.items()
+        job.nodes[name].bound_source is source for name, source in before.items()
     )
     job.run(orchestrator=orchestrator())
-    assert sorted(job.nodes_by_label["result_a"].as_table()["out"].to_pylist()) == [
+    assert sorted(job.nodes["result_a"].as_table()["out"].to_pylist()) == [
         3,
         7,
     ]
-    assert sorted(job.nodes_by_label["result_b"].as_table()["out"].to_pylist()) == [
+    assert sorted(job.nodes["result_b"].as_table()["out"].to_pylist()) == [
         -1,
         -1,
     ]
-    assert sorted(job.nodes_by_label["result_c"].as_table()["out"].to_pylist()) == [
+    assert sorted(job.nodes["result_c"].as_table()["out"].to_pylist()) == [
         2,
         12,
     ]
@@ -750,7 +749,7 @@ def test_initial_bind_refuses_a_foreign_slot(
     from orcapod.pipeline import serialization
 
     other = _job(tmp_path)
-    foreign = cast(SourceJobNode, other.nodes_by_label["b"])
+    foreign = cast(SourceJobNode, other.nodes["b"])
     if not bound:
         foreign.bound_source = None
     old_binding = foreign.bound_source
@@ -774,7 +773,7 @@ def test_initial_bind_refuses_a_foreign_slot(
             PipelineJob.load(job_path)
 
     assert foreign.bound_source is old_binding
-    assert job.nodes_by_label["a"].as_table().to_pylist() == ROWS
+    assert job.nodes["a"].as_table().to_pylist() == ROWS
 
 
 @pytest.mark.parametrize("binding", ["constructor", "from_stream", "setter"])
@@ -892,7 +891,7 @@ def test_binding_back_the_captured_object_restores_capture_and_rows(
     with job:
         difference.pod(original, label="after")
     job.run(orchestrator=orchestrator())
-    assert set(job.nodes_by_label) == {"a", "before", "after"}
+    assert set(job.nodes) == {"a", "before", "after"}
     assert sorted(job.before.as_table()["out"].to_pylist()) == [3, 7]
     assert sorted(job.after.as_table()["out"].to_pylist()) == [-1, -1]
 
@@ -954,8 +953,8 @@ def test_wrapper_pairs_with_one_content_hash_are_refused(wrapper_pair) -> None:
         first.map_data({column: "a"}, label="first")
         with pytest.raises(InconsistentSourceError, match="distinct source objects"):
             second.map_data({column: "b"}, label="second")
-    assert "first" in graph.nodes_by_label
-    assert "second" not in graph.nodes_by_label
+    assert "first" in graph.nodes
+    assert "second" not in graph.nodes
 
 
 def test_one_wrapper_object_can_be_reused(wrapper_pair) -> None:
@@ -963,7 +962,7 @@ def test_one_wrapper_object_can_be_reused(wrapper_pair) -> None:
     with Pipeline("wrapper_reuse") as graph:
         shared.map_data({column: "a"}, label="first")
         shared.map_data({column: "b"}, label="second")
-    assert {"first", "second"} <= graph.nodes_by_label.keys()
+    assert {"first", "second"} <= graph.nodes.keys()
 
 
 @function_pod(output_keys="out")
@@ -1012,7 +1011,7 @@ def test_rebound_job_refuses_prebuilt_streams_after_recompile(
         recorded = build()
         consumer.pod(recorded, label="before")
     if setter:
-        job.nodes_by_label["a"].bound_source = replacement
+        job.nodes["a"].bound_source = replacement
     else:
         job.bind(sources={"a": replacement})
     job.compile()
@@ -1026,7 +1025,7 @@ def test_rebound_job_refuses_prebuilt_streams_after_recompile(
             consumer.pod(prebuilt, label="refused")
         assert "'a'" in str(error.value)
     job.run(orchestrator=orchestrator())
-    assert "refused" not in job.nodes_by_label
+    assert "refused" not in job.nodes
     column, expected = (
         ("doubled", [24, 28]) if kind == "function" else ("out", [12, 14])
     )
@@ -1070,10 +1069,10 @@ def test_swapping_or_rotating_slots_blocks_capture_but_preserves_rows(
             assert all(repr(name) in str(error.value) for name in names)
     job.run(orchestrator=orchestrator())
 
-    assert "added" not in job.nodes_by_label
+    assert "added" not in job.nodes
     assert set(job.sources) == set(names)
     for index, name in enumerate(names):
-        before = job.nodes_by_label[f"original_{name}"]
+        before = job.nodes[f"original_{name}"]
         offset = 10 * ((index + 1) % len(names))
         assert sorted(before.as_table()["out"].to_pylist()) == [offset + 3, offset + 7]
 
@@ -1119,7 +1118,7 @@ def test_recompiling_a_loaded_job_preserves_its_sources_mapping(
     job.save(path)
     loaded = PipelineJob.load(path, database=db)
     if setter:
-        loaded.nodes_by_label["a"].bound_source = original
+        loaded.nodes["a"].bound_source = original
     before = loaded.sources
 
     loaded.compile()
@@ -1143,9 +1142,9 @@ def test_rebound_job_refuses_same_pod_or_prebuilt_recapture(
             total.pod(first, label="original_a")
         total.pod(second, label="original_b")
     if setter:
-        job.nodes_by_label["a"].bound_source = None
-        job.nodes_by_label["b"].bound_source = first
-        job.nodes_by_label["a"].bound_source = second
+        job.nodes["a"].bound_source = None
+        job.nodes["b"].bound_source = first
+        job.nodes["a"].bound_source = second
     else:
         job.bind(sources={"a": second, "b": first})
     job.compile()
@@ -1160,7 +1159,7 @@ def test_rebound_job_refuses_same_pod_or_prebuilt_recapture(
         assert "'a'" in str(error.value) and "'b'" in str(error.value)
 
     job.run(orchestrator=orchestrator())
-    assert "refused" not in job.nodes_by_label
+    assert "refused" not in job.nodes
     assert sorted(job.original_a.as_table()["out"].to_pylist()) == (
         [12, 14] if prebuilt else [13, 17]
     )
@@ -1178,7 +1177,7 @@ def test_unbound_slot_blocks_prebuilt_capture_and_later_binding_still_runs(
     with PipelineJob(database=InMemoryArrowDatabase()) as job:
         recorded = increment.pod(original, label="before")
     _rebind(job, {"a": replacement}, setter)
-    job.nodes_by_label["a"].bound_source = None
+    job.nodes["a"].bound_source = None
     job.compile()
 
     prebuilt = increment.pod(original)
@@ -1190,7 +1189,7 @@ def test_unbound_slot_blocks_prebuilt_capture_and_later_binding_still_runs(
     _rebind(job, {"a": later}, setter)
     job.compile()
     job.run(orchestrator=orchestrator())
-    assert "refused" not in job.nodes_by_label
+    assert "refused" not in job.nodes
     assert sorted(job.before.as_table()["out"].to_pylist()) == [22, 24]
 
 
@@ -1214,12 +1213,10 @@ def test_current_composite_binding_blocks_capture_but_preserves_rows(
     assert job.sources["b"] is composite
     with job:
         with pytest.raises(InconsistentSourceError, match="not as captured") as error:
-            product.pod(
-                job.nodes_by_label["b"] if use_slot else composite, label="refused"
-            )
+            product.pod(job.nodes["b"] if use_slot else composite, label="refused")
         assert "'a'" in str(error.value) and "'b'" in str(error.value)
     job.run(orchestrator=orchestrator())
-    assert "refused" not in job.nodes_by_label
+    assert "refused" not in job.nodes
     assert sorted(job.first.as_table()["out"].to_pylist()) == [23, 27]
     assert sorted(job.second.as_table()["out"].to_pylist()) == [-1, -1]
 
@@ -1297,7 +1294,7 @@ def test_nested_capture_refusal_leaves_every_job_unchanged(
                 tap.process(original, label="refused")
 
     for job in jobs:
-        assert "refused" not in job.nodes_by_label
+        assert "refused" not in job.nodes
 
 
 @pytest.mark.parametrize("foreign_origin", ["standalone", "other_job"])
@@ -1330,7 +1327,7 @@ def test_capture_refuses_foreign_source_slots(
     else:
         with PipelineJob(database=InMemoryArrowDatabase()) as upstream:
             total.pod(source, label="upstream")
-        slot = upstream.nodes_by_label["a"]
+        slot = upstream.nodes["a"]
         assert isinstance(slot, SourceJobNode)
 
     original = _shifted_source("kept", 0)
@@ -1396,7 +1393,7 @@ def test_capture_refuses_foreign_source_slots(
     assert "as_source()" in str(error.value)
     assert "ITL-1559" in str(error.value)
     assert slot.bound_source is expected_binding
-    assert set(receiver.nodes_by_label) == {"kept", "kept_result"}
+    assert set(receiver.nodes) == {"kept", "kept_result"}
     receiver.run(orchestrator=orchestrator())
     assert sorted(receiver.kept_result.as_table()["out"].to_pylist()) == [3, 7]
 
@@ -1414,9 +1411,9 @@ def test_foreign_slot_refusal_leaves_every_active_job_unchanged(
     contexts = (owner, receiver) if owner_first else (receiver, owner)
     with contexts[0], contexts[1]:
         with pytest.raises(InconsistentSourceError, match="not supported yet"):
-            product.pod(owner.nodes_by_label["a"], label="borrowed")
+            product.pod(owner.nodes["a"], label="borrowed")
     for job in contexts:
-        assert set(job.nodes_by_label) == {"a", "before"}
+        assert set(job.nodes) == {"a", "before"}
         job.run(orchestrator=orchestrator())
         assert sorted(job.before.as_table()["out"].to_pylist()) == [3, 7]
 
@@ -1429,7 +1426,7 @@ def test_capture_accepts_own_slots_and_another_jobs_stored_results(
     with PipelineJob(database=InMemoryArrowDatabase()) as upstream:
         total.pod(source, label="before")
     with upstream:
-        product.pod(upstream.nodes_by_label["a"], label="own_slot")
+        product.pod(upstream.nodes["a"], label="own_slot")
     upstream.run(orchestrator=orchestrator())
     assert sorted(upstream.own_slot.as_table()["out"].to_pylist()) == [2, 12]
 
@@ -1442,7 +1439,7 @@ def test_capture_accepts_own_slots_and_another_jobs_stored_results(
         with pytest.raises(InconsistentSourceError, match="not supported yet"):
             scale.pod(upstream.before, label="borrowed")
         scale.pod(stored_source, label="stored")
-    assert "borrowed" not in receiver.nodes_by_label
+    assert "borrowed" not in receiver.nodes
     receiver.bind(sources={stored_source.source_name: stored_source})
     receiver.run(orchestrator=orchestrator())
     assert sorted(receiver.stored.as_table()["scaled"].to_pylist()) == [30, 70]
@@ -1459,13 +1456,13 @@ def test_schema_declaration_gives_each_job_its_own_binding(
     if origin == "pipeline":
         with Pipeline("blueprint") as blueprint:
             total.pod(original, label="result")
-        declaration = blueprint.nodes_by_label["a"]
+        declaration = blueprint.nodes["a"]
     elif origin == "job_blueprint":
         with PipelineJob(database=InMemoryArrowDatabase()) as upstream:
             total.pod(original, label="result")
         declaration = upstream.as_pipeline().nodes["a"]
-        assert isinstance(upstream.nodes_by_label["a"], SourceJobNode)
-        assert upstream.nodes_by_label["a"].bound_source is original
+        assert isinstance(upstream.nodes["a"], SourceJobNode)
+        assert upstream.nodes["a"].bound_source is original
     else:
         declaration = SourceNode.from_stream(original, name="a")
     assert isinstance(declaration, SourceNode)
@@ -1473,7 +1470,7 @@ def test_schema_declaration_gives_each_job_its_own_binding(
 
     with PipelineJob(database=InMemoryArrowDatabase()) as first:
         total.pod(declaration, label="result")
-    first_slot = first.nodes_by_label["a"]
+    first_slot = first.nodes["a"]
     assert isinstance(first_slot, SourceJobNode)
     assert first_slot is not declaration
     assert first_slot.bound_source is None
@@ -1482,7 +1479,7 @@ def test_schema_declaration_gives_each_job_its_own_binding(
     with PipelineJob(database=InMemoryArrowDatabase()) as second:
         total.pod(declaration, label="result")
         product.pod(declaration, label="reused")
-    second_slot = second.nodes_by_label["a"]
+    second_slot = second.nodes["a"]
     assert isinstance(second_slot, SourceJobNode)
     assert second_slot is not first_slot
     assert second_slot.bound_source is None
@@ -1565,7 +1562,7 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
     foreign.bound_source = _shifted_source("original", 10)
     receiver.run(orchestrator=orchestrator())
     assert sorted(receiver.kept.as_table()["out"].to_pylist()) == [3, 7]
-    assert set(receiver.nodes_by_label) == {"original", "kept"}
+    assert set(receiver.nodes) == {"original", "kept"}
 
 
 @pytest.mark.parametrize("orchestrator", ORCHESTRATORS)
@@ -1598,7 +1595,7 @@ def test_prebuilt_stream_over_own_slot_is_refused_before_rebinding(
     with PipelineJob(database=InMemoryArrowDatabase()) as job:
         total.pod(source, label="direct")
 
-    slot = job.nodes_by_label["a"]
+    slot = job.nodes["a"]
     prebuilt = SelectDataColumns(["x", "y"])(slot)
     with Pipeline("also_tracking") as outer, job:
         with pytest.raises(
@@ -1608,9 +1605,9 @@ def test_prebuilt_stream_over_own_slot_is_refused_before_rebinding(
         assert "ITL-1559" in str(error.value)
         assert "from outside this pipeline" in str(error.value)
 
-    assert not outer.nodes_by_label
-    assert set(job.nodes_by_label) == {"a", "direct"}
-    slot = job.nodes_by_label["a"]
+    assert not outer.nodes
+    assert set(job.nodes) == {"a", "direct"}
+    slot = job.nodes["a"]
     prebuilt_twin = SelectDataColumns(["x", "y"])(slot)
     with job:
         difference.pod(slot, label="own_slot")
@@ -1619,7 +1616,7 @@ def test_prebuilt_stream_over_own_slot_is_refused_before_rebinding(
         assert prebuilt_twin.content_hash() == recorded.content_hash()
         with pytest.raises(InconsistentSourceError, match="'a'.*not supported yet"):
             total.pod(prebuilt_twin, label="rejected_twin")
-    assert {"rejected", "rejected_twin"}.isdisjoint(job.nodes_by_label)
+    assert {"rejected", "rejected_twin"}.isdisjoint(job.nodes)
 
     _rebind(job, {"a": replacement}, setter)
     job.run(orchestrator=orchestrator())
@@ -1655,7 +1652,7 @@ def _stored_result_job(
         else:
             _ = same_columns.pod(source, label="result")
     if kind == "operator":
-        job.nodes_by_label["result"].attach_databases(
+        job.nodes["result"].attach_databases(
             pipeline_database=database.at("stored"), cache_mode=CacheMode.LOG
         )
     _ = job.run()
@@ -1669,7 +1666,7 @@ def test_slot_binding_refuses_its_own_stored_results(
     kind: str, wrapped: bool, route: str
 ) -> None:
     job = _stored_result_job(kind)
-    stored = job.nodes_by_label["result"].as_source()
+    stored = job.nodes["result"].as_source()
     source = stored.cached(InMemoryArrowDatabase()) if wrapped else stored
     if route == "recompiled":
         job.compile()
@@ -1680,21 +1677,21 @@ def test_slot_binding_refuses_its_own_stored_results(
     ):
         _rebind(job, {"a": source}, setter=route == "setter")
 
-    assert job.nodes_by_label["a"].bound_source is original
+    assert job.nodes["a"].bound_source is original
     assert job.sources["a"] is original
-    assert job.nodes_by_label["a"].as_table()["x"].to_pylist() == [1, 3]
+    assert job.nodes["a"].as_table()["x"].to_pylist() == [1, 3]
 
 
 def test_capture_refuses_its_own_stored_results() -> None:
     job = _stored_result_job("operator")
-    stored = job.nodes_by_label["result"].as_source()
+    stored = job.nodes["result"].as_source()
     with job:
         with pytest.raises(
             SourceSpecMismatchError, match=r"slot .*node 'result'.*ITL-1559"
         ):
             _ = total.pod(stored, label="feedback")
 
-    assert "feedback" not in job.nodes_by_label
+    assert "feedback" not in job.nodes
 
 
 @pytest.mark.parametrize(
@@ -1709,8 +1706,8 @@ def test_own_stored_results_introduced_by_proxy_rebind_are_refused(
 
     job = _stored_result_job(kind, copy=True)
     foreign = _stored_result_job(kind, offset=10, copy=True)
-    foreign_results = foreign.nodes_by_label["result"].as_source()
-    own_results = job.nodes_by_label["result"].as_source()
+    foreign_results = foreign.nodes["result"].as_source()
+    own_results = job.nodes["result"].as_source()
     proxy = SourceProxy(
         foreign_results.source_id,
         foreign_results.content_hash().to_string(),
@@ -1718,8 +1715,8 @@ def test_own_stored_results_introduced_by_proxy_rebind_are_refused(
         *foreign_results.output_schema(),
     )
     proxy.bind(foreign_results)
-    slot = job.nodes_by_label["a"]
-    result = job.nodes_by_label["result"]
+    slot = job.nodes["a"]
+    result = job.nodes["result"]
     wrapped = DerivedSource(proxy, source_id="bridged", tags_as_data={"t1": "copy"})
     job.bind(sources={"a": wrapped})
     _ = job.run()
@@ -1753,8 +1750,8 @@ def test_cold_function_held_reads_refuse_a_slot_cycle(
     from orcapod.operators import SelectDataColumns
 
     job = _job(tmp_path)
-    slot = job.nodes_by_label["a"]
-    function = job.nodes_by_label["result_a"]
+    slot = job.nodes["a"]
+    function = job.nodes["result_a"]
     projection = OperatorJobNode(SelectDataColumns(["x", "y"]), [job.sources["a"]])
     job.bind(sources={"a": projection})
     projection.upstreams = (slot,)
@@ -1791,7 +1788,7 @@ def _independent_branches_job() -> PipelineJob:
     with PipelineJob("branches", database=InMemoryArrowDatabase()) as job:
         _ = same_columns.pod(_shifted_source("a", 0), label="left")
         _ = same_columns.pod(_shifted_source("b", 10), label="right")
-    _ = job.nodes_by_label["left"].run()
+    _ = job.nodes["left"].run()
     return job
 
 
@@ -1804,9 +1801,9 @@ def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
 ) -> None:
     job = _independent_branches_job()
     other = _feedback_job("other")
-    other.bind(sources={"other": job.nodes_by_label["left"].as_source()})
+    other.bind(sources={"other": job.nodes["left"].as_source()})
     _ = other.run()
-    stored = other.nodes_by_label["result"].as_source()
+    stored = other.nodes["result"].as_source()
     source = stored.cached(InMemoryArrowDatabase()) if cached else stored
     with Pipeline("outer", auto_compile=False) as outer:
         _ = total.pod(_shifted_source("outer", 0), label="kept")
@@ -1840,8 +1837,8 @@ def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
         ] == bindings
 
     outer.compile()
-    assert set(outer.nodes_by_label) == {"outer", "kept"}
-    assert set(job.nodes_by_label) == {"a", "b", "left", "right"}
+    assert set(outer.nodes) == {"outer", "kept"}
+    assert set(job.nodes) == {"a", "b", "left", "right"}
 
 
 @pytest.mark.parametrize("setter", [False, True], ids=["batch", "setter"])
@@ -1850,17 +1847,17 @@ def test_slot_binding_refuses_acyclic_stored_results_from_its_own_job(
 ) -> None:
     job = _independent_branches_job()
     other = _feedback_job("other")
-    other.bind(sources={"other": job.nodes_by_label["left"].as_source()})
+    other.bind(sources={"other": job.nodes["left"].as_source()})
     _ = other.run()
     original = job.sources["b"]
 
     with pytest.raises(
         SourceSpecMismatchError, match=r"slot 'b'.*node 'left'.*ITL-1559"
     ):
-        _rebind(job, {"b": other.nodes_by_label["result"].as_source()}, setter=setter)
+        _rebind(job, {"b": other.nodes["result"].as_source()}, setter=setter)
 
     assert job.sources["b"] is original
-    assert job.nodes_by_label["b"].bound_source is original
+    assert job.nodes["b"].bound_source is original
 
 
 @pytest.mark.parametrize("entry", ["run", "run_async", "load_only"])
@@ -1870,9 +1867,9 @@ def test_run_refuses_acyclic_stored_results_after_other_job_rebinds(
     job = _independent_branches_job()
     other = _feedback_job("other")
     _ = other.run()
-    stored = other.nodes_by_label["result"].as_source()
+    stored = other.nodes["result"].as_source()
     job.bind(sources={"b": stored})
-    other.bind(sources={"other": job.nodes_by_label["left"].as_source()})
+    other.bind(sources={"other": job.nodes["left"].as_source()})
 
     def unexpected_check() -> bool:
         pytest.fail("A source was checked before the invalid binding was refused")
@@ -1907,8 +1904,8 @@ def test_cold_side_effect_held_reads_refuse_rebound_stored_results(
         _ = same_columns.pod(root, label="result")
         _ = deliver.process(root, label="deliver")
     foreign = _feedback_job("a", copy=True)
-    own_rows = job.nodes_by_label["result"].as_source()
-    foreign_rows = foreign.nodes_by_label["result"].as_source()
+    own_rows = job.nodes["result"].as_source()
+    foreign_rows = foreign.nodes["result"].as_source()
     disk = foreign_rows.cached(DeltaTableDatabase(tmp_path / "cache"))
     restored = CachedSource.from_config(disk.to_config())
     proxy = restored.cached_source
@@ -1916,7 +1913,7 @@ def test_cold_side_effect_held_reads_refuse_rebound_stored_results(
     proxy.bind(foreign_rows)
     source = DerivedSource(proxy, source_id="outer", tags_as_data={"t1": "copy"})
     job.bind(sources={"a": source})
-    node = job.nodes_by_label["deliver"]
+    node = job.nodes["deliver"]
     assert node.held_row_count() == 0
     proxy.bind(own_rows)
 
@@ -1940,16 +1937,16 @@ def test_stored_result_bindings_refuse_cross_job_feedback(
     setter: bool, chain: bool
 ) -> None:
     left, right = _feedback_job("left"), _feedback_job("right")
-    left_rows = left.nodes_by_label["result"].as_source()
-    right_rows = right.nodes_by_label["result"].as_source()
+    left_rows = left.nodes["result"].as_source()
+    right_rows = right.nodes["result"].as_source()
     middle = _feedback_job("middle") if chain else None
     if middle is None:
         left.bind(sources={"left": right_rows})
     else:
-        middle_rows = middle.nodes_by_label["result"].as_source()
+        middle_rows = middle.nodes["result"].as_source()
         middle.bind(sources={"middle": right_rows})
         left.bind(sources={"left": middle_rows.cached(InMemoryArrowDatabase())})
-    assert left.nodes_by_label["left"].as_table().num_rows == 0
+    assert left.nodes["left"].as_table().num_rows == 0
     right_source = right.sources["right"]
 
     with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559") as error:
@@ -1959,8 +1956,8 @@ def test_stored_result_bindings_refuse_cross_job_feedback(
     if chain:
         assert "'middle'" in str(error.value)
     assert right.sources["right"] is right_source
-    assert right.nodes_by_label["right"].bound_source is right_source
-    assert left.nodes_by_label["left"].as_table().num_rows == 0
+    assert right.nodes["right"].bound_source is right_source
+    assert left.nodes["left"].as_table().num_rows == 0
 
 
 @pytest.mark.parametrize(
@@ -1987,10 +1984,10 @@ def test_reads_refuse_stored_result_feedback_introduced_by_proxy(entry: str) -> 
     left, right, independent = (
         _feedback_job(name, copy=True) for name in ("left", "right", "left")
     )
-    result = left.nodes_by_label["result"]
+    result = left.nodes["result"]
     left_rows = result.as_source()
-    independent_rows = independent.nodes_by_label["result"].as_source()
-    right_rows = right.nodes_by_label["result"].as_source()
+    independent_rows = independent.nodes["result"].as_source()
+    right_rows = right.nodes["result"].as_source()
     proxy = SourceProxy(
         independent_rows.source_id,
         independent_rows.content_hash().to_string(),
@@ -2022,7 +2019,7 @@ def test_reads_refuse_stored_result_feedback_introduced_by_proxy(entry: str) -> 
             "run_async": lambda: asyncio.run(left.run_async()),
             "load_only": lambda: left.run(load_only=True),
             "node_run": result.run,
-            "slot_table": left.nodes_by_label["left"].as_table,
+            "slot_table": left.nodes["left"].as_table,
             "node_table": result.as_table,
             "derived_table": left_rows.as_table,
             "derived_head": left_rows.head,
@@ -2060,7 +2057,7 @@ def test_pipeline_refuses_a_proxy_cycle(cached: bool, late: bool) -> None:
         with graph:
             with pytest.raises(SourceSpecMismatchError, match="cycle.*ITL-1559"):
                 _ = total.pod(proxy, label="result")
-        assert "result" not in graph.nodes_by_label
+        assert "result" not in graph.nodes
 
 
 @pytest.mark.xfail(

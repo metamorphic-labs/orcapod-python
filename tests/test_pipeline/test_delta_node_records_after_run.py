@@ -41,7 +41,7 @@ def test_node_returns_every_row_right_after_first_run(
         double.pod(source, label="double")
     job.run(orchestrator=orchestrator())
 
-    records = job.nodes_by_label["double"].get_all_records()
+    records = job.nodes["double"].get_all_records()
     assert records is not None
     assert sorted(records.column("result").to_pylist()) == [
         20 * i for i in range(n_rows)

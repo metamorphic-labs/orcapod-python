@@ -456,7 +456,7 @@ def test_library_stored_logical_columns_are_still_decoded(
                 DropNulls(["other", "path"])(source, label="copy")
             else:
                 _copy_paths.pod(source, label="copy")
-        node = job.nodes_by_label["copy"]
+        node = job.nodes["copy"]
         if origin == "operator":
             assert isinstance(node, OperatorJobNode)
             node.attach_databases(pipeline_database=database, cache_mode=CacheMode.LOG)
@@ -1334,7 +1334,7 @@ def test_derived_source_refuses_stored_null_in_its_direct_table_view(
     job = PipelineJob(name="derived", database=InMemoryArrowDatabase())
     with job:
         DropNulls(["x", "y"])(source, label="origin")
-    node = job.nodes_by_label["origin"]
+    node = job.nodes["origin"]
     stored = (
         source.as_table()
         .slice(0, row_count)
@@ -1374,7 +1374,7 @@ def test_derived_source_checks_reserved_columns_before_filtering_storage(
     job = PipelineJob(name="derived", database=store)
     with job:
         DropNulls(["x", "y"])(source, label="origin")
-    node = job.nodes_by_label["origin"]
+    node = job.nodes["origin"]
     assert isinstance(node, OperatorJobNode)
     node.attach_databases(pipeline_database=store, cache_mode=CacheMode.LOG)
     job.run()

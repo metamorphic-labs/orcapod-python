@@ -110,7 +110,7 @@ def build_job(
             sink.process(out, label="sink")
     if with_operator:
         # OperatorNode.attach_databases is the public way to turn on LOG / REPLAY mode.
-        job.nodes_by_label["sel"].attach_databases(
+        job.nodes["sel"].attach_databases(
             pipeline_database=store.at(JOB_NAME), cache_mode=cache_mode
         )
     return job
@@ -401,11 +401,11 @@ class TestColumnAndLayout:
         _ = build_job(store, with_operator=True).run()
         job = build_job(reopened(store), with_operator=True)
         for label in ("dbl", "sel"):
-            assert COLUMN not in job.nodes_by_label[label].as_table().column_names
-            records = job.nodes_by_label[label].get_all_records()
+            assert COLUMN not in job.nodes[label].as_table().column_names
+            records = job.nodes[label].get_all_records()
             assert records is not None
             assert COLUMN not in records.column_names
-        with_meta = job.nodes_by_label["dbl"].get_all_records(all_info=True)
+        with_meta = job.nodes["dbl"].get_all_records(all_info=True)
         assert with_meta is not None
         assert with_meta.column(COLUMN).to_pylist() == [CURRENT, CURRENT]
 
@@ -424,8 +424,8 @@ class TestColumnAndLayout:
 
         assert calls == []
         assert delivered == []
-        assert rows_of(job.nodes_by_label["dbl"].as_table()) == [2, 4]
-        for _, data in job.nodes_by_label["dbl"].iter_data():
+        assert rows_of(job.nodes["dbl"].as_table()) == [2, 4]
+        for _, data in job.nodes["dbl"].iter_data():
             assert data.data_context_key == CURRENT
 
 
@@ -499,7 +499,7 @@ class TestFunctionVersionColumn:
         _ = build(store).run()
         # Read through a newly built job: a Delta database object that read a table
         # before the run does not see the rows the run added to it.
-        node = build(reopened(store)).nodes_by_label["fn"]
+        node = build(reopened(store)).nodes["fn"]
         records = node.get_all_records(all_info=True)
         assert records is not None
         assert records.column("__pf_var_function_version").to_pylist() == ["v3.7"] * 2
@@ -549,7 +549,7 @@ class TestJobSavedByV02:
             loaded = PipelineJob.load(str(saved), database=store)
 
         for label in ("dbl", "sel"):
-            assert loaded.nodes_by_label[label].get_all_records() is None
+            assert loaded.nodes[label].get_all_records() is None
         warnings = [
             r.getMessage() for r in caplog.records if "saved under" in r.getMessage()
         ]
@@ -571,8 +571,8 @@ class TestJobSavedByV02:
         _ = build_job(store, with_operator=True).run()
         loaded = PipelineJob.load(str(saved), database=reopened(store))
 
-        assert rows_of(loaded.nodes_by_label["dbl"].get_all_records()) == [2, 4]
-        assert rows_of(loaded.nodes_by_label["sel"].get_all_records()) == [2, 4]
+        assert rows_of(loaded.nodes["dbl"].get_all_records()) == [2, 4]
+        assert rows_of(loaded.nodes["sel"].get_all_records()) == [2, 4]
 
 
 # ---------------------------------------------------------------------------
@@ -593,17 +593,17 @@ class TestOldLayout:
         _ = job.run(orchestrator=orchestrator)
 
         assert sorted(calls) == [1, 2]
-        assert rows_of(job.nodes_by_label["dbl"].as_table()) == [2, 4]
-        assert rows_of(job.nodes_by_label["sel"].as_table()) == [2, 4]
+        assert rows_of(job.nodes["dbl"].as_table()) == [2, 4]
+        assert rows_of(job.nodes["sel"].as_table()) == [2, 4]
 
     def test_old_tables_alone_give_no_rows(self, new_store: Callable[[], Store]):
         """In ``REPLAY`` mode a v0.2 store yields no rows and no function call."""
         store = v02_store(new_store)
         job = build_job(store, with_operator=True, cache_mode=CacheMode.REPLAY)
-        node = job.nodes_by_label["dbl"]
+        node = job.nodes["dbl"]
         assert node.as_table().num_rows == 0
         assert node.get_all_records() is None
-        assert job.nodes_by_label["sel"].get_all_records() is None
+        assert job.nodes["sel"].get_all_records() is None
         assert calls == []
 
     def test_old_tables_stay_unchanged(
@@ -754,8 +754,8 @@ class TestRowsOfAnotherDataContext:
         assert rows_of(_cached_source(store).as_table(), "x") == [1, 2]
 
         assert sorted(calls) == [1, 2]
-        assert rows_of(job.nodes_by_label["dbl"].as_table()) == [2, 4]
-        assert rows_of(job.nodes_by_label["sel"].as_table()) == [2, 4]
+        assert rows_of(job.nodes["dbl"].as_table()) == [2, 4]
+        assert rows_of(job.nodes["sel"].as_table()) == [2, 4]
         after = snapshot(store)
         for path, old_rows in before.items():
             assert len(after[path]) == 2 * len(old_rows), path
@@ -766,11 +766,11 @@ class TestRowsOfAnotherDataContext:
         """In ``REPLAY`` mode a database of only foreign rows yields no rows and no call."""
         store = other_context_store(new_store)
         job = build_job(store, with_operator=True, cache_mode=CacheMode.REPLAY)
-        node = job.nodes_by_label["dbl"]
+        node = job.nodes["dbl"]
         assert node.as_table().num_rows == 0
         assert node.get_all_records() is None
         assert list(node.iter_data()) == []
-        assert job.nodes_by_label["sel"].get_all_records() is None
+        assert job.nodes["sel"].get_all_records() is None
         assert calls == []
 
     def test_function_node_reads_current_rows_only(
@@ -784,7 +784,7 @@ class TestRowsOfAnotherDataContext:
         job = build_job(store)
         _ = job.run()
         assert calls == []
-        node = job.nodes_by_label["dbl"]
+        node = job.nodes["dbl"]
         assert rows_of(node.as_table()) == [2, 4]
         assert rows_of(node.get_all_records()) == [2, 4]
         assert sorted(d.as_dict()["double"] for _, d in node.iter_data()) == [2, 4]
@@ -801,7 +801,7 @@ class TestRowsOfAnotherDataContext:
         _ = job.run(orchestrator=orchestrator)
 
         assert calls == []
-        assert rows_of(job.nodes_by_label["dbl"].as_table()) == [2, 4]
+        assert rows_of(job.nodes["dbl"].as_table()) == [2, 4]
         assert snapshot(store) == before
 
     def test_operator_node_reads_current_rows_only(
@@ -810,9 +810,9 @@ class TestRowsOfAnotherDataContext:
         """An operator node in ``REPLAY`` mode returns only the rows of ``CURRENT``."""
         store = both_contexts_store(new_store)
         job = build_job(store, with_operator=True, cache_mode=CacheMode.REPLAY)
-        assert rows_of(job.nodes_by_label["sel"].get_all_records()) == [2, 4]
+        assert rows_of(job.nodes["sel"].get_all_records()) == [2, 4]
         _ = job.run(orchestrator=orchestrator)
-        assert rows_of(job.nodes_by_label["sel"].as_table()) == [2, 4]
+        assert rows_of(job.nodes["sel"].as_table()) == [2, 4]
 
     def test_a_result_of_another_data_context_is_not_joined_to_a_current_entry(
         self, new_store: Callable[[], Store]
@@ -824,7 +824,7 @@ class TestRowsOfAnotherDataContext:
         copy_with_results_of_other_context(written, store)
         calls.clear()
 
-        node = build_job(store).nodes_by_label["dbl"]
+        node = build_job(store).nodes["dbl"]
         records = node.get_all_records()
 
         assert records is None or records.num_rows == 0
@@ -1001,9 +1001,7 @@ class TestSideEffects:
         assert delivered == []
         # The function node's stored rows are readable (the stored view: a node shows
         # rows only after a run, ITL-1095).
-        assert rows_of(
-            build_job(store).nodes_by_label["dbl"].as_source().as_table()
-        ) == [2, 4]
+        assert rows_of(build_job(store).nodes["dbl"].as_source().as_table()) == [2, 4]
 
     def test_completions_logged_by_this_version_are_not_delivered_again(
         self, store: Store, orchestrator: Orchestrator
@@ -1184,7 +1182,7 @@ class TestSideEffectFunctionNodes:
         job = _notify_job(new_store())
         if read_first:
             # The node checks its (clean) stores when it first reads them.
-            assert job.nodes_by_label["notify"].get_all_records() is None
+            assert job.nodes["notify"].get_all_records() is None
 
         job.set_ephemeral_database(ephemeral)
         job.apply_node_config(NodeConfig(is_result_ephemeral=True))

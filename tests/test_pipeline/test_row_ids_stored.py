@@ -138,7 +138,7 @@ def _job(
         g: Any = add.pod(inc.pod(_source(arrangement), label="f"), label="g")
         tell.process(g, label="tell")
     job.set_ephemeral_database(ephemeral)
-    job.nodes_by_label["f"].node_config = NodeConfig(is_result_ephemeral=True)  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "f" is a function node
+    job.nodes["f"].node_config = NodeConfig(is_result_ephemeral=True)  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "f" is a function node
     return job
 
 
@@ -267,7 +267,7 @@ def test_the_stored_instance_ids_are_those_of_the_rows_the_node_was_given(
     _run(job, orchestrator)
     given = {
         row_ids.instance_id(HASHER, tag, data).to_prefixed_digest()
-        for tag, data in job.nodes_by_label["f"].iter_data()
+        for tag, data in job.nodes["f"].iter_data()
     }
     stored = _table(database, "add", "pdb_v2")
     assert set(_values(stored, "__pipeline_instance_id")) == given
@@ -303,7 +303,7 @@ def test_the_side_effect_log_is_keyed_by_the_entry_ids_of_its_rows(
     _run(job, orchestrator)
     entries = {
         row_ids.entry_id(HASHER, tag, data).to_prefixed_digest()
-        for tag, data in job.nodes_by_label["g"].iter_data()
+        for tag, data in job.nodes["g"].iter_data()
     }
     assert len(entries) == 3
     log = _table(database, "tdb_v2")
@@ -325,14 +325,12 @@ def test_the_invocation_hash_of_a_side_effect_ends_in_the_entry_id(
     _run(job, orchestrator)
     entries = {
         row_ids.entry_id(HASHER, tag, data).to_string()
-        for tag, data in job.nodes_by_label["g"].iter_data()
+        for tag, data in job.nodes["g"].iter_data()
     }
     assert len(invocation_hashes) == 3
     parts = [value.split("::") for value in invocation_hashes]
     assert {len(p) for p in parts} == {2}
-    assert {p[0] for p in parts} == {
-        job.nodes_by_label["tell"].pipeline_hash().to_string()
-    }
+    assert {p[0] for p in parts} == {job.nodes["tell"].pipeline_hash().to_string()}
     assert {p[1] for p in parts} == entries
 
 
@@ -348,7 +346,7 @@ def test_the_invocation_hash_of_a_function_with_ctx_ends_in_the_entry_id(
     _run(job, orchestrator)
     entries = {
         row_ids.entry_id(HASHER, tag, data).to_string()
-        for tag, data in job.nodes_by_label["f"].iter_data()
+        for tag, data in job.nodes["f"].iter_data()
     }
     assert len(entries) == 3
     assert {value.split("::")[1] for value in invocation_hashes} == entries
@@ -447,7 +445,7 @@ def test_recording_one_instance_and_result_again_is_skipped() -> None:
     database = InMemoryArrowDatabase()
     job = _job(database, InMemoryArrowDatabase())
     _run(job, "sync")
-    node: Any = job.nodes_by_label["g"]
+    node: Any = job.nodes["g"]
     before = _table(database, "add", "pdb_v2").sort_by(KEY)
     result_ids = {
         instance: uuid.UUID(bytes=result_id)
@@ -456,7 +454,7 @@ def test_recording_one_instance_and_result_again_is_skipped() -> None:
             _values(before, "__data_id"),
         )
     }
-    for tag, data in job.nodes_by_label["f"].iter_data():
+    for tag, data in job.nodes["f"].iter_data():
         node.add_pipeline_record(
             tag,
             data,
@@ -478,7 +476,7 @@ def _operator_job(database: InMemoryArrowDatabase, arrangement: str) -> Pipeline
     with job:
         f: Any = inc.pod(_source(arrangement), label="f")
         SelectDataColumns(["v", "y"])(f, label="sel")
-    job.nodes_by_label["sel"].attach_databases(  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "sel" is an operator node
+    job.nodes["sel"].attach_databases(  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "sel" is an operator node
         pipeline_database=database.at("ops"), cache_mode=CacheMode.LOG
     )
     return job
@@ -503,7 +501,7 @@ def test_the_operator_cache_stores_the_entry_id_of_every_row(
         (tag.as_dict()["subject"], tag.as_dict()["session"]): row_ids.entry_id(
             HASHER, tag, data
         ).to_prefixed_digest()
-        for tag, data in job.nodes_by_label["sel"].iter_data()
+        for tag, data in job.nodes["sel"].iter_data()
     }
     assert len(set(by_subject_session.values())) == 3
     for row in stored.to_pylist():
@@ -538,7 +536,7 @@ def test_a_row_passed_again_keeps_its_first_insertion_time(orchestrator: str) ->
     first = _table(database, "odb_v3").sort_by(KEY)
     # The same job runs again over the same rows (cleared, or nothing would run).
     for label in ("f", "sel"):
-        job.nodes_by_label[label].clear_cache()  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; every job node has clear_cache
+        job.nodes[label].clear_cache()  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; every job node has clear_cache
     _run(job, orchestrator)
     assert _table(database, "odb_v3").sort_by(KEY).equals(first)
     assert calls["f"] == 3
@@ -552,7 +550,7 @@ def test_no_read_of_the_operator_node_shows_the_stored_only_columns(
     database = InMemoryArrowDatabase()
     job = _operator_job(database, "as_declared")
     _run(job, orchestrator)
-    node: Any = job.nodes_by_label["sel"]
+    node: Any = job.nodes["sel"]
     all_records = node.get_all_records(all_info=True)
     assert all_records is not None
     tables = {
@@ -568,7 +566,7 @@ def test_no_read_of_the_operator_node_shows_the_stored_only_columns(
 
     # A REPLAY node over the same cache serves the rows without them too.
     replay_job = _operator_job(database, "as_declared")
-    replayed: Any = replay_job.nodes_by_label["sel"]
+    replayed: Any = replay_job.nodes["sel"]
     replayed.attach_databases(
         pipeline_database=database.at("ops"), cache_mode=CacheMode.REPLAY
     )
@@ -684,7 +682,7 @@ def check_pipeline_record_timestamp_tie(
         )
     reader = make_job(database, result_db)
     run(reader, load_only=available_results == "lesser")
-    node = reader.nodes_by_label["compute"]
+    node = reader.nodes["compute"]
     ((_, selected),) = node.iter_data()
     assert selected.datagram_uuid.bytes == winner
     expected = dict(
@@ -726,7 +724,7 @@ def test_pipeline_record_timestamp_tie(
 
 def _placeholders(job: PipelineJob) -> list[tuple[Any, Any]]:
     """``f``'s entries for its input rows, as its cache facade returns them."""
-    node: Any = job.nodes_by_label["f"]
+    node: Any = job.nodes["f"]
     ids = [
         node.compute_instance_id(tag, data)
         for tag, data in node._input_stream.iter_data()
@@ -742,14 +740,12 @@ def test_a_placeholder_carries_a_real_outputs_tokens_with_the_sentinel(
     database = InMemoryArrowDatabase()
     first = _job(database, InMemoryArrowDatabase(), arrangement)
     _run(first, "sync")
-    real_tokens = [
-        data.source_info() for _, data in first.nodes_by_label["f"].iter_data()
-    ]
+    real_tokens = [data.source_info() for _, data in first.nodes["f"].iter_data()]
 
     later = _job(database, InMemoryArrowDatabase(), arrangement)
     placeholders = _placeholders(later)
     assert len(placeholders) == 3
-    uri = ":".join(later.nodes_by_label["f"].node_uri)  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "f" is a function node
+    uri = ":".join(later.nodes["f"].node_uri)  # pyright: ignore[reportAttributeAccessIssue]  # job.nodes is typed by the node protocol; "f" is a function node
     for _, data in placeholders:
         assert isinstance(data, EmptyData)
         assert data.source_info() == {
@@ -779,14 +775,14 @@ def test_a_node_given_a_placeholder_finds_its_result_by_the_input_hash(
     _run(first, "sync")
     expected = {
         (tag.as_dict()["subject"], tag.as_dict()["session"]): data.as_dict()["z"]
-        for tag, data in first.nodes_by_label["g"].iter_data()
+        for tag, data in first.nodes["g"].iter_data()
     }
     stored_before = _table(database, "add", "pdb_v2").sort_by(KEY)
     stored_instances = set(_values(stored_before, "__pipeline_instance_id"))
     calls.clear()
 
     later = _job(database, InMemoryArrowDatabase(), arrangement)
-    node: Any = later.nodes_by_label["g"]
+    node: Any = later.nodes["g"]
     for tag, placeholder in _placeholders(later):
         # What looks up what: the instance id of the placeholder is not a stored
         # one (its tokens hold the sentinel), so the lookup by instance id misses.
@@ -843,13 +839,13 @@ def test_placeholders_fed_through_the_async_route_find_their_results(
     _run(first, "sync")
     expected = {
         (tag.as_dict()["subject"], tag.as_dict()["session"]): data.as_dict()["z"]
-        for tag, data in first.nodes_by_label["g"].iter_data()
+        for tag, data in first.nodes["g"].iter_data()
     }
     stored_before = _table(database, "add", "pdb_v2").sort_by(KEY)
     calls.clear()
 
     later = _job(database, InMemoryArrowDatabase(), arrangement)
-    node: Any = later.nodes_by_label["g"]
+    node: Any = later.nodes["g"]
     placeholders = _placeholders(later)
     assert len(placeholders) == 3
     assert all(isinstance(data, EmptyData) for _, data in placeholders)
@@ -878,11 +874,11 @@ def test_a_placeholder_whose_result_is_not_stored_is_refused(path: str) -> None:
     calls.clear()
 
     later = _job(database, InMemoryArrowDatabase())
-    node: Any = later.nodes_by_label["g"]
+    node: Any = later.nodes["g"]
     # Placeholders that stand for results ``g`` never saw: ``f``'s own input hashes.
     unknown = [
         (tag, EmptyData(cached_content_hash=data.content_hash()))
-        for tag, data in later.nodes_by_label["f"]._input_stream.iter_data()
+        for tag, data in later.nodes["f"]._input_stream.iter_data()
     ]
     assert len(unknown) == 3
     if path == "sync":
@@ -922,8 +918,7 @@ def test_each_jobs_trace_finds_its_own_record_after_a_token_only_rerun(
     first = _job(database, InMemoryArrowDatabase(), arrangement)
     _run(first, orchestrator)
     before = {
-        tuple(sorted(root.tags)): root
-        for root in first.nodes_by_label["g"].trace({}, "z").roots
+        tuple(sorted(root.tags)): root for root in first.nodes["g"].trace({}, "z").roots
     }
     assert len(before) == 3
     second = _job(database, InMemoryArrowDatabase(), arrangement)
@@ -933,7 +928,7 @@ def test_each_jobs_trace_finds_its_own_record_after_a_token_only_rerun(
 
     records: dict[str, set[str]] = {}
     for name, job in (("first", first), ("second", second)):
-        trace = job.nodes_by_label["g"].trace({}, "z")
+        trace = job.nodes["g"].trace({}, "z")
         assert trace.matched == 3, name
         assert len(trace.roots) == 3, name
         records[name] = set()
@@ -953,15 +948,14 @@ def test_each_jobs_trace_finds_its_own_record_after_a_token_only_rerun(
     assert records["first"] | records["second"] == labelled
     # The first job's trace is what it was before the second job ran.
     again = {
-        tuple(sorted(root.tags)): root
-        for root in first.nodes_by_label["g"].trace({}, "z").roots
+        tuple(sorted(root.tags)): root for root in first.nodes["g"].trace({}, "z").roots
     }
     assert again == before
 
     # One row, selected by its tags, traces in both jobs too.
     selector = {"subject": "m1", "session": 2}
     for job in (first, second):
-        (root,) = job.nodes_by_label["g"].trace(selector, "z").roots
+        (root,) = job.nodes["g"].trace(selector, "z").roots
         assert root.value == 222
 
 

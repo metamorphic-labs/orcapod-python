@@ -1003,7 +1003,7 @@ forms: its identity may change in a later release.
 **Reading a job's results.** A `DerivedSource` reads the stored results of a node of a
 [`PipelineJob`](function-pods.md#pipelinejob-database-backed-cached-execution) that has run
 and presents them as a new source. You get one by calling `as_source()` on the node, for
-example `job.nodes_by_label["bmi"].as_source()`. This is useful for chaining pipeline stages: run a
+example `job.nodes["bmi"].as_source()`. This is useful for chaining pipeline stages: run a
 job, then use one of its outputs as the input of a new pipeline. The `as_source()` of a node
 downstream of a `Join` or `MergeJoin` of two sources cannot yet be bound as a source of a new
 `PipelineJob`: its schema is the node's, which declares a pair of system tags for each joined
@@ -1080,7 +1080,7 @@ before. Things to know:
 - The copy equals the tag when the source is read. After that it is ordinary data: a function
   may replace it and `map_data` may rename it, while the tag stays as it was.
 - It works on any source (`DerivedSource(source, tags_as_data=...)`) and on a job node
-  (`job.nodes_by_label["bmi"].as_source(tags_as_data=...)`).
+  (`job.nodes["bmi"].as_source(tags_as_data=...)`).
 - It is a **new source**, not a step in the origin's pipeline: `upstreams` is empty, and it
   has provenance columns of its own, like the result of handing the same rows to
   `ArrowTableSource`. Use it in place of the origin. It needs a `source_id`: there is no

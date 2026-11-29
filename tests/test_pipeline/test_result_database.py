@@ -122,14 +122,12 @@ def table_paths(database: ArrowDatabaseProtocol) -> list[str]:
 
 def rows(job: PipelineJob, label: str, column: str) -> list[Any]:
     """A node's values of ``column``, sorted (no order is promised)."""
-    return sorted(job.nodes_by_label[label].as_table().column(column).to_pylist())
+    return sorted(job.nodes[label].as_table().column(column).to_pylist())
 
 
 def stored_rows(job: PipelineJob, label: str, column: str) -> list[Any]:
     """The values of ``column`` in a node's stored view, sorted."""
-    return sorted(
-        job.nodes_by_label[label].as_source().as_table().column(column).to_pylist()
-    )
+    return sorted(job.nodes[label].as_source().as_table().column(column).to_pylist())
 
 
 class TestPaths:
@@ -335,7 +333,7 @@ class TestSaveAndLoad:
         assert "result_database=" in caplog.text
         # The function nodes get no database, never the job's own _result location.
         with pytest.raises(RuntimeError):
-            loaded.nodes_by_label["double"].as_source()
+            loaded.nodes["double"].as_source()
         _ = loaded.bind(result_database=results)
         assert stored_rows(loaded, "shift", "shifted") == [3.0]
 
@@ -594,7 +592,7 @@ class TestUnavailableSavedResultDatabase:
         assert "result_database=" in caplog.text
         assert loaded.result_database is None
         with pytest.raises(RuntimeError):
-            _ = loaded.nodes_by_label["out"].as_source()
+            _ = loaded.nodes["out"].as_source()
         given = PipelineJob.load(path, result_database=results)
         assert stored_rows(given, "out", "doubled") == [2.0, 4.0]
 
@@ -611,7 +609,7 @@ class TestUnavailableSavedResultDatabase:
         assert json.loads(again.read_text())["bindings"]["result_database"] == before
         reloaded = PipelineJob.load(again)
         with pytest.raises(RuntimeError):
-            _ = reloaded.nodes_by_label["out"].as_source()
+            _ = reloaded.nodes["out"].as_source()
 
     @pytest.mark.parametrize("candidate", ["original", "connector", "fresh_in_memory"])
     def test_binding_a_replacement_is_checked_as_the_candidate(
@@ -637,7 +635,7 @@ class TestUnavailableSavedResultDatabase:
         loaded = PipelineJob.load(path)
         loaded.bind(result_database=replacement)
         assert loaded.result_database is replacement
-        records = loaded.nodes_by_label["out"].get_all_records()
+        records = loaded.nodes["out"].get_all_records()
         values = [] if records is None else records.column("doubled").to_pylist()
         expected = [2.0, 4.0] if candidate == "original" else []
         assert sorted(values) == expected
@@ -878,7 +876,7 @@ class TestStoredViewsReadTheStoreNow:
         written = write([2.0, 3.0])
         written.save(tmp_path / "job.json")
         loaded = PipelineJob.load(tmp_path / "job.json", result_database=warm)
-        node = loaded.nodes_by_label["out"]
+        node = loaded.nodes["out"]
 
         def views() -> tuple[list[Any], list[Any]]:
             records = node.get_all_records()

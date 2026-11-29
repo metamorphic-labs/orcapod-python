@@ -304,7 +304,7 @@ def test_matching_input_adds_no_select_node_to_a_job() -> None:
     job = PipelineJob(name="narrow", database=InMemoryArrowDatabase())
     with job:
         add.pod(SelectDataColumns(columns=["x", "y"])(_wide()), label="add")
-    by_hand = sorted(type(node).__name__ for node in job.nodes_by_label.values())
+    by_hand = sorted(type(node).__name__ for node in job.nodes.values())
 
     job = PipelineJob(name="narrow", database=InMemoryArrowDatabase())
     with job:
@@ -316,7 +316,7 @@ def test_matching_input_adds_no_select_node_to_a_job() -> None:
         )
         add.pod(narrow, label="add")
 
-    assert sorted(type(node).__name__ for node in job.nodes_by_label.values()) == [
+    assert sorted(type(node).__name__ for node in job.nodes.values()) == [
         "FunctionJobNode",
         "SourceJobNode",
     ]
@@ -375,7 +375,7 @@ def test_missing_required_column_adds_no_step_to_a_job() -> None:
         with pytest.raises(ValueError, match="'y'"):
             add.pod(_xs(extra=1))
 
-    assert dict(job.nodes_by_label) == {}
+    assert dict(job.nodes) == {}
 
 
 def test_input_with_no_parameter_column_is_rejected() -> None:
@@ -664,19 +664,15 @@ def test_job_equals_the_job_with_a_hand_written_select(tmp_path: Path) -> None:
 
     assert len(calls) == 2  # every row came from the tables the automatic job wrote
     assert sorted(db.list_table_paths()) == automatic_paths
-    assert {
-        label: type(node).__name__ for label, node in automatic.nodes_by_label.items()
-    } == {
+    assert {label: type(node).__name__ for label, node in automatic.nodes.items()} == {
         "wide": "SourceJobNode",
         "SelectDataColumns": "OperatorJobNode",
         "add": "FunctionJobNode",
     }
-    for label, node in by_hand.nodes_by_label.items():
-        assert automatic.nodes_by_label[label].pipeline_hash() == node.pipeline_hash()
-        assert automatic.nodes_by_label[label].content_hash() == node.content_hash()
-    assert _rows(automatic.nodes_by_label["add"]) == _rows(
-        by_hand.nodes_by_label["add"]
-    )
+    for label, node in by_hand.nodes.items():
+        assert automatic.nodes[label].pipeline_hash() == node.pipeline_hash()
+        assert automatic.nodes[label].content_hash() == node.content_hash()
+    assert _rows(automatic.nodes["add"]) == _rows(by_hand.nodes["add"])
     assert _saved_pipeline(automatic, tmp_path / "automatic.json") == (
         _saved_pipeline(by_hand, tmp_path / "by_hand.json")
     )
@@ -700,22 +696,18 @@ def test_job_with_two_inputs_equals_hand_written_join_and_select() -> None:
     by_hand.run()
 
     assert len(calls) == 2
-    assert sorted(automatic.nodes_by_label) == sorted(by_hand.nodes_by_label)
-    assert sorted(
-        type(node).__name__ for node in automatic.nodes_by_label.values()
-    ) == [
+    assert sorted(automatic.nodes) == sorted(by_hand.nodes)
+    assert sorted(type(node).__name__ for node in automatic.nodes.values()) == [
         "FunctionJobNode",
         "OperatorJobNode",
         "OperatorJobNode",
         "SourceJobNode",
         "SourceJobNode",
     ]
-    for label, node in by_hand.nodes_by_label.items():
-        assert automatic.nodes_by_label[label].pipeline_hash() == node.pipeline_hash()
-        assert automatic.nodes_by_label[label].content_hash() == node.content_hash()
-    assert _rows(automatic.nodes_by_label["add"]) == _rows(
-        by_hand.nodes_by_label["add"]
-    )
+    for label, node in by_hand.nodes.items():
+        assert automatic.nodes[label].pipeline_hash() == node.pipeline_hash()
+        assert automatic.nodes[label].content_hash() == node.content_hash()
+    assert _rows(automatic.nodes["add"]) == _rows(by_hand.nodes["add"])
 
 
 def test_change_in_an_unused_column_is_a_cache_hit() -> None:
@@ -736,11 +728,8 @@ def test_change_in_an_unused_column_is_a_cache_hit() -> None:
     second.run()
 
     assert len(calls) == 2
-    assert (
-        first.nodes_by_label["add"].pipeline_hash()
-        == second.nodes_by_label["add"].pipeline_hash()
-    )
-    assert [row["total"] for row in _rows(second.nodes_by_label["add"])] == [5, 9]
+    assert first.nodes["add"].pipeline_hash() == second.nodes["add"].pipeline_hash()
+    assert [row["total"] for row in _rows(second.nodes["add"])] == [5, 9]
 
 
 def test_sync_and_async_runs_give_the_same_rows() -> None:
@@ -751,7 +740,7 @@ def test_sync_and_async_runs_give_the_same_rows() -> None:
         with job:
             add.pod(_xs(a=1), _ys(b=2), label="add")
         job.run(orchestrator=orchestrator)
-        tables.append(job.nodes_by_label["add"].as_table(all_info=True).sort_by("k"))
+        tables.append(job.nodes["add"].as_table(all_info=True).sort_by("k"))
 
     assert tables[0].schema == tables[1].schema
     # A source-info token names the result record, which each run makes anew.
@@ -802,8 +791,8 @@ def test_job_equals_the_job_built_with_convenience_methods() -> None:
     by_method.run()
 
     assert len(calls) == 2
-    assert sorted(automatic.nodes_by_label) == sorted(by_method.nodes_by_label)
-    for label, node in by_method.nodes_by_label.items():
-        assert type(automatic.nodes_by_label[label]) is type(node)
-        assert automatic.nodes_by_label[label].pipeline_hash() == node.pipeline_hash()
-        assert automatic.nodes_by_label[label].content_hash() == node.content_hash()
+    assert sorted(automatic.nodes) == sorted(by_method.nodes)
+    for label, node in by_method.nodes.items():
+        assert type(automatic.nodes[label]) is type(node)
+        assert automatic.nodes[label].pipeline_hash() == node.pipeline_hash()
+        assert automatic.nodes[label].content_hash() == node.content_hash()

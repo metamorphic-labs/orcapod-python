@@ -1255,7 +1255,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 released as soon as the node completes, reducing peak memory.
                 This setting does not affect database persistence or post-run
                 result access: DB records are written regardless, and
-                ``job.nodes_by_label["label"]`` returns the same rows from
+                ``job.nodes["label"]`` returns the same rows from
                 ``as_table()`` and ``iter_data()`` in either case, on either
                 orchestrator. An operator node with the default
                 ``cache_mode=OFF`` (the only mode a job sets) keeps its output
@@ -2158,7 +2158,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         A loaded job is for reading the results its saved run stored; it cannot be
         run again, because function pods are not saved with the job. Its nodes have
         not run in this process, so they are empty (ITL-1095): read a node's stored
-        results through its stored view, ``job.nodes_by_label[label].as_source()``, or with
+        results through its stored view, ``job.nodes[label].as_source()``, or with
         ``get_all_records()``. Operators store outputs only when caching is enabled;
         the stored view of a loaded operator whose run's rows cannot be named raises
         ``RuntimeError``.
@@ -2480,7 +2480,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # and update them in-place.  FunctionJobNode and OperatorJobNode stubs must
         # also be present so that:
         #   • _distribute_databases() wires their databases correctly
-        #   • job.nodes_by_label["label"].get_all_records() works after loading a completed job
+        #   • job.nodes["label"].get_all_records() works after loading a completed job
         #   • run() includes them in the execution DAG
         from orcapod.core.nodes.function_node import FunctionNode as _FunctionNode
         from orcapod.core.nodes.operator_node import OperatorNode as _OperatorNode
@@ -2591,7 +2591,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 )
 
         # Update _nodes to point to job nodes (FunctionJobNode/OperatorJobNode stubs)
-        # rather than blueprint nodes, so that job.nodes_by_label["label"].get_all_records()
+        # rather than blueprint nodes, so that job.nodes["label"].get_all_records()
         # works on a loaded job.
         job._nodes = {
             label: job._persistent_node_map.get(graph_key(bp_node), bp_node)

@@ -189,7 +189,7 @@ def test_the_job_node_table_agrees_for_every_config(kwargs: dict[str, Any]) -> N
     with job:
         SideEffectPod(deliver)(_source(), label="node")
     job.run()
-    table = job.nodes_by_label["node"].as_table(**kwargs)
+    table = job.nodes["node"].as_table(**kwargs)
     expected = _source().as_table(**kwargs)
     assert sorted(table.column_names) == sorted(expected.column_names)
 

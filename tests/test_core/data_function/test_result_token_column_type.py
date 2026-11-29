@@ -238,7 +238,7 @@ def test_an_ordinary_pod_in_a_job_stores_and_reads_back(
     with job:
         _ = summarize_pod.pod(source, label="summarized")
     _ = job.run(orchestrator=orchestrator())
-    node = job.nodes_by_label["summarized"]
+    node = job.nodes["summarized"]
     table = node.as_table(columns={"source": True})
     assert sorted(table.column("total").to_pylist()) == [3, 7, 11]
     for key in ("total", "label"):
@@ -259,9 +259,7 @@ def test_an_ordinary_pod_in_a_job_stores_and_reads_back(
     with again:
         _ = summarize_pod.pod(source, label="summarized")
     _ = again.run(orchestrator=orchestrator())
-    assert sorted(
-        again.nodes_by_label["summarized"].as_table().column("label").to_pylist()
-    ) == [
+    assert sorted(again.nodes["summarized"].as_table().column("label").to_pylist()) == [
         "1+2",
         "3+4",
         "5+6",

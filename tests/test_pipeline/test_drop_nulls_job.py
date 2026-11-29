@@ -78,7 +78,7 @@ def _run(store: DeltaTableDatabase, timestamps: list[int | None]) -> PipelineJob
 
 def _seconds(job: PipelineJob) -> dict[str, float]:
     """Return the pod's output as ``{session: seconds}``."""
-    table = job.nodes_by_label["seconds"].as_table()
+    table = job.nodes["seconds"].as_table()
     return dict(
         zip(table.column("session").to_pylist(), table.column("seconds").to_pylist())
     )
@@ -89,7 +89,7 @@ def test_job_drops_null_rows_and_runs_the_pod(store: DeltaTableDatabase) -> None
     job = _run(store, [1000, None, 3000])
     assert sorted(_CALLS) == [1000, 3000]
     assert _seconds(job) == {"s0": 1.0, "s2": 3.0}
-    present = job.nodes_by_label["present"]
+    present = job.nodes["present"]
     assert present.output_schema()[1] == {"recording_start_timestamp": int}
     field = present.as_table().schema.field("recording_start_timestamp")
     assert field.nullable is False
@@ -144,7 +144,7 @@ def test_job_save_and_load_round_trips_the_operator(
     assert saved[0]["config"] == {"columns": ["recording_start_timestamp"]}
 
     loaded = PipelineJob.load(str(path), database=store)
-    present = loaded.nodes_by_label["present"]
+    present = loaded.nodes["present"]
     assert present.output_schema() == (
         {"session": str},
         {"recording_start_timestamp": int},

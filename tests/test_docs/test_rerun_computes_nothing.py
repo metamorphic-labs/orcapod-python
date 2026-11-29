@@ -68,8 +68,8 @@ _SCRIPT = textwrap.dedent(
         runs.append(
             {
                 "calls": dict(calls),
-                "groups": [d.as_dict() for _, d in job.nodes_by_label["GroupBy"].iter_data()],
-                "rate_columns": job.nodes_by_label["rate"].as_table().column_names,
+                "groups": [d.as_dict() for _, d in job.nodes["GroupBy"].iter_data()],
+                "rate_columns": job.nodes["rate"].as_table().column_names,
             }
         )
     print(json.dumps(runs))

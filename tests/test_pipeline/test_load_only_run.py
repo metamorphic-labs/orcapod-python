@@ -76,7 +76,7 @@ def _build(
         grouped = rows.group_by("g", label="grouped")
         total.pod(grouped, label="summed")
     if cache_mode is not None:
-        job.nodes_by_label["grouped"].attach_databases(
+        job.nodes["grouped"].attach_databases(
             pipeline_database=db.at("j"), cache_mode=cache_mode
         )
     return job
@@ -98,8 +98,7 @@ def _run(job: PipelineJob, orchestrator: str, **kwargs: Any) -> Any:
 
 def _totals(job: PipelineJob) -> list[tuple[int, int]]:
     return sorted(
-        (r["g"], r["total"])
-        for r in job.nodes_by_label["summed"].as_table().to_pylist()
+        (r["g"], r["total"]) for r in job.nodes["summed"].as_table().to_pylist()
     )
 
 
@@ -119,13 +118,13 @@ def test_a_load_only_run_over_a_full_store_equals_a_run_and_computes_nothing(
 
     assert CALLS == []
     assert _snapshot(db) == before
-    assert job.nodes_by_label["rowwise"].as_table().num_rows == 6
+    assert job.nodes["rowwise"].as_table().num_rows == 6
     assert _totals(job) == _totals(expected)
     assert summary.load_only
-    rowwise = summary.nodes_by_label["rowwise"]
+    rowwise = summary.nodes["rowwise"]
     assert (rowwise.computed, rowwise.reused, rowwise.not_stored) == (0, 6, 0)
     assert rowwise.inputs_incomplete == ()
-    assert summary.nodes_by_label["summed"].inputs_incomplete == ()
+    assert summary.nodes["summed"].inputs_incomplete == ()
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
@@ -143,19 +142,17 @@ def test_inputs_without_a_stored_result_are_skipped_and_counted(
 
     assert CALLS == []
     assert _snapshot(db) == before
-    assert sorted(
-        r["k"] for r in job.nodes_by_label["rowwise"].as_table().to_pylist()
-    ) == [
+    assert sorted(r["k"] for r in job.nodes["rowwise"].as_table().to_pylist()) == [
         0,
         1,
         2,
     ]
-    rowwise = summary.nodes_by_label["rowwise"]
+    rowwise = summary.nodes["rowwise"]
     assert (rowwise.computed, rowwise.reused, rowwise.not_stored) == (0, 3, 3)
     # The groups below hold only the loaded rows: those of the earlier 3-row run, whose
     # totals are stored. The summary says their inputs are incomplete.
     assert _totals(job) == [(0, 22), (1, 11)]
-    summed = summary.nodes_by_label["summed"]
+    summed = summary.nodes["summed"]
     assert (summed.reused, summed.not_stored) == (2, 0)
     assert summed.inputs_incomplete == ("rowwise",)
     text = repr(summary)
@@ -173,9 +170,9 @@ def test_a_load_only_run_over_an_empty_store_fills_nothing_and_writes_nothing(
     assert CALLS == []
     assert _snapshot(db) == {}
     for label in ("rowwise", "grouped", "summed"):
-        assert job.nodes_by_label[label].as_table().num_rows == 0, label
-    assert summary.nodes_by_label["rowwise"].not_stored == 6
-    assert summary.nodes_by_label["summed"].reused == 0
+        assert job.nodes[label].as_table().num_rows == 0, label
+    assert summary.nodes["rowwise"].not_stored == 6
+    assert summary.nodes["summed"].reused == 0
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
@@ -208,7 +205,7 @@ def test_a_log_operator_writes_nothing_in_a_load_only_run(orchestrator: str) -> 
     _run(job, orchestrator, load_only=True)
 
     assert _snapshot(db) == before
-    assert job.nodes_by_label["grouped"].as_table().num_rows == 2
+    assert job.nodes["grouped"].as_table().num_rows == 2
 
 
 def test_run_async_takes_load_only() -> None:
@@ -219,7 +216,7 @@ def test_run_async_takes_load_only() -> None:
     summary = asyncio.run(job.run_async(load_only=True))
     assert CALLS == []
     assert summary.load_only
-    assert job.nodes_by_label["rowwise"].as_table().num_rows == 6
+    assert job.nodes["rowwise"].as_table().num_rows == 6
 
 
 def test_load_only_is_keyword_only() -> None:
@@ -231,5 +228,5 @@ def test_load_only_is_keyword_only() -> None:
 def test_a_full_run_summary_is_not_load_only() -> None:
     summary = _build(ROWS, InMemoryArrowDatabase()).run()
     assert not summary.load_only
-    assert summary.nodes_by_label["rowwise"].not_stored == 0
-    assert summary.nodes_by_label["rowwise"].inputs_incomplete == ()
+    assert summary.nodes["rowwise"].not_stored == 0
+    assert summary.nodes["rowwise"].inputs_incomplete == ()

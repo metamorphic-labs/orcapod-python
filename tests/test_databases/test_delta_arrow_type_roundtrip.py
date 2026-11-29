@@ -245,7 +245,7 @@ def test_a_rerun_on_the_same_store_writes_no_pipeline_rows(
     fresh = _chained_job(tmp_path, table)
     fresh.run()
     for label in ("double", "increment"):
-        node = fresh.nodes_by_label[label]
+        node = fresh.nodes[label]
         assert node.as_table().num_rows == 3
         assert node.as_table().schema.field("k").type == TAGS[name].type
         records = node.get_all_records(all_info=True)
@@ -262,7 +262,7 @@ def test_a_fresh_job_reads_the_tag_type(name: str, tmp_path: pathlib.Path) -> No
 
     fresh_job = _chained_job(tmp_path, table)
     fresh_job.run()
-    fresh = fresh_job.nodes_by_label["double"]
+    fresh = fresh_job.nodes["double"]
 
     assert fresh.as_table().schema.field("k").type == TAGS[name].type
     tag, _ = next(iter(fresh.iter_data()))
@@ -282,7 +282,7 @@ from orcapod.databases import DeltaTableDatabase
 root = pathlib.Path(sys.argv[1])
 job = PipelineJob.load(root / "job.json", database=DeltaTableDatabase(root / "store"))
 print(json.dumps({
-    label: str(job.nodes_by_label[label].as_source().as_table().schema.field("k").type)
+    label: str(job.nodes[label].as_source().as_table().schema.field("k").type)
     for label in ("double", "increment")
 }))
 """
@@ -336,7 +336,7 @@ def test_an_operator_replay_reads_the_tag_type(
             )
             SelectDataColumns(["x"])(src, label="sel")
         # OperatorNode.attach_databases is the public way to turn on LOG / REPLAY mode.
-        job.nodes_by_label["sel"].attach_databases(
+        job.nodes["sel"].attach_databases(
             pipeline_database=store.at("o"), cache_mode=mode
         )
         return job
@@ -345,7 +345,7 @@ def test_an_operator_replay_reads_the_tag_type(
 
     replay_job = build(CacheMode.REPLAY)
     replay_job.run()  # a node shows rows only after a run (ITL-1095)
-    replayed = replay_job.nodes_by_label["sel"].as_table()
+    replayed = replay_job.nodes["sel"].as_table()
 
     assert replayed.schema.field("k").type == TAGS[name].type
 

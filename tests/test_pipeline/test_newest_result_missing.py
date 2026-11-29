@@ -143,7 +143,7 @@ def _rows(job: PipelineJob) -> list[tuple[Any, ...]]:
             data.as_dict()["result"],
             data.as_dict()["other"],
         )
-        for tag, data in job.nodes_by_label["compute"].iter_data()
+        for tag, data in job.nodes["compute"].iter_data()
     )
 
 
@@ -178,7 +178,7 @@ def test_stored_result_is_served_and_nothing_claims_a_recompute(
     assert _rows(reader) == SERVED
     assert fixture.calls == []
     assert fixture.record_count() == 4
-    node = summary.nodes_by_label["compute"]
+    node = summary.nodes["compute"]
     assert (node.computed, node.reused, node.not_stored) == (0, 2, 0)
     assert not any("recomputed" in r.getMessage() for r in caplog.records)
     # Serving a stored result is ordinary: no warning.
@@ -207,7 +207,7 @@ def test_ephemeral_full_run_serves_the_stored_result(
     assert _rows(reader) == SERVED
     assert fixture.calls == []
     assert fixture.record_count() == 4
-    node = summary.nodes_by_label["compute"]
+    node = summary.nodes["compute"]
     assert (node.computed, node.reused, node.not_stored) == (0, 2, 0)
     assert not any("recomputed" in r.getMessage() for r in caplog.records)
     assert [r for r in _node_log(caplog) if r.levelno >= logging.WARNING] == []
@@ -260,7 +260,7 @@ def test_ephemeral_result_is_served_silently_when_persistent_result_is_gone(
     assert _rows(reader) == expected
     assert fixture.calls == []
     assert fixture.record_count() == 4
-    node = summary.nodes_by_label["compute"]
+    node = summary.nodes["compute"]
     assert (node.computed, node.reused, node.not_stored) == (0, 2, 0)
     assert [r for r in _node_log(caplog) if r.levelno >= logging.WARNING] == []
 
@@ -288,7 +288,7 @@ def test_ephemeral_load_only_run_skips_and_counts(
     assert _rows(reader) == []
     assert fixture.calls == []
     assert fixture.record_count() == 4
-    node = summary.nodes_by_label["compute"]
+    node = summary.nodes["compute"]
     assert (node.computed, node.reused, node.not_stored) == (0, 0, 2)
     assert not any("recomputed" in r.getMessage() for r in caplog.records)
 
@@ -315,7 +315,7 @@ def test_no_stored_result_at_all_is_reported_without_a_recompute_claim(
         summary = fixture.run(reader, load_only=load_only)
 
     assert summary.ok
-    node = summary.nodes_by_label["compute"]
+    node = summary.nodes["compute"]
     if load_only:
         assert _rows(reader) == []
         assert fixture.calls == []

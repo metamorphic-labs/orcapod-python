@@ -90,11 +90,11 @@ class TestSavedJob:
         with job:
             _recordings().filter(_EVERY_KIND, label="kept")
         # The job's own database object: job.run() flushes it, so the rows reach disk.
-        job.nodes_by_label["kept"].attach_databases(
+        job.nodes["kept"].attach_databases(
             pipeline_database=database.at("filtered"), cache_mode=CacheMode.LOG
         )
         job.run()
-        expected = _kept(job.nodes_by_label["kept"])
+        expected = _kept(job.nodes["kept"])
         assert expected == [("s1", 3)]
 
         path = tmp_path / "job.json"
@@ -102,7 +102,7 @@ class TestSavedJob:
         assert '":condition"' in path.read_text()
         loaded = PipelineJob.load(path, database=DeltaTableDatabase(store))
 
-        kept, reloaded = job.nodes_by_label["kept"], loaded.nodes_by_label["kept"]
+        kept, reloaded = job.nodes["kept"], loaded.nodes["kept"]
         assert reloaded.pipeline_hash() == kept.pipeline_hash()
         assert reloaded.content_hash() == kept.content_hash()
         operator = reloaded.producer

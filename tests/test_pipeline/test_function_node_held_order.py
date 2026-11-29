@@ -132,7 +132,7 @@ def _run_scenario(
         job.bind(sources={"input": _source(ROWS, tag_order, data_order)})
     job.run(orchestrator=orchestrator(), load_only=load_only)
     if scenario == "clear_cache":
-        job.nodes_by_label["f"].clear_cache()
+        job.nodes["f"].clear_cache()
         job.run(orchestrator=orchestrator())
     return job
 
@@ -173,7 +173,7 @@ def test_sync_held_rows_follow_what_the_run_passed_downstream(
     outputs (y and w, of distinct values) stay together in every read and fold."""
     job = _run_scenario(tmp_path, "sync", stored, scenario, tag_order, data_order)
     load_only = scenario == "load_only"
-    node = job.nodes_by_label["f"]
+    node = job.nodes["f"]
 
     passed = [t.as_dict()["k"] for t, _ in node.iter_data()]
     # Input order, of the inputs the run passed on (load-only: the stored ones).
@@ -188,10 +188,10 @@ def test_sync_held_rows_follow_what_the_run_passed_downstream(
     ]
 
     # A downstream node run on its own, from the held rows, gives what the job gave.
-    batch, leaf = job.nodes_by_label["Batch"], job.nodes_by_label["batch_total"]
+    batch, leaf = job.nodes["Batch"], job.nodes["batch_total"]
     job_batches = batch.as_table(columns={"system_tags": True})
     job_totals = leaf.as_table().to_pylist()
-    job_groups = job.nodes_by_label["GroupBy"].as_table().to_pylist()
+    job_groups = job.nodes["GroupBy"].as_table().to_pylist()
     job_entries, _ = leaf._stored_provenance(results=False)
     held_batches = Batch(batch_size=2)(node).as_table(columns={"system_tags": True})
     assert _batch_rows(held_batches) == _batch_rows(job_batches)
@@ -240,19 +240,19 @@ def test_async_held_rows_are_the_sync_rows_as_a_set(
         for i in range(2)
     ]
     columns = {"source": True, "system_tags": True, "sort_by_tags": False}
-    expected = _row_set(sync.nodes_by_label["f"].as_table(columns=columns))
-    expected_groups = _row_set(sync.nodes_by_label["GroupBy"].as_table())
+    expected = _row_set(sync.nodes["f"].as_table(columns=columns))
+    expected_groups = _row_set(sync.nodes["GroupBy"].as_table())
     by_k = {r["k"]: r for r in ROWS}
     for job in runs:
-        node = job.nodes_by_label["f"]
+        node = job.nodes["f"]
         assert _row_set(node.as_table(columns=columns)) == expected
         ks = sorted(t.as_dict()["k"] for t, _ in node.iter_data())
         assert sorted(_ks(node.head(len(ks) or 1).table.to_pylist())) == ks
         assert sorted(node.as_polars_df()["k"].to_list()) == ks
         assert sorted(node.as_pandas_df()["k"].to_list()) == ks
-        assert _row_set(job.nodes_by_label["GroupBy"].as_table()) == expected_groups
+        assert _row_set(job.nodes["GroupBy"].as_table()) == expected_groups
         batches = _batch_rows(
-            job.nodes_by_label["Batch"].as_table(columns={"system_tags": True})
+            job.nodes["Batch"].as_table(columns={"system_tags": True})
         )
         assert sorted(k for members, *_ in batches for k in members) == ks
         assert all(1 <= len(members) <= 2 for members, *_ in batches)
@@ -262,7 +262,7 @@ def test_async_held_rows_are_the_sync_rows_as_a_set(
         if scenario == "load_only":
             # A load-only run serves only the totals stored for its own batches.
             continue
-        totals = job.nodes_by_label["batch_total"].as_table().to_pylist()
+        totals = job.nodes["batch_total"].as_table().to_pylist()
         assert sum(t["total_y"] for t in totals) == sum(by_k[k]["x"] * 10 for k in ks)
         assert sum(t["total_w"] for t in totals) == sum(-by_k[k]["z"] for k in ks)
 
@@ -290,10 +290,10 @@ def test_tied_group_members_follow_the_held_order(mode: str) -> None:
     job = _job(store, [new], tags)
     job.bind(sources={"input": versions})
     job.run(orchestrator=orchestrator())
-    node = job.nodes_by_label["f"]
+    node = job.nodes["f"]
     held = [(d.as_dict()["y"], d.as_dict()["w"]) for _, d in node.iter_data()]
     versions_rows = [(10, -old["z"]), (90, -5)]  # the cache's order: old first
-    groups = job.nodes_by_label["GroupBy"].as_table().to_pylist()
+    groups = job.nodes["GroupBy"].as_table().to_pylist()
     members = [list(zip(g["y"], g["w"], strict=True)) for g in groups]
     if mode == "sync":
         assert held == versions_rows
@@ -317,7 +317,7 @@ def test_async_held_order_is_the_order_the_output_took_the_rows() -> None:
     database = InMemoryArrowDatabase()
     _job(database, [ROWS[0]], ["k", "g"]).run(orchestrator=SyncPipelineOrchestrator())
     job = _job(database, ROWS[:2], ["k", "g"])
-    node = job.nodes_by_label["f"]
+    node = job.nodes["f"]
 
     class ParkStored:
         """An output that holds k=0's send until k=1's send has completed."""

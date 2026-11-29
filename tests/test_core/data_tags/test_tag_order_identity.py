@@ -273,7 +273,7 @@ def _job_record(
     with job:
         scaled.pod(_source(order, roles), label="scaled")
     job.run(orchestrator=orchestrator())
-    node = job.nodes_by_label["scaled"]
+    node = job.nodes["scaled"]
     paths = sorted(db.list_sources())
     record: dict[str, Any] = {
         "content_hash": node.content_hash().to_string(),
@@ -338,8 +338,8 @@ def test_a_saved_job_states_the_data_tags_as_a_set_and_loads_with_its_hashes(
         ]
         assert descriptor["fall_through_tags"] == list(_data_tags(roles))
         loaded = PipelineJob.load(path)
-        node = loaded.nodes_by_label["scaled"]
-        assert node.content_hash() == job.nodes_by_label["scaled"].content_hash()
-        assert node.pipeline_hash() == job.nodes_by_label["scaled"].pipeline_hash()
+        node = loaded.nodes["scaled"]
+        assert node.content_hash() == job.nodes["scaled"].content_hash()
+        assert node.pipeline_hash() == job.nodes["scaled"].pipeline_hash()
         loaded_hashes.add((node.content_hash(), node.pipeline_hash()))
     assert len(loaded_hashes) == 1

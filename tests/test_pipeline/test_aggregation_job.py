@@ -112,7 +112,7 @@ class TestGroupByInJob:
         job = _run(
             store, session_source_factory(), GroupBy(by=["subject", "date"]), "gb"
         )
-        counter = job.nodes_by_label["counter"]
+        counter = job.nodes["counter"]
         assert counter.keys() == (("subject", "date"), ("n",))
         records = counter.get_all_records()
         assert records is not None
@@ -145,7 +145,7 @@ class TestGroupByMemoization:
         )
         assert _CALLS["path"] == [], "second identical run must not recompute"
         # A cache hit must still surface the results, not an empty stream.
-        table = result.nodes_by_label["counter"].as_table()
+        table = result.nodes["counter"].as_table()
         assert table.num_rows == 2
         assert sorted(table.column("n").to_pylist()) == [2, 2]
 
@@ -189,7 +189,7 @@ class TestGroupByMemoization:
         )
         # Both groups must still be present in the output — the recomputed one
         # and the one served from cache.
-        table = result.nodes_by_label["counter"].as_table()
+        table = result.nodes["counter"].as_table()
         assert table.num_rows == 2
         assert sorted(table.column("n").to_pylist()) == [2, 2]
 
@@ -310,18 +310,18 @@ class TestStoreWrittenByV020:
             store, session_source_factory(), _LegacyGroupBy(by=["subject", "date"])
         )
         assert len(_CALLS["path"]) == 2
-        old_counter = before.nodes_by_label["counter"]
+        old_counter = before.nodes["counter"]
         assert old_counter.keys()[0] == ("subject", "date")
 
         _CALLS["path"].clear()
         after = self._run(
             store, session_source_factory(), GroupBy(by=["subject", "date"])
         )
-        counter = after.nodes_by_label["counter"]
+        counter = after.nodes["counter"]
 
         assert counter.pipeline_hash() == old_counter.pipeline_hash()
         assert _CALLS["path"] == [], "stored results must be reused, not recomputed"
-        assert after.nodes_by_label["agg"].keys() == (("subject", "date"), ("path",))
+        assert after.nodes["agg"].keys() == (("subject", "date"), ("path",))
         # The stored shape of v0.2.0 is the shape of today (ITL-1070).
         assert counter.keys() == old_counter.keys() == (("subject", "date"), ("n",))
         rows = sorted(counter.as_table().to_pylist(), key=lambda r: r["date"])

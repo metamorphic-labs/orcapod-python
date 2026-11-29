@@ -232,7 +232,7 @@ def test_system_tag_names_are_the_inputs_on_every_path(tmp_path: Path) -> None:
                 label="rejoined",
             )
         _ = job.run(orchestrator=orchestrator())
-        node = job.nodes_by_label["rejoined"]
+        node = job.nodes["rejoined"]
         assert _system_tags(node) == expected, name
         assert _user_rows(node) == _user_rows(stream), name
 
@@ -351,11 +351,11 @@ def test_a_saved_job_with_a_rejoin_node_loads_and_reads_its_results(
             label="rejoined",
         )
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    original = job.nodes_by_label["rejoined"]
+    original = job.nodes["rejoined"]
     rows = _user_rows(original)
     job.save(tmp_path / "job.json")
     loaded = PipelineJob.load(str(tmp_path / "job.json"))
-    node = loaded.nodes_by_label["rejoined"]
+    node = loaded.nodes["rejoined"]
     assert type(node.producer).__name__ == "Rejoin"
     assert node.load_status.name == "FULL"
     assert node.content_hash() == original.content_hash()

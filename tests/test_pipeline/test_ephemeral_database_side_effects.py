@@ -68,6 +68,6 @@ def test_function_nodes_receive_the_ephemeral_database(job: PipelineJob) -> None
     """The function node holds the database set on the job, and none after ``None``."""
     database = InMemoryArrowDatabase()
     job.set_ephemeral_database(database)
-    assert job.nodes_by_label["down"].ephemeral_result_database is database  # pyright: ignore[reportAttributeAccessIssue]
+    assert job.nodes["down"].ephemeral_result_database is database  # pyright: ignore[reportAttributeAccessIssue]
     job.set_ephemeral_database(None)
-    assert job.nodes_by_label["down"].ephemeral_result_database is None  # pyright: ignore[reportAttributeAccessIssue]
+    assert job.nodes["down"].ephemeral_result_database is None  # pyright: ignore[reportAttributeAccessIssue]

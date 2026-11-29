@@ -137,7 +137,7 @@ def _read_back(job: PipelineJob) -> dict[str, list[str]]:
             )
             for tag, data in node.iter_data()
         )
-        for label, node in job.nodes_by_label.items()
+        for label, node in job.nodes.items()
     }
 
 

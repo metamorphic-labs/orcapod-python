@@ -96,7 +96,7 @@ def _run(
             left = pod.pod(left, label="inc")
         _ = Join()(left, sources["src_b"], label="joined")
     # OperatorNode.attach_databases is the public way to turn on LOG / REPLAY mode.
-    job.nodes_by_label["joined"].attach_databases(
+    job.nodes["joined"].attach_databases(
         pipeline_database=store.at(JOB_NAME), cache_mode=CacheMode.LOG
     )
     _ = job.run()
@@ -121,7 +121,7 @@ def _save(
 def _load_replaying(saved: pathlib.Path, store: ArrowDatabaseProtocol) -> PipelineJob:
     """Load the job and attach its operator node in ``REPLAY`` mode."""
     loaded = PipelineJob.load(str(saved), database=store)
-    loaded.nodes_by_label["joined"].attach_databases(
+    loaded.nodes["joined"].attach_databases(
         pipeline_database=store.at(JOB_NAME), cache_mode=CacheMode.REPLAY
     )
     return loaded
@@ -149,9 +149,9 @@ def test_every_node_keeps_its_identity_and_schema_through_save_and_load(
     # In-memory sources are not saved: a source node's content hash is its bound
     # source's, so bind the same sources before comparing.
     loaded.bind(sources=_sources(nullability))
-    assert set(loaded.nodes_by_label) == set(job.nodes_by_label)
-    for label, run_node in job.nodes_by_label.items():
-        loaded_node = loaded.nodes_by_label[label]
+    assert set(loaded.nodes) == set(job.nodes)
+    for label, run_node in job.nodes.items():
+        loaded_node = loaded.nodes[label]
         assert loaded_node.pipeline_hash() == run_node.pipeline_hash(), label
         assert loaded_node.content_hash() == run_node.content_hash(), label
         assert loaded_node.output_schema() == run_node.output_schema(), label
@@ -169,8 +169,8 @@ def test_loaded_replay_operator_reads_the_rows_its_run_stored(
     the node itself is empty until it runs (ITL-1095)."""
     store = _store(store_kind, tmp_path)
     job = _run(store, nullability)
-    expected = _sorted(job.nodes_by_label["joined"].as_table())
-    node = _load_replaying(_save(job, tmp_path), store).nodes_by_label["joined"]
+    expected = _sorted(job.nodes["joined"].as_table())
+    node = _load_replaying(_save(job, tmp_path), store).nodes["joined"]
     assert node.as_table().num_rows == 0
     stored = node.as_source()
     if read == "as_table":
@@ -189,7 +189,7 @@ def test_a_pipeline_loaded_and_bound_to_its_sources_reuses_the_operator_cache(
     store = InMemoryArrowDatabase()
     # Pipeline.load rebuilds operators but not function pods: an operator-only pipeline.
     job = _run(store, nullability, with_function=False)
-    expected = _sorted(job.nodes_by_label["joined"].as_table())
+    expected = _sorted(job.nodes["joined"].as_table())
     saved = tmp_path / "pipeline.json"
     job.pipeline.save(saved)
     tables_after_run = set(store.at(JOB_NAME).list_table_paths())
@@ -199,14 +199,14 @@ def test_a_pipeline_loaded_and_bound_to_its_sources_reuses_the_operator_cache(
         again = PipelineJob.from_pipeline(
             Pipeline.load(saved), database=store, sources=_sources(nullability)
         )
-        again.nodes_by_label["joined"].attach_databases(
+        again.nodes["joined"].attach_databases(
             pipeline_database=store.at(JOB_NAME), cache_mode=cache_mode
         )
         return again
 
     replaying = rebuilt(CacheMode.REPLAY)
     _ = replaying.run()  # a node shows rows only after a run (ITL-1095)
-    assert _sorted(replaying.nodes_by_label["joined"].as_table()).equals(expected)
+    assert _sorted(replaying.nodes["joined"].as_table()).equals(expected)
     _ = rebuilt(CacheMode.LOG).run()
     assert set(store.at(JOB_NAME).list_table_paths()) == tables_after_run
 
@@ -290,7 +290,7 @@ def _live_replaying(store: ArrowDatabaseProtocol, job: PipelineJob) -> Any:
     """The join of ``job``'s definition rebuilt from code, in REPLAY over ``store``."""
     rebuilt = PipelineJob.from_pipeline(job.pipeline, database=store)
     rebuilt.bind(sources=job.sources)
-    node = rebuilt.nodes_by_label["joined"]
+    node = rebuilt.nodes["joined"]
     node.attach_databases(
         pipeline_database=store.at(JOB_NAME), cache_mode=CacheMode.REPLAY
     )
@@ -356,11 +356,11 @@ def test_a_store_holding_only_other_runs_rows_gives_an_empty_result(
             _sources("non_null")["src_b"],
             label="joined",
         )
-    other.nodes_by_label["joined"].attach_databases(
+    other.nodes["joined"].attach_databases(
         pipeline_database=other_store.at(JOB_NAME), cache_mode=CacheMode.LOG
     )
     _ = other.run()
-    node = _load_replaying(saved, other_store).nodes_by_label["joined"]
+    node = _load_replaying(saved, other_store).nodes["joined"]
     # The job file records the run's 2 rows: an advisory warning, not an error.
     with pytest.warns(OrcapodDatabaseContentWarning, match="records 2 rows .* holds 0"):
         _assert_reads_as_live_with_no_rows(node, _live_replaying(other_store, job))
@@ -373,7 +373,7 @@ def test_an_absent_cache_table_gives_an_empty_result(
     """With its key known, a database without the table answers: no rows, typed."""
     job = _run(InMemoryArrowDatabase(), nullability)
     empty_store = InMemoryArrowDatabase()
-    node = _load_replaying(_save(job, tmp_path), empty_store).nodes_by_label["joined"]
+    node = _load_replaying(_save(job, tmp_path), empty_store).nodes["joined"]
     # The job file records the run's 2 rows: an advisory warning, not an error.
     with pytest.warns(OrcapodDatabaseContentWarning, match="records 2 rows .* holds 0"):
         _assert_reads_as_live_with_no_rows(
@@ -387,7 +387,7 @@ def test_an_absent_cache_table_gives_the_running_nodes_types(
     """The loaded node's zero-row table should have the running node's exact schema."""
     job = _run(InMemoryArrowDatabase(), "non_null")
     empty_store = InMemoryArrowDatabase()
-    node = _load_replaying(_save(job, tmp_path), empty_store).nodes_by_label["joined"]
+    node = _load_replaying(_save(job, tmp_path), empty_store).nodes["joined"]
     live = _live_replaying(empty_store, job)
     # Neither node has run: both read their zero-row tables, and neither reads the
     # store (ITL-1095), so the job file's row count is not checked here.
@@ -419,7 +419,7 @@ def _run_empty_join(store: ArrowDatabaseProtocol) -> PipelineJob:
             label="joined",
         )
     # OperatorNode.attach_databases is the public way to turn on LOG / REPLAY mode.
-    job.nodes_by_label["joined"].attach_databases(
+    job.nodes["joined"].attach_databases(
         pipeline_database=store.at(JOB_NAME), cache_mode=CacheMode.LOG
     )
     _ = job.run()
@@ -436,8 +436,8 @@ def test_a_loaded_run_with_an_empty_result_reads_as_empty(
         # Another run of the same pipeline stores rows in the shared table.
         _ = _run(store, "non_null", with_function=False)
     job = _run_empty_join(store)
-    assert job.nodes_by_label["joined"].as_table().num_rows == 0
-    node = _load_replaying(_save(job, tmp_path), store).nodes_by_label["joined"]
+    assert job.nodes["joined"].as_table().num_rows == 0
+    node = _load_replaying(_save(job, tmp_path), store).nodes["joined"]
     # With other runs' rows the table exists and both read the stored types; without,
     # the loaded node's unbound slots leave it the Python schema (ITL-1089).
     _assert_reads_as_live_with_no_rows(
@@ -514,12 +514,10 @@ def test_get_cached_output_of_a_loaded_node_reads_its_runs_rows(
     """``get_cached_output()`` on a loaded REPLAY node returns its run's rows."""
     store = InMemoryArrowDatabase()
     job = _run(store, "nullable_tag")
-    node = _load_replaying(_save(job, tmp_path), store).nodes_by_label["joined"]
+    node = _load_replaying(_save(job, tmp_path), store).nodes["joined"]
     cached = node.get_cached_output()
     assert cached is not None
-    assert _sorted(cached.as_table()).equals(
-        _sorted(job.nodes_by_label["joined"].as_table())
-    )
+    assert _sorted(cached.as_table()).equals(_sorted(job.nodes["joined"].as_table()))
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +530,7 @@ READ_NODES = ["inc", "joined"]
 def _read_all(job: PipelineJob, label: str) -> pa.Table:
     """Read a loaded node's stored view three ways and return its table (the node itself
     is empty until it runs, ITL-1095)."""
-    stored = job.nodes_by_label[label].as_source()
+    stored = job.nodes[label].as_source()
     _ = list(stored.iter_data())
     _ = stored.head()
     return stored.as_table()
@@ -591,7 +589,7 @@ def test_more_rows_than_expected_warn_and_read_them_all(
         OrcapodDatabaseContentWarning, match="records 1 row for its run.*holds 2"
     ):
         table = _read_all(loaded, label)
-    assert _sorted(table).equals(_sorted(job.nodes_by_label[label].as_table()))
+    assert _sorted(table).equals(_sorted(job.nodes[label].as_table()))
 
 
 @pytest.mark.parametrize("store_kind", STORES)
@@ -611,9 +609,7 @@ def test_matching_counts_and_zero_expected_zero_found_do_not_warn(
         assert json.loads(empty_saved.read_text())["run"]["expected_rows"] == {
             "joined": 0
         }
-        node = _load_replaying(empty_saved, InMemoryArrowDatabase()).nodes_by_label[
-            "joined"
-        ]
+        node = _load_replaying(empty_saved, InMemoryArrowDatabase()).nodes["joined"]
         assert node.as_source().as_table().num_rows == 0
 
 
@@ -676,7 +672,7 @@ def test_get_all_records_of_a_loaded_operator_runs_the_advisory_check(
 ) -> None:
     """``get_all_records()`` warns once, like the other reads, and returns no rows."""
     saved = _save(_run(InMemoryArrowDatabase(), "non_null"), tmp_path)
-    node = _loaded(saved, InMemoryArrowDatabase()).nodes_by_label["joined"]
+    node = _loaded(saved, InMemoryArrowDatabase()).nodes["joined"]
     with pytest.warns(OrcapodDatabaseContentWarning) as record:
         assert node.get_all_records() is None
         assert node.get_all_records() is None
@@ -701,7 +697,7 @@ def test_saved_replay_reports_the_older_operator_cache_layout(
     old = store.get_all_records(old_path)
     assert old is not None and old.num_rows == 2
 
-    node = _load_replaying(saved, store).nodes_by_label["joined"]
+    node = _load_replaying(saved, store).nodes["joined"]
     with pytest.warns(OrcapodDatabaseContentWarning, match="records 2 rows .* holds 0"):
         assert node.get_all_records() is None
     assert any(

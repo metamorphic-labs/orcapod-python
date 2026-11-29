@@ -350,20 +350,12 @@ def test_a_saved_job_reloads_the_source_with_its_schema(
     (reloaded,) = loaded.sources.values()
     assert isinstance(reloaded, CSVSource)
     assert _identity(reloaded) == _identity(source)
-    assert (
-        loaded.nodes_by_label["scale"].content_hash()
-        == job.nodes_by_label["scale"].content_hash()
-    )
-    assert (
-        loaded.nodes_by_label["scale"].pipeline_hash()
-        == job.nodes_by_label["scale"].pipeline_hash()
-    )
+    assert loaded.nodes["scale"].content_hash() == job.nodes["scale"].content_hash()
+    assert loaded.nodes["scale"].pipeline_hash() == job.nodes["scale"].pipeline_hash()
     loaded.run(load_only=True, orchestrator=orchestrator())
-    rows = sorted(
-        loaded.nodes_by_label["scale"].as_table().to_pylist(), key=lambda r: r["unit"]
-    )
+    rows = sorted(loaded.nodes["scale"].as_table().to_pylist(), key=lambda r: r["unit"])
     assert rows == sorted(
-        job.nodes_by_label["scale"].as_table().to_pylist(), key=lambda r: r["unit"]
+        job.nodes["scale"].as_table().to_pylist(), key=lambda r: r["unit"]
     )
 
 

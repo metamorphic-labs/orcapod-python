@@ -1155,11 +1155,11 @@ def test_a_case_loading_a_sink_requires_a_provisional_declaration(
     graph = job if load_job else job.compiled_pipeline
     path = tmp_path / "saved.json"
     graph.save(path)
-    saved_hash = graph.nodes_by_label["sink"].pipeline_hash().to_string()
+    saved_hash = graph.nodes["sink"].pipeline_hash().to_string()
     load = PipelineJob.load if load_job else Pipeline.load
 
     def load_case() -> dict[str, str]:
-        return {"hash": load(path).nodes_by_label["sink"].pipeline_hash().to_string()}
+        return {"hash": load(path).nodes["sink"].pipeline_hash().to_string()}
 
     monkeypatch.setitem(cases._CASES, "pipeline", [("sink", load_case, ())])
     with pytest.raises(
@@ -1662,7 +1662,7 @@ def _plain_derived() -> Any:
     with job:
         SelectDataColumns(["age", "weight"])(_derived_origin(), label="picked")
     job.run()
-    return job.nodes_by_label["picked"].as_source()
+    return job.nodes["picked"].as_source()
 
 
 _AS_DATA = {"session": "session_value", "subject": "subject_value"}

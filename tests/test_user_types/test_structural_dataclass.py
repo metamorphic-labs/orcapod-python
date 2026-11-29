@@ -664,7 +664,7 @@ job = PipelineJob(name="w", database=DeltaTableDatabase(Path(os.environ["WS_DB"]
 with job:
     make.pod(DictSource(data=[{"k": "a", "x": 1}], tag_columns=["k"], tag_only_columns=True, source_id="s"), label="make")
 job.run()
-report({"rows": job.nodes_by_label["make"].as_table().num_rows})
+report({"rows": job.nodes["make"].as_table().num_rows})
 """
 
 READER = """

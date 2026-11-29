@@ -179,7 +179,7 @@ def test_an_operator_node_refuses_an_undeclared_database(mode: CacheMode) -> Non
         _ = Join()(source("a", "x"), source("b", "z"), label="joined")
     inner = InMemoryArrowDatabase()
     with pytest.raises(InputValidationError, match="ThirdPartyDatabase cannot store"):
-        job.nodes_by_label["joined"].attach_databases(
+        job.nodes["joined"].attach_databases(
             pipeline_database=ThirdPartyDatabase(inner), cache_mode=mode
         )
     assert inner.list_table_paths() == []
@@ -202,7 +202,7 @@ def test_a_declaring_adapter_is_accepted() -> None:
     with job:
         double.pod(_source(), label="double")
     job.run()
-    assert job.nodes_by_label["double"].keys() == (("unit", "time"), ("unit", "y"))
+    assert job.nodes["double"].keys() == (("unit", "time"), ("unit", "y"))
 
 
 def test_plain_tags_ask_nothing_of_an_undeclared_database() -> None:
@@ -216,7 +216,7 @@ def test_plain_tags_ask_nothing_of_an_undeclared_database() -> None:
     with job:
         double.pod(plain, label="double")
     job.run()
-    assert job.nodes_by_label["double"].keys() == (("unit",), ("y",))
+    assert job.nodes["double"].keys() == (("unit",), ("y",))
 
 
 def _rows(ids: list[int], extra: bool = False) -> pa.Table:

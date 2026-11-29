@@ -110,7 +110,7 @@ def _bind(job: PipelineJob, source: Any) -> None:
 
 def _assign(job: PipelineJob, source: Any) -> None:
     """Bind *source* to slot ``src`` by assigning the node's ``bound_source``."""
-    job.nodes_by_label["src"].bound_source = source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
+    job.nodes["src"].bound_source = source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
 
 
 BINDS: dict[str, Callable[[PipelineJob, Any], None]] = {
@@ -121,10 +121,7 @@ BINDS: dict[str, Callable[[PipelineJob, Any], None]] = {
 
 def _pipeline_hashes(job: PipelineJob) -> dict[str, str]:
     """Return every node's pipeline hash, by node label."""
-    return {
-        name: node.pipeline_hash().to_string()
-        for name, node in job.nodes_by_label.items()
-    }
+    return {name: node.pipeline_hash().to_string() for name, node in job.nodes.items()}
 
 
 def _row_hashes(pairs: Any) -> list[tuple[str, str]]:
@@ -164,9 +161,9 @@ def test_a_narrower_source_is_accepted_and_moves_nothing(
         ),
     )
     assert _pipeline_hashes(job) == before
-    assert dict(job.nodes_by_label["src"].output_schema()[1]) == {"x": int | None}
-    assert dict(job.nodes_by_label["renamed"].output_schema()[1]) == {"y": int | None}
-    assert job.nodes_by_label["src"].as_table().schema.field("x").nullable
+    assert dict(job.nodes["src"].output_schema()[1]) == {"x": int | None}
+    assert dict(job.nodes["renamed"].output_schema()[1]) == {"y": int | None}
+    assert job.nodes["src"].as_table().schema.field("x").nullable
 
 
 @pytest.mark.parametrize("make_job", JOBS.values(), ids=JOBS.keys())
@@ -207,8 +204,8 @@ def test_a_narrower_tag_column_is_accepted(tmp_path: pathlib.Path) -> None:
             )
         }
     )
-    assert dict(job.nodes_by_label["src"].output_schema()[0]) == {"id": int | None}
-    assert job.nodes_by_label["src"].as_table().schema.field("id").nullable
+    assert dict(job.nodes["src"].output_schema()[0]) == {"id": int | None}
+    assert job.nodes["src"].as_table().schema.field("id").nullable
 
 
 @pytest.mark.parametrize(
@@ -279,7 +276,7 @@ def _bound_slot(tmp_path: pathlib.Path, source: ArrowTableSource) -> Any:
     """Return slot ``src`` of a fresh ``x: int | None`` job, bound to *source*."""
     job = _job(tmp_path)
     job.bind(sources={"src": source})
-    return job.nodes_by_label["src"]
+    return job.nodes["src"]
 
 
 def test_rows_equal_those_of_a_nullable_source(tmp_path: pathlib.Path) -> None:
@@ -329,11 +326,11 @@ def test_zero_rows_have_the_types_of_rows(tmp_path: pathlib.Path) -> None:
             ),
             label="same",
         )
-    empty = origin.nodes_by_label["same"].as_source()  # pyright: ignore[reportAttributeAccessIssue]  # a function job node; as_source before a run has no rows
+    empty = origin.nodes["same"].as_source()  # pyright: ignore[reportAttributeAccessIssue]  # a function job node; as_source before a run has no rows
     job = _job(tmp_path)
     job.bind(sources={"src": empty})
     with_rows = _bound_slot(tmp_path / "rows", _arrow_source([1], x_nullable=False))
-    table = job.nodes_by_label["src"].as_table()
+    table = job.nodes["src"].as_table()
     assert table.num_rows == 0
     assert table.schema == with_rows.as_table().schema
 
@@ -363,7 +360,7 @@ def test_narrower_then_nullable_runs_append_to_one_path(
     second = job.run(orchestrator=orchestrator())
     assert second.ok
     assert set(database.list_table_paths(())) == paths
-    assert sorted(job.nodes_by_label["inc"].as_table().column("z").to_pylist()) == [
+    assert sorted(job.nodes["inc"].as_table().column("z").to_pylist()) == [
         0,
         4,
     ]
@@ -396,7 +393,7 @@ def _csv_job(tmp_path: pathlib.Path, text: str) -> str:
 
 def _csv_slot(job: PipelineJob) -> Any:
     """Return the CSV source's slot of *job*."""
-    return job.nodes_by_label["csv"]
+    return job.nodes["csv"]
 
 
 def test_loaded_csv_of_another_type_is_left_unbound(
@@ -518,7 +515,7 @@ def test_columns_follow_the_declared_order(a_type: Any) -> None:
             )
         }
     )
-    node = job.nodes_by_label["src"]
+    node = job.nodes["src"]
     assert list(node.output_schema()[1]) == ["a", "b", "c"]
     table = node.as_table(columns={"source": True})
     assert table.column_names == [
@@ -535,7 +532,7 @@ def test_columns_follow_the_declared_order(a_type: Any) -> None:
     for _, data in asyncio.run(_collect(node)):
         assert data.as_table().column_names == ["a", "b", "c"]
     assert node.head(1).table.column_names == ["id", "a", "b", "c"]
-    assert job.nodes_by_label["renamed"].as_table().column_names == [
+    assert job.nodes["renamed"].as_table().column_names == [
         "id",
         "a2",
         "b",
@@ -561,7 +558,7 @@ def test_a_transformed_stream_gets_the_slots_system_tag_names(
     with job:
         _ = MapData({"x": "y"})(_slot(x_type), label="renamed")
     job.bind(sources={"src": stream})
-    node = job.nodes_by_label["src"]
+    node = job.nodes["src"]
     predicted = node.keys(columns={"system_tags": True})[0][1:]
     table = node.as_table(columns={"system_tags": True})
     names = [c for c in table.column_names if c.startswith("_tag_")]
@@ -620,7 +617,7 @@ def test_meta_columns_of_a_narrower_stream_are_kept() -> None:
     with job:
         _ = MapData({"x": "y"})(_slot(int | None), label="renamed")
     job.bind(sources={"src": stream})
-    node = job.nodes_by_label["src"]
+    node = job.nodes["src"]
     own = [
         sorted(data.as_table(columns={"meta": True}).column_names)
         for _, data in stream.iter_data()
@@ -693,7 +690,7 @@ def test_the_zero_row_table_of_a_slot_is_its_populated_declared_form(
 ) -> None:
     """A slot's zero-row table has exactly the schema of its populated table."""
     job = make_job()
-    node = job.nodes_by_label["src"]
+    node = job.nodes["src"]
     populated = node.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
     assert populated.num_rows > 0
     table = typed_zero_row_table(node)
@@ -710,11 +707,11 @@ def test_a_downstream_node_before_a_run_has_the_types_of_its_rows(
 ) -> None:
     """The node after the slot reads, before a run, with the schema it has after one."""
     job = make_job()
-    before = job.nodes_by_label["renamed"].as_table(all_info=True)
-    head = job.nodes_by_label["renamed"].head(all_info=True).table
+    before = job.nodes["renamed"].as_table(all_info=True)
+    head = job.nodes["renamed"].head(all_info=True).table
     assert before.num_rows == 0
     _ = job.run()
-    after = job.nodes_by_label["renamed"].as_table(all_info=True)
+    after = job.nodes["renamed"].as_table(all_info=True)
     assert after.num_rows > 0
     assert before.schema == after.schema
     assert head.schema == after.schema
@@ -741,7 +738,7 @@ def _raw_stream(x_nullable: bool) -> Any:
 
 def _construct(job: PipelineJob, source: Any) -> None:
     """Build a node for slot ``src`` with *source* bound at construction."""
-    slot = job.nodes_by_label["src"]
+    slot = job.nodes["src"]
     _ = SourceJobNode(
         name="src",
         tag_schema=slot.output_schema()[0],
@@ -790,7 +787,7 @@ def test_a_stream_without_exactly_one_system_tag_pair_is_refused(
     assert "'src'" in message
     assert "exactly one source-id and one record-id" in message
     assert str(sorted(found)) in message
-    assert job.nodes_by_label["src"].bound_source is None
+    assert job.nodes["src"].bound_source is None
 
 
 def test_a_refused_joined_stream_keeps_the_previous_binding() -> None:
@@ -802,7 +799,7 @@ def test_a_refused_joined_stream_keeps_the_previous_binding() -> None:
     job.bind(sources={"src": before})
     with pytest.raises(SourceSpecMismatchError):
         job.bind(sources={"src": _joined_stream(x_nullable=True)})
-    assert job.nodes_by_label["src"].bound_source is before
+    assert job.nodes["src"].bound_source is before
 
 
 def test_a_pipeline_built_over_a_raw_stream_is_refused() -> None:
@@ -832,7 +829,7 @@ def test_a_raw_streams_table_wrapped_as_the_error_advises_runs() -> None:
             label="renamed",
         )
     _ = job.run()
-    table = job.nodes_by_label["renamed"].as_table()
+    table = job.nodes["renamed"].as_table()
     assert table.column("y").to_pylist() == [1]
     assert table.column("w").to_pylist() == ["p"]
 
@@ -912,17 +909,17 @@ def test_the_predicted_schema_is_that_of_the_rows_bound_or_unbound(
         predictions.append(
             {
                 label: (
-                    job.nodes_by_label[label].output_schema(all_info=True)
+                    job.nodes[label].output_schema(all_info=True)
                     if config == "all_info"
-                    else job.nodes_by_label[label].output_schema(columns=config)
+                    else job.nodes[label].output_schema(columns=config)
                 )
                 for label in ("src", "renamed")
             }
         )
-        if job.nodes_by_label["src"].bound_source is None:  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
+        if job.nodes["src"].bound_source is None:  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
             continue
         for label, (tag, data) in predictions[-1].items():
-            node = job.nodes_by_label[label]
+            node = job.nodes[label]
             table = node.as_table(columns={"system_tags": True})
             rows = node.data_context.type_converter.arrow_schema_to_python_schema(
                 table.schema
@@ -1006,19 +1003,18 @@ def test_a_structural_class_of_the_same_identity_is_accepted(
     assert source.output_schema()[1]["p"] is not _PointA
     hashes = _pipeline_hashes(job)
     schemas = {
-        label: node.output_schema(all_info=True)
-        for label, node in job.nodes_by_label.items()
+        label: node.output_schema(all_info=True) for label, node in job.nodes.items()
     }
     bind(job, source)
-    assert job.nodes_by_label["src"].bound_source is source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
+    assert job.nodes["src"].bound_source is source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
     assert _pipeline_hashes(job) == hashes
-    for label, node in job.nodes_by_label.items():
+    for label, node in job.nodes.items():
         if isinstance(node, StreamBase):
             # Predict afresh: the test is about the schema, not the memo.
             node._forget_output_schema()  # pyright: ignore[reportPrivateUsage]
         assert node.output_schema(all_info=True) == schemas[label], label
     assert job.run().ok
-    assert job.nodes_by_label["renamed"].as_table().num_rows == 1
+    assert job.nodes["renamed"].as_table().num_rows == 1
 
 
 @pytest.mark.parametrize("bind", BINDS.values(), ids=BINDS.keys())

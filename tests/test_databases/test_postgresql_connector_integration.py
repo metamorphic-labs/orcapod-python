@@ -1014,7 +1014,7 @@ def test_operator_cache_refused_at_write_and_nothing_written(
     )
     with job:
         _ = SelectDataColumns(["x"])(source, label="sel")
-    job.nodes_by_label["sel"].attach_databases(
+    job.nodes["sel"].attach_databases(
         pipeline_database=db.at("p"), cache_mode=CacheMode.LOG
     )
     with pytest.raises(Exception) as exc_info:

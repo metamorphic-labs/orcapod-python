@@ -111,10 +111,10 @@ def test_nodes_before_a_run_show_no_rows_and_compute_nothing() -> None:
             side_effect=static_process_over_no_rows,
         ),
     ):
-        fn_head = job.nodes_by_label["triple"].head()
-        op_head = job.nodes_by_label["sel"].head()
-        _ = job.nodes_by_label["triple"]._repr_html_()
-        op_html = job.nodes_by_label["sel"]._repr_html_()
+        fn_head = job.nodes["triple"].head()
+        op_head = job.nodes["sel"].head()
+        _ = job.nodes["triple"]._repr_html_()
+        op_html = job.nodes["sel"]._repr_html_()
     assert "could not read" not in op_html
     assert CALLS == []
     # A node that has not run says so and names both ways in (ITL-1095).
@@ -136,7 +136,7 @@ def test_nodes_after_a_run_show_their_first_rows(
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     assert len(CALLS) == 25
     for label in ("triple", "sel"):
-        node = job.nodes_by_label[label]
+        node = job.nodes[label]
         # Right after a run the rows are in memory: the database is not read at all.
         with mock.patch.object(
             type(store), "get_all_records", side_effect=AssertionError("database read")
@@ -160,7 +160,7 @@ def test_a_new_job_over_a_filled_store_shows_rows_once_its_run_reads_the_store(
     CALLS.clear()
 
     job = _job(store)
-    node = job.nodes_by_label["triple"]
+    node = job.nodes["triple"]
     assert node.head(4).status is ViewStatus.NOT_COMPUTED
     # The stored view shows the stored rows meanwhile.
     assert node.as_source().head(4).status is ViewStatus.ROWS
@@ -185,13 +185,13 @@ def test_a_loaded_job_shows_no_rows_until_it_runs_and_never_raises(
     CALLS.clear()
 
     loaded = PipelineJob.load(str(saved), database=store)
-    fn_head = loaded.nodes_by_label["triple"].head()
-    op_head = loaded.nodes_by_label["sel"].head()
+    fn_head = loaded.nodes["triple"].head()
+    op_head = loaded.nodes["sel"].head()
     assert CALLS == []
     for head in (fn_head, op_head):
         assert head.status is ViewStatus.NOT_COMPUTED
         assert "as_source()" in head.header()
-    stored = loaded.nodes_by_label["triple"].as_source().head()
+    stored = loaded.nodes["triple"].as_source().head()
     assert stored.status is ViewStatus.ROWS
     assert stored.header().endswith("first 10 of 25 stored rows")
 
@@ -200,7 +200,7 @@ def test_blueprint_nodes_are_unavailable() -> None:
     """Blueprint nodes have no rows to show."""
     job = _job(InMemoryArrowDatabase())
     for label in ("triple", "sel"):
-        blueprint = job.nodes_by_label[label].as_node()
+        blueprint = job.nodes[label].as_node()
         head = blueprint.head()
         assert head.status is ViewStatus.UNAVAILABLE
         assert "pipeline blueprint" in blueprint._repr_html_()
@@ -271,7 +271,7 @@ def test_an_operator_node_with_an_empty_result_reads_as_computed(
     with job:
         _ = PolarsFilter(constraints={"x": -1})(_source(), label="none")
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    head = job.nodes_by_label["none"].head()
+    head = job.nodes["none"].head()
     assert head.status is ViewStatus.ROWS
     assert len(head) == 0
     assert head.table.column_names == ["id", "x"]
@@ -328,7 +328,7 @@ def test_head_keeps_the_tag_arrow_type_of_the_input(
     # The new job shows rows once its run has read them from the database (ITL-1095).
     fresh = build(store)
     _ = fresh.run(orchestrator=ORCHESTRATORS[orchestrator]())
-    for node in (job.nodes_by_label["triple"], fresh.nodes_by_label["triple"]):
+    for node in (job.nodes["triple"], fresh.nodes["triple"]):
         head = node.head(5, all_info=True)
         assert head.status is ViewStatus.ROWS
         assert head.table.schema.field("id").type == pa.int8()

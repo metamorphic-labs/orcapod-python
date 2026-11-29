@@ -104,7 +104,7 @@ def stored_records(
         if orchestrator == "sync"
         else AsyncPipelineOrchestrator()
     )
-    records = job.nodes_by_label["node"].get_all_records(all_info=True)
+    records = job.nodes["node"].get_all_records(all_info=True)
     assert records is not None
     return records.sort_by("k")
 
@@ -140,6 +140,6 @@ def test_the_operator_node_table_is_the_same_on_both_orchestrators(
             else:
                 DropDataColumns(["s", "m"])(src, label="op")
         job.run(orchestrator=orchestrator())
-        tables.append(job.nodes_by_label["op"].as_table(all_info=True).sort_by("k"))
+        tables.append(job.nodes["op"].as_table(all_info=True).sort_by("k"))
     assert tables[1].schema == tables[0].schema
     assert tables[1].equals(tables[0])

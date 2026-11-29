@@ -147,9 +147,7 @@ class TestPandasColumnOrder:
             orchestrator_name,
             [("fwd", False), ("rev", True)],
         )
-        got = {
-            tag["k"]: data["df"] for tag, data in job.nodes_by_label["make"].iter_data()
-        }
+        got = {tag["k"]: data["df"] for tag, data in job.nodes["make"].iter_data()}
         assert_frame_equal(got["fwd"], _frame(reverse=False))
         assert_frame_equal(got["rev"], _frame(reverse=True))
 
@@ -163,8 +161,7 @@ class TestPandasColumnOrder:
             [("fwd", False), ("rev", True)],
         )
         got = {
-            tag["k"]: data["leading"]
-            for tag, data in job.nodes_by_label["leading"].iter_data()
+            tag["k"]: data["leading"] for tag, data in job.nodes["leading"].iter_data()
         }
         assert got == _EXPECTED
 
@@ -179,7 +176,7 @@ class TestPandasColumnOrder:
             got.update(
                 {
                     tag["k"]: data["leading"]
-                    for tag, data in job.nodes_by_label["leading"].iter_data()
+                    for tag, data in job.nodes["leading"].iter_data()
                 }
             )
         assert got == _EXPECTED
@@ -205,7 +202,7 @@ class TestPandasColumnOrder:
             got.update(
                 {
                     tag["k"]: data["leading"]
-                    for tag, data in job.nodes_by_label["leading"].iter_data()
+                    for tag, data in job.nodes["leading"].iter_data()
                 }
             )
         assert got == {"first": "a/i", "equal": "a/i", "reordered": "b/j"}
@@ -237,7 +234,7 @@ class TestPandasColumnOrder:
             got.update(
                 {
                     tag["k"]: data["leading"]
-                    for tag, data in job.nodes_by_label["leading"].iter_data()
+                    for tag, data in job.nodes["leading"].iter_data()
                 }
             )
         assert got == {
@@ -271,9 +268,7 @@ class TestPandasColumnOrder:
                 frames = make_frame_storage_changes.pod(source, label="make")
                 counted_total.pod(frames, label="total")
             job.run(orchestrator=_ORCHESTRATORS[orchestrator_name]())
-            totals += [
-                data["total"] for _, data in job.nodes_by_label["total"].iter_data()
-            ]
+            totals += [data["total"] for _, data in job.nodes["total"].iter_data()]
         assert totals == [3, 3]
         assert _CONSUMER_CALLS == [3]
 
@@ -332,9 +327,6 @@ def test_v02_table_with_a_pandas_column_is_reported_not_read_and_left_alone(
     reported = " ".join(record.getMessage() for record in caplog.records)
     assert "written by an earlier version of Orcapod" in reported
     assert "/".join(old) in reported
-    got = {
-        tag["k"]: data["leading"]
-        for tag, data in job.nodes_by_label["leading"].iter_data()
-    }
+    got = {tag["k"]: data["leading"] for tag, data in job.nodes["leading"].iter_data()}
     assert got == {"fwd": "a/i"}
     assert _files(old_dir) == before

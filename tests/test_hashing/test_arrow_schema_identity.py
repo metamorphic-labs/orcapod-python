@@ -186,7 +186,7 @@ def _run_function_job(database: Any, table: pa.Table, source_id: str) -> Any:
     with job:
         _total.pod(_source(table, source_id), label="total")
     job.run()
-    return job.nodes_by_label["total"]
+    return job.nodes["total"]
 
 
 @function_pod(output_keys="y")
@@ -206,7 +206,7 @@ def _logged_map(database: Any, source: ArrowTableSource) -> Any:
     job = PipelineJob(name="j", database=database)
     with job:
         source.map_data({"x": "z"}, label="op")
-    node = job.nodes_by_label["op"]
+    node = job.nodes["op"]
     node.attach_databases(pipeline_database=database.at("j"), cache_mode=CacheMode.LOG)
     job.run()
     return node
@@ -251,10 +251,10 @@ class TestStoredTables:
         job = PipelineJob(name="j", database=database)
         with job:
             _total.pod(_source(_table(pa.array([1, 2], pa.int8()))), label="total")
-        before = job.nodes_by_label["total"].as_source()
+        before = job.nodes["total"].as_source()
         assert before.as_table().num_rows == 0
         job.run()
-        after = job.nodes_by_label["total"].as_source()
+        after = job.nodes["total"].as_source()
         assert after.as_table().num_rows == 2
         assert before.pipeline_hash() == after.pipeline_hash()
         assert before.as_table().schema.field("k").type == pa.large_string()
@@ -346,13 +346,8 @@ class TestBind:
         job.bind(sources={"src": source})
         job.save(tmp_path / "job.json")
         loaded = PipelineJob.load(tmp_path / "job.json")
-        assert (
-            loaded.nodes_by_label["op"].pipeline_hash()
-            == job.nodes_by_label["op"].pipeline_hash()
-        )
-        assert (
-            loaded.nodes_by_label["src"].arrow_schemas[1].field("x").type == pa.int8()
-        )
+        assert loaded.nodes["op"].pipeline_hash() == job.nodes["op"].pipeline_hash()
+        assert loaded.nodes["src"].arrow_schemas[1].field("x").type == pa.int8()
 
 
 class _Impl:
@@ -477,7 +472,7 @@ def test_the_async_run_stores_where_and_as_the_sync_run_does(
             job = PipelineJob(name="j", database=database)
             with job:
                 _source(_table(x), f"s{index}").map_data({"x": "z"}, label="op")
-            node = job.nodes_by_label["op"]
+            node = job.nodes["op"]
             node.attach_databases(
                 pipeline_database=database.at("j"), cache_mode=CacheMode.LOG
             )
@@ -571,7 +566,7 @@ def test_as_source_has_its_origins_types_before_and_after_a_run(
             _source(table).map_data({"x": "z"}, label="node")
         else:
             _plus_one.pod(_source(table), label="node")
-    node = job.nodes_by_label["node"]
+    node = job.nodes["node"]
     if node_kind == "operator":
         node.attach_databases(
             pipeline_database=database.at("j"), cache_mode=CacheMode.LOG

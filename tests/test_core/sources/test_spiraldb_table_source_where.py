@@ -1037,7 +1037,7 @@ class TestRunsAndSavedJobs:
             "events": Condition.of(subject_id="m1", flag=True)
         }
         assert summary.restricted_source_ids == {"events": "spiraldb_table_v1:events"}
-        rows = job.nodes_by_label["double"].as_table().column("timestamp").to_pylist()
+        rows = job.nodes["double"].as_table().column("timestamp").to_pylist()
         assert rows == [3]
 
     def test_the_key_is_the_slot_and_the_value_names_the_source(
@@ -1104,7 +1104,7 @@ class TestRunsAndSavedJobs:
                 InconsistentSourceError, match="distinct source objects"
             ):
                 second.pod(events.where(subject_id="m2"), label="second")
-        assert {"first", "second"} & job.nodes_by_label.keys() == {"first"}
+        assert {"first", "second"} & job.nodes.keys() == {"first"}
 
     def test_streams_built_before_the_capture_are_checked_too(self, project, tmp_path):
         """Streams over differently restricted sources, built outside, are refused."""
@@ -1129,7 +1129,7 @@ class TestRunsAndSavedJobs:
                 InconsistentSourceError, match="distinct source objects"
             ):
                 second.pod(m2, label="second")
-        assert {"first", "second"} & job.nodes_by_label.keys() == {"first"}
+        assert {"first", "second"} & job.nodes.keys() == {"first"}
 
     @pytest.mark.parametrize(
         "captured, prebuilt",
@@ -1175,7 +1175,7 @@ class TestRunsAndSavedJobs:
                     InconsistentSourceError, match="distinct source objects"
                 ):
                     first.pod(outside, label="first")
-        assert {"first", "selected"} & job.nodes_by_label.keys() == {
+        assert {"first", "selected"} & job.nodes.keys() == {
             "first" if prebuilt_first else "selected"
         }
 
@@ -1206,7 +1206,7 @@ class TestRunsAndSavedJobs:
 
         job.run()
 
-        rows = job.nodes_by_label["first"].as_table().column("timestamp").to_pylist()
+        rows = job.nodes["first"].as_table().column("timestamp").to_pylist()
         assert rows == [3]
 
     def test_a_refused_invocation_records_nothing(self, project, tmp_path):
@@ -1232,9 +1232,9 @@ class TestRunsAndSavedJobs:
         with only_first:
             first.pod(events.where(subject_id="m1"), label="first")
 
-        assert sorted(job.nodes_by_label) == sorted(only_first.nodes_by_label)
+        assert sorted(job.nodes) == sorted(only_first.nodes)
         job.run()
-        rows = job.nodes_by_label["first"].as_table().column("timestamp").to_pylist()
+        rows = job.nodes["first"].as_table().column("timestamp").to_pylist()
         assert sorted(rows) == [1, 2, 3]
 
     def test_two_inputs_of_one_invocation_are_checked(self, project):
@@ -1248,7 +1248,7 @@ class TestRunsAndSavedJobs:
                 events.where(subject_id="m1").semi_join(
                     events.where(subject_id="m2"), label="both"
                 )
-        assert not job.nodes_by_label
+        assert not job.nodes
 
     @pytest.mark.parametrize("restrict", [False, True])
     def test_one_restriction_twice_in_one_job_is_accepted(
@@ -1277,7 +1277,7 @@ class TestRunsAndSavedJobs:
         job.run()
         expected = [3] if restrict else [1, 2, 3, 4, 5]
         for label in ("first", "second"):
-            rows = job.nodes_by_label[label].as_table().column("timestamp").to_pylist()
+            rows = job.nodes[label].as_table().column("timestamp").to_pylist()
             assert sorted(rows) == expected
 
     def test_an_unrestricted_source_is_not_reported(self, project, tmp_path):
@@ -1318,14 +1318,14 @@ class TestRunsAndSavedJobs:
                 InconsistentSourceError, match="distinct source objects"
             ):
                 second.pod(_source(source_id="events", limit=2), label="second")
-        assert {"first", "second"} & job.nodes_by_label.keys() == {"first"}
+        assert {"first", "second"} & job.nodes.keys() == {"first"}
 
     def test_node_run_reports_the_restriction(self, project, tmp_path):
         """A node's own ``run()`` reports the restriction in the same shape."""
         source = _source(source_id="events").where(subject_id="m2")
         job = self._job(tmp_path / "store", source, [])
 
-        node = job.nodes_by_label["double"]
+        node = job.nodes["double"]
         node.run()
 
         assert node.last_run is not None
@@ -1348,7 +1348,7 @@ class TestRunsAndSavedJobs:
         job.run()
 
         assert calls == []
-        node = job.nodes_by_label["double"]
+        node = job.nodes["double"]
         assert sorted(node.as_table().column("timestamp").to_pylist()) == [4, 5]
         assert node.as_source().as_table().num_rows == 5
 
@@ -1369,7 +1369,7 @@ class TestRunsAndSavedJobs:
             "day": {"date": _DAY.isoformat()},
         }
         loaded = PipelineJob.load(path, database=DeltaTableDatabase(store))
-        loaded_source = loaded.nodes_by_label["events"].bound_source
+        loaded_source = loaded.nodes["events"].bound_source
         assert isinstance(loaded_source, SpiralDBTableSource)
         assert loaded_source.content_hash() == source.content_hash()
         assert _timestamps(loaded_source) == [4, 5]
@@ -1413,7 +1413,7 @@ class TestAggregationWarning:
         ]
         assert len(messages) == 1
         assert "'events' feeds GroupBy 'by_subject'" in messages[0]
-        totals = job.nodes_by_label["total"].as_table().column("total").to_pylist()
+        totals = job.nodes["total"].as_table().column("total").to_pylist()
         assert sorted(totals) == [1, 2]
 
     def test_no_warning_without_a_restriction(self, project, tmp_path, recwarn):
@@ -1643,7 +1643,7 @@ class TestCachedSourceOverARestriction:
 
         job.run()
 
-        rows = job.nodes_by_label["first"].as_table().column("timestamp").to_pylist()
+        rows = job.nodes["first"].as_table().column("timestamp").to_pylist()
         assert sorted(rows) == [1, 2, 3, 4, 5]
 
 
@@ -1698,7 +1698,7 @@ class TestOperatorCacheOverARestriction:
         job: PipelineJob, node: str, mode: CacheMode, store: DeltaTableDatabase
     ) -> None:
         """Give ``node`` the cache mode, over the job's own database."""
-        job.nodes_by_label[node].attach_databases(
+        job.nodes[node].attach_databases(
             pipeline_database=store.at("events"), cache_mode=mode
         )
 
@@ -1721,9 +1721,7 @@ class TestOperatorCacheOverARestriction:
         assert f"CacheMode.{mode.name}" in str(info.value)
         assert "'rename'" in str(info.value)
         assert "events: " in str(info.value)
-        assert (
-            job.nodes_by_label["rename"].cache_mode is CacheMode.OFF
-        )  # nothing attached
+        assert job.nodes["rename"].cache_mode is CacheMode.OFF  # nothing attached
 
     @pytest.mark.parametrize("mode", _CACHING, ids=lambda m: m.name)
     @pytest.mark.parametrize("restriction", list(_RESTRICTIONS))
@@ -1735,13 +1733,11 @@ class TestOperatorCacheOverARestriction:
         store = DeltaTableDatabase(tmp_path / "store")
         job = self._job(store, events, chain=True)
         self._cache(job, "rename", mode, store)
-        slot = job.nodes_by_label["events"]
+        slot = job.nodes["events"]
 
         with pytest.raises(ValueError, match="cannot cache a restricted read"):
             job.bind(sources={"events": _RESTRICTIONS[restriction](events)})
-        assert (
-            job.nodes_by_label["rename"].cache_mode is mode
-        )  # the bind changed nothing
+        assert job.nodes["rename"].cache_mode is mode  # the bind changed nothing
 
         assert slot.bound_source is events
 
@@ -1756,7 +1752,7 @@ class TestOperatorCacheOverARestriction:
         store = DeltaTableDatabase(folder)
         job = self._job(store, events)
         self._cache(job, "rename", mode, store)
-        job.nodes_by_label["events"]._bind(events.where(subject_id="m1"))
+        job.nodes["events"]._bind(events.where(subject_id="m1"))
         scans = len(fake_spiral_sdk.scan_log)
 
         with pytest.raises(ValueError, match="cannot cache a restricted read"):
@@ -1765,7 +1761,7 @@ class TestOperatorCacheOverARestriction:
             elif run == "job.run_async":
                 asyncio.run(asyncio.wait_for(job.run_async(), timeout=120))
             else:
-                job.nodes_by_label["rename"].run()
+                job.nodes["rename"].run()
 
         assert len(fake_spiral_sdk.scan_log) == scans
         assert not folder.exists() or not any(folder.rglob("*.parquet"))
@@ -1814,7 +1810,7 @@ class TestOperatorCacheOverARestriction:
         job.run() if path == "sync" else asyncio.run(
             asyncio.wait_for(job.run_async(), timeout=120)
         )
-        logged = job.nodes_by_label["rename"].as_table().column("timestamp").to_pylist()
+        logged = job.nodes["rename"].as_table().column("timestamp").to_pylist()
 
         self._cache(job, "rename", mode, store)
         job.run() if path == "sync" else asyncio.run(
@@ -1822,7 +1818,7 @@ class TestOperatorCacheOverARestriction:
         )
 
         assert sorted(logged) == [1, 2, 3, 4, 5]
-        rows = job.nodes_by_label["rename"].as_table().column("timestamp").to_pylist()
+        rows = job.nodes["rename"].as_table().column("timestamp").to_pylist()
         assert sorted(rows) == [1, 2, 3, 4, 5]
 
     @pytest.mark.parametrize("restriction", list(_RESTRICTIONS))
@@ -1841,7 +1837,7 @@ class TestOperatorCacheOverARestriction:
         )
 
         expected = _timestamps(source)
-        rows = job.nodes_by_label["rename"].as_table().column("timestamp").to_pylist()
+        rows = job.nodes["rename"].as_table().column("timestamp").to_pylist()
         assert sorted(rows) == sorted(expected)
         assert len(expected) < 5
 
@@ -1860,7 +1856,7 @@ class TestOperatorCacheOverARestriction:
             double.pod(self._events().where(subject_id="m1"), label="double")
         job.run()
 
-        rows = job.nodes_by_label["double"].as_table().column("timestamp").to_pylist()
+        rows = job.nodes["double"].as_table().column("timestamp").to_pylist()
         assert sorted(rows) == [1, 2, 3]
 
 
@@ -1878,7 +1874,7 @@ class TestOperatorCacheEntryPoints:
         job = PipelineJob(name="events", database=store)
         with job:
             events.map_data({"amplitude": "a"}, label="rename")
-        node = job.nodes_by_label["rename"]
+        node = job.nodes["rename"]
         node.attach_databases(pipeline_database=store.at("events"), cache_mode=mode)
         return node
 
@@ -2065,7 +2061,7 @@ class TestRestrictionThroughWrappers:
         job = PipelineJob(name="events", database=store)
         with job:
             _events().map_data({"amplitude": "a"}, label="rename")
-        job.nodes_by_label["rename"].attach_databases(
+        job.nodes["rename"].attach_databases(
             pipeline_database=store.at("events"), cache_mode=mode
         )
         return job
@@ -2080,7 +2076,7 @@ class TestRestrictionThroughWrappers:
         no system-tag columns), so a proxy never feeds a job through a slot."""
         store = DeltaTableDatabase(tmp_path / "s")
         proxy = self._bound_proxy(restriction)
-        node = self._cached_job(store, mode).nodes_by_label["rename"]
+        node = self._cached_job(store, mode).nodes["rename"]
         with pytest.raises(ValueError, match="cannot cache a restricted read"):
             if entry == "upstreams":
                 node.upstreams = (proxy,)
@@ -2186,8 +2182,8 @@ class TestBindOfADatabaseOverARestrictedSlot:
     ):
         store = DeltaTableDatabase(tmp_path / "s")
         job = TestRestrictionThroughWrappers._cached_job(store, mode)
-        node = job.nodes_by_label["rename"]
-        job.nodes_by_label["events"]._bind(_events().where(subject_id="m1"))
+        node = job.nodes["rename"]
+        job.nodes["events"]._bind(_events().where(subject_id="m1"))
         before = (job.database, node._pipeline_database)  # pyright: ignore[reportPrivateUsage]
 
         other = DeltaTableDatabase(tmp_path / "other")
@@ -2205,7 +2201,7 @@ class TestBindOfADatabaseOverARestrictedSlot:
         """Refuse a cache over a prospective restricted binding (PR 435)."""
         store = DeltaTableDatabase(tmp_path / "s")
         job = TestRestrictionThroughWrappers._cached_job(store, mode)
-        node, slot = job.nodes_by_label["rename"], job.nodes_by_label["events"]
+        node, slot = job.nodes["rename"], job.nodes["events"]
         restricted = _events().where(subject_id="m1")
         before = (job.database, node._pipeline_database, slot.bound_source)  # pyright: ignore[reportPrivateUsage]
         other = DeltaTableDatabase(tmp_path / "other")
@@ -2267,8 +2263,8 @@ class TestOneRestrictionPerSource:
                 InconsistentSourceError, match="distinct source objects"
             ):
                 chains[second_chain](second())
-        assert "events" in job.nodes_by_label
-        assert len(job.nodes_by_label) == (3 if first_chain == "map then select" else 2)
+        assert "events" in job.nodes
+        assert len(job.nodes) == (3 if first_chain == "map then select" else 2)
 
     @pytest.mark.parametrize("order", ["m1 first", "m2 first"])
     @pytest.mark.parametrize(
@@ -2295,7 +2291,7 @@ class TestOneRestrictionPerSource:
                 InconsistentSourceError, match="distinct source objects"
             ):
                 first.semi_join(second, label="both")
-        assert not job.nodes_by_label
+        assert not job.nodes
 
     @pytest.mark.parametrize("order", ["select first", "drop first"])
     def test_one_restriction_through_two_chains_is_accepted(
@@ -2416,7 +2412,7 @@ class TestASlotOverTwoTables:
         self, project, other_table, tmp_path, form, bound_other
     ):
         job = self._job(tmp_path, self._others().where(subject_id="m1"))
-        slot = job.nodes_by_label["events"]
+        slot = job.nodes["events"]
         before = (job.database, slot.bound_source)
         other_read = bound_other(self._others())
         events = _events().where(subject_id="m1")
@@ -2440,7 +2436,7 @@ class TestASlotOverTwoTables:
         self, project, other_table, tmp_path, run
     ):
         job = self._job(tmp_path, self._others().where(subject_id="m1"))
-        job.nodes_by_label["events"]._bind(
+        job.nodes["events"]._bind(
             _events().semi_join(self._others().where(subject_id="m2"))
         )
         scans = len(fake_spiral_sdk.scan_log)
@@ -2451,7 +2447,7 @@ class TestASlotOverTwoTables:
             elif run == "job.run_async":
                 asyncio.run(asyncio.wait_for(job.run_async(), timeout=120))
             else:
-                job.nodes_by_label["both"].run()
+                job.nodes["both"].run()
         assert len(fake_spiral_sdk.scan_log) == scans
 
     @pytest.mark.parametrize("order", ["events first", "others first"])
@@ -2470,7 +2466,7 @@ class TestASlotOverTwoTables:
         )
         job.bind(sources={"events": stream})
         job.run()
-        rows = job.nodes_by_label["rename"].as_table()
+        rows = job.nodes["rename"].as_table()
         assert sorted(rows.column("timestamp").to_pylist()) == [4, 5]
 
     @pytest.mark.parametrize("mode", _CACHING, ids=lambda m: m.name)
@@ -2525,9 +2521,7 @@ class TestBindingTwoSlotsOverOneSource:
 
     @staticmethod
     def _bound(job: PipelineJob) -> tuple[Any, Any]:
-        return job.nodes_by_label["events"].bound_source, job.nodes_by_label[
-            "pick"
-        ].bound_source
+        return job.nodes["events"].bound_source, job.nodes["pick"].bound_source
 
     @pytest.mark.parametrize("order", ["events first", "pick first"])
     def test_one_restricted_object_for_both_slots_is_accepted(
@@ -2549,7 +2543,7 @@ class TestBindingTwoSlotsOverOneSource:
             "pick": Condition.of(subject_id="m2", flag=True),
         }
         assert sorted(
-            job.nodes_by_label["rename"].as_table().column("timestamp").to_pylist()
+            job.nodes["rename"].as_table().column("timestamp").to_pylist()
         ) == [4, 5]
 
     @pytest.mark.parametrize("order", ["events first", "pick first"])
@@ -2607,7 +2601,7 @@ class TestBindingTwoSlotsOverOneSource:
 
         job.bind(sources={slot: new})
 
-        assert job.nodes_by_label[slot].bound_source is new
+        assert job.nodes[slot].bound_source is new
         assert job.run().conditions == {
             "events": Condition.of(subject_id="m1"),
             "pick": Condition.of(subject_id="m1"),

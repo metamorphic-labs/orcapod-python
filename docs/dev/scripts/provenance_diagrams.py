@@ -108,7 +108,7 @@ def render() -> dict[str, str]:
         _ = job.run()
         # One firing rate: its path covers the sources, the Join and rates, not the
         # grouping after them; its result was reused (an equal input computed it).
-        trace = job.nodes_by_label["rates"].trace(
+        trace = job.nodes["rates"].trace(
             {"subject_id": "mouse_02", "session": "s1", "probe": "imec1", "unit": 2},
             "rate_hz",
         )
@@ -123,7 +123,7 @@ def render() -> dict[str, str]:
                 label="imec0_rates",
             )
         _ = imec0.run()
-        node = imec0.nodes_by_label["imec0_rates"]
+        node = imec0.nodes["imec0_rates"]
         return {
             "provenance-diagram-plain.svg": _standalone_svg(job.diagram()),
             "provenance-diagram-trace.svg": _standalone_svg(

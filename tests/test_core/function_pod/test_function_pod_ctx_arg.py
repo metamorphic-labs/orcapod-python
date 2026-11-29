@@ -123,8 +123,8 @@ def test_context_parameter_distinguishes_job_branches(
         return job
 
     job = build_job()
-    plain_node = job.nodes_by_label["plain"]
-    context_node = job.nodes_by_label["contextual"]
+    plain_node = job.nodes["plain"]
+    context_node = job.nodes["contextual"]
     assert plain_node.pipeline_hash() != context_node.pipeline_hash()
     assert plain_node.content_hash() != context_node.content_hash()
     assert plain_node.node_identity_path[-1] != context_node.node_identity_path[-1]
@@ -139,8 +139,8 @@ def test_context_parameter_distinguishes_job_branches(
     assert sorted(plain_node.as_table()["sum"].to_pylist()) == [12, 23]
     assert sorted(context_node.as_table()["sum"].to_pylist()) == [112, 123]
 
-    plain_batch = job.nodes_by_label["plain_batch"]
-    context_batch = job.nodes_by_label["context_batch"]
+    plain_batch = job.nodes["plain_batch"]
+    context_batch = job.nodes["context_batch"]
     assert plain_batch.pipeline_hash() != context_batch.pipeline_hash()
     plain_columns = {
         col
@@ -155,12 +155,8 @@ def test_context_parameter_distinguishes_job_branches(
     assert len(plain_columns) == len(context_columns) == 2
     assert plain_columns.isdisjoint(context_columns)
 
-    plain_join = job.nodes_by_label["plain_join"].as_table(
-        columns={"system_tags": True}
-    )
-    context_join = job.nodes_by_label["context_join"].as_table(
-        columns={"system_tags": True}
-    )
+    plain_join = job.nodes["plain_join"].as_table(columns={"system_tags": True})
+    context_join = job.nodes["context_join"].as_table(columns={"system_tags": True})
     assert sorted(plain_join["sum"].to_pylist()) == [12, 23]
     assert sorted(context_join["sum"].to_pylist()) == [112, 123]
     plain_tags, contextual_tags = (
@@ -180,9 +176,7 @@ def test_context_parameter_distinguishes_job_branches(
     assert (asyncio.run(reopened.run_async()) if async_path else reopened.run()).ok
     assert sorted(delivered) == [(10, 2), (20, 3)]
     assert sorted(tapped) == [(112, 8), (123, 17)]
-    assert sorted(
-        reopened.nodes_by_label["contextual"].as_table()["sum"].to_pylist()
-    ) == [
+    assert sorted(reopened.nodes["contextual"].as_table()["sum"].to_pylist()) == [
         112,
         123,
     ]
@@ -323,7 +317,7 @@ def test_context_parameter_isolates_result_caches(
         ) as job:
             pod.process(source, label=label)
         assert (asyncio.run(job.run_async()) if async_path else job.run()).ok
-        assert job.nodes_by_label[label].as_table()["result"].to_pylist() == [value]
+        assert job.nodes[label].as_table()["result"].to_pylist() == [value]
 
     assert delivered == ["ctx", "invocation"]
     result_suffix = (
@@ -421,7 +415,7 @@ def test_context_results_fit_existing_database_depth(cache_kind: str) -> None:
             with PipelineJob(name=("one", "two"), database=database) as job:
                 action.pod(source, label="action")
             assert job.run().ok
-            assert job.nodes_by_label["action"].as_table()["result"].to_pylist() == [11]
+            assert job.nodes["action"].as_table()["result"].to_pylist() == [11]
     else:
         for _ in range(2):
             assert [
@@ -859,7 +853,7 @@ def test_reopening_pre_context_identity_completions(
         expected_deliveries.append(("function", 0))
     if only_downstream_log:
         expected_deliveries.append(("tap", 100))
-        assert job.nodes_by_label["tap"].as_table()["result"].to_pylist() == [100]
+        assert job.nodes["tap"].as_table()["result"].to_pylist() == [100]
     assert delivered == expected_deliveries
     assert DeltaTableDatabase(root).get_all_records(expected_path) == before
 
@@ -937,9 +931,7 @@ def test_pre_context_cache_only_results(
                 pod.process(source, label="action")
             summary = asyncio.run(job.run_async()) if async_path else job.run()
             assert summary.ok
-            assert job.nodes_by_label["action"].as_table()["result"].to_pylist() == [
-                110
-            ]
+            assert job.nodes["action"].as_table()["result"].to_pylist() == [110]
         else:
             stream = pod.process(source)
             if async_path:
@@ -1023,12 +1015,8 @@ def test_current_sibling_log_is_not_a_previous_context_completion(
     run(job)
     reopened = build_job()
     run(reopened)
-    assert reopened.nodes_by_label["plain_tap"].as_table()["result"].to_pylist() == [
-        110
-    ]
-    assert reopened.nodes_by_label["context_tap"].as_table()["result"].to_pylist() == [
-        210
-    ]
+    assert reopened.nodes["plain_tap"].as_table()["result"].to_pylist() == [110]
+    assert reopened.nodes["context_tap"].as_table()["result"].to_pylist() == [210]
     assert sorted(deliveries) == [("function", 10), ("tap", 110), ("tap", 210)]
 
     if scenario.startswith("remove_plain"):
@@ -1038,9 +1026,9 @@ def test_current_sibling_log_is_not_a_previous_context_completion(
         run(retained)
         run(retained)
         run(build_job(keep_plain=False, value=value))
-        assert retained.nodes_by_label["context_tap"].as_table()[
-            "result"
-        ].to_pylist() == [value + 200]
+        assert retained.nodes["context_tap"].as_table()["result"].to_pylist() == [
+            value + 200
+        ]
         expected = [("function", 11), ("tap", 211)] if value == 11 else []
         assert deliveries == expected
         run(build_job(value=value))
@@ -1121,25 +1109,18 @@ def test_saved_context_function_keeps_its_results_and_downstream_node(
         saved.write_text(json.dumps(payload))
 
     loaded = PipelineJob.load(saved)
-    contextual_node = loaded.nodes_by_label["contextual"]
+    contextual_node = loaded.nodes["contextual"]
     assert contextual_node.node_type == "side_effect_function"
     assert (
-        contextual_node.node_identity_path
-        == job.nodes_by_label["contextual"].node_identity_path
+        contextual_node.node_identity_path == job.nodes["contextual"].node_identity_path
     )
     assert contextual_node.as_source().as_table()["result"].to_pylist() == [100]
     loaded.bind(sources={"input": source})
     assert loaded.run(load_only=True).ok
     for label in ("contextual", "tap"):
-        assert (
-            loaded.nodes_by_label[label].pipeline_hash()
-            == job.nodes_by_label[label].pipeline_hash()
-        )
-        assert (
-            loaded.nodes_by_label[label].content_hash()
-            == job.nodes_by_label[label].content_hash()
-        )
-        assert loaded.nodes_by_label[label].as_table()["result"].to_pylist() == [100]
+        assert loaded.nodes[label].pipeline_hash() == job.nodes[label].pipeline_hash()
+        assert loaded.nodes[label].content_hash() == job.nodes[label].content_hash()
+        assert loaded.nodes[label].as_table()["result"].to_pylist() == [100]
     assert delivered == [0, 100]
 
     del descriptor["fall_through_tags"]

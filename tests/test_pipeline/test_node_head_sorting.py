@@ -134,9 +134,7 @@ def test_a_function_nodes_head_is_the_prefix_of_as_table_in_any_completion_order
     head(n, cfg) == as_table(cfg)[:n]."""
     store = _store(store_kind, tmp_path)
     job = _run(run_kind, store)
-    assert _held_order(job.nodes_by_label["node"]) != sorted(
-        _held_order(job.nodes_by_label["node"])
-    )
+    assert _held_order(job.nodes["node"]) != sorted(_held_order(job.nodes["node"]))
     CALLS.clear()
     fresh = _build(
         triple.pod if run_kind == "sync" else REVERSE_TRIPLE,
@@ -146,7 +144,7 @@ def test_a_function_nodes_head_is_the_prefix_of_as_table_in_any_completion_order
     # A node shows its current run only (ITL-1095): the new job's run reads its rows from
     # the database, in the database's order, and computes nothing.
     fresh.run()
-    for node in (job.nodes_by_label["node"], fresh.nodes_by_label["node"]):
+    for node in (job.nodes["node"], fresh.nodes["node"]):
         head = node.head(n, **CONFIGS[config])
         assert head.status is ViewStatus.ROWS
         assert head.table.equals(node.as_table(**CONFIGS[config]).slice(0, n))
@@ -160,7 +158,7 @@ def test_head_sorts_only_when_asked_to(
 ) -> None:
     """The default head keeps the node's order; sort_by_tags and all_info sort by tag."""
     job = _run(run_kind, _store(store_kind, tmp_path))
-    node = job.nodes_by_label["node"]
+    node = job.nodes["node"]
     held = _held_order(node)
     assert held != sorted(held)
     assert node.head(N_ROWS).table.column("id").to_pylist() == held
@@ -242,7 +240,7 @@ def _tie_run(kind: str) -> Any:
         with job:
             _ = pod(_tie_source(), label="node")
         job.run(orchestrator=AsyncPipelineOrchestrator())
-    return job.nodes_by_label["node"]
+    return job.nodes["node"]
 
 
 async def tie_last_row_first(x: int) -> int:
@@ -300,10 +298,8 @@ def test_a_nodes_preview_is_the_same_after_any_completion_order(
         triple.pod, _store(store_kind, tmp_path / "a"), list(range(N_ROWS))
     )
     ascending.run(orchestrator=SyncPipelineOrchestrator())
-    sync_node = ascending.nodes_by_label["node"]
-    async_node = _run("async", _store(store_kind, tmp_path / "b")).nodes_by_label[
-        "node"
-    ]
+    sync_node = ascending.nodes["node"]
+    async_node = _run("async", _store(store_kind, tmp_path / "b")).nodes["node"]
     assert _held_order(sync_node) != _held_order(async_node)
     assert sync_node._repr_html_() == async_node._repr_html_()
     html = async_node._repr_html_()

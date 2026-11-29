@@ -894,7 +894,7 @@ def test_an_exhausted_channel_never_yields_rows_later() -> None:
     job = PipelineJob(name="exhausted", database=InMemoryArrowDatabase())
     with job:
         _ = SelectDataColumns(["subject", "trial", "note"])(source(), label="selected")
-    node = job.nodes_by_label["selected"]
+    node = job.nodes["selected"]
 
     async def before_run() -> Any:
         channel = node.open_channel()

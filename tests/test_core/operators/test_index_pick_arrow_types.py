@@ -700,7 +700,7 @@ async def test_rewired_projection_uses_current_input(
     with job:
         filtered = original.polars_filter(x=1, label="upstream")
         _ = op(filtered, label="projection")
-    upstream, node = job.nodes_by_label["upstream"], job.nodes_by_label["projection"]
+    upstream, node = job.nodes["upstream"], job.nodes["projection"]
     assert isinstance(upstream, OperatorJobNode)
     assert isinstance(node, OperatorJobNode)
     _ = upstream.pipeline_hash()

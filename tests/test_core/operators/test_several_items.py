@@ -907,11 +907,11 @@ def test_an_operator_node_stores_one_column_order_on_both_orchestrators(
             sources = _sources((MAIN, P), 0, DATA_FIRST_REVERSED, role)
             with job:
                 make_op()(*sources[: 2 if make_op is Join else 1], label="op")
-            job.nodes_by_label["op"].attach_databases(
+            job.nodes["op"].attach_databases(
                 pipeline_database=database.at("order"), cache_mode=CacheMode.LOG
             )
             job.run(orchestrator=orchestrator())
-            tables.append(job.nodes_by_label["op"].as_table(all_info=True))
+            tables.append(job.nodes["op"].as_table(all_info=True))
         assert tables[0].column_names == tables[1].column_names
         # The tags first, in the input's tag order.
         tags = ["t1", "t2", "t3"] if make_op is Join else ["t1", "t3"]

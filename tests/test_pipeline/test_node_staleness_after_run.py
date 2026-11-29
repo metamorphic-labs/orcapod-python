@@ -177,7 +177,7 @@ def _job(store: ArrowDatabaseProtocol) -> PipelineJob:
         Join()(scaled, b, label="joined")
         GroupBy(by=["g"])(scaled, label="grouped")
     # OperatorNode.attach_databases is the public way to store an operator's rows.
-    job.nodes_by_label["joined"].attach_databases(
+    job.nodes["joined"].attach_databases(
         pipeline_database=store.at("itl1042"), cache_mode=CacheMode.LOG
     )
     return job
@@ -196,9 +196,7 @@ def _run(job: PipelineJob, orchestrator: str, *, gated: bool) -> None:
 def _computed_nodes(job: PipelineJob) -> dict[str, Any]:
     """The job's nodes that compute and keep results (every node with ``is_stale``)."""
     return {
-        label: node
-        for label, node in job.nodes_by_label.items()
-        if hasattr(node, "is_stale")
+        label: node for label, node in job.nodes.items() if hasattr(node, "is_stale")
     }
 
 
@@ -260,8 +258,8 @@ def test_heads_show_the_rows_after_the_function_node_is_read(
     """Reading ``scaled`` first does not make ``joined`` or ``grouped`` look stale."""
     job = _job(_store(store_kind, tmp_path))
     _run(job, orchestrator, gated=gated)
-    _ = job.nodes_by_label["scaled"].as_table()
-    _ = list(job.nodes_by_label["scaled"].iter_data())
+    _ = job.nodes["scaled"].as_table()
+    _ = list(job.nodes["scaled"].iter_data())
     for label, node in _computed_nodes(job).items():
         head = node.head(100)
         table = node.as_table()
@@ -269,9 +267,9 @@ def test_heads_show_the_rows_after_the_function_node_is_read(
         assert head.table.num_rows == table.num_rows == len(list(node.iter_data()))
         assert head.table.equals(table), label
         assert not node.is_stale, label
-    assert job.nodes_by_label["scaled"].as_table().num_rows == len(A_IDS)
-    assert job.nodes_by_label["joined"].as_table().num_rows == len(A_IDS)
-    assert job.nodes_by_label["grouped"].as_table().num_rows == 2
+    assert job.nodes["scaled"].as_table().num_rows == len(A_IDS)
+    assert job.nodes["joined"].as_table().num_rows == len(A_IDS)
+    assert job.nodes["grouped"].as_table().num_rows == 2
 
 
 @pytest.mark.parametrize(("orchestrator", "store_kind", "gated"), RUNS)
@@ -300,7 +298,7 @@ def test_a_second_run_leaves_no_node_stale(
     """A second run of the same job computes nothing again and leaves nothing stale."""
     job = _job(_store(store_kind, tmp_path))
     _run(job, orchestrator, gated=gated)
-    _ = job.nodes_by_label["scaled"].as_table()
+    _ = job.nodes["scaled"].as_table()
     CALLS.clear()
     _run(job, orchestrator, gated=False)
     assert CALLS == []

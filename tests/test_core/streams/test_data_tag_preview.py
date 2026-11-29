@@ -248,18 +248,18 @@ def test_job_nodes_know_their_data_tags(orchestrator: str) -> None:
         scaled = scale.pod(_source(), label="scaled")
         _ = SelectDataColumns(["unit", "time", "scaled"])(scaled, label="sel")
     for label in ("scaled", "sel"):
-        head = job.nodes_by_label[label].head()
+        head = job.nodes[label].head()
         assert head.status is ViewStatus.NOT_COMPUTED
-        assert head.data_tag_columns == _data_tags_of(job.nodes_by_label[label]), label
+        assert head.data_tag_columns == _data_tags_of(job.nodes[label]), label
     assert CALLS == []
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     for label in ("scaled", "sel"):
-        node = job.nodes_by_label[label]
+        node = job.nodes[label]
         for name, view in _views(node.head()).items():
             assert view.data_tag_columns == _in_view_order(view), (label, name)
         view = node.run()
         assert view.data_tag_columns == _in_view_order(view), label
-    stored = job.nodes_by_label["scaled"].as_source()
+    stored = job.nodes["scaled"].as_source()
     assert stored.head().data_tag_columns == _data_tags_of(stored)
 
 
@@ -285,7 +285,7 @@ def test_a_loaded_job_knows_its_data_tags(tmp_path: Path) -> None:
     CALLS.clear()
 
     loaded = PipelineJob.load(str(saved))
-    node = loaded.nodes_by_label["scaled"]
+    node = loaded.nodes["scaled"]
     assert node.head().status is ViewStatus.NOT_COMPUTED
     assert node.head().data_tag_columns == _data_tags_of(node)
     stored = node.as_source().head()
@@ -303,7 +303,7 @@ def test_a_derived_source_view_knows_its_data_tags() -> None:
     with job:
         _ = scale.pod(_source(), label="scaled")
     _ = job.run()
-    derived = job.nodes_by_label["scaled"].as_source()
+    derived = job.nodes["scaled"].as_source()
     assert isinstance(derived, DerivedSource)
     expected = _data_tags_of(derived)
     assert derived.run().data_tag_columns == expected
@@ -379,8 +379,8 @@ def test_job_preview_with_data_tags_writes_nothing() -> None:
             InMemoryArrowDatabase, "add_record", side_effect=AssertionError("write")
         ),
     ):
-        _ = job.nodes_by_label["scaled"]._repr_html_()
-        _ = str(job.nodes_by_label["scaled"].head())
+        _ = job.nodes["scaled"]._repr_html_()
+        _ = str(job.nodes["scaled"].head())
     assert CALLS == []
 
 
@@ -676,14 +676,14 @@ def test_job_nodes_show_the_marks(orchestrator: str) -> None:
         scaled = scale.pod(_source(), label="scaled")
         _ = SelectDataColumns(["unit", "time", "scaled"])(scaled, label="sel")
     for label in ("scaled", "sel"):
-        _check_display(job.nodes_by_label[label].head())
+        _check_display(job.nodes[label].head())
     _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
     for label in ("scaled", "sel"):
-        node = job.nodes_by_label[label]
+        node = job.nodes[label]
         _check_display(node.head())
         _check_display(node.run())
         assert HTML_LEGEND["data-tag"] in node._repr_html_()
-    _check_display(job.nodes_by_label["scaled"].as_source().head())
+    _check_display(job.nodes["scaled"].as_source().head())
     # Only the run called the function, once per row.
     assert len(CALLS) == len(ROWS)
 

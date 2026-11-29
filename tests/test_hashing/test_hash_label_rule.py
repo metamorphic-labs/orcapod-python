@@ -613,7 +613,7 @@ class TestNamesHoldBareDigests:
         November 11, 2026): a source-kind prefix, then the labelled hash.
         """
         job, _ = _run_job()
-        node = job.nodes_by_label["double"]
+        node = job.nodes["double"]
         labelled = node.content_hash().to_string()
         assert labelled.startswith("semantic_v1:")
 

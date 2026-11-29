@@ -79,7 +79,7 @@ def test_an_operator_whose_result_type_follows_its_data_fails_before_the_write(
         job = PipelineJob(name="itl1403", database=database)
         with job:
             _ItemNullabilityFromValues()(_source(keys, values), label="shape")
-        job.nodes_by_label["shape"].attach_databases(database, cache_mode=CacheMode.LOG)
+        job.nodes["shape"].attach_databases(database, cache_mode=CacheMode.LOG)
         _run(job, use_async)
         database.flush()
 
@@ -154,7 +154,7 @@ def test_annotated_list_reaches_delta_operator_log(
     job = PipelineJob(name="itl1372", database=database)
     with job:
         stream.map_data({"x": "z"}, label="renamed")
-    job.nodes_by_label["renamed"].attach_databases(database, cache_mode=CacheMode.LOG)
+    job.nodes["renamed"].attach_databases(database, cache_mode=CacheMode.LOG)
     with pytest.raises(OrcapodDatabaseWriteError) as error:
         _run(job, use_async)
     cause = error.value.__cause__

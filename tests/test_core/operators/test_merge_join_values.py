@@ -518,11 +518,11 @@ def test_a_job_stores_and_reads_back_every_value(
     job = PipelineJob(name="merge_exact", database=database)
     with job:
         _ = MergeJoin()(left, right, label="merged")
-    job.nodes_by_label["merged"].attach_databases(
+    job.nodes["merged"].attach_databases(
         pipeline_database=database.at("merge_exact"), cache_mode=CacheMode.LOG
     )
     job.run(orchestrator=orchestrator())
-    node: StreamProtocol = job.nodes_by_label["merged"]
+    node: StreamProtocol = job.nodes["merged"]
     assert _exact_lists(list(node.iter_data())) == expected
-    stored = job.nodes_by_label["merged"].as_source()
+    stored = job.nodes["merged"].as_source()
     assert _exact_lists(list(stored.iter_data())) == expected

@@ -224,7 +224,7 @@ def _job_rows(
     with PipelineJob(name="tokens", database=InMemoryArrowDatabase()) as job:
         source.drop_nulls(dropped, label="kept")
     job.run(orchestrator=orchestrator)
-    return job.nodes_by_label["kept"].as_table(all_info=True)
+    return job.nodes["kept"].as_table(all_info=True)
 
 
 def _row_counts(table: pa.Table) -> collections.Counter[tuple[tuple[str, Any], ...]]:

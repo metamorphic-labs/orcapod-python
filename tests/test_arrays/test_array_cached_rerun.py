@@ -63,13 +63,13 @@ SCRIPT = textwrap.dedent(
         AsyncPipelineOrchestrator().run(job.dag)
 
     out = {"arrays": {}, "hashes": {}}
-    for t, d in job.nodes_by_label["identity_all"].iter_data():
+    for t, d in job.nodes["identity_all"].iter_data():
         y = d.as_dict()["y"]
         out["arrays"][t.as_dict()["k"]] = [
             type(y).__name__, y.dtype.str, list(y.shape), y.tobytes().hex()
         ]
     for label in ("identity_all", "identity_numeric", "total"):
-        node = job.nodes_by_label[label]
+        node = job.nodes[label]
         out["hashes"][label] = [
             node.content_hash().to_string(),
             node.pipeline_hash().to_string(),

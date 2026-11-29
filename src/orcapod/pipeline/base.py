@@ -207,11 +207,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         return self._nodes.copy()
 
     @property
-    def nodes_by_label(self) -> dict[str, Any]:
-        """Copy of the display-label index of the compiled nodes."""
-        return self._nodes.copy()
-
-    @property
     def source_pods(self) -> dict[str, Any]:
         """Copy of compiled nodes that are source nodes (label → node)."""
         return {k: v for k, v in self._nodes.items() if v.node_type == "source"}

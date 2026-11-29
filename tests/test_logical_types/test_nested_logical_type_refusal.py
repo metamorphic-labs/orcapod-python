@@ -247,7 +247,7 @@ def test_an_accepted_type_reads_back_as_declared(case: str) -> None:
     job.run()
 
     expected = _skeleton(value)
-    node = job.nodes_by_label["produce"]
+    node = job.nodes["produce"]
     stored = node.as_source()
     for stream in (node, stored):
         (_, data), *rest = list(stream.iter_data())
@@ -347,7 +347,7 @@ _SCRIPT = textwrap.dedent(
         job.save(work + "/job.json")
     else:
         job = PipelineJob.load(work + "/job.json", database=DeltaTableDatabase(work + "/store"))
-    _, data = next(iter(job.nodes_by_label["produce"].as_source().iter_data()))
+    _, data = next(iter(job.nodes["produce"].as_source().iter_data()))
     print(json.dumps({
         "value": classes.skeleton(data.as_dict()["out"]),
         "row_hash": data.content_hash().to_string(),

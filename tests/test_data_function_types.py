@@ -257,7 +257,7 @@ def test_a_job_writes_its_result_and_pipeline_tables_at_the_declared_paths(
     assert field.nullable
     assert stored[OUTPUT_KEYS].to_pylist() == [keys, keys]
 
-    records = job.nodes_by_label["fn"].get_all_records()
+    records = job.nodes["fn"].get_all_records()
     assert records is not None
     expected = {
         "one": [(7,), (11,)],
@@ -303,7 +303,7 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
     old_database.flush()
 
     loaded = PipelineJob.load(path, database=old_database)
-    records = loaded.nodes_by_label["fn"].get_all_records(columns={"meta": True})
+    records = loaded.nodes["fn"].get_all_records(columns={"meta": True})
     assert records is not None
     assert records.schema.field(OUTPUT_KEYS) == pa.field(
         OUTPUT_KEYS, pa.large_list(pa.large_string())
@@ -313,7 +313,7 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
         (12, "3-4"),
         (30, "5-6"),
     ]
-    derived = loaded.nodes_by_label["fn"].as_source().as_table(all_info=True)
+    derived = loaded.nodes["fn"].as_source().as_table(all_info=True)
     assert sorted(
         zip(derived["product"].to_pylist(), derived["label"].to_pylist())
     ) == [
@@ -322,7 +322,7 @@ def test_a_job_reads_and_reuses_results_from_before_output_keys_were_stored(
     ]
 
     replay = build_job(old_database)
-    counts = replay.run(orchestrator=orchestrator()).nodes_by_label["fn"]
+    counts = replay.run(orchestrator=orchestrator()).nodes["fn"]
     assert (counts.computed, counts.reused) == (0, 2)
 
 
@@ -372,7 +372,7 @@ def test_a_job_joins_legacy_ephemeral_results_with_current_results(
     legacy.flush()
 
     job = run_job("new", 5, legacy, write_ephemeral=False)
-    node = job.nodes_by_label["fn"]
+    node = job.nodes["fn"]
     expected = [("new", 20, "5-4"), ("old", 12, "3-4")]
     for table in (node.get_all_records(), node.as_source().as_table(all_info=True)):
         assert table is not None
@@ -457,7 +457,7 @@ def _run_and_fingerprint(name: str) -> dict[str, Any]:
     with job:
         pod(_source(), label="fn")
     job.run()
-    node = job.nodes_by_label["fn"]
+    node = job.nodes["fn"]
     paths = database.list_table_paths()
     result_path = next(p for p in paths if "_result" in p)
     pipeline_path = next(p for p in paths if "_result" not in p)
@@ -537,7 +537,7 @@ def test_a_saved_job_names_the_type_and_major_and_loads_with_the_librarys_revisi
     loaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "store"))
     rows = sorted(
         tuple(data[k] for k in keys)
-        for _, data in loaded.nodes_by_label["fn"].as_source().iter_data()
+        for _, data in loaded.nodes["fn"].as_source().iter_data()
     )
     assert rows == sorted(three(x, y) for x, y in ((3, 4), (5, 6)))
 
@@ -546,7 +546,7 @@ def test_a_saved_job_names_the_type_and_major_and_loads_with_the_librarys_revisi
     rev2 = dataclasses.replace(PYTHON_FUNCTION, revision=2)
     monkeypatch.setitem(data_function.DECLARATIONS, rev2.type_id, rev2)
     reloaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "store"))
-    assert list(reloaded.nodes_by_label["fn"].as_source().iter_data()) == []
+    assert list(reloaded.nodes["fn"].as_source().iter_data()) == []
 
 
 # ---------------------------------------------------------------------------
@@ -798,7 +798,7 @@ def test_a_plain_pod_reports_results_of_another_revision_and_recomputes(
         job = _revision_job(database, compute, ctx=False)
         job.run(orchestrator=orchestrator())
     assert sorted(DELIVERED) == [1, 1, 2, 2]
-    assert sorted(d["y"] for _, d in job.nodes_by_label["fn"].iter_data()) == [2, 4]
+    assert sorted(d["y"] for _, d in job.nodes["fn"].iter_data()) == [2, 4]
     assert any("rev1/rdb_v1" in record.getMessage() for record in caplog.records)
 
 

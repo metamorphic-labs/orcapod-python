@@ -181,7 +181,7 @@ def test_a_job_node_read_partially_then_in_full_has_every_row(
         if orchestrator == "sync"
         else AsyncPipelineOrchestrator()
     )
-    node = job.nodes_by_label["node"]
+    node = job.nodes["node"]
     partial = iter(node.iter_data())
     next(partial), next(partial)
     del partial

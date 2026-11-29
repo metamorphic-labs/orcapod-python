@@ -236,7 +236,7 @@ def test_a_saved_pipeline_keeps_a_metadata_form_slot(tmp_path: Path) -> None:
     assert config["data_schema"]["x"].startswith("extension<orcapod.path;")
     loaded = Pipeline.load(path)
     assert (
-        loaded.nodes_by_label["renamed"].pipeline_hash()
+        loaded.nodes["renamed"].pipeline_hash()
         == pipeline.nodes["renamed"].pipeline_hash()
     )
 
@@ -343,7 +343,7 @@ def test_a_slot_declared_in_metadata_form_binds_its_logical_type(form: str) -> N
         }
     )
     job.run()
-    assert job.nodes_by_label["renamed"].as_table().num_rows == 2
+    assert job.nodes["renamed"].as_table().num_rows == 2
 
 
 def test_a_slot_declared_in_metadata_form_refuses_another_logical_type() -> None:
@@ -410,8 +410,8 @@ def test_a_loaded_read_only_operator_keeps_its_arrow_types(
     job.save(path)
     loaded = PipelineJob.load(path, database=database)
 
-    original = job.nodes_by_label["ro"].as_source()
-    reloaded = loaded.nodes_by_label["ro"].as_source()
+    original = job.nodes["ro"].as_source()
+    reloaded = loaded.nodes["ro"].as_source()
     assert reloaded.pipeline_hash() == original.pipeline_hash()
     assert reloaded.content_hash() == original.content_hash()
     assert reloaded.arrow_schemas == original.arrow_schemas
@@ -466,12 +466,12 @@ def test_a_loaded_read_only_operator_has_its_saved_arrow_types_with_no_rows(
     job = PipelineJob(name="read_only_narrow", database=database)
     with job:
         Index("l", 0, "l0")(source, label="ro")
-    original = job.nodes_by_label["ro"]
+    original = job.nodes["ro"]
     expected = original.as_table()  # not run: its zero-row table
     assert expected.num_rows == 0
     path = tmp_path / "job.json"
     job.save(path)
-    loaded = PipelineJob.load(path, database=database).nodes_by_label["ro"]
+    loaded = PipelineJob.load(path, database=database).nodes["ro"]
     assert loaded._operator is None  # pyright: ignore[reportAttributeAccessIssue]  # the case under test
     for got in (loaded.as_table(), loaded.head().table):
         assert got.num_rows == 0
@@ -506,11 +506,11 @@ def test_a_loaded_read_only_operator_replays_an_empty_store_with_its_saved_types
     through ``_make_empty_table``), never the Python schema's ``int64`` (CodeRabbit
     on PR 454)."""
     job = _narrow_job(layout, InMemoryArrowDatabase())
-    expected = job.nodes_by_label["ro"].as_table()  # not run: its zero-row table
+    expected = job.nodes["ro"].as_table()  # not run: its zero-row table
     path = tmp_path / "job.json"
     job.save(path)
     empty = InMemoryArrowDatabase()
-    loaded = PipelineJob.load(path, database=empty).nodes_by_label["ro"]
+    loaded = PipelineJob.load(path, database=empty).nodes["ro"]
     assert loaded._operator is None  # pyright: ignore[reportAttributeAccessIssue]  # the case under test
     loaded.attach_databases(
         pipeline_database=empty.at("read_only_narrow"), cache_mode=CacheMode.REPLAY
@@ -735,10 +735,10 @@ class TestNestedIdentifier:
             pipeline.save(path)
             loaded = Pipeline.load(path)
             assert (
-                loaded.nodes_by_label["renamed"].pipeline_hash()
+                loaded.nodes["renamed"].pipeline_hash()
                 == pipeline.nodes["renamed"].pipeline_hash()
             ), label
-            loaded_slot = loaded.nodes_by_label["src"]
+            loaded_slot = loaded.nodes["src"]
             # After the load: the source's Python schema, Arrow schema and hash.
             assert loaded_slot.pipeline_hash() == source.pipeline_hash(), label
             assert loaded_slot.output_schema() == source.output_schema(), label
@@ -751,7 +751,7 @@ class TestNestedIdentifier:
                 MapData({"x": "z"})(loaded_slot, label="renamed")
             job.bind(sources={"src": self._stream(table)})
             job.run()
-            assert job.nodes_by_label["renamed"].as_table().num_rows == 2, label
+            assert job.nodes["renamed"].as_table().num_rows == 2, label
 
 
 def _without_identifiers(arrow_type: pa.DataType) -> pa.DataType:
@@ -992,7 +992,7 @@ def test_a_slot_with_two_map_columns_saves_and_loads_exactly(
     path = tmp_path / "pipeline.json"
     pipeline.save(path)
     loaded = Pipeline.load(path)
-    loaded_slot = loaded.nodes_by_label["src"]
+    loaded_slot = loaded.nodes["src"]
     original_types, loaded_types = (
         typed_arrow_schemas(slot),
         typed_arrow_schemas(loaded_slot),
@@ -1011,7 +1011,7 @@ def test_a_slot_with_two_map_columns_saves_and_loads_exactly(
     assert fresh_table is not None and slot_table is not None
     assert fresh_table.column_names == slot_table.column_names
     assert (
-        loaded.nodes_by_label["renamed"].pipeline_hash()
+        loaded.nodes["renamed"].pipeline_hash()
         == pipeline.nodes["renamed"].pipeline_hash()
     )
 

@@ -109,7 +109,7 @@ def test_v02_rows_are_ignored_recomputed_and_kept(
     assert CALLS == ["plus_two"] * len(ARRAYS)
     rows = [
         (t.as_dict()["k"], d.as_dict()["y"])
-        for t, d in stored.nodes_by_label["double"].iter_data()
+        for t, d in stored.nodes["double"].iter_data()
     ]
     # Checked on the list: a dict would hide a row returned twice.
     assert sorted(k for k, _ in rows) == sorted(ARRAYS)
@@ -117,10 +117,8 @@ def test_v02_rows_are_ignored_recomputed_and_kept(
     for k, x in ARRAYS.items():
         assert doubled[k].dtype == x.dtype and np.array_equal(doubled[k], x * 2)
     for label in ("total", "direct_sum", "plus_one", "after_drop"):
-        assert sum(1 for _ in stored.nodes_by_label[label].iter_data()) == len(
-            ARRAYS
-        ), label
-        assert stored.nodes_by_label[label].as_table().num_rows == len(ARRAYS), label
+        assert sum(1 for _ in stored.nodes[label].iter_data()) == len(ARRAYS), label
+        assert stored.nodes[label].as_table().num_rows == len(ARRAYS), label
 
     # Nothing written by v0.2 was changed or removed.
     files_after = _files(store)
@@ -145,7 +143,7 @@ def test_reading_a_node_with_only_v02_rows_returns_nothing(
 ) -> None:
     """Before v0.3 has run, a node whose tables exist only at the v0.2 layout reads as empty."""
     files_before = _files(store)
-    node = build_job(store).nodes_by_label[label]
+    node = build_job(store).nodes[label]
     assert node.as_table().num_rows == 0
     assert node.get_all_records() is None
     assert _files(store) == files_before
@@ -164,4 +162,4 @@ def test_second_run_reuses_the_rows_of_this_version(store: Path) -> None:
     stored.run(load_only=True)
     assert CALLS == []
     for label in ("double", "total", "direct_sum", "plus_one", "after_drop"):
-        assert stored.nodes_by_label[label].as_table().num_rows == len(ARRAYS), label
+        assert stored.nodes[label].as_table().num_rows == len(ARRAYS), label

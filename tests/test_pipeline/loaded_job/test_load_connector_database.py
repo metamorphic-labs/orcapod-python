@@ -124,9 +124,7 @@ def _save_over(path: Path, databases: Databases, kind: str, **given: Any) -> Non
 
 
 def _values(job: PipelineJob) -> list[dict[str, Any]]:
-    rows = (
-        job.nodes_by_label["picked"].as_table().select(["a", "b", "s", "p"]).to_pylist()
-    )
+    rows = job.nodes["picked"].as_table().select(["a", "b", "s", "p"]).to_pylist()
     return sorted(rows, key=lambda row: row["a"])
 
 
@@ -233,7 +231,7 @@ def test_load_with_the_database_then_load_only(
     } == {"left": list(tag_order), "right": list(tag_order)}
     hashes = {
         label: (node.pipeline_hash(), node.content_hash())
-        for label, node in job.nodes_by_label.items()
+        for label, node in job.nodes.items()
     }
 
     # A new handle over the same place, as another process would make.
@@ -246,17 +244,17 @@ def test_load_with_the_database_then_load_only(
     )
     assert {
         label: (node.pipeline_hash(), node.content_hash())
-        for label, node in loaded.nodes_by_label.items()
+        for label, node in loaded.nodes.items()
     } == hashes
     if loaded_async:
         asyncio.run(loaded.run_async(load_only=True))
     else:
         loaded.run(load_only=True)
     assert _values(loaded) == EXPECTED
-    assert loaded.nodes_by_label["picked"].as_table().column_names == (
-        job.nodes_by_label["picked"].as_table().column_names
+    assert loaded.nodes["picked"].as_table().column_names == (
+        job.nodes["picked"].as_table().column_names
     )
-    _, joined_data = loaded.nodes_by_label["joined"].output_schema()
+    _, joined_data = loaded.nodes["joined"].output_schema()
     assert {"a", "b"}.issubset(joined_data) is data_tags
 
     again = tmp_path / "again.json"

@@ -75,8 +75,8 @@ def test_a_held_stream_is_released_once_its_successors_ran(
         step.pod(c.map_data({"y": "x"}), label="d")
     job.run()
     for label in ("b", "c", "d"):
-        job.nodes_by_label[label].clear_cache()
-    for node in job.nodes_by_label.values():
+        job.nodes[label].clear_cache()
+    for node in job.nodes.values():
         if node.label.startswith("MapData"):
             node.clear_cache()
 
@@ -107,6 +107,6 @@ def test_a_held_stream_is_released_once_its_successors_ran(
                 alive_at_c.append(any(ref() is not None for ref in held))
 
     summary = job.run(observer=AtC(), materialize_results=False)
-    assert summary.nodes_by_label["a"].held == 3
+    assert summary.nodes["a"].held == 3
     assert held
     assert alive_at_c == [False]

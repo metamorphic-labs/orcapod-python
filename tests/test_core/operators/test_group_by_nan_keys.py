@@ -221,7 +221,7 @@ def test_nan_keys_group_the_same_sync_and_async(width: int) -> None:
             with job:
                 _ = _source(list(rows), ["k"], width).group_by("k", label="grouped")
             job.run(orchestrator=orchestrator())
-            out = job.nodes_by_label["grouped"].as_table(all_info=True)
+            out = job.nodes["grouped"].as_table(all_info=True)
             assert out.column("v").to_pylist() == [[5, 4], [2, 1, 3], [6]]
             keys = out.column("k").combine_chunks().view(UNSIGNED[width])
             assert keys.to_pylist() == [BITS["0"][width], BITS["nan"][width], None]
@@ -297,7 +297,7 @@ def test_a_signaling_nan_key_groups_the_same_sync_and_async(
                     list(rows), ["k"], width, data_tag_key=data_tag_key
                 ).group_by("k", label="grouped")
             job.run(orchestrator=orchestrator())
-            node = job.nodes_by_label["grouped"]
+            node = job.nodes["grouped"]
             out = node.as_table(all_info=True)
             keys = out.column("k").combine_chunks().view(UNSIGNED[width])
             assert keys.to_pylist() == [BITS["0"][width], BITS["signaling_nan"][width]]
@@ -391,7 +391,7 @@ def test_a_float_backed_logical_key_groups_the_same_sync_and_async() -> None:
             with job:
                 _ = _logical_source(list(rows)).group_by("k", label="grouped")
             job.run(orchestrator=orchestrator())
-            node = job.nodes_by_label["grouped"]
+            node = job.nodes["grouped"]
             out = node.as_table(all_info=True)
             assert _logical_key_bits(out) == [BITS["0"][64], BITS["nan"][64], None]
             fingerprint = json.dumps(

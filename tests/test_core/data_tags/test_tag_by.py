@@ -419,17 +419,15 @@ def test_in_a_job_a_function_node_stores_the_new_tag_marked(
         tagged = TagBy("session")(computed, label="tag_by")
         double.pod(tagged, label="double")
     job.run(orchestrator=orchestrator())
-    assert job.nodes_by_label["tag_by"].keys() == (
+    assert job.nodes["tag_by"].keys() == (
         ("unit", "session"),
         ("unit", "session"),
     )
-    assert job.nodes_by_label["double"].keys() == (
+    assert job.nodes["double"].keys() == (
         ("unit", "session"),
         ("unit", "session", "y"),
     )
-    rows = sorted(
-        job.nodes_by_label["double"].as_table().to_pylist(), key=lambda r: r["unit"]
-    )
+    rows = sorted(job.nodes["double"].as_table().to_pylist(), key=lambda r: r["unit"])
     assert [(r["unit"], r["session"], r["y"]) for r in rows] == [
         (1, "s0", "s0s0"),
         (2, "s1", "s1s1"),
@@ -443,11 +441,8 @@ def test_in_a_job_a_function_node_stores_the_new_tag_marked(
 
     job.save(tmp_path / "job.json")
     loaded = PipelineJob.load(tmp_path / "job.json")
-    assert loaded.nodes_by_label["tag_by"].keys() == job.nodes_by_label["tag_by"].keys()
-    assert (
-        loaded.nodes_by_label["tag_by"].content_hash()
-        == job.nodes_by_label["tag_by"].content_hash()
-    )
+    assert loaded.nodes["tag_by"].keys() == job.nodes["tag_by"].keys()
+    assert loaded.nodes["tag_by"].content_hash() == job.nodes["tag_by"].content_hash()
 
 
 @op.function_pod(output_keys=["y"])
@@ -464,7 +459,7 @@ def test_a_logged_tag_by_node_stores_its_new_tag_marked(
     job = PipelineJob(name="ops", database=database)
     with job:
         _ = TagBy("trial")(_data_tag(), label="tag_by")
-    job.nodes_by_label["tag_by"].attach_databases(
+    job.nodes["tag_by"].attach_databases(
         pipeline_database=database.at("ops"), cache_mode=CacheMode.LOG
     )
     job.run(orchestrator=orchestrator())

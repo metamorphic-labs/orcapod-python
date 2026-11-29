@@ -180,7 +180,7 @@ def _rows(job: PipelineJob) -> list[tuple[Any, ...]]:
     """The node's rows, as sorted ``(t1, t2, t3, n, s)``."""
     return sorted(
         (row["t1"], row["t2"], row["t3"], row["n"], row["s"])
-        for row in job.nodes_by_label[LABEL].as_table().to_pylist()
+        for row in job.nodes[LABEL].as_table().to_pylist()
     )
 
 
@@ -237,7 +237,7 @@ def test_a_store_that_refuses_every_write_is_reported(
         ),
     }
     assert summary.ok
-    node = summary.nodes_by_label[LABEL]
+    node = summary.nodes[LABEL]
     assert (node.computed, node.reused, node.failed) == (N_ROWS, 0, 0)
     assert _rows(job) == EXPECTED_ROWS
     assert job.last_run is summary
@@ -605,7 +605,7 @@ def test_concrete_observer_uses_its_custom_contextualize(
         warnings.simplefilter("error", ObserverEventsLostWarning)
         summary = run_job(job, observer)
 
-    assert paths.count(job.nodes_by_label[LABEL].node_identity_path) == 1
+    assert paths.count(job.nodes[LABEL].node_identity_path) == 1
     assert database.refusals.writes == 2 * N_ROWS
     assert summary.lost_observer_events == {}
     assert summary.ok and _rows(job) == EXPECTED_ROWS
@@ -624,7 +624,7 @@ def test_unencodable_log_event_preserves_rows(
         summary = run_job(job, observer)
 
     assert len(caught) == 1
-    assert summary.nodes_by_label[LABEL].computed == N_ROWS
+    assert summary.nodes[LABEL].computed == N_ROWS
     assert summary.ok
     assert summary.lost_observer_events["logging"].count == N_ROWS
     assert _rows(job) == EXPECTED_ROWS
@@ -646,8 +646,8 @@ def test_promoted_row_warning_still_reports_observer_losses(
 
     summary = job.last_run
     assert summary is not None
-    assert summary.nodes_by_label[LABEL].computed == N_ROWS - 1
-    assert summary.nodes_by_label[LABEL].failed == 1
+    assert summary.nodes[LABEL].computed == N_ROWS - 1
+    assert summary.nodes[LABEL].failed == 1
     assert summary.lost_observer_events["status"].count == 2 * N_ROWS
     assert [warning.category for warning in caught] == [ObserverEventsLostWarning]
 
@@ -724,7 +724,7 @@ def test_observer_warning_interrupt_takes_precedence_over_promoted_row_warning(
     assert isinstance(interrupt.__cause__, RowFailuresWarning)
     summary = job.last_run
     assert summary is not None
-    assert summary.nodes_by_label[LABEL].failed == 1
+    assert summary.nodes[LABEL].failed == 1
     assert summary.lost_observer_events["status"].count == 2 * N_ROWS
     assert caplog.text.count("Observer events were not recorded in this run:") == 1
 
@@ -748,8 +748,8 @@ def test_unprintable_row_error_still_reports_observer_losses(
 
     summary = job.last_run
     assert summary is not None
-    assert summary.nodes_by_label[LABEL].computed == N_ROWS - 1
-    assert summary.nodes_by_label[LABEL].failed == 1
+    assert summary.nodes[LABEL].computed == N_ROWS - 1
+    assert summary.nodes[LABEL].failed == 1
     assert summary.lost_observer_events["status"].count == 1
     if promote_observer_warning:
         assert isinstance(error.value.__cause__, ObserverEventsLostWarning)
@@ -771,8 +771,8 @@ def test_unencodable_status_event_preserves_other_rows(
         warnings.simplefilter("always", ObserverEventsLostWarning)
         summary = run_job(job, observer)
 
-    assert summary.nodes_by_label[LABEL].computed == N_ROWS - 1
-    assert summary.nodes_by_label[LABEL].failed == 1
+    assert summary.nodes[LABEL].computed == N_ROWS - 1
+    assert summary.nodes[LABEL].failed == 1
     assert summary.lost_observer_events["status"].count == 1
     assert summary.lost_observer_events["status"].first_error.startswith(
         "UnicodeEncodeError:"
@@ -836,7 +836,7 @@ def test_a_load_only_run_reports_lost_events(
             "status", 2 * N_ROWS, "OSError: store refuses writes"
         )
     }
-    assert summary.nodes_by_label[LABEL].reused == N_ROWS
+    assert summary.nodes[LABEL].reused == N_ROWS
     assert len(messages) == 1
     assert _rows(job) == EXPECTED_ROWS
 
@@ -873,7 +873,7 @@ def test_a_job_nodes_own_run_takes_no_observer_and_reports_no_loss(
 ) -> None:
     """``node.run()`` has no observer argument, so its summary lists no lost event."""
     job = _job(arrangement)
-    node: Any = job.nodes_by_label[LABEL]
+    node: Any = job.nodes[LABEL]
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")

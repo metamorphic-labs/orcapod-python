@@ -157,7 +157,7 @@ def test_edi_shaped_pipeline_runs_and_second_run_computes_nothing(
         job.run(orchestrator=orchestrator())
 
     assert sorted(CALLS) == [1, 2]
-    node = job.nodes_by_label["align"]
+    node = job.nodes["align"]
     tag_keys, data_keys = node.keys()
     # The pod call lets the input's data-tags fall through (developer decision,
     # November 12, 2026): every key stays a data-tag, beside the function's output.
@@ -186,7 +186,5 @@ def test_edi_shaped_pipeline_runs_and_second_run_computes_nothing(
         _build(job2)
         job2.run(orchestrator=orchestrator())
     assert CALLS == []
-    rows2 = sorted(
-        job2.nodes_by_label["align"].as_table().to_pylist(), key=lambda r: r["unit"]
-    )
+    rows2 = sorted(job2.nodes["align"].as_table().to_pylist(), key=lambda r: r["unit"])
     assert [r["summary"] for r in rows2] == [r["summary"] for r in rows]

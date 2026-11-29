@@ -51,7 +51,7 @@ class TestSyncOrchestratorLinear:
 
         job.run()
 
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 3
         values = sorted(records.column("result").to_pylist())
@@ -78,7 +78,7 @@ class TestSyncOrchestratorWithOperator:
 
         job.run()
 
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         values = sorted(records.column("result").to_pylist())
         assert values == [2, 4, 6]
@@ -100,7 +100,7 @@ class TestSyncOrchestratorDiamond:
 
         job.run()
 
-        records = job.nodes_by_label["adder"].get_all_records()
+        records = job.nodes["adder"].get_all_records()
         assert records is not None
         values = sorted(records.column("total").to_pylist())
         assert values == [110, 220]
@@ -194,7 +194,7 @@ class TestPipelineRunIntegration:
 
         job.run()
 
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 2
         values = sorted(records.column("result").to_pylist())
@@ -246,7 +246,7 @@ class TestPipelineRunIntegration:
         job.run(orchestrator=orch, observer=RecordingObserver())
 
         assert len(events) > 0
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 2
         result_values = sorted(records.column("result").to_pylist())
@@ -264,7 +264,7 @@ class TestPipelineRunIntegration:
 
         job.run()
 
-        table = job.nodes_by_label["doubler"].as_table()
+        table = job.nodes["doubler"].as_table()
         assert table.num_rows == 2
 
 
@@ -281,7 +281,7 @@ class TestSyncAsyncParity:
         with job_sync:
             pod(src, label="doubler")
         job_sync.run()
-        sync_records = job_sync.nodes_by_label["doubler"].get_all_records()
+        sync_records = job_sync.nodes["doubler"].get_all_records()
         sync_values = sorted(sync_records.column("result").to_pylist())
 
         # Async via PipelineJob with AsyncPipelineOrchestrator
@@ -289,7 +289,7 @@ class TestSyncAsyncParity:
         with job_async:
             pod(src, label="doubler")
         job_async.run(orchestrator=AsyncPipelineOrchestrator())
-        async_records = job_async.nodes_by_label["doubler"].get_all_records()
+        async_records = job_async.nodes["doubler"].get_all_records()
         async_values = sorted(async_records.column("result").to_pylist())
 
         assert sync_values == async_values
@@ -306,10 +306,7 @@ class TestSyncAsyncParity:
             pod(joined, label="adder")
         job_sync.run()
         sync_values = sorted(
-            job_sync.nodes_by_label["adder"]
-            .get_all_records()
-            .column("total")
-            .to_pylist()
+            job_sync.nodes["adder"].get_all_records().column("total").to_pylist()
         )
 
         job_async = PipelineJob(name="async_d", database=InMemoryArrowDatabase())
@@ -318,10 +315,7 @@ class TestSyncAsyncParity:
             pod(joined, label="adder")
         job_async.run(orchestrator=AsyncPipelineOrchestrator())
         async_values = sorted(
-            job_async.nodes_by_label["adder"]
-            .get_all_records()
-            .column("total")
-            .to_pylist()
+            job_async.nodes["adder"].get_all_records().column("total").to_pylist()
         )
 
         assert sync_values == async_values
@@ -415,7 +409,7 @@ class TestMaterializedStreamIdentity:
         join_node = OJN(Join(), input_streams=[sjn_a, sjn_b])
 
         # Compare system tag schemas — should match
-        orch_join = job.nodes_by_label["join"]
+        orch_join = job.nodes["join"]
         orch_tag_schema = orch_join.output_schema(columns={"system_tags": True})[0]
         pull_tag_schema = join_node.output_schema(columns={"system_tags": True})[0]
         assert orch_tag_schema == pull_tag_schema
@@ -571,7 +565,7 @@ class TestSyncObserverInjection:
 
         # A node holding a current run is not run again (ITL-1095): clear it, so its
         # second run reads its result from the database.
-        job.nodes_by_label["doubler"].clear_cache()
+        job.nodes["doubler"].clear_cache()
         job.run(observer=Obs2())
         assert events2 == [True]
 
@@ -643,7 +637,7 @@ class TestSyncObserverInjection:
             pod(src, label="doubler")
 
         job.run()  # no observer
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records.num_rows == 1
 
 
@@ -667,7 +661,7 @@ class TestMaterializeResults:
         """Sync orchestrator: DB records written even when in-memory results discarded."""
         job = self._make_job()
         job.run(materialize_results=False)
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 3
 
@@ -675,7 +669,7 @@ class TestMaterializeResults:
         """Sync orchestrator: DB records written when in-memory results kept (default)."""
         job = self._make_job()
         job.run(materialize_results=True)
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 3
 
@@ -683,7 +677,7 @@ class TestMaterializeResults:
         """Async orchestrator: DB records written even when in-memory results discarded."""
         job = self._make_job()
         job.run(orchestrator=AsyncPipelineOrchestrator(), materialize_results=False)
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 3
 
@@ -691,6 +685,6 @@ class TestMaterializeResults:
         """Async orchestrator: DB records written when in-memory results kept (default)."""
         job = self._make_job()
         job.run(orchestrator=AsyncPipelineOrchestrator(), materialize_results=True)
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 3

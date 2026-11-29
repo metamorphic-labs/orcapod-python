@@ -84,13 +84,13 @@ def test_in_memory_chain_is_compatible() -> None:
 
 def test_stored_chain_is_compatible(tmp_path: Path) -> None:
     """Through a Delta-backed job the result is the same."""
-    assert _seen(_job(tmp_path).nodes_by_label["look"]) == EXPECTED
+    assert _seen(_job(tmp_path).nodes["look"]) == EXPECTED
 
 
 def test_second_run_reuses_stored_rows_with_the_same_result(tmp_path: Path) -> None:
     """A second run reads the stored rows and gives the same result."""
-    assert _seen(_job(tmp_path).nodes_by_label["look"]) == EXPECTED
-    assert _seen(_job(tmp_path).nodes_by_label["look"]) == EXPECTED
+    assert _seen(_job(tmp_path).nodes["look"]) == EXPECTED
+    assert _seen(_job(tmp_path).nodes["look"]) == EXPECTED
 
 
 def test_values_are_passed_as_they_are() -> None:

@@ -212,13 +212,13 @@ def test_a_job_stores_and_reads_back_every_value(
     job = PipelineJob(name="batch_exact", database=database)
     with job:
         _ = Batch(2)(source, label="batched")
-    job.nodes_by_label["batched"].attach_databases(
+    job.nodes["batched"].attach_databases(
         pipeline_database=database.at("batch_exact"), cache_mode=CacheMode.LOG
     )
     job.run(orchestrator=orchestrator())
-    assert _batches(list(job.nodes_by_label["batched"].iter_data())) == expected
+    assert _batches(list(job.nodes["batched"].iter_data())) == expected
     # The stored records are a new source: their source info names it, not ``src``.
-    stored = job.nodes_by_label["batched"].as_source()
+    stored = job.nodes["batched"].as_source()
     assert [
         {k: v for k, v in row.items() if k != "source_x"}
         for row in _batches(list(stored.iter_data()))

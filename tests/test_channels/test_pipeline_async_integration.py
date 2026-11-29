@@ -131,7 +131,7 @@ class TestAsyncPipelineIntegration:
         _database_of(job).at(*job._name).flush()
         _database_of(job).at(*job._name).at("_result").flush()
 
-        records = job.nodes_by_label["letter_grade"].get_all_records()
+        records = job.nodes["letter_grade"].get_all_records()
         assert records is not None
         assert records.num_rows == 5
         assert _grades_from_table(records) == EXPECTED
@@ -143,7 +143,7 @@ class TestAsyncPipelineIntegration:
         _database_of(job).at(*job._name).flush()
         _database_of(job).at(*job._name).at("_result").flush()
 
-        records = job.nodes_by_label["letter_grade"].get_all_records()
+        records = job.nodes["letter_grade"].get_all_records()
         assert records is not None
         assert records.num_rows == 5
         assert _grades_from_table(records) == EXPECTED
@@ -157,7 +157,7 @@ class TestAsyncPipelineIntegration:
         _database_of(job).at(*job._name).flush()
         _database_of(job).at(*job._name).at("_result").flush()
 
-        records = job.nodes_by_label["letter_grade"].get_all_records()
+        records = job.nodes["letter_grade"].get_all_records()
         assert records is not None
         assert records.num_rows == 5
         assert _grades_from_table(records) == EXPECTED
@@ -167,7 +167,7 @@ class TestAsyncPipelineIntegration:
         job = _build_job()
         _ = job.run()
 
-        records = job.nodes_by_label["letter_grade"].get_all_records()
+        records = job.nodes["letter_grade"].get_all_records()
         assert records is not None
         assert records.num_rows == 5
         assert _grades_from_table(records) == EXPECTED
@@ -177,7 +177,7 @@ class TestAsyncPipelineIntegration:
         # Sync path
         sync_job = _build_job()
         _ = sync_job.run()
-        sync_records = sync_job.nodes_by_label["letter_grade"].get_all_records()
+        sync_records = sync_job.nodes["letter_grade"].get_all_records()
         assert sync_records is not None
         sync_grades = _grades_from_table(sync_records)
 
@@ -186,7 +186,7 @@ class TestAsyncPipelineIntegration:
         AsyncPipelineOrchestrator().run(async_job.dag)
         _database_of(async_job).at(*async_job._name).flush()
         _database_of(async_job).at(*async_job._name).at("_result").flush()
-        async_records = async_job.nodes_by_label["letter_grade"].get_all_records()
+        async_records = async_job.nodes["letter_grade"].get_all_records()
         assert async_records is not None
         async_grades = _grades_from_table(async_records)
 
@@ -214,7 +214,7 @@ class TestSyncAsyncSystemTagEquivalence:
         """Join pipeline: sync and async produce the same system-tag columns."""
         sync_job = _build_job()
         _ = sync_job.run()
-        sync_records = sync_job.nodes_by_label["letter_grade"].get_all_records(
+        sync_records = sync_job.nodes["letter_grade"].get_all_records(
             columns={"system_tags": True}
         )
         assert sync_records is not None
@@ -223,7 +223,7 @@ class TestSyncAsyncSystemTagEquivalence:
         AsyncPipelineOrchestrator().run(async_job.dag)
         _database_of(async_job).at(*async_job._name).flush()
         _database_of(async_job).at(*async_job._name).at("_result").flush()
-        async_records = async_job.nodes_by_label["letter_grade"].get_all_records(
+        async_records = async_job.nodes["letter_grade"].get_all_records(
             columns={"system_tags": True}
         )
         assert async_records is not None
@@ -246,7 +246,7 @@ class TestSyncAsyncSystemTagEquivalence:
         AsyncPipelineOrchestrator().run(job.dag)
         _database_of(job).at(*job._name).flush()
         _database_of(job).at(*job._name).at("_result").flush()
-        records = job.nodes_by_label["letter_grade"].get_all_records(
+        records = job.nodes["letter_grade"].get_all_records(
             columns={"system_tags": True}
         )
         assert records is not None
@@ -269,7 +269,7 @@ class TestSyncAsyncSystemTagEquivalence:
         """
         sync_job = _build_job()
         _ = sync_job.run()
-        sync_records = sync_job.nodes_by_label["letter_grade"].get_all_records(
+        sync_records = sync_job.nodes["letter_grade"].get_all_records(
             columns={"system_tags": True}
         )
         assert sync_records is not None
@@ -278,7 +278,7 @@ class TestSyncAsyncSystemTagEquivalence:
         AsyncPipelineOrchestrator().run(async_job.dag)
         _database_of(async_job).at(*async_job._name).flush()
         _database_of(async_job).at(*async_job._name).at("_result").flush()
-        async_records = async_job.nodes_by_label["letter_grade"].get_all_records(
+        async_records = async_job.nodes["letter_grade"].get_all_records(
             columns={"system_tags": True}
         )
         assert async_records is not None

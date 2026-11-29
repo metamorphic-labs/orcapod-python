@@ -89,7 +89,7 @@ def _run_sync(job: PipelineJob) -> tuple[list[int], float]:
     t0 = time.perf_counter()
     job.run(orchestrator=SyncPipelineOrchestrator())
     elapsed = time.perf_counter() - t0
-    records = job.nodes_by_label["node"].get_all_records()
+    records = job.nodes["node"].get_all_records()
     assert records is not None
     return sorted(records.column("result").to_pylist()), elapsed
 
@@ -99,7 +99,7 @@ def _run_async(job: PipelineJob) -> tuple[list[int], float]:
     t0 = time.perf_counter()
     job.run(orchestrator=AsyncPipelineOrchestrator())
     elapsed = time.perf_counter() - t0
-    records = job.nodes_by_label["node"].get_all_records()
+    records = job.nodes["node"].get_all_records()
     assert records is not None
     return sorted(records.column("result").to_pylist()), elapsed
 
@@ -173,7 +173,7 @@ class TestSyncOrchestratorSyncFunction:
             pod(_make_source(), label="node")
 
         job.run(orchestrator=SyncPipelineOrchestrator())
-        records = job.nodes_by_label["node"].get_all_records()
+        records = job.nodes["node"].get_all_records()
         assert records is not None
         values = sorted(records.column("result").to_pylist())
         assert values == _EXPECTED
@@ -439,7 +439,7 @@ async def _run_async_with_limited_pool(
     assert job.database is not None
     job.database.at(*job.name).flush()
 
-    records = job.nodes_by_label["node"].get_all_records()
+    records = job.nodes["node"].get_all_records()
     assert records is not None
     return sorted(records.column("result").to_pylist()), elapsed
 
@@ -583,7 +583,7 @@ class TestSyncOrchestratorSyncFunctionPipelineJob:
 
         job.run()
 
-        fn_node = job.nodes_by_label.get("node")
+        fn_node = job.nodes.get("node")
         assert fn_node is not None
         records = fn_node.get_all_records()
         assert records is not None

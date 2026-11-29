@@ -50,7 +50,7 @@ def test_as_df_dataclass_column_populated():
         take_sum.pod(source)
 
     job.run()
-    df = job.nodes_by_label["take_sum"].as_df()
+    df = job.nodes["take_sum"].as_df()
 
     # Shape: one row, two visible columns (tag + data)
     assert df.shape[0] == 1
@@ -77,7 +77,7 @@ def test_as_df_dataclass_column_empty_node():
         take_sum.pod(source)
 
     # Deliberately do NOT call job.run() — node has no computed results yet.
-    df = job.nodes_by_label["take_sum"].as_df()
+    df = job.nodes["take_sum"].as_df()
 
     assert df.shape[0] == 0  # zero rows
     assert "id" in df.columns  # tag column present
@@ -95,7 +95,7 @@ def test_as_df_empty_schema_matches_nonempty_schema():
     with job_full:
         take_sum.pod(source_full)
     job_full.run()
-    full_df = job_full.nodes_by_label["take_sum"].as_df()
+    full_df = job_full.nodes["take_sum"].as_df()
 
     # Unrun node — same pod, fresh job
     source_empty = DictSource(
@@ -104,7 +104,7 @@ def test_as_df_empty_schema_matches_nonempty_schema():
     job_empty = PipelineJob(database=InMemoryArrowDatabase())
     with job_empty:
         take_sum.pod(source_empty)
-    empty_df = job_empty.nodes_by_label["take_sum"].as_df()
+    empty_df = job_empty.nodes["take_sum"].as_df()
 
     assert full_df.shape[0] > 0
     assert empty_df.shape[0] == 0

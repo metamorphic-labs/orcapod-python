@@ -96,7 +96,7 @@ def _function_node_streams() -> tuple[StreamProtocol, StreamProtocol]:
         _ = function_pod(output_keys="fa")(add_one_a).pod(source_a, label="fa")
         _ = function_pod(output_keys="fb")(add_one_b).pod(source_b, label="fb")
     _ = job.run()
-    return job.nodes_by_label["fa"], job.nodes_by_label["fb"]
+    return job.nodes["fa"], job.nodes["fb"]
 
 
 # (inputs, the meta column names the inputs' rows carry)

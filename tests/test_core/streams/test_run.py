@@ -218,7 +218,7 @@ def _function_job_node() -> Any:
     job = PipelineJob(name="itl1081", database=InMemoryArrowDatabase())
     with job:
         _ = _counting_pod([]).pod(_source(), label="triple")
-    return job.nodes_by_label["triple"]
+    return job.nodes["triple"]
 
 
 def _operator_job_node() -> Any:
@@ -227,8 +227,8 @@ def _operator_job_node() -> Any:
     with job:
         tripled = _counting_pod([]).pod(_source(), label="triple")
         _ = MapData({"y": "z"})(tripled, label="rename")
-    job.nodes_by_label["triple"].run()
-    return job.nodes_by_label["rename"]
+    job.nodes["triple"].run()
+    return job.nodes["rename"]
 
 
 KINDS: dict[str, Callable[[], Any]] = {
@@ -327,7 +327,7 @@ def _job_node_after_job_run(name: str) -> Any:
         tripled = _counting_pod([]).pod(_source(), label="triple")
         _ = MapData({"y": "z"})(tripled, label="rename")
     job.run()
-    return job.nodes_by_label[name]
+    return job.nodes[name]
 
 
 CAPTION_KINDS: dict[str, Callable[[], Any]] = {
@@ -558,7 +558,7 @@ def test_function_job_node_run_computes_and_returns_the_view() -> None:
     job = PipelineJob(name="itl1081", database=InMemoryArrowDatabase())
     with job:
         _ = _counting_pod(calls).pod(_source(), label="triple")
-    node = job.nodes_by_label["triple"]
+    node = job.nodes["triple"]
     view = node.run()
     assert len(calls) == ROWS
     assert view.header() == "FunctionJobNode[triple] — all 25 rows"

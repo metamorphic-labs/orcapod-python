@@ -413,7 +413,7 @@ _RUN_SCRIPT = textwrap.dedent(
         double.pod(slot, label="double")
     database = DeltaTableDatabase(store)
     job = PipelineJob.from_pipeline(pipeline, database=database.at("job"))
-    job.nodes_by_label["rename"].attach_databases(
+    job.nodes["rename"].attach_databases(
         pipeline_database=database.at("operators"),
         cache_mode=CacheMode.LOG,
     )
@@ -424,7 +424,7 @@ _RUN_SCRIPT = textwrap.dedent(
         bound = source()
     job.bind(sources={"slot": bound})
     job.run()
-    summary = job.last_run.nodes_by_label["double"]
+    summary = job.last_run.nodes["double"]
     print(json.dumps({"computed": summary.computed, "from_store": summary.reused}))
     """
 )
@@ -510,10 +510,10 @@ _SAVE_LOAD_SCRIPT = textwrap.dedent(
         job = PipelineJob.load(work + "/job.json")
         job.bind(sources={"readings": source})
         job.run(load_only=True)
-        reused = {label: node.reused for label, node in job.last_run.nodes_by_label.items()}
+        reused = {label: node.reused for label, node in job.last_run.nodes.items()}
     hashes = {
         label: [node.pipeline_hash().to_string(), node.content_hash().to_string()]
-        for label, node in sorted(job.nodes_by_label.items())
+        for label, node in sorted(job.nodes.items())
     }
     print(json.dumps({"hashes": hashes, "reused": reused}))
     """

@@ -242,7 +242,7 @@ it.
 **Cause.** `run()` was called on a job read with `PipelineJob.load()`. The saved file holds
 the names of your functions, not their code.
 
-**Fix.** To read the stored results, use `loaded.nodes_by_label[label].as_source()`, or
+**Fix.** To read the stored results, use `loaded.nodes[label].as_source()`, or
 `loaded.run(load_only=True)` to fill the nodes from the database (bind in-memory sources
 first). To compute, run the script that defines the pipeline.
 
@@ -324,8 +324,8 @@ and what the pipeline imports must be there.
 - A source of the job is not bound. `job.unbound_sources` lists such sources; the nodes
   below them do not run.
 
-**Fix.** Call `job.run()`, then read `job.nodes_by_label[label]`. To see everything the database
-holds for a node, whatever run it came from, use `job.nodes_by_label[label].as_source()`.
+**Fix.** Call `job.run()`, then read `job.nodes[label]`. To see everything the database
+holds for a node, whatever run it came from, use `job.nodes[label].as_source()`.
 
 ### My file changed but nothing was recomputed
 

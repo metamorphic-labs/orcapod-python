@@ -370,11 +370,11 @@ async def test_job_semijoin_reused_across_different_keys(
     _ = sync_job.run()
     _ = await async_job.run_async()
     assert [
-        len(sync_job.nodes_by_label[label].as_table()) for label in ("keyed", "unkeyed")
+        len(sync_job.nodes[label].as_table()) for label in ("keyed", "unkeyed")
     ] == [0 if empty else 2, 3]
     for label in ("keyed", "unkeyed"):
-        expected = list(sync_job.nodes_by_label[label].iter_data())
-        actual = list(async_job.nodes_by_label[label].iter_data())
+        expected = list(sync_job.nodes[label].iter_data())
+        actual = list(async_job.nodes[label].iter_data())
         assert_equivalent(expected, actual)
         assert_same_provenance(expected, actual)
 
@@ -431,7 +431,7 @@ async def test_empty_right_after_operator_node_is_rewired() -> None:
     job = PipelineJob(name="rewired_semijoin", database=InMemoryArrowDatabase())
     with job:
         _ = SemiJoin()(left, empty, label="step")
-    node = job.nodes_by_label["step"]
+    node = job.nodes["step"]
     assert isinstance(node, OperatorJobNode)
     node.upstreams = (other, empty)
 
@@ -471,7 +471,7 @@ async def test_rewired_semijoin_warns_once_for_the_same_names(run_async: bool) -
     with pytest.warns(SemiJoinIgnoredColumnWarning) as record, job:
         _ = SemiJoin()(left, right, label="step")
     assert_warned_once(list(record), [("y", "data", "data")])
-    node = job.nodes_by_label["step"]
+    node = job.nodes["step"]
     assert isinstance(node, OperatorJobNode)
     filtered = left.polars_filter(x=10)
     assert filtered.pipeline_hash() != left.pipeline_hash()
@@ -491,7 +491,7 @@ async def test_rewired_semijoin_new_warning_is_retried(run_async: bool) -> None:
     job = PipelineJob(name="rewired_new_warning", database=InMemoryArrowDatabase())
     with job:
         _ = SemiJoin()(left, right_tags_only(), label="step")
-    node = job.nodes_by_label["step"]
+    node = job.nodes["step"]
     assert isinstance(node, OperatorJobNode)
     filtered = left.polars_filter(x=10)
     node.upstreams = (filtered, right)
@@ -536,8 +536,8 @@ async def test_empty_right_in_loaded_job(tmp_path: Path, shared_tags: bool) -> N
     async_job = PipelineJob.load(job_path, database=DeltaTableDatabase(db_path))
     _ = sync_job.run(load_only=True)
     _ = await async_job.run_async(load_only=True)
-    expected = list(sync_job.nodes_by_label["step"].iter_data())
-    actual = list(async_job.nodes_by_label["step"].iter_data())
+    expected = list(sync_job.nodes["step"].iter_data())
+    actual = list(async_job.nodes["step"].iter_data())
     assert len(expected) == (0 if shared_tags else 3)
     assert_equivalent(expected, actual)
     assert_same_provenance(expected, actual)

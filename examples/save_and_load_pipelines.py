@@ -35,7 +35,7 @@ with job:
     take_sum.pod(source1.join(source2), label="sum")
 
 job.run()
-print(job.nodes_by_label["sum"].as_table().to_pandas())
+print(job.nodes["sum"].as_table().to_pandas())
 
 # Save the job (graph, store location and source configuration) to JSON ...
 path = "./pipeline.json"
@@ -47,4 +47,4 @@ job.save(path)
 # In-memory sources such as DictSource are not saved either (loading logs this at
 # INFO level); that does not affect reading the other nodes.
 job2 = PipelineJob.load(path)
-print(job2.nodes_by_label["sum"].as_table().sort_by("id").to_pandas())
+print(job2.nodes["sum"].as_table().sort_by("id").to_pandas())

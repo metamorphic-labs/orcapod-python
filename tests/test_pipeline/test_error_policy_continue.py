@@ -59,7 +59,7 @@ def test_failed_function_with_join_does_not_abort_pipeline():
     # error_policy is passed via the SyncPipelineOrchestrator constructor.
     job.run(orchestrator=SyncPipelineOrchestrator(error_policy="continue"))
 
-    joined_records = job.nodes_by_label["joined"].get_all_records()
+    joined_records = job.nodes["joined"].get_all_records()
     # Join of empty × non-empty = empty (zero rows), not an error
     assert joined_records is None or joined_records.num_rows == 0
 
@@ -80,7 +80,7 @@ def test_empty_buffer_schema_preserves_nullability():
         pod(src, label="fn")
 
     # Don't run — buffer will be empty
-    node = job.nodes_by_label["fn"]
+    node = job.nodes["fn"]
     stream = StaticOutputOperatorPod._materialize_upstream([], node)
     tag_schema, data_schema = stream.output_schema()
 

@@ -86,7 +86,7 @@ def job_and_node(
     if ephemeral is not None:
         job.set_ephemeral_database(ephemeral)
         job.apply_node_config(NodeConfig(is_result_ephemeral=True))
-    node = job.nodes_by_label["summarize"]
+    node = job.nodes["summarize"]
     assert isinstance(node, FunctionJobNode)
     return job, node
 
@@ -256,7 +256,7 @@ def test_job_records_keep_their_original_metadata(
 
     load, _ = job_and_node(store, count=3, reverse=True, ephemeral=results)
     loaded = load.run(orchestrator=run(), load_only=True)
-    assert loaded.nodes_by_label["summarize"].reused == 2
+    assert loaded.nodes["summarize"].reused == 2
     assert pipeline_rows(store).equals(original)
 
     if ephemeral:
@@ -562,7 +562,7 @@ def test_commit_refuses_legacy_schema_restored_after_queueing(
         store = seed
 
     writer, node = job_and_node(store, count=3)
-    assert writer.nodes_by_label["summarize"] is node
+    assert writer.nodes["summarize"] is node
     assert execute_standalone(node, source(3), orchestrator) == 3
     assert pipeline_rows(store).num_rows == 3
     if backend == "delta":

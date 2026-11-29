@@ -320,14 +320,12 @@ def test_a_diagram_without_a_constraint_has_no_new_key_or_drawing() -> None:
 
 def test_making_the_diagram_calls_no_function_and_moves_no_identity() -> None:
     job = _job()
-    before = {label: node.content_hash() for label, node in job.nodes_by_label.items()}
+    before = {label: node.content_hash() for label, node in job.nodes.items()}
     CALLS.clear()
     for collapse in (False, True):
         job.diagram(collapse=collapse).to_html()
     assert CALLS == []
-    assert {
-        label: n.content_hash() for label, n in job.nodes_by_label.items()
-    } == before
+    assert {label: n.content_hash() for label, n in job.nodes.items()} == before
 
 
 def test_a_loaded_job_keeps_the_roles(tmp_path: Any) -> None:

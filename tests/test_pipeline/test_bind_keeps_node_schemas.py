@@ -102,7 +102,7 @@ def _snapshot(job: PipelineJob, nodes: tuple[str, ...] = NODES) -> dict[str, Any
         "paths": paths,
         "stored": stored,
         "nodes": {
-            name: _fields(job.nodes_by_label[name].as_table(all_info=True).schema)
+            name: _fields(job.nodes[name].as_table(all_info=True).schema)
             for name in nodes
         },
     }
@@ -110,7 +110,7 @@ def _snapshot(job: PipelineJob, nodes: tuple[str, ...] = NODES) -> dict[str, Any
 
 def _assign(job: PipelineJob, source: Any) -> None:
     """Bind *source* to slot ``src`` by assigning the node's ``bound_source``."""
-    job.nodes_by_label["src"].bound_source = source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
+    job.nodes["src"].bound_source = source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
 
 
 def _bind(job: PipelineJob, source: Any) -> None:
@@ -244,14 +244,14 @@ def test_a_structural_class_of_the_same_identity_changes_no_path_or_schema(
     job = PipelineJob(name="j", database=DeltaTableDatabase(str(tmp_path / "store")))
     with job:
         _ = MapData({"p": "q"})(slot, label="renamed")
-    hashes = {name: node.pipeline_hash() for name, node in job.nodes_by_label.items()}
+    hashes = {name: node.pipeline_hash() for name, node in job.nodes.items()}
 
     snapshots = []
     for source, bind in zip(sources, (_bind, _bind, _assign), strict=True):
         bind(job, source)
-        assert {
-            name: node.pipeline_hash() for name, node in job.nodes_by_label.items()
-        } == (hashes)
+        assert {name: node.pipeline_hash() for name, node in job.nodes.items()} == (
+            hashes
+        )
         assert job.run().ok
         snapshots.append(_snapshot(job, ("src", "renamed")))
     assert snapshots[1] == snapshots[0]
@@ -275,7 +275,7 @@ def test_order_convenience_a_record_id_first_pair_is_shown_source_id_first() -> 
         job = PipelineJob(name="j")
         with job:
             _ = MapData({"x": "y"})(slot, label="renamed")
-        node = job.nodes_by_label["src"]
+        node = job.nodes["src"]
         declared = list(node.output_schema(all_info=True)[0])
         reference = _arrow([0], [0], x_nullable=x_nullable)
         job.bind(sources={"src": reference})

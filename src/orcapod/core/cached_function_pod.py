@@ -588,7 +588,7 @@ class CachedFunctionPod(WrappedFunctionPod):
             function_pod=self,
             input_stream=input_stream,
             label=label,
-        )
+        )._mark_recorded(self.tracker_manager)
 
 
 class _CachedFunctionPodStream(FunctionPodStream):

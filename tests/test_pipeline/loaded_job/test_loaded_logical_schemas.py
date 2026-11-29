@@ -136,11 +136,11 @@ def test_registered_logical_output_keeps_join_available(
     )
 
     loaded = op.PipelineJob.load(path)
-    assert loaded.nodes_by_label["value"].output_schema()[1]["value"] is expected_type
+    assert loaded.nodes["value"].output_schema()[1]["value"] is expected_type
     # A loaded node is empty until it runs (ITL-1095): read its stored view.
-    assert loaded.nodes_by_label["value"].as_source().as_table().num_rows == 1
-    assert loaded.nodes_by_label["joined"].load_status == LoadStatus.FULL
-    assert loaded.nodes_by_label["joined"].output_schema()[1]["value"] is expected_type
+    assert loaded.nodes["value"].as_source().as_table().num_rows == 1
+    assert loaded.nodes["joined"].load_status == LoadStatus.FULL
+    assert loaded.nodes["joined"].output_schema()[1]["value"] is expected_type
 
 
 @pytest.mark.parametrize(
@@ -261,12 +261,12 @@ job.save(root / "job.json")
     subprocess.run([sys.executable, str(script), str(tmp_path)], check=True)
     with caplog.at_level(logging.WARNING):
         loaded = op.PipelineJob.load(tmp_path / "job.json")
-    assert loaded.nodes_by_label["joined"].load_status == LoadStatus.UNAVAILABLE
+    assert loaded.nodes["joined"].load_status == LoadStatus.UNAVAILABLE
     assert "joined" in caplog.text
     assert "producer" in caplog.text
     assert "payload" in caplog.text
     with pytest.raises(ValueError, match="producer.*payload"):
-        loaded.nodes_by_label["producer"].output_schema()
+        loaded.nodes["producer"].output_schema()
 
 
 # A writer process whose function returns a class only it registers, beside narrow
@@ -355,7 +355,7 @@ def test_a_loaded_file_with_an_unregistered_type_saves_again_unchanged(
     def statuses(pipeline: Any) -> dict[str, Any]:
         return {
             label: node.load_status
-            for label, node in pipeline.nodes_by_label.items()
+            for label, node in pipeline.nodes.items()
             if hasattr(node, "load_status")
         }
 
@@ -364,7 +364,7 @@ def test_a_loaded_file_with_an_unregistered_type_saves_again_unchanged(
     assert statuses(loaded)["producer"] != LoadStatus.FULL
     # Where the type is used, it is refused, as before.
     with pytest.raises(ValueError, match="producer.*payload"):
-        reloaded.nodes_by_label["producer"].output_schema()
+        reloaded.nodes["producer"].output_schema()
 
 
 @pytest.mark.parametrize("fallback_schema", [False, True])
@@ -417,7 +417,7 @@ def test_source_schema_uses_saved_context_converter(
         "orcapod.pipeline.graph.resolve_saved_context", lambda key: context
     )
     loaded = Pipeline.load(path)
-    tag_schema, data_schema = loaded.nodes_by_label["left"].output_schema()
+    tag_schema, data_schema = loaded.nodes["left"].output_schema()
     assert tag_schema["key"] is ContextOnly
     assert data_schema["payload"] is ContextOnly
-    assert loaded.nodes_by_label["joined"].load_status == LoadStatus.FULL
+    assert loaded.nodes["joined"].load_status == LoadStatus.FULL

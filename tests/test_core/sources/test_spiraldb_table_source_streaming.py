@@ -624,7 +624,7 @@ class TestInAJob:
         calls: list[float | None] = []
         first = run(calls)
         assert set(calls) == {1.5, 2.5, 3.5, 4.5, 5.5} and len(calls) == _ROWS
-        assert first.nodes_by_label["double"].as_table().num_rows == _ROWS
+        assert first.nodes["double"].as_table().num_rows == _ROWS
 
         calls.clear()
         run(calls)
@@ -634,7 +634,7 @@ class TestInAJob:
         project.table("default.event").write(_rows([0]))
         third = run(calls)
         assert calls == [0.5]
-        assert third.nodes_by_label["double"].get_all_records().num_rows == _ROWS + 1
+        assert third.nodes["double"].get_all_records().num_rows == _ROWS + 1
 
     def test_a_job_over_the_cap_fails_before_computing(self, project, tmp_path):
         """A job whose source is over its cap fails before the pod is called."""

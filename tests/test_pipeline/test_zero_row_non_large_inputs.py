@@ -98,7 +98,7 @@ def _schemas(kind: str) -> tuple[pa.Schema, pa.Schema, pa.Schema]:
     job = PipelineJob(name="z", database=InMemoryArrowDatabase())
     with job:
         _build(kind, job)
-    node = job.nodes_by_label["n"]
+    node = job.nodes["n"]
     before = node.head(all_info=True).table.schema
     assert node.head(all_info=True).table.num_rows == 0
     job.run()
@@ -141,7 +141,7 @@ def test_zero_row_run_equals_populated() -> None:
     with job:
         PolarsFilter(constraints={"x": -1})(_source(), label="n")
     job.run()
-    empty = job.nodes_by_label["n"].as_table(all_info=True).schema
+    empty = job.nodes["n"].as_table(all_info=True).schema
     _, _, populated = _schemas("filter")
     assert empty.equals(populated, check_metadata=False), (empty, populated)
 

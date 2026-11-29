@@ -93,7 +93,7 @@ _SCRIPT = textwrap.dedent(
 
     def describe(job):
         out = {}
-        for label, node in sorted(job.nodes_by_label.items()):
+        for label, node in sorted(job.nodes.items()):
             # The schema with every column group: the system-tag names are compared.
             schema = node.as_table(all_info=True).schema
             # A source node stores nothing; a function or operator node has a stored view.
@@ -153,7 +153,7 @@ _SCRIPT = textwrap.dedent(
 
         unbound_slots = {
             label: [node.pipeline_hash().to_string(), node.content_hash().to_string()]
-            for label, node in job.nodes_by_label.items()
+            for label, node in job.nodes.items()
             if isinstance(node, SourceJobNode)
         }
         import classes
@@ -167,7 +167,7 @@ _SCRIPT = textwrap.dedent(
             sys.exit(0)
         job.run(load_only=True)
         out = describe(job)
-        out["_reused"] = {label: n.reused for label, n in job.last_run.nodes_by_label.items()}
+        out["_reused"] = {label: n.reused for label, n in job.last_run.nodes.items()}
         out["_unbound_slots"] = unbound_slots
         print(json.dumps(out))
     """
@@ -278,7 +278,7 @@ _NULLABLE_SCRIPT = textwrap.dedent(
 
 
     def slot_view(job):
-        node = job.nodes_by_label["s"]
+        node = job.nodes["s"]
         return {
             "data_schema": {k: str(v) for k, v in node.output_schema()[1].items()},
             "pipeline_hash": node.pipeline_hash().to_string(),
@@ -325,7 +325,7 @@ _NULLABLE_SCRIPT = textwrap.dedent(
         with open(work + "/legacy.json", "w") as f:
             json.dump(data, f)
         job = PipelineJob.load(work + "/legacy.json")
-        slot = job.nodes_by_label["s"]
+        slot = job.nodes["s"]
         _ = slot.pipeline_hash()  # computed, and kept, from the type text
         from classes import Exact
 
@@ -333,7 +333,7 @@ _NULLABLE_SCRIPT = textwrap.dedent(
         print(json.dumps({"pipeline_hash": slot.pipeline_hash().to_string()}))
     else:  # copies of a loaded slot whose class is not registered
         job = PipelineJob.load(work + "/saved.json")
-        slot = job.nodes_by_label["s"]
+        slot = job.nodes["s"]
         renamed = SourceJobNode.from_stream(slot, name="renamed")
         same_name = SourceJobNode.from_stream(slot)
         wrapped = SourceNode.from_stream(slot)
@@ -502,9 +502,9 @@ _PRECISE_SCRIPT = textwrap.dedent(
     def run_both(job):
         # A loaded job runs load-only; the sync and the async orchestrator alike.
         job.run(load_only=True)
-        sync_rows = job.nodes_by_label["renamed"].as_table().num_rows
+        sync_rows = job.nodes["renamed"].as_table().num_rows
         asyncio.run(job.run_async(load_only=True))
-        return [sync_rows, job.nodes_by_label["renamed"].as_table().num_rows]
+        return [sync_rows, job.nodes["renamed"].as_table().num_rows]
 
 
     def load():
@@ -518,12 +518,12 @@ _PRECISE_SCRIPT = textwrap.dedent(
         with job:
             MapData({"n": "nn"})(source(classes.Exact), label="renamed")
         job.save(work + "/job.json")
-        slot = job.nodes_by_label["s"]
+        slot = job.nodes["s"]
         print(json.dumps({"pipeline_hash": slot.pipeline_hash().to_string(),
                           "arrow": describe(slot)}))
     elif mode == "load":
         job = load()
-        slot = job.nodes_by_label["s"]
+        slot = job.nodes["s"]
         out = {"unbound_pipeline_hash": slot.pipeline_hash().to_string()}
         try:
             slot.arrow_schemas
@@ -539,7 +539,7 @@ _PRECISE_SCRIPT = textwrap.dedent(
         # Copies of the unresolved slot, made before the class is registered.
         from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
 
-        slot = load().nodes_by_label["s"]
+        slot = load().nodes["s"]
         copies = {
             "SourceNode.from_stream": SourceNode.from_stream(slot, name="s"),
             "SourceNode.from_stream renamed": SourceNode.from_stream(slot, name="t2"),
@@ -557,7 +557,7 @@ _PRECISE_SCRIPT = textwrap.dedent(
         cell, saver = sys.argv[5], sys.argv[6]
         register_at, bind_at = cell.split("-")
         job = load()
-        slot = job.nodes_by_label["s"]
+        slot = job.nodes["s"]
         out = {}
 
         def bind():
@@ -585,7 +585,7 @@ _PRECISE_SCRIPT = textwrap.dedent(
             job = PipelineJob.load(
                 work + "/resaved.json", database=InMemoryArrowDatabase()
             )
-            slot = job.nodes_by_label["s"]
+            slot = job.nodes["s"]
             out = {"arrow": describe(slot),
                    "pipeline_hash": slot.pipeline_hash().to_string()}
             out["binds"] = try_sources(lambda s: job.bind(sources={"s": s}))

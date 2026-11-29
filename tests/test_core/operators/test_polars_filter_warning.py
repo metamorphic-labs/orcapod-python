@@ -227,7 +227,7 @@ def test_every_load_warns_once_per_polars_filter_node(
             )
         assert _count(caught) == 2
         assert all(w.filename == __file__ for w in _polars_filter_warnings(caught))
-        assert sorted(loaded.nodes_by_label) == ["first", "second", "units"]
+        assert sorted(loaded.nodes) == ["first", "second", "units"]
 
 
 def test_saving_and_running_do_not_warn(tmp_path: Path) -> None:

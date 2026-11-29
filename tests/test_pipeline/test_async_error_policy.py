@@ -200,13 +200,13 @@ def run_job(
 
 def ks(job: PipelineJob, label: str) -> list[str]:
     """The sorted row keys node ``label`` of ``job`` reads."""
-    return sorted(job.nodes_by_label[label].as_table().column("k").to_pylist())
+    return sorted(job.nodes[label].as_table().column("k").to_pylist())
 
 
 def stored(store: Any, build: Callable[[Any, list[int]], PipelineJob], label: str):
     """Every row ``store`` holds for ``label``: the node's stored view (``as_source()``;
     a node itself shows only its current run, ITL-1095)."""
-    return build(store, xs_failing_at(0)).nodes_by_label[label].as_source().as_table()
+    return build(store, xs_failing_at(0)).nodes[label].as_source().as_table()
 
 
 @pytest.fixture(params=list(ORCHESTRATORS))
@@ -249,11 +249,11 @@ def test_continue_skips_and_reports_the_row(
 
     summary = run_job(job, orchestrator, "continue", recorder)
 
-    node = summary.nodes_by_label["f"]
+    node = summary.nodes["f"]
     assert (node.computed, node.reused, node.failed) == (N_ROWS - 1, 0, 1)
     assert isinstance(node.first_error, ValueError)
     assert str(node.first_error) == f"bad x={-(position + 1)}"
-    assert summary.nodes_by_label["down"].computed == N_ROWS - 1
+    assert summary.nodes["down"].computed == N_ROWS - 1
     messages = row_failure_warnings(caught_warnings)
     assert len(messages) == 1
     assert f"1 of {N_ROWS} rows failed in node 'f'" in messages[0]
@@ -369,13 +369,13 @@ def test_fail_fast_leaves_the_nodes_with_no_run(
     job = build(store, xs)
     run_job(job, orchestrator, "continue")
     for label in ("f", "down"):
-        assert len(job.nodes_by_label[label].as_table()) == N_ROWS - 1, label
+        assert len(job.nodes[label].as_table()) == N_ROWS - 1, label
 
     with pytest.raises(ValueError):
         run_job(job, orchestrator, "fail_fast")
 
     for label in ("f", "down"):
-        node = job.nodes_by_label[label]
+        node = job.nodes[label]
         assert node.as_table().num_rows == 0, label
         assert node.is_stale, label
         # Every stored row stays: the other job's rows and this job's.
@@ -421,7 +421,7 @@ def test_a_node_cancelled_on_another_branch_holds_no_run() -> None:
     job = branches_job(store, xs)
     sibling_mode["mode"] = "fail"
     run_job(job, "async", "continue")
-    assert len(job.nodes_by_label["g"].as_table()) == N_ROWS - 1
+    assert len(job.nodes["g"].as_table()) == N_ROWS - 1
 
     sibling_mode["mode"] = "wait"
     try:
@@ -430,7 +430,7 @@ def test_a_node_cancelled_on_another_branch_holds_no_run() -> None:
     finally:
         sibling_mode["mode"] = "fail"
 
-    g = job.nodes_by_label["g"]
+    g = job.nodes["g"]
     assert g.as_table().num_rows == 0
     assert g.is_stale
     assert len(rows_of(g.as_source().as_table())) == 2 * N_ROWS - 1
@@ -514,10 +514,8 @@ def stored_aggregates(
     log = InMemoryArrowDatabase()
     job = function_job(job_store, xs, max_concurrency=mc)
     with job:
-        Batch()(job.nodes_by_label["f"], label="B")
-    job.nodes_by_label["B"].attach_databases(
-        pipeline_database=log, cache_mode=CacheMode.LOG
-    )
+        Batch()(job.nodes["f"], label="B")
+    job.nodes["B"].attach_databases(pipeline_database=log, cache_mode=CacheMode.LOG)
     if policy == "fail_fast":
         with pytest.raises(ValueError):
             run_job(job, "async", policy)

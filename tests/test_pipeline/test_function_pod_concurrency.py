@@ -134,7 +134,7 @@ def test_equal_inputs_call_once_and_keep_every_row(
     )
 
     def check(job: PipelineJob, shift: int) -> None:
-        node = cast(FunctionJobNode, job.nodes_by_label["add"])
+        node = cast(FunctionJobNode, job.nodes["add"])
         assert node.as_table().sort_by("row").to_pylist() == [
             {"group": f"g{i % 2}", "row": i + shift, "total": 11 * x}
             for i, x in enumerate((1, 1, 1, 2))
@@ -147,8 +147,8 @@ def test_equal_inputs_call_once_and_keep_every_row(
     sync_job = _repeated_job(pod, InMemoryArrowDatabase(), reverse=reverse)
     sync_summary = sync_job.run()
     assert (
-        sync_summary.nodes_by_label["add"].computed,
-        sync_summary.nodes_by_label["add"].reused,
+        sync_summary.nodes["add"].computed,
+        sync_summary.nodes["add"].reused,
     ) == (
         2,
         2,
@@ -163,8 +163,8 @@ def test_equal_inputs_call_once_and_keep_every_row(
     summary = asyncio.run(run(async_job))
     assert calls == [1, 2]
     assert (
-        summary.nodes_by_label["add"].computed,
-        summary.nodes_by_label["add"].reused,
+        summary.nodes["add"].computed,
+        summary.nodes["add"].reused,
     ) == (2, 2)
     check(async_job, 0)
 
@@ -174,12 +174,12 @@ def test_equal_inputs_call_once_and_keep_every_row(
     summary = asyncio.run(run(replay))
     assert calls == []
     assert (
-        summary.nodes_by_label["add"].computed,
-        summary.nodes_by_label["add"].reused,
+        summary.nodes["add"].computed,
+        summary.nodes["add"].reused,
     ) == (0, 4)
     check(replay, 10)
     replay = _repeated_job(pod, database, reverse=reverse, shift=20)
-    assert replay.run().nodes_by_label["add"].reused == 4
+    assert replay.run().nodes["add"].reused == 4
     assert calls == []
     check(replay, 20)
 
@@ -209,13 +209,13 @@ def test_permanent_failure_is_reported_for_each_waiting_row(
         pod_config=PodConfig(max_concurrency=limit),
     )
     job = _repeated_job(pod, InMemoryArrowDatabase(), reverse=False)
-    node = cast(FunctionJobNode, job.nodes_by_label["add"])
+    node = cast(FunctionJobNode, job.nodes["add"])
 
     async def run() -> None:
         async with asyncio.timeout(10):
             with pytest.warns(RowFailuresWarning, match="3 of 4 rows failed"):
                 summary = await job.run_async(observer=observer)
-            assert summary.nodes_by_label["add"].failed == 3
+            assert summary.nodes["add"].failed == 3
             assert sorted(observer.crashed) == [0, 1, 2]
             assert sorted(calls) == [1, 1, 1, 2]
             assert node.as_table().to_pylist() == [
@@ -227,7 +227,7 @@ def test_permanent_failure_is_reported_for_each_waiting_row(
     calls.clear()
     summary = asyncio.run(job.run_async())
     assert calls == [1]
-    assert summary.nodes_by_label["add"].failed == 0
+    assert summary.nodes["add"].failed == 0
     assert node.as_table().num_rows == 4
 
 
@@ -256,7 +256,7 @@ def test_only_the_invocation_that_fails_loses_its_row(
     )
 
     def check(job: PipelineJob, summary: RunSummary, failures: int) -> None:
-        node = cast(FunctionJobNode, job.nodes_by_label["add"])
+        node = cast(FunctionJobNode, job.nodes["add"])
         assert node.as_table().sort_by("row").to_pylist() == [
             {"group": "g1", "row": 1, "total": 11},
             {"group": "g0", "row": 2, "total": 11},
@@ -265,7 +265,7 @@ def test_only_the_invocation_that_fails_loses_its_row(
         stored = node.get_all_records(all_info=True)
         assert stored is not None
         assert stored.sort_by("row")["row"].to_pylist() == [1, 2, 3]
-        stats = summary.nodes_by_label["add"]
+        stats = summary.nodes["add"]
         assert (stats.failed, stats.computed, stats.reused) == (failures, 2, 1)
 
     sync_job = _repeated_job(pod, InMemoryArrowDatabase(), reverse=False)
@@ -340,8 +340,7 @@ def test_async_reuse_requires_a_result_store_hit(
         assert len({row["storage_key"] for row in records}) == 4
         seen: dict[bytes, int] = {}
         delivered = {
-            tag.as_dict()["row"]: out
-            for tag, out in job.nodes_by_label["add"].iter_data()
+            tag.as_dict()["row"]: out for tag, out in job.nodes["add"].iter_data()
         }
         assert set(delivered) == {0, 1, 2, 3}
         provenance: list[tuple[int, int, str]] = []
@@ -362,7 +361,7 @@ def test_async_reuse_requires_a_result_store_hit(
         return provenance
 
     sync_job, sync_db = make_job("sync")
-    sync_stats = sync_job.run().nodes_by_label["add"]
+    sync_stats = sync_job.run().nodes["add"]
     sync_calls = calls.copy()
     sync_provenance = row_provenance(sync_job, sync_db)
     if store == "discard":
@@ -379,7 +378,7 @@ def test_async_reuse_requires_a_result_store_hit(
     calls.clear()
     async_run = True
     async_job, async_db = make_job("async")
-    async_stats = asyncio.run(run(async_job)).nodes_by_label["add"]
+    async_stats = asyncio.run(run(async_job)).nodes["add"]
     assert row_provenance(async_job, async_db) == sync_provenance
     assert sorted(calls) == sync_calls
     assert (async_stats.computed, async_stats.reused) == (
@@ -414,7 +413,7 @@ def test_rows_use_the_latest_stored_result_at_lookup(concurrent: bool) -> None:
     pipeline_db = InMemoryArrowDatabase()
     job = _repeated_job(pod, pipeline_db, reverse=False, result_database=result_db)
     standalone = CachedDataFunction(pod.data_function, result_database=result_db)
-    node = cast(FunctionJobNode, job.nodes_by_label["add"])
+    node = cast(FunctionJobNode, job.nodes["add"])
     _, data = next(node.upstreams[0].iter_data())
 
     @final
@@ -515,7 +514,7 @@ async def test_stopping_an_async_run_with_waiters_allows_retry(fail_fast: bool) 
         calls.clear()
         summary = await job.run_async()
         assert calls == [1, 2]
-        assert summary.nodes_by_label["add"].rows == 4
+        assert summary.nodes["add"].rows == 4
 
 
 def _source(reverse: bool, *, tag_only: bool | list[str] = True) -> DictSource:
@@ -634,7 +633,7 @@ def test_async_job_bounds_calls_and_preserves_sync_results(
                 _ = await job.run_async()
 
         asyncio.run(run())
-        async_node = cast(FunctionJobNode, job.nodes_by_label["add"])
+        async_node = cast(FunctionJobNode, job.nodes["add"])
         assert list(async_node.keys()[1]) == expected_data_keys
         async_table = async_node.as_table(columns={"system_tags": True})
         assert async_table.select(columns).sort_by("row").to_pylist() == expected_rows
@@ -651,7 +650,7 @@ def test_async_job_bounds_calls_and_preserves_sync_results(
         with sync_job:
             _ = pod(_source(reverse, tag_only=tag_only), label="add")
         _ = sync_job.run()
-        sync_node = cast(FunctionJobNode, sync_job.nodes_by_label["add"])
+        sync_node = cast(FunctionJobNode, sync_job.nodes["add"])
         assert list(sync_node.keys()[1]) == expected_data_keys
         sync_table = sync_node.as_table(columns={"system_tags": True})
         assert sync_table.select(columns).sort_by("row").to_pylist() == expected_rows

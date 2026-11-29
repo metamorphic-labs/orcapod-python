@@ -184,7 +184,7 @@ def build_job(
             SelectDataColumns(["double"])(out, label="sel")
     if with_operator:
         # OperatorNode.attach_databases is the public way to turn on LOG mode.
-        job.nodes_by_label["sel"].attach_databases(
+        job.nodes["sel"].attach_databases(
             pipeline_database=store.at(JOB_NAME), cache_mode=CacheMode.LOG
         )
     return job
@@ -247,7 +247,7 @@ class FailFlushAtRunEnd(NoOpObserver):
 
 def stored_rows(store: Any, label: str = "dbl") -> int:
     """Rows a fresh job over ``store`` reads back for ``label`` without running."""
-    records = build_job(store, ROWS).nodes_by_label[label].get_all_records()
+    records = build_job(store, ROWS).nodes[label].get_all_records()
     return 0 if records is None else records.num_rows
 
 
@@ -288,7 +288,7 @@ class TestFunctionNodeWriteFailure:
         calls.clear()
         rerun = build_job(inner, ROWS)
         rerun.run(orchestrator=orchestrator_cls())
-        assert rerun.nodes_by_label["dbl"].as_table().num_rows == 3
+        assert rerun.nodes["dbl"].as_table().num_rows == 3
         assert len(calls) == 2
 
     def test_pipeline_table_failure_raises(self, orchestrator_cls):
@@ -312,7 +312,7 @@ class TestFunctionNodeWriteFailure:
         calls.clear()
         rerun = build_job(inner, ROWS)
         rerun.run(orchestrator=orchestrator_cls())
-        assert rerun.nodes_by_label["dbl"].as_table().num_rows == 3
+        assert rerun.nodes["dbl"].as_table().num_rows == 3
         assert failed_x not in calls
 
     def test_failure_on_new_row_keeps_previously_stored_rows(self, orchestrator_cls):
@@ -399,7 +399,7 @@ class TestFunctionNodeWriteFailure:
 
         job.run(orchestrator=orchestrator_cls(error_policy="continue"))
 
-        assert sorted(job.nodes_by_label["dbl"].as_table()["k"].to_pylist()) == [
+        assert sorted(job.nodes["dbl"].as_table()["k"].to_pylist()) == [
             "r0",
             "r2",
         ]
@@ -709,7 +709,7 @@ class TestConcurrentFailures:
         first, second = sorted(
             ("dbl", "other"),
             key=lambda label: (
-                job.nodes_by_label[label].pipeline_hash().to_string(),
+                job.nodes[label].pipeline_hash().to_string(),
                 label,
             ),
         )
@@ -800,7 +800,7 @@ def row_failure_outcome(
         try:
             job.run(orchestrator=orchestrator, observer=observer)
             raised = None
-            rows = sorted(job.nodes_by_label["dbl"].as_table()["k"].to_pylist())
+            rows = sorted(job.nodes["dbl"].as_table()["k"].to_pylist())
         except Exception as exc:
             raised = exc
             rows = None

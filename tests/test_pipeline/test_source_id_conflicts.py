@@ -544,8 +544,8 @@ def test_from_pipeline_checks_the_initial_bind() -> None:
 )
 def test_run_checks_slots_changed_outside_job_bind(orchestrator: type) -> None:
     job = _job()
-    job.nodes_by_label["left"]._bind(_dict(1))
-    job.nodes_by_label["right"]._bind(_dict(100))
+    job.nodes["left"]._bind(_dict(1))
+    job.nodes["right"]._bind(_dict(100))
     with pytest.raises(InconsistentSourceError, match="distinct source objects"):
         job.run(orchestrator=orchestrator())
     assert not job.fa.as_table().num_rows
@@ -569,7 +569,7 @@ def test_additive_recording_resumes_when_original_binding_is_restored() -> None:
     with job:
         consume_output.pod(job.fa, label="next")
     job.run()
-    assert "conflict" not in job.nodes_by_label
+    assert "conflict" not in job.nodes
     assert job.fa.as_table()["out"].to_pylist() == [2]
     assert job.next.as_table()["next"].to_pylist() == [4]
 
@@ -651,7 +651,7 @@ def test_one_object_is_allowed_in_several_steps(
     with graph_type("reuse") as job:
         increment.pod(source, label="fa")
         increment_again.pod(source, label="fb")
-    assert set(job.nodes_by_label) == {"shared", "fa", "fb"}
+    assert set(job.nodes) == {"shared", "fa", "fb"}
 
 
 def test_cache_and_its_source_register_as_distinct_objects() -> None:
@@ -816,7 +816,7 @@ def _semi_join_job() -> PipelineJob:
 
 def _rebind_outside_bind(job: PipelineJob, right_keys: str | None, x: int) -> None:
     # Inject invalid job state to test the run-time checks.
-    job.nodes_by_label["left"]._bind(
+    job.nodes["left"]._bind(
         DictSource(
             [{"k": "a", "x": 1}, {"k": "b", "x": 2}],
             tag_columns="k",
@@ -824,7 +824,7 @@ def _rebind_outside_bind(job: PipelineJob, right_keys: str | None, x: int) -> No
             source_id="shared",
         )
     )
-    job.nodes_by_label["right"]._bind(
+    job.nodes["right"]._bind(
         DictSource(
             [{"k": "a", "x": 1}, {"k": "b", "x": x}],
             tag_columns="k",
@@ -848,9 +848,9 @@ def test_node_run_checks_its_sources_like_job_run(
     with pytest.raises(InconsistentSourceError, match=message):
         _ = job.run()
     with pytest.raises(InconsistentSourceError, match=message):
-        _ = job.nodes_by_label[node].run()
+        _ = job.nodes[node].run()
     for name in ("matched", "fm"):
-        assert job.nodes_by_label[name].as_table().num_rows == 0
+        assert job.nodes[name].as_table().num_rows == 0
 
 
 def _arranged(
@@ -911,11 +911,11 @@ def test_node_run_checks_its_sources_on_several_columns(
         )
         _ = with_pair.pod(matched, label="fm")
     # Rebound outside bind, so only the run-time checks can refuse.
-    job.nodes_by_label["left"]._bind(_arranged(left, "shared", left_keys))
-    job.nodes_by_label["right"]._bind(_arranged(right, "shared", right_keys, changed))
+    job.nodes["left"]._bind(_arranged(left, "shared", left_keys))
+    job.nodes["right"]._bind(_arranged(right, "shared", right_keys, changed))
     with pytest.raises(InconsistentSourceError, match=message):
         _ = job.run(orchestrator=orchestrator())
     for node in ("m", "fm"):
         with pytest.raises(InconsistentSourceError, match=message):
-            _ = job.nodes_by_label[node].run()
-        assert job.nodes_by_label[node].as_table().num_rows == 0
+            _ = job.nodes[node].run()
+        assert job.nodes[node].as_table().num_rows == 0

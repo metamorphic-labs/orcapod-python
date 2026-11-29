@@ -248,12 +248,12 @@ class TestJobNode:
     def _expected(self, step: str, pairs: int, orchestrator: str) -> pa.Schema:
         job = _job(step, pairs, WITH_ROWS)
         _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-        return _populated(job.nodes_by_label["op"].as_table(all_info=True))
+        return _populated(job.nodes["op"].as_table(all_info=True))
 
     def test_before_a_run(self, step: str, pairs: int, orchestrator: str) -> None:
         expected = self._expected(step, pairs, orchestrator)
         job = _job(step, pairs, WITH_ROWS)
-        _assert_same_schema(job.nodes_by_label["op"].as_table(all_info=True), expected)
+        _assert_same_schema(job.nodes["op"].as_table(all_info=True), expected)
 
     def test_after_a_run_whose_input_had_no_rows(
         self, step: str, pairs: int, orchestrator: str
@@ -261,7 +261,7 @@ class TestJobNode:
         expected = self._expected(step, pairs, orchestrator)
         job = _job(step, pairs, NO_ROWS)
         _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
-        _assert_same_schema(job.nodes_by_label["op"].as_table(all_info=True), expected)
+        _assert_same_schema(job.nodes["op"].as_table(all_info=True), expected)
 
     @pytest.mark.parametrize("groups", [WITH_ROWS, NO_ROWS], ids=["rows", "no_rows"])
     def test_load_only_run(
@@ -271,7 +271,7 @@ class TestJobNode:
         expected = self._expected(step, pairs, orchestrator)
         job = _job(step, pairs, groups)
         _ = job.run(orchestrator=ORCHESTRATORS[orchestrator](), load_only=True)
-        assert job.nodes_by_label["op"].as_table(all_info=True).schema.equals(expected)
+        assert job.nodes["op"].as_table(all_info=True).schema.equals(expected)
 
     @pytest.mark.parametrize("groups", [WITH_ROWS, NO_ROWS], ids=["rows", "no_rows"])
     def test_node_run_runs_its_upstreams(
@@ -280,8 +280,8 @@ class TestJobNode:
         """``node.run()`` on a job node, which runs the nodes it depends on first."""
         expected = self._expected(step, pairs, orchestrator)
         job = _job(step, pairs, groups)
-        _ = job.nodes_by_label["op"].run()
-        assert job.nodes_by_label["op"].as_table(all_info=True).schema.equals(expected)
+        _ = job.nodes["op"].run()
+        assert job.nodes["op"].as_table(all_info=True).schema.equals(expected)
 
 
 OPERATOR_STEPS = [step for step in STEPS if step != "function_pod"]
@@ -304,7 +304,7 @@ class TestNodeRunOnItsOwn:
     def _expected(self, step: str, pairs: int) -> pa.Schema:
         job = _job(step, pairs, WITH_ROWS)
         _ = job.run(orchestrator=SyncPipelineOrchestrator())
-        return _populated(job.nodes_by_label["op"].as_table(all_info=True))
+        return _populated(job.nodes["op"].as_table(all_info=True))
 
     def test_run_without_a_store(self, step: str, pairs: int) -> None:
         node = _node(step, pairs, WITH_ROWS)
@@ -382,7 +382,7 @@ def test_a_job_run_and_a_node_run_share_one_stored_table(
     nodes = []
     for how, ids in zip(order, ([1, 2], [3, 4]), strict=True):
         job = _join_job(ids)
-        node = job.nodes_by_label["joined"]
+        node = job.nodes["joined"]
         nodes.append(node)
         node.attach_databases(pipeline_database=store, cache_mode=CacheMode.LOG)
         if how == "job":
@@ -435,13 +435,13 @@ class TestOperatorCacheWrittenInOperatorOrder:
     def _expected(self) -> pa.Schema:
         job = _join_job([1, 2])
         _ = job.run(orchestrator=SyncPipelineOrchestrator())
-        return _populated(job.nodes_by_label["joined"].as_table(all_info=True))
+        return _populated(job.nodes["joined"].as_table(all_info=True))
 
     def _old_table(self, tmp_path: Any) -> Any:
         written = tmp_path / "written"
         store = DeltaTableDatabase(written)
         job = _join_job([1, 2])
-        node = job.nodes_by_label["joined"]
+        node = job.nodes["joined"]
         node.attach_databases(pipeline_database=store, cache_mode=CacheMode.LOG)
         _ = job.run(orchestrator=SyncPipelineOrchestrator())
         store.flush()
@@ -451,7 +451,7 @@ class TestOperatorCacheWrittenInOperatorOrder:
 
     def _replay(self, store: DeltaTableDatabase, ids: list[int]) -> OperatorJobNode:
         """A REPLAY node over ``store`` after its run, which loads the stored rows."""
-        node = _join_job(ids).nodes_by_label["joined"]
+        node = _join_job(ids).nodes["joined"]
         node.attach_databases(pipeline_database=store, cache_mode=CacheMode.REPLAY)
         _ = node.run()  # a node shows its current run (ITL-1095)
         return node
@@ -466,7 +466,7 @@ class TestOperatorCacheWrittenInOperatorOrder:
         old = self._old_table(tmp_path)
         store = DeltaTableDatabase(old)
         job = _join_job([3, 4])
-        node = job.nodes_by_label["joined"]
+        node = job.nodes["joined"]
         node.attach_databases(pipeline_database=store, cache_mode=CacheMode.LOG)
         _ = node.run()
         store.flush()
@@ -551,7 +551,7 @@ class TestOutputSchemaPrediction:
         kwargs = COLUMN_CONFIGS[config]
         job = _job(step, pairs, WITH_ROWS)
         _ = job.run(orchestrator=SyncPipelineOrchestrator())
-        predicted = job.nodes_by_label["op"].output_schema(**kwargs)
+        predicted = job.nodes["op"].output_schema(**kwargs)
         computed = _computed(step, pairs).output_schema(**kwargs)
         assert _schema_items(predicted) == _schema_items(computed)
 
@@ -665,7 +665,7 @@ class TestAggregatedPredictionApartFromItemNullability:
         kwargs = COLUMN_CONFIGS[config]
         job = _job(step, pairs, WITH_ROWS)
         _ = job.run(orchestrator=SyncPipelineOrchestrator())
-        predicted = job.nodes_by_label["op"].output_schema(**kwargs)
+        predicted = job.nodes["op"].output_schema(**kwargs)
         computed = _computed(step, pairs).output_schema(**kwargs)
         assert predicted[1]["n"] == list[int | None]
         assert _without_n(predicted) == _without_n(computed)

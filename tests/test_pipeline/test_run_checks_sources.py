@@ -118,7 +118,7 @@ def _polling_job(impl: _GrowingImpl) -> PipelineJob:
 
 
 def _ys(job: PipelineJob) -> list[int]:
-    return sorted(r["y"] for r in job.nodes_by_label["rowwise"].as_table().to_pylist())
+    return sorted(r["y"] for r in job.nodes["rowwise"].as_table().to_pylist())
 
 
 @pytest.mark.parametrize("orchestrator", list(ORCHESTRATORS))
@@ -134,7 +134,7 @@ def test_nothing_new_a_second_run_computes_nothing(orchestrator: str) -> None:
     ):
         summary = _run(job, orchestrator)
     assert CALLS == []
-    assert summary.nodes_by_label["rowwise"].held == 3
+    assert summary.nodes["rowwise"].held == 3
     assert summary.unchecked_sources == ()
 
 
@@ -147,8 +147,8 @@ def test_new_rows_are_processed_by_the_next_run(orchestrator: str) -> None:
     impl.rows.append({"k": 3, "x": 30})
     summary = _run(job, orchestrator)
     assert CALLS == [30]  # only the input without a stored result is computed
-    assert summary.nodes_by_label["rowwise"].computed == 1
-    assert summary.nodes_by_label["rowwise"].reused == 3
+    assert summary.nodes["rowwise"].computed == 1
+    assert summary.nodes["rowwise"].reused == 3
     assert _ys(job) == [1, 11, 21, 31]
 
 
@@ -190,7 +190,7 @@ def test_run_async_checks_the_sources_too() -> None:
     job = _polling_job(impl)
     asyncio.run(job.run_async())
     CALLS.clear()
-    assert asyncio.run(job.run_async()).nodes_by_label["rowwise"].held == 3
+    assert asyncio.run(job.run_async()).nodes["rowwise"].held == 3
     assert CALLS == []
     impl.rows.append({"k": 3, "x": 30})
     asyncio.run(job.run_async())
@@ -255,11 +255,9 @@ def test_a_load_only_run_checks_and_computes_nothing(orchestrator: str) -> None:
 def test_a_node_run_checks_each_source_once() -> None:
     source = _source()
     job = _checked_job(source)
-    job.nodes_by_label["picked"].run()
+    job.nodes["picked"].run()
     assert source.checks == 1
-    job.nodes_by_label[
-        "picked"
-    ].run()  # current: nothing runs, the source is still checked
+    job.nodes["picked"].run()  # current: nothing runs, the source is still checked
     assert source.checks == 2
     assert CALLS == [0, 10, 20]
 
@@ -269,7 +267,7 @@ def test_head_and_the_preview_never_check() -> None:
     job = _checked_job(source)
     _run(job, "sync")
     checks = source.checks
-    node = job.nodes_by_label["rowwise"]
+    node = job.nodes["rowwise"]
     _ = node.head()
     _ = node._repr_html_()  # the notebook preview
     _ = source.head()
@@ -308,15 +306,15 @@ def test_a_stale_job_runs_on_the_held_data_when_its_check_fails(
     job = _checked_job(source)
     _run(job, orchestrator)
     before = source.last_modified
-    job.nodes_by_label["rowwise"].clear_cache()
+    job.nodes["rowwise"].clear_cache()
     source.error = OSError("boom")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         summary = _run(job, orchestrator)
     assert [w.category for w in caught] == [SourceCheckFailedWarning]
-    assert summary.nodes_by_label["rowwise"].reused == 3
+    assert summary.nodes["rowwise"].reused == 3
     assert source.last_modified == before
-    assert len(job.nodes_by_label["picked"].as_table()) == 3
+    assert len(job.nodes["picked"].as_table()) == 3
 
 
 def test_a_failed_check_in_a_node_run_is_reported_in_its_summary() -> None:
@@ -324,8 +322,8 @@ def test_a_failed_check_in_a_node_run_is_reported_in_its_summary() -> None:
     job = _checked_job(source)
     source.error = OSError("boom")
     with pytest.warns(SourceCheckFailedWarning):
-        job.nodes_by_label["picked"].run()
-    last_run = job.nodes_by_label["picked"].last_run
+        job.nodes["picked"].run()
+    last_run = job.nodes["picked"].last_run
     assert last_run is not None
     assert last_run.unchecked_sources == ("dict_v1:s",)
 
@@ -348,11 +346,11 @@ def test_a_check_that_keeps_failing_warns_at_every_run() -> None:
 def test_a_source_node_run_checks_its_bound_source() -> None:
     source = _source()
     job = _checked_job(source)
-    _ = job.nodes_by_label["s"].run()
+    _ = job.nodes["s"].run()
     assert source.checks == 1
     source.error = OSError("boom")
     with pytest.warns(SourceCheckFailedWarning, match="'dict_v1:s'"):
-        view = job.nodes_by_label["s"].run(load_only=True)
+        view = job.nodes["s"].run(load_only=True)
     assert len(view.as_table()) == 3  # the rows the source already holds
 
 
@@ -360,10 +358,10 @@ def test_a_held_node_run_with_a_failed_check_keeps_its_last_run() -> None:
     """A node.run() that runs nothing makes no summary: the warning is the report."""
     source = _source()
     job = _checked_job(source)
-    job.nodes_by_label["picked"].run()
-    first = job.nodes_by_label["picked"].last_run
+    job.nodes["picked"].run()
+    first = job.nodes["picked"].last_run
     source.error = OSError("boom")
     with pytest.warns(SourceCheckFailedWarning):
-        job.nodes_by_label["picked"].run()
-    assert job.nodes_by_label["picked"].last_run is first
+        job.nodes["picked"].run()
+    assert job.nodes["picked"].last_run is first
     assert first is not None and first.unchecked_sources == ()

@@ -64,9 +64,7 @@ def run_async_job(job: PipelineJob, buffer_size: int) -> None:
 
 def output_rows(job: PipelineJob) -> list[dict[str, Any]]:
     """The rows of node ``OUT``, with system tags and source info, in a fixed order."""
-    table = job.nodes_by_label["OUT"].as_table(
-        columns={"system_tags": True, "source": True}
-    )
+    table = job.nodes["OUT"].as_table(columns={"system_tags": True, "source": True})
     names = sorted(table.column_names)
     return (
         table.select(names).sort_by([(name, "ascending") for name in names]).to_pylist()
@@ -162,12 +160,12 @@ def test_function_fan_out_completes_when_every_row_is_stored() -> None:
     """
     expected_job = function_job(InMemoryArrowDatabase(), 300)
     expected_job.run(orchestrator=SyncPipelineOrchestrator())
-    expected = expected_job.nodes_by_label["OUT"].as_table()
+    expected = expected_job.nodes["OUT"].as_table()
 
     job = function_job(InMemoryArrowDatabase(), 300)
     for _ in range(2):
         run_async_job(job, buffer_size=1)
-        got = job.nodes_by_label["OUT"].as_table()
+        got = job.nodes["OUT"].as_table()
         assert got.sort_by([("k", "ascending")]).equals(
             expected.sort_by([("k", "ascending")])
         )
@@ -190,7 +188,7 @@ def replay_job(store: InMemoryArrowDatabase) -> PipelineJob:
     with job:
         a = plus_one.pod(make_source(REPLAY_ROWS), label="A")
         SelectDataColumns(["a"])(a, label="OUT")
-    out = job.nodes_by_label["OUT"]
+    out = job.nodes["OUT"]
     # attach_databases is the public way to turn on LOG / REPLAY mode.
     out.attach_databases(pipeline_database=store.at("replay"), cache_mode=CacheMode.LOG)
     job.run(orchestrator=SyncPipelineOrchestrator())
@@ -214,10 +212,8 @@ def test_replay_operator_node_reads_its_input(buffer_size: int) -> None:
     run_async_job(job, buffer_size)
 
     for label in ("A", "OUT"):
-        got = job.nodes_by_label[label].as_table().sort_by([("k", "ascending")])
-        expected = (
-            expected_job.nodes_by_label[label].as_table().sort_by([("k", "ascending")])
-        )
+        got = job.nodes[label].as_table().sort_by([("k", "ascending")])
+        expected = expected_job.nodes[label].as_table().sort_by([("k", "ascending")])
         assert got.num_rows == REPLAY_ROWS
         assert got.equals(expected)
 
@@ -267,7 +263,7 @@ def test_failed_replay_leaves_no_input_reader_running() -> None:
     async def run() -> set[asyncio.Task[Any]]:
         # ``asyncio.timeout``, unlike ``asyncio.wait_for`` on 3.11, adds no task.
         async with asyncio.timeout(RUN_TIMEOUT):
-            node = replay_job(InMemoryArrowDatabase()).nodes_by_label["OUT"]
+            node = replay_job(InMemoryArrowDatabase()).nodes["OUT"]
             upstream: Channel[tuple[TagProtocol, DataProtocol]] = Channel(4)
             reader = _ReaderThatSignals(upstream)
             # The replay fails once the node's reader of the upstream is waiting on

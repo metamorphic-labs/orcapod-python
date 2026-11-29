@@ -423,7 +423,7 @@ class TestPipelineJobRun:
 
         _ = job.run()
 
-        node = job.nodes_by_label["adder"]
+        node = job.nodes["adder"]
         records = node.get_all_records()
         assert records is not None
         assert records.num_rows == 2
@@ -440,7 +440,7 @@ class TestPipelineJobRun:
 
         _ = job.run()
 
-        table = job.nodes_by_label["adder"].as_table()
+        table = job.nodes["adder"].as_table()
         totals = sorted(cast(list[int], table.column("total").to_pylist()))
         assert totals == [110, 220]  # a: 10+100, b: 20+200
 
@@ -536,7 +536,7 @@ class TestPipelineJobRun:
         job.run()
         _ = job.run()  # second run should not raise
 
-        table = job.nodes_by_label["adder"].as_table()
+        table = job.nodes["adder"].as_table()
         totals = sorted(cast(list[int], table.column("total").to_pylist()))
         assert totals == [110, 220]
 
@@ -556,7 +556,7 @@ class TestPipelineJobRun:
             pod(src, label="doubler")
 
         _ = job.run(orchestrator=SyncPipelineOrchestrator())
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 2
 
@@ -576,7 +576,7 @@ class TestPipelineJobRun:
             pod(src, label="doubler")
 
         _ = job.run(orchestrator=AsyncPipelineOrchestrator())
-        records = job.nodes_by_label["doubler"].get_all_records()
+        records = job.nodes["doubler"].get_all_records()
         assert records is not None
         assert records.num_rows == 2
 
@@ -598,11 +598,11 @@ class TestPipelineJobEndToEnd:
 
         _ = job.run()
 
-        fn_records = job.nodes_by_label["adder"].get_all_records()
+        fn_records = job.nodes["adder"].get_all_records()
         assert fn_records is not None
         assert fn_records.num_rows == 2
 
-        table = job.nodes_by_label["adder"].as_table()
+        table = job.nodes["adder"].as_table()
         totals = sorted(cast(list[int], table.column("total").to_pylist()))
         assert totals == [110, 220]
 
@@ -630,7 +630,7 @@ class TestPipelineJobEndToEnd:
         )
         _ = job.run()
 
-        table = job.nodes_by_label["adder"].as_table()
+        table = job.nodes["adder"].as_table()
         totals = sorted(cast(list[int], table.column("total").to_pylist()))
         assert totals == [110, 220]
 
@@ -970,7 +970,7 @@ class TestPipelineJobSerialization:
         job.save(str(tmp_path / "completed.json"))
 
         loaded = PipelineJob.load(str(tmp_path / "completed.json"), database=store)
-        adder = loaded.nodes_by_label.get("adder")
+        adder = loaded.nodes.get("adder")
         assert adder is not None, "Expected 'adder' in loaded job nodes"
         assert isinstance(adder, FunctionJobNode), (
             f"Expected FunctionJobNode after load(), got {type(adder).__name__}"
@@ -987,14 +987,14 @@ class TestPipelineJobSerialization:
             pod(joined, label="adder")
 
         _ = job.run()
-        original_records = job.nodes_by_label["adder"].get_all_records()
+        original_records = job.nodes["adder"].get_all_records()
         assert original_records is not None, "run() produced no records"
 
         path = tmp_path / "completed.json"
         job.save(str(path))
 
         loaded = PipelineJob.load(str(path), database=store)
-        loaded_records = loaded.nodes_by_label["adder"].get_all_records()
+        loaded_records = loaded.nodes["adder"].get_all_records()
         assert loaded_records is not None, (
             "get_all_records() returned None on a loaded job; "
             "FunctionJobNode stubs may not be wired to the database."

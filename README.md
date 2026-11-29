@@ -77,7 +77,7 @@ def run_job(rows):
 job = run_job(rows)
 # Run of job 'lab': all rows succeeded.
 #   fahrenheit: 2 rows: 2 computed, 0 from store, 0 failed
-print(job.nodes_by_label["fahrenheit"].as_table().sort_by("experiment").to_pylist())
+print(job.nodes["fahrenheit"].as_table().sort_by("experiment").to_pylist())
 # [{'experiment': 'exp_001', 'temp_fahrenheit': 68.9}, {'experiment': 'exp_002', 'temp_fahrenheit': 72.14}]
 ```
 

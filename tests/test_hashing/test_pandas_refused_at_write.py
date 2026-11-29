@@ -404,7 +404,7 @@ def test_pipeline_stores_nothing_for_a_refused_frame(
         pod.pod(source, label="make")
     with pytest.warns(Warning, match="1 of 1 row failed"):
         job.run()
-    assert list(job.nodes_by_label["make"].iter_data()) == []
+    assert list(job.nodes["make"].iter_data()) == []
     stored_rows = 0
     for path in store.list_table_paths():
         table = store.get_all_records(path)

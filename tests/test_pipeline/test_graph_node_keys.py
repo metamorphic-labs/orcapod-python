@@ -192,7 +192,7 @@ def test_load_preserves_saved_automatic_labels(
     assert automatic_labels(loaded) == expected
     for key, label in expected.items():
         assert (
-            loaded.nodes_by_label[label]
+            loaded.nodes[label]
             .as_table()
             .equals(job.nodes[automatic_labels(job)[key]].as_table())
         )

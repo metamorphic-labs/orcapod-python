@@ -85,7 +85,7 @@ def run(point_class):
         source = DictSource(data=rows, tag_columns=["k"], source_id="pts")
         norm.pod(source, label="norm")
     job.run()
-    return job.nodes_by_label["norm"]
+    return job.nodes["norm"]
 
 
 print(run(Point).as_table().to_pandas())

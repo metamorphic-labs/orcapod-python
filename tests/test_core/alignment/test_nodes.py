@@ -151,7 +151,7 @@ def check_every_config(
     """
     failures: list[str] = []
     dropped = DROPPED_TAGS.get(view.node, ())
-    node = job.nodes_by_label[view.node]
+    node = job.nodes[view.node]
     kept = set(node.keys()[0]) | set(node.keys()[1]) | set(node.output_schema()[0])
     if present := [t for t in dropped if t in kept]:
         failures.append(f"the dropped tags {present} are in keys() or the schema")
@@ -160,7 +160,7 @@ def check_every_config(
     for name, config in COLUMN_CONFIGS.items():
         table = produce(job, view, config)
         view_layout: Layout = layout(job, view, config)
-        context = job.nodes_by_label[view.node].data_context
+        context = job.nodes[view.node].data_context
         try:
             present = [t for t in dropped if t in table.column_names]
             assert not present, f"the dropped tags {present} are in the table"
@@ -267,20 +267,18 @@ def read_back(
         # A loaded operator node reads its stored rows in REPLAY mode, and the saved job
         # does not keep the cache mode (a loaded node is OFF): attach it again, the
         # public way. Since ITL-1043 the loaded node then reads what the store holds.
-        loaded.nodes_by_label["joined"].attach_databases(
+        loaded.nodes["joined"].attach_databases(
             pipeline_database=run.store.at(JOB_NAME), cache_mode=CacheMode.REPLAY
         )
         # A loaded job is empty until a load-only run fills its nodes from the store
         # (ITL-1095); the in-memory sources are not saved, so they are bound first.
         loaded.bind(sources={"A": run.sources.a, "B": run.sources.b})
         summary = loaded.run(load_only=True)
-        assert summary.nodes_by_label["scaled"].not_stored == 0, (
-            "a stored row was not loaded"
-        )
+        assert summary.nodes["scaled"].not_stored == 0, "a stored row was not loaded"
         return loaded
     job, _ = build_job(scenario, input_order, run.store)
     summary = run_job(job, "sync" if how == "rerun_sync" else "async_run")
-    assert summary.nodes_by_label["scaled"].computed == 0, "the rows were not read back"
+    assert summary.nodes["scaled"].computed == 0, "the rows were not read back"
     return job
 
 
@@ -402,7 +400,7 @@ def test_a_node_read_in_any_pattern_stays_aligned(
 ) -> None:
     """Partial, repeated and interleaved reads give every row once, each aligned."""
     run = runs(key)
-    node = run.job.nodes_by_label[view.node]
+    node = run.job.nodes[view.node]
     reads = read_node(node, pattern)
     tokens = function_tokens(run.job)
     view_layout = layout(run.job, view, {})

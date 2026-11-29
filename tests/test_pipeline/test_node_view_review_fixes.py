@@ -63,7 +63,7 @@ class _ReadingObserver(NoOpObserver):
 
     def on_node_end(self, node_label: str, node_hash: str) -> None:
         """Read the node that just ended."""
-        node = self.job.nodes_by_label.get(node_label)
+        node = self.job.nodes.get(node_label)
         if node is not None:
             self.seen[node_label] = node.as_table().num_rows
 
@@ -92,7 +92,7 @@ def test_an_observer_reading_a_node_in_on_node_end_sees_its_rows(
         observer=observer,
         load_only=load_only,
     )
-    node = job.nodes_by_label["rowwise"]
+    node = job.nodes["rowwise"]
     assert observer.seen["rowwise"] == 3
     assert node.as_table().num_rows == 3
     assert node.holds_current_run(load_only=load_only)
@@ -191,8 +191,8 @@ def _job_below_rowwise(below: str) -> PipelineJob:
 def _run_job_or_node(job: PipelineJob, how: str) -> Any:
     """Run ``job`` on an orchestrator, or run its node ``below``; return the summary."""
     if how == "node.run":
-        job.nodes_by_label["below"].run()
-        return job.nodes_by_label["below"].last_run
+        job.nodes["below"].run()
+        return job.nodes["below"].last_run
     return job.run(orchestrator=ORCHESTRATORS[how]())
 
 
@@ -206,13 +206,13 @@ def test_a_run_that_ran_a_cleared_node_is_not_nothing_to_do(
     _DELIVERED.clear()
     job = _job_below_rowwise(below)
     _run_job_or_node(job, how)
-    job.nodes_by_label["below"].clear_cache()
+    job.nodes["below"].clear_cache()
     _DELIVERED.clear()
     summary = _run_job_or_node(job, how)
     if below == "side_effect":
         assert len(_DELIVERED) == 3
-    assert job.nodes_by_label["below"].holds_current_run(load_only=False)
-    assert summary.nodes_by_label["rowwise"].held == 3
+    assert job.nodes["below"].holds_current_run(load_only=False)
+    assert summary.nodes["rowwise"].held == 3
     assert _NOTHING_TO_DO not in repr(summary)
     assert repr(summary).splitlines()[0].endswith("all rows succeeded.")
 
@@ -302,7 +302,7 @@ def test_an_execute_whose_input_raises_leaves_the_side_effect_node_stale(
         tapped: Any = _tap(_deliver).process(rows, label="tap")
         tapped.select_data_columns(["y"], label="down")
     job.run()
-    tap, down = job.nodes_by_label["tap"], job.nodes_by_label["down"]
+    tap, down = job.nodes["tap"], job.nodes["down"]
     # The async delivery path reads its input inside a task group, which raises the
     # input's error in an ExceptionGroup.
     with pytest.raises((RuntimeError, ExceptionGroup)):
@@ -442,9 +442,9 @@ def test_a_load_only_run_refuses_a_source_slot_bound_to_a_delivering_stream(
     job = _job_over_source_bound_to_a_delivering_stream()
     with pytest.raises(ValueError, match="delivers its side effects when it is read"):
         if how == "node.run":
-            job.nodes_by_label["tw"].run(load_only=True)
+            job.nodes["tw"].run(load_only=True)
         elif how == "source.run":
-            job.nodes_by_label["tw"].upstreams[0].run(load_only=True)
+            job.nodes["tw"].upstreams[0].run(load_only=True)
         else:
             job.run(orchestrator=ORCHESTRATORS[how](), load_only=True)
     assert _UPSTREAM_DELIVERED == []
@@ -594,9 +594,9 @@ def test_a_load_only_run_refuses_a_source_slot_bound_to_a_computing_stream(
     job.bind(sources={"s": _computing_stream("pod")})
     with pytest.raises(ValueError, match=_COMPUTES):
         if how == "node.run":
-            job.nodes_by_label["tw"].run(load_only=True)
+            job.nodes["tw"].run(load_only=True)
         elif how == "source.run":
-            job.nodes_by_label["tw"].upstreams[0].run(load_only=True)
+            job.nodes["tw"].upstreams[0].run(load_only=True)
         else:
             job.run(orchestrator=ORCHESTRATORS[how](), load_only=True)
     assert _UPSTREAM_CALLS == []
@@ -685,9 +685,9 @@ def test_a_load_only_run_refuses_a_source_slot_bound_to_a_side_effect_node(
     job.bind(sources={"s": _blueprint_delivering_node()})
     with pytest.raises(ValueError, match="delivers its side effects when it is read"):
         if how == "node.run":
-            job.nodes_by_label["tw"].run(load_only=True)
+            job.nodes["tw"].run(load_only=True)
         elif how == "source.run":
-            job.nodes_by_label["tw"].upstreams[0].run(load_only=True)
+            job.nodes["tw"].upstreams[0].run(load_only=True)
         else:
             job.run(orchestrator=ORCHESTRATORS[how](), load_only=True)
     assert _UPSTREAM_DELIVERED == []

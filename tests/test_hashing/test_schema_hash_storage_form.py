@@ -896,15 +896,15 @@ class TestIdentityPaths:
                 for which in (job, loaded):
                     for node in ("renamed", "counted"):
                         identity += [
-                            which.nodes_by_label[node].content_hash(),
-                            which.nodes_by_label[node].pipeline_hash(),
+                            which.nodes[node].content_hash(),
+                            which.nodes[node].pipeline_hash(),
                         ]
-                    stored = which.nodes_by_label["counted"].as_source()
+                    stored = which.nodes["counted"].as_source()
                     identity += [*_identity(stored), stored.as_table().num_rows]
                 half = len(identity) // 2
                 assert identity[:half] == identity[half:], (label, path)
                 ran = [
-                    _system_tag_names(job.nodes_by_label[node])
+                    _system_tag_names(job.nodes[node])
                     for node in ("renamed", "counted")
                 ]
                 assert all(len(names) == 2 for names in ran), ran

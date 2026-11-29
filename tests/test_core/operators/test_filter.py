@@ -482,9 +482,9 @@ class TestInAJob:
         with job:
             stream = _units().filter(session="s1", label="kept")
         assert stream.head().status.value == "rows"
-        assert job.nodes_by_label["kept"].head().status.value == "not_computed"
+        assert job.nodes["kept"].head().status.value == "not_computed"
         job.run()
-        assert _kept(job.nodes_by_label["kept"].head()) == S1
+        assert _kept(job.nodes["kept"].head()) == S1
 
     @pytest.mark.parametrize(
         "orchestrator", [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
@@ -495,11 +495,11 @@ class TestInAJob:
         job = PipelineJob(name="filter", database=database)
         with job:
             _units().filter(col("t") >= 1.0, session="s1", label="kept")
-        job.nodes_by_label["kept"].attach_databases(
+        job.nodes["kept"].attach_databases(
             pipeline_database=database.at("filter"), cache_mode=CacheMode.LOG
         )
         job.run(orchestrator=orchestrator())
-        assert _kept(job.nodes_by_label["kept"]) == outside
+        assert _kept(job.nodes["kept"]) == outside
 
     def test_drop_nulls_after_filter_narrows(self):
         stream = _units().filter(col("rate").is_not_null()).drop_nulls("rate")

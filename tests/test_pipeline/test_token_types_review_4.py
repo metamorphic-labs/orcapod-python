@@ -101,17 +101,17 @@ def test_a_replay_over_logical_lists_reuses_its_rows(
     with job:
         function.pod(make(), label="f")
     ran = job.run(orchestrator=ORCHESTRATORS[first]())
-    assert (ran.nodes_by_label["f"].computed, ran.nodes_by_label["f"].failed) == (
+    assert (ran.nodes["f"].computed, ran.nodes["f"].failed) == (
         rows,
         0,
     )
-    cast("Any", job.nodes_by_label["f"]).clear_cache()
+    cast("Any", job.nodes["f"]).clear_cache()
     again = job.run(orchestrator=ORCHESTRATORS[second]())
-    assert (again.nodes_by_label["f"].reused, again.nodes_by_label["f"].computed) == (
+    assert (again.nodes["f"].reused, again.nodes["f"].computed) == (
         rows,
         0,
     )
-    assert again.nodes_by_label["f"].failed == 0
+    assert again.nodes["f"].failed == 0
 
 
 # ---------------------------------------------------------------------------

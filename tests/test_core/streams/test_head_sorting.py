@@ -316,7 +316,7 @@ def test_a_custom_content_hash_column_is_kept_by_a_nodes_head() -> None:
     with job:
         triple.pod(_source(), label="node")
     job.run()
-    node = job.nodes_by_label["node"]
+    node = job.nodes["node"]
     config = {"content_hash": "__digest", "sort_by_tags": True}
     assert "__digest" in node.as_table(columns=config).column_names
     head = node.head(3, columns=config)
@@ -399,7 +399,7 @@ def test_a_hash_column_named_like_another_column_group_is_kept(name: str) -> Non
         pod_stream = triple.pod(_source(), label="node")
     assert isinstance(pod_stream, FunctionPodStream)
     job.run()
-    for target in (pod_stream, job.nodes_by_label["node"]):
+    for target in (pod_stream, job.nodes["node"]):
         for sort in (False, True):
             config = {"content_hash": name, "sort_by_tags": sort}
             table = target.as_table(columns=config)

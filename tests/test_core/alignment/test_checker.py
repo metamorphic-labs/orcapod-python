@@ -273,7 +273,7 @@ def test_rotated_function_tokens_are_named_against_the_same_run() -> None:
 def test_stored_records_with_a_swapped_output_id_are_named(tmp_path: Path) -> None:
     """A record whose (``__data_id``, ``_source_y``) pair is another row's is caught."""
     run = make_run("unique", "shuffled", "sync", None, "in_memory", tmp_path)
-    records = run.job.nodes_by_label["scaled"].get_all_records(all_info=True)
+    records = run.job.nodes["scaled"].get_all_records(all_info=True)
     assert records is not None
     assert_records_aligned(run.job, run.sources, records)
     swapped = records
@@ -293,7 +293,7 @@ def test_stored_records_with_a_swapped_output_id_are_named(tmp_path: Path) -> No
 def test_stored_records_with_a_wrong_function_uri_are_named(tmp_path: Path) -> None:
     """A ``_source_y`` token whose uuid is right but whose function uri is not fails."""
     run = make_run("unique", "shuffled", "sync", None, "in_memory", tmp_path)
-    records = run.job.nodes_by_label["scaled"].get_all_records(all_info=True)
+    records = run.job.nodes["scaled"].get_all_records(all_info=True)
     assert records is not None
     tokens = records.column("_source_y").to_pylist()
     _, datagram, column = split_token(tokens[0])
@@ -310,7 +310,7 @@ def test_stored_records_with_a_wrong_function_uri_are_named(tmp_path: Path) -> N
 def test_stored_records_with_one_record_repeated_are_named(tmp_path: Path) -> None:
     """A valid record stored twice in place of another fails, though each row is aligned."""
     run = make_run("unique", "shuffled", "sync", None, "in_memory", tmp_path)
-    records = run.job.nodes_by_label["scaled"].get_all_records(all_info=True)
+    records = run.job.nodes["scaled"].get_all_records(all_info=True)
     assert records is not None and records.num_rows > 1
     repeated = pa.concat_tables(
         [records.slice(0, 1), records.slice(0, records.num_rows - 1)]

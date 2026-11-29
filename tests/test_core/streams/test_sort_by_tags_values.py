@@ -390,8 +390,8 @@ def test_a_job_node_sorted_read_keeps_every_value(
     )
     order = _expected(full, tag_order)
     for result in (
-        job.nodes_by_label["node"].as_table(columns={"sort_by_tags": True}),
-        job.nodes_by_label["node"].as_source().as_table(columns={"sort_by_tags": True}),
+        job.nodes["node"].as_table(columns={"sort_by_tags": True}),
+        job.nodes["node"].as_source().as_table(columns={"sort_by_tags": True}),
     ):
         for name in tag_order:
             want = full.column(name).combine_chunks().take(pa.array(order))

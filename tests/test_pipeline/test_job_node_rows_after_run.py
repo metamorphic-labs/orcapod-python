@@ -154,7 +154,7 @@ def _expected_grouped(data: list[dict[str, int]]) -> list[tuple[int, int]]:
 
 def _check_run(job: PipelineJob, data: list[dict[str, int]]) -> None:
     """Assert every node of ``job`` returns the rows of ``data``, through every read."""
-    nodes = job.nodes_by_label
+    nodes = job.nodes
     assert _values(nodes["rowwise"], lambda r: (r["k"], r["y"])) == _expected_rowwise(
         data
     )
@@ -178,7 +178,7 @@ def _check_run(job: PipelineJob, data: list[dict[str, int]]) -> None:
 def _snapshot(job: PipelineJob) -> dict[str, Any]:
     """Return every public read of each function node of ``job``."""
     return {
-        label: _reads(job.nodes_by_label[label])
+        label: _reads(job.nodes[label])
         for label in ("rowwise", "downstream", "grouped")
     }
 
@@ -196,8 +196,8 @@ class TestFreshJobPerRun:
             _check_run(job, data)
             if index == 1:
                 # The 6-row run reuses the 3 stored results of the first run.
-                assert summary.nodes_by_label["rowwise"].reused == 3
-                assert summary.nodes_by_label["rowwise"].computed == 3
+                assert summary.nodes["rowwise"].reused == 3
+                assert summary.nodes["rowwise"].computed == 3
 
     def test_sync_and_async_agree_row_for_row(self) -> None:
         """Both orchestrators give equal rows, system tags included, after every run."""
@@ -218,7 +218,7 @@ class TestFreshJobPerRun:
         for data in SEQUENCE:
             job = _build(data, db)
             job.run(orchestrator=_orchestrator(kind))
-            view = job.nodes_by_label["rowwise"].run()
+            view = job.nodes["rowwise"].run()
             assert sorted((r["k"], r["y"]) for r in view.as_table().to_pylist()) == (
                 _expected_rowwise(data)
             )
@@ -269,7 +269,7 @@ class TestNullAndInactive:
         _single(null_on_10.pod, ROWS, db).run(orchestrator=_orchestrator(kind))
         job = _single(null_on_10.pod, ROWS[:3], db)
         job.run(orchestrator=_orchestrator(kind))
-        node = job.nodes_by_label["node"]
+        node = job.nodes["node"]
         assert _values(node, lambda r: (r["k"], r["y"])) == [(0, 1), (1, None), (2, 21)]
         reads = _reads(node)
         assert reads["head"] == reads["as_table"]
@@ -292,7 +292,7 @@ class TestNullAndInactive:
         data_function.set_active(False)
         job = _single(add_one.pod, ROWS[:3], db)
         job.run(orchestrator=_orchestrator(kind))
-        node = job.nodes_by_label["node"]
+        node = job.nodes["node"]
         assert node.as_table().num_rows == 0
         assert list(node.iter_data()) == []
         assert node.head(100).as_table().num_rows == 0
@@ -318,7 +318,7 @@ class TestRaisedRun:
         job = _single(fn.pod, ROWS[:4], db)
         with pytest.raises((ValueError, OrcapodDatabaseWriteError)):
             job.run(orchestrator=_orchestrator(kind, policy))
-        node = job.nodes_by_label["node"]
+        node = job.nodes["node"]
         assert _values(node, lambda r: (r["k"], r["y"])) == []
         reads = _reads(node)
         assert reads["head"] == reads["as_table"] == []
@@ -470,7 +470,7 @@ class TestRefusedOrFailedRunAfterAGoodRun:
         job.run(orchestrator=_orchestrator(kind))
         job.bind(sources={"s": _source(ROWS[:3])})
         job.run(orchestrator=_orchestrator(kind))
-        node = job.nodes_by_label["node"]
+        node = job.nodes["node"]
         assert _values(node, lambda r: r["k"]) == [0, 1, 2]
         # A node holding a current run is not run again (ITL-1095): clear it first.
         node.clear_cache()

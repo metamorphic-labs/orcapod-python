@@ -671,4 +671,4 @@ def test_loading_a_job_under_an_error_filter_raises_the_warning(
         warnings.simplefilter("always")
         loaded = PipelineJob.load(path, database=InMemoryArrowDatabase())
     assert [m.split(" ", 1)[0] for m in _provisional_warnings(caught)] == [name]
-    assert loaded.nodes_by_label
+    assert loaded.nodes

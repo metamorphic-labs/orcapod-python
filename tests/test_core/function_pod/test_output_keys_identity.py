@@ -370,7 +370,7 @@ def test_the_arrangement_of_the_source_changes_no_hash_or_stored_path(
             job = PipelineJob(name="outputs", database=InMemoryArrowDatabase())
             with job:
                 pod(_source(role, shape), label="outputs")
-            paths.append(job.nodes_by_label["outputs"].node_identity_path)
+            paths.append(job.nodes["outputs"].node_identity_path)
         assert all(f == fingerprints[0] for f in fingerprints), keys
         assert len(set(paths)) == 1, keys
 
@@ -445,8 +445,8 @@ def test_jobs_with_differently_typed_orders_on_one_database_store_their_own_rows
                     _source(role, shape), label="outputs"
                 )
             summary = job.run(orchestrator=orchestrator())
-            node = job.nodes_by_label["outputs"]
-            counts = summary.nodes_by_label["outputs"]
+            node = job.nodes["outputs"]
+            counts = summary.nodes["outputs"]
             if pass_number == 1:
                 assert (counts.computed, counts.reused) == (6, 0), keys
                 paths.add(node.node_identity_path)
@@ -478,10 +478,10 @@ def test_jobs_with_keys_swapped_with_their_values_share_correct_rows(
         with job:
             _partly_pod(keys)(_source(role, shape), label="outputs")
         summary = job.run(orchestrator=orchestrator())
-        counts = summary.nodes_by_label["outputs"]
+        counts = summary.nodes["outputs"]
         expected_counts = (6, 0) if index == 0 else (0, 6)
         assert (counts.computed, counts.reused) == expected_counts, keys
-        node = job.nodes_by_label["outputs"]
+        node = job.nodes["outputs"]
         paths.add(node.node_identity_path)
         assert _values(node, THREE_KEYS) == _partly_expected(), keys
     assert len(paths) == 1
@@ -498,12 +498,12 @@ def test_a_saved_and_loaded_job_keeps_the_declared_order(
             _source(PLAIN, shape), label="outputs"
         )
     job.run()
-    uri = job.nodes_by_label["outputs"].node_uri
+    uri = job.nodes["outputs"].node_uri
     path = tmp_path / "job.json"
     job.save(path)
 
     loaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "store"))
-    node = loaded.nodes_by_label["outputs"]
+    node = loaded.nodes["outputs"]
     assert node.node_uri == uri
     assert tuple(k for k in node.output_schema()[1] if k in keys) == keys
     assert _values(node.as_source(), keys) == _expected_values(mixed3, keys)
@@ -536,10 +536,10 @@ def test_a_same_typed_swap_reuses_the_first_orders_rows_by_default(
     job = build_job(second)
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always")
-        counts = job.run(orchestrator=orchestrator()).nodes_by_label["outputs"]
+        counts = job.run(orchestrator=orchestrator()).nodes["outputs"]
     assert not recorded
     assert (counts.computed, counts.reused) == (0, 6)
-    assert _values(job.nodes_by_label["outputs"], first) == _expected_values(fn, first)
+    assert _values(job.nodes["outputs"], first) == _expected_values(fn, first)
 
 
 def test_a_dict_returned_for_a_tuple_annotation_is_refused() -> None:

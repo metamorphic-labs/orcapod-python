@@ -64,15 +64,13 @@ def _bound_job(order: tuple[str, str], roles: Any) -> PipelineJob:  # pyright: i
     job = PipelineJob(name="declared_data_tags", database=InMemoryArrowDatabase())
     with job:
         _source(True, order, roles).select_data_columns(["y", "x"], label="selected")
-    slot = next(label for label in job.nodes_by_label if label != "selected")
+    slot = next(label for label in job.nodes if label != "selected")
     job.bind(sources={slot: _source(False, order, roles)})
     return job
 
 
 def _slot(job: PipelineJob) -> Any:  # pyright: ignore[reportExplicitAny]  # a job node
-    return job.nodes_by_label[
-        next(label for label in job.nodes_by_label if label != "selected")
-    ]
+    return job.nodes[next(label for label in job.nodes if label != "selected")]
 
 
 def _once(table: pa.Table) -> None:
@@ -112,5 +110,5 @@ def test_a_run_gives_the_bound_rows(
     """A job over the slot gives the bound table's rows, on either orchestrator."""
     job = _bound_job(order, ROLES[roles])
     job.run(orchestrator=orchestrator())
-    table = job.nodes_by_label["selected"].as_table()
+    table = job.nodes["selected"].as_table()
     assert sorted(table.to_pylist(), key=lambda row: row["j"]) == ROWS

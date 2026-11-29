@@ -1,6 +1,6 @@
 """After a job run, an operator node reads back the same rows on both orchestrators (ITL-896).
 
-``job.nodes_by_label[label]`` is a stream: ``as_table()`` and ``iter_data()`` must return the rows the
+``job.nodes[label]`` is a stream: ``as_table()`` and ``iter_data()`` must return the rows the
 operator produced, whether the job ran on ``SyncPipelineOrchestrator`` or
 ``AsyncPipelineOrchestrator``, with either database and either ``materialize_results`` setting.
 An operator node in a job runs with the default ``cache_mode=OFF`` and stores nothing, so
@@ -201,7 +201,7 @@ def _run_job(
 
 def _op_node(job: PipelineJob) -> OperatorJobNode:
     """The job's operator node labelled ``op``."""
-    node: object = job.nodes_by_label["op"]
+    node: object = job.nodes["op"]
     assert isinstance(node, OperatorJobNode)
     return node
 
@@ -469,7 +469,7 @@ def test_node_after_an_input_with_no_rows_completes_the_run(
     sync path returns an empty stream; it does not raise.
     """
     job = _run_job(case, orchestrator, "in_memory", tmp_path)
-    node: object = job.nodes_by_label["op"]
+    node: object = job.nodes["op"]
     assert isinstance(node, StreamProtocol)
     assert list(node.iter_data()) == []
     assert node.as_table().num_rows == 0
@@ -718,7 +718,7 @@ def test_join_with_an_input_that_delivered_no_row_completes_alike_on_both_paths(
         0,
     )
     job = _run_job(case, orchestrator, "in_memory", tmp_path)
-    node: object = job.nodes_by_label["op"]
+    node: object = job.nodes["op"]
     assert isinstance(node, StreamProtocol)
     assert list(node.iter_data()) == []
     table = node.as_table(all_info=True)

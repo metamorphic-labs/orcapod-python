@@ -131,16 +131,16 @@ def test_a_saved_job_keeps_the_contradiction(tmp_path: Path):
     job = PipelineJob(name="contradiction", database=database)
     with job:
         _units().filter(contradiction, label="none")
-    job.nodes_by_label["none"].attach_databases(
+    job.nodes["none"].attach_databases(
         pipeline_database=database.at("contradiction"), cache_mode=CacheMode.LOG
     )
     job.run()
-    assert job.nodes_by_label["none"].as_table().num_rows == 0
+    assert job.nodes["none"].as_table().num_rows == 0
 
     path = tmp_path / "job.json"
     job.save(path)
     loaded = PipelineJob.load(path, database=DeltaTableDatabase(tmp_path / "store"))
-    node, reloaded = job.nodes_by_label["none"], loaded.nodes_by_label["none"]
+    node, reloaded = job.nodes["none"], loaded.nodes["none"]
     assert isinstance(reloaded.producer, Filter)
     assert reloaded.producer.condition == contradiction
     assert (

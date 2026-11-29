@@ -58,7 +58,7 @@ def run_job(pod: Any, rows: list[dict[str, Any]], orchestrator: Any) -> Any:
             label="node",
         )
     job.run(orchestrator=orchestrator)
-    return job.nodes_by_label["node"]
+    return job.nodes["node"]
 
 
 def sync_with_input_out_of_tag_order() -> Any:

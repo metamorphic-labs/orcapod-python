@@ -71,7 +71,7 @@ def _join_job(tmp_path: Path, mode: CacheMode = CacheMode.LOG) -> PipelineJob:
             _csv(tmp_path, "gains", "gain"),
             label="joined",
         )
-    job.nodes_by_label["joined"].attach_databases(
+    job.nodes["joined"].attach_databases(
         pipeline_database=store.at("saved"), cache_mode=mode
     )
     return job
@@ -84,7 +84,7 @@ def _hashes(job: PipelineJob) -> dict[str, tuple[str, str, Any]]:
             node.pipeline_hash().to_string(),
             node.keys(),
         )
-        for label, node in job.nodes_by_label.items()
+        for label, node in job.nodes.items()
     }
 
 
@@ -110,7 +110,7 @@ def _loaded_replaying(
     """
     loaded = PipelineJob.load(tmp_path / "job.json", database=database)
     store = database or DeltaTableDatabase(tmp_path / "store")
-    loaded.nodes_by_label["joined"].attach_databases(
+    loaded.nodes["joined"].attach_databases(
         pipeline_database=store.at("saved"), cache_mode=CacheMode.REPLAY
     )
     return loaded
@@ -121,15 +121,13 @@ def test_a_loaded_operator_node_replays_its_stored_binding(
     tmp_path: Path, orchestrator: Orchestrator
 ) -> None:
     job = _saved_job(tmp_path, orchestrator)
-    assert _unordered_data(job.nodes_by_label["joined"].keys()) == _unordered_data(
-        JOINED_KEYS
-    )
-    expected = _rows(job.nodes_by_label["joined"].as_table())
+    assert _unordered_data(job.nodes["joined"].keys()) == _unordered_data(JOINED_KEYS)
+    expected = _rows(job.nodes["joined"].as_table())
 
     loaded = _loaded_replaying(tmp_path)
     assert _hashes(loaded) == _hashes(job)
     loaded.run(load_only=True, orchestrator=orchestrator())
-    node = loaded.nodes_by_label["joined"]
+    node = loaded.nodes["joined"]
     table = node.as_table(all_info=True)
     assert table.column_names.count("unit") == 1
     assert _rows(node.as_table()) == expected
@@ -153,12 +151,12 @@ def test_a_loaded_operator_node_gives_its_stored_rows_as_a_source(
 ) -> None:
     job = _saved_job(tmp_path, SyncPipelineOrchestrator)
     loaded = PipelineJob.load(tmp_path / "job.json")
-    node = loaded.nodes_by_label["joined"]
+    node = loaded.nodes["joined"]
     records = node.get_all_records()
     assert records is not None and stored_data_tags(records.schema) == ("unit",)
     source = node.as_source()
-    assert source.keys() == job.nodes_by_label["joined"].keys()
-    assert _rows(source.as_table()) == _rows(job.nodes_by_label["joined"].as_table())
+    assert source.keys() == job.nodes["joined"].keys()
+    assert _rows(source.as_table()) == _rows(job.nodes["joined"].as_table())
 
 
 def test_the_operator_table_is_checked_against_the_saved_job(tmp_path: Path) -> None:
@@ -177,7 +175,7 @@ def test_the_operator_table_is_checked_against_the_saved_job(tmp_path: Path) -> 
     with pytest.raises(InputValidationError, match=r"saved job declares \['unit'\]"):
         loaded.run(load_only=True)
     with pytest.raises(InputValidationError, match=r"saved job declares \['unit'\]"):
-        _ = loaded.nodes_by_label["joined"].as_source().as_table()
+        _ = loaded.nodes["joined"].as_source().as_table()
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +191,7 @@ def test_a_job_over_a_derived_source_saves_and_loads_its_binding(
     with upstream:
         double.pod(_csv(tmp_path, "spikes", "amp"), label="double")
     upstream.run(orchestrator=orchestrator())
-    derived = upstream.nodes_by_label["double"].as_source()
+    derived = upstream.nodes["double"].as_source()
     assert derived.keys() == (("unit", "time"), ("unit", "y"))
 
     job = PipelineJob(name="down", database=InMemoryArrowDatabase())
@@ -210,15 +208,12 @@ def test_a_job_over_a_derived_source_saves_and_loads_its_binding(
     assert "unit" in config["tag_schema"] and "unit" in config["data_schema"]
 
     loaded = PipelineJob.load(tmp_path / "down.json")
-    for label, node in job.nodes_by_label.items():
-        assert loaded.nodes_by_label[label].keys() == node.keys()
-        assert loaded.nodes_by_label[label].pipeline_hash() == node.pipeline_hash()
+    for label, node in job.nodes.items():
+        assert loaded.nodes[label].keys() == node.keys()
+        assert loaded.nodes[label].pipeline_hash() == node.pipeline_hash()
     # A derived source over a job node is not rebuilt from its config, in plain mode
     # too, so only the node downstream of it keeps its run's content hash.
-    assert (
-        loaded.nodes_by_label["kept"].content_hash()
-        == job.nodes_by_label["kept"].content_hash()
-    )
+    assert loaded.nodes["kept"].content_hash() == job.nodes["kept"].content_hash()
 
 
 def test_a_tags_as_data_source_over_a_data_tag_source_round_trips(
@@ -259,7 +254,7 @@ def test_a_job_over_a_tags_as_data_source_saves_and_loads(
     with job:
         double.pod(derived, label="double")
     job.run(orchestrator=orchestrator())
-    assert job.nodes_by_label["double"].keys() == (("unit", "time"), ("unit", "y"))
+    assert job.nodes["double"].keys() == (("unit", "time"), ("unit", "y"))
     job.save(tmp_path / "tad.json")
 
     (config,) = json.loads((tmp_path / "tad.json").read_text())["bindings"][
@@ -271,6 +266,6 @@ def test_a_job_over_a_tags_as_data_source_saves_and_loads(
     loaded = PipelineJob.load(tmp_path / "tad.json")
     assert _hashes(loaded) == _hashes(job)
     loaded.run(load_only=True, orchestrator=orchestrator())
-    assert _rows(loaded.nodes_by_label["double"].as_table()) == _rows(
-        job.nodes_by_label["double"].as_table()
+    assert _rows(loaded.nodes["double"].as_table()) == _rows(
+        job.nodes["double"].as_table()
     )

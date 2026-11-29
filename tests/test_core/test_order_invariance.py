@@ -577,7 +577,7 @@ def test_every_operator_keeps_its_identity_chains_after_job_load(
     path = tmp_path / "job.json"
     job.save(path)
     loaded = PipelineJob.load(path, database=job.database)
-    original, restored = job.nodes_by_label["step"], loaded.nodes_by_label["step"]
+    original, restored = job.nodes["step"], loaded.nodes["step"]
 
     assert isinstance(original, OperatorJobNode)
     assert isinstance(restored, OperatorJobNode)
@@ -1148,7 +1148,7 @@ def test_plain_derived_source_and_rows_agree_on_data_and_token_fields() -> None:
             SelectDataColumns(["d1", "d2", "d3"])(
                 source(MAIN, PLAIN, order, layout), label="selected"
             )
-        node = job.nodes_by_label["selected"]
+        node = job.nodes["selected"]
         node.attach_databases(pipeline_database=job.database, cache_mode=CacheMode.LOG)
         job.run()
         _assert_stream_and_row_fields(node.as_source(), native_async=False)
@@ -1357,7 +1357,7 @@ def _job(
             )
     if not pod:
         for label in JOB_OPERATORS:
-            job.nodes_by_label[label].attach_databases(
+            job.nodes[label].attach_databases(
                 pipeline_database=database.at("ops"), cache_mode=CacheMode.LOG
             )
     if run_async:
@@ -1365,8 +1365,8 @@ def _job(
     else:
         job.run()
     out: dict[str, Any] = {}
-    for label in sorted(job.nodes_by_label):
-        node = job.nodes_by_label[label]
+    for label in sorted(job.nodes):
+        node = job.nodes[label]
         out[f"{label}.hashes"] = (
             node.content_hash().to_string(),
             node.pipeline_hash().to_string(),
@@ -1374,7 +1374,7 @@ def _job(
             node.node_hash().to_string(),
         )
         out[f"{label}.rows"] = row_identity(list(node.iter_data()))
-    derived = job.nodes_by_label["pod" if pod else "join"].as_source()
+    derived = job.nodes["pod" if pod else "join"].as_source()
     out["as_source"] = (
         derived.content_hash().to_string(),
         derived.pipeline_hash().to_string(),
@@ -1404,12 +1404,12 @@ def _job(
     loaded = PipelineJob.load(saved, database=database)
     out["loaded"] = {
         label: (node.content_hash().to_string(), node.pipeline_hash().to_string())
-        for label, node in sorted(loaded.nodes_by_label.items())
+        for label, node in sorted(loaded.nodes.items())
     }
     # The loaded job is the job that was saved, not only equal across arrangements:
     # every node's pipeline hash, and the content hash of every node but the source
     # slots (an in-memory table is not saved, so a loaded source slot is unbound).
-    for label, node in job.nodes_by_label.items():
+    for label, node in job.nodes.items():
         content, pipeline = out["loaded"][label]
         if pipeline != out[f"{label}.hashes"][1] or (
             not isinstance(node, SourceJobNode) and content != out[f"{label}.hashes"][0]
@@ -1471,7 +1471,7 @@ def test_a_saved_job_records_the_declared_order_and_loads_the_same_hashes(
         with job:
             combine.pod(source(MAIN, PLAIN, order, TAGS_FIRST), label="pod")
         job.run()
-        original = job.nodes_by_label["pod"].content_hash()
+        original = job.nodes["pod"].content_hash()
         path = tmp_path / f"job_{order}.json"
         job.save(path)
         saved = json.loads(path.read_text())
@@ -1479,7 +1479,7 @@ def test_a_saved_job_records_the_declared_order_and_loads_the_same_hashes(
             MAIN.tag_orders()[order]
         )
         loaded = PipelineJob.load(path, database=database)
-        assert loaded.nodes_by_label["pod"].content_hash() == original
+        assert loaded.nodes["pod"].content_hash() == original
         hashes.append(original)
     assert hashes[0] == hashes[1]
 
@@ -1505,17 +1505,17 @@ def test_explicit_suffixes_remain_addressable_in_every_definition_order(
                 source = ListSource("reading", [value], source_id=name)
                 _ = _double_reading.pod(source, label=label)
         summary = job.run()
-        assert set(summary.nodes_by_label) == {
+        assert set(summary.nodes) == {
             explicit,
             "_double_reading_2",
             "_double_reading_3",
         }
-        assert job.nodes_by_label[explicit].as_table()["doubled"].to_pylist() == [6]
+        assert job.nodes[explicit].as_table()["doubled"].to_pylist() == [6]
         results["".join(name for name, _, _ in order)] = {
-            "labels": list(job.nodes_by_label),
+            "labels": list(job.nodes),
             "rows": {
-                name: job.nodes_by_label[name].as_table()["doubled"].to_pylist()
-                for name in summary.nodes_by_label
+                name: job.nodes[name].as_table()["doubled"].to_pylist()
+                for name in summary.nodes
             },
         }
     assert_all_equal(results)
@@ -1533,8 +1533,8 @@ def test_identical_invocations_keep_the_latest_explicit_label(
             for label in order:
                 _ = _double_reading.pod(source, label=label)
         latest = next(label for label in reversed(order) if label is not None)
-        assert list(job.nodes_by_label) == ["readings", latest]
-        assert list(job.run().nodes_by_label) == [latest]
+        assert list(job.nodes) == ["readings", latest]
+        assert list(job.run().nodes) == [latest]
 
 
 def _restricted_job_run(root: Path, names: Sequence[str]) -> None:
@@ -1568,13 +1568,13 @@ def _restricted_job_run(root: Path, names: Sequence[str]) -> None:
         for async_run in (False, True):
             database = InMemoryArrowDatabase()
             job = PipelineJob.from_pipeline(pipeline, database, sources=bindings)
-            labels = list(job.nodes_by_label)
+            labels = list(job.nodes)
             summary_labels: list[str] = []
             assert labels.index("group_3") < labels.index("another_alpha")
             for load_only in (False, True):
                 if load_only:
                     job = PipelineJob.load(path, database=database)
-                    assert list(job.nodes_by_label) == labels
+                    assert list(job.nodes) == labels
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always", RestrictedAggregationWarning)
                     summary = (
@@ -1588,14 +1588,12 @@ def _restricted_job_run(root: Path, names: Sequence[str]) -> None:
                     if item.category is RestrictedAggregationWarning
                 )
                 if load_only:
-                    assert list(summary.nodes_by_label) == summary_labels
-                    assert all(
-                        node.reused == 1 for node in summary.nodes_by_label.values()
-                    )
+                    assert list(summary.nodes) == summary_labels
+                    assert all(node.reused == 1 for node in summary.nodes.values())
                 else:
-                    summary_labels = list(summary.nodes_by_label)
+                    summary_labels = list(summary.nodes)
                 results[f"{async_run}-{load_only}"] = {
-                    "nodes": list(job.nodes_by_label),
+                    "nodes": list(job.nodes),
                     "summary": str(summary),
                     "warning": warning,
                 }

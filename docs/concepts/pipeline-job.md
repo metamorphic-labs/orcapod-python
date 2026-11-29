@@ -42,7 +42,7 @@ with job:
     compute_bmi.pod(mice(cohort_a), label="bmi")
 job.run()
 
-print(job.nodes_by_label["bmi"].as_table().sort_by("subject_id").to_pylist())
+print(job.nodes["bmi"].as_table().sort_by("subject_id").to_pylist())
 # [{'subject_id': 'mouse_01', 'bmi': 1756.9444444444446}, {'subject_id': 'mouse_02', 'bmi': 2209.9999999999995}]
 ```
 
@@ -81,10 +81,10 @@ to choose a limit for a particular pod.
 
 ## Nodes
 
-Each recorded step, and each source, is a **node**. `job.nodes_by_label` maps a node's name to the
+Each recorded step, and each source, is a **node**. `job.nodes` maps a node's name to the
 node:
 
-| Kind of step | Name in `job.nodes_by_label` |
+| Kind of step | Name in `job.nodes` |
 |---|---|
 | Source | Its `source_id` |
 | Function pod | The `label=` passed when it was applied; otherwise the function's name |
@@ -93,7 +93,7 @@ node:
 Steps with the same automatic name are numbered in `node_hash()` order.
 
 ```python
-print(sorted(job.nodes_by_label))
+print(sorted(job.nodes))
 # ['bmi', 'mice']
 ```
 
@@ -181,7 +181,7 @@ for study_name in ["study_1", "study_2"]:
     with study:
         shared_bmi.pod(mice(cohort_a), label="bmi")
     study.run()
-    print(study_name, study.nodes_by_label["bmi"].as_table().num_rows, len(shared_calls))
+    print(study_name, study.nodes["bmi"].as_table().num_rows, len(shared_calls))
 # study_1 2 2
 # study_2 2 2
 
@@ -342,7 +342,7 @@ with job:
     compute_bmi.pod(mice(cohort_a), label="bmi")
 job.run()
 
-print(job.nodes_by_label["bmi"].as_table().num_rows, len(calls))
+print(job.nodes["bmi"].as_table().num_rows, len(calls))
 # 3 1
 ```
 
@@ -398,7 +398,7 @@ job_b = PipelineJob.from_pipeline(pipeline, database=database, sources={"mice": 
 job_a.run()
 job_b.run()
 
-print(job_a.nodes_by_label["bmi"].as_table().num_rows, job_b.nodes_by_label["bmi"].as_table().num_rows)
+print(job_a.nodes["bmi"].as_table().num_rows, job_b.nodes["bmi"].as_table().num_rows)
 # 3 1
 ```
 
@@ -430,7 +430,7 @@ also checks its bindings when read before its first run.
 from orcapod.errors import SourceSpecMismatchError
 from orcapod.operators import SelectDataColumns
 
-projection = SelectDataColumns(["weight", "height"])(job_b.nodes_by_label["mice"])
+projection = SelectDataColumns(["weight", "height"])(job_b.nodes["mice"])
 try:
     job_a.bind(sources={"mice": projection})
 except SourceSpecMismatchError as error:
@@ -451,7 +451,7 @@ job_c.bind(sources={"mice": mice(cohort_b)})
 print(job_c.unbound_sources)
 # []
 job_c.run()
-print(job_c.nodes_by_label["bmi"].as_table().num_rows)
+print(job_c.nodes["bmi"].as_table().num_rows)
 # 1
 ```
 
@@ -515,7 +515,7 @@ warning give its full source id. `explain()` and `trace()` name it by its id. Tw
 label, or a label that is another node's name, are shown as `label (part)`: a SpiralDB
 table's dataset, else its project, else the source's name. A single node's preview shows the label
 alone. This is display only: the slot
-keeps its name, the one `job.nodes_by_label[...]` and `bind` take. In a diagram, a source without a label is shown
+keeps its name, the one `job.nodes[...]` and `bind` take. In a diagram, a source without a label is shown
 by its slot's name, as is every source of a `Pipeline` (which binds none) and of a loaded
 job (a source's label is not saved).
 
@@ -574,9 +574,9 @@ previews.
 job_a.save("bmi_job.json")
 
 loaded = PipelineJob.load("bmi_job.json", database=database)
-print(loaded.nodes_by_label["bmi"].as_table().num_rows)  # not run in this process: empty
+print(loaded.nodes["bmi"].as_table().num_rows)  # not run in this process: empty
 # 0
-print(loaded.nodes_by_label["bmi"].get_all_records().num_rows)
+print(loaded.nodes["bmi"].get_all_records().num_rows)
 # 4
 ```
 
@@ -600,7 +600,7 @@ except RuntimeError:
 
 loaded.bind(sources={"mice": mice(cohort_a)})
 summary = loaded.run(load_only=True)
-print(loaded.nodes_by_label["bmi"].as_table().num_rows, summary.nodes_by_label["bmi"].not_stored)
+print(loaded.nodes["bmi"].as_table().num_rows, summary.nodes["bmi"].not_stored)
 # 3 0
 ```
 

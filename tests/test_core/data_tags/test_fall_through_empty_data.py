@@ -37,7 +37,7 @@ def _run_fall_through_node() -> tuple[FunctionJobNode, TagProtocol, EmptyData]:
     with job:
         _ = half.pod(source, label="half")
     job.run()
-    node = job.nodes_by_label["half"]
+    node = job.nodes["half"]
     assert isinstance(node, FunctionJobNode)
     assert node.keys() == (("t",), ("t", "half"))
     pod = node._function_pod  # pyright: ignore[reportPrivateUsage]  # the test is about the node's pod

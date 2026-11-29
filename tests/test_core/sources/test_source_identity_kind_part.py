@@ -167,12 +167,11 @@ class TestInAJob:
             db, _arrow(OtherArrowTableSource, tags, LAYOUTS[1]), orchestrator
         )
         assert (
-            first.nodes_by_label["ratio"].content_hash()
-            == second.nodes_by_label["ratio"].content_hash()
+            first.nodes["ratio"].content_hash() == second.nodes["ratio"].content_hash()
         )
         # The slot is named by the source's name, not its full id.
         assert set(first.sources) == set(second.sources) == {"subjects"}
-        stored = second.nodes_by_label["ratio"].as_source().as_table()
+        stored = second.nodes["ratio"].as_source().as_table()
         assert stored.num_rows == len(ROWS)
 
     def test_another_kind_part_is_another_node_content_hash(
@@ -182,16 +181,13 @@ class TestInAJob:
         first = self._run(db, _arrow(ArrowTableSource, tags, None), orchestrator)
         second = self._run(db, _csv(csv_path, tags), orchestrator)
         assert (
-            first.nodes_by_label["ratio"].content_hash()
-            != second.nodes_by_label["ratio"].content_hash()
+            first.nodes["ratio"].content_hash() != second.nodes["ratio"].content_hash()
         )
         assert set(second.sources) == {"subjects"}
         # Results are memoized by input data, so each kind's rows read the same values.
         assert sorted(
-            first.nodes_by_label["ratio"].as_table().column("ratio").to_pylist()
-        ) == sorted(
-            second.nodes_by_label["ratio"].as_table().column("ratio").to_pylist()
-        )
+            first.nodes["ratio"].as_table().column("ratio").to_pylist()
+        ) == sorted(second.nodes["ratio"].as_table().column("ratio").to_pylist())
 
 
 class TestSavedConfig:
@@ -246,7 +242,4 @@ class TestSavedConfig:
         reloaded = loaded.sources["subjects"]
         assert isinstance(reloaded, CSVSource)
         assert reloaded.source_id == "csv_v1:subjects"
-        assert (
-            loaded.nodes_by_label["ratio"].content_hash()
-            == job.nodes_by_label["ratio"].content_hash()
-        )
+        assert loaded.nodes["ratio"].content_hash() == job.nodes["ratio"].content_hash()

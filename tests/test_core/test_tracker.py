@@ -112,8 +112,8 @@ def test_capture_calls_existing_tracker_callbacks_in_registration_order() -> Non
         for label in ("operator", "function", "side_effect")
         for name in ("first", "second")
     ]
-    assert {"operator", "function", "side_effect"} <= first.nodes_by_label.keys()
-    assert first.nodes_by_label.keys() == second.nodes_by_label.keys()
+    assert {"operator", "function", "side_effect"} <= first.nodes.keys()
+    assert first.nodes.keys() == second.nodes.keys()
 
 
 @dataclass(slots=True, eq=False)
@@ -655,10 +655,10 @@ class TestPipelineRecording:
 
         # compile() populates _nodes; .nodes returns a dict copy
         tracker.compile()
-        nodes = tracker.nodes_by_label
+        nodes = tracker.nodes
         nodes.clear()
         # Original unaffected by mutating the copy (1 source + 1 function node)
-        assert len(tracker.nodes_by_label) == 2
+        assert len(tracker.nodes) == 2
 
     def test_reset_is_noop_recording_is_additive(self):
         """reset() is a no-op — recording state is additive across with-blocks."""
@@ -681,7 +681,7 @@ class TestPipelineRecording:
         # After with-block exits (auto_compile=False, so compile() not called),
         # manually compile and verify the recorded invocation is preserved
         tracker.compile()
-        assert len(tracker.nodes_by_label) == 2  # 1 source + 1 function node
+        assert len(tracker.nodes) == 2  # 1 source + 1 function node
         assert len(tracker._upstreams) == 1
         assert len(tracker._graph_edges) == 1
 
@@ -1064,8 +1064,8 @@ class TestManagerBroadcast:
         # compile() is required to populate _nodes (auto_compile=False)
         tracker1.compile()
         tracker2.compile()
-        assert len(tracker1.nodes_by_label) == 2  # 1 source + 1 function node
-        assert len(tracker2.nodes_by_label) == 2  # 1 source + 1 function node
+        assert len(tracker1.nodes) == 2  # 1 source + 1 function node
+        assert len(tracker2.nodes) == 2  # 1 source + 1 function node
 
     def test_no_tracking_suppresses_recording(self):
         """no_tracking context suppresses recording."""
@@ -1078,7 +1078,7 @@ class TestManagerBroadcast:
             with mgr.no_tracking():
                 mgr.record_function_pod_invocation(pod, stream)
 
-        assert len(tracker.nodes_by_label) == 0
+        assert len(tracker.nodes) == 0
 
 
 # ---------------------------------------------------------------------------

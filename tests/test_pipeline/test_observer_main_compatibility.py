@@ -288,8 +288,7 @@ def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
         _ = (_fail if fails else _succeed).pod(
             make_source(spec, arrangement), label="result"
         )
-    # The same probe runs with main's label-keyed API and the current API.
-    nodes_by_label = getattr(job, "nodes_by_label", job.nodes)
+    nodes_by_label = job.nodes
     policy = "fail_fast" if scenario == "fail_fast" else "continue"
 
     async def run_async() -> RunSummary:
@@ -347,7 +346,7 @@ def _run_case(path: str, scenario: str, arrangement: Arrangement) -> _RunRecord:
         values["nodes"] = summaries
         node = cast("StreamProtocol", nodes_by_label["result"])
         rows = cast("list[dict[str, object]]", node.as_table().to_pylist())
-    if hasattr(job, "nodes_by_label"):
+    if any(key.startswith("node_hash_v1:") for key in job.graph.nodes):
         # Validate graph addresses in the live hooks before comparing the rest of
         # the record against the old hook payloads.
         for call in calls:

@@ -448,7 +448,7 @@ def test_a_function_without_source_works_in_a_job_and_stores_a_null(
             label="typed_in",
         )
     job.run(orchestrator=orchestrator())
-    assert sorted(d["v"] for _, d in job.nodes_by_label["typed_in"].iter_data()) == [
+    assert sorted(d["v"] for _, d in job.nodes["typed_in"].iter_data()) == [
         10,
         20,
     ]
@@ -503,7 +503,7 @@ def test_swapped_same_typed_keys_store_different_signature_hashes(
                 label="fn",
             )
         job.run(orchestrator=orchestrator())
-        assert len(list(job.nodes_by_label["fn"].iter_data())) == 1
+        assert len(list(job.nodes["fn"].iter_data())) == 1
     result_paths = [p for p in database.list_table_paths() if "_result" in p]
     assert len(result_paths) == 1
     stored = database.get_all_records(result_paths[0])

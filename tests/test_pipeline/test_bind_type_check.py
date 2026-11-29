@@ -96,7 +96,7 @@ def _bind(job: PipelineJob, source: DictSource) -> None:
 
 def _assign(job: PipelineJob, source: DictSource) -> None:
     """Bind *source* to slot ``src`` by assigning the node's ``bound_source``."""
-    job.nodes_by_label["src"].bound_source = source  # pyright: ignore[reportAttributeAccessIssue]  # nodes is typed by the base node; "src" is a SourceJobNode
+    job.nodes["src"].bound_source = source  # pyright: ignore[reportAttributeAccessIssue]  # nodes is typed by the base node; "src" is a SourceJobNode
 
 
 BINDS: dict[str, Callable[[PipelineJob, DictSource], None]] = {
@@ -107,10 +107,7 @@ BINDS: dict[str, Callable[[PipelineJob, DictSource], None]] = {
 
 def _pipeline_hashes(job: PipelineJob) -> dict[str, str]:
     """Return every node's pipeline hash, by node label."""
-    return {
-        name: node.pipeline_hash().to_string()
-        for name, node in job.nodes_by_label.items()
-    }
+    return {name: node.pipeline_hash().to_string() for name, node in job.nodes.items()}
 
 
 @pytest.mark.parametrize("make_job", JOBS.values(), ids=JOBS.keys())
@@ -150,12 +147,12 @@ def test_a_refused_source_leaves_the_binding_unchanged(
 ) -> None:
     """After a refusal the slot keeps its source, its schema and every pipeline hash."""
     job = _fresh_job(tmp_path)
-    before_source = job.nodes_by_label["src"].bound_source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
+    before_source = job.nodes["src"].bound_source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
     before_hashes = _pipeline_hashes(job)
     with pytest.raises(SourceSpecMismatchError):
         bind(job, _strs())
-    assert job.nodes_by_label["src"].bound_source is before_source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
-    assert dict(job.nodes_by_label["renamed"].output_schema()[1]) == {"y": int}
+    assert job.nodes["src"].bound_source is before_source  # pyright: ignore[reportAttributeAccessIssue]  # "src" is a SourceJobNode
+    assert dict(job.nodes["renamed"].output_schema()[1]) == {"y": int}
     assert _pipeline_hashes(job) == before_hashes
 
 
@@ -191,7 +188,7 @@ def test_an_accepted_rebind_runs_and_stores_the_new_rows(
     job.bind(sources={"src": _ints(source_id="other", start=10)})
     _ = job.run()
     # Results of the first source (x 1, 2) would be [1, 2].
-    assert sorted(job.nodes_by_label["const"].as_table().column("z").to_pylist()) == [
+    assert sorted(job.nodes["const"].as_table().column("z").to_pylist()) == [
         10,
         11,
     ]

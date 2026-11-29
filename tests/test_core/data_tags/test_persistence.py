@@ -251,10 +251,10 @@ def test_the_binding_is_read_back_from_the_table(
     orchestrator: type[SyncPipelineOrchestrator | AsyncPipelineOrchestrator],
 ) -> None:
     store = make_store(tmp_path)
-    first = _run(store, ROWS, orchestrator).nodes_by_label["double"]
+    first = _run(store, ROWS, orchestrator).nodes["double"]
     CALLS.clear()
     # A load-only run reads every row from the store.
-    loaded = _run(store, ROWS, orchestrator, load_only=True).nodes_by_label["double"]
+    loaded = _run(store, ROWS, orchestrator, load_only=True).nodes["double"]
     assert CALLS == []
     assert loaded.keys() == first.keys() == (("unit", "time"), ("unit", "y"))
     table = loaded.as_table()

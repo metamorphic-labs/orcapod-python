@@ -114,12 +114,8 @@ def test_only_nonempty_mappings_warn_once_per_route(
             _ = _source(tags_as_data={"unit_id": "unit"})
         assert used == set()
         _ = DerivedSource(origin, tags_as_data=_COPY, source_id="derived")
-        _ = job.nodes_by_label["total"].as_source(
-            tags_as_data=AS_DATA, source_id="total"
-        )
-        _ = job.nodes_by_label["picked"].as_source(
-            tags_as_data=AS_DATA, source_id="picked"
-        )
+        _ = job.nodes["total"].as_source(tags_as_data=AS_DATA, source_id="total")
+        _ = job.nodes["picked"].as_source(tags_as_data=AS_DATA, source_id="picked")
 
     spiral_feature, identity, derived_feature, node_feature = [
         str(w.message) for w in caught if w.category is ProvisionalHashWarning
@@ -403,7 +399,7 @@ class TestSaveAndLoad:
         assert saved["tags_as_data"] == _COPY
 
         loaded = PipelineJob.load(str(path))
-        stored = loaded.nodes_by_label["to_ms"].get_all_records()
+        stored = loaded.nodes["to_ms"].get_all_records()
         assert stored is not None
         assert sorted(_column("ms", stored)) == sorted(t / 1000 for _, t, _ in _SPIKES)
 

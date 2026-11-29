@@ -483,8 +483,6 @@ class TestPipelineIntegration:
             )
         job.run()
 
-        rows = (
-            job.nodes_by_label["doubler"].as_table().sort_by("session_id").to_pydict()
-        )
+        rows = job.nodes["doubler"].as_table().sort_by("session_id").to_pydict()
         assert rows["session_id"] == ["s1", "s2", "s3"]
         assert rows["doubled"] == pytest.approx([0.2, 0.4, 0.6])

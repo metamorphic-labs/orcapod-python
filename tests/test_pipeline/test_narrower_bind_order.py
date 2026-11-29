@@ -60,13 +60,13 @@ def _run(
     job = PipelineJob(name="narrower_bind_order", database=database)
     with job:
         Batch(batch_size=2)(_source(True, layout, tag_order, roles), label="batched")
-    job.nodes_by_label["batched"].attach_databases(
+    job.nodes["batched"].attach_databases(
         pipeline_database=database.at("log"), cache_mode=CacheMode.LOG
     )
-    slot = next(label for label in job.nodes_by_label if label != "batched")
+    slot = next(label for label in job.nodes if label != "batched")
     job.bind(sources={slot: _source(False, ("x", "a", "b"), tag_order, roles)})
     job.run()
-    node = job.nodes_by_label["batched"]
+    node = job.nodes["batched"]
     kept = node.as_table(columns={"source": True}).column_names
     stored = node.get_all_records(columns={"source": True})
     assert stored is not None

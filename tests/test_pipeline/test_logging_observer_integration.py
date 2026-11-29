@@ -167,8 +167,8 @@ def test_rejected_output_logged_as_failure(
     with pytest.warns(RowFailuresWarning, match=error_text):
         summary = job.run(orchestrator=orchestrator_type(), observer=observer)
 
-    assert summary.nodes_by_label["rejected"].computed == 0
-    assert summary.nodes_by_label["rejected"].failed == 1
+    assert summary.nodes["rejected"].computed == 0
+    assert summary.nodes["rejected"].failed == 1
     logs = observer.get_logs()
     assert logs is not None
     assert logs.column("_log_success").to_pylist() == [False]
@@ -209,7 +209,7 @@ def test_validation_traceback_with_lone_surrogate(
     with pytest.warns(RowFailuresWarning):
         summary = job.run(orchestrator=orchestrator_type(), observer=observer)
 
-    node = summary.nodes_by_label["rejected"]
+    node = summary.nodes["rejected"]
     assert node.computed == 0
     assert node.failed == 1
     assert type(node.first_error) is ValueError

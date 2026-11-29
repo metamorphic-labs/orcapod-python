@@ -91,7 +91,7 @@ def test_a_cached_source_is_never_materialized_or_written(tmp_path: Path) -> Non
         SelectDataColumns(["x"])(cached)
     assert cache.list_table_paths() == []
     # The cache's slot is named after the source it wraps (ITL-1425).
-    trace = job.nodes_by_label["inner"].trace({"k": "a", "g": "1"}, "x")
+    trace = job.nodes["inner"].trace({"k": "a", "g": "1"}, "x")
     assert trace.status == "unavailable"
     assert cache.list_table_paths() == []  # nothing was materialized or written
 
@@ -118,7 +118,7 @@ def test_an_overridden_source_read_is_never_called(
         SelectDataColumns(["x"])(source)
     job.run()
     calls.clear()
-    trace = job.nodes_by_label["SelectDataColumns"].trace({"k": "a", "g": "1"}, "x")
+    trace = job.nodes["SelectDataColumns"].trace({"k": "a", "g": "1"}, "x")
     assert calls == []
     (cell,) = trace.source_cells()
     assert (cell.source_id, cell.record_id, cell.value) == ("dict_v1:spied", "row_0", 1)
@@ -138,7 +138,7 @@ def test_merge_join_of_inputs_with_equal_pipeline_hashes() -> None:
     with job:
         MergeJoin()(left, right)
     job.run()
-    node = job.nodes_by_label["MergeJoin"]
+    node = job.nodes["MergeJoin"]
     trace = node.trace({"k": "a", "g": "1"}, "x")
     assert trace.root.value == [1, 100]
     assert [(c.source_id, c.value) for c in trace.source_cells()] == [
@@ -169,7 +169,7 @@ def test_two_cached_versions_of_one_record(tmp_path: Path) -> None:
     with job:
         SelectDataColumns(["x"])(cached)
     job.run()
-    node = job.nodes_by_label["SelectDataColumns"]
+    node = job.nodes["SelectDataColumns"]
     held = sorted(r["x"] for r in node.as_table().to_pylist())
     assert held == [1, 2]  # both versions are held, so both are tested
     for x in held:
@@ -186,7 +186,7 @@ def test_a_value_the_held_rows_do_not_hold_is_refused() -> None:
     with job:
         GroupBy(["g"])(source)
     job.run()
-    node = job.nodes_by_label["GroupBy"]
+    node = job.nodes["GroupBy"]
     assert [c.value for c in node.trace({"g": "1"}, "x").source_cells()] == [1, 4]
     # The source's held snapshot now disagrees with what the run read.
     stream = vars(source)["_stream"]
@@ -221,7 +221,7 @@ def test_a_source_read_that_would_return_other_values_is_not_used(
         raise AssertionError("a source read")
 
     monkeypatch.setattr(DictSource, "as_table", other_values)
-    trace = job.nodes_by_label["GroupBy"].trace({"g": "1"}, "x")
+    trace = job.nodes["GroupBy"].trace({"g": "1"}, "x")
     assert calls == []
     # The fold reads its members from the source: not held, so not read.
     assert trace.status == "unavailable"
@@ -236,7 +236,7 @@ def test_index_after_batch_follows_one_element() -> None:
     with job:
         Index("x", 0)(Batch(batch_size=2)(source))
     job.run()
-    node = job.nodes_by_label["Index"]
+    node = job.nodes["Index"]
     (row,) = node.as_table().to_pylist()
     assert row["x"] == 1
     trace = node.trace({"k": row["k"], "g": row["g"]}, "x")
@@ -259,7 +259,7 @@ def test_a_token_is_matched_exactly_before_an_access_path() -> None:
     with job:
         SelectDataColumns(["x.b"])(source)
     job.run()
-    trace = job.nodes_by_label["SelectDataColumns"].trace({"k": "a", "g": "1"}, "x.b")
+    trace = job.nodes["SelectDataColumns"].trace({"k": "a", "g": "1"}, "x.b")
     assert [(c.column, c.value) for c in trace.source_cells()] == [("x.b", 2)]
 
 
@@ -279,7 +279,7 @@ def test_source_cells_of_a_list_value() -> None:
     with job:
         SelectDataColumns(["xs"])(source)
     job.run()
-    trace = job.nodes_by_label["SelectDataColumns"].trace({"k": "a", "g": "1"}, "xs")
+    trace = job.nodes["SelectDataColumns"].trace({"k": "a", "g": "1"}, "xs")
     (cell,) = trace.source_cells()
     assert cell.value == [1, 2]
 
@@ -310,7 +310,7 @@ def grouped_job() -> PipelineJob:
 
 def test_why_missing_after_a_fold_agrees_with_the_stored_answer() -> None:
     job = grouped_job()
-    answer = job.nodes_by_label["totals"].why_missing("src", "row_1")
+    answer = job.nodes["totals"].why_missing("src", "row_1")
     assert not answer.missing
     assert answer.reached_function is True
     assert "never reached" not in answer.text()
@@ -327,7 +327,7 @@ def test_why_missing_raises_when_a_refold_disagrees(
 
     monkeypatch.setattr(GroupBy, "fold_members", reversed_members)
     with pytest.raises(ProvenanceInconsistencyError):
-        job.nodes_by_label["totals"].why_missing("src", "row_0")
+        job.nodes["totals"].why_missing("src", "row_0")
 
 
 def branched_job() -> PipelineJob:
@@ -345,7 +345,7 @@ def branched_job() -> PipelineJob:
 
 def test_why_missing_answers_about_the_requested_node() -> None:
     job = branched_job()
-    answer = job.nodes_by_label["Join"].why_missing("src", "row_1")
+    answer = job.nodes["Join"].why_missing("src", "row_1")
     # row_1 is filtered on one branch but reaches Join on the other.
     assert not answer.missing
     assert answer.removed_by is None and answer.because == ""
@@ -353,10 +353,10 @@ def test_why_missing_answers_about_the_requested_node() -> None:
 
 def test_highlight_edges_are_edges_of_the_graph() -> None:
     job = branched_job()
-    answer = job.nodes_by_label["Join"].why_missing("src", "row_0")
+    answer = job.nodes["Join"].why_missing("src", "row_0")
     real = {
         (upstream.label, label)
-        for label, node in job.nodes_by_label.items()
+        for label, node in job.nodes.items()
         for upstream in node.upstreams
     }
     highlight = answer.highlight()
@@ -398,14 +398,11 @@ def test_selectors_use_orcapods_value_rules() -> None:
         GroupBy(["k"])(source)
         SelectDataColumns(["x"])(source)
     job.run()
-    trace = job.nodes_by_label["GroupBy"].trace({"k": float("nan")}, "x")
+    trace = job.nodes["GroupBy"].trace({"k": float("nan")}, "x")
     assert sorted(c.value for c in trace.source_cells()) == [1, 2]
     # A bool is never 0: no held row matches.
     assert (
-        job.nodes_by_label["SelectDataColumns"]
-        .trace({"k": 1.0, "n": False}, "x")
-        .matched
-        == 0
+        job.nodes["SelectDataColumns"].trace({"k": 1.0, "n": False}, "x").matched == 0
     )
 
 
@@ -425,7 +422,7 @@ def test_a_function_reading_a_source_refuses_a_changed_snapshot() -> None:
     with job:
         add.pod(source, label="sums")
     job.run()
-    node = job.nodes_by_label["sums"]
+    node = job.nodes["sums"]
     assert [c.value for c in node.trace({"k": "a", "g": "1"}, "s").source_cells()] == [
         1,
         2,
@@ -456,7 +453,7 @@ def test_a_data_tag_key_after_group_by_traces_to_its_members() -> None:
     with job:
         GroupBy(["k"])(source)
     job.run()
-    trace = job.nodes_by_label["GroupBy"].trace({"k": "a"}, "k")
+    trace = job.nodes["GroupBy"].trace({"k": "a"}, "k")
     assert trace.root.value == "a"
     assert [(c.record_id, c.column, c.value) for c in trace.source_cells()] == [
         ("row_0", "k", "a"),
@@ -484,7 +481,7 @@ def test_a_cache_traces_to_the_wrapped_source(tmp_path: Path) -> None:
     """A cache presents its wrapped source's id (ITL-1425): the cell is the wrapped
     source's, and why_missing takes that id or the slot's label."""
     job, _ = aliased_job(tmp_path)
-    node = job.nodes_by_label["SelectDataColumns"]
+    node = job.nodes["SelectDataColumns"]
     trace = node.trace({"k": "a", "g": "1"}, "x")
     assert trace.status == "traced"
     assert [
@@ -496,9 +493,9 @@ def test_a_cache_traces_to_the_wrapped_source(tmp_path: Path) -> None:
 
 def test_no_root_without_a_snapshot_is_taken_to_hold_a_record(tmp_path: Path) -> None:
     job, _ = aliased_job(tmp_path)
-    root = job.nodes_by_label["inner"].why_missing("inner", "row_999")
+    root = job.nodes["inner"].why_missing("inner", "row_999")
     assert root.status == "unavailable" and root.missing
-    below = job.nodes_by_label["SelectDataColumns"].why_missing("inner", "row_999")
+    below = job.nodes["SelectDataColumns"].why_missing("inner", "row_999")
     assert below.missing and below.present_in == ()
     assert below.removed_by is None and "not known" in below.because
 
@@ -531,7 +528,7 @@ def test_no_user_code_runs(monkeypatch: pytest.MonkeyPatch) -> None:
         SelectDataColumns(["x"])(SpiedFilter({"x": 1})(source))
     job.run()
     calls.clear()
-    node = job.nodes_by_label["SelectDataColumns"]
+    node = job.nodes["SelectDataColumns"]
     trace = node.trace({"k": "a", "g": "1"}, "x")
     # A subclass of a known operator may do anything: its link is not traced.
     assert trace.status == "unavailable" and trace.source_cells() == ()
@@ -549,7 +546,7 @@ def test_no_user_code_runs(monkeypatch: pytest.MonkeyPatch) -> None:
         SelectDataColumns(["x"])(SpiedFilter({"x": 1})(plain))
     other.run()
     calls.clear()
-    blamed = other.nodes_by_label["SelectDataColumns"].why_missing("plain", "row_1")
+    blamed = other.nodes["SelectDataColumns"].why_missing("plain", "row_1")
     assert calls == []
     # A subclass of a known operator may do anything: not followed, not blamed.
     assert blamed.status == "unavailable" and blamed.removed_by is None
@@ -575,7 +572,7 @@ def test_two_versions_of_one_record_are_both_source_cells(tmp_path: Path) -> Non
     with job:
         GroupBy(["g"])(SelectDataColumns(["x"])(cached))
     job.run()
-    trace = job.nodes_by_label["GroupBy"].trace({"g": "1"}, "x")
+    trace = job.nodes["GroupBy"].trace({"g": "1"}, "x")
     assert sorted(trace.root.value) == [1, 2]
     assert sorted(c.value for c in trace.source_cells()) == [1, 2]
 
@@ -591,7 +588,7 @@ def test_a_collapsed_edge_over_merged_paths_is_highlighted() -> None:
         )
         add.pod(joined, label="sums")
     job.run()
-    trace = job.nodes_by_label["sums"].trace({"k": "a", "g": "1"}, "s")
+    trace = job.nodes["sums"].trace({"k": "a", "g": "1"}, "s")
     model = job.diagram(collapse=True, highlight=trace.highlight()).to_dict()
     labels = {n["index"]: n["label"] for n in model["nodes"]}
     lit = {
@@ -626,7 +623,7 @@ def _rows_visited_tracing_a_batch(n: int, monkeypatch: pytest.MonkeyPatch) -> in
             add.pod(SelectDataColumns(["x", "y"])(source), label="sums")
         )
     job.run()
-    (row,) = job.nodes_by_label["Batch"].as_table().to_pylist()
+    (row,) = job.nodes["Batch"].as_table().to_pylist()
 
     def held(self: Any, node: Any) -> Any:
         """_Reader.held, its rows wrapped to count each row a loop goes through (read
@@ -651,7 +648,7 @@ def _rows_visited_tracing_a_batch(n: int, monkeypatch: pytest.MonkeyPatch) -> in
     monkeypatch.setattr(provenance._Reader, "held", held)
     monkeypatch.setattr(provenance._Reader, "provenance", stored)
     _CountingRows.seen = 0
-    trace = job.nodes_by_label["Batch"].trace({"g": row["g"]}, "s")
+    trace = job.nodes["Batch"].trace({"g": row["g"]}, "s")
     assert len(trace.source_cells()) == 2 * n
     return _CountingRows.seen
 
@@ -708,15 +705,15 @@ def test_no_source_method_runs_after_the_run() -> None:
         totals.pod(GroupBy(["k"])(selected), label="totals")
     job.run()
     source.armed = True
-    node = job.nodes_by_label["SelectDataColumns"]
+    node = job.nodes["SelectDataColumns"]
     trace = node.trace({"k": "x", "i": 0}, "x")
     assert [(c.source_id, c.record_id, c.value) for c in trace.source_cells()] == [
         ("dict_v1:s", "row_0", 1)
     ]
     assert not node.why_missing("s", "row_0").missing
-    total = job.nodes_by_label["totals"].trace({"k": "x"}, "total")
+    total = job.nodes["totals"].trace({"k": "x"}, "total")
     assert [c.value for c in total.source_cells()] == [1, 4]
-    assert not job.nodes_by_label["totals"].why_missing("s", "row_1").missing
+    assert not job.nodes["totals"].why_missing("s", "row_1").missing
 
 
 @pytest.mark.parametrize("cache_first", [True, False])
@@ -743,7 +740,7 @@ def test_two_inputs_carrying_one_id_are_told_apart_by_position(
     with job:
         MergeJoin()(cache, other) if cache_first else MergeJoin()(other, cache)
     job.run()
-    node = job.nodes_by_label["MergeJoin"]
+    node = job.nodes["MergeJoin"]
     value = [1, 101] if cache_first else [101, 1]
     trace = node.trace({"x": value}, "x")
     leaves = sorted((c.source_id, c.record_id, c.value) for c in trace.source_cells())
@@ -775,7 +772,7 @@ def test_date_versions_of_one_record_are_both_source_cells(tmp_path: Path) -> No
     with job:
         GroupBy(["g"])(SelectDataColumns(["d"])(cached))
     job.run()
-    trace = job.nodes_by_label["GroupBy"].trace({"g": "1"}, "d")
+    trace = job.nodes["GroupBy"].trace({"g": "1"}, "d")
     assert sorted(c.value for c in trace.source_cells()) == [
         date(2025, 1, 1),
         date(2025, 1, 2),
@@ -805,7 +802,7 @@ def test_a_source_output_schema_is_not_called_through_a_schema_prediction() -> N
         SelectDataColumns(["x"])(source)
     job.run()
     source.armed = True
-    trace = job.nodes_by_label["SelectDataColumns"].trace({"k": "x", "i": 0}, "x")
+    trace = job.nodes["SelectDataColumns"].trace({"k": "x", "i": 0}, "x")
     assert [c.value for c in trace.source_cells()] == [1]
 
 
@@ -815,7 +812,7 @@ def test_a_source_root_without_the_record_says_so() -> None:
     with job:
         SelectDataColumns(["x"])(source)
     job.run()
-    answer = job.nodes_by_label["src"].why_missing("src", "row_9")
+    answer = job.nodes["src"].why_missing("src", "row_9")
     assert answer.missing and answer.status == "read"
     assert answer.because == "source 'src' holds no record 'row_9'"
 
@@ -838,7 +835,7 @@ def test_a_source_known_by_structure_feeds_a_node_with_no_rows_from_it() -> None
     job = PipelineJob(name="noneleft", database=InMemoryArrowDatabase())
     with job:
         SelectDataColumns(["x"])(Filter({"x": 999})(cache))
-    node = job.nodes_by_label["SelectDataColumns"]
+    node = job.nodes["SelectDataColumns"]
     assert node.why_missing("s", "row_0").status == "not_computed"
     job.run()
     for name in ("s", "dict_v1:s"):
@@ -866,7 +863,7 @@ def test_merge_join_elements_come_from_their_own_argument(left_first: bool) -> N
     with job:
         MergeJoin()(left, right) if left_first else MergeJoin()(right, left)
     job.run()
-    node = job.nodes_by_label["MergeJoin"]
+    node = job.nodes["MergeJoin"]
     value = [1, 100] if left_first else [100, 1]
     trace = node.trace({"x": value}, "x")
     assert sorted((c.node, c.value) for c in trace.source_cells()) == [
@@ -881,10 +878,10 @@ def test_a_completed_run_with_no_rows_has_its_columns() -> None:
     with job:
         add.pod(Filter({"x": 999})(source), label="sums")
     job.run()
-    empty = job.nodes_by_label["sums"].trace({"k": "a", "g": "1"}, "s")
+    empty = job.nodes["sums"].trace({"k": "a", "g": "1"}, "s")
     assert (empty.status, empty.matched, empty.roots) == ("no_match", 0, ())
     with pytest.raises(ValueError, match="not a data column"):
-        job.nodes_by_label["sums"].trace({"k": "a", "g": "1"}, "nowhere")
+        job.nodes["sums"].trace({"k": "a", "g": "1"}, "nowhere")
 
 
 # ---------------------------------------------------------------------------
@@ -921,7 +918,7 @@ def test_a_selected_merged_element_traces_to_its_own_argument(
     """Index after MergeJoin of two caches keeping one source and record id: the
     selected element keeps its position, through a select in between too."""
     job = _two_caches_of_one_record(f"ix{left_first}{select}", left_first, select)
-    node = job.nodes_by_label["Index"]
+    node = job.nodes["Index"]
     trace = node.trace({"k": "a", "i": 0}, "x")
     expected = ("left", 1) if left_first else ("right", 100)
     assert trace.root.value == expected[1]
@@ -936,8 +933,8 @@ def test_an_empty_run_rejects_a_column_that_is_not_data() -> None:
     job.run()
     for column in ("k", "g"):
         with pytest.raises(ValueError, match="not a data column"):
-            job.nodes_by_label["sums"].trace({"k": "a", "g": "1"}, column)
-    empty = job.nodes_by_label["sums"].trace({"k": "a", "g": "1"}, "s")
+            job.nodes["sums"].trace({"k": "a", "g": "1"}, column)
+    empty = job.nodes["sums"].trace({"k": "a", "g": "1"}, "s")
     assert (empty.status, empty.matched, empty.roots) == ("no_match", 0, ())
 
 
@@ -973,7 +970,7 @@ def test_a_folded_list_passing_through_merge_join_keeps_its_members(
         )
         Index("x", 1)(merged)
     job.run()
-    trace = job.nodes_by_label["Index"].trace({"k": "a"}, "x")
+    trace = job.nodes["Index"].trace({"k": "a"}, "x")
     assert trace.root.value == 4
     assert [(c.source_id, c.record_id, c.value) for c in trace.source_cells()] == [
         ("dict_v1:s", "row_1", 4)
@@ -999,7 +996,7 @@ def test_an_inner_list_of_nested_folds_traces_its_members() -> None:
         inner = GroupBy(["a", "b"])(source)
         Index("x", 1)(GroupBy(["a"])(inner))
     job.run()
-    node = job.nodes_by_label["Index"]
+    node = job.nodes["Index"]
     trace = node.trace({"a": "p"}, "x")
     assert trace.root.value == [7, 10]
     assert [(c.record_id, c.value) for c in trace.source_cells()] == [
@@ -1019,10 +1016,10 @@ def test_an_underscore_data_column_of_an_empty_run_is_a_data_column() -> None:
     with job:
         underscored.pod(Filter({"x": 999})(source), label="sums")
     job.run()
-    empty = job.nodes_by_label["sums"].trace({"k": "a", "g": "1"}, "_total")
+    empty = job.nodes["sums"].trace({"k": "a", "g": "1"}, "_total")
     assert (empty.status, empty.matched) == ("no_match", 0)
     with pytest.raises(ValueError, match="not a data column"):
-        job.nodes_by_label["sums"].trace({"k": "a", "g": "1"}, "k")
+        job.nodes["sums"].trace({"k": "a", "g": "1"}, "k")
 
 
 @pytest.mark.parametrize("fold", ["batch", "group"])
@@ -1049,8 +1046,8 @@ def test_pick_after_index_after_a_fold_traces_one_member(fold: str) -> None:
     with job:
         Pick("x", "a")(Index("x", -1)(SelectDataColumns(["x"])(folding(source))))
     job.run()
-    (row,) = job.nodes_by_label["Pick"].as_table().to_pylist()
-    trace = job.nodes_by_label["Pick"].trace({"k": row["k"]}, "x")
+    (row,) = job.nodes["Pick"].as_table().to_pylist()
+    trace = job.nodes["Pick"].trace({"k": row["k"]}, "x")
     assert trace.root.value == 4
     assert [(c.record_id, c.value) for c in trace.source_cells()] == [("row_1", 4)]
 
@@ -1079,7 +1076,7 @@ def test_a_column_named_like_an_access_path_is_not_an_input() -> None:
         SelectDataColumns(["chosen"])(Index("x", 0, out="chosen")(source))
     job.run()
     for label in ("Index", "SelectDataColumns"):
-        trace = job.nodes_by_label[label].trace({"k": "a", "g": "1"}, "chosen")
+        trace = job.nodes[label].trace({"k": "a", "g": "1"}, "chosen")
         assert [(c.column, c.value) for c in trace.source_cells()] == [("x", 1)]
 
 
@@ -1096,7 +1093,7 @@ def test_renamed_branches_of_one_source_are_told_apart(left_first: bool) -> None
         right = MapData({"x": "right"})(SelectDataColumns(["x"])(source))
         MergeJoin()(left, right) if left_first else MergeJoin()(right, left)
     job.run()
-    trace = job.nodes_by_label["MergeJoin"].trace({"k": "a", "g": "1"}, "left")
+    trace = job.nodes["MergeJoin"].trace({"k": "a", "g": "1"}, "left")
     # Only the branch renaming x to "left" is on the way.
     renames = {step.node for step in trace.root.walk() if step.operator == "MapData"}
     assert len(renames) == 1
@@ -1113,7 +1110,7 @@ def test_a_shared_data_tag_at_merge_join_traces_to_both_inputs(a_first: bool) ->
     with job:
         MergeJoin()(a, b) if a_first else MergeJoin()(b, a)
     job.run()
-    trace = job.nodes_by_label["MergeJoin"].trace({"k": "x"}, "k")
+    trace = job.nodes["MergeJoin"].trace({"k": "x"}, "k")
     assert trace.status == "traced"
     assert [(c.source_id, c.record_id, c.value) for c in trace.source_cells()] == [
         ("dict_v1:a", "row_0", "x"),
@@ -1157,9 +1154,9 @@ def test_a_non_strict_rename_that_applies_to_nothing_is_no_rename(mapper: Any) -
     with job:
         mapper()(_xy_source())
     job.run()
-    (label,) = [k for k in job.nodes_by_label if k.startswith("Map")]
+    (label,) = [k for k in job.nodes if k.startswith("Map")]
     for column, value in (("x", 1), ("y", 2)):
-        trace = job.nodes_by_label[label].trace({"k": "a"}, column)
+        trace = job.nodes[label].trace({"k": "a"}, column)
         assert [(c.column, c.value) for c in trace.source_cells()] == [(column, value)]
 
 
@@ -1185,13 +1182,8 @@ def test_a_subclass_of_a_known_operator_is_not_traced() -> None:
         OwnSelect(["y"])(source)
         OwnPick("x", "a", out="picked")(source)
     job.run()
-    assert (
-        job.nodes_by_label["OwnSelect"].trace({"k": "a"}, "y").status == "unavailable"
-    )
-    assert (
-        job.nodes_by_label["OwnPick"].trace({"k": "a"}, "picked").status
-        == "unavailable"
-    )
+    assert job.nodes["OwnSelect"].trace({"k": "a"}, "y").status == "unavailable"
+    assert job.nodes["OwnPick"].trace({"k": "a"}, "picked").status == "unavailable"
 
 
 def test_a_held_token_that_contradicts_the_mapping_raises() -> None:
@@ -1201,7 +1193,7 @@ def test_a_held_token_that_contradicts_the_mapping_raises() -> None:
     with job:
         SelectDataColumns(["x"])(source)
     job.run()
-    node = job.nodes_by_label["SelectDataColumns"]
+    node = job.nodes["SelectDataColumns"]
     table = node.as_table(columns={"system_tags": True, "source": True})
     changed = table.set_column(
         table.schema.get_field_index("_source_x"),
@@ -1228,7 +1220,7 @@ job = PipelineJob(name="tied", database=InMemoryArrowDatabase())
 with job:
     Join()(b, a) if REVERSED else Join()(a, b)
 job.run()
-node = job.nodes_by_label["Join"]
+node = job.nodes["Join"]
 trace = node.trace({"k": "shared", "i": 1}, "k")
 print(sorted((c.source_id, c.record_id) for c in trace.source_cells()))
 print(node.why_missing("a", "row_0").missing, node.why_missing("a", "row_1").missing)
@@ -1270,7 +1262,7 @@ def test_a_commutative_join_lists_its_inputs_in_one_order() -> None:
         with job:
             Join()(b, a) if swap else Join()(a, b)
         job.run()
-        texts.append(job.nodes_by_label["Join"].trace({"k": "x"}, "k").text())
+        texts.append(job.nodes["Join"].trace({"k": "x"}, "k").text())
     assert texts[0] == texts[1]
 
 
@@ -1314,10 +1306,10 @@ def test_stored_history_of_tied_bindings_reads_the_asked_source(mode: str) -> No
     run(job, mode)
     left = next(
         u.label
-        for u in job.nodes_by_label["Join"].upstreams
+        for u in job.nodes["Join"].upstreams
         if type(u.bound_source) is DictSource
     )
-    answer = job.nodes_by_label["length"].why_missing(left, "row_0")
+    answer = job.nodes["length"].why_missing(left, "row_0")
     assert answer.missing
     assert answer.reached_function is None
     # Since ITL-1425 two bindings in one job cannot share one full id, so the store
@@ -1354,7 +1346,7 @@ def test_a_selection_token_that_contradicts_the_operator_raises(
         upstream = SelectDataColumns(["x", "y"])(source) if projection else source
         Index("x", 0, out="picked")(upstream)
     job.run()
-    node = job.nodes_by_label["Index"]
+    node = job.nodes["Index"]
     assert [
         c.column for c in node.trace({"k": "x", "i": 0}, "picked").source_cells()
     ] == ["x"]
@@ -1412,12 +1404,12 @@ def test_a_semi_join_right_input_never_reaches_its_output(mode: str) -> None:
     with job:
         same_x.pod(SelectDataColumns(["x"])(SemiJoin()(left, right)), label="result")
     run(job, mode)
-    semi = job.nodes_by_label["SemiJoin"]
+    semi = job.nodes["SemiJoin"]
     right_label = semi.upstreams[1].label
     trace = semi.trace({}, "x")
     assert [c.value for c in trace.source_cells()] == [7]
     for label in ("SemiJoin", "result"):
-        answer = job.nodes_by_label[label].why_missing(right_label, "row_0")
+        answer = job.nodes[label].why_missing(right_label, "row_0")
         assert answer.missing and answer.reached_function is not True
         assert answer.present_in == (right_label,)
         assert answer.removed_by is not None
@@ -1449,7 +1441,7 @@ def test_an_input_row_must_keep_the_tags_the_step_keeps(
     run(job, mode)
     target = next(
         n
-        for n in job.nodes_by_label.values()
+        for n in job.nodes.values()
         if n.label.startswith("SelectDataColumns")
         and n.upstreams[0].label.startswith("SelectDataColumns")
     )
@@ -1490,7 +1482,7 @@ def test_a_failed_call_is_not_reported_as_never_reached(mode: str) -> None:
         fails_on_one.pod(source, label="may_fail")
     run(job, mode)
     assert sorted(FAILED_CALLS) == [1, 2]  # the function did receive x=1
-    answer = job.nodes_by_label["may_fail"].why_missing("a", "row_0")
+    answer = job.nodes["may_fail"].why_missing("a", "row_0")
     assert answer.missing
     assert answer.reached_function is None
     assert answer.entry_recorded is False
@@ -1529,7 +1521,7 @@ def test_why_missing_does_not_follow_an_operator_subclass(mode: str) -> None:
     with job:
         CustomSemiJoin()(left, right)
     run(job, mode)
-    node = job.nodes_by_label["CustomSemiJoin"]
+    node = job.nodes["CustomSemiJoin"]
     assert node.trace({}, "x").status == "unavailable"
     answer = node.why_missing(node.upstreams[1].label, "row_1")
     assert answer.status == "unavailable"
@@ -1565,7 +1557,7 @@ def test_many_tied_join_inputs_are_resolved_without_trying_every_order(
         Join()(*sources)
     job.run()
     start = time.perf_counter()
-    trace = job.nodes_by_label["Join"].trace({"k": "x", "i": 0}, "k")
+    trace = job.nodes["Join"].trace({"k": "x", "i": 0}, "k")
     assert time.perf_counter() - start < 20  # 10! orders would take minutes
     assert sorted(c.source_id for c in trace.source_cells()) == [
         f"dict_v1:s{n:02d}" for n in range(10)
@@ -1580,7 +1572,7 @@ def test_a_data_tag_falling_through_a_function_traces_to_its_input() -> None:
     with job:
         add.pod(source, label="sums")
     job.run()
-    trace = job.nodes_by_label["sums"].trace({"k": "x", "i": 0}, "k")
+    trace = job.nodes["sums"].trace({"k": "x", "i": 0}, "k")
     assert [
         (c.source_id, c.record_id, c.column, c.value) for c in trace.source_cells()
     ] == [("dict_v1:s", "row_0", "k", "x")]
@@ -1593,7 +1585,7 @@ def test_a_merged_key_token_is_verified() -> None:
     with job:
         MergeJoin()(a, b)
     job.run()
-    node = job.nodes_by_label["MergeJoin"]
+    node = job.nodes["MergeJoin"]
     assert node.trace({"k": "x", "i": 0}, "k").status == "traced"
     held = vars(node)["_cached_output_stream"]
     table = held.as_table(columns={"system_tags": True, "source": True})
@@ -1621,9 +1613,9 @@ def test_a_semi_join_right_edge_is_not_highlighted_as_row_flow() -> None:
     with job:
         SemiJoin()(SelectDataColumns(["x"])(source), SelectDataColumns(["y"])(source))
     job.run()
-    answer = job.nodes_by_label["SemiJoin"].why_missing("s", "row_0")
+    answer = job.nodes["SemiJoin"].why_missing("s", "row_0")
     assert not answer.missing
-    right = job.nodes_by_label["SemiJoin"].upstreams[1].label
+    right = job.nodes["SemiJoin"].upstreams[1].label
     assert (right, "SemiJoin") not in answer.edges
 
 
@@ -1656,7 +1648,7 @@ def test_a_fold_witness_proves_receipt_despite_direct_names() -> None:
         grouped = SelectDataColumns(["y"])(GroupBy(["g"])(source))
         x_and_ys.pod(Join()(direct, grouped), label="z")
     job.run()
-    answer = job.nodes_by_label["z"].why_missing("s", "row_0")
+    answer = job.nodes["z"].why_missing("s", "row_0")
     assert not answer.missing
     assert answer.reached_function is True and answer.entry_recorded is True
 
@@ -1669,7 +1661,7 @@ def test_a_function_after_an_unread_source_is_not_blamed(tmp_path: Path) -> None
     with job:
         add.pod(cached, label="sums")
     job.run()
-    answer = job.nodes_by_label["sums"].why_missing("s", "row_99")
+    answer = job.nodes["sums"].why_missing("s", "row_99")
     assert answer.missing and answer.removed_by is None
     assert "not known" in answer.because
 
@@ -1692,7 +1684,7 @@ def test_a_join_diagnostic_calls_no_source_method() -> None:
         Join()(a, b)
     job.run()
     a.armed = True
-    answer = job.nodes_by_label["Join"].why_missing("b", "row_0")
+    answer = job.nodes["Join"].why_missing("b", "row_0")
     assert answer.missing and answer.removed_by is not None
 
 
@@ -1718,7 +1710,7 @@ def test_an_unread_join_input_is_not_named_as_lacking_the_key(tmp_path: Path) ->
     with job:
         Join()(a, cached, c)
     job.run()
-    answer = job.nodes_by_label["Join"].why_missing("c", "row_0")
+    answer = job.nodes["Join"].why_missing("c", "row_0")
     assert answer.missing
     # Only a lacks the key; the cache (its slot is named after the source it wraps,
     # b) is not read, so it is never named as lacking it.
@@ -1734,7 +1726,7 @@ def test_an_unproven_operator_link_is_not_called_an_unread_source() -> None:
     with job:
         OwnSelect(["x"])(source)
     job.run()
-    text = job.nodes_by_label["OwnSelect"].trace({"k": "a", "g": "1"}, "x").text()
+    text = job.nodes["OwnSelect"].trace({"k": "a", "g": "1"}, "x").text()
     assert "source's rows are not held" not in text
     assert "cannot be proven" in text
 
@@ -1775,7 +1767,7 @@ def test_an_unread_join_input_is_unknown_never_a_miss(order: str, mode: str) -> 
     with job:
         Join()(*(inputs[name] for name in order))
     run(job, mode)
-    answer = job.nodes_by_label["Join"].why_missing("a", "row_0")
+    answer = job.nodes["Join"].why_missing("a", "row_0")
     assert answer.missing
     assert "in 'c'" in answer.because
     assert "in 'b'" not in answer.because
@@ -1802,7 +1794,7 @@ def test_an_unread_join_input_alone_is_named_as_not_read() -> None:
     with job:
         Join()(a, b)
     job.run()
-    answer = job.nodes_by_label["Join"].why_missing("a", "row_0")
+    answer = job.nodes["Join"].why_missing("a", "row_0")
     assert answer.missing and "not read here" in answer.because
 
 
@@ -1829,7 +1821,7 @@ def test_every_join_input_proving_the_miss_is_named() -> None:
     with job:
         Join()(a, c, d)
     job.run()
-    because = job.nodes_by_label["Join"].why_missing("a", "row_0").because
+    because = job.nodes["Join"].why_missing("a", "row_0").because
     assert "in 'c'" in because and "in 'd'" in because
 
 
@@ -1865,7 +1857,7 @@ def test_the_join_diagnostic_calls_no_method_of_the_other_source(mode: str) -> N
         Join()(a, b)
     run(job, mode)
     b.armed = True
-    answer = job.nodes_by_label["Join"].why_missing("a", "row_0")
+    answer = job.nodes["Join"].why_missing("a", "row_0")
     assert answer.missing and answer.removed_by is not None
 
 
@@ -1928,10 +1920,10 @@ def test_a_stored_witness_must_be_the_held_input(mode: str) -> None:
         job.run(orchestrator=orchestrator, load_only=current)
         binding = next(
             u.upstreams[0]
-            for u in job.nodes_by_label["Join"].upstreams
+            for u in job.nodes["Join"].upstreams
             if type(u.upstreams[0].bound_source) is DictSource
         )
-        return binding, job.nodes_by_label["length"]
+        return binding, job.nodes["length"]
 
     make(False)
     binding, node = make(True)
@@ -1954,7 +1946,7 @@ def test_rejoin_keeps_the_common_token_of_a_shared_column(mode: str) -> None:
             SelectDataColumns(["k", "x"])(source), SelectDataColumns(["k", "y"])(source)
         )
     run(job, mode)
-    trace = job.nodes_by_label["Rejoin"].trace({}, "k")
+    trace = job.nodes["Rejoin"].trace({}, "k")
     assert trace.status == "traced"
     assert [(c.source_id, c.record_id, c.column) for c in trace.source_cells()] == [
         ("dict_v1:a", "row_0", "k")
@@ -1971,7 +1963,7 @@ def test_a_falling_through_data_tag_token_must_name_its_own_column() -> None:
     with job:
         k_length.pod(source, label="length")
     job.run()
-    node = job.nodes_by_label["length"]
+    node = job.nodes["length"]
     assert [c.column for c in node.trace({}, "i").source_cells()] == ["i"]
     for key, (tag, data) in list(node._cached_output_datas.items()):
         if data is not None:
@@ -2008,7 +2000,7 @@ def test_a_semi_join_right_record_is_explained_by_row_flow_alone(mode: str) -> N
         SemiJoin()(left, right)
     run(job, mode)
     for record in ("row_0", "row_1"):
-        answer = job.nodes_by_label["SemiJoin"].why_missing("right", record)
+        answer = job.nodes["SemiJoin"].why_missing("right", record)
         assert answer.missing
         assert (
             answer.because == "its rows only choose rows of 'left' and do not flow on"
@@ -2044,7 +2036,7 @@ def test_every_held_version_of_a_record_gets_its_reason(
     with job:
         Join()(SelectDataColumns(["x"])(a), b, c)
     run(job, mode)
-    answer = job.nodes_by_label["Join"].why_missing("s", "row_0")
+    answer = job.nodes["Join"].why_missing("s", "row_0")
     assert answer.missing
     assert answer.because == (
         "no row with k='new' in 'b' (reads b); no row with k='old' in 'c' (reads c)"
@@ -2083,8 +2075,8 @@ def test_a_null_join_key_matches_nothing_in_the_explanation() -> None:
     with job:
         Join()(a, b)
     job.run()
-    assert job.nodes_by_label["Join"].as_table().num_rows == 0
-    answer = job.nodes_by_label["Join"].why_missing("a", "row_0")
+    assert job.nodes["Join"].as_table().num_rows == 0
+    answer = job.nodes["Join"].why_missing("a", "row_0")
     assert answer.missing
     assert (
         answer.because == "its key k is null, and a null key matches nothing in a join"
@@ -2122,7 +2114,7 @@ def test_an_untied_witness_must_match_the_stored_input_hash(same_input: bool) ->
             grouped = SelectDataColumns(["y"])(GroupBy(["g"])(source))
             x_and_ys.pod(Join()(direct, grouped), label="z")
         job.run(load_only=load_only)
-        return job.nodes_by_label["z"]
+        return job.nodes["z"]
 
     make(10, load_only=False)
     node = make(10 if same_input else 11, load_only=True)
@@ -2175,7 +2167,7 @@ def _trials_job(database: Any, rows: list[dict[str, Any]] = TRIALS) -> PipelineJ
 
 
 def _marks(job: PipelineJob) -> dict[str, dict[str, str]]:
-    scores, means = job.nodes_by_label["scores"], job.nodes_by_label["means"]
+    scores, means = job.nodes["scores"], job.nodes["means"]
     which = {
         "a1 trial 1": scores.trace({"animal": "a1", "trial": 1}, "score"),
         "a2 trial 1": scores.trace({"animal": "a2", "trial": 1}, "score"),
@@ -2214,7 +2206,7 @@ def test_marks_of_equal_inputs_in_one_async_run_follow_their_records() -> None:
     several rows merges their marks per node."""
     job = _trials_job(InMemoryArrowDatabase())
     run(job, "async")
-    scores = job.nodes_by_label["scores"]
+    scores = job.nodes["scores"]
 
     def mark(computed: set[bool]) -> str:
         return (
@@ -2269,7 +2261,7 @@ def test_a_trace_highlight_marks_on_a_loaded_job(tmp_path: Path) -> None:
 def test_the_diagram_shows_the_marks_and_the_caption() -> None:
     job = _trials_job(InMemoryArrowDatabase())
     job.run()
-    trace = job.nodes_by_label["means"].trace({"animal": "a2"}, "mean")
+    trace = job.nodes["means"].trace({"animal": "a2"}, "mean")
     diagram = job.diagram(highlight=trace.highlight())
     listing = str(diagram)
     assert " * scores (function pod · hit_rate) [computed + reused]" in listing
@@ -2310,7 +2302,7 @@ def test_the_highlight_colour_is_no_status_or_kind_colour() -> None:
     job = _trials_job(InMemoryArrowDatabase())
     job.run()
     svg = job.diagram(
-        highlight=job.nodes_by_label["scores"]
+        highlight=job.nodes["scores"]
         .trace({"animal": "a1", "trial": 1}, "score")
         .highlight()
     ).to_svg()
@@ -2326,7 +2318,7 @@ def test_the_highlight_colour_is_no_status_or_kind_colour() -> None:
 
 
 def _several(job: PipelineJob) -> dict[str, Any]:
-    scores = job.nodes_by_label["scores"]
+    scores = job.nodes["scores"]
     two = scores.trace({"animal": "a2"}, "score")
     every = scores.trace({}, "score")
     none = scores.trace({"animal": "a9"}, "score")
@@ -2396,7 +2388,7 @@ def test_several_rows_on_a_loaded_job(tmp_path: Path) -> None:
 
 def test_several_rows_text_and_union_highlight() -> None:
     job = _run_after_a1(InMemoryArrowDatabase(), "sync")
-    means = job.nodes_by_label["means"].trace({}, "mean")
+    means = job.nodes["means"].trace({}, "mean")
     lines = means.text().splitlines()
     assert lines[0] == "trace of mean at node means, for every row: 2 rows match"
     # Each matching row's tree follows, in tag order.
@@ -2420,13 +2412,13 @@ def test_several_rows_text_and_union_highlight() -> None:
     with pytest.raises(ValueError, match="2 rows match: read roots"):
         _ = means.root
     with pytest.raises(ValueError, match="no column"):
-        job.nodes_by_label["means"].trace({"nowhere": 1}, "mean")
+        job.nodes["means"].trace({"nowhere": 1}, "mean")
 
 
 def test_the_asked_node_is_marked_apart_from_the_path() -> None:
     job = _run_after_a1(InMemoryArrowDatabase(), "sync")
     # A trace asked at scores: the node is on the path and is where it was asked.
-    trace = job.nodes_by_label["scores"].trace({"animal": "a1", "trial": 1}, "score")
+    trace = job.nodes["scores"].trace({"animal": "a1", "trial": 1}, "score")
     diagram = job.diagram(highlight=trace.highlight())
     listing = str(diagram)
     assert (
@@ -2453,7 +2445,7 @@ def test_the_asked_node_is_marked_apart_from_the_path() -> None:
     with other:
         hit_rate.pod(Filter({"animal": "a1"})(filtered), label="scores")
     other.run()
-    answer = other.nodes_by_label["scores"].why_missing("t", "row_2")
+    answer = other.nodes["scores"].why_missing("t", "row_2")
     assert answer.text().splitlines()[0] == (
         "why record row_2 of t is missing at node scores"
     )
@@ -2473,7 +2465,7 @@ def test_a_highlight_shows_no_status() -> None:
     job = _run_after_a1(InMemoryArrowDatabase(), "sync")
     plain = str(job.diagram())
     assert "current" in plain and "bound" in plain  # the plain diagram keeps them
-    highlight = job.nodes_by_label["means"].trace({"animal": "a1"}, "mean").highlight()
+    highlight = job.nodes["means"].trace({"animal": "a1"}, "mean").highlight()
     shown = job.diagram(highlight=highlight)
     import re
 
@@ -2520,7 +2512,7 @@ def test_the_reason_follows_each_operators_equality(mode: str) -> None:
         with job:
             operator()(SelectDataColumns(["x"])(left), SelectDataColumns(["y"])(right))
         run(job, mode)
-        node = job.nodes_by_label[operator.__name__]
+        node = job.nodes[operator.__name__]
         answer = node.why_missing("left", "row_0")
         assert answer.missing
         assert "no row with" not in answer.because
@@ -2544,7 +2536,7 @@ def test_a_collapsed_diagram_keeps_the_asked_node(mode: str) -> None:
     with job:
         MapData({"x": "y"})(SelectDataColumns(["x"])(source))
     run(job, mode)
-    target = job.nodes_by_label["SelectDataColumns"]
+    target = job.nodes["SelectDataColumns"]
     # Without a highlight, collapse folds the selection.
     assert "SelectDataColumns" not in job.diagram(collapse=True).to_text()
     for selector in ({"k": "one"}, {"k": "absent"}):
@@ -2575,7 +2567,7 @@ def test_roots_follow_a_total_order_with_nan(mode: str) -> None:
         run(job, mode)
         keys = [
             dict(r.tags)["key"]
-            for r in job.nodes_by_label["SelectDataColumns"].trace({}, "value").roots
+            for r in job.nodes["SelectDataColumns"].trace({}, "value").roots
         ]
         orders.append([("nan" if k != k else k) for k in keys])
     assert orders == [[1.0, 2.0, "nan"]] * 3
@@ -2600,7 +2592,7 @@ def test_a_question_shows_a_date_selector_value(mode: str) -> None:
     with job:
         SelectDataColumns(["value"])(source)
     run(job, mode)
-    node = job.nodes_by_label["SelectDataColumns"]
+    node = job.nodes["SelectDataColumns"]
     headers = [
         node.trace({"when": d}, "value").header()
         for d in (date(2026, 1, 1), date(2026, 1, 2))
@@ -2678,7 +2670,7 @@ def test_a_source_argument_naming_two_sources_is_refused(
     loaded.bind(sources={"dict_v1:a": again_left, "a": again_right})
     loaded.run(orchestrator=orchestrator(), load_only=True)
     for current in (job, loaded):
-        node = current.nodes_by_label["SemiJoin"]
+        node = current.nodes["SemiJoin"]
         with pytest.raises(ValueError, match="names several sources") as refused:
             node.why_missing("dict_v1:a", "row_0")
         assert "node 'a' (id dict_v1:a)" in str(refused.value)
@@ -2729,7 +2721,7 @@ def test_a_full_id_asks_about_that_id_only_in_a_slot_of_several(
             else SyncPipelineOrchestrator(),
             load_only=load_only,
         )
-        node = current.nodes_by_label["SelectDataColumns"]
+        node = current.nodes["SelectDataColumns"]
         for source, own, other in ((a, 1, 2), (b, 2, 1)):
             assert not node.why_missing(source.source_id, f'{{"rid":{own}}}').missing
             crossed = node.why_missing(source.source_id, f'{{"rid":{other}}}')
@@ -2783,7 +2775,7 @@ def test_a_label_that_is_one_of_its_slots_ids_is_refused(
             else SyncPipelineOrchestrator(),
             load_only=load_only,
         )
-        node = current.nodes_by_label["SelectDataColumns"]
+        node = current.nodes["SelectDataColumns"]
         # The other id is unambiguous either way.
         assert not node.why_missing(b.source_id, '{"rid":2}').missing
         assert node.why_missing(b.source_id, '{"rid":1}').missing
@@ -2838,7 +2830,7 @@ def test_an_ignored_rename_beside_a_valid_one(
     with job:
         mapper(source)
     run(job, mode)
-    node = job.nodes_by_label[kind]
+    node = job.nodes[kind]
     g_name = "gg" if kind == "MapTags" else "g"
     tags = {"k": "a", g_name: "1"}
     data: dict[str, Any] = {"x": 1, "y": 2, "z": 3}
@@ -2902,12 +2894,12 @@ def test_repeated_identical_inputs_before_a_batch_never_trace_wrongly(
         )
     job.bind(sources={"slot": ArrowTableStream(repeated, tag_columns=["k"])})
     run(job, mode)
-    batches = job.nodes_by_label["Batch"].as_table().to_pylist()
+    batches = job.nodes["Batch"].as_table().to_pylist()
     assert sorted(k for b in batches for k in b["k"]) == sorted(order)
     refused = 0
     for batch in batches:
         try:
-            trace = job.nodes_by_label["Batch"].trace({"k": batch["k"]}, "y")
+            trace = job.nodes["Batch"].trace({"k": batch["k"]}, "y")
         except ProvenanceInconsistencyError:
             refused += 1
             continue
@@ -2972,11 +2964,11 @@ def test_why_missing_reads_the_stores_current_version(
     job = _trials_job(InMemoryArrowDatabase())
     job.run()
     calls = _store_calls(monkeypatch, InMemoryArrowDatabase)
-    job.nodes_by_label["scores"].why_missing("trials", "row_0")
+    job.nodes["scores"].why_missing("trials", "row_0")
     reads = [c for c in calls if c[0] == "get_all_records"]
     assert reads and _refreshed_before_read(calls)
     calls.clear()
-    job.nodes_by_label["scores"].trace({"animal": "a1", "trial": 1}, "score")
+    job.nodes["scores"].trace({"animal": "a1", "trial": 1}, "score")
     assert any(c[2][-1] == "rdb_v1" for c in calls if c[0] == "get_all_records")
     assert _refreshed_before_read(calls)
 
@@ -2999,7 +2991,7 @@ def test_a_collapsed_diagram_keeps_the_removing_step(mode: str) -> None:
     with job:
         echo_x.pod(Join()(left, right), label="F")
     run(job, mode)
-    answer = job.nodes_by_label["F"].why_missing("L", "row_1")
+    answer = job.nodes["F"].why_missing("L", "row_1")
     assert answer.removed_by is not None and answer.removed_by.label == "Join"
     collapsed = job.diagram(collapse=True, highlight=answer.highlight())
     assert " * Join (operator)" in collapsed.to_text()
@@ -3019,9 +3011,7 @@ def test_a_selector_subclass_never_runs_its_own_equality() -> None:
 
     job = _trials_job(InMemoryArrowDatabase())
     job.run()
-    trace = job.nodes_by_label["scores"].trace(
-        {"animal": "a1", "trial": Loud(1)}, "score"
-    )
+    trace = job.nodes["scores"].trace({"animal": "a1", "trial": Loud(1)}, "score")
     assert trace.matched == 1
 
 
@@ -3065,7 +3055,7 @@ def test_a_narrower_bind_reads_the_snapshot_in_the_declared_form(mode: str) -> N
         plus_one.pod(declared, label="p")
     job.bind(sources={"s": narrower})
     run(job, mode)
-    trace = job.nodes_by_label["p"].trace({"k": "b"}, "z")
+    trace = job.nodes["p"].trace({"k": "b"}, "z")
     assert trace.status == "traced"
     assert [(c.record_id, c.value) for c in trace.source_cells()] == [("row_1", 2)]
 
@@ -3087,7 +3077,7 @@ def test_a_fold_needs_every_system_tag_column_mapped(
 
     monkeypatch.setattr(provenance, "_column_map", partial)
     with pytest.raises(ProvenanceInconsistencyError, match="one to one"):
-        job.nodes_by_label["means"].trace({"animal": "a1"}, "mean")
+        job.nodes["means"].trace({"animal": "a1"}, "mean")
 
 
 def test_a_stored_result_without_the_traced_column_is_refused(
@@ -3107,13 +3097,13 @@ def test_a_stored_result_without_the_traced_column_is_refused(
 
     monkeypatch.setattr(provenance._Reader, "provenance", without_score)
     with pytest.raises(ProvenanceInconsistencyError, match="holds no 'score'"):
-        job.nodes_by_label["scores"].trace({"animal": "a1", "trial": 1}, "score")
+        job.nodes["scores"].trace({"animal": "a1", "trial": 1}, "score")
 
 
 def test_a_folded_list_needs_one_element_per_member() -> None:
     job = _trials_job(InMemoryArrowDatabase())
     job.run()
-    node = job.nodes_by_label["GroupBy"]
+    node = job.nodes["GroupBy"]
     held = vars(node)["_cached_output_stream"]
     table = held.as_table(columns={"system_tags": True, "source": True})
     at = table.schema.get_field_index("score")
@@ -3148,8 +3138,7 @@ def test_list_tag_roots_follow_the_nan_order(mode: str) -> None:
             Batch(batch_size=1)(source)
         run(job, mode)
         keys = [
-            dict(r.tags)["key"]
-            for r in job.nodes_by_label["Batch"].trace({}, "value").roots
+            dict(r.tags)["key"] for r in job.nodes["Batch"].trace({}, "value").roots
         ]
         orders.append([["nan" if k != k else k for k in key] for key in keys])
     assert orders == [[[1.0], ["nan"]]] * 2
@@ -3176,7 +3165,7 @@ def test_texts_keep_map_entries_and_fold_positions() -> None:
             Filter(__import__("orcapod.types", fromlist=["col"]).col("k") >= 0)(source)
         )
     job.run()
-    lines = job.nodes_by_label["Batch"].trace({}, "x").text().splitlines()
+    lines = job.nodes["Batch"].trace({}, "x").text().splitlines()
     assert [line.strip()[:4] for line in lines if "s row_" in line] == [
         "[0] ",
         "[1] ",
@@ -3198,7 +3187,7 @@ def test_a_trace_keeps_the_selector_it_answered() -> None:
         Batch(batch_size=0)(source)
     job.run()
     units = ["u0", "u1"]
-    trace = job.nodes_by_label["Batch"].trace({"k": units}, "x")
+    trace = job.nodes["Batch"].trace({"k": units}, "x")
     units.append("u2")
     assert trace.matched == 1
     assert (
@@ -3234,7 +3223,7 @@ def test_batches_of_two_cached_versions_of_one_record(
     with job:
         Batch(batch_size=1)(SelectDataColumns(["x"])(cached))
     run(job, mode)
-    node = job.nodes_by_label["Batch"]
+    node = job.nodes["Batch"]
     held = sorted(r["x"] for r in node.as_table().to_pylist())
     assert held == [[1], [2]]
     for x in held:
@@ -3278,7 +3267,7 @@ def test_group_members_follow_both_keys(
         with job:
             GroupBy(list(keys))(source)
         run(job, mode)
-        node = job.nodes_by_label["GroupBy"]
+        node = job.nodes["GroupBy"]
         expected = {("a", "1"): [1, 3], ("a", "2"): [2], ("b", "1"): [4]}
         for (k, g), xs in expected.items():
             for column, scale in (("x", 1), ("w", 10)):
@@ -3299,12 +3288,12 @@ def test_why_missing_reads_no_result_table(monkeypatch: pytest.MonkeyPatch) -> N
     job = _trials_job(InMemoryArrowDatabase())
     job.run()
     calls = _store_calls(monkeypatch, InMemoryArrowDatabase)
-    answer = job.nodes_by_label["scores"].why_missing("trials", "row_0")
+    answer = job.nodes["scores"].why_missing("trials", "row_0")
     assert not answer.missing and answer.entry_recorded is True
     assert any(c[2][-1] == "pdb_v2" for c in calls)
     assert not [c for c in calls if c[2][-1] == "rdb_v1"]
     calls.clear()
-    job.nodes_by_label["scores"].trace({"animal": "a1", "trial": 1}, "score")
+    job.nodes["scores"].trace({"animal": "a1", "trial": 1}, "score")
     result_calls = {c[0] for c in calls if c[2][-1] == "rdb_v1"}
     assert result_calls == {"refresh_table", "get_all_records"}
 
@@ -3343,7 +3332,7 @@ def test_a_collapsed_endpoint_stays_when_its_outgoing_edge_is_not_highlighted(
     from dataclasses import replace
 
     job = _boundary_job(mode)
-    base = job.nodes_by_label["F"].why_missing("L", "row_1").highlight()
+    base = job.nodes["F"].why_missing("L", "row_1").highlight()
     nodes = frozenset({"L", "Join", "SelectDataColumns", "F"})
     one_edge = replace(base, nodes=nodes, edges=frozenset({("L", "Join")}))
     text = job.diagram(collapse=True, highlight=one_edge).to_text()
@@ -3376,7 +3365,7 @@ def test_a_float_selector_subclass_never_runs_its_own_equality() -> None:
         echo_x.pod(source, label="F")
     job.run()
     for value, x in ((1.0, 1), (-0.0, 2), (float("nan"), 3)):
-        trace = job.nodes_by_label["F"].trace({"t": LoudFloat(value)}, "y")
+        trace = job.nodes["F"].trace({"t": LoudFloat(value)}, "y")
         assert trace.matched == 1 and trace.root.value == x
 
 
@@ -3405,7 +3394,7 @@ def test_a_selector_container_subclass_is_copied_without_its_methods() -> None:
     with job:
         Batch(batch_size=0)(source)
     job.run()
-    node = job.nodes_by_label["Batch"]
+    node = job.nodes["Batch"]
     assert node.trace({"k": SneakyList(["u0", "u1"])}, "x").matched == 1
     assert node.trace({"k": SneakyDict(a=1)}, "x").matched == 0
     inner = ["v"]
@@ -3443,7 +3432,7 @@ def test_a_fold_needs_its_system_tag_mapping_one_to_one(
 
     monkeypatch.setattr(provenance._Reader, "held", held)
     with pytest.raises(ProvenanceInconsistencyError, match="one to one"):
-        job.nodes_by_label["means"].trace({"animal": "a1"}, "mean")
+        job.nodes["means"].trace({"animal": "a1"}, "mean")
 
 
 def test_a_direct_source_entry_token_must_name_its_own_record(
@@ -3470,11 +3459,11 @@ def test_a_direct_source_entry_token_must_name_its_own_record(
             for entry in entries
         ]
 
-    trace = job.nodes_by_label["scores"].trace({"animal": "a1", "trial": 1}, "score")
+    trace = job.nodes["scores"].trace({"animal": "a1", "trial": 1}, "score")
     assert {c.record_id for c in trace.source_cells()} == {"row_0"}
     monkeypatch.setattr(provenance, "_entries_for", moved)
     with pytest.raises(ProvenanceInconsistencyError, match="not the record"):
-        job.nodes_by_label["scores"].trace({"animal": "a1", "trial": 1}, "score")
+        job.nodes["scores"].trace({"animal": "a1", "trial": 1}, "score")
 
 
 @pytest.mark.parametrize("stored", [(1,), (2,), (0, 2), (1, 2)])
@@ -3505,10 +3494,10 @@ def test_a_batch_after_a_partly_stored_run_traces(
     run(build([rows[i] for i in stored]), mode)
     job = build(rows)
     run(job, mode)
-    batches = job.nodes_by_label["Batch"].as_table().to_pylist()
+    batches = job.nodes["Batch"].as_table().to_pylist()
     assert sorted(k for b in batches for k in b["k"]) == [0, 1, 2]
     for batch in batches:
-        trace = job.nodes_by_label["Batch"].trace({"k": batch["k"]}, "y")
+        trace = job.nodes["Batch"].trace({"k": batch["k"]}, "y")
         cells = trace.source_cells()
         assert sorted((c.record_id, c.value) for c in cells) == sorted(
             (f'{{"k":{k}}}', k + 1) for k in batch["k"]
@@ -3534,7 +3523,7 @@ def test_two_entries_for_one_input_and_result_are_refused(
         if over == "source"
         else ("means", {"animal": "a1"}, "mean")
     )
-    assert job.nodes_by_label[label].trace(selector, column).matched == 1
+    assert job.nodes[label].trace(selector, column).matched == 1
     real = provenance._entries_for
 
     def doubled(*args: Any, **kwargs: Any) -> Any:
@@ -3551,7 +3540,7 @@ def test_two_entries_for_one_input_and_result_are_refused(
 
     monkeypatch.setattr(provenance, "_entries_for", doubled)
     with pytest.raises(ProvenanceInconsistencyError, match="which one served"):
-        job.nodes_by_label[label].trace(selector, column)
+        job.nodes[label].trace(selector, column)
 
 
 @function_pod(output_keys="y")
@@ -3578,7 +3567,7 @@ def test_a_stored_token_naming_an_absent_column_is_refused(
     with job:
         keep_optional.pod(source, label="f")
     job.run()
-    node = job.nodes_by_label["f"]
+    node = job.nodes["f"]
     cells = node.trace({"k": 0}, "y").source_cells()
     assert [(c.record_id, c.column, c.value) for c in cells] == [("row_0", "x", None)]
     real = provenance._entries_for
@@ -3625,7 +3614,7 @@ def test_a_stored_token_must_be_the_source_rows_own_token_for_its_column(
     with job:
         sum_and_difference.pod(source, label="f")
     job.run()
-    node = job.nodes_by_label["f"]
+    node = job.nodes["f"]
     assert sorted(
         (c.column, c.value) for c in node.trace({"k": 0}, "s").source_cells()
     ) == [("x", 10), ("z", 20)]

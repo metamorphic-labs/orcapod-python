@@ -413,9 +413,9 @@ NODE_RUNS: dict[str, tuple[Callable[[], PipelineJob], str, type[Warning], str]] 
 def test_a_node_run_warns_whatever_the_callers_globals(
     node_run: str, caller_kind: str, tmp_path: Path
 ) -> None:
-    """``job.nodes_by_label[label].run()`` issues its warning at the caller's line."""
+    """``job.nodes[label].run()`` issues its warning at the caller's line."""
     make_job, label, category, part = NODE_RUNS[node_run]
-    code = f"# a cell\nview = job.nodes_by_label[{label!r}].run()\n"
+    code = f"# a cell\nview = job.nodes[{label!r}].run()\n"
     caller, filename = CALLERS[caller_kind](tmp_path, code)
 
     namespace, issued = _execute(code, caller, filename, make_job())

@@ -51,13 +51,13 @@ def _job(role: str) -> PipelineJob:
 
 
 def _slot_names(job: PipelineJob) -> tuple[str, str]:
-    return ("s", "p") if {"s", "p"} <= set(job.nodes_by_label) else ("", "")
+    return ("s", "p") if {"s", "p"} <= set(job.nodes) else ("", "")
 
 
 def _snapshot(job: PipelineJob) -> dict[str, object]:
     return {
         name: (node.pipeline_hash(), presentation(node))
-        for name, node in job.nodes_by_label.items()
+        for name, node in job.nodes.items()
     }
 
 
@@ -82,12 +82,12 @@ def test_several_sources_bound_in_one_call(role: str, orchestrator: type) -> Non
     }
     job.bind(sources=sources)
     for name, source in sources.items():
-        assert job.nodes_by_label[name].bound_source is source
+        assert job.nodes[name].bound_source is source
     assert _snapshot(job) == before
     job.run(orchestrator=orchestrator())
     rows = sorted(
         (tag["t1"], tag["t2"], data["total"])
-        for tag, data in job.nodes_by_label["total"].iter_data()
+        for tag, data in job.nodes["total"].iter_data()
     )
     # MAIN's rows 0 and 1 are (b, 2, d1=10) and (a, 1, d1=20); P's rows 1 and 3 are
     # (b, 1, p1=8) and (b, 2, p1=6). Only (b, 2) matches: with all of P, (a, 1) would
@@ -99,7 +99,7 @@ def test_several_sources_bound_in_one_call(role: str, orchestrator: type) -> Non
 def test_one_refused_source_leaves_every_binding_as_it_was(refused: str) -> None:
     """Two sources in one call, one of them refused: neither is bound."""
     job = _job(PLAIN)
-    bound_before = {name: job.nodes_by_label[name].bound_source for name in ("s", "p")}
+    bound_before = {name: job.nodes[name].bound_source for name in ("s", "p")}
     sources: dict[str, StreamProtocol] = {
         "s": make_source(MAIN, source_id="s_new"),
         "p": make_source(P, source_id="p_new"),
@@ -108,22 +108,18 @@ def test_one_refused_source_leaves_every_binding_as_it_was(refused: str) -> None
     sources[refused] = make_source(P if refused == "s" else MAIN, source_id="wrong")
     with pytest.raises(SourceSpecMismatchError):
         job.bind(sources=sources)
-    assert {
-        name: job.nodes_by_label[name].bound_source for name in ("s", "p")
-    } == bound_before
+    assert {name: job.nodes[name].bound_source for name in ("s", "p")} == bound_before
 
 
 def _total_rows(job: PipelineJob) -> list[tuple[str, ...]]:
-    return rows_fingerprint(
-        list(job.nodes_by_label["total"].iter_data()), source_info=False
-    )
+    return rows_fingerprint(list(job.nodes["total"].iter_data()), source_info=False)
 
 
 def _total_values(job: PipelineJob) -> list[tuple[str, str]]:
     """The rows' tag and data values only: the bound source has another source id."""
     return sorted(
         (repr(sorted(tag.as_dict().items())), repr(sorted(data.as_dict().items())))
-        for tag, data in job.nodes_by_label["total"].iter_data()
+        for tag, data in job.nodes["total"].iter_data()
     )
 
 
@@ -142,20 +138,20 @@ def _bind_in(
     before = _snapshot(job)
     # The columns of the table, not their order: CLAUDE.md promises the declared names,
     # roles and types; the column order within the table is a convenience only.
-    table_before = sorted(job.nodes_by_label["s"].as_table().column_names)
+    table_before = sorted(job.nodes["s"].as_table().column_names)
     job.bind(
         sources={
             "s": make_source(MAIN, Arrangement(order, layout, role), source_id="s_new")
         }
     )
     assert _snapshot(job) == before, (order, layout)
-    assert sorted(job.nodes_by_label["s"].as_table().column_names) == table_before, (
+    assert sorted(job.nodes["s"].as_table().column_names) == table_before, (
         order,
         layout,
     )
     # A mixed-role source placed its data-tag twice: the slot's table and head
     # repeated a column and lost another (ITL-1245, ITL-1420).
-    head = job.nodes_by_label["s"].head(5).as_table().column_names
+    head = job.nodes["s"].head(5).as_table().column_names
     assert len(set(head)) == len(head), (order, layout)
     job.run(orchestrator=orchestrator())
     return job

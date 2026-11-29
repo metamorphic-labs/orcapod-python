@@ -87,7 +87,7 @@ def _iterated(job: PipelineJob) -> dict[str, int]:
     """Every held node's row count by iterating its rows (the old count)."""
     return {
         label: sum(1 for _ in node.iter_data())
-        for label, node in job.nodes_by_label.items()
+        for label, node in job.nodes.items()
         if isinstance(node, HOLDING)
     }
 
@@ -134,12 +134,12 @@ def test_a_held_run_counts_every_held_node_as_its_rows_and_builds_none(
     assert len(counts) == len(expected) == 6
     assert expected["kept"] == 7 and expected["grouped"] == 3
     for label in ("scaled", "sums"):
-        assert summary.nodes_by_label[label].held == expected[label]
+        assert summary.nodes[label].held == expected[label]
 
 
 def test_a_node_counts_its_rows_as_iterating_them_does_before_and_after_a_run() -> None:
     job = _job(InMemoryArrowDatabase())
-    held = [n for n in job.nodes_by_label.values() if isinstance(n, HOLDING)]
+    held = [n for n in job.nodes.values() if isinstance(n, HOLDING)]
     assert {type(n).__name__ for n in held} == {
         "OperatorJobNode",
         "FunctionJobNode",

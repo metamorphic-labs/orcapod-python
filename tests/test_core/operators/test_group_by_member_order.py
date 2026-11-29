@@ -162,9 +162,7 @@ def test_a_job_gives_the_same_rows_sync_and_async_for_any_arrangement(
             job.run(orchestrator=orchestrator())
             rows = sorted(
                 json.dumps(row, sort_keys=True, default=str)
-                for row in job.nodes_by_label["grouped"]
-                .as_table(all_info=True)
-                .to_pylist()
+                for row in job.nodes["grouped"].as_table(all_info=True).to_pylist()
             )
             if not seen:
                 seen = rows
@@ -446,7 +444,7 @@ def test_a_nan_tag_orders_the_same_sync_and_async() -> None:
             with job:
                 _ = _nan_source(rows).group_by(["g"], label="grouped")
             job.run(orchestrator=orchestrator())
-            out = job.nodes_by_label["grouped"].as_table(all_info=True)
+            out = job.nodes["grouped"].as_table(all_info=True)
             assert out.column("v").to_pylist() == [[1, 3, 4, 2, 5]]
             row = json.dumps(out.to_pylist(), sort_keys=True, default=str)
             if not seen:

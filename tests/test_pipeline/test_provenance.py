@@ -175,9 +175,7 @@ def test_trace_reaches_every_source_cell(
 ) -> None:
     job = build(tmp_path, sessions_first=sessions_first)
     run(job, mode)
-    trace = job.nodes_by_label["means"].trace(
-        {"subject": "m1", "session": "s1"}, "mean_hz"
-    )
+    trace = job.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
     assert trace.status == "traced"
     assert trace.root.value == pytest.approx((1.0 + 2.0 + 1.0) / 3)
     assert cells(trace) == GROUP_M1_S1
@@ -199,9 +197,7 @@ def test_argument_order_gives_one_trace(tmp_path: Path) -> None:
         job = build(tmp_path / str(first), sessions_first=first)
         job.run()
         traces.append(
-            job.nodes_by_label["means"].trace(
-                {"session": "s1", "subject": "m2"}, "n_units"
-            )
+            job.nodes["means"].trace({"session": "s1", "subject": "m2"}, "n_units")
         )
     assert (
         cells(traces[0])
@@ -216,9 +212,7 @@ def test_argument_order_gives_one_trace(tmp_path: Path) -> None:
 def test_shared_memoized_result_is_traced_exactly(tmp_path: Path) -> None:
     job = build(tmp_path)
     job.run()
-    trace = job.nodes_by_label["means"].trace(
-        {"subject": "m1", "session": "s1"}, "mean_hz"
-    )
+    trace = job.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
     unit_runs = {
         dict(step.tags)["unit"]: step.function
         for step in trace.root.walk()
@@ -248,19 +242,13 @@ def test_shared_memoized_result_is_traced_exactly(tmp_path: Path) -> None:
 def test_trace_on_a_loaded_job(tmp_path: Path) -> None:
     job = build(tmp_path)
     job.run()
-    live = job.nodes_by_label["means"].trace(
-        {"subject": "m1", "session": "s1"}, "mean_hz"
-    )
+    live = job.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
     job.save(tmp_path / "job.json")
     loaded = load(tmp_path)
-    before = loaded.nodes_by_label["means"].trace(
-        {"subject": "m1", "session": "s1"}, "mean_hz"
-    )
+    before = loaded.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
     assert before.status == "not_computed"
     loaded.run(load_only=True)
-    again = loaded.nodes_by_label["means"].trace(
-        {"subject": "m1", "session": "s1"}, "mean_hz"
-    )
+    again = loaded.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
     assert again.status == "traced"
     assert cells(again) == cells(live)
     assert [(n, r.result_id, r.computed_here) for n, r in again.function_runs()] == [
@@ -274,18 +262,18 @@ def test_trace_through_a_batch(tmp_path: Path, mode: str) -> None:
     the sync and the async path (the async path batches in arrival order)."""
     job = build(tmp_path, fold="batch")
     run(job, mode)
-    held = job.nodes_by_label["means"].as_table().to_pylist()
+    held = job.nodes["means"].as_table().to_pylist()
     # The singleton remainder can appear first in the held results.
     full_batch = next(row for row in held if len(row["unit"]) == 2)
     tags = {name: full_batch[name] for name in ("unit", "session", "subject")}
-    trace = job.nodes_by_label["means"].trace(tags, "mean_hz")
+    trace = job.nodes["means"].trace(tags, "mean_hz")
     members = [s for s in trace.root.walk() if s.node == "unit_rates"]
     assert [m.member for m in members] == [0, 1]
     assert [dict(m.tags)["unit"] for m in members] == full_batch["unit"]
     # The selection feeding means (by structure: numbered labels follow hashes).
-    selection = job.nodes_by_label["means"].upstreams[0].label
+    selection = job.nodes["means"].upstreams[0].label
     grouped = [s for s in trace.root.walk() if s.node == selection]
-    held_batch = job.nodes_by_label[selection].as_table().to_pylist()
+    held_batch = job.nodes[selection].as_table().to_pylist()
     (batch,) = [b for b in held_batch if all(b[name] == v for name, v in tags.items())]
     assert [m.value for m in members] == batch["rate_hz"]
     assert len(grouped) == 1
@@ -303,19 +291,17 @@ def test_a_refold_that_disagrees_raises(
 
     monkeypatch.setattr(GroupBy, "fold_members", reversed_members)
     with pytest.raises(ProvenanceInconsistencyError, match="fold"):
-        job.nodes_by_label["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
+        job.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
 
 
 def test_trace_of_an_operator_and_a_source_node(tmp_path: Path) -> None:
     job = build(tmp_path)
     job.run()
-    joined = job.nodes_by_label["Join"].trace(
+    joined = job.nodes["Join"].trace(
         {"unit": "u1", "session": "s1", "subject": "m1"}, "n_spikes"
     )
     assert cells(joined) == {("arrow_table_v1:units", "row_1", "n_spikes", 20)}
-    leaf = job.nodes_by_label["sessions"].trace(
-        {"session": "s2", "subject": "m1"}, "rig"
-    )
+    leaf = job.nodes["sessions"].trace({"session": "s2", "subject": "m1"}, "rig")
     assert leaf.root.source == SourceCell(
         "sessions", "arrow_table_v1:sessions", "row_1", "rig", "B"
     )
@@ -323,9 +309,7 @@ def test_trace_of_an_operator_and_a_source_node(tmp_path: Path) -> None:
 
 def test_trace_is_read_only_and_not_computed_before_a_run(tmp_path: Path) -> None:
     job = build(tmp_path)
-    before = job.nodes_by_label["means"].trace(
-        {"subject": "m1", "session": "s1"}, "mean_hz"
-    )
+    before = job.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
     assert before.status == "not_computed"
     assert "not computed" in before.text()
     job.run()
@@ -344,8 +328,8 @@ def test_trace_is_read_only_and_not_computed_before_a_run(tmp_path: Path) -> Non
 
     files = store_files()
     calls = dict(CALLS)
-    job.nodes_by_label["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
-    job.nodes_by_label["means"].why_missing("arrow_table_v1:units", "row_5")
+    job.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
+    job.nodes["means"].why_missing("arrow_table_v1:units", "row_5")
     assert CALLS == calls  # no function was called
     assert store_files() == files  # nothing was written
 
@@ -353,7 +337,7 @@ def test_trace_is_read_only_and_not_computed_before_a_run(tmp_path: Path) -> Non
 def test_row_selection_errors(tmp_path: Path) -> None:
     job = build(tmp_path)
     job.run()
-    node = job.nodes_by_label["means"]
+    node = job.nodes["means"]
     with pytest.raises(ValueError, match="not a data column"):
         node.trace({"subject": "m1", "session": "s1"}, "subject")
     with pytest.raises(ValueError, match="no column"):
@@ -374,7 +358,7 @@ def test_row_selection_errors(tmp_path: Path) -> None:
 def test_why_missing(tmp_path: Path, mode: str) -> None:
     job = build(tmp_path)
     run(job, mode)
-    node = job.nodes_by_label["means"]
+    node = job.nodes["means"]
 
     present = node.why_missing("arrow_table_v1:units", "row_0")
     assert not present.missing
@@ -408,13 +392,11 @@ def test_why_missing_on_a_loaded_job(tmp_path: Path) -> None:
     job.save(tmp_path / "job.json")
     loaded = load(tmp_path)
     assert (
-        loaded.nodes_by_label["means"]
-        .why_missing("arrow_table_v1:units", "row_5")
-        .status
+        loaded.nodes["means"].why_missing("arrow_table_v1:units", "row_5").status
         == "not_computed"
     )
     loaded.run(load_only=True)
-    answer = loaded.nodes_by_label["means"].why_missing("arrow_table_v1:units", "row_5")
+    answer = loaded.nodes["means"].why_missing("arrow_table_v1:units", "row_5")
     assert answer.status == "read" and answer.removed_by is not None
     assert answer.removed_by.operator == "Filter"
 
@@ -422,9 +404,7 @@ def test_why_missing_on_a_loaded_job(tmp_path: Path) -> None:
 def test_diagram_highlight(tmp_path: Path) -> None:
     job = build(tmp_path)
     job.run()
-    trace = job.nodes_by_label["means"].trace(
-        {"subject": "m1", "session": "s1"}, "mean_hz"
-    )
+    trace = job.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
     diagram = job.diagram(highlight=trace.highlight())
     text = diagram.to_text()
     assert (
@@ -438,7 +418,7 @@ def test_diagram_highlight(tmp_path: Path) -> None:
     assert any(e["highlighted"] for e in model["edges"])
     assert "op-dag-highlight" in diagram.to_svg()
 
-    absence = job.nodes_by_label["means"].why_missing("arrow_table_v1:units", "row_5")
+    absence = job.nodes["means"].why_missing("arrow_table_v1:units", "row_5")
     shown = job.diagram(highlight=absence.highlight()).to_dict()
     assert {n["label"] for n in shown["nodes"] if n["highlighted"]} == {
         "units",
@@ -473,8 +453,8 @@ def test_reader_keeps_the_nodes_own_entries(tmp_path: Path) -> None:
         right = SelectDataColumns(["duration_s"])(sessions())
         rates.pod(Join()(left, right), label="unit_rates")
     other.run()
-    mine, _ = job.nodes_by_label["unit_rates"]._stored_provenance()
-    theirs, _ = other.nodes_by_label["unit_rates"]._stored_provenance()
+    mine, _ = job.nodes["unit_rates"]._stored_provenance()
+    theirs, _ = other.nodes["unit_rates"]._stored_provenance()
     assert mine is not None and theirs is not None
     assert mine.num_rows == theirs.num_rows == 5
     assert set(mine.column("__pipeline_record_id").to_pylist()).isdisjoint(
@@ -488,9 +468,7 @@ def test_reader_keeps_the_nodes_own_entries(tmp_path: Path) -> None:
     ):
         assert column in mine.column_names
     # The trace of the first job reads only its own entries.
-    trace = job.nodes_by_label["means"].trace(
-        {"subject": "m1", "session": "s1"}, "mean_hz"
-    )
+    trace = job.nodes["means"].trace({"subject": "m1", "session": "s1"}, "mean_hz")
     assert {c.source_id for c in trace.source_cells()} == {
         "arrow_table_v1:units",
         "arrow_table_v1:sessions",
@@ -506,14 +484,14 @@ def test_reader_of_a_loaded_node_reads_its_ephemeral_results(tmp_path: Path) -> 
     job = build(tmp_path)
     ephemeral = DeltaTableDatabase(tmp_path / "ephemeral")
     job.set_ephemeral_database(ephemeral)
-    job.nodes_by_label["unit_rates"].node_config = NodeConfig(is_result_ephemeral=True)
+    job.nodes["unit_rates"].node_config = NodeConfig(is_result_ephemeral=True)
     job.run()
-    _, live = job.nodes_by_label["unit_rates"]._stored_provenance()
+    _, live = job.nodes["unit_rates"]._stored_provenance()
     assert live is not None and live.num_rows == 4  # u0 and u2 share one
     job.save(tmp_path / "job.json")
     loaded = load(tmp_path)
     loaded.set_ephemeral_database(ephemeral)
-    _, stored = loaded.nodes_by_label["unit_rates"]._stored_provenance()
+    _, stored = loaded.nodes["unit_rates"]._stored_provenance()
     assert stored is not None
     assert sorted(stored.column("__data_id").to_pylist()) == sorted(
         live.column("__data_id").to_pylist()
@@ -532,7 +510,7 @@ def test_a_loaded_node_refreshes_its_ephemeral_results_before_reading(
     job = build(tmp_path)
     ephemeral = DeltaTableDatabase(tmp_path / "ephemeral")
     job.set_ephemeral_database(ephemeral)
-    job.nodes_by_label["unit_rates"].node_config = NodeConfig(is_result_ephemeral=True)
+    job.nodes["unit_rates"].node_config = NodeConfig(is_result_ephemeral=True)
     job.run()
     job.save(tmp_path / "job.json")
     loaded = load(tmp_path)
@@ -548,7 +526,7 @@ def test_a_loaded_node_refreshes_its_ephemeral_results_before_reading(
             return _r(self, path, *args, **kw)
 
         monkeypatch.setattr(DeltaTableDatabase, name, recorded)
-    _, stored = loaded.nodes_by_label["unit_rates"]._stored_provenance()
+    _, stored = loaded.nodes["unit_rates"]._stored_provenance()
     assert stored is not None
     reads = [c for c in calls if c[0] == "get_all_records"]
     assert any(c[1] == id(ephemeral) for c in reads)
