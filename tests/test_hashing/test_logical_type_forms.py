@@ -767,11 +767,12 @@ class TestNestedIdentifier:
             assert typed_arrow_schemas(loaded_slot) == typed_arrow_schemas(source)
             for tags_or_data in typed_arrow_schemas(loaded_slot):
                 assert tags_or_data.empty_table().num_rows == 0, label
-            # The loaded slot itself binds the source and runs.
-            job = PipelineJob(name="nested", database=InMemoryArrowDatabase())
-            with job:
-                MapData({"x": "z"})(loaded_slot, label="renamed")
-            job.bind(sources={"src": self._stream(table)})
+            # The operator-only blueprint can instantiate its own bound job slot.
+            job = PipelineJob.from_pipeline(
+                loaded,
+                database=InMemoryArrowDatabase(),
+                sources={"src": self._stream(table)},
+            )
             job.run()
             assert job.nodes["renamed"].as_table().num_rows == 2, label
 
