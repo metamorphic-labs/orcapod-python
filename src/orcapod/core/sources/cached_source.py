@@ -12,7 +12,6 @@ from typing_extensions import override
 from orcapod import contexts
 from orcapod.core.data_tags import stream_data_tags
 from orcapod.config import OrcapodConfig
-from orcapod.core.identity_chains import reading_identity_chains
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import (
@@ -281,7 +280,7 @@ class CachedSource(RootSource):
     @override
     def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
         """Reuse a polling delegate's preimage digest during a chain read."""
-        if type(self) is CachedSource and reading_identity_chains():
+        if type(self) is CachedSource:
             if hasher is None:
                 hasher = self.data_context.semantic_hasher
             cached = memoized_polling_content_hash(self, hasher)

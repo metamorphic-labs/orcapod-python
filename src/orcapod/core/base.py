@@ -22,6 +22,9 @@ _live_content_hashes: ContextVar[
 @contextmanager
 def live_content_hashes() -> Iterator[None]:
     """Compute content hashes in a temporary cache for a live binding read."""
+    if _live_content_hashes.get() is not None:
+        yield
+        return
     token = _live_content_hashes.set({})
     try:
         yield
@@ -210,11 +213,11 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         Returns:
             int: A hash value based on either content or identity
         """
-        from orcapod.core.identity_chains import IdentityChainsMixin, graph_hash
+        return self._object_hash().to_int()
 
-        if isinstance(self, IdentityChainsMixin):
-            return graph_hash(self).to_int()
-        return self.content_hash().to_int()
+    def _object_hash(self) -> ContentHash:
+        """Return the hash used when this object is a dictionary or set key."""
+        return self.content_hash()
 
     def __eq__(self, other: object) -> bool:
         """

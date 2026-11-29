@@ -676,7 +676,7 @@ class FunctionNodeBase(StreamBase):
         # Hashes inside a path are bare hex digests: a label never enters a name.
         path = pf.uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope != "pipeline_hash":
-            path += (f"instance:{self.content_hash().to_hex()}",)
+            return path + (f"instance:{self.content_hash().to_hex()}",)
         self._node_identity_path_cache = path
         return path
 

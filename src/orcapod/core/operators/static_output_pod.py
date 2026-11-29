@@ -1531,6 +1531,10 @@ class RowsOnRead:
         """Return the underlying node's content hash without building rows."""
         return self._node.content_hash(hasher)
 
+    def pipeline_hash(self, hasher=None) -> ContentHash:
+        """Return the underlying node's structure without building rows."""
+        return self._node.pipeline_hash(hasher)
+
     def node_hash(self) -> ContentHash:
         """Return the underlying node's node hash."""
         return self._node.node_hash()

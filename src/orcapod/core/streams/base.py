@@ -28,6 +28,7 @@ from orcapod.core.base import TraceableBase
 from orcapod.core.data_tags import data_tag_names
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
+    graph_hash,
     reading_identity_chains,
     require_builtin_operator_identity,
 )
@@ -718,6 +719,10 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
         """Return the pipeline's identity with its current sources."""
         return IdentityChainsMixin.content_hash(self, hasher)
+
+    def _object_hash(self) -> ContentHash:
+        """Keep unbound stream declarations usable in graph sets and dictionaries."""
+        return graph_hash(self)
 
     def _mark_recorded(self, manager: TrackerManagerProtocol) -> Self:
         """Remember recording provenance where a tracker supports weak references."""

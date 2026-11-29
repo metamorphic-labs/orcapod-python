@@ -317,6 +317,11 @@ class DerivedSource(RootSource):
     # Identity
     # -------------------------------------------------------------------------
 
+    @property
+    def _content_hash_depends_on_bindings(self) -> bool:
+        """A plain derived source takes its identity from the live origin."""
+        return self._tags_as_data is None
+
     def identity_structure(self) -> Any:
         """Return what the content hash is built from.
 

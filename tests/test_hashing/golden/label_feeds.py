@@ -29,6 +29,8 @@ import sys
 import warnings
 from typing import Any
 
+from orcapod.core import identity_chains
+
 RENAMED: dict[str, str] = {
     "semantic_v1": "renamedsemantic_v9",
     "arrow_v1": "renamedarrow_v9",
@@ -43,6 +45,8 @@ RENAMED: dict[str, str] = {
     "polars_series_v1": "renamedpolarsseries_v9",
     "directory_v1": "renameddirectory_v9",
     "torch_tensor_v1": "renamedtorchtensor_v9",
+    identity_chains.SOURCE_CHAIN_HASH_LABEL: "renamedsourcechain_v9",
+    identity_chains.CONTENT_HASH_LABEL: "renamedcontenthash_v9",
 }
 """Every label a test renames, with its stand-in. The file hash's ``sha256`` names the
 digest function and is not renamed."""
@@ -78,6 +82,10 @@ def rename_labels() -> None:
     builtin_handlers.PolarsDataFrameHandler.HASH_LABEL = RENAMED["polars_dataframe_v1"]
     builtin_handlers.PolarsSeriesHandler.HASH_LABEL = RENAMED["polars_series_v1"]
     directory_hashers.DIRECTORY_HASH_LABEL = RENAMED["directory_v1"]  # pyright: ignore[reportConstantRedefinition]
+    identity_chains.SOURCE_CHAIN_HASH_LABEL = RENAMED[
+        identity_chains.SOURCE_CHAIN_HASH_LABEL
+    ]  # pyright: ignore[reportConstantRedefinition]
+    identity_chains.CONTENT_HASH_LABEL = RENAMED[identity_chains.CONTENT_HASH_LABEL]  # pyright: ignore[reportConstantRedefinition]
     try:  # torch is optional: its label is renamed only where it is installed
         from orcapod.hashing.semantic_hashing.torch_handler import TorchTensorHandler
     except ImportError:

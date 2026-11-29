@@ -321,9 +321,9 @@ input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
 inputs needs its input symmetry and reports an undefined identity for either chain
 or combined hash.
-Custom operators also report an undefined identity for all four new accessors in
-step 1. Legacy hashing can still call their argument symmetry method.
-The legacy pipeline and content hashes are available from the descriptor.
+A live custom operator supplies its argument symmetry for content identity. Auxiliary
+chain reads still refuse custom symmetry. A read-only node can use the pipeline and
+content hashes recorded in its descriptor and run metadata.
 
 A polling source, including one wrapped in a cache, can report its source chain,
 name chain, and node hash before it knows its schema. The node hash combines a

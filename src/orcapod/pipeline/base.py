@@ -8,7 +8,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes.function_node import FunctionNodeBase
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.protocols.hashing_protocols import IdentityChainProtocol
 else:
     nx = LazyModule("networkx")
 
@@ -781,7 +782,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         for node_hash, node in self._persistent_node_map.items():
             if isinstance(node, source_node_cls):
-                source_streams[graph_hash(node).to_string()] = node
+                source_streams[
+                    graph_hash(cast("IdentityChainProtocol", node)).to_string()
+                ] = node
             elif isinstance(node, fn_node_cls):
                 if node._function_pod is None:
                     raise RuntimeError(

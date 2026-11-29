@@ -286,7 +286,6 @@ def identity(stream: Any) -> dict[str, Any]:
     return {
         "content_hash": stream.content_hash().to_string(),
         "pipeline_hash": stream.pipeline_hash().to_string(),
-        "chain_content_hash": stream._chain_content_hash().to_string(),
         "node_hash": stream.node_hash().to_string(),
         "system_tag_names": sorted(k for k in all_tags if k not in tag_keys),
         "output_schema": (
@@ -586,7 +585,6 @@ def test_every_operator_keeps_its_identity_chains_after_job_load(
     assert restored.source_chain() == original.source_chain()
     assert restored.name_chain() == original.name_chain()
     assert restored.node_hash() == original.node_hash()
-    assert restored._chain_content_hash() == original._chain_content_hash()
 
 
 def _operator_params(issue_of: Callable[[OperatorCase], str | None]) -> list[Any]:
@@ -1370,7 +1368,6 @@ def _job(
         out[f"{label}.hashes"] = (
             node.content_hash().to_string(),
             node.pipeline_hash().to_string(),
-            node._chain_content_hash().to_string(),
             node.node_hash().to_string(),
         )
         out[f"{label}.rows"] = row_identity(list(node.iter_data()))

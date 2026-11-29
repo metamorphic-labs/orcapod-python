@@ -32,6 +32,9 @@ CONTENT_HASH_LABEL = "content_hash_v1"
 NODE_HASH_LABEL = "node_hash_v1"
 
 _reading_chains: ContextVar[bool] = ContextVar("reading_identity_chains", default=False)
+_reading_structure: ContextVar[bool] = ContextVar(
+    "reading_identity_structure", default=False
+)
 
 
 @contextmanager
@@ -46,7 +49,7 @@ def _identity_read() -> Iterator[None]:
 
 def refuse_identity_io(reason: str = "this source requires a schema") -> None:
     """Report why an identity read would need rows or a source callback."""
-    if reading_identity_chains():
+    if reading_identity_chains() or _reading_structure.get():
         raise ValueError(f"Pipeline identity is undefined: {reason}.")
 
 
@@ -311,7 +314,7 @@ class IdentityChainsMixin(ABC):
     _identity_lock: ClassVar[AbstractContextManager[object]] = RLock()
 
     # Defaults cover loaded stubs constructed without __init__.
-    _identity_cache: dict[tuple[str, bool], IdentityChains] | None = None
+    _identity_cache: dict[tuple[str, bool, bool], IdentityChains] | None = None
     _identity_name_hashes: dict[tuple[str, tuple[object, ...]], ContentHash] | None = (
         None
     )
@@ -383,7 +386,11 @@ class IdentityChainsMixin(ABC):
 
     def _identity_pipeline_hash(self, hasher: SemanticHasherProtocol) -> ContentHash:
         """Use the legacy structure, evaluated only when a consumer needs it."""
-        return self.pipeline_hash(hasher)
+        token = _reading_structure.set(True)
+        try:
+            return self.pipeline_hash(hasher)
+        finally:
+            _reading_structure.reset(token)
 
     @abstractmethod
     def pipeline_hash(
@@ -429,9 +436,11 @@ class IdentityChainsMixin(ABC):
         if self._identity_cache is None:
             self._identity_cache = {}
         hasher_id = walk.hasher.hasher_id
-        if not walk.include_sources and (hasher_id, True) in self._identity_cache:
-            return self._identity_cache[hasher_id, True]
-        key = (hasher_id, walk.include_sources)
+        guarded = reading_identity_chains()
+        full_key = (hasher_id, True, guarded)
+        if not walk.include_sources and full_key in self._identity_cache:
+            return self._identity_cache[full_key]
+        key = (hasher_id, walk.include_sources, guarded)
         if key not in self._identity_cache:
             self._identity_cache[key] = self._compute_identity_chains(walk)
         return self._identity_cache[key]
@@ -566,13 +575,11 @@ class IdentityChainsMixin(ABC):
             if chains.sources is None:
                 names = ", ".join(repr(name) for name in sorted(chains.unbound_slots))
                 detail = (
-                    f"source slots {names} are unbound"
+                    f"unbound source slots {names}"
                     if names
                     else "an upstream source is unbound"
                 )
-                raise UnboundSourceError(
-                    f"Content identity is undefined because {detail}."
-                )
+                raise UnboundSourceError(f"Content identity is undefined for {detail}.")
             _require_complete_symmetry(chains)
             return self._identity_hash(
                 CONTENT_HASH_LABEL, (chains.pipeline_hash(walk.hasher), chains.sources)
@@ -586,7 +593,12 @@ class IdentityChainsMixin(ABC):
                 (ITL-1590) or legacy symmetry needs an unavailable input digest,
                 such as for a Join over a cold polling source in step 1.
         """
-        with self._identity_lock, _identity_read():
+        with _identity_read():
+            return self._name_based_hash()
+
+    def _name_based_hash(self) -> ContentHash:
+        """Combine structure and names using the current identity read policy."""
+        with self._identity_lock:
             walk = IdentityWalk(self._identity_hasher, include_sources=False)
             chains = walk.visit(self)
             _require_complete_symmetry(chains)
@@ -601,4 +613,6 @@ def graph_hash(element: IdentityChainProtocol) -> ContentHash:
     try:
         return element.content_hash()
     except UnboundSourceError:
+        if isinstance(element, IdentityChainsMixin):
+            return element._name_based_hash()  # pyright: ignore[reportPrivateUsage]  # Graph building supports live operators.
         return element.node_hash()

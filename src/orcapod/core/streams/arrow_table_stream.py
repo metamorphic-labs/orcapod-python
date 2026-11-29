@@ -23,6 +23,7 @@ from orcapod.protocols.hashing_protocols import (
     IdentityChains,
     IdentityWalkProtocol,
     PipelineElementProtocol,
+    SemanticHasherProtocol,
 )
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Schema, SourceInfoValue
@@ -297,6 +298,12 @@ class ArrowTableStream(StreamBase):
         )
 
     _identity_origin: StreamProtocol | None = None
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Keep the original stream's attribution when materializing its rows."""
+        if self._identity_origin is not None:
+            return self._identity_origin.content_hash(hasher)
+        return super().content_hash(hasher)
 
     def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
         """A row build represents the original stream for the new chains."""

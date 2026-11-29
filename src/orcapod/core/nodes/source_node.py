@@ -28,6 +28,7 @@ from orcapod.core.base import TraceableBase
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
+    graph_hash,
     track_binding_dependency,
 )
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
@@ -782,6 +783,10 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
     def content_hash(self, hasher=None) -> ContentHash:
         """Return the identity of the declared schema with the slot's live binding."""
         return IdentityChainsMixin.content_hash(self, hasher)
+
+    def _object_hash(self) -> ContentHash:
+        """Keep unbound slots usable in graph sets and dictionaries."""
+        return graph_hash(self)
 
     def pipeline_hash(self, hasher=None) -> ContentHash:
         """Return the pipeline hash; a slot rebuilt from a saved job returns the saved one.
