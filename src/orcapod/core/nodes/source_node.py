@@ -62,11 +62,6 @@ from orcapod.core.streams.base import (
 from orcapod.errors import SourceSpecMismatchError, UnboundSourceError
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.logical_types.user_class_identity import equivalent_hints
-from orcapod.semantic_types.declarations import (
-    build_from_existing,
-    checking_declarations,
-)
-from orcapod.semantic_types.nested_storage import require_supported_sets
 from orcapod.system_constants import constants
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.types import ColumnConfig, ContentHash, Schema
@@ -585,12 +580,6 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             arrow_schemas = (tag_schema, data_schema)
             tag_schema = Schema(converter.arrow_schema_to_python_schema(tag_schema))
             data_schema = Schema(converter.arrow_schema_to_python_schema(data_schema))
-        elif checking_declarations():
-            require_supported_sets(
-                self.data_context.type_converter.get_logical_type_for_python_type,
-                tag_schema,
-                data_schema,
-            )
         self._name = name
         self._tag_schema = tag_schema
         self._data_schema = data_schema
@@ -608,8 +597,9 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         # together (ITL-640).
         self._saved_arrow_texts: dict[str, Any] | None = None
         if arrow_schemas is None:
-            converter = self.data_context.type_converter
-            missing = _columns_without_arrow_type(tag_schema, data_schema, converter)
+            missing = _columns_without_arrow_type(
+                tag_schema, data_schema, self.data_context.type_converter
+            )
             if missing:
                 raise _no_arrow_type_error(name, missing)
 
@@ -1607,8 +1597,7 @@ class SourceNode(SourceNodeBase):
         slot_name = name if name is not None else slot_name_for(stream)
         if not isinstance(stream, SourceNodeBase):
             _require_stream_arrow_types(stream, slot_name)
-        node = build_from_existing(
-            cls,
+        node = cls(
             name=slot_name,
             tag_schema=tag_schema,
             data_schema=data_schema,
@@ -1662,7 +1651,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             *bound_source* is ``None``.
     """
 
-    def __init__(  # pyright: ignore[reportMissingSuperCall]  # passes the base initializer schemas already checked here
+    def __init__(
         self,
         name: str,
         tag_schema: Schema | None = None,
@@ -1678,19 +1667,6 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         if (dependency := independent_source_dependency(bound_source)) is not None:
             raise binding_dependency_error(dependency, name)
-        if checking_declarations():
-            declared_schemas = tuple(
-                schema
-                for schema in (tag_schema, data_schema)
-                if schema is not None and not isinstance(schema, pa.Schema)
-            )
-            if declared_schemas:
-                require_supported_sets(
-                    contexts.resolve_context(
-                        data_context
-                    ).type_converter.get_logical_type_for_python_type,
-                    *declared_schemas,
-                )
         if tag_schema is None or data_schema is None:
             if bound_source is None:
                 raise ValueError(
@@ -1717,8 +1693,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 tag_schema = derived_tag
             if data_schema is None:
                 data_schema = derived_data
-        build_from_existing(
-            super().__init__,
+        super().__init__(
             name=name,
             tag_schema=tag_schema,
             data_schema=data_schema,
@@ -2346,8 +2321,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 # Case 1: copy — preserve bound_source, do NOT wrap the SJN itself.
                 # The copy states the slot's Arrow schemas from the start: its bound
                 # source is validated against them as it is constructed (ITL-640).
-                node = build_from_existing(
-                    cls,
+                node = cls(
                     name=name if name is not None else stream.name,
                     tag_schema=stream.tag_schema,
                     data_schema=stream.data_schema,
@@ -2358,8 +2332,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 return node
             case SourceNode():
                 # Case 2: unbound — schema placeholder; SJN hash = SourceNode hash.
-                node = build_from_existing(
-                    cls,
+                node = cls(
                     name=name if name is not None else stream.name,
                     tag_schema=stream.tag_schema,
                     data_schema=stream.data_schema,
@@ -2385,8 +2358,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 tag_schema, data_schema = stream.output_schema()
                 slot_name = name if name is not None else slot_name_for(stream)
                 _require_stream_arrow_types(stream, slot_name)
-                return build_from_existing(
-                    cls,
+                return cls(
                     name=slot_name,
                     tag_schema=tag_schema,
                     data_schema=data_schema,
@@ -2411,8 +2383,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Raises:
             SourceSpecMismatchError: If *bound_source* does not fit the slot.
         """
-        node = build_from_existing(
-            cls,
+        node = cls(
             name=slot.name,
             tag_schema=slot.tag_schema,
             data_schema=slot.data_schema,
@@ -2429,8 +2400,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Returns:
             A new ``SourceNode`` with the same name and schemas.
         """
-        node = build_from_existing(
-            SourceNode,
+        node = SourceNode(
             name=self._name,
             tag_schema=self._tag_schema,
             data_schema=self._data_schema,

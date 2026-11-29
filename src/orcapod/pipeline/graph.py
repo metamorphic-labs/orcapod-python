@@ -345,7 +345,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         )
         from orcapod.core.nodes import FunctionNode, OperatorNode
         from orcapod.core.nodes.source_node import SourceNode as SourceNodeClass
-        from orcapod.semantic_types.declarations import build_from_existing
         from orcapod.types import Schema
 
         path = Path(path)
@@ -479,8 +478,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         )
                     except (ValueError, TypeError, KeyError):
                         arrow_schemas = None
-                    node = build_from_existing(
-                        SourceNodeClass,
+                    node = SourceNodeClass(
                         name=node_name,
                         tag_schema=tag_schema,
                         data_schema=data_schema,

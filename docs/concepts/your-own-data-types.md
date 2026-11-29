@@ -45,10 +45,12 @@ can return. For example, a returned object with `None` in an `int` field raises
 values deliberately. Pydantic's own validation still applies whenever it
 constructs a model.
 
-Orcapod 0.4.0 refuses `set[T]` when `T` is a user class stored as an Arrow struct.
-This includes ordinary dataclasses, `op.dataclass` classes and pydantic models, even when
-the set is nested in another type or declared as a field. Use `list[T]` and supply the
-items in the order you want stored. A canonical order for these sets is deferred to ITL-1691.
+Orcapod 0.4.0 accepts annotations such as `set[T]` for user classes stored as Arrow
+structs. The error occurs when Orcapod first converts a Python set to Arrow storage.
+This applies to ordinary dataclasses, `op.dataclass` classes and pydantic models,
+including sets nested in another type. Use `list[T]` and supply the items in the order
+you want stored. Existing Arrow data can still be read. ITL-1691 tracks canonical
+ordering for these sets.
 
 ## `op.dataclass` in a notebook
 

@@ -8,5 +8,6 @@
 The stored order of a set of struct-stored user classes can follow the set's iteration
 order, so equal sets can have different stored representations and row hashes.
 
-Orcapod 0.4.0 refuses these sets at definition, including nested declarations, and directs
-users to `list[T]`. The canonical storage order for these sets remains to be designed.
+Developer decision D47 places the temporary refusal where Orcapod builds the Python-to-Arrow
+value converter for the set. Definitions and reads of stored data still work. Use
+`list[T]` to store these values. ITL-1691 tracks the canonical storage order.

@@ -30,20 +30,12 @@ from orcapod.errors import RecursiveTypeError, TypeIdentityError
 import orcapod.logical_types.user_class_identity as uci
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.structural_class import class_for_record
-from orcapod.logical_types.protocols import python_type_resolution
 from orcapod.semantic_types.nested_none import (
     NestedNoneNotRestorableError,
     require_restorable_none,
     with_context,
 )
-from orcapod.semantic_types.declarations import (
-    build_from_existing,
-    checking_declarations,
-)
-from orcapod.semantic_types.nested_storage import (
-    NestedTypeNotStorableError,
-    require_supported_sets,
-)
+from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
@@ -53,6 +45,7 @@ if TYPE_CHECKING:
     from orcapod.logical_types.protocols import TypeConverterProtocol
 
 logger = logging.getLogger(__name__)
+
 
 # Extension type classes per (identity string, storage type, metadata). Two class objects
 # with one identity (a class defined again, two structural classes of one type) must
@@ -290,21 +283,6 @@ class UserClassLogicalTypeFactory:
             TypeError: If the class refers back to itself (directly or through other
                 classes), naming the field path, or a field type cannot be stored.
         """
-        # A direct factory call declares a class. A converter dispatch is
-        # resolving a type for either an already-checked declaration or storage.
-        if python_type_resolution.get() is None and checking_declarations():
-            require_supported_sets(
-                converter.get_logical_type_for_python_type, annotation=python_type
-            )
-            return build_from_existing(
-                self._create_logical_type, python_type, converter
-            )
-        return self._create_logical_type(python_type, converter)
-
-    def _create_logical_type(
-        self, python_type: type, converter: TypeConverterProtocol
-    ) -> UserClassLogicalType:
-        """Build the logical type after its declaration or during type resolution."""
         record = uci.class_record(python_type, converter)
         storage_type, field_annotations = self._storage(python_type, converter)
         identity = uci.identity_string(record)
@@ -421,7 +399,7 @@ class UserClassLogicalTypeFactory:
             raise
         except (TypeError, ValueError) as exc:
             raise TypeIdentityError(str(exc)) from exc
-        _ = build_from_existing(converter.register_python_class, cls)
+        _ = converter.register_python_class(cls)
         lt = converter.get_logical_type_for_python_type(cls)
         if not isinstance(lt, UserClassLogicalType):
             raise TypeIdentityError(

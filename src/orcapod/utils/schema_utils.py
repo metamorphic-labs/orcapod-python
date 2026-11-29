@@ -274,9 +274,9 @@ def extract_function_schemas_with_container(
         >>> dict(output_types)
         {'count': <class 'int'>, 'total': <class 'float'>, 'repr': <class 'str'>}
     """
-    verified_output_types: SchemaLike = {}
+    verified_output_types: Schema = {}
     if output_typespec is not None:
-        if isinstance(output_typespec, Mapping):
+        if isinstance(output_typespec, dict):
             verified_output_types = output_typespec
         elif isinstance(output_typespec, Sequence):
             # If output_types is a collection, convert it to a dict with keys from return_keys
@@ -634,7 +634,7 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
         try:
             converted = converter.python_schema_to_arrow_schema(single)
         except (TypeError, ValueError):
-            converter.resolve_schema_types(single)
+            converter.ensure_types_registered_for_schemas(single)
             converted = converter.python_schema_to_arrow_schema(single)
         fields.append(converted.field(name))
     return pa.schema(fields)

@@ -1,0 +1,393 @@
+"""Test the Python-to-Arrow refusal and the existing read paths (ITL-922)."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from textwrap import dedent
+from types import FrameType
+from typing import Any, cast
+
+import polars as pl
+import pydantic
+import pyarrow as pa
+import pytest
+
+import orcapod as op
+from orcapod.contexts import create_registry, get_default_context
+from orcapod.core.data_function import PythonDataFunction
+from orcapod.core.datagrams import Data, Tag
+from orcapod.core.datagrams.datagram import Datagram
+from orcapod.databases import InMemoryArrowDatabase
+from orcapod.errors import OutputTypeError, RowFailuresWarning
+from orcapod.logical_types.identifier import version_metadata
+from orcapod.logical_types.protocols import TypeConverterProtocol
+from orcapod.logical_types.registry import (
+    make_arrow_extension_type,
+    make_polars_extension_type,
+)
+from orcapod.logical_types.base_logical_type import BaseLogicalType
+from orcapod.pipeline.serialization import SOURCE_REGISTRY, resolve_source_from_config
+from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
+from orcapod.semantic_types.precomputed_converters import SemanticSchemaConverter
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
+from orcapod.sources import DataFrameSource, DictSource, ListSource, PollingSource
+from orcapod.types import DataValue, Schema
+from orcapod.semantic_types.type_inference import infer_python_schema_from_pylist_data
+
+
+@op.dataclass(frozen=True)
+class Point:
+    x: int
+
+
+@dataclass
+class PointSet:
+    points: set[Point]
+
+
+@dataclass(frozen=True)
+class PlainPoint:
+    x: int
+
+
+class LegacyPoll:
+    """Write an Arrow declaration and restore the equivalent legacy Python one."""
+
+    def __init__(self, arrow_schema: pa.Schema | None = None) -> None:
+        self.arrow_schema = arrow_schema
+
+    def identity(self) -> str:
+        return "legacy poll"
+
+    def schema(self) -> pa.Schema | Schema:
+        if self.arrow_schema is not None:
+            return self.arrow_schema
+        return Schema({"id": int, "points": set[Point]})
+
+    def to_config(self) -> None:
+        return None
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> LegacyPoll:
+        return cls()
+
+    async def poll(self, cursor=None) -> bool:
+        return False
+
+    async def fetch(self, cursor=None):
+        raise AssertionError("Restoring the declaration must not fetch data")
+
+    async def close(self) -> None:
+        pass
+
+
+@contextmanager
+def guard_calls() -> Iterator[list[str]]:
+    """Count calls through every imported reference to the same guard."""
+    calls: list[str] = []
+
+    def record(frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code.co_name == "_require_storable_set":
+            calls.append(frame.f_code.co_name)
+
+    previous = sys.getprofile()
+    sys.setprofile(record)
+    try:
+        yield calls
+    finally:
+        sys.setprofile(previous)
+
+
+@dataclass(frozen=True)
+class Word:
+    text: str
+
+
+class WordType(BaseLogicalType):
+    """A dataclass stored as a scalar by a registered factory."""
+
+    logical_type_name = "test.itl922.word"
+    python_type = Word
+    _extension = make_arrow_extension_type(
+        logical_type_name, pa.large_string(), version_metadata(1, "stored")
+    )
+
+    def get_arrow_extension_type(self) -> pa.ExtensionType:
+        return self._extension()  # pyright: ignore[reportCallIssue]  # generated without arguments
+
+    def get_polars_extension_type(self) -> pl.BaseExtension:
+        factory = cast(
+            "Callable[[], pl.BaseExtension]",
+            make_polars_extension_type(self.logical_type_name, pa.large_string(), "{}"),
+        )
+        return factory()
+
+    def python_to_storage(
+        self, value: Word, converter: TypeConverterProtocol | None = None
+    ) -> str:
+        return value.text
+
+    def storage_to_python(
+        self, storage_value: str, converter: TypeConverterProtocol | None = None
+    ) -> Word:
+        return Word(storage_value)
+
+
+class WordFactory:
+    def supports_class(self, python_type: type) -> bool:
+        return python_type is Word
+
+    def create_for_python_type(
+        self, python_type: type, converter: TypeConverterProtocol
+    ) -> WordType:
+        return WordType()
+
+    def reconstruct_from_arrow(
+        self,
+        arrow_extension_name: str,
+        storage_type: pa.DataType,
+        metadata: dict[str, Any],
+        converter: TypeConverterProtocol,
+    ) -> WordType:
+        return WordType()
+
+
+def test_a_lazily_registered_scalar_dataclass_is_accepted() -> None:
+    context = create_registry().get_context()
+    converter = context.type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    converter.register_logical_type_factory(WordFactory(), python_bases=[Word])
+    assert converter.get_logical_type(Word) is None
+    rows = [cast("dict[str, DataValue]", {"words": {Word("a"), Word("z")}})]
+    source = DictSource(rows, data_schema={"words": set[Word]}, data_context=context)
+    assert converter.arrow_table_to_python_dicts(source.as_table()) == rows
+
+
+class ModelPoint(pydantic.BaseModel, frozen=True):
+    x: int
+
+
+@op.function_pod(output_keys="points")
+def points_sync(x: int) -> set[Point]:
+    return {Point(x)}
+
+
+@op.function_pod(output_keys="points")
+async def points_async(x: int) -> set[Point]:
+    return {Point(x)}
+
+
+@pytest.mark.parametrize("value", [Point(1), PlainPoint(1), ModelPoint(x=1)])
+def test_dict_source_refuses_each_struct_stored_class_kind(value: Any) -> None:
+    with pytest.raises(NestedTypeNotStorableError, match=r"canonical.*Use list\["):
+        DictSource([{"points": {value}}])
+
+
+def test_other_python_sources_refuse_the_conversion() -> None:
+    values = cast("list[DataValue]", [{Point(1)}])
+    with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+        ListSource("points", values)
+    with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+        DataFrameSource(pl.DataFrame({"points": pl.Series(values, dtype=pl.Object)}))
+
+
+@pytest.mark.parametrize("row_type", [Data, Datagram])
+def test_python_rows_refuse_table_conversion_and_hashing(row_type: Any) -> None:
+    values = {"points": {Point(1)}}
+    with guard_calls() as calls:
+        row = row_type(values, python_schema={"points": set[Point]})
+        assert row.as_dict() == values
+    assert calls == []
+    with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+        row.as_table()
+    with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+        row.content_hash()
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value"),
+    [
+        (list[set[Point]], [{Point(1)}]),
+        (set[Point] | None, {Point(1)}),
+        (PointSet, PointSet({Point(1)})),
+    ],
+)
+def test_nested_sets_refused_at_the_same_conversion_boundary(
+    annotation: Any, value: Any
+) -> None:
+    converter = get_default_context().type_converter
+    with guard_calls() as calls:
+        with pytest.raises(NestedTypeNotStorableError, match=r"Use list\[Point\]"):
+            converter.python_dicts_to_arrow_table([{"v": value}], {"v": annotation})
+    assert len(calls) == 1
+
+
+def test_dict_values_follow_the_existing_nested_storage_rule() -> None:
+    converter = get_default_context().type_converter
+    with pytest.raises(NestedTypeNotStorableError, match="ITL-1150"):
+        converter.python_dicts_to_arrow_table(
+            [{"v": {"a": {Point(1)}}}], {"v": dict[str, set[Point]]}
+        )
+
+
+@pytest.mark.asyncio
+async def test_sync_and_async_function_pod_outputs_fail_at_conversion() -> None:
+    source = DictSource([{"x": 1}])
+    with pytest.raises(OutputTypeError, match="NestedTypeNotStorableError"):
+        list(points_sync.pod(source).iter_data())
+    with pytest.raises(OutputTypeError, match="NestedTypeNotStorableError"):
+        _ = [row async for row in points_async.pod(source).async_iter_data()]
+
+
+def test_a_failed_job_writes_no_tables() -> None:
+    database = InMemoryArrowDatabase()
+    job = op.PipelineJob(name="refused", database=database)
+    with job:
+        points_sync.pod(DictSource([{"x": 1}]), label="points")
+    with pytest.warns(RowFailuresWarning, match="NestedTypeNotStorableError"):
+        job.run()
+    assert list(database.list_table_paths(())) == []
+
+
+def _legacy_table() -> pa.Table:
+    """Build the Arrow storage that older Orcapod versions wrote."""
+    converter = get_default_context().type_converter
+    schema = converter.python_schema_to_arrow_schema(Schema({"points": set[Point]}))
+    return pa.Table.from_pylist([{"points": [{"x": 1}]}], schema=schema)
+
+
+class CustomEmptySource(DictSource):
+    SOURCE_KIND = "test_itl922_empty"
+
+    @classmethod
+    def from_config(
+        cls, config: dict[str, Any], db_registry: Any = None
+    ) -> CustomEmptySource:
+        return cls(
+            [],
+            data_schema={"points": set[Point]},
+            source_id=config["source_name"],
+        )
+
+
+def test_declarations_inference_and_arrow_reads_skip_the_check() -> None:
+    with guard_calls() as calls:
+        pod = op.function_pod(output_keys="points")(points_sync)
+        assert pod.pod.data_function.output_data_schema == Schema(
+            {"points": set[Point]}
+        )
+        restored = PythonDataFunction.from_config(pod.pod.data_function.to_config())
+        assert restored.output_data_schema == Schema({"points": set[Point]})
+        converter = get_default_context().type_converter
+        converter.ensure_types_registered_for_schemas(Schema({"points": set[Point]}))
+        values: dict[str, Any] = {"points": {Point(1)}}
+        assert infer_python_schema_from_pylist_data([values])["points"] == set[Point]
+
+        table = _legacy_table()
+        assert converter.arrow_table_to_python_dicts(table) == [values]
+        assert isinstance(converter, UniversalTypeConverter)
+        precomputed = SemanticSchemaConverter(converter, arrow_schema=table.schema)
+        assert precomputed.arrow_table_to_python_dicts(table) == [values]
+        for row in (Data(table), Tag(table)):
+            assert row.as_datagram().as_dict() == values
+            assert row.as_table().equals(table)
+            assert row.content_hash() == Datagram(table).content_hash()
+    assert calls == []
+
+
+def test_a_cold_ipc_read_can_import_a_module_defining_a_set_output(
+    tmp_path: Path,
+) -> None:
+    converter = get_default_context().type_converter
+    schema = converter.python_schema_to_arrow_schema(
+        Schema({"points": set[PlainPoint]})
+    )
+    table = pa.Table.from_pylist([{"points": [{"x": 1}]}], schema=schema)
+    path = tmp_path / "legacy.arrow"
+    with pa.ipc.new_file(str(path), schema) as writer:
+        writer.write_table(table)
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+                import sys
+                import pyarrow as pa
+                from orcapod.contexts import get_default_context
+
+                path, fixture_module = sys.argv[1:]
+                assert fixture_module not in sys.modules
+                def profile(frame, event, arg):
+                    if event == "call" and frame.f_code.co_name == "_require_storable_set":
+                        raise AssertionError("An Arrow read entered the write check")
+                sys.setprofile(profile)
+                converter = get_default_context().type_converter
+                with pa.ipc.open_file(path) as reader:
+                    table = converter.load_logical_types(reader.read_all())
+                    row, = converter.arrow_table_to_python_dicts(table)
+                point, = row["points"]
+                assert point.x == 1
+                assert type(point).__module__ == fixture_module
+                assert sys.modules[fixture_module].points_sync.pod is not None
+                """),
+            str(path),
+            PlainPoint.__module__,
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize("kind", ["builtin", "custom"])
+def test_source_construction_config_and_saved_job_skip_the_check(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(SOURCE_REGISTRY, PollingSource.SOURCE_KIND, PollingSource)
+    monkeypatch.setitem(
+        SOURCE_REGISTRY, CustomEmptySource.SOURCE_KIND, CustomEmptySource
+    )
+    with guard_calls() as calls:
+        if kind == "builtin":
+            schema = pa.schema(
+                [pa.field("id", pa.int64(), nullable=False), *_legacy_table().schema]
+            )
+            source = PollingSource(
+                LegacyPoll(schema),
+                tag_columns=[],
+                record_id_columns="id",
+                source_id="legacy",
+            )
+        else:
+            source = CustomEmptySource(
+                [], data_schema={"points": set[Point]}, source_id="legacy"
+            )
+        config = source.to_config()
+        restored = resolve_source_from_config(config)
+        assert restored.output_schema() == source.output_schema()
+        assert restored.source_id == source.source_id
+
+        job = op.PipelineJob(name="legacy", database=InMemoryArrowDatabase())
+        with job:
+            op.operators.MapData({"points": "renamed"})(source, label="mapped")
+        path = tmp_path / "job.json"
+        job.save(path)
+        loaded = op.PipelineJob.load(path, database=InMemoryArrowDatabase())
+        assert isinstance(loaded.sources["legacy"], type(source))
+        assert loaded.nodes["mapped"].output_schema()[1]["renamed"] == set[Point]
+    assert calls == []
+
+
+def test_a_set_converter_is_checked_once_for_many_rows_and_reuses_its_cache() -> None:
+    converter = create_registry().get_context().type_converter
+    rows = [{"values": {3, 1, 2}}] * 1000
+    schema = {"values": set[int]}
+    with guard_calls() as calls:
+        first = converter.python_dicts_to_arrow_table(rows, schema)
+        second = converter.python_dicts_to_arrow_table(rows, schema)
+    assert len(calls) == 1
+    assert first.equals(second)

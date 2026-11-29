@@ -23,11 +23,7 @@ from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.config import OrcapodConfig
 import orcapod.core.row_ids as row_ids
 from orcapod.core.base import TraceableBase
-from orcapod.core.data_function import (
-    CachedDataFunction,
-    DataFunctionBase,
-    PythonDataFunction,
-)
+from orcapod.core.data_function import CachedDataFunction, PythonDataFunction
 from orcapod.core.datagrams import Data
 from orcapod.core.data_tags import (
     materialization_diagnostic_off,
@@ -71,11 +67,6 @@ from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.system_constants import constants
-from orcapod.semantic_types.declarations import (
-    build_from_existing,
-    checking_declarations,
-)
-from orcapod.semantic_types.nested_storage import require_supported_sets
 from orcapod.types import (
     ColumnConfig,
     PipelineConfig,
@@ -135,8 +126,6 @@ class _FunctionPodBase(TraceableBase):
         data_context: str | contexts.DataContext | None = None,
         config: OrcapodConfig | None = None,
         ctx_arg_name: str | None = None,
-        *,
-        declare_schema: bool = False,
     ) -> None:
         super().__init__(
             label=label,
@@ -157,19 +146,8 @@ class _FunctionPodBase(TraceableBase):
                 f"(schema keys: {list(data_function.input_data_schema.keys())})"
             )
         self._ctx_arg_name: str | None = ctx_arg_name
-        if declare_schema and checking_declarations():
-            context = (
-                data_function.data_context
-                if isinstance(data_function, DataFunctionBase)
-                else self.data_context
-            )
-            require_supported_sets(
-                context.type_converter.get_logical_type_for_python_type,
-                self.input_data_schema,
-                data_function.output_data_schema,
-            )
         # Register types for schema validation, excluding ctx (not a data column).
-        self.data_context.type_converter.resolve_schema_types(
+        self.data_context.type_converter.ensure_types_registered_for_schemas(
             self.input_data_schema,
             data_function.output_data_schema,
         )
@@ -957,7 +935,6 @@ class FunctionPod(_FunctionPodBase):
         super().__init__(
             data_function,
             ctx_arg_name=ctx_arg_name,
-            declare_schema=True,
             **kwargs,
         )
         self._pod_config = pod_config or PodConfig()
@@ -997,8 +974,7 @@ class FunctionPod(_FunctionPodBase):
         Returns:
             A new ``FunctionPod``.
         """
-        data_function = build_from_existing(
-            PythonDataFunction,
+        data_function = PythonDataFunction(
             fn,
             output_keys=output_keys,
             function_name=name or getattr(fn, "__name__", "unknown"),
@@ -1126,8 +1102,7 @@ class FunctionPod(_FunctionPodBase):
         if config.get("pod_config") is not None:
             pod_config = PodConfig(**config["pod_config"])
 
-        return build_from_existing(
-            cls,
+        return cls(
             data_function=data_function,
             pod_config=pod_config,
             ctx_arg_name=config.get("ctx_arg_name"),
@@ -2001,8 +1976,7 @@ def function_pod(
         if func.__name__ == "<lambda>":
             raise ValueError("Lambda functions cannot be used with function_pod")
 
-        data_function = build_from_existing(
-            PythonDataFunction,
+        data_function = PythonDataFunction(
             func,
             output_keys=output_keys,
             function_name=function_name or func.__name__,

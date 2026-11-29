@@ -285,9 +285,9 @@ output (ITL-1150). The same types are faithful as a column, inside a list, and a
 dataclass, an `orcapod.dataclass` or a pydantic model: hold such a value in a dataclass
 field, or declare the plain type (`dict[str, list[int]]`).
 
-A pod's parameter or output declaration also refuses sets of user classes stored as
-structs in Orcapod 0.4.0, including nested sets. The `NestedTypeNotStorableError`
-names the parameter, output or field. Use `list[T]` to pass or return those values.
+A pod definition can declare a set of user classes stored as structs. When the first
+returned value is converted to Arrow, Orcapod 0.4.0 reports an `OutputTypeError` for
+that output. Use `list[T]` to return these values, including inside other types.
 
 Outputs are validated against the declared storage schema immediately, and accepted numeric
 exceptions are normalized so downstream pods, hashes and stored rows see the same value.

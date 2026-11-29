@@ -9,7 +9,6 @@ from Arrow schema metadata.
 
 from __future__ import annotations
 
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from orcapod.types import DataType
@@ -17,13 +16,6 @@ from orcapod.types import DataType
 if TYPE_CHECKING:
     import polars as pl
     import pyarrow as pa
-
-
-# Share cycle detection with factory callbacks. An active resolution has already
-# passed its declaration check, or was requested by storage without one.
-python_type_resolution: ContextVar[set[type] | None] = ContextVar(
-    "python_type_resolution", default=None
-)
 
 
 @runtime_checkable

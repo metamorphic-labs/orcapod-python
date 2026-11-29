@@ -35,7 +35,6 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Literal
 
 from orcapod.errors import RecursiveTypeError
-from orcapod.semantic_types.declarations import build_from_existing
 from orcapod.utils.canonical_type_names import (
     canonical_module_name,
     canonical_type_name,
@@ -498,7 +497,7 @@ def _type_token(
     if isinstance(annotation, type) and origin is None:
         if class_kind(annotation) is not None:
             return {"class": class_record(annotation, converter, path)}
-        _ = build_from_existing(converter.register_python_class, annotation)
+        _ = converter.register_python_class(annotation)  # raises for unsupported types
         lt = converter.get_logical_type_for_python_type(annotation)
         if lt is not None:
             return {"logical": logical_type_identifier(lt).text}

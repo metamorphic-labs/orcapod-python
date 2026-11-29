@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 from collections.abc import Callable
+from functools import cached_property
 import pyarrow as pa
 
 
@@ -43,19 +44,20 @@ class SemanticSchemaConverter:
                 "Either python_schema or arrow_schema must be provided to initialize SemanticSchemaConverter."
             )
 
-        # Pre-compute converters for each field
-        self._python_to_arrow_converters: dict[str, Callable[[Any], Any]] = {}
         self._arrow_to_python_converters: dict[str, Callable[[Any], Any]] = {}
-
-        for field_name, python_type in self.python_schema.items():
-            self._python_to_arrow_converters[field_name] = (
-                self.universal_converter.get_python_to_arrow_converter(python_type)
-            )
 
         for field in self.arrow_schema:
             self._arrow_to_python_converters[field.name] = (
                 self.universal_converter.get_arrow_to_python_converter(field.type)
             )
+
+    @cached_property
+    def _python_to_arrow_converters(self) -> dict[str, Callable[[Any], Any]]:
+        """Build write converters only when converting Python rows."""
+        return {
+            name: self.universal_converter.get_python_to_arrow_converter(python_type)
+            for name, python_type in self.python_schema.items()
+        }
 
     def python_dict_to_struct_dict(self, record: dict[str, Any]) -> dict[str, Any]:
         """
@@ -75,10 +77,11 @@ class SemanticSchemaConverter:
         if not data:
             raise ValueError("Cannot convert empty data list")
 
+        converters = self._python_to_arrow_converters
         converted_data = []
         for record in data:
             converted_record = {}
-            for field_name, converter in self._python_to_arrow_converters.items():
+            for field_name, converter in converters.items():
                 # TODO: test the case of None/missing value
                 value = record.get(field_name)
                 if value is None:

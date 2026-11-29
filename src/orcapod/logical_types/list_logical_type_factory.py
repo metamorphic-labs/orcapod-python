@@ -58,17 +58,9 @@ import polars as pl
 import pyarrow as pa
 
 from orcapod.logical_types.base_logical_type import BaseLogicalType
-from orcapod.logical_types.protocols import python_type_resolution
 from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
-)
-from orcapod.semantic_types.declarations import (
-    build_from_existing,
-    checking_declarations,
-)
-from orcapod.semantic_types.nested_storage import (
-    require_supported_sets,
 )
 
 if TYPE_CHECKING:
@@ -469,8 +461,6 @@ class ListLogicalTypeFactory:
             ValueError: If ``python_type`` is not ``list[T]`` or ``set[T]``, if
                 it lacks a type argument, or if ``T`` of a ``list[T]`` has no
                 registered ``LogicalType``.
-            NestedTypeNotStorableError: If a new declaration contains a set of
-                struct-stored user classes.
         """
         import typing
 
@@ -490,10 +480,6 @@ class ListLogicalTypeFactory:
 
         element_annotation = args[0]
         is_set = origin is set
-        if python_type_resolution.get() is None and checking_declarations():
-            require_supported_sets(
-                converter.get_logical_type_for_python_type, annotation=python_type
-            )
 
         # Directly look up (and register if needed) the LogicalType for the element.
         element_lt = converter.get_logical_type_for_python_type(element_annotation)
@@ -501,9 +487,7 @@ class ListLogicalTypeFactory:
             # A set of a plain Arrow type is a native container too (ITL-611). Its
             # element Python type is that of the element Arrow type, as on the read
             # path, never the annotation (``Literal[1, 2]`` reads as ``int``).
-            element_arrow_type = build_from_existing(
-                converter.register_python_class, element_annotation
-            )
+            element_arrow_type = converter.register_python_class(element_annotation)
             return ListLogicalType(
                 ArrowElement(
                     converter.arrow_type_to_python_type(element_arrow_type),

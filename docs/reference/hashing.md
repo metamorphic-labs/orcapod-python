@@ -1115,9 +1115,9 @@ of affected inputs, and changing storage order would move row hashes and what a 
 `set[T]` of a logical type (`set[Path]`, `set[UUID]`) is ordered by `ListLogicalType`, not
 by this rule.
 
-Orcapod 0.4.0 refuses new `set[T]` declarations when `T` is a user class stored as a
-struct. A canonical storage order for those elements is deferred to ITL-1691. Use
-`list[T]` and choose the element order before handing the list to Orcapod.
+Orcapod 0.4.0 refuses to convert Python `set[T]` values to Arrow when `T` is a user
+class stored as a struct. Use `list[T]` and choose the element order before handing the
+list to Orcapod. ITL-1691 tracks canonical storage ordering for those sets.
 
 **The set's identity is part of the row hash** (ITL-611). A set of a primitive is stored
 under its native container type, and the Arrow hasher hashes an extension column's

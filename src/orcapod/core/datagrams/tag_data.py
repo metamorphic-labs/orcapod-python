@@ -27,7 +27,6 @@ from orcapod import contexts
 from orcapod.core.datagrams.datagram import Datagram, context_key_field
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.system_constants import constants
-from orcapod.semantic_types.declarations import checking_declarations
 from orcapod.types import (
     ColumnConfig,
     ContentHash,
@@ -40,7 +39,6 @@ from orcapod.types import (
 from orcapod.utils import arrow_utils
 
 if TYPE_CHECKING:
-    from orcapod.config import OrcapodConfig
     from orcapod.protocols.core_protocols import DataProtocol
 
 logger = logging.getLogger(__name__)
@@ -99,7 +97,6 @@ class Tag(Datagram):
             # self._data_table (same pattern as the legacy ArrowTag).
             super().__init__(
                 data,
-                python_schema=python_schema,
                 meta_info=meta_info,
                 data_context=data_context,
                 record_uuid=record_uuid,
@@ -340,7 +337,7 @@ class Tag(Datagram):
     ) -> Datagram:
         data = self.as_dict(columns=columns, all_info=all_info)
         python_schema = self.schema(columns=columns, all_info=all_info)
-        return Datagram._from_typed_dict(
+        return Datagram(
             data, python_schema=python_schema, data_context=self._data_context
         )
 
@@ -417,7 +414,7 @@ class Data(Datagram):
     input are automatically extracted.
     """
 
-    def __init__(  # pyright: ignore[reportMissingSuperCall]  # the unchecked initializer also builds function outputs
+    def __init__(
         self,
         data: "Mapping[str, DataValue] | pa.Table | pa.RecordBatch",
         meta_info: "Mapping[str, DataValue] | None" = None,
@@ -427,46 +424,6 @@ class Data(Datagram):
         record_uuid: "uuid.UUID | None" = None,
         **kwargs,
     ) -> None:
-        self._init_data(
-            data,
-            meta_info,
-            source_info,
-            python_schema,
-            data_context,
-            record_uuid,
-            **kwargs,
-        )
-        if python_schema is not None and checking_declarations():
-            self._check_declared_schema(python_schema)
-
-    @classmethod
-    def _from_function_output(
-        cls,
-        data: "Mapping[str, DataValue]",
-        python_schema: "SchemaLike",
-        source_info: "Mapping[str, SourceInfoValue]",
-        record_uuid: "uuid.UUID",
-        data_context: "contexts.DataContext",
-    ) -> Self:
-        """Build a function output using the function's established schema."""
-        row = cls.__new__(cls)
-        row._init_data(
-            data, None, source_info, python_schema, data_context, record_uuid
-        )
-        return row
-
-    def _init_data(
-        self,
-        data: "Mapping[str, DataValue] | pa.Table | pa.RecordBatch",
-        meta_info: "Mapping[str, DataValue] | None" = None,
-        source_info: "Mapping[str, SourceInfoValue] | None" = None,
-        python_schema: "SchemaLike | None" = None,
-        data_context: "str | contexts.DataContext | None" = None,
-        record_uuid: "uuid.UUID | None" = None,
-        *,
-        config: "OrcapodConfig | None" = None,
-    ) -> None:
-        """Initialize a data row and split off its source info."""
         import pyarrow as _pa
 
         if isinstance(data, _pa.RecordBatch):
@@ -486,7 +443,13 @@ class Data(Datagram):
                 }
 
             data_table, si_table = self._data_and_source_info_tables(data, source_info)
-            self._init_from_table(data_table, meta_info, data_context, record_uuid)
+            super().__init__(
+                data_table,
+                meta_info=meta_info,
+                data_context=data_context,
+                record_uuid=record_uuid,
+                **kwargs,
+            )
             self._source_info: dict[str, SourceInfoValue] = self._source_info_of_row(
                 si_table
             )
@@ -506,8 +469,13 @@ class Data(Datagram):
                 for k, v in data.items()
                 if k.startswith(constants.SOURCE_PREFIX)
             }
-            self._init_from_dict(
-                data_only, python_schema, meta_info, data_context, record_uuid
+            super().__init__(
+                data_only,
+                python_schema=python_schema,
+                meta_info=meta_info,
+                data_context=data_context,
+                record_uuid=record_uuid,
+                **kwargs,
             )
             self._source_info = {**contained_source_info, **(source_info or {})}
 
@@ -1079,7 +1047,7 @@ class Data(Datagram):
     ) -> Datagram:
         data = self.as_dict(columns=columns, all_info=all_info)
         python_schema = self.schema(columns=columns, all_info=all_info)
-        return Datagram._from_typed_dict(
+        return Datagram(
             data=data, python_schema=python_schema, data_context=self._data_context
         )
 
@@ -1215,7 +1183,7 @@ class EmptyData(Data):
         record_uuid: Optional explicit UUID for this token.
     """
 
-    def __init__(  # pyright: ignore[reportMissingSuperCall]  # a cached token carries an already established output schema
+    def __init__(
         self,
         cached_content_hash: ContentHash | None = None,
         source_info: "Mapping[str, SourceInfoValue] | None" = None,
@@ -1224,7 +1192,12 @@ class EmptyData(Data):
         record_uuid: uuid.UUID | None = None,
     ) -> None:
         # Initialise the parent with an empty dict — no payload columns.
-        self._init_data({}, None, None, python_schema, data_context, record_uuid)
+        super().__init__(
+            {},
+            python_schema=python_schema,
+            data_context=data_context,
+            record_uuid=record_uuid,
+        )
         self._cached_content_hash: ContentHash | None = cached_content_hash
         self._source_info = dict(source_info or {})
 
