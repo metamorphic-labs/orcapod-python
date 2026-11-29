@@ -1249,6 +1249,7 @@ def require_names_not_system(names: Collection[str]) -> None:
 
     reserved_prefixes = {
         constants.SYSTEM_TAG_PREFIX: "system tags",
+        "_tag::": "system tags",
         constants.SOURCE_PREFIX: "source info",
         constants.INPUT_SOURCE_PREFIX: "input source info",
     }

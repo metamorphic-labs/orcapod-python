@@ -264,6 +264,8 @@ class CachedSource(RootSource):
             resolve_source_from_config,
         )
 
+        # An invalid saved config cannot fall back to a proxy that replays its cache.
+        cls._require_no_saved_system_tags(config)
         cache_db_ref = config["cache_database"]
         if isinstance(cache_db_ref, str):
             if db_registry is None:

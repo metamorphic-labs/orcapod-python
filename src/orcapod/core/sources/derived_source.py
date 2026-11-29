@@ -468,6 +468,7 @@ class DerivedSource(RootSource):
         """
         from orcapod.pipeline.serialization import resolve_source_from_config
 
+        cls._require_no_saved_system_tags(config)
         # Reading a saved DerivedSource is a use of a provisional source, also when its
         # origin (a job node) cannot be rebuilt and the constructor is never reached: a
         # loaded job warns for it as for a rebuilt one (ITL-1331).

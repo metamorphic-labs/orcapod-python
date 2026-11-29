@@ -759,6 +759,7 @@ class PollingSource(RootSource, Generic[T]):
         """
         import importlib
 
+        cls._require_no_saved_system_tags(config)
         module = importlib.import_module(config["impl_module"])
         # Walk dotted qualname to support nested classes (e.g. "Outer.Inner")
         impl_class: Any = module

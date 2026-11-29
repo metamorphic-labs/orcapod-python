@@ -106,6 +106,14 @@ class _Connector(MockDBConnector):
             )
         ]
 
+
+class _PostgreSQLConnector(_Connector):
+    """Mock the PostgreSQL connector's location and saved connection settings."""
+
+    def __init__(self, table: pa.Table, dsn: str) -> None:
+        super().__init__(table)
+        self.dsn = dsn
+
     def current_location(self) -> tuple[str, int, str, str]:
         """Return the connected server's canonical location."""
         return "localhost", 5432, "test", "public"
@@ -113,6 +121,10 @@ class _Connector(MockDBConnector):
     def given_server(self) -> tuple[str, str]:
         """Return the server specified in the connection string."""
         return "localhost", ""
+
+    def to_config(self) -> dict[str, Any]:
+        """Return the connection settings read by PostgreSQLTableSource."""
+        return {"dsn": self.dsn}
 
 
 def _source(
@@ -186,17 +198,16 @@ def _source(
             ).write(table)
             project.table("default.rows").record(table.schema)
             return SpiralDBTableSource("project", "rows", **options, **kwargs)
-    connector = _Connector(table)
     if kind == "postgres":
         monkeypatch.setattr(
             "orcapod.core.sources.postgresql_table_source.PostgreSQLConnector",
-            lambda *args, **kwargs: connector,
+            lambda dsn: _PostgreSQLConnector(table, dsn),
         )
         return PostgreSQLTableSource(
             "postgresql://localhost/test", "rows", **options, **kwargs
         )
     assert kind == "db"
-    return DBTableSource(connector, "rows", **options, **kwargs)
+    return DBTableSource(_Connector(table), "rows", **options, **kwargs)
 
 
 def _table(field: pa.Field[Any], values: list[Any]) -> pa.Table:
@@ -1338,3 +1349,23 @@ def test_dataframe_source_preserves_declared_arrow_data_field() -> None:
     )
     source = DataFrameSource(table, source_id="declared")
     assert source.as_table().schema.field("x").equals(field, check_metadata=True)
+
+
+@pytest.mark.parametrize("source_type", [ListSource, SourceProxy])
+def test_non_reconstructible_source_refuses_saved_system_tags(
+    source_type: type[ListSource] | type[SourceProxy],
+) -> None:
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        source_type.from_config({"system_tag_columns": ["rev"]})
+
+
+def test_polling_source_refuses_saved_system_tags_before_loading_impl() -> None:
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        PollingSource.from_config(
+            {"system_tag_columns": ["rev"], "impl_module": "nonexistent_poll_impl"}
+        )
+
+
+def test_derived_source_refuses_saved_system_tags_before_loading_origin() -> None:
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        DerivedSource.from_config({"system_tag_columns": ["rev"], "origin": {}})

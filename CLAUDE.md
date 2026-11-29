@@ -1568,7 +1568,10 @@ data. The rules:
   changed, so `int8` stays `int8`. Sources refuse Arrow type `null` at any depth, including
   in reserved raw columns. Declare a supported nullable type for missing values.
   Orcapod constructs system tags (ITL-1751). Public source and stream inputs refuse
-  columns in the system-tag namespace. Tables built by operators, sources, row transport
+  columns in the system-tag namespace. Function pod outputs and operator rename targets
+  cannot use reserved system column names. Saved source configs that nominate system
+  tags are refused before loading a wrapped source or resolving its cache.
+  Tables built by operators, sources, row transport
   and storage reads enter through the private Arrow stream factory. It preserves system-tag
   field declarations and requires string values without nulls. Cached source rows also
   require non-nullable fields without metadata, pending ITL-1561.

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from orcapod import contexts
 from orcapod.config import OrcapodConfig
@@ -274,15 +274,21 @@ class RootSource(StreamBase):
             "source_version": self.SOURCE_VERSION,
         }
 
-    @staticmethod
-    def _require_no_saved_system_tags(config: dict[str, Any]) -> None:
-        """Refuse saved configurations that nominated custom system tags."""
+    @classmethod
+    def _require_no_saved_system_tags(cls, config: dict[str, Any]) -> None:
+        """Refuse saved system tags before reconstructing any wrapped source."""
+        from orcapod.pipeline.serialization import NESTED_SOURCE_CONFIG_KEYS
+
         if names := config.get("system_tag_columns"):
             raise ValueError(
                 f"Saved source config contains system_tag_columns {names!r}. "
                 "Orcapod creates system tags itself. Remove this setting and use "
                 "ordinary tag columns for those fields."
             )
+        for key in NESTED_SOURCE_CONFIG_KEYS:
+            nested = config.get(key)
+            if isinstance(nested, dict):
+                cls._require_no_saved_system_tags(cast("dict[str, Any]", nested))
 
     @classmethod
     def _from_saved_name(
