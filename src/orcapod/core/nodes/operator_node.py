@@ -50,7 +50,10 @@ from orcapod.core.operators.static_output_pod import (
     produced_stream,
     rows_on_read,
 )
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    stream_from_derived_table,
+)
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -478,7 +481,7 @@ class OperatorNodeBase(StreamBase):
         saved = self._saved_zero_row_table()
         if saved is None:
             return None
-        return ArrowTableStream(
+        return stream_from_derived_table(
             saved,
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),
@@ -1320,7 +1323,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
                 pa.array([self.data_context_key] * rows.num_rows, pa.large_string()),
             )
-        return ArrowTableStream(
+        return stream_from_derived_table(
             rows,
             tag_columns=self.keys()[0],
             data_tags=self.declared_data_tags(),
@@ -2221,7 +2224,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return current.as_table(columns=columns, all_info=all_info)
         # Every node, one with an operator or one rebuilt without it, from the one
         # builder of its zero-row table (``_make_empty_table``).
-        empty_stream = ArrowTableStream(
+        empty_stream = stream_from_derived_table(
             self._make_empty_table(),
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),
