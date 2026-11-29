@@ -25,13 +25,14 @@ from typing_extensions import override
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.errors import UnboundSourceError
 from orcapod.pipeline import StatusObserver
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.sources import CSVSource, DictSource
 from orcapod.types import SchemaLike
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN = "f5a954c425eaf0f2cbc0632cd021c0a266dca379"
+MAIN = "39be606aa4a3169751baaf87db478ace60b304b4"
 CALLS: list[int] = []
 
 
@@ -227,11 +228,14 @@ def public_listings(graph: Pipeline | PipelineJob) -> dict[str, Any]:
             values.append(sorted(other.label for other in related))
         return [*values, dag.in_degree(node)]
 
+    def identity(node: Any) -> str:
+        try:
+            return node.content_hash().to_string()
+        except UnboundSourceError:
+            return node.node_hash().to_string()
+
     return {
-        "nodes": {
-            label: node.content_hash().to_string()
-            for label, node in graph.nodes.items()
-        },
+        "nodes": {label: identity(node) for label, node in graph.nodes.items()},
         "source_pods": sorted(graph.source_pods),
         "function_pods": sorted(graph.function_pods),
         "operator_pods": sorted(graph.operator_pods),
@@ -321,7 +325,8 @@ def test_r65_duplicate_explicit_labels_and_public_lifecycle_match_main(
         assert addresses["starts"] == addresses["ends"]
         assert addresses["starts"]
         assert all(
-            digest.startswith("semantic_v1:") for digest in addresses["starts"].values()
+            digest.startswith(("content_hash_v1:", "semantic_v1:"))
+            for digest in addresses["starts"].values()
         )
     if baseline is not None:
         assert actual == probe(baseline, "public", str(tmp_path / "main.json"), mode)

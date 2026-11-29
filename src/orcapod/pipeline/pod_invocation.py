@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from orcapod.contexts import resolve_context
 from orcapod.core.base import ContentIdentifiableBase, PipelineElementBase
+from orcapod.core.output_bindings import require_current_outputs
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
     require_builtin_operator_identity,
@@ -98,9 +99,14 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         self, hasher: SemanticHasherProtocol | None = None
     ) -> ContentHash:
         """Return the structure hash of this invocation."""
+        require_current_outputs(*self._input_streams)
         return super().pipeline_hash(
             self._identity_hasher if hasher is None else hasher
         )
+
+    def content_hash(self, hasher: SemanticHasherProtocol | None = None) -> ContentHash:
+        """Return the invocation's structure and bound-source identity."""
+        return IdentityChainsMixin.content_hash(self, hasher)
 
     def identity_structure(self) -> Any:
         """Return ``(pod, pod.argument_symmetry(input_streams))``.
@@ -108,6 +114,7 @@ class PodInvocation(  # pyright: ignore[reportUnsafeMultipleInheritance]  # Both
         This matches the identity structure of the corresponding compiled
         node, ensuring hash equality between invocation and node.
         """
+        require_current_outputs(*self._input_streams)
         if isinstance(self, OperatorInvocation):
             require_builtin_operator_identity(self._pod)
         return (self._pod, self._pod.argument_symmetry(self._input_streams))

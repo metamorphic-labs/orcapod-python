@@ -10,7 +10,7 @@
     "semantic_v1:d6645922d3eabe76dad679f19ebd7eaf710833654d1dfcc7b626eae517a5df06": {
       "node_type": "source",
       "label": "a_1",
-      "content_hash": "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
+      "content_hash": "semantic_v1:d6645922d3eabe76dad679f19ebd7eaf710833654d1dfcc7b626eae517a5df06",
       "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
       "output_schema": {
         "tag": {
@@ -46,10 +46,10 @@
       },
       "reconstructable": true
     },
-    "semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe": {
+    "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d": {
       "node_type": "function",
       "label": "a",
-      "content_hash": "semantic_v1:108d94ddeadbeb5bb168f1cb3cf062f5c4826f007170b7b2f3cf835aab9757b6",
+      "content_hash": "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d",
       "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
       "output_schema": {
         "tag": {
@@ -111,7 +111,7 @@
   "edges": [
     [
       "semantic_v1:d6645922d3eabe76dad679f19ebd7eaf710833654d1dfcc7b626eae517a5df06",
-      "semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe"
+      "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d"
     ]
   ]
 }

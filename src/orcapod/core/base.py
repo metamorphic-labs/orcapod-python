@@ -226,8 +226,18 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         return cache[cache_key]
 
     def __hash__(self) -> int:
-        """Hash this object by content."""
-        return self.content_hash().to_int()
+        """
+        Hash implementation that uses the identity structure if provided,
+        otherwise falls back to the superclass's hash method.
+
+        Returns:
+            int: A hash value based on either content or identity
+        """
+        return self._object_hash().to_int()
+
+    def _object_hash(self) -> ContentHash:
+        """Return the hash used when this object is a dictionary or set key."""
+        return self.content_hash()
 
     def __eq__(self, other: object) -> bool:
         """Compare the objects' identity structures."""

@@ -6,7 +6,7 @@
     "status": "pending",
     "unbound_sources": [],
     "node_job_content_hashes": {
-      "p": "semantic_v1:139f308c244119cde86c3029269bca6956d468d726fba965e2603bc994f5a7d1"
+      "p": "content_hash_v1:b88e9021205e546d7fa3792878ee3c2e3310d6e5c7e27a821c8612857330bf65"
     }
   },
   "pipeline": {
@@ -18,10 +18,10 @@
       ]
     },
     "nodes": {
-      "semantic_v1:c1c257a4be54925e33926ae86c370733e6cbd65cba6709b8c00b555b9833d06b": {
+      "node_hash_v1:023e2b1f549d78b2ec0d8981a0b97c64ce40ca10c4dc01e2a41961d0b118f740": {
         "node_type": "source",
-        "label": "semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
-        "content_hash": "semantic_v1:c1c257a4be54925e33926ae86c370733e6cbd65cba6709b8c00b555b9833d06b",
+        "label": "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d",
+        "content_hash": "node_hash_v1:023e2b1f549d78b2ec0d8981a0b97c64ce40ca10c4dc01e2a41961d0b118f740",
         "pipeline_hash": "semantic_v1:43bcb03c8074d4a8a705659562a951d7770a37034bc7b0ba5a3a0483cfed42db",
         "output_schema": {
           "tag": {
@@ -37,13 +37,13 @@
         },
         "node_uri": [
           "source_node",
-          "semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe"
+          "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d"
         ],
         "data_context_key": "std:v1:default",
         "config": null,
         "source_config": {
           "source_type": "node",
-          "name": "semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
+          "name": "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d",
           "tag_schema": {
             "id": "int64"
           },
@@ -57,10 +57,10 @@
         },
         "reconstructable": true
       },
-      "semantic_v1:38539178b753c0b4b760cf97b625b8dd8a68b5937f5f363f234e722aadf9ecc3": {
+      "node_hash_v1:290f934cad97faa08f37bd3f52cf504e0b24802262e33cba9a5a302ac22c0d91": {
         "node_type": "function",
         "label": "p",
-        "content_hash": "semantic_v1:38539178b753c0b4b760cf97b625b8dd8a68b5937f5f363f234e722aadf9ecc3",
+        "content_hash": "node_hash_v1:290f934cad97faa08f37bd3f52cf504e0b24802262e33cba9a5a302ac22c0d91",
         "pipeline_hash": "semantic_v1:d7e01a4bb8c79bea25653e1ba804a693c1945257cf8bf39214901e883413f464",
         "output_schema": {
           "tag": {
@@ -121,22 +121,22 @@
     },
     "edges": [
       [
-        "semantic_v1:c1c257a4be54925e33926ae86c370733e6cbd65cba6709b8c00b555b9833d06b",
-        "semantic_v1:38539178b753c0b4b760cf97b625b8dd8a68b5937f5f363f234e722aadf9ecc3"
+        "node_hash_v1:023e2b1f549d78b2ec0d8981a0b97c64ce40ca10c4dc01e2a41961d0b118f740",
+        "node_hash_v1:290f934cad97faa08f37bd3f52cf504e0b24802262e33cba9a5a302ac22c0d91"
       ]
     ]
   },
   "bindings": {
     "sources": {
-      "semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe": {
+      "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d": {
         "source_type": "derived",
         "tags_as_data": null,
         "record_id_columns": null,
         "source_name": null,
         "source_name_given": false,
         "source_version": 1,
-        "full_source_id": "derived_v1:semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
-        "content_hash": "semantic_v1:1557e86a085d45ea07bfedaba55a8bcad95ae133d9420d5a4bb6ec55053868f3",
+        "full_source_id": "derived_v1:content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d",
+        "content_hash": "semantic_v1:dde9ea170765573a9f0a7d0c80f1ff15372266cca09e29147c66d8afda8e044b",
         "pipeline_hash": "semantic_v1:43bcb03c8074d4a8a705659562a951d7770a37034bc7b0ba5a3a0483cfed42db",
         "tag_schema": {
           "id": "int64"

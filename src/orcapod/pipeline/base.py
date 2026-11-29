@@ -10,11 +10,12 @@ from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
     assign_graph_key,
+    graph_hash,
     graph_key,
 )
 from orcapod.core.nodes.function_node import FunctionNodeBase
@@ -27,7 +28,7 @@ from orcapod.core.nodes.source_node import (
 from orcapod.core.sources.base import RootSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.errors import InconsistentSourceError
+from orcapod.errors import InconsistentSourceError, UnboundSourceError
 from orcapod.pipeline.dag import OrcaDAG, default_node_key, keyed_dag, node_key_in
 from orcapod.pipeline.pod_invocation import (
     FunctionInvocation,
@@ -53,7 +54,10 @@ if TYPE_CHECKING:
     from orcapod.pipeline.source_consistency import SourceUse
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
-    from orcapod.protocols.hashing_protocols import ContentIdentifiableProtocol
+    from orcapod.protocols.hashing_protocols import (
+        ContentIdentifiableProtocol,
+        IdentityChainProtocol,
+    )
     from orcapod.types.provenance import Highlight
 else:
     nx = LazyModule("networkx")
@@ -137,6 +141,12 @@ def _legacy_key(element: ContentIdentifiableProtocol) -> str | None:
     """Read a legacy content key where the element implements one."""
     try:
         return element.content_hash().to_string()
+    except UnboundSourceError:
+        return (
+            graph_hash(element).to_string()
+            if isinstance(element, IdentityChainsMixin)
+            else None
+        )
     except NotImplementedError:
         return None
 
@@ -209,7 +219,14 @@ def require_distinct_execution_roles(
     """Refuse aliases with the prospective bindings, using only concrete identities."""
     roles = ExecutionRoles()
     roles.prepare(
-        (name, _legacy_key(stream))
+        (
+            name,
+            _legacy_key(
+                stream.bound_source
+                if isinstance(stream, SourceJobNode) and stream.bound_source is not None
+                else stream
+            ),
+        )
         for name, stream in slots
         if _has_execution_binding(stream)
     )()
@@ -1215,14 +1232,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if len(nodes) > 1:
                 automatic = [node for node in nodes if not node.has_assigned_label]
                 candidates = automatic if len(nodes) - len(automatic) == 1 else nodes
-                if len(nodes) - len(automatic) <= 1 and all(
-                    not isinstance(node, SourceNodeBase) for node in nodes
-                ):
-                    candidates = sorted(candidates, key=graph_key)
-                else:
-                    candidates = sorted(
-                        candidates, key=lambda n: n.content_hash().to_string()
-                    )
+                candidates = sorted(
+                    candidates, key=lambda node: _legacy_key(node) or graph_key(node)
+                )
                 i = 1
                 for node in candidates:
                     key = f"{label}_{i}"
@@ -1364,7 +1376,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         for node_hash, node in self._persistent_node_map.items():
             if isinstance(node, source_node_cls):
-                source_streams[node.content_hash().to_string()] = node
+                source_streams[
+                    graph_hash(cast("IdentityChainProtocol", node)).to_string()
+                ] = node
             elif isinstance(node, fn_node_cls):
                 if node._function_pod is None:
                     raise RuntimeError(

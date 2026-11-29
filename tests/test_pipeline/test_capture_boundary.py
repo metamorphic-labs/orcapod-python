@@ -26,6 +26,7 @@ from orcapod.errors import (
     InconsistentSourceError,
     SourceSlotNameCollisionError,
     SourceSpecMismatchError,
+    UnboundSourceError,
 )
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.base import ExecutionRoles, InvocationGraph
@@ -1639,8 +1640,14 @@ def test_public_equality_equals_main(kind: str) -> None:
     same_content = kind in {"same_object", "equal_objects", "unbound"}
     assert (left == right) == same_content
     assert (hash(left) == hash(right)) == same_content
-    assert hash(left) == hash(left.content_hash().to_int())
-    assert hash(right) == hash(right.content_hash().to_int())
+    for node, binding in ((left, first), (right, second)):
+        if binding is None:
+            with pytest.raises(UnboundSourceError):
+                node.content_hash()
+            digest = node.node_hash()
+        else:
+            digest = node.content_hash()
+        assert hash(node) == hash(digest.to_int())
 
 
 def test_refusals_record_nothing() -> None:
@@ -1668,7 +1675,7 @@ def test_r39_automatic_step_shares_its_new_slot_name(
         double.pod(source)
     name = double.pod.label
     step, slot = (
-        (f"{name}_2", f"{name}_1") if kind is Pipeline else (f"{name}_1", f"{name}_2")
+        (f"{name}_1", f"{name}_2") if kind is Pipeline else (f"{name}_2", f"{name}_1")
     )
     assert isinstance(graph.nodes[slot], (SourceNode, SourceJobNode))
     assert graph.nodes[step].upstreams[0] is graph.nodes[slot]
@@ -2255,7 +2262,13 @@ def test_r79_pending_bind_storage_refusal_is_atomic(
             private["_compiled"],
             job.last_run,
             tuple(
-                (name, id(slot), slot.last_modified, slot.bound_source)
+                (
+                    name,
+                    id(slot),
+                    slot.last_modified,
+                    slot.bound_source,
+                    slot.binding_generation,
+                )
                 for name, slot in job.source_pods.items()
             ),
             deepcopy(vars(private["_execution_roles"])),

@@ -67,18 +67,18 @@ a node reads from:
 print(job.diagram())
 # Job 'workshop': 9 nodes
 #   sessions (source · CSVSource · bound)
-#   SelectDataColumns_3 (operator · current) <- sessions
+#   SelectDataColumns_1 (operator · current) <- sessions
 #   units (source · CSVSource · bound)
-#   SelectDataColumns_2 (operator · current) <- units
-#   Join (operator · current) <- SelectDataColumns_3, SelectDataColumns_2
+#   SelectDataColumns_3 (operator · current) <- units
+#   Join (operator · current) <- SelectDataColumns_1, SelectDataColumns_3
 #   rates (function pod · firing_rate · current) <- Join
 #   GroupBy (operator · current) <- rates
-#   SelectDataColumns_1 (operator · current) <- GroupBy
-#   session_means (function pod · mean_rate · current) <- SelectDataColumns_1
+#   SelectDataColumns_2 (operator · current) <- GroupBy
+#   session_means (function pod · mean_rate · current) <- SelectDataColumns_2
 ```
 
 To find the steps that produced a result, start at its node and follow `<-` until you reach
-the sources: `session_means` reads `SelectDataColumns_1`, which reads `GroupBy`, and so on back
+the sources: `session_means` reads `SelectDataColumns_2`, which reads `GroupBy`, and so on back
 to `units` and `sessions`. When a job has several steps of the same kind, it numbers them
 (`SelectDataColumns_1`, ...). The numbers tell the steps apart and do not follow the order you
 wrote them in.

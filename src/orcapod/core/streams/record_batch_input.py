@@ -360,6 +360,9 @@ class InputChannel:
             stream_from_batches,
         )
 
+        from orcapod.core.output_bindings import require_current_outputs
+
+        require_current_outputs(self._stream)
         self.reserve(claim)
         opened_on = self.opened_on
         if opened_on is not None and getattr(opened_on, ROW_BUILT_OUTPUT, False):

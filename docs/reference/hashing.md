@@ -1,8 +1,7 @@
 # Hashing Reference
 
 This document is a developer-facing reference for every hash computation site in the
-orcapod-python framework. For conceptual background on the two identity chains
-(`content_hash` and `pipeline_hash`), see [Identity & Hashing](../concepts/identity.md).
+orcapod-python framework. For conceptual background on pipeline, content, and node identity, see [Identity & Hashing](../concepts/identity.md).
 Every hash listed here that Orcapod stores or embeds in a name is pinned as a golden value;
 how released values are protected is described in [Golden Hashes](golden-hashes.md). A
 release freezes the golden values outside the [provisional files](golden-hashes.md#provisional-files).
@@ -147,7 +146,7 @@ stored = rule_store.get_all_records(pipeline_table)
 print(ContentHash.from_prefixed_digest(stored["__input_data_hash"][0].as_py()))
 # arrow_v1:000002fcbe7eec1821a57679d34084a583d8282798563aa706ecb9c0c24382580de4df
 print(ContentHash.from_prefixed_digest(stored["__node_content_hash"][0].as_py()))
-# semantic_v1:8012c762a770c5bc66c326389084dc4091cb7abbca18540e3728a5e43f1ab671
+# content_hash_v1:d688b2f1a0a210237819bf8acbbde5a7f784dff473250504bc7f2d3d1510b17a
 print([name for name in stored.column_names if name.startswith("_tag_source_id")])
 # ['_tag_source_id::a6cc3f4239c696722e50039db2c30e3fbd35b07dbfe9e07fe406ca71b5035af2']
 ```
@@ -190,7 +189,7 @@ read differently after it; a new version is a new source id, so a new source.
 | `DictSource` | `dict_v1` | `dict_v1:arrow_v1:<hex>` of the table |
 | `ListSource` | `list_v1` | `list_v1:arrow_v1:<hex>` of the table |
 | `DataFrameSource` | `data_frame_v1` | `data_frame_v1:arrow_v1:<hex>` of the table |
-| `DerivedSource` (a node's records; `node.as_source()`) | `derived_v1` | `derived_v1:semantic_v1:<hex>` of the node's content hash |
+| `DerivedSource` (a node's records; `node.as_source()`) | `derived_v1` | `derived_v1:content_hash_v1:<hex>` of the node's content hash |
 | `DerivedSource` with `tags_as_data` | `derived_v1` | none: `source_id` is required (developer, November 21, 2026, ITL-1313). Its former default, a hash of the derivation, was of questionable stability: `record_id_columns=None` and `()`, one key policy, gave two ids |
 | `CSVSource` | `csv_v1` | `csv_v1:<file path as passed>` |
 | `DeltaTableSource` | `delta_table_v1` | `delta_table_v1:<path or URI of the table folder as passed>` |
@@ -312,31 +311,30 @@ order, including when a group contains other groups. Each chain sorts its own va
 within a structural tie. Repeated inputs contribute at every position, and a shared
 upstream is hashed once per chain.
 
-`node_hash()` combines the pipeline hash and the name chain. The chain-based content
-hash combines the pipeline hash and the source chain. Reading either the source chain
-or the chain-based content hash raises `UnboundSourceError` while a contributing slot
-is unbound. The chain-based content hash is available internally as
-`_chain_content_hash()` until the switch to `content_hash()`. The graph records nodes, edges and labels under node hashes fixed at capture.
-Blueprint identity follows the declaration and job identity follows the computation
-over the bound data. Python equality and hashing keep their content-based behavior.
-Use `job.nodes[label]` or `job.<label>` to look up a node. DAG membership and adjacency
-follow the receiving graph's own node objects. Saved blueprints retain the legacy
-wire keys from capture. ITL-1590 tracks cases where the existing pipeline hash depends on source
-equality within a commutative input tie.
+`node_hash()` combines the pipeline hash and the name chain. `content_hash()`
+combines the pipeline hash and the source chain for streams, invocations and nodes.
+A root source's own content hash remains its address. Reading the source chain or
+the combined content hash raises `UnboundSourceError` while a contributing slot is
+unbound. Orcapod uses the combined hash for stored node rows. It uses node hashes
+for in-memory topology and keeps the capture-time keys for public NetworkX listings
+and saved blueprints. DAG membership and adjacency resolve the receiving graph's
+own node objects. Use `job.nodes[label]` or `job.<label>` to look up a node.
+ITL-1590 tracks cases where the existing pipeline hash depends on source equality
+within a commutative input tie.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
 input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
 inputs needs its input symmetry and reports an undefined identity for either chain
 or combined hash.
-Custom operators also report an undefined identity for all four new accessors in
-step 1. Legacy hashing can still call their argument symmetry method.
-The legacy pipeline and content hashes are available from the descriptor.
+A live custom operator supplies its argument symmetry for content identity. Auxiliary
+chain reads still refuse custom symmetry. A read-only node can use the pipeline and
+content hashes recorded in its descriptor and run metadata.
 
 A polling source, including one wrapped in a cache, can report its source chain,
 name chain, and node hash before it knows its schema. The node hash combines a
 pending polling-source structure term with the name chain without polling. Once a batch
 supplies the schema, the node hash combines the pipeline hash with the same name
-chain. The chain-based content hash requires the schema. Downstream identities that
+chain. Computing a downstream content hash requires the schema. Downstream identities that
 need the pipeline hash report that it is undefined until the schema is known.
 Polling source chain reads use the memoized legacy content hash when available,
 including when only the wrapped polling source has memoized it.
@@ -379,7 +377,7 @@ test session with `-p tests.test_hashing.hash_site_trace`.
 | Location | What is hashed | Algorithm / label | Used as | Call sites |
 |---|---|---|---|---|
 | structure hasher | a Python value as a tagged JSON tree | SHA-256 of canonical JSON, `semantic_v1` | every `content_hash()` / `pipeline_hash()`, type and function hash; the names built on schema hashes | `hashing/semantic_hashing/semantic_hasher.py:SemanticAwarePythonHasher._hash_to_content_hash` |
-| three-chain hashes | a typed entry with its list of upstream chains, or the pipeline hash paired with one chain | SHA-256 of canonical JSON, with the corresponding chain or combined-hash label | into a hash for chain construction and combining, or returned by an identity accessor | `core/identity_chains.py:_hash`, `core/identity_chains.py:_pool_group`, `core/identity_chains.py:IdentityChainsMixin._identity_hash`, `core/identity_chains.py:IdentityChainsMixin._identity_chain_hash`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.hash_chain`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.<genexpr>`, `core/identity_chains.py:IdentityChainsMixin._chain_content_hash`, `core/identity_chains.py:IdentityChainsMixin.node_hash`, `core/sources/polling_source.py:PollingSource._identity_node_pipeline_hash` |
+| three-chain hashes | a typed entry with its list of upstream chains, or the pipeline hash paired with one chain | SHA-256 of canonical JSON, with the corresponding chain or combined-hash label | into a hash for chain construction and combining, or returned by an identity accessor | `core/identity_chains.py:_hash`, `core/identity_chains.py:_pool_group`, `core/identity_chains.py:IdentityChainsMixin._identity_hash`, `core/identity_chains.py:IdentityChainsMixin._identity_chain_hash`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.hash_chain`, `core/identity_chains.py:IdentityChainsMixin._compute_identity_chains.<locals>.<genexpr>`, `core/identity_chains.py:IdentityChainsMixin.content_hash`, `core/identity_chains.py:IdentityChainsMixin.node_hash`, `core/sources/polling_source.py:PollingSource._identity_node_pipeline_hash` |
 | Arrow hasher | a table after the semantic visitor | starfix, `arrow_v1` (a table Orcapod built: float rule on); `hash_table_strict`: `arrow_strict_v1` (a pyarrow table given as a value: every bit counts); `hash_table_ordered`: `arrow_ordered_v1` (a library value's digest: every bit counts); `hash_schema`: `arrow_schema_v1` | row data hashes, entry ids, row keys, default source ids, table values; every schema in an identity | `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_strict`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_table_ordered`, `hashing/arrow_hashers.py:StarfixArrowHasher.hash_schema`, `hashing/arrow_hashers.py:StarfixArrowHasher._digest`, `hashing/starfix_digest.py:_digest_table`, `hashing/starfix_digest.py:digest_schema` |
 | file hasher | a file's bytes | SHA-256 of the bytes, label `sha256`. Hashers, cache writes, and data context loading reject other algorithms. Direct cache lookups for other labels miss (ITL-1155). Custom file hasher results are verified against SHA-256 of the file bytes. | `File` value hash | `hashing/hash_utils.py:hash_file`, `hashing/semantic_hashing/builtin_handlers.py:FileHandler.handle`, `hashing/file_hashers.py:verified_file_hash`, `hashing/file_hashers.py:canonical_file_hash`, `hashing/file_hashers.py:_validated_file_digest`, `hashing/hash_cachers.py:InMemoryHashCacher.put`, `hashing/hash_cachers.py:SqliteHashCacher.get`, `hashing/hash_cachers.py:SqliteHashCacher.put`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.get`, `hashing/postgres_hash_cacher.py:PostgresHashCacher.put` |
 | directory hasher | a directory tree | Merkle tree of SHA-256 entries, `directory_v1`; file leaves taken with their label. The handler verifies custom directory hashes against the library Merkle procedure. | `Directory` value hash | `hashing/directory_hashers.py:BasicDirectoryHasher.hash_directory`, `hashing/directory_hashers.py:_hash_dir`, `hashing/semantic_hashing/builtin_handlers.py:DirectoryHandler.handle`, `hashing/directory_hashers.py:verified_directory_hash`, `hashing/directory_hashers.py:canonical_directory_hash` |
@@ -615,13 +613,13 @@ id, and with it the record id.
 | Site | Item | Value |
 |------|------|-------|
 | 12 | `run_id` | *(non-deterministic — changes each run)* |
-| 13 | `snapshot_hash` | `ec336c684fa5c875` |
+| 13 | `snapshot_hash` | `d295425492d5ff37` |
 | 14 | `datagram_uuid` | *(time-ordered UUID v7 — changes each run)* |
 
-> `snapshot_hash = "ec336c684fa5c875"` is deterministic: the pipeline has one leaf node whose
+> `snapshot_hash = "d295425492d5ff37"` is deterministic: the pipeline has one leaf node whose
 > `content_hash().to_string()` is
-> `"semantic_v1:195343e1e04294d53c252fba6b24a048688a0bfaf8236df866a9e881d6ab2d8e"`.
-> `hashlib.sha256(leaf_hash.encode()).hexdigest()[:16]` = `"ec336c684fa5c875"`. The hash
+> `"content_hash_v1:926dc37cd13e4397a487da2bc940f8d88a9fe2c03ee88b090e13380074cce766"`.
+> `hashlib.sha256(leaf_hash.encode()).hexdigest()[:16]` = `"d295425492d5ff37"`. The hash
 > enters with its label.
 
 ---
@@ -635,7 +633,7 @@ SHA-256 digest.
 
 ### Algorithm — `SemanticAwarePythonHasher`
 
-1. Call `identity_structure()` (for content hash) or `pipeline_identity_structure()` (for pipeline hash) on the object.
+1. Use the object’s identity structure, its pipeline identity structure, or the pair of pipeline hash and source chain for a stream’s or node’s content hash.
 2. Recursively expand the structure: `ContentIdentifiable` objects are replaced by their hash via a **resolver callback** (see below); containers (list, dict, tuple, set) are serialised to nested JSON. A nested hash (of a type, a schema, a pod, a stream, a value with its own hasher) enters as `{"__type__": "hash", "label": "<label>", "digest": "<hex digest>"}`: with its label (see [The hash label rule](#the-hash-label-rule)).
 3. JSON-serialise the expanded structure and compute `hashlib.sha256(json_bytes).digest()` → `ContentHash`.
 

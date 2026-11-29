@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import warnings
@@ -426,9 +427,38 @@ def _operator_completion(calls: list[list[object]]) -> list[list[object]]:
     return completion
 
 
+def _normalize_content_identity(calls: list[list[object]]) -> None:
+    """Compare node attribution and URI format across the content hash switch."""
+    hashes_by_label: dict[str, str] = {}
+    pipeline_uri: str | None = None
+    for call in calls:
+        if call[2] in ("on_node_start", "on_node_end"):
+            args = call[3]
+            assert isinstance(args, list)
+            label, digest = args
+            assert isinstance(label, str) and isinstance(digest, str)
+            assert re.fullmatch(r"[a-z_0-9]+:[0-9a-f]{64}", digest)
+            assert hashes_by_label.setdefault(label, digest) == digest
+            args[1] = "<node content hash>"
+
+        fields = call[4] if len(call) > 4 else None
+        if isinstance(fields, dict):
+            for field in ("pipeline_uri", "_status_pipeline_uri"):
+                if field not in fields:
+                    continue
+                uri = fields[field]
+                assert isinstance(uri, str)
+                assert pipeline_uri is None or uri == pipeline_uri
+                pipeline_uri = uri
+                name, _, snapshot = uri.rpartition("@")
+                assert name and re.fullmatch(r"[0-9a-f]{16}", snapshot)
+                fields[field] = f"{name}@<snapshot hash>"
+    assert len(set(hashes_by_label.values())) == len(hashes_by_label)
+
+
 @pytest.mark.parametrize("path", PATHS)
 def test_run_behavior_matches_reviewed_main(tmp_path: Path, path: str) -> None:
-    """Compare the whole record after removing only the two loss-report additions."""
+    """Compare the run after accounting for loss reports and content hash values."""
     baseline = subprocess.run(
         ["git", "archive", "--format=zip", BASE, "src"],
         cwd=ROOT,
@@ -483,6 +513,8 @@ def test_run_behavior_matches_reviewed_main(tmp_path: Path, path: str) -> None:
         else:
             assert losses == {}
         actual["losses"] = {}
+        _normalize_content_identity(actual["calls"])
+        _normalize_content_identity(expected["calls"])
         if path != "sync":
             # The operator forwards rows before it completes. Its end hook can run
             # before or after downstream row hooks, even with one input row.

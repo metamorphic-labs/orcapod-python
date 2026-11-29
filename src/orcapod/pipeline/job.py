@@ -13,11 +13,10 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
-
 import orcapod
-from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.core.base import live_content_hashes
 from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
+from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -34,6 +33,7 @@ from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
+    UnboundSourceError,
 )
 from orcapod.pipeline.base import (
     AbstractPipelineBase,
@@ -2266,29 +2266,25 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # content).  Saving these ensures that PipelineJob.load() can reconstruct
         # stubs whose content_hash() matches the _node_content_hash column in the
         # DB — required for _filter_by_content_hash() in get_all_records().
-        node_job_content_hashes: dict[str, str] = {}
+        node_job_content_hashes: dict[str, str | None] = {}
         # Advisory only (ITL-1043): how many rows the database holds under each node's
         # run key, written only when certain (the last run finished and committed, or
         # a loaded node's own record). A loaded node compares it with its database and
         # warns on a difference; the database stays the source of truth.
         expected_rows: dict[str, int] = {}
         for node in (self._persistent_node_map or {}).values():
-            if isinstance(node, (FunctionJobNode, OperatorJobNode)):
-                count = node._expected_row_count_to_save(self._last_run_finished)
-                if count is not None:
-                    expected_rows[node.label] = count
-            if isinstance(node, FunctionJobNode):
-                node_job_content_hashes[node.label] = node.content_hash().to_string()
-            elif isinstance(node, OperatorJobNode):
-                # An operator node's stored rows carry its run's content hash too
-                # (ITL-1043); a loaded node has the one its file records.
-                node_job_content_hashes[node.label] = (
-                    node._run_content_hash().to_string()
-                )
-            elif isinstance(node, SideEffectJobNode):
-                # Its descriptor holds the blueprint's hash; a loaded side-effect node
-                # takes the job's from here, as a function node does (ITL-1094).
-                node_job_content_hashes[node.label] = node.content_hash().to_string()
+            if isinstance(node, (FunctionJobNode, OperatorJobNode, SideEffectJobNode)):
+                try:
+                    node_job_content_hashes[node.label] = (
+                        node.content_hash().to_string()
+                    )
+                except UnboundSourceError:
+                    node_job_content_hashes[node.label] = None
+                    continue
+                if isinstance(node, (FunctionJobNode, OperatorJobNode)):
+                    count = node._expected_row_count_to_save(self._last_run_finished)
+                    if count is not None:
+                        expected_rows[node.label] = count
 
         return {
             "run_id": self._run_id,
@@ -2655,7 +2651,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # content_hash() matches the _node_content_hash column in the DB.
         run_block = data.get("run", {})
         job._saved_run = run_block
-        node_job_content_hashes: dict[str, str] = run_block.get(
+        node_job_content_hashes: dict[str, str | None] = run_block.get(
             "node_job_content_hashes", {}
         )
         # Every function, operator and side-effect node records its run's content hash
@@ -2663,13 +2659,30 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # file cannot give it. A file without one is malformed and refused, never
         # loaded with a guessed hash (developer, 2026-11-21: no backward compatibility
         # for saved files).
-        # An entry that is not a hash text (null, a number) is no record either
-        # (CodeRabbit on PR 454).
+        # A branch recorded as unbound has an explicit null in place of a hash.
+        from networkx import descendants
+
+        unbound_slots = set(run_block.get("unbound_sources", ()))
+        unbound_nodes = {
+            pipeline._persistent_node_map[downstream].label
+            for key, slot in pipeline._persistent_node_map.items()
+            if isinstance(slot, SourceNodeBase) and slot.name in unbound_slots
+            for downstream in descendants(pipeline._hash_graph, key)
+        }
         unrecorded = sorted(
             bp_node.label
             for bp_node in pipeline._persistent_node_map.values()
             if isinstance(bp_node, (_FunctionNode, _OperatorNode, SideEffectNode))
-            and not isinstance(node_job_content_hashes.get(bp_node.label), str)
+            and (
+                bp_node.label not in node_job_content_hashes
+                or (
+                    not isinstance(node_job_content_hashes[bp_node.label], str)
+                    and (
+                        bp_node.label not in unbound_nodes
+                        or node_job_content_hashes[bp_node.label] is not None
+                    )
+                )
+            )
         )
         if unrecorded:
             raise ValueError(

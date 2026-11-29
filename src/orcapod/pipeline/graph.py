@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 import orcapod
 from orcapod.config import config_for_save, validate_descriptor_config
 from orcapod.contexts import resolve_saved_context
-from orcapod.core.identity_chains import assign_graph_key, graph_key
+from orcapod.core.identity_chains import assign_graph_key, graph_hash, graph_key
 from orcapod.core.nodes import (
     FunctionNode,
     GraphNode,
@@ -167,7 +167,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             return self._saved_keys[key]
         if key in self._captured_wire_keys:
             return self._captured_wire_keys[key]
-        return element.content_hash().to_string()
+        return graph_hash(element).to_string()
 
     def save(self, path: str | Path) -> None:
         """Serialize the pure pipeline blueprint to a JSON file.
@@ -348,7 +348,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             descriptor: dict[str, Any] = {
                 "node_type": node.node_type,
                 "label": node.label,
-                "content_hash": node.content_hash().to_string(),
+                "content_hash": file_keys[node_key],
                 "pipeline_hash": node.pipeline_hash().to_string(),
                 # A node's own Arrow types are the saved authority (ITL-640): the
                 # types its rows have, from its typed zero-row table, never types
@@ -627,7 +627,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     # class this process has not registered yet (ITL-1138).
                     node._keep_saved(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
                         pipeline_hash=descriptor.get("pipeline_hash"),
-                        content_hash=descriptor.get("content_hash"),
                         saved_types={"tag": saved_tag, "data": saved_data},
                         nullable=saved_nullable,
                     )

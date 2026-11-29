@@ -1,17 +1,22 @@
 # Identity & Hashing
 
 Every pipeline element in Orcapod -- [sources](sources.md), [streams](streams.md),
-[operators](operators.md), and [function pods](function-pods.md) -- carries two parallel
-identity hashes. These hashes enable Orcapod to deduplicate computations, scope database
+[operators](operators.md), and [function pods](function-pods.md) -- has identities for its structure, source bindings and slot names. These hashes enable Orcapod to deduplicate computations, scope database
 storage, and detect when a pipeline's structure or data has changed.
 
-## Two identity chains
+## Three identity chains
 
-### `content_hash()` -- recursive source-inclusive identity
+### `content_hash()` — source-inclusive identity
 
 The content hash captures schema, topology, and the **identity of the sources** feeding the
-pipeline. It is computed recursively: each element's content hash depends on its own identity
-plus the content hashes of all its upstream elements, all the way back to the sources.
+pipeline. A stream, invocation, or node combines its pipeline hash with its source chain.
+The source chain follows the input tree and includes each bound source’s address. An unbound
+slot leaves the content hash undefined.
+
+When a job captures a prebuilt stream without a root source name as an implicit input
+slot, the slot name is `<label>:<content hash hex>`, so a rebind of the upgraded job
+needs the new name after the content-hash switch (ITL-1700 tracks content-independent
+slot names).
 
 Most sources use their schema, `source_id` and key columns in their identity (the
 `record_id_columns` that name its rows, or none when rows are named by position). What the
@@ -64,6 +69,11 @@ column is `int32` and one whose `x` is `int64` both read as `int` in `output_sch
 they are two schemas, with two pipeline hashes and two tables.
 This is a powerful feature: it means that running the same function on new data automatically
 benefits from results already cached for previous data with the same schema.
+
+### `node_hash()` — structure and slot names
+
+This hash combines the pipeline hash and name chain. It is available for an unbound
+slot and stays the same when a source is replaced.
 
 ## How it works in practice
 

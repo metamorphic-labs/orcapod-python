@@ -246,6 +246,7 @@ def renamed_labels() -> Iterator[dict[str, str]]:
     ``label_feeds.rename_labels`` sets the non-public definitions (there is no public way
     to rename a label); the fixture restores them afterwards.
     """
+    from orcapod.core import identity_chains
     from orcapod.hashing import arrow_hashers
 
     context = get_default_context()
@@ -273,6 +274,8 @@ def renamed_labels() -> Iterator[dict[str, str]]:
         (arrow_hashers, "ARROW_ORDERED_HASH_LABEL"),
         (arrow_hashers, "ARROW_STRICT_HASH_LABEL"),
         (arrow_hashers, "ARROW_SCHEMA_HASH_LABEL"),
+        (identity_chains, "SOURCE_CHAIN_HASH_LABEL"),
+        (identity_chains, "CONTENT_HASH_LABEL"),
     ):
         if hasattr(module, name):
             saved.append((module, name, getattr(module, name)))
@@ -623,7 +626,9 @@ class TestNamesHoldBareDigests:
         job, _ = _run_job()
         node = job.nodes["double"]
         labelled = node.content_hash().to_string()
-        assert labelled.startswith("semantic_v1:")
+        from orcapod.core.identity_chains import CONTENT_HASH_LABEL
+
+        assert labelled.startswith(f"{CONTENT_HASH_LABEL}:")
 
         # as_source() gives the DerivedSource default; the node path is not part
         # of the id (ITL-957).
@@ -718,7 +723,7 @@ class TestStoredHashValuesCarryTheirLabel:
 
     def test_function_tables_keep_labelled_hash_columns(self) -> None:
         """The hash columns of a function pipeline table stay labelled."""
-        _, store = _run_job()
+        job, store = _run_job()
         path = next(
             p
             for p in store.list_sources()
@@ -734,7 +739,9 @@ class TestStoredHashValuesCarryTheirLabel:
         )
         assert input_hashes and node_hashes
         assert all(value.startswith(b"arrow_v1:") for value in input_hashes)
-        assert all(value.startswith(b"semantic_v1:") for value in node_hashes)
+        assert set(node_hashes) == {
+            job.nodes["double"].content_hash().to_prefixed_digest()
+        }
 
 
 # ---------------------------------------------------------------------------

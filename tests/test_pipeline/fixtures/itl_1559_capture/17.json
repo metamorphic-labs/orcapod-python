@@ -6,7 +6,7 @@
     "status": "pending",
     "unbound_sources": [],
     "node_job_content_hashes": {
-      "d": "semantic_v1:4d4fe90778b3db6f2a36cb58479ea1b2908e7777d0451d3c30dd7699ccf67a46"
+      "d": "content_hash_v1:f3bbe273d9603d29ae4954a5e814b40488f5cef370e8c54606b1207313206f25"
     }
   },
   "pipeline": {
@@ -18,10 +18,10 @@
       ]
     },
     "nodes": {
-      "semantic_v1:f573e346af2d0b050c94dd48223b9b144f9b716fbce65a77a0bc17941de89819": {
+      "node_hash_v1:feba1f4c1d16539779a13646344587c4f21be6c68a4de49f5f07310e224dbc32": {
         "node_type": "source",
-        "label": "ArrowTableStream:3656678a5992c96939b7c2bfe857710f096437492e7467d6b729b06ab55c94a5",
-        "content_hash": "semantic_v1:f573e346af2d0b050c94dd48223b9b144f9b716fbce65a77a0bc17941de89819",
+        "label": "ArrowTableStream:aab359adba4433b4364aede005addcbd6955e7dfc267e7dd9a43bdb935d9833b",
+        "content_hash": "node_hash_v1:feba1f4c1d16539779a13646344587c4f21be6c68a4de49f5f07310e224dbc32",
         "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
         "output_schema": {
           "tag": {
@@ -37,13 +37,13 @@
         },
         "node_uri": [
           "source_node",
-          "ArrowTableStream:3656678a5992c96939b7c2bfe857710f096437492e7467d6b729b06ab55c94a5"
+          "ArrowTableStream:aab359adba4433b4364aede005addcbd6955e7dfc267e7dd9a43bdb935d9833b"
         ],
         "data_context_key": "std:v1:default",
         "config": null,
         "source_config": {
           "source_type": "node",
-          "name": "ArrowTableStream:3656678a5992c96939b7c2bfe857710f096437492e7467d6b729b06ab55c94a5",
+          "name": "ArrowTableStream:aab359adba4433b4364aede005addcbd6955e7dfc267e7dd9a43bdb935d9833b",
           "tag_schema": {
             "id": "int64"
           },
@@ -57,10 +57,10 @@
         },
         "reconstructable": true
       },
-      "semantic_v1:8b8668f0205b8e80aae30bcc70a471ceed579c277b0a5ea9af56ceefcd981daf": {
+      "node_hash_v1:ee6238b9842149a0a7dc93a478833025fc6ede25b8648df1ed8d1bfb7d24e47e": {
         "node_type": "function",
         "label": "d",
-        "content_hash": "semantic_v1:8b8668f0205b8e80aae30bcc70a471ceed579c277b0a5ea9af56ceefcd981daf",
+        "content_hash": "node_hash_v1:ee6238b9842149a0a7dc93a478833025fc6ede25b8648df1ed8d1bfb7d24e47e",
         "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
         "output_schema": {
           "tag": {
@@ -121,14 +121,14 @@
     },
     "edges": [
       [
-        "semantic_v1:f573e346af2d0b050c94dd48223b9b144f9b716fbce65a77a0bc17941de89819",
-        "semantic_v1:8b8668f0205b8e80aae30bcc70a471ceed579c277b0a5ea9af56ceefcd981daf"
+        "node_hash_v1:feba1f4c1d16539779a13646344587c4f21be6c68a4de49f5f07310e224dbc32",
+        "node_hash_v1:ee6238b9842149a0a7dc93a478833025fc6ede25b8648df1ed8d1bfb7d24e47e"
       ]
     ]
   },
   "bindings": {
     "sources": {
-      "ArrowTableStream:3656678a5992c96939b7c2bfe857710f096437492e7467d6b729b06ab55c94a5": {
+      "ArrowTableStream:aab359adba4433b4364aede005addcbd6955e7dfc267e7dd9a43bdb935d9833b": {
         "source_type": "unknown"
       }
     },

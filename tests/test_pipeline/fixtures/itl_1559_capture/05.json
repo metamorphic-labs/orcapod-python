@@ -6,8 +6,8 @@
     "status": "pending",
     "unbound_sources": [],
     "node_job_content_hashes": {
-      "d": "semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe",
-      "t": "semantic_v1:fa8ee1f384959734dbd28a9881796ff141e5cfcb5f38859be5008746a169395f"
+      "d": "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d",
+      "t": "content_hash_v1:f014602f68253d9531c81a896d34ba8d5293d7f62ab4f603e075c7ee2bb27331"
     }
   },
   "pipeline": {
@@ -19,10 +19,10 @@
       ]
     },
     "nodes": {
-      "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042": {
+      "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16": {
         "node_type": "source",
         "label": "a",
-        "content_hash": "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
+        "content_hash": "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16",
         "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
         "output_schema": {
           "tag": {
@@ -58,10 +58,10 @@
         },
         "reconstructable": true
       },
-      "semantic_v1:108d94ddeadbeb5bb168f1cb3cf062f5c4826f007170b7b2f3cf835aab9757b6": {
+      "node_hash_v1:4c2443bb40b15db0579e4b5adde4f8e790da8ca93eac62ae8a59c4cd3000ce31": {
         "node_type": "function",
         "label": "d",
-        "content_hash": "semantic_v1:108d94ddeadbeb5bb168f1cb3cf062f5c4826f007170b7b2f3cf835aab9757b6",
+        "content_hash": "node_hash_v1:4c2443bb40b15db0579e4b5adde4f8e790da8ca93eac62ae8a59c4cd3000ce31",
         "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
         "output_schema": {
           "tag": {
@@ -119,10 +119,10 @@
         "table_scope": "pipeline_hash",
         "fall_through_tags": []
       },
-      "semantic_v1:14f7c7a24076331909a0e21ad53f7663d0d32affd088e5ccc4002772836c72c4": {
+      "node_hash_v1:aff06e6423fc60a5c22e60f2f0d2e1ba0fa56a049b4f327935253865fa3400ce": {
         "node_type": "function",
         "label": "t",
-        "content_hash": "semantic_v1:14f7c7a24076331909a0e21ad53f7663d0d32affd088e5ccc4002772836c72c4",
+        "content_hash": "node_hash_v1:aff06e6423fc60a5c22e60f2f0d2e1ba0fa56a049b4f327935253865fa3400ce",
         "pipeline_hash": "semantic_v1:bb10ba62f2d80dbe9d36382f27882d0ceff948c4be9d76ed41a4ba084740f2e5",
         "output_schema": {
           "tag": {
@@ -183,12 +183,12 @@
     },
     "edges": [
       [
-        "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
-        "semantic_v1:108d94ddeadbeb5bb168f1cb3cf062f5c4826f007170b7b2f3cf835aab9757b6"
+        "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16",
+        "node_hash_v1:4c2443bb40b15db0579e4b5adde4f8e790da8ca93eac62ae8a59c4cd3000ce31"
       ],
       [
-        "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
-        "semantic_v1:14f7c7a24076331909a0e21ad53f7663d0d32affd088e5ccc4002772836c72c4"
+        "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16",
+        "node_hash_v1:aff06e6423fc60a5c22e60f2f0d2e1ba0fa56a049b4f327935253865fa3400ce"
       ]
     ]
   },

@@ -6,8 +6,8 @@
     "status": "pending",
     "unbound_sources": [],
     "node_job_content_hashes": {
-      "d1": "semantic_v1:b7846bef1a5f57f096bea3cc272154d33a7cce8f4af641ea3c091e3e3bc1a654",
-      "d2": "semantic_v1:f3fef0d9db618f8c2ba6b9fce57a914511c53f9cee37ad125f4067e1446924ef"
+      "d1": "content_hash_v1:40ab2683cfbd9218e865178201dcb858a37fe327c09fd85ea8851c10a1bb4933",
+      "d2": "content_hash_v1:3f3bae9549aca5427ef55fcac324d241a104c587e6b10e2b7253f6102e0deb27"
     }
   },
   "pipeline": {
@@ -19,10 +19,10 @@
       ]
     },
     "nodes": {
-      "semantic_v1:72662fbd991c89188ab855e5d991ac263d1d49fdf148261f4bfd75bc9555dd4a": {
+      "node_hash_v1:e070f24ad4798121dc0abff686d6ee51abc8e1c1bc4b62368aa450d9b5135cc9": {
         "node_type": "source",
-        "label": "ArrowTableStream:5c764da3752aecedafd7810ffd3bf83941bf7396c5cab8d3e66a05f8e4a1e0c8",
-        "content_hash": "semantic_v1:72662fbd991c89188ab855e5d991ac263d1d49fdf148261f4bfd75bc9555dd4a",
+        "label": "ArrowTableStream:ceaeb081da1e09dc546b2ae166441b96f24bb49455027ab9f0ca8347901bbd3d",
+        "content_hash": "node_hash_v1:e070f24ad4798121dc0abff686d6ee51abc8e1c1bc4b62368aa450d9b5135cc9",
         "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
         "output_schema": {
           "tag": {
@@ -38,13 +38,13 @@
         },
         "node_uri": [
           "source_node",
-          "ArrowTableStream:5c764da3752aecedafd7810ffd3bf83941bf7396c5cab8d3e66a05f8e4a1e0c8"
+          "ArrowTableStream:ceaeb081da1e09dc546b2ae166441b96f24bb49455027ab9f0ca8347901bbd3d"
         ],
         "data_context_key": "std:v1:default",
         "config": null,
         "source_config": {
           "source_type": "node",
-          "name": "ArrowTableStream:5c764da3752aecedafd7810ffd3bf83941bf7396c5cab8d3e66a05f8e4a1e0c8",
+          "name": "ArrowTableStream:ceaeb081da1e09dc546b2ae166441b96f24bb49455027ab9f0ca8347901bbd3d",
           "tag_schema": {
             "id": "int64"
           },
@@ -58,10 +58,10 @@
         },
         "reconstructable": true
       },
-      "semantic_v1:9bb1a1be8734be3981c822ffa3edf5a4b765b3db790c84fb68025dc1706a0e98": {
+      "node_hash_v1:bdb164b023a995a548f81f3f53fd1714c498cc3ffdc692dde8387a6b11a19425": {
         "node_type": "source",
-        "label": "ArrowTableStream:740703a7ea76f1fdcc72d899bf8148b93087f2f887f6479c28c1e5d9bd0d946c",
-        "content_hash": "semantic_v1:9bb1a1be8734be3981c822ffa3edf5a4b765b3db790c84fb68025dc1706a0e98",
+        "label": "ArrowTableStream:d431671c584652b34169b42d0b5a46e277a6c89d84539205c2603c838c6afa87",
+        "content_hash": "node_hash_v1:bdb164b023a995a548f81f3f53fd1714c498cc3ffdc692dde8387a6b11a19425",
         "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
         "output_schema": {
           "tag": {
@@ -77,13 +77,13 @@
         },
         "node_uri": [
           "source_node",
-          "ArrowTableStream:740703a7ea76f1fdcc72d899bf8148b93087f2f887f6479c28c1e5d9bd0d946c"
+          "ArrowTableStream:d431671c584652b34169b42d0b5a46e277a6c89d84539205c2603c838c6afa87"
         ],
         "data_context_key": "std:v1:default",
         "config": null,
         "source_config": {
           "source_type": "node",
-          "name": "ArrowTableStream:740703a7ea76f1fdcc72d899bf8148b93087f2f887f6479c28c1e5d9bd0d946c",
+          "name": "ArrowTableStream:d431671c584652b34169b42d0b5a46e277a6c89d84539205c2603c838c6afa87",
           "tag_schema": {
             "id": "int64"
           },
@@ -97,10 +97,10 @@
         },
         "reconstructable": true
       },
-      "semantic_v1:ec2b293d01c980a2276fb3f4cd485bbdcda2c649a8fe59354e0ce2d5b1392a93": {
+      "node_hash_v1:81c7d53b759756a687b79806022d7501b758dd36cf0092abb6767ed8c20042d8": {
         "node_type": "function",
         "label": "d1",
-        "content_hash": "semantic_v1:ec2b293d01c980a2276fb3f4cd485bbdcda2c649a8fe59354e0ce2d5b1392a93",
+        "content_hash": "node_hash_v1:81c7d53b759756a687b79806022d7501b758dd36cf0092abb6767ed8c20042d8",
         "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
         "output_schema": {
           "tag": {
@@ -158,10 +158,10 @@
         "table_scope": "pipeline_hash",
         "fall_through_tags": []
       },
-      "semantic_v1:fe232d18e97650b67e0e61babb2105a62c2161503329f4d6e0a0a0710147789a": {
+      "node_hash_v1:c30e194b3550b18ad569537e52e4c1f5bf133bf7390a3500c673152a9b6f64b9": {
         "node_type": "function",
         "label": "d2",
-        "content_hash": "semantic_v1:fe232d18e97650b67e0e61babb2105a62c2161503329f4d6e0a0a0710147789a",
+        "content_hash": "node_hash_v1:c30e194b3550b18ad569537e52e4c1f5bf133bf7390a3500c673152a9b6f64b9",
         "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
         "output_schema": {
           "tag": {
@@ -222,21 +222,21 @@
     },
     "edges": [
       [
-        "semantic_v1:72662fbd991c89188ab855e5d991ac263d1d49fdf148261f4bfd75bc9555dd4a",
-        "semantic_v1:fe232d18e97650b67e0e61babb2105a62c2161503329f4d6e0a0a0710147789a"
+        "node_hash_v1:bdb164b023a995a548f81f3f53fd1714c498cc3ffdc692dde8387a6b11a19425",
+        "node_hash_v1:c30e194b3550b18ad569537e52e4c1f5bf133bf7390a3500c673152a9b6f64b9"
       ],
       [
-        "semantic_v1:9bb1a1be8734be3981c822ffa3edf5a4b765b3db790c84fb68025dc1706a0e98",
-        "semantic_v1:ec2b293d01c980a2276fb3f4cd485bbdcda2c649a8fe59354e0ce2d5b1392a93"
+        "node_hash_v1:e070f24ad4798121dc0abff686d6ee51abc8e1c1bc4b62368aa450d9b5135cc9",
+        "node_hash_v1:81c7d53b759756a687b79806022d7501b758dd36cf0092abb6767ed8c20042d8"
       ]
     ]
   },
   "bindings": {
     "sources": {
-      "ArrowTableStream:5c764da3752aecedafd7810ffd3bf83941bf7396c5cab8d3e66a05f8e4a1e0c8": {
+      "ArrowTableStream:ceaeb081da1e09dc546b2ae166441b96f24bb49455027ab9f0ca8347901bbd3d": {
         "source_type": "unknown"
       },
-      "ArrowTableStream:740703a7ea76f1fdcc72d899bf8148b93087f2f887f6479c28c1e5d9bd0d946c": {
+      "ArrowTableStream:d431671c584652b34169b42d0b5a46e277a6c89d84539205c2603c838c6afa87": {
         "source_type": "unknown"
       }
     },

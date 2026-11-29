@@ -6,7 +6,7 @@
     "status": "pending",
     "unbound_sources": [],
     "node_job_content_hashes": {
-      "d1": "semantic_v1:4d4723267340d0573199e383adde04e189ab4f0e9d72bf008335d9a127d701fe"
+      "d1": "content_hash_v1:9c688e7b2050ad0a8e14ea19c828666be9c15f6669ae86e5ef5df13e7408276d"
     }
   },
   "pipeline": {
@@ -18,10 +18,10 @@
       ]
     },
     "nodes": {
-      "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042": {
+      "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16": {
         "node_type": "source",
         "label": "a",
-        "content_hash": "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
+        "content_hash": "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16",
         "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
         "output_schema": {
           "tag": {
@@ -57,10 +57,10 @@
         },
         "reconstructable": true
       },
-      "semantic_v1:108d94ddeadbeb5bb168f1cb3cf062f5c4826f007170b7b2f3cf835aab9757b6": {
+      "node_hash_v1:4c2443bb40b15db0579e4b5adde4f8e790da8ca93eac62ae8a59c4cd3000ce31": {
         "node_type": "function",
         "label": "d1",
-        "content_hash": "semantic_v1:108d94ddeadbeb5bb168f1cb3cf062f5c4826f007170b7b2f3cf835aab9757b6",
+        "content_hash": "node_hash_v1:4c2443bb40b15db0579e4b5adde4f8e790da8ca93eac62ae8a59c4cd3000ce31",
         "pipeline_hash": "semantic_v1:3f38efb79eae73777a4311d6e45034306ca4f746993e94463842e387535c5a89",
         "output_schema": {
           "tag": {
@@ -121,8 +121,8 @@
     },
     "edges": [
       [
-        "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
-        "semantic_v1:108d94ddeadbeb5bb168f1cb3cf062f5c4826f007170b7b2f3cf835aab9757b6"
+        "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16",
+        "node_hash_v1:4c2443bb40b15db0579e4b5adde4f8e790da8ca93eac62ae8a59c4cd3000ce31"
       ]
     ]
   },

@@ -6,7 +6,7 @@
     "status": "pending",
     "unbound_sources": [],
     "node_job_content_hashes": {
-      "joined": "semantic_v1:c30a802131ca7a4ad7576fb282ec84e9e2ceb0c910afaeae54d40d122732b6f3"
+      "joined": "content_hash_v1:ba4a21beffd0c8dabebe0539e860b7a69384c6dff040fc047ee5f313e6b26d2d"
     }
   },
   "pipeline": {
@@ -18,10 +18,10 @@
       ]
     },
     "nodes": {
-      "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042": {
+      "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16": {
         "node_type": "source",
         "label": "a",
-        "content_hash": "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
+        "content_hash": "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16",
         "pipeline_hash": "semantic_v1:bd8fa9c8d8b1336fff848b879c81bbb559fad9d675b0dcc620d2cefa17e1da15",
         "output_schema": {
           "tag": {
@@ -57,10 +57,10 @@
         },
         "reconstructable": true
       },
-      "semantic_v1:1fedcec9bb98b299924cfff9f6fdf7402209b3409d6a567274bc654140aa7cc6": {
+      "node_hash_v1:23967682b53d285b51783e77b5470979c8995883b60b8ff99371c3b0fec5ec8e": {
         "node_type": "operator",
         "label": "joined",
-        "content_hash": "semantic_v1:1fedcec9bb98b299924cfff9f6fdf7402209b3409d6a567274bc654140aa7cc6",
+        "content_hash": "node_hash_v1:23967682b53d285b51783e77b5470979c8995883b60b8ff99371c3b0fec5ec8e",
         "pipeline_hash": "semantic_v1:71aebb377ecd458be3c23a73ea8a1f2592a99dfb9683779336532d3ea6f64f61",
         "output_schema": {
           "tag": {
@@ -81,8 +81,8 @@
         "data_context_key": "std:v1:default",
         "config": null,
         "inputs": [
-          "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
-          "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042"
+          "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16",
+          "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16"
         ],
         "operator_config": {
           "class_name": "MergeJoin",
@@ -94,8 +94,8 @@
     },
     "edges": [
       [
-        "semantic_v1:181402a79b84b535e4a391575bd329cb4f85e257142b91c6fd82327375afa042",
-        "semantic_v1:1fedcec9bb98b299924cfff9f6fdf7402209b3409d6a567274bc654140aa7cc6"
+        "node_hash_v1:f6670297e16eb187ef9ec9e5b94d4c68b6c4d4fad99f8cc58030398384811f16",
+        "node_hash_v1:23967682b53d285b51783e77b5470979c8995883b60b8ff99371c3b0fec5ec8e"
       ]
     ]
   },

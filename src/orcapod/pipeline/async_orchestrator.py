@@ -24,6 +24,9 @@ from orcapod.errors import (
     TypeIdentityError,
 )
 from orcapod.pipeline.dag import NodeMap, default_node_key, node_key_in, nodes_of
+
+from orcapod.core.output_bindings import capture_output_bindings
+from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.pipeline.result import OrchestratorResult, StreamsOnRead
 from orcapod.protocols.node_protocols import (
     is_function_node,
@@ -267,9 +270,18 @@ class AsyncPipelineOrchestrator:
             collectors: NodeMap[Any, list[tuple[TagProtocol, DataProtocol]]] = NodeMap(
                 graph
             )
+            bindings_at_collection = {}
             if materialize_results:
                 for node in topo_order:
                     collectors[node] = []
+                    bindings_at_collection[id(node)] = capture_output_bindings(node)
+
+            def collected_output(
+                rows: list[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
+            ) -> StreamProtocol:
+                return rows_on_read(
+                    rows, node, bindings=bindings_at_collection[id(node)]
+                )
 
             # Launch all nodes concurrently
             async with asyncio.TaskGroup() as tg:
@@ -401,7 +413,7 @@ class AsyncPipelineOrchestrator:
 
             return OrchestratorResult(
                 node_outputs=(
-                    StreamsOnRead(collectors, rows_on_read, graph=graph)
+                    StreamsOnRead(collectors, collected_output, graph=graph)
                     if materialize_results
                     else {}
                 )
