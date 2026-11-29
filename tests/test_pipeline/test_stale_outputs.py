@@ -583,6 +583,54 @@ async def test_buffered_async_iterator_checks_binding_at_exhaustion(kind: str) -
         _ = await anext(rows)
 
 
+@pytest.mark.parametrize("run_async", [False, True], ids=["sync", "async"])
+def test_derived_source_tracks_slot_added_by_upstream_replacement(
+    run_async: bool,
+) -> None:
+    _, job, a, b, _, _ = _job(as_function=True)
+    origin = job.nodes["step"]
+    slot = job.nodes["input"]
+    assert isinstance(origin, FunctionJobNode)
+    assert isinstance(slot, SourceJobNode)
+    origin.upstreams = (a,)
+    _run(job, run_async)
+    derived = origin.as_source()
+    assert derived.as_table()["value"].to_pylist() == [12]
+
+    origin.upstreams = (slot,)
+    job.bind(sources={"input": b})
+    _run(job, run_async)
+    assert derived.check_for_new_data()
+    assert derived.as_table()["value"].to_pylist() == [112]
+    rows = derived.iter_data()
+
+    job.bind(sources={"input": a})
+    with pytest.raises(StaleOutputError, match="slot 'input'"):
+        _ = next(rows)
+
+
+def test_derived_head_reads_stored_results_after_rebound_origin_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, job, _, b, _, _ = _job(as_function=True)
+    origin = job.nodes["step"]
+    assert isinstance(origin, FunctionJobNode)
+    _run(job, run_async=False)
+    derived = origin.as_source()
+    assert derived.as_table()["value"].to_pylist() == [12]
+
+    job.bind(sources={"input": b})
+    assert derived.as_table().num_rows == 0
+    assert derived.head().table.num_rows == 0
+    _run(job, run_async=False)
+
+    def unexpected_read() -> None:
+        pytest.fail("head() must use the stored-result preview")
+
+    monkeypatch.setattr(derived, "_get_stream", unexpected_read)
+    assert derived.head().table["value"].to_pylist() == [112]
+
+
 @pytest.mark.asyncio
 async def test_operator_async_preflight_rejection_clears_held_rows() -> None:
     _, job, _, _, _, _ = _job(as_function=False)

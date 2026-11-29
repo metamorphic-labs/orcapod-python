@@ -99,6 +99,11 @@ _MEMO_KEY = "_output_binding_lineage"
 _CAPTURE_KEY = "_output_binding_capture"
 
 
+def output_lineage_version() -> int:
+    """Return the version of the upstream graph used to capture bindings."""
+    return _topology_version
+
+
 def invalidate_output_lineage() -> None:
     """Forget cached lineage when an existing node's upstream edges are replaced."""
     global _topology_version

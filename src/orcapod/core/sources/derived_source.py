@@ -20,6 +20,7 @@ from orcapod.core.output_bindings import (
     bindings_changed,
     capture_output_bindings,
     identity_lock,
+    output_lineage_version,
     require_current_bindings,
 )
 from orcapod.core.sources.base import RootSource
@@ -337,7 +338,9 @@ class DerivedSource(RootSource):
         # The origin job node's modified time when its rows were cached: a check reads
         # its stored rows again only after it ran again (ITL-1102).
         self._origin_seen: datetime | None = None
-        self._origin_bindings = capture_output_bindings(origin)
+        with identity_lock:
+            self._origin_bindings = capture_output_bindings(origin)
+            self._origin_lineage_version = output_lineage_version()
         self._origin_rebound = False
 
     # -------------------------------------------------------------------------
@@ -554,12 +557,28 @@ class DerivedSource(RootSource):
 
     def _refresh_origin_bindings(self) -> bool:
         """Drop rows from the previous binding and notify this source's readers."""
-        if not bindings_changed(self._origin_bindings):
+        if self._origin_lineage_version == output_lineage_version() and not (
+            bindings_changed(self._origin_bindings)
+        ):
             return False
         with identity_lock:
-            if not bindings_changed(self._origin_bindings):
+            version = output_lineage_version()
+            previous = self._origin_bindings
+            if self._origin_lineage_version == version and not bindings_changed(
+                previous
+            ):
                 return False
-            self._origin_bindings = capture_output_bindings(self._origin)
+            current = capture_output_bindings(self._origin)
+            # Another graph may have changed. Only discard rows when this
+            # origin's contributing slots or their generations changed.
+            if len(current) == len(previous) and all(
+                slot is old_slot and generation == old_generation
+                for (slot, generation), (old_slot, old_generation) in zip(
+                    current, previous
+                )
+            ):
+                self._origin_lineage_version = version
+                return False
             self._origin_rebound = True
             self._cached_table = None
             self._cached_stream = None
@@ -568,6 +587,8 @@ class DerivedSource(RootSource):
             if self._explicit_source_id is None:
                 self._source_name = None
             self._update_modified_time()
+            self._origin_bindings = current
+            self._origin_lineage_version = version
             return True
 
     @property
@@ -753,6 +774,14 @@ class DerivedSource(RootSource):
         )
         return result.stream
 
+    def _current_cached_stream(self) -> ArrowTableStream | None:
+        """Return cached rows if they reflect the origin's latest run after rebinding."""
+        if self._cached_stream is not None and (
+            not self._origin_rebound or self._origin.last_modified == self._origin_seen
+        ):
+            return self._cached_stream
+        return None
+
     def _get_stream(self) -> ArrowTableStream:
         # Every read of rows notes the provisional use, also of rows kept from an
         # earlier read (ITL-1331), as a provisional operator's stream does.
@@ -760,10 +789,8 @@ class DerivedSource(RootSource):
         self._note_provisional_identity_use()
         self._refresh_origin_bindings()
         bindings = self._origin_bindings
-        if self._cached_stream is not None and (
-            not self._origin_rebound or self._origin.last_modified == self._origin_seen
-        ):
-            return self._cached_stream
+        if (cached := self._current_cached_stream()) is not None:
+            return cached
         if self._tags_as_data is not None:
             seen = self._origin.last_modified
             stream, has_rows = self._build_derived_stream(self._tags_as_data)
@@ -879,10 +906,8 @@ class DerivedSource(RootSource):
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         origin_kind = "held" if isinstance(self._origin, RootSource) else "stored"
         self._refresh_origin_bindings()
-        if self._cached_stream is not None:
-            return self._cached_stream.head(n, columns=config).for_stream(
-                self, origin=origin_kind
-            )
+        if (cached := self._current_cached_stream()) is not None:
+            return cached.head(n, columns=config).for_stream(self, origin=origin_kind)
         if isinstance(self._origin, RootSource):
             origin_head = self._origin.head(n)
             if (
