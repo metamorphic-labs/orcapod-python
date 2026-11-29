@@ -450,13 +450,23 @@ def test_context_checks_configured_value_handlers(tmp_path: Path, case: str) -> 
     shipped = contexts.create_registry().logical_types_file
     registration = json.loads(shipped.read_text())
     handlers = registration["value_handlers"]
+    directory_handler = next(
+        handler
+        for type_spec, handler in handlers
+        if type_spec["_type"] == "orcapod.logical_types.directory_type.Directory"
+    )
     if case in ("missing", "mismatched"):
-        file_handler = handlers.pop(1)
+        file_index = next(
+            index
+            for index, (type_spec, _) in enumerate(handlers)
+            if type_spec["_type"] == "orcapod.logical_types.file_type.File"
+        )
+        file_type, _ = handlers.pop(file_index)
         if case == "mismatched":
-            handlers.append([file_handler[0], handlers[-1][1]])
-        name, declared = "orcapod.file", "sha256"
+            handlers.append([file_type, directory_handler])
+        name, declared = "orcapod.file", SHA256_ALGORITHM
     else:
-        handlers.append([{"_type": "pathlib.Path"}, handlers[-1][1]])
+        handlers.append([{"_type": "pathlib.Path"}, directory_handler])
         name, declared = "orcapod.path", "stored"
 
     config = tmp_path / "logical_types.json"
@@ -467,6 +477,39 @@ def test_context_checks_configured_value_handlers(tmp_path: Path, case: str) -> 
     assert error.value.stored.name == name
     assert error.value.declared == declared
     assert error.value.column is None
+    if case != "missing":
+        assert f"label {DIRECTORY_HASH_LABEL!r}" in error.value.found
+
+
+def test_context_checks_an_inline_logical_type_registry(tmp_path: Path) -> None:
+    shipped = contexts.create_registry()
+    spec = json.loads((shipped.contexts_dir / "v1.json").read_text())
+    spec["type_converter"]["_config"]["logical_type_registry"] = {
+        "_class": "orcapod.logical_types.registry.LogicalTypeRegistry",
+        "_config": {
+            "logical_types": [{"_class": "orcapod.logical_types.file_type.LogicalFile"}]
+        },
+    }
+    spec["python_type_handler_registry"]["_config"]["handlers"].append(
+        [
+            {"_type": "orcapod.logical_types.file_type.File"},
+            {
+                "_class": (
+                    "orcapod.hashing.semantic_hashing.builtin_handlers.DirectoryHandler"
+                ),
+                "_config": {"directory_hasher": {"_ref": "directory_hasher"}},
+            },
+        ]
+    )
+    (tmp_path / "v1.json").write_text(json.dumps(spec))
+    registry = contexts.create_registry(
+        contexts_dir=str(tmp_path), schema_file=str(shipped.schema_file)
+    )
+    with pytest.raises(ValueHashMismatchError) as error:
+        registry.get_context()
+    assert error.value.stored.name == "orcapod.file"
+    assert error.value.declared == SHA256_ALGORITHM
+    assert f"label {DIRECTORY_HASH_LABEL!r}" in error.value.found
 
 
 def test_deferred_logical_type_checks_configured_value_handler(tmp_path: Path) -> None:

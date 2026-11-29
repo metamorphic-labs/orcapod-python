@@ -463,9 +463,13 @@ class JSONDataContextRegistry:
         from orcapod.hashing.semantic_hashing.semantic_hasher import (
             SemanticAwarePythonHasher,
         )
+        from orcapod.hashing.semantic_hashing.type_handler_registry import (
+            PythonTypeHandlerRegistry,
+        )
         from orcapod.logical_types.directory_type import Directory
         from orcapod.logical_types.file_type import File
         from orcapod.logical_types.identifier import ValueHashMismatchError
+        from orcapod.semantic_types.universal_converter import UniversalTypeConverter
         import pyarrow as pa
 
         try:
@@ -564,17 +568,22 @@ class JSONDataContextRegistry:
                     )
                 handler_registry.declare_provisional(ref_lut[self._PROVISIONAL_REF])
 
-            if "logical_type_registry" in ref_lut:
+            type_converter = ref_lut["type_converter"]
+            semantic_hasher = ref_lut["semantic_hasher"]
+            handler_registry = semantic_hasher.type_handler_registry
+            if isinstance(type_converter, UniversalTypeConverter) and isinstance(
+                handler_registry, PythonTypeHandlerRegistry
+            ):
+                type_converter.validate_configured_value_handlers(handler_registry)
+            elif "logical_type_registry" in ref_lut:
                 ref_lut["logical_type_registry"].validate_configured_value_handlers(
                     ref_lut["python_type_handler_registry"]
                 )
 
             # The semantic hasher is built before the Arrow hasher. Set the table
             # handlers' default now so their column checks use this context's registry.
-            semantic_hasher = ref_lut["semantic_hasher"]
             if isinstance(semantic_hasher, SemanticAwarePythonHasher):
                 semantic_hasher.bind_type_converter(ref_lut["type_converter"])
-            handler_registry = semantic_hasher.type_handler_registry
             for table_type in (pa.Table, pa.RecordBatch, OrcapodTable):
                 handler = handler_registry.get_handler_for_type(table_type)
                 if isinstance(handler, (ArrowTableHandler, OrcapodTableHandler)):
