@@ -307,12 +307,7 @@ class InMemoryArrowDatabase:
 
         # Add to pending batch
         existing_pending = self._pending_batches.get(record_key)
-        if existing_pending is None:
-            self._pending_batches[record_key] = records
-        else:
-            self._pending_batches[record_key] = pa.concat_tables(
-                [existing_pending, records]
-            )
+        self._pending_batches[record_key] = self._append_rows(existing_pending, records)
         pending_ids = cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist())
         added = set(pending_ids)
         self._pending_record_ids[record_key].update(added)
@@ -321,6 +316,11 @@ class InMemoryArrowDatabase:
 
         if flush:
             self.flush()
+
+    @staticmethod
+    def _append_rows(held: pa.Table | None, incoming: pa.Table) -> pa.Table:
+        """Append rows using Arrow's schema compatibility check."""
+        return incoming if held is None else pa.concat_tables([held, incoming])
 
     def _prepare_append(
         self,
@@ -481,14 +481,12 @@ class InMemoryArrowDatabase:
                 pc.is_in(committed[self.RECORD_ID_COLUMN], pa.array(list(new_ids)))
             )
             kept = committed.filter(mask)
-            self._tables[record_key] = pa.concat_tables(
-                [kept, pending]
-            ).combine_chunks()
+            self._tables[record_key] = self._append_rows(kept, pending).combine_chunks()
             # Rows moved: the indexes are rebuilt on the next lookup.
             self._indexes.pop(record_key, None)
             return
 
-        appended = compact_tail(pa.concat_tables([committed, pending]))
+        appended = compact_tail(self._append_rows(committed, pending))
         self._tables[record_key] = appended
         key_index = self._indexes.get(record_key)
         if key_index is not None and key_index.table is committed:
@@ -609,20 +607,15 @@ class InMemoryArrowDatabase:
         self, record_key: str, incoming: pa.Table | None = None
     ) -> pa.Table | None:
         """Read the committed rows followed by the queue, including a previewed batch."""
-        parts = []
         committed = self._tables.get(record_key)
-        if committed is not None and committed.num_rows > 0:
-            parts.append(committed)
+        if committed is not None and not committed.num_rows:
+            committed = None
         pending = self._pending_batches.get(record_key)
         if incoming is not None and incoming.num_rows:
-            pending = (
-                incoming if pending is None else pa.concat_tables([pending, incoming])
-            )
-        if pending is not None and pending.num_rows > 0:
-            parts.append(pending)
-        if not parts:
-            return None
-        return parts[0] if len(parts) == 1 else pa.concat_tables(parts)
+            pending = self._append_rows(pending, incoming)
+        if pending is None or not pending.num_rows:
+            return committed
+        return self._append_rows(committed, pending)
 
     # ------------------------------------------------------------------
     # Read methods
