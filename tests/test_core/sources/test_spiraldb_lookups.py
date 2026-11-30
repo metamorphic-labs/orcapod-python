@@ -994,4 +994,4 @@ def test_an_async_job_scans_off_the_event_loop(
         loop.close()
     assert job.nodes["read"].as_table().num_rows == 3
     assert [opened for _, opened in seen] == [True]
-    assert seen[0][0].startswith("orcapod-table-read")
+    assert seen[0][0].startswith("orcapod-source-read")

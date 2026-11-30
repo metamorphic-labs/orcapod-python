@@ -1387,8 +1387,8 @@ silent widening; convert explicitly.
   rows in the sync run's order. A node that takes rows (a function or side-effect pod, or
   an operator after one) gets the rows of that table. Only a source whose async read gives
   exactly its sync rows (the default, and a SpiralDB table) is read this way; a SpiralDB
-  table is still scanned on a reader thread, so the event loop keeps running during the
-  scan. A source with its own async
+  table is still scanned on a reader thread of its own, so several tables are scanned at
+  once and the event loop keeps running during the scan. A source with its own async
   read (`PollingSource`, or any source that decides when its rows arrive) is still read
   row by row, as before. A node the run holds rather than runs (its earlier run is
   current) sends that run's rows, and the nodes after it take rows.

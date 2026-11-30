@@ -25,7 +25,7 @@ import re
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
@@ -670,7 +670,7 @@ class SpiralDBTable:
         where: Condition | None = None,
         limit: int | None = None,
         asof: int | None = None,
-    ) -> Iterator[pa.RecordBatch]:
+    ) -> Generator[pa.RecordBatch, None, None]:
         """Yield prepared Arrow batches from this resolved table in key order.
 
         Args:

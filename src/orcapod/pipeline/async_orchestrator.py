@@ -227,11 +227,12 @@ class AsyncPipelineOrchestrator:
         database_error: OrcapodDatabaseError | TypeIdentityError | None = None
         # id of each exception a node raised -> that node's label.
         failed_nodes: dict[int, str] = {}
-        # The table route's reads that the row route did off the event loop (a
-        # SpiralDB scan, ``_reads_off_the_loop``) and the build of a stream handed on
-        # as rows (``RowsOnRead``) run on one reader thread, one at a time as on the
-        # sync path. A read still running when the run stops (cancelled or failed)
-        # ends on that thread and its result is dropped; nothing waits for it.
+        # The build of a stream handed on as rows (``RowsOnRead``) runs on one reader
+        # thread, one at a time as on the sync path. A source node read off the event
+        # loop (a SpiralDB scan, ``_reads_off_the_loop``) has a thread of its own, as
+        # on the row route (``_read_off_the_loop``). A read still running when the run
+        # stops (cancelled or failed) ends on its thread and its result is dropped;
+        # nothing waits for it.
         reader = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="orcapod-table-read"
         )
@@ -792,7 +793,8 @@ def _reads_off_the_loop(node: Any) -> bool:
 
     True when its bound source overrides ``async_iter_data`` (a SpiralDB table, which
     reads each batch on a reader thread): the row route read it off the loop, so the
-    table route runs its ``execute`` on the run's reader thread. A source with the
+    table route runs its ``execute`` on a reader thread of its own
+    (``_read_off_the_loop``). A source with the
     ``StreamBase`` default async read was read on the loop and still is, so the order
     of the run's observer events stays the row route's.
 
@@ -800,7 +802,7 @@ def _reads_off_the_loop(node: Any) -> bool:
         node: A table-route source node.
 
     Returns:
-        Whether its ``execute`` runs on the reader thread.
+        Whether its ``execute`` runs on a reader thread of its own.
     """
     from orcapod.core.streams.base import StreamBase
 
@@ -838,20 +840,29 @@ async def _off_loop(
     """Run ``call(*args)`` on ``reader``, in a copy of the caller's context variables.
 
     Cancelling the caller stops its wait at once. A call already running cannot be
-    interrupted: it ends on the reader thread and its result is dropped.
+    interrupted: it is marked cancelled (``read_cancellation``), so a read that pulls
+    batches asks for none after the one in flight, and its result is dropped.
 
     Args:
-        reader: The run's reader thread.
+        reader: The thread to run it on.
         call: What to run.
         *args: Its arguments.
 
     Returns:
         What ``call`` returned.
     """
+    from orcapod.utils.read_cancellation import watch_for_cancellation
+
+    cancelled = threading.Event()
     context = contextvars.copy_context()
-    return await asyncio.get_running_loop().run_in_executor(
-        reader, functools.partial(context.run, call, *args)
-    )
+    context.run(watch_for_cancellation, cancelled)
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            reader, functools.partial(context.run, call, *args)
+        )
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
 
 
 async def _at_edge(
@@ -904,8 +915,7 @@ async def _run_table_node(
         output: Where its own output stream is handed on (``None``: not run).
         writer: The row channel of its successors that read rows, if any.
         collector: Keeps its output stream for the run's result, if collected.
-        reader: The run's reader thread, where a source node that reads off the
-            event loop runs its ``execute`` and a ``RowsOnRead`` output is built.
+        reader: The run's reader thread, where a ``RowsOnRead`` output is built.
         observer: The run's observer.
         load_only: As for ``SyncPipelineOrchestrator.run``.
     """
@@ -918,11 +928,7 @@ async def _run_table_node(
             streams.append(await _at_edge(reader, stream))
         if is_source_node(node):
             if _reads_off_the_loop(node):
-                # A source whose own async read runs off the event loop (a database
-                # scan) is read off it here too: the scan never blocks the loop.
-                result = await _off_loop(
-                    reader, functools.partial(node.execute, observer=observer)
-                )
+                result = await _read_off_the_loop(node, observer)
             else:
                 result = node.execute(observer=observer)
         else:
@@ -938,6 +944,38 @@ async def _run_table_node(
             output.set_result(None)
         if writer is not None:
             await writer.close()
+
+
+async def _read_off_the_loop(
+    node: Any, observer: ExecutionObserverProtocol
+) -> StreamProtocol:
+    """Run a source node's ``execute`` on a reader thread of its own (ITL-1800).
+
+    As the row route read such a source (``_reads_off_the_loop``): each on its own
+    thread, so the scans of several sources overlap and the loop runs meanwhile; the
+    node's observer hooks run on the loop, around the read, and a cancelled read reports
+    no completion. Cancelling the run stops the wait at once and the read at its next
+    batch (``_off_loop``); the thread ends with it. One thread per such source node.
+
+    Args:
+        node: A table-route source node whose bound source reads off the event loop.
+        observer: The run's observer.
+
+    Returns:
+        The node's output stream.
+    """
+    from orcapod.core.identity_chains import graph_hash
+
+    node_label = node.label
+    node_hash = graph_hash(node).to_string()
+    observer.on_node_start(node_label, node_hash)
+    own = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orcapod-source-read")
+    try:
+        result = await _off_loop(own, functools.partial(node.execute, observer=None))
+    finally:
+        own.shutdown(wait=False, cancel_futures=True)
+    observer.on_node_end(node_label, node_hash)
+    return result
 
 
 def _start_node(

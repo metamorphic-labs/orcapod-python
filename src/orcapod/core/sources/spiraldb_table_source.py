@@ -45,6 +45,7 @@ Example::
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
 import os
@@ -86,6 +87,7 @@ from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLa
 from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import check_float_equalities, check_restriction
 from orcapod.utils import arrow_utils
+from orcapod.utils.read_cancellation import raise_if_read_cancelled
 from orcapod.utils.schema_utils import _normalize_column_list
 
 if TYPE_CHECKING:
@@ -1063,56 +1065,63 @@ class SpiralDBTableSource(RootSource):
         seen = 0
         # Keys must be unique across the whole read, not only within a slice.
         identifiers: set[str] = set()
-        for batch in table.scan_batches(
+        raise_if_read_cancelled()
+        scan = table.scan_batches(
             where=None if self._condition.is_empty else self._condition,
             limit=scan_limit,
             asof=asof,
-        ):
-            for start in range(0, max(batch.num_rows, 1), self._batch_rows):
-                raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
-                require_source_column_names(raw.column_names)
-                require_supported_nullable_types(raw.schema)
-                require_live_logical_types(raw.schema)
-                rows = arrow_utils.drop_system_columns(raw)
-                # Metadata too: field metadata is how a column's logical type is
-                # recorded, and the schema hash was computed at construction.
-                if not rows.schema.equals(self._table_schema, check_metadata=True):
-                    raise ValueError(
-                        f"SpiralDB table {self._qualified!r}: "
-                        f"{_schema_difference(rows.schema, self._table_schema)}. "
-                        "The table changed after the source was built; build the "
-                        "source again to read it as it is now."
+        )
+        # Closed as soon as the read stops: no batch is asked for after it.
+        with contextlib.closing(scan):
+            for batch in scan:
+                # A run cancelled while this batch was read asks for no other
+                # (``read_cancellation``, ITL-1800).
+                raise_if_read_cancelled()
+                for start in range(0, max(batch.num_rows, 1), self._batch_rows):
+                    raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
+                    require_source_column_names(raw.column_names)
+                    require_supported_nullable_types(raw.schema)
+                    require_live_logical_types(raw.schema)
+                    rows = arrow_utils.drop_system_columns(raw)
+                    # Metadata too: field metadata is how a column's logical type is
+                    # recorded, and the schema hash was computed at construction.
+                    if not rows.schema.equals(self._table_schema, check_metadata=True):
+                        raise ValueError(
+                            f"SpiralDB table {self._qualified!r}: "
+                            f"{_schema_difference(rows.schema, self._table_schema)}. "
+                            "The table changed after the source was built; build the "
+                            "source again to read it as it is now."
+                        )
+                    seen += rows.num_rows
+                    if max_rows is not None and seen > max_rows:
+                        raise self._too_large(
+                            too_many
+                            if cap is not None and not count_first
+                            else "the read returned more rows"
+                        )
+                    # Tokens first: they refuse a null key before it is copied into
+                    # a non-nullable column.
+                    tokens = self._key_tokens(rows)
+                    repeated = identifiers.intersection(tokens)
+                    if repeated:
+                        raise RowIdentifierError(
+                            f"SpiralDB table {self._qualified!r}: key "
+                            f"{sorted(repeated)[0]} appears in two rows; key values "
+                            "must be unique, so each row has its own identifier"
+                        )
+                    rows = self._with_tag_copies(rows)
+                    if not rows.num_rows:
+                        continue
+                    identifiers.update(tokens)
+                    yield self._builder._attach_provenance(
+                        rows,
+                        tag_columns=self._tag_columns,
+                        schema_hash=self._schema_hash,
+                        source_id=self.source_id,
+                        row_identifiers=tokens,
+                        data_tags=self._data_tags,
+                        with_source_info=with_source_info,
                     )
-                seen += rows.num_rows
-                if max_rows is not None and seen > max_rows:
-                    raise self._too_large(
-                        too_many
-                        if cap is not None and not count_first
-                        else "the read returned more rows"
-                    )
-                # Tokens first: they refuse a null key before it is copied into
-                # a non-nullable column.
-                tokens = self._key_tokens(rows)
-                repeated = identifiers.intersection(tokens)
-                if repeated:
-                    raise RowIdentifierError(
-                        f"SpiralDB table {self._qualified!r}: key "
-                        f"{sorted(repeated)[0]} appears in two rows; key values "
-                        "must be unique, so each row has its own identifier"
-                    )
-                rows = self._with_tag_copies(rows)
-                if not rows.num_rows:
-                    continue
-                identifiers.update(tokens)
-                yield self._builder._attach_provenance(
-                    rows,
-                    tag_columns=self._tag_columns,
-                    schema_hash=self._schema_hash,
-                    source_id=self.source_id,
-                    row_identifiers=tokens,
-                    data_tags=self._data_tags,
-                    with_source_info=with_source_info,
-                )
 
     def iter_data(self) -> Iterator["tuple[TagProtocol, DataProtocol]"]:
         """Scan the table and yield its ``(tag, data)`` pairs, one batch held at a time."""

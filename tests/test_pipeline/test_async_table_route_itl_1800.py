@@ -505,7 +505,7 @@ def test_the_event_loop_keeps_running_while_a_source_node_reads(
     asyncio.run(scenario())
     assert scan.opened == [True]
     assert ticks_during_scan and ticks_during_scan[0] >= 3
-    assert scan.threads and scan.threads[0].startswith("orcapod-table-read")
+    assert scan.threads and scan.threads[0].startswith("orcapod-source-read")
 
 
 def test_cancelling_an_async_run_during_a_source_read_returns_promptly(
@@ -513,7 +513,7 @@ def test_cancelling_an_async_run_during_a_source_read_returns_promptly(
 ) -> None:
     """A run cancelled while a source node reads stops waiting at once.
 
-    The read already running is not interrupted: it ends on its reader thread and
+    The read already running is not interrupted: it ends on its own reader thread and
     its result is dropped, as the SpiralDB reader thread did before ITL-1800.
     """
     scan = _GatedScan(wait=5.0)

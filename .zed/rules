@@ -1595,11 +1595,16 @@ data. The rules:
   `pipeline/async_orchestrator.py`); a node that takes rows gets `at_edge(output).iter_data()`.
   Mark a new `async_iter_data` override only when it gives exactly the rows of `iter_data`.
   A source whose own `async_iter_data` reads off the event loop (an override: SpiralDB's)
-  runs its node's `execute` on the run's one reader thread (`_reads_off_the_loop`,
-  `_off_loop`), as does the build of a `RowsOnRead` output: a scan must not stop the loop
-  or delay a cancellation (a read already running ends on its thread, its result
-  dropped). A source on the `StreamBase` default is read on the loop, as on the row route,
-  so the order of observer events stays the row route's.
+  runs its node's `execute` on a reader thread of its own (`_reads_off_the_loop`,
+  `_read_off_the_loop`), as on the row route: the scans of several sources overlap, and a
+  scan must not stop the loop or delay a cancellation. The node's observer hooks run on
+  the loop around the read, so a cancelled read reports no completion. A cancelled run
+  marks the read cancelled (`utils/read_cancellation.py`): a read pulling batches calls
+  `raise_if_read_cancelled` between them (SpiralDB's `_read_batches`), so it asks for no
+  batch after the one in flight; its result is dropped. The build of a `RowsOnRead`
+  output runs on the run's one reader thread (`_off_loop`). A source on the `StreamBase`
+  default is read on the loop, as on the row route, so the order of observer events
+  stays the row route's.
 - Record-batch channels (ITL-1347, ITL-1362; not wired into nodes or orchestrators yet):
   InputChannel (core/streams/record_batch_input.py) and OutputChannel
   (core/record_batch_channels.py) carry a stream's rows as Arrow record batches; operators see
