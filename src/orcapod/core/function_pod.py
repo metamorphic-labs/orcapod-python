@@ -136,6 +136,13 @@ class _FunctionPodBase(TraceableBase):
         config: OrcapodConfig | None = None,
         ctx_arg_name: str | None = None,
     ) -> None:
+        output_names = data_function.output_data_schema.keys()
+        try:
+            schema_utils.require_names_not_meta(output_names)
+            schema_utils.require_names_not_system(output_names)
+        except InputValidationError as exc:
+            raise InputValidationError(f"Invalid function output: {exc}") from exc
+
         super().__init__(
             label=label,
             data_context=data_context,

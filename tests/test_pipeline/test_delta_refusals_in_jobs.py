@@ -49,7 +49,7 @@ class _ItemNullabilityFromValues(UnaryOperator):
         shape = pa.large_list(pa.field("item", pa.uint8(), nullable=nullable))
         wrapped = pa.array([[v] for v in values], shape)
         table = table.set_column(table.schema.get_field_index("v"), "v", wrapped)
-        return ArrowTableStream(table, tag_columns=stream.keys()[0])
+        return ArrowTableStream._from_derived_table(table, tag_columns=stream.keys()[0])
 
 
 def _source(keys: list[int], values: list[int]) -> ArrowTableSource:
@@ -146,7 +146,7 @@ def test_annotated_list_reaches_delta_operator_log(
         infer_nullable=True,
     )
     table = source.as_table(columns={"source": True, "system_tags": True})
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         table.append_column(pa.field("extra", extra.type, nullable=False), extra),
         tag_columns=["k"],
     )

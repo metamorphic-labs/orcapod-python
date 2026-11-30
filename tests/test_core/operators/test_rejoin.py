@@ -421,7 +421,9 @@ def _tied(k: list[float]) -> ArrowTableStream:
             f"{constants.SYSTEM_TAG_PREFIX}record_id::x": ["r1", "r2"],
         }
     )
-    return ArrowTableStream(table, tag_columns=["k", "g"], data_tags=["k", "g"])
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=["k", "g"], data_tags=["k", "g"]
+    )
 
 
 def test_stated_system_tags_are_compared_even_beside_an_input_that_states_none() -> (
@@ -448,7 +450,7 @@ def _float_tag_branch(level: list[float], data: str) -> ArrowTableStream:
             data: pa.array([0.5, 0.25], pa.float64()),
         }
     )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         arrow_utils.add_system_tag_columns(table, "origin", "source", ["r1", "r2"]),
         tag_columns=["g", "level"],
     )
@@ -482,17 +484,14 @@ def _in_context(context: contexts.DataContext, data: str) -> ArrowTableStream:
             "g": pa.array([1, 2, 3], pa.int64()),
             "h": pa.array(["a", "b", "c"], pa.large_string()),
             data: pa.array([0.5, 0.25, 0.125], pa.float64()),
-            "origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
+            "_tag_origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
             constants.CONTEXT_KEY: pa.array(
                 [context.context_key] * 3, pa.large_string()
             ),
         }
     )
-    return ArrowTableStream(
-        table,
-        tag_columns=["g", "h"],
-        system_tag_columns=["origin"],
-        data_context=context,
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=["g", "h"], data_context=context
     )
 
 
@@ -547,17 +546,14 @@ def _wide_in_context(context: contexts.DataContext) -> ArrowTableStream:
             "x": pa.array([0.5, 0.25, 0.125], pa.float64()),
             "y": pa.array(["p", "q", "r"], pa.large_string()),
             "z": pa.array([True, False, True], pa.bool_()),
-            "origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
+            "_tag_origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
             constants.CONTEXT_KEY: pa.array(
                 [context.context_key] * 3, pa.large_string()
             ),
         }
     )
-    return ArrowTableStream(
-        table,
-        tag_columns=["g", "h"],
-        system_tag_columns=["origin"],
-        data_context=context,
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=["g", "h"], data_context=context
     )
 
 
@@ -668,7 +664,7 @@ def _branch(
         for name in table.column_names
         if name.startswith(constants.SOURCE_PREFIX) or name == constants.CONTEXT_KEY
     ]
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table.select([*tags, *data, *system_tags, *hidden]),
         tag_columns=list(tags),
         data_tags=list(data_tags),
@@ -863,10 +859,10 @@ def _repeated(n: int, data: str, k: list[int] | None = None) -> ArrowTableStream
         {
             "k": pa.array(k or [1] * n, pa.int64()),
             data: pa.array(range(n), pa.int64()),
-            "origin": pa.array(["x"] * n, pa.large_string()),
+            "_tag_origin": pa.array(["x"] * n, pa.large_string()),
         }
     )
-    return ArrowTableStream(table, tag_columns=["k"], system_tag_columns=["origin"])
+    return ArrowTableStream._from_derived_table(table, tag_columns=["k"])
 
 
 def _join_sizes(compute: Any) -> tuple[Any, list[int]]:
@@ -960,12 +956,11 @@ def test_repeats_and_three_inputs_are_paired_in_the_canonical_order() -> None:
         columns |= {
             "g": pa.array([7] * n, pa.int64()),
             data: pa.array(range(n), pa.int64()),
-            "origin": pa.array(["r"] * n, pa.large_string()),
+            "_tag_origin": pa.array(["r"] * n, pa.large_string()),
         }
-        return ArrowTableStream(
+        return ArrowTableStream._from_derived_table(
             pa.table(columns),
             tag_columns=[name for name in ("k", "g") if name in columns],
-            system_tag_columns=["origin"],
         )
 
     inputs = {
@@ -1139,12 +1134,10 @@ def _one_row(data: str, k: int, h: int, origin: str = "r") -> ArrowTableStream:
             "k": pa.array([k], pa.int64()),
             "h": pa.array([h], pa.int8()),
             data: pa.array([0.5], pa.float64()),
-            "origin": pa.array([origin], pa.large_string()),
+            "_tag_origin": pa.array([origin], pa.large_string()),
         }
     )
-    return ArrowTableStream(
-        table, tag_columns=["k", "h"], system_tag_columns=["origin"]
-    )
+    return ArrowTableStream._from_derived_table(table, tag_columns=["k", "h"])
 
 
 def _in_canonical_order(*data: str) -> list[str]:
@@ -1279,13 +1272,11 @@ def test_rows_keep_their_own_data_context(other_context: contexts.DataContext) -
                 "g": pa.array([1, 2, 3], pa.int64()),
                 "h": pa.array(["a", "b", "c"], pa.large_string()),
                 data: pa.array([0.5, 0.25, 0.125], pa.float64()),
-                "origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
+                "_tag_origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
                 constants.CONTEXT_KEY: pa.array(keys, pa.large_string()),
             }
         )
-        return ArrowTableStream(
-            table, tag_columns=["g", "h"], system_tag_columns=["origin"]
-        )
+        return ArrowTableStream._from_derived_table(table, tag_columns=["g", "h"])
 
     a = mixed([OTHER_CONTEXT, default, OTHER_CONTEXT], "x")
     b = mixed([OTHER_CONTEXT, default, default], "y")

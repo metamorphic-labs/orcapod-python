@@ -58,10 +58,7 @@ from orcapod.config import OrcapodConfig
 from orcapod.core.cached_function_pod import CachedFunctionPod
 from orcapod.core.data_function import PYTHON_FUNCTION, declaration_for
 from orcapod.core.result_cache import with_recorded_output_keys
-from orcapod.core.streams.arrow_table_stream import (
-    ArrowTableStream,
-    stream_from_derived_table,
-)
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -627,11 +624,11 @@ class FunctionNodeBase(StreamBase):
                 restored to a Python type (an unregistered logical type).
         """
         if self._function_pod is None:
-            from orcapod.pipeline.serialization import (
-                deserialize_output_schema,
-                SavedSchemaVersionError,
-            )
             from orcapod.logical_types.identifier import LogicalTypeIdentifierError
+            from orcapod.pipeline.serialization import (
+                SavedSchemaVersionError,
+                deserialize_output_schema,
+            )
 
             try:
                 return deserialize_output_schema(
@@ -4162,7 +4159,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         # A fall-through column is the stored tag column in its data role (ITL-1023):
         # the table states which (ITL-1019). In the stream the binding is the shared
         # name, so the marker stays with the stored table.
-        stream = stream_from_derived_table(
+        stream = ArrowTableStream._from_derived_table(
             without_tag_kind_marks(joined.drop(drop_cols)),
             tag_columns=self._stored_tag_keys(fetched),
             data_tags=fetched.data_tags,

@@ -272,6 +272,17 @@ def test_load_refuses_repeated_configs_written_by_main(
         PipelineJob.load(path)
 
 
+def test_load_refuses_a_saved_custom_system_tag(tmp_path: Path) -> None:
+    fixture = Path(__file__).with_name("fixtures") / "itl_1469_main_shared_source.json"
+    saved = json.loads(fixture.read_text())
+    saved["bindings"]["sources"]["b"]["system_tag_columns"] = ["revision"]
+    path = tmp_path / "custom-tags.json"
+    path.write_text(json.dumps(saved))
+
+    with pytest.raises(ValueError, match="system_tag_columns.*revision"):
+        PipelineJob.load(path)
+
+
 @pytest.mark.parametrize("orchestrator", ORCHESTRATORS)
 def test_status_keeps_main_run_uri(tmp_path: Path, orchestrator: Orchestrator) -> None:
     """Persist the URI measured on main (39be606a)."""

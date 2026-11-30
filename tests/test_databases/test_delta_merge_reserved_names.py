@@ -16,7 +16,6 @@ upgrade.
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from typing import cast
 
@@ -24,8 +23,6 @@ import deltalake
 import pyarrow as pa
 import pytest
 
-from orcapod import PipelineJob, function_pod
-from orcapod.core.sources import ArrowTableSource
 from orcapod.databases import DeltaTableDatabase
 from orcapod.databases.delta_lake_databases import MERGE_RESERVED_COLUMNS
 from orcapod.errors import InputValidationError, UnstorableColumnError
@@ -116,41 +113,6 @@ def test_a_stored_table_holding_a_reserved_name_takes_no_append(
         db.add_records(PATH, rows, record_id_column="rid")
     assert not db._pending_batches  # pyright: ignore[reportPrivateUsage]
     db.flush()  # a no-op
-
-
-@function_pod(output_keys=["__delta_rs_source"])
-def _reserved(v: int) -> int:
-    return v
-
-
-@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-def test_a_job_writing_a_reserved_name_stops_at_its_first_write(
-    tmp_path: Path, use_async: bool
-) -> None:
-    source = ArrowTableSource(
-        pa.Table.from_arrays(
-            [pa.array([1, 2], pa.int64()), pa.array([1, 2], pa.int64())],
-            schema=pa.schema(
-                [
-                    pa.field("k", pa.int64(), nullable=False),
-                    pa.field("v", pa.int64(), nullable=False),
-                ]
-            ),
-        ),
-        tag_columns=["k"],
-        tag_only_columns=True,
-        source_id="s",
-        record_id_columns=["k"],
-    )
-    with pytest.raises(UnstorableColumnError, match="MERGE reserves"):
-        database = DeltaTableDatabase(tmp_path)
-        job = PipelineJob(name="itl1377", database=database)
-        with job:
-            _reserved.pod(source, label="fn")
-        if use_async:
-            asyncio.run(job.run_async())
-        else:
-            job.run()
 
 
 def test_a_nested_field_with_a_reserved_name_is_kept(tmp_path: Path) -> None:

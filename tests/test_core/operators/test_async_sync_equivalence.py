@@ -491,7 +491,7 @@ def _changed_branches(
             index = table.column_names.index(name)
             table = table.set_column(index, table.schema.field(index), values)
         streams.append(
-            ArrowTableStream(
+            ArrowTableStream._from_derived_table(
                 table.select(["k", "ta", *data, *system_tags]), tag_columns=["k", "ta"]
             )
         )
@@ -509,7 +509,7 @@ def _float_tag_branch(values: Sequence[float], data: str) -> ArrowTableStream:
             "_tag_record_id::x": pa.array(["r1", "r2", "r3"], pa.large_string()),
         }
     )
-    return ArrowTableStream(table, tag_columns=["k", "f"])
+    return ArrowTableStream._from_derived_table(table, tag_columns=["k", "f"])
 
 
 CASES = [
@@ -1121,10 +1121,12 @@ def test_tied_join_table_keeps_declared_identifier_fields(
         if reverse_columns:
             table = table.select(list(reversed(schema.names)))
         inputs.append(
-            ArrowTableStream(table, tag_columns=("k", "g"), data_tags=("k", "g"))
+            ArrowTableStream._from_derived_table(
+                table, tag_columns=("k", "g"), data_tags=("k", "g")
+            )
         )
         empty_inputs.append(
-            ArrowTableStream(
+            ArrowTableStream._from_derived_table(
                 table.slice(0, 0), tag_columns=("k", "g"), data_tags=("k", "g")
             )
         )
@@ -1190,7 +1192,11 @@ def _tied_join_inputs(
             [dict(zip(names, (key, source_id, record_id, revision), strict=True))],
             schema=schema,
         )
-        inputs.append(ArrowTableStream(table, tag_columns=["k"], data_tags=["k"]))
+        inputs.append(
+            ArrowTableStream._from_derived_table(
+                table, tag_columns=["k"], data_tags=["k"]
+            )
+        )
     assert len({stream.pipeline_hash() for stream in inputs}) == 1
     return inputs
 
@@ -1328,12 +1334,14 @@ def test_standalone_tied_join_keeps_custom_tags_with_ids(arity: int) -> None:
         assert tag.system_tags() == expected
 
 
-def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
+def _tied_declaration_inputs(
+    arity: int, variant: str, *, revision_first: bool = False
+) -> list[StreamProtocol]:
     """Vary the declaration or values of the tied Join's custom revision tag.
 
     Nullable changes the first field's nullability, owner and extension add
     their respective metadata keys, and distinct varies the values. Source
-    uses a nominated ArrowTableSource tag with a required string field and data-tag k.
+    uses the library provenance pair with a required revision field and data-tag k.
     """
     if variant == "source":
         ids = ("az", "z", "zz", "zzz")[:arity]
@@ -1343,18 +1351,29 @@ def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
                 pa.field("rev", pa.large_string(), False),
             ]
         )
-        sources: list[StreamProtocol] = [
+        sources = [
             ArrowTableSource(
                 pa.Table.from_pylist([{"k": 1, "rev": f"rev-{source_id}"}], schema),
                 tag_columns=["k"],
-                system_tag_columns=["rev"],
                 source_id=source_id,
             )
             for source_id in ids
         ]
         for source in sources:
+            table = source.as_table(columns={"system_tags": True, "source": True})
+            revision = table["rev"]
+            table = table.drop_columns(["rev", "_source_rev"])
+            # The historical table put the revision before the provenance pair.
+            # Its row schema put the pair first. Supply each mode its original order.
+            position = 1 if revision_first else table.num_columns
+            table = table.add_column(
+                position, pa.field("_tag_rev", pa.large_string(), False), revision
+            )
+            source._stream = ArrowTableStream._from_derived_table(
+                table, tag_columns=["k"], data_tags=["k"]
+            )
             assert source.keys() == (("k",), ("k",))
-        return sources
+        return list(sources)
     inputs: list[StreamProtocol] = []
     for position in range(arity):
         metadata_key = {
@@ -1389,7 +1408,11 @@ def _tied_declaration_inputs(arity: int, variant: str) -> list[StreamProtocol]:
             },
             schema=schema,
         )
-        inputs.append(ArrowTableStream(table, tag_columns=["k"], data_tags=["k"]))
+        inputs.append(
+            ArrowTableStream._from_derived_table(
+                table, tag_columns=["k"], data_tags=["k"]
+            )
+        )
     assert len({stream.pipeline_hash() for stream in inputs}) == 1
     return inputs
 
@@ -1431,7 +1454,8 @@ def _tied_declaration_snapshot(arity: int, variant: str, mode: str) -> str:
     hasher = get_default_arrow_hasher()
     snapshot = sha256()
     columns = {"system_tags": True}
-    for order in itertools.permutations(_tied_declaration_inputs(arity, variant)):
+    inputs = _tied_declaration_inputs(arity, variant, revision_first=mode != "rows")
+    for order in itertools.permutations(inputs):
         table, rows = _tied_join_outputs(mode, Join(), order)
         snapshot.update(_ipc_bytes(table.sort_by("k")))
         for tag, data in sorted(rows, key=lambda row: cast(int, row[0].as_dict()["k"])):
@@ -1545,7 +1569,9 @@ def test_tied_join_with_asymmetric_empty_input_matches_main(
         .drop(["_tag_source_id", "_tag_record_id"])
         .slice(0, 0)
     )
-    inputs[-1] = ArrowTableStream(empty_table, tag_columns=["k"], data_tags=["k"])
+    inputs[-1] = ArrowTableStream._from_derived_table(
+        empty_table, tag_columns=["k"], data_tags=["k"]
+    )
     for order in itertools.permutations(inputs):
         join = Join()
         tags, _ = join.output_schema(*order, columns=columns)
@@ -1562,7 +1588,7 @@ def test_join_suffixes_distinguish_hashes_with_the_same_prefix(reverse: bool) ->
     """Disambiguate inputs by full pipeline hash in every Join mode."""
     source_id, record_id, custom = "_tag_source_id", "_tag_record_id", "_tag_rev"
     left, right = [
-        ArrowTableStream(
+        ArrowTableStream._from_derived_table(
             pa.table(
                 {
                     "k": [1],
@@ -1638,7 +1664,7 @@ def test_raw_stream_rows_keep_system_tag_flags_and_metadata(
     )
     if reverse_columns:
         table = table.select(list(reversed(schema.names)))
-    stream = ArrowTableStream(table, tag_columns=("k", "g"))
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=("k", "g"))
     columns = {"system_tags": True}
     for tag, data in stream.iter_data():
         assert isinstance(tag, Tag)
@@ -2093,7 +2119,9 @@ def _with_meta(source: StreamProtocol, meta: dict[str, Column]) -> ArrowTableStr
         table = table.append_column(name, column)
     tags, data = source.keys()
     data_tags = [name for name in tags if name in data]
-    return ArrowTableStream(table, tag_columns=tags, data_tags=data_tags)
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=tags, data_tags=data_tags
+    )
 
 
 def _meta_columns(prefix: str, n_rows: int) -> dict[str, Column]:
@@ -3120,7 +3148,7 @@ def _token_stream(
         if name == first and first_token is not None:
             values = [first_token, *values[1:]]
         table = with_token_column(table, name, values, kind)
-    return ArrowTableStream(table, tag_columns=list(tags))
+    return ArrowTableStream._from_derived_table(table, tag_columns=list(tags))
 
 
 def _listed(kind: pa.DataType, levels: int) -> pa.DataType:

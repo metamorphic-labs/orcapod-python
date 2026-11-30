@@ -145,7 +145,7 @@ def _with_tokens(
             pa.field(column, kind, nullable=True),
             pa.array(values, kind),
         )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table, tag_columns=list(tags), data_tags=list(tags) if data_tags else []
     )
 
@@ -589,7 +589,9 @@ def test_the_whole_table_form_drops_a_token_fields_own_metadata(tags: str) -> No
         table.schema.field(index).with_metadata({"top": "level"}),
         table.column(index),
     )
-    marked = ArrowTableStream(table, tag_columns=list(order), data_tags=list(order))
+    marked = ArrowTableStream._from_derived_table(
+        table, tag_columns=list(order), data_tags=list(order)
+    )
     built, _, _ = StaticOutputOperatorPod._rows_to_table(list(marked.iter_data()))  # pyright: ignore[reportPrivateUsage]  # the rows' form
     assert table.schema.field("_source_x").metadata == {b"top": b"level"}
     formed = StaticOutputOperatorPod._row_built_form(  # pyright: ignore[reportPrivateUsage]  # the whole-table form

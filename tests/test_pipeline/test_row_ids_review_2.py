@@ -251,7 +251,13 @@ def test_two_jobs_binding_one_slot_each_keep_their_stored_rows(
         job = PipelineJob(name="scope", database=database)
         with job:
             add.pod(seed(), label="f")
-        job.bind(sources={"slot": ArrowTableStream(table, tag_columns=["k", "j"])})
+        job.bind(
+            sources={
+                "slot": ArrowTableStream._from_derived_table(
+                    table, tag_columns=["k", "j"]
+                )
+            }
+        )
         _ = job.run(orchestrator=ORCHESTRATORS[orchestrator]())
         jobs[session] = job
     assert calls["add"] == 4
@@ -805,7 +811,9 @@ def _data_tag_stream(tags: tuple[str, ...]) -> ArrowTableStream:
             [pa.field(n, columns[n][1], nullable=columns[n][2]) for n in names]
         ),
     )
-    return ArrowTableStream(table, tag_columns=list(tags), data_tags=["d", "e"])
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=list(tags), data_tags=["d", "e"]
+    )
 
 
 def _two_nodes_on(
