@@ -2000,7 +2000,10 @@ def test_spiral_validates_reserved_null_in_an_empty_scan_batch(
         batch = pa.RecordBatch.from_arrays(
             [pa.array([], f.type) for f in invalid], schema=invalid
         )
-        monkeypatch.setattr(handle, "scan_batches", lambda **kwargs: iter([batch]))
+        def one_batch(**kwargs: object) -> Iterator[pa.RecordBatch]:
+            yield batch
+
+        monkeypatch.setattr(handle, "scan_batches", one_batch)
         with pytest.raises(InputValidationError, match=r"'__unused'.*drop them first"):
             source.as_table()
 
