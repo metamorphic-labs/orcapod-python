@@ -11,7 +11,12 @@ from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
-from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
+from orcapod.protocols.core_protocols import (
+    DataProtocol,
+    SourceProtocol,
+    StreamProtocol,
+    TagProtocol,
+)
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.utils.schema_utils import column_names
@@ -32,19 +37,23 @@ def _canonical_columns(columns: str | Collection[str]) -> tuple[str, ...]:
     return tuple(sorted(set(column_names(columns))))
 
 
-
 def _input_table(
     stream: StreamProtocol, kept_data: Collection[str], columns: dict[str, Any]
-) -> "pa.Table":
-    """PROTOTYPE (ITL-1776): the input's table, read with only ``kept_data`` among its
-    data columns when the input can read narrower (a SpiralDB source), else whole.
+) -> pa.Table:
+    """Return the input's table for a column selection that keeps ``kept_data``.
 
-    The rows of the kept columns are those of the whole read: the caller drops only
-    the columns present.
+    A source that can scan fewer columns (``SourceProtocol.projected_table``)
+    reads only those the selection keeps (ITL-1776); any other input is read
+    whole. The selection keeps its own rule: it decides what to keep from the
+    whole input's keys and drops the removed columns that are present, so its
+    result, identity and route are those of the whole read (a narrowed input
+    stream would instead meet the "nothing to drop" shortcut).
     """
-    narrower = getattr(stream, "read_data_columns", None)
-    reader = narrower(frozenset(kept_data)) if callable(narrower) else None
-    return (stream if reader is None else reader).as_table(columns=columns)
+    if isinstance(stream, SourceProtocol):
+        projected = stream.projected_table(kept_data, columns=columns)
+        if projected is not None:
+            return projected
+    return stream.as_table(columns=columns)
 
 
 def require_a_data_column(remaining: Collection[str]) -> None:
@@ -263,13 +272,13 @@ class SelectDataColumns(UnaryOperator):
         # A data-tag whose data column is removed keeps its column as a plain
         # tag with the same values (specification section 7.2).
         data_tags = stream_data_tags(stream)
+        dropped = {
+            *(c for c in data_columns_to_drop if c not in data_tags),
+            *associated_source_fields,
+        }
+        # A source that scanned fewer columns has left some out already.
         modified_table = table.drop_columns(
-            [
-                c
-                for c in [c for c in data_columns_to_drop if c not in data_tags]
-                + associated_source_fields
-                if c in table.column_names
-            ]
+            [c for c in table.column_names if c in dropped]
         )
 
         return ArrowTableStream._from_derived_table(
@@ -557,20 +566,26 @@ class DropDataColumns(UnaryOperator):
         associated_source_columns = [
             f"{constants.SOURCE_PREFIX}{c}" for c in columns_to_drop
         ]
-        table = stream.as_table(
-            columns={
+        table = _input_table(
+            stream,
+            [c for c in data_columns if c not in columns_to_drop],
+            {
                 "source": True,
                 "system_tags": True,
                 "context": True,
                 "sort_by_tags": False,
-            }
+            },
         )
         # A data-tag whose data column is removed keeps its column as a plain
         # tag with the same values (specification section 7.2).
         data_tags = stream_data_tags(stream)
+        dropped = {
+            *(c for c in columns_to_drop if c not in data_tags),
+            *associated_source_columns,
+        }
+        # A source that scanned fewer columns has left some out already.
         modified_table = table.drop_columns(
-            [c for c in columns_to_drop if c not in data_tags]
-            + associated_source_columns
+            [c for c in table.column_names if c in dropped]
         )
 
         return ArrowTableStream._from_derived_table(

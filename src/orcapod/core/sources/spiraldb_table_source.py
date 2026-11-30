@@ -47,11 +47,18 @@ import asyncio
 import copy
 import dataclasses
 import os
-from collections.abc import AsyncIterator, Collection, Generator, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Collection,
+    Generator,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
 
 import pyarrow as pa
 from typing_extensions import override
@@ -82,6 +89,7 @@ from orcapod.databases.spiraldb_connector import (
     require_same_process,
 )
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
+from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import check_float_equalities, check_restriction
 from orcapod.utils import arrow_utils
@@ -374,8 +382,6 @@ class SpiralDBTableSource(RootSource):
         self._pid = os.getpid()
         self._closed = False
         self._condition = Condition()
-        # PROTOTYPE (ITL-1776): the table columns a projected reader scans.
-        self._read_columns: frozenset[str] | None = None
         self._limit = limit
         self._max_rows = max_rows
         self._batch_rows = batch_rows
@@ -667,37 +673,6 @@ class SpiralDBTableSource(RootSource):
         duplicate._content_hash_cache = {}
         duplicate._pipeline_hash_cache = {}
         return duplicate
-
-    def read_data_columns(self, columns: Collection[str]) -> "SpiralDBTableSource | None":
-        """PROTOTYPE (ITL-1776): a reader of this source's rows with only ``columns``
-        among the data columns, or ``None`` when that is every data column.
-
-        Every tag column and every key column is read (record ids, system tags and
-        source-info tokens are those of the whole read); the system-tag column names
-        keep the whole source's schema hash. The returned object is a reader only:
-        its keys and zero-row table are the narrowed ones, its identity the source's.
-        """
-        tag_columns, data_columns = self._stream.keys()
-        kept = [c for c in data_columns if c in columns or c in tag_columns]
-        if len(kept) == len(data_columns):
-            return None
-        reader = self._copy()
-        copies = set(self._tags_as_data.values())
-        reader._read_columns = frozenset(
-            {*tag_columns, *self._key_columns, *(c for c in kept)}
-            | {k for k, v in self._tags_as_data.items() if v in kept}
-        ) - (copies - set(kept))
-        # The narrowed zero-row template: the user columns the reader returns.
-        reader._stream = self._builder.build(
-            self._stream.as_table().select(
-                [*tag_columns, *(c for c in kept if c not in tag_columns)]
-            ),
-            tag_columns=self._tag_columns,
-            source_name=self._source_name,
-            kind_part=self.kind_part(),
-            data_tags=self._data_tags,
-        ).stream
-        return reader
 
     def _apply_restriction(self, condition: Condition) -> None:
         """Add ``condition`` to the condition this source reads under, in place.
@@ -1013,7 +988,10 @@ class SpiralDBTableSource(RootSource):
             ) from exc
 
     def _batch_streams(
-        self, *, with_source_info: bool = True
+        self,
+        *,
+        with_source_info: bool = True,
+        table_columns: Sequence[str] | None = None,
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once and yield its rows as streams of at most ``batch_rows`` rows.
 
@@ -1021,6 +999,7 @@ class SpiralDBTableSource(RootSource):
 
         Args:
             with_source_info: As for ``_read_batches``.
+            table_columns: As for ``_read_batches``.
 
         Raises:
             SourceTooLargeError: If the read would return, or returns, more than
@@ -1036,6 +1015,7 @@ class SpiralDBTableSource(RootSource):
             limit=self._limit,
             max_rows=self._max_rows,
             with_source_info=with_source_info,
+            table_columns=table_columns,
         )
 
     def _read_batches(
@@ -1046,6 +1026,7 @@ class SpiralDBTableSource(RootSource):
         limit: int | None,
         max_rows: int | None,
         with_source_info: bool = True,
+        table_columns: Sequence[str] | None = None,
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once, reading at most ``limit`` rows, in streams of ``batch_rows``.
 
@@ -1059,6 +1040,9 @@ class SpiralDBTableSource(RootSource):
             with_source_info: Whether each stream holds its rows' source-info tokens.
                 ``False`` only where the caller returns no source-info column and
                 hashes no row (``_whole_table``): the streams then hold null tokens.
+            table_columns: The table columns to scan, in the table's order; ``None``
+                scans every column. Only ``projected_table`` passes them, and they
+                always hold every tag and key column (ITL-1776).
 
         Raises:
             SourceTooLargeError: If the read would return, or returns, more than
@@ -1083,18 +1067,21 @@ class SpiralDBTableSource(RootSource):
         seen = 0
         # Keys must be unique across the whole read, not only within a slice.
         identifiers: set[str] = set()
-        read_columns = self._read_columns
         expected_schema = self._table_schema
-        if read_columns is not None:
+        if table_columns is not None:
+            scanned = set(table_columns)
             expected_schema = pa.schema(
-                [f for f in self._table_schema if f.name in read_columns],
-                metadata=self._table_schema.metadata,
+                [f for f in self._table_schema if f.name in scanned],
+                metadata=cast(
+                    "dict[bytes | str, bytes | str] | None",
+                    self._table_schema.metadata,
+                ),
             )
         for batch in table.scan_batches(
             where=None if self._condition.is_empty else self._condition,
             limit=limit,
             asof=asof,
-            columns=None if read_columns is None else expected_schema.names,
+            columns=None if table_columns is None else expected_schema.names,
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
@@ -1125,15 +1112,6 @@ class SpiralDBTableSource(RootSource):
                         "must be unique, so each row has its own identifier"
                     )
                 rows = self._with_tag_copies(rows)
-                if read_columns is not None:
-                    # Copies a projected read does not return.
-                    rows = rows.select(
-                        [
-                            c
-                            for c in rows.column_names
-                            if c in read_columns or c not in self._tags_as_data.values()
-                        ]
-                    )
                 if not rows.num_rows:
                     continue
                 identifiers.update(tokens)
@@ -1187,6 +1165,50 @@ class SpiralDBTableSource(RootSource):
             columns=columns,
             all_info=all_info,
         )
+
+    @override
+    def projected_table(
+        self,
+        data_columns: Collection[str],
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+    ) -> "pa.Table | None":
+        """Scan only the columns needed for ``data_columns`` (ITL-1776).
+
+        The table is ``as_table(columns=columns)`` without the data columns not in
+        ``data_columns`` and their source-info columns: the other columns, rows,
+        values, types, record ids, system tags (named with the whole source's
+        schema hash) and source-info tokens are those of the whole read. The scan
+        reads every tag column, every key column (the record ids are built from
+        them), the key column behind each ``tags_as_data`` copy, and the columns of
+        the ``where`` condition (dropped after the comparison); of the other
+        columns, only those in ``data_columns``. With no rows, the whole source's
+        zero-row table without the same columns: never computed from a read.
+
+        Returns:
+            The table, or ``None`` when ``data_columns`` names every data column
+            that is not a tag (nothing would be left unread).
+        """
+        tag_columns, data_keys = self._stream.keys()
+        wanted = set(data_columns)
+        unread = {c for c in data_keys if c not in wanted and c not in tag_columns}
+        if not unread:
+            return None
+        keys = set(self._key_columns)
+        table_columns = [
+            c for c in self._table_schema.names if c not in unread or c in keys
+        ]
+        config = ColumnConfig.handle_config(columns)
+        table = self._whole_table(
+            self._batch_streams(
+                with_source_info=_reads_source_info(config),
+                table_columns=table_columns,
+            ),
+            columns=columns,
+            all_info=False,
+        )
+        dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
+        return table.drop_columns([c for c in table.column_names if c in dropped])
 
     def _whole_table(
         self,

@@ -558,15 +558,14 @@ class SpiralDBTable:
     ) -> Iterator[pa.RecordBatch]:
         """Yield prepared Arrow batches from this resolved table in key order.
 
-        PROTOTYPE (ITL-1776): ``columns`` names the columns to read (in the
-        snapshot's order); ``None`` reads every column. A condition's columns are read
-        too and removed after any local filter.
-
         Args:
             where: Equalities and ranges of columns, all of which must hold
                 (``SpiralDBConnector.scan_batches``).
             limit: Read at most this many matching rows.
             asof: Read this version.
+            columns: The columns to read; ``None`` reads every column. Each batch
+                holds them in the snapshot's order. The columns of ``where`` are
+                scanned too, and removed after any comparison made here (ITL-1776).
 
         Raises:
             ValueError: If ``where`` holds anything else, or a range of a column whose
@@ -707,14 +706,22 @@ class _Reading:
         self._accepted = found
 
     def projected(self, names: Sequence[str]) -> _Reading:
-        """PROTOTYPE (ITL-1776): this reading restricted to ``names``."""
+        """Return this reading restricted to the columns ``names`` (ITL-1776).
+
+        The schemas keep the snapshot's column order and metadata; the non-null
+        checks keep only the paths under a kept column.
+        """
         duplicate = copy(self)
         kept = set(names)
         duplicate.found = pa.schema(
-            [f for f in self.found if f.name in kept], metadata=self.found.metadata
+            [f for f in self.found if f.name in kept],
+            metadata=cast("dict[bytes | str, bytes | str] | None", self.found.metadata),
         )
         duplicate.schema = pa.schema(
-            [f for f in self.schema if f.name in kept], metadata=self.schema.metadata
+            [f for f in self.schema if f.name in kept],
+            metadata=cast(
+                "dict[bytes | str, bytes | str] | None", self.schema.metadata
+            ),
         )
         duplicate._paths = frozenset(p for p in self._paths if p[0] in kept)
         duplicate._accepted = duplicate.found

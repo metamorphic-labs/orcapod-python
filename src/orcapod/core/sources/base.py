@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from orcapod import contexts
@@ -398,6 +398,29 @@ class RootSource(StreamBase):
     def row_limit(self) -> int | None:
         """The most rows this source reads (ITL-1218): ``None``, no limit, unless
         its kind can be limited (``SpiralDBTableSource(limit=...)``)."""
+        return None
+
+    def projected_table(
+        self,
+        data_columns: Collection[str],
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+    ) -> "pa.Table | None":
+        """Read only the columns needed for ``data_columns``, when this kind can.
+
+        Asked by a column selection placed directly on the source (ITL-1776):
+        ``SelectDataColumns``, ``DropDataColumns``, ``SelectColumns`` and
+        ``DropColumns``. A kind that can scan fewer columns returns
+        ``as_table(columns=columns)`` without the data columns not in
+        ``data_columns`` (never a tag column, also a data-tag) and their
+        source-info columns; everything else in it is what the whole read gives.
+        It is an execution detail: no identity, schema, record id or stored path
+        depends on it.
+
+        Returns:
+            ``None``: the source is read whole. ``SpiralDBTableSource`` scans fewer
+            columns.
+        """
         return None
 
     # -------------------------------------------------------------------------
