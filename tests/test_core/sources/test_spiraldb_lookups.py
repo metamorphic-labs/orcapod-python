@@ -1,8 +1,9 @@
 """Count SDK calls for sources and jobs using the repository's spiral-sdk fake.
 
 Construction and each freshness check get metadata from one lookup (ITL-1350).
-Each read has its own table lookup, including reads that also count rows,
-and the source reuses its SDK client (ITL-1431).
+A read makes no metadata call: it scans the table handle kept from the build, a
+snapshot of the pinned version, which a check replaces when it pins a newer one
+(ITL-1774). The source reuses its SDK client (ITL-1431).
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import collections
 import gc
+import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -24,6 +27,7 @@ from orcapod.databases import (
     SpiralDBConnector,
 )
 from orcapod.databases.spiraldb_schema_table import SCHEMA_TABLE
+from orcapod.errors import InputValidationError
 from orcapod.operators import SelectColumns
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.sources import SpiralDBTableSource
@@ -261,7 +265,8 @@ def test_restricted_copy_keeps_client_after_parent_closes(
     source.close()
     calls.clear()
     assert sorted(cast("list[int]", restricted.as_table()["k"].to_pylist())) == [0, 2]
-    assert calls == {"lookup": 1, "open_schemas": 1, "schema": 1, "scan": 1}
+    # The copy reads the parent's pinned handle through its own connector.
+    assert calls == {"scan": 1}
     restricted.close()
 
 
@@ -315,21 +320,15 @@ def test_each_read_resolves_once_and_reuses_its_client(
             else cast("list[int]", source.as_table()["k"].to_pylist())
         )
         assert sorted(keys) == expected
-        assert calls == {"lookup": 1, "open_schemas": 1, "schema": 1, "scan": 1} | (
-            {} if restricted or round_ else {"count": 1}
-        )
+        # No lookup, schema or schema-table read: the pinned handle is reused.
+        assert calls == {"scan": 1} | ({} if restricted or round_ else {"count": 1})
 
     calls.clear()
     head = source.head(1)
     assert head.table.num_rows == 1
     assert head.total_rows == 3
     # The count was made by the reads above (or is made here, after a restricted read).
-    assert calls == {
-        "lookup": 1,
-        "open_schemas": 1,
-        "schema": 1,
-        "scan": 1,
-    } | ({"count": 1} if restricted else {})
+    assert calls == {"scan": 1} | ({"count": 1} if restricted else {})
 
 
 @pytest.mark.parametrize(
@@ -389,29 +388,88 @@ def test_copy_keeps_its_original_endpoint(tmp_path: Path, async_read: bool) -> N
             assert restricted.as_table()["x"].to_pylist() == [14]
 
 
-@pytest.mark.parametrize("asof", [None, 1])
-@pytest.mark.parametrize("mode", ["table", "iter", "async", "head", "count"])
-def test_each_read_refuses_a_replacement_before_scanning(
-    calls: collections.Counter[str], asof: int | None, mode: str
-) -> None:
-    source = _source("plain", asof=asof)
+def _replace_the_table() -> None:
+    """Drop ``default.t`` and create it again under the same name, with one row."""
     project = fake_spiral_sdk.ExternalProject(_PROJECT)
     project.drop_table("default.t")
     keys, layout = _ARRANGED["keys"], _ARRANGED["layout"]
     replacement = project.create_table("default.t", key_schema=_keys(keys))
     replacement.write(_rows(layout, [0]))
     replacement.record(_schema(layout))
-    reads: dict[str, Callable[[], object]] = {
+
+
+def _bare_reads(source: SpiralDBTableSource) -> dict[str, Callable[[], object]]:
+    """Every public read of a source on its own, outside a run."""
+    return {
         "table": source.as_table,
         "iter": lambda: list(source.iter_data()),
         "async": lambda: asyncio.run(_async_x(source)),
         "head": lambda: source.head(1),
         "count": lambda: source.row_count_estimate,
     }
+
+
+@pytest.mark.parametrize("asof", [None, 1])
+@pytest.mark.parametrize("mode", ["table", "iter", "async", "head", "count"])
+def test_a_bare_read_of_a_replaced_table_reads_only_the_pinned_snapshot(
+    calls: collections.Counter[str], asof: int | None, mode: str
+) -> None:
+    """ITL-1774: a read outside a run scans the pinned snapshot of the source's own
+    table id, never the table now under the name. The fake removes a dropped table's
+    versions, so the pinned snapshot cannot be read: the read raises an error that
+    names the table, and returns no row."""
+    source = _source("plain", asof=asof)
+    _replace_the_table()
+    calls.clear()
+    with pytest.raises(Exception) as raised:  # noqa: B017  # the store's own error
+        reads = _bare_reads(source)[mode]()
+        pytest.fail(f"a gone snapshot was read as {reads!r}")
+    assert f"{_PROJECT}/default/t" in " ".join(getattr(raised.value, "__notes__", []))
+    # No lookup: the replacement under the name is never opened by a read.
+    assert "lookup" not in calls
+
+
+@pytest.mark.parametrize("mode", ["table", "iter", "async", "head", "count"])
+def test_a_bare_read_never_sees_a_version_newer_than_the_pinned_one(
+    calls: collections.Counter[str], mode: str
+) -> None:
+    """ITL-1774: rows written after the source pinned its version are read only after
+    a check pins the newer version (the handle is replaced with it)."""
+    source = _source("plain")
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    calls.clear()
+    _bare_reads(source)[mode]()
+    assert "lookup" not in calls
+    assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2]
+    assert source.row_count_estimate == 3
+    assert source.check_for_new_data()
+    assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2, 3]
+    assert source.row_count_estimate == 4
+
+
+@pytest.mark.parametrize("run", ["sync", "async", "node", "load_only"])
+def test_a_run_over_a_replaced_table_refuses_before_scanning(
+    calls: collections.Counter[str], run: str
+) -> None:
+    """A run checks its sources first, and the check refuses a table dropped and
+    created again before any row is scanned (ITL-1774 moved the refusal from each
+    read to the check)."""
+    source = _source("plain")
+    job = PipelineJob(name="lookups", database=InMemoryArrowDatabase())
+    with job:
+        SelectColumns(["subject", "k", "x", "y"])(source, label="read")
+    _replace_the_table()
+    runs: dict[str, Callable[[], object]] = {
+        "sync": job.run,
+        "async": lambda: job.run(orchestrator=AsyncPipelineOrchestrator()),
+        "node": job.nodes["read"].run,
+        "load_only": lambda: job.run(load_only=True),
+    }
     calls.clear()
     with pytest.raises(ValueError, match="dropped and created again"):
-        reads[mode]()
-    assert calls == {"lookup": 1}
+        runs[run]()
+    assert "scan" not in calls and "count" not in calls
 
 
 def test_two_async_job_readers_use_the_restricted_sources_endpoint(
@@ -449,10 +507,11 @@ def test_job_reuses_client_but_refreshes_table_each_run(
     calls.clear()
     job.run(orchestrator=runner)
     assert job.nodes["read"].as_table().num_rows == 3
+    # The run's check looks the table up once; its read reuses the pinned handle.
     assert calls == {
-        "lookup": 2,
-        "open_schemas": 2,
-        "schema": 2,
+        "lookup": 1,
+        "open_schemas": 1,
+        "schema": 1,
         "count": 1,
         "scan": 1,
     }
@@ -479,6 +538,12 @@ def test_freshness_catches_metadata_schema_changes(
     with pytest.raises(ValueError, match="the table has column .x."):
         source.check_for_new_data()
     assert calls == {"lookup": 1, "open_schemas": 1, "read_schemas": 1, "schema": 1}
+    # Every later read refuses too, before it scans (ITL-1774).
+    calls.clear()
+    for read in _bare_reads(source).values():
+        with pytest.raises(ValueError, match="the table has column .x."):
+            read()
+    assert calls == {}
 
 
 def test_freshness_pins_newer_version(calls: collections.Counter[str]) -> None:
@@ -534,3 +599,204 @@ def test_the_arrangements_give_the_same_rows_and_pipeline_hash(
             assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2])
         assert first.pipeline_hash() == second.pipeline_hash()
         assert first.content_hash() != second.content_hash()
+
+
+def test_has_newer_version_tells_staleness_without_moving_anything(
+    calls: collections.Counter[str],
+) -> None:
+    """ITL-1774: ``has_newer_version`` makes one lookup, reads no row and moves
+    nothing; ``check_for_new_data`` moves the pin, after which it reports current."""
+    source = _source("plain")
+    pinned = source.pinned_version
+    assert pinned is not None
+    calls.clear()
+    assert source.has_newer_version() is False
+    assert calls == {"lookup": 1}
+
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    modified = source.last_modified
+    calls.clear()
+    assert source.has_newer_version() is True
+    assert calls == {"lookup": 1}
+    # Nothing moved: the pin, the modified time and what a read returns.
+    assert source.pinned_version == pinned
+    assert source.last_modified == modified
+    assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2]
+
+    assert source.check_for_new_data() is True
+    assert source.pinned_version is not None and source.pinned_version > pinned
+    assert source.has_newer_version() is False
+    assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2, 3]
+
+
+def test_a_given_version_never_moves_but_reports_a_newer_one(
+    calls: collections.Counter[str],
+) -> None:
+    source = _source("plain", asof=1)
+    assert source.pinned_version == 1
+    assert source.has_newer_version() is False
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    assert source.has_newer_version() is True
+    assert source.check_for_new_data() is False
+    assert source.pinned_version == 1
+
+
+def test_has_newer_version_refuses_a_replaced_table(
+    calls: collections.Counter[str],
+) -> None:
+    source = _source("plain")
+    _replace_the_table()
+    with pytest.raises(ValueError, match="dropped and created again"):
+        source.has_newer_version()
+    # A query, not a check: a read still scans the pinned snapshot (which the fake
+    # removed with the dropped table), rather than raising the check's refusal.
+    with pytest.raises(Exception) as raised:  # noqa: B017  # the store's own error
+        source.as_table()
+    assert "dropped and created again" not in str(raised.value)
+
+
+def test_head_and_the_preview_never_ask_for_a_newer_version(
+    calls: collections.Counter[str],
+) -> None:
+    source = _source("plain")
+    calls.clear()
+    source.head(1)
+    source._repr_html_()  # pyright: ignore[reportPrivateUsage]  # the notebook preview
+    assert "lookup" not in calls
+
+
+def test_a_check_of_a_given_version_reads_its_record_again_without_moving(
+    calls: collections.Counter[str],
+) -> None:
+    """CodeRabbit on #675: a source built with ``asof`` reads its own version's schema
+    record again at each check (reads reuse the build's), refuses on a record that
+    cannot be read, and never moves its pin."""
+    source = _source("plain", asof=1)
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    calls.clear()
+    assert source.check_for_new_data() is False
+    assert source.pinned_version == 1
+    assert calls["lookup"] == 1 and calls["read_schemas"] == 0
+    assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2]
+
+    changed = pa.schema(
+        [
+            _FIELDS[n].with_nullable(True) if n == "x" else _FIELDS[n]
+            for n in _ARRANGED["layout"]
+        ]
+    )
+    table.record(changed)
+    with pytest.raises(ValueError, match="the table has column .x."):
+        source.check_for_new_data()
+    calls.clear()
+    for read in _bare_reads(source).values():
+        with pytest.raises(ValueError, match="the table has column .x."):
+            read()
+    assert calls == {}
+    assert source.pinned_version == 1
+
+
+def test_a_check_of_a_given_version_refuses_a_replaced_table(
+    calls: collections.Counter[str],
+) -> None:
+    source = _source("plain", asof=1)
+    _replace_the_table()
+    with pytest.raises(ValueError, match="dropped and created again"):
+        source.check_for_new_data()
+    calls.clear()
+    with pytest.raises(ValueError, match="dropped and created again"):
+        source.as_table()
+    assert calls == {}
+
+
+@pytest.mark.parametrize("asof", [None, 1])
+def test_a_missing_table_found_by_a_check_is_refused_by_every_read(
+    calls: collections.Counter[str], asof: int | None
+) -> None:
+    """CodeRabbit on #675: a table dropped (and not created again) is refused by the
+    check and then by every read, before scanning."""
+    source = _source("plain", asof=asof)
+    fake_spiral_sdk.ExternalProject(_PROJECT).drop_table("default.t")
+    with pytest.raises(ValueError, match="not found"):
+        source.check_for_new_data()
+    calls.clear()
+    for read in _bare_reads(source).values():
+        with pytest.raises(ValueError, match="not found"):
+            read()
+    assert calls == {}
+
+
+def test_checks_of_one_source_run_one_at_a_time(
+    calls: collections.Counter[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CodeRabbit on #675: overlapping checks of one source are serialized, so the
+    refusal reads always hold the verdict of the check that finished last."""
+    source = _source("plain")
+    inside = 0
+    most = 0
+    guard = threading.Lock()
+    original = SpiralDBTableSource._check_table  # pyright: ignore[reportPrivateUsage]  # the serialized step
+
+    def slow(self: SpiralDBTableSource) -> bool:
+        nonlocal inside, most
+        with guard:
+            inside += 1
+            most = max(most, inside)
+        time.sleep(0.05)
+        try:
+            return original(self)
+        finally:
+            with guard:
+                inside -= 1
+
+    monkeypatch.setattr(SpiralDBTableSource, "_check_table", slow)
+    threads = [threading.Thread(target=source.check_for_new_data) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert most == 1
+
+
+def test_a_check_refusing_a_reserved_system_tag_column_is_held_by_every_read(
+    calls: collections.Counter[str],
+) -> None:
+    """CodeRabbit on #675: a check that refuses because the table now has a column in
+    the system-tag namespace (an ``InputValidationError``, not a ``ValueError``) is
+    held like every other refusal: every later read refuses with it, before
+    scanning, until a check accepts the table again."""
+    source = _source("plain")
+    layout = _ARRANGED["layout"]
+    reserved = "_tag_source_id::x"
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    widened = _rows(layout, [0, 1, 2]).append_column(
+        pa.field(reserved, pa.large_string()), pa.array(["r"] * 3, pa.large_string())
+    )
+    table.write(widened)
+    table.record(widened.schema)
+    with pytest.raises(InputValidationError, match="reserved for Orcapod"):
+        source.check_for_new_data()
+    calls.clear()
+    for read in _bare_reads(source).values():
+        with pytest.raises(InputValidationError, match="reserved for Orcapod"):
+            read()
+    assert calls == {}
+
+
+def test_a_given_older_version_is_prepared_at_build(
+    calls: collections.Counter[str],
+) -> None:
+    """CodeRabbit on #675: a source built with an ``asof`` older than the table's
+    latest version prepares that version's schema and schema record at build, so its
+    first read makes no metadata read (ITL-1774)."""
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    source = _source("plain", asof=1)
+    calls.clear()
+    keys = sorted(cast("list[int]", source.as_table()["k"].to_pylist()))
+    assert keys == [0, 1, 2]
+    assert "schema" not in calls and "read_schemas" not in calls
+    assert "open_schemas" not in calls and "lookup" not in calls

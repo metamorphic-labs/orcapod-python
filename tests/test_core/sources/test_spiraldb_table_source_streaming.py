@@ -123,7 +123,8 @@ class TestNoRowIsReadUntilAsked:
         assert empty.schema == rows.as_table(all_info=True).schema
 
     def test_a_metadata_change_after_construction_is_refused(self, project):
-        """Field metadata changed after construction fails the read: rebuild needed."""
+        """Field metadata changed after construction fails the check, and every read
+        after it (ITL-1774: a read reuses the schema the build read): rebuild needed."""
         source = SpiralDBTableSource(_PROJECT, "event", tag_only_columns=True)
         marked = _rows([1]).cast(
             pa.schema(
@@ -136,10 +137,11 @@ class TestNoRowIsReadUntilAsked:
         )
         project.table("default.event").record(marked.schema)
 
-        with pytest.raises(
-            ValueError, match="column 'amplitude'.*build the source again"
-        ):
-            source.as_table()
+        for read in (source.check_for_new_data, source.as_table):
+            with pytest.raises(
+                ValueError, match="(?i)column 'amplitude'.*build the source again"
+            ):
+                read()
 
     def test_a_table_with_key_columns_only_is_refused(self, project):
         """A table never written, holding key columns only, is refused."""
@@ -308,13 +310,11 @@ class TestRestrictions:
         assert source.to_config()["asof"] == 1
 
     def test_a_given_version_zero_is_used(self, project):
-        """An ``asof`` of ``0`` is passed to the scan and saved, not taken as unset."""
+        """Version zero remains pinned for the empty read and subsequent check."""
         source = SpiralDBTableSource(_PROJECT, "event", asof=0, tag_only_columns=True)
-
-        source.as_table()
-
-        assert fake_spiral_sdk.scan_log[-1].kwargs["asof"] == 0
-        assert source.to_config()["asof"] == 0
+        assert source.pinned_version == 0
+        assert source.check_for_new_data() is False
+        assert source.as_table().num_rows == 0
 
 
 class TestRowCap:
@@ -425,8 +425,11 @@ class TestIdentity:
         # The record id is the row's key, not the source: the same key, the same id
         # (ITL-1154); the source-id system tag tells the two tables' rows apart.
         assert _record_ids(after)[1] == before_ids[1]
-        with pytest.raises(ValueError, match="dropped and created again"):
-            before.as_table()
+        # The check (which every run makes first) refuses the old source, and so does
+        # every read after it (ITL-1774).
+        for read in (before.check_for_new_data, before.as_table):
+            with pytest.raises(ValueError, match="dropped and created again"):
+                read()
 
     def test_restrictions_do_not_change_identity(self, project):
         """Restrictions on the read leave the source id and both hashes unchanged."""
