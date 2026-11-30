@@ -6,15 +6,16 @@ import asyncio
 import io
 import json
 import os
+import re
 import subprocess
 import sys
-from collections.abc import Collection
-from dataclasses import asdict
+from collections.abc import Collection, Sequence
+from dataclasses import asdict, replace
 from datetime import datetime, timezone, tzinfo
 from itertools import count, product
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 from uuid import UUID
 from zipfile import ZipFile
@@ -24,18 +25,30 @@ from deltalake import DeltaTable
 from typing_extensions import override
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod.channels import ReadableChannel, WritableChannel
+from orcapod.core.nodes.operator_node import OperatorNode
+from orcapod.core.nodes.source_node import slot_name_for
 from orcapod.core.operators import Join, SelectDataColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
-from orcapod.errors import UnboundSourceError
+from orcapod.errors import InconsistentSourceError, UnboundSourceError
 from orcapod.pipeline import StatusObserver
+from orcapod.pipeline.base import InvocationGraph
 from orcapod.pipeline.observer import NoOpObserver
+from orcapod.pipeline.pod_invocation import FunctionInvocation
+from orcapod.pipeline.run_summary import RunSummary
 from orcapod.pipeline.serialization import OPERATOR_REGISTRY, register_operator
-from orcapod.protocols.core_protocols import ArgumentGroup, StreamProtocol
+from orcapod.protocols.core_protocols import (
+    ArgumentGroup,
+    DataProtocol,
+    FunctionPodProtocol,
+    StreamProtocol,
+    TagProtocol,
+)
 from orcapod.sources import CSVSource, DictSource
-from orcapod.types import SchemaLike
+from orcapod.types import ColumnConfig, ContentHash, Schema, SchemaLike
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN = "a8c808e7e6c37532c7c3828f0fe5c2a9d7a4c21b"
+MAIN = "c43240e863f9965ab9fb531c2c67caf210f88977"
 CALLS: list[int] = []
 
 
@@ -175,6 +188,49 @@ class IdentifiedOrderedJoin(OrderedJoin):
         return ("ordered_join", 1)
 
 
+class ChooseFirst(IdentifiedOrderedJoin):
+    """Return the first input so swapping arguments changes the result."""
+
+    @override
+    def validate_nonzero_inputs(self, *streams: StreamProtocol) -> None:
+        pass
+
+    @override
+    def output_schema(
+        self,
+        *streams: StreamProtocol,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+        all_info: bool = False,
+    ) -> tuple[Schema, Schema]:
+        return streams[0].output_schema(columns=columns, all_info=all_info)
+
+    @override
+    def static_process(self, *streams: StreamProtocol) -> StreamProtocol:
+        return streams[0]
+
+    @override
+    async def async_execute(
+        self,
+        inputs: Sequence[ReadableChannel[tuple[TagProtocol, DataProtocol]]],
+        output: WritableChannel[tuple[TagProtocol, DataProtocol]],
+        *,
+        input_pipeline_hashes: Sequence[ContentHash],
+    ) -> None:
+        async def drain() -> None:
+            async for _ in inputs[1]:
+                pass
+
+        async with asyncio.TaskGroup() as tasks:
+            _ = tasks.create_task(drain())
+            async for pair in inputs[0]:
+                await output.send(pair)
+        await output.close()
+
+    @override
+    def identity_structure(self) -> tuple[str, int]:
+        return ("choose_first", 1)
+
+
 class IdentifiedSelect(CustomSelect):
     @override
     def argument_symmetry(self, streams: Collection[StreamProtocol]) -> ArgumentGroup:
@@ -286,6 +342,7 @@ def custom_operator_case(
         "loaded": loaded,
         "saved": saved,
         "resaved": path.read_bytes().decode(),
+        "operators": sorted(job.operator_pods),
     }
 
 
@@ -327,11 +384,267 @@ def test_custom_operator_execution_matrix(
     main = probe(baseline, *args)
     branch = probe(ROOT / "src", *args)
     assert branch.keys() == main.keys()
+    ordered = operator in {"OrderedJoin", "IdentifiedOrderedJoin"}
     for key, outcome in branch.items():
-        assert outcome == main[key], key
+        if ordered:
+            # Main used commutative hashes even for these declared tuple groups.
+            assert outcome["live"] == main[key]["live"], key
+            assert outcome["loaded"] == main[key]["loaded"], key
+            assert outcome["saved"] == outcome["resaved"], key
+            if key.endswith("reverse-shared"):
+                assert outcome["operators"] == ["first", "second"], key
+                assert main[key]["operators"] == ["first"], key
+        else:
+            assert outcome == main[key], key
         for phase in ("live", "loaded"):
             assert outcome[phase]["ok"], (key, phase)
             assert len(outcome[phase]["rows"]) == 2, (key, phase)
+
+
+def run_job(job: PipelineJob, mode: str, *, load_only: bool = False) -> RunSummary:
+    return (
+        asyncio.run(job.run_async(load_only=load_only))
+        if mode == "async"
+        else job.run(load_only=load_only)
+    )
+
+
+def ordered_case(receiver: str, mode: str) -> dict[str, list[int]]:
+    a, b = source("a", 3), source("b", 8)
+    database = InMemoryArrowDatabase()
+    graph = (
+        Pipeline("ordered")
+        if receiver == "pipeline"
+        else PipelineJob(database=database)
+    )
+    with graph:
+        _ = double.pod(ChooseFirst()(a, b, label="left"), label="first")
+        _ = double.pod(ChooseFirst()(b, a, label="right"), label="second")
+    job = (
+        graph
+        if isinstance(graph, PipelineJob)
+        else PipelineJob.from_pipeline(
+            graph, sources={"a": a, "b": b}, database=database
+        )
+    )
+    assert run_job(job, mode).ok
+    return {
+        label: sorted(node.as_table()["out"].to_pylist())
+        for label, node in job.function_pods.items()
+    }
+
+
+@pytest.mark.parametrize("receiver", ["job", "pipeline"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_r83_ordered_custom_operator_keeps_both_branches(
+    baseline: Path | None, receiver: str, mode: str
+) -> None:
+    actual = ordered_case(receiver, mode)
+    assert actual == {"first": [6, 8], "second": [16, 18]}
+    if baseline is not None:
+        main = probe(baseline, "ordered", receiver, mode)
+        assert main == {"first": actual["first"]}
+
+
+@pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])
+@pytest.mark.parametrize("replace_export", [False, True])
+def test_r84_import_refuses_a_foreign_invocation_output(
+    baseline: Path | None,
+    receiver: type[Pipeline] | type[PipelineJob],
+    replace_export: bool,
+) -> None:
+    with Pipeline("original") as original:
+        first = double.pod(source("a", 3), label="first")
+        _ = increment.pod(first, label="second")
+    with Pipeline("foreign") as foreign:
+        _ = double.pod(source("foreign", 8), label="foreign")
+    exported = original.to_invocations()
+    assert set(receiver.from_invocations(exported).nodes) == {"a", "first", "second"}
+    invocations = (
+        exported.invocations[0],
+        FunctionInvocation(
+            cast("FunctionPodProtocol", increment.pod), (foreign.foreign,), "second"
+        ),
+    )
+    outputs = (foreign.foreign, exported.outputs[1])
+    malformed = (
+        replace(exported, invocations=invocations, outputs=outputs)
+        if replace_export
+        else InvocationGraph(invocations, exported.source_streams, outputs)
+    )
+    kind = "job" if receiver is PipelineJob else "pipeline"
+    message = (
+        f"Capturing source slot 'foreign' from outside this {kind} is not supported "
+        "yet (ITL-1559). Pass the source itself, or use node.as_source() to read "
+        "another job's stored results."
+    )
+    with pytest.raises(InconsistentSourceError, match=f"^{re.escape(message)}$"):
+        _ = receiver.from_invocations(malformed)
+    assert set(receiver.from_invocations(exported).nodes) == {"a", "first", "second"}
+    if baseline is not None:
+        assert probe(baseline, "exports") == {"positional_outputs": False}
+
+
+@function_pod(output_keys="result")
+def increment(out: int) -> int:
+    return out + 1
+
+
+def blueprint_boundary_case(directory: Path, case: str, mode: str) -> dict[str, Any]:
+    graph = Pipeline("boundary")
+    bindings: dict[str, StreamProtocol]
+    if case == "standalone":
+
+        def tagged(name: str, value: int) -> DictSource:
+            return DictSource(
+                [{"id": 1, "x": value}, {"id": 2, "x": value + 1}],
+                source_id=name,
+                tag_columns=["id", "x"],
+                tag_only_columns=["id"],
+            )
+
+        external = OperatorNode(
+            Join(), (tagged("a", 3), tagged("b", 3)), label="external"
+        )
+        with graph:
+            _ = external.select_tag_columns(["id"], label="second")
+        bindings = {slot_name_for(external): tagged("replacement", 8)}
+        column = "x"
+    else:
+        a = source("a", 3)
+        with graph:
+            first = double.pod(a, label="first")
+        with graph:
+            _ = increment.pod(graph.first if case == "held" else first, label="second")
+        bindings = {"a": a}
+        column = "result"
+
+    path = directory / "blueprint.json"
+    with patch("orcapod.__version__", "0.4.0"):
+        graph.save(path)
+    job = PipelineJob.from_pipeline(
+        graph, sources=bindings, database=InMemoryArrowDatabase()
+    )
+    assert run_job(job, mode).ok
+    return {
+        "nodes": sorted(graph.nodes),
+        "predecessors": sorted(
+            node.label for node in graph.dag.predecessors(graph.second)
+        ),
+        "saved": path.read_text(),
+        "rows": sorted(job.second.as_table()[column].to_pylist()),
+    }
+
+
+@pytest.mark.parametrize("case", ["held", "invocation", "standalone"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_blueprint_capture_boundary_against_main(
+    tmp_path: Path, baseline: Path | None, case: str, mode: str
+) -> None:
+    args = ("blueprint", str(tmp_path), case, mode)
+    actual = probe(ROOT / "src", *args)
+    assert actual["rows"] == ([8, 9] if case == "standalone" else [7, 9])
+    if baseline is None:
+        return
+    main = probe(baseline, *args)
+    if case == "held":
+        # R3 and R4 give different answers for the held compiled node.
+        assert main["rows"] == []
+        assert actual["predecessors"] == ["first"]
+        assert main["predecessors"] != actual["predecessors"]
+        assert main["saved"] != actual["saved"]
+    else:
+        assert actual == main
+
+
+def cross_store_case(
+    directory: Path, case: str, mode: str, action: str
+) -> dict[str, Any]:
+    directory.mkdir(parents=True, exist_ok=True)
+    database = DeltaTableDatabase(directory / "store")
+    path = directory / "job.json"
+
+    def csv_source(name: str, column: str, value: int) -> CSVSource:
+        csv_path = directory / f"{name}.csv"
+        _ = csv_path.write_text(f"id,{column}\n1,{value}\n2,{value + 1}\n")
+        return CSVSource(
+            str(csv_path), source_id=name, tag_columns=["id"], tag_only_columns=True
+        )
+
+    with (
+        patch.dict(OPERATOR_REGISTRY),
+        patch("orcapod.pipeline.job.uuid", SimpleNamespace(uuid4=lambda: UUID(int=1))),
+        patch("orcapod.__version__", "0.4.0"),
+    ):
+        register_operator("ChooseFirst", ChooseFirst)
+        register_operator("CustomJoin", CustomJoin)
+        if action == "write":
+            with PipelineJob("cross_store", database=database) as job:
+                a = csv_source("a", "x", 3)
+                if case == "commutative":
+                    b = csv_source("b", "y", 5)
+                    _ = CustomJoin()(a, b, label="first")
+                    joined = CustomJoin()(b, a, label="second")
+                    _ = adjust.pod(joined, label="result")
+                elif case == "ordered":
+                    b = csv_source("b", "x", 8)
+                    _ = double.pod(ChooseFirst()(a, b, label="left"), label="first")
+                    _ = double.pod(ChooseFirst()(b, a, label="right"), label="second")
+                else:
+                    first = double.pod(a, label="first")
+                    _ = increment.pod(first, label="second")
+            summary = run_job(job, mode)
+            job.save(path)
+        else:
+            job = PipelineJob.load(path, database=database)
+            summary = run_job(job, mode, load_only=True)
+    assert summary.ok
+    return {
+        label: {
+            "rows": sorted(
+                node.as_table()[
+                    "result" if case == "functions" and label == "second" else "out"
+                ].to_pylist()
+            ),
+            "computed": summary.nodes[label].computed,
+            "reused": summary.nodes[label].reused,
+        }
+        for label, node in job.function_pods.items()
+    }
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("case", ["functions", "commutative", "ordered"])
+def test_saved_jobs_read_each_others_stores(
+    tmp_path: Path, baseline: Path | None, case: str, mode: str
+) -> None:
+    if baseline is None:
+        pytest.skip("The frozen main revision is unavailable.")
+    branch = ROOT / "src"
+    wire = []
+    for index, (writer, reader) in enumerate(((baseline, branch), (branch, baseline))):
+        directory = tmp_path / str(index)
+        args = ("cross-store", str(directory), case, mode)
+        written = probe(writer, *args, "write")
+        read = probe(reader, *args, "read")
+        assert written.keys() == read.keys()
+        if case == "ordered":
+            assert {label: values["rows"] for label, values in written.items()} == (
+                {"first": [6, 8]}
+                if writer == baseline
+                else {"first": [6, 8], "second": [16, 18]}
+            )
+        for label, entry in written.items():
+            assert entry == {"rows": read[label]["rows"], "computed": 2, "reused": 0}
+            assert read[label]["computed"] == 0
+            assert read[label]["reused"] == 2
+        wire.append(
+            (directory / "job.json")
+            .read_bytes()
+            .replace(str(directory).encode(), b"<fixture>")
+        )
+    if case != "ordered":
+        assert wire[0] == wire[1]
 
 
 class NodeStarts(NoOpObserver):
@@ -526,5 +839,17 @@ if __name__ == "__main__":
         print(json.dumps(public_lifecycle(Path(args[1]), args[2]), default=str))
     elif args[0] == "operators":
         print(json.dumps(custom_operator_matrix(Path(args[1]), args[2])))
+    elif args[0] == "ordered":
+        print(json.dumps(ordered_case(args[1], args[2])))
+    elif args[0] == "blueprint":
+        print(json.dumps(blueprint_boundary_case(Path(args[1]), args[2], args[3])))
+    elif args[0] == "cross-store":
+        print(json.dumps(cross_store_case(Path(args[1]), args[2], args[3], args[4])))
+    elif args[0] == "exports":
+        print(
+            json.dumps(
+                {"positional_outputs": hasattr(InvocationGraph((), {}), "outputs")}
+            )
+        )
     else:
         print(json.dumps(stored_run(Path(args[0]), args[1]), default=str))

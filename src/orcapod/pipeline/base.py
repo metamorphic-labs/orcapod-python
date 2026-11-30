@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Iterator
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 from orcapod.core.identity_chains import (
@@ -264,11 +265,13 @@ class InvocationGraph:
             (sources excluded).
         source_streams: Mapping of node-key string → source stream
             (nodes whose invocation was not recorded in the pipeline).
+        outputs: Compiled outputs paired with invocations in an exported graph.
     """
 
     invocations: tuple[PodInvocation, ...]
-    source_streams: dict[str, Any]  # hash → StreamProtocol-compatible node
-    outputs: tuple[object, ...] = ()
+    source_streams: Mapping[str, StreamProtocol]
+    outputs: tuple[StreamProtocol, ...] = ()
+    _exported: bool = field(default=False, init=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -645,7 +648,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Classify a capture input and check wrappers before choosing a slot."""
         from orcapod.core.function_pod import FunctionPodStream
         from orcapod.core.nodes.function_node import FunctionJobNode
-        from orcapod.core.nodes.operator_node import OperatorJobNode
+        from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
         from orcapod.core.operators.static_output_pod import DynamicPodStream
         from orcapod.core.streams.arrow_table_stream import ArrowTableStream
         from orcapod.pipeline.restrictions import streams_beneath
@@ -661,10 +664,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             if visit in seen:
                 continue
             seen.add(visit)
-            if id(current) in imported:
-                if current is stream:
-                    resolved = imported[id(current)]
-                continue
+            if current is stream and id(current) in imported:
+                return imported[id(current)]
             held = (
                 self._held_key(current)
                 if isinstance(current, (StreamBase, SourceNodeBase))
@@ -697,6 +698,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     pending.append((current._declared_stream, prebuilt))
             elif isinstance(current, RootSource):
                 self._validate_capture_root(current)
+            elif (
+                isinstance(current, OperatorNode)
+                and self.source_node_class is SourceNode
+            ):
+                prebuilt = True
             elif isinstance(
                 current,
                 (
@@ -1358,14 +1364,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         source_node_cls = self.source_node_class
         fn_node_cls = self.function_node_class
-        source_streams: dict[str, Any] = {}
+        source_streams: dict[str, StreamProtocol] = {}
         inv_by_node_hash: dict[str, PodInvocation] = {}
 
         for node_hash, node in self._persistent_node_map.items():
             if isinstance(node, source_node_cls):
                 source_streams[
                     graph_hash(cast("IdentityChainProtocol", node)).to_string()
-                ] = node
+                ] = cast("StreamProtocol", node)
             elif isinstance(node, fn_node_cls):
                 if node._function_pod is None:
                     raise RuntimeError(
@@ -1416,11 +1422,18 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         topo_keys = _nx.lexicographical_topological_sort(self._hash_graph)
         ordered = [key for key in topo_keys if key in inv_by_node_hash]
 
-        return InvocationGraph(
+        exported = InvocationGraph(
             invocations=tuple(inv_by_node_hash[key] for key in ordered),
-            source_streams=source_streams,
-            outputs=tuple(self._persistent_node_map[key] for key in ordered),
+            source_streams=MappingProxyType(source_streams),
+            outputs=tuple(
+                cast("StreamProtocol", self._persistent_node_map[key])
+                for key in ordered
+            ),
         )
+        # Reconstructing a public InvocationGraph (including dataclasses.replace)
+        # must go through the ordinary capture boundary again.
+        object.__setattr__(exported, "_exported", True)
+        return exported
 
     @classmethod
     def from_invocations(
@@ -1442,11 +1455,18 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             A compiled instance of ``cls``.
         """
         instance = cls(name=name)
+        exported = graph._exported
+        if not exported and graph.outputs:
+            for output in graph.outputs:
+                instance._capture_input_key(output, {})
+            raise InconsistentSourceError(
+                "Compiled output positions must come from to_invocations() (ITL-1559)."
+            )
         imported: dict[int, str] = {}
         namespace: dict[str, list[_CaptureName]] = {}
         for original in graph.source_streams.values():
             stream = original
-            if graph.outputs and isinstance(original, SourceNode):
+            if exported and isinstance(original, SourceNode):
                 # The exports carry the declarations, and every graph owns its slots.
                 stream = copy(original)
                 stream._compiled_graph_key = None
@@ -1487,10 +1507,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         instance._prepare_wire_keys(dict(instance._source_streams))()
         for index, inv in enumerate(graph.invocations):
             key = instance._record_invocation(inv, imported)
-            if graph.outputs:
+            if exported:
                 imported[id(graph.outputs[index])] = key
         instance.compile()
-        if not graph.outputs:
+        if not exported:
             for stream in graph.source_streams.values():
                 if isinstance(stream, SourceNode):
                     stream._capture_owner = instance._capture_owner

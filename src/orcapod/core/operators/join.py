@@ -384,8 +384,10 @@ class Join(NonZeroInputOperator):
     def structural_argument_symmetry(
         self, streams: tuple[StreamProtocol, ...]
     ) -> ArgumentGroup:
-        """Declare every interchangeable occurrence without comparing the streams."""
-        return SymmetricGroup(streams)
+        """Preserve the built-in group's occurrences and honor custom declarations."""
+        if type(self).argument_symmetry is Join.argument_symmetry:
+            return SymmetricGroup(streams)
+        return self.argument_symmetry(streams)
 
     def output_schema(
         self,

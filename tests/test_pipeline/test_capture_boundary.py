@@ -164,7 +164,11 @@ def taken(name: str, first: str, second: str) -> str:
 
 def raw(source: DictSource, *, tagged: bool = True) -> ArrowTableStream:
     table = source.as_table(columns={"system_tags": tagged})
-    return ArrowTableStream(table, tag_columns=["id"])
+    if not tagged:
+        return ArrowTableStream(table, tag_columns=["id"])
+    return ArrowTableStream._from_derived_table(  # pyright: ignore[reportPrivateUsage]  # the source generated the system tags
+        table, tag_columns=["id"]
+    )
 
 
 def test_r06_one_object_two_slots_bind_refused() -> None:
@@ -712,9 +716,12 @@ def test_r17_raw_once(tmp_path: Path, mode: str) -> None:
 def test_r18_raw_two_distinct(tmp_path: Path, mode: str, job_graph: bool) -> None:
     graph = new_job() if job_graph else Pipeline("p")
     table = src().as_table(columns={"system_tags": job_graph})
-    first, second = (
-        ArrowTableStream(table.slice(i, 1), tag_columns=["id"]) for i in range(2)
+    wrap = (
+        ArrowTableStream._from_derived_table  # pyright: ignore[reportPrivateUsage]  # the source generated the system tags
+        if job_graph
+        else ArrowTableStream
     )
+    first, second = (wrap(table.slice(i, 1), tag_columns=["id"]) for i in range(2))
     with graph:
         double.pod(first, label="d1")
         double.pod(second, label="d2")

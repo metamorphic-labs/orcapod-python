@@ -173,6 +173,9 @@ Built-in and user-defined operators group upstream graph keys according to
 `argument_symmetry`. Tuple groups preserve order, and frozenset groups allow
 permutations of their members. This applies at every level of a nested group and
 also when a node uses a legacy graph key (row 82).
+An inherited commutative grouping cannot override an operator's own tuple
+declaration. Ordered captures at different argument positions retain separate
+execution identities and both branches' rows (row 83).
 
 **Names share one namespace.** The receiving graph checks root names, explicit
 and implicit slot names, and explicit, automatic and numbered step labels at
@@ -200,6 +203,11 @@ recomputed after a bind, a rebind or a recompile. The wire key is `main`'s conte
 at capture and kept. The saved file, the run URI and the run's stored rows are projected
 from the graph exactly as `main` builds them: the same representative node for each wire
 key, the same edge set, the same execution grouping, and `main`'s label choice (Q6).
+Row 83 records main's erroneous commutative hashes for declared ordered
+operators. Rebuilding those captures uses ordered hashes. Existing saved jobs
+retain their recorded hashes and can still read their prior rows. Row 85
+records a pending choice between the held-node rule and main's saved blueprint
+projection.
 
 **R4. What this document does not decide is refused.** Where `main` refuses, step 3 keeps
 `main`'s error. The classifier resolves each input before deriving a name or computing a
@@ -218,8 +226,11 @@ key. The kinds are:
 
 The same classifications apply to function, operator and side-effect registration, to
 direct record calls and to calls routed through a tracker. An invocation graph exported
-for reconstruction transfers declarations and mapped argument positions. The receiver
-creates its own slots and nodes. An in-graph filter and capture from a live node after
+for reconstruction transfers declarations and mapped argument positions from that
+export. An independently constructed graph or a replacement of an export
+follows the normal capture boundary and cannot authorize foreign outputs or
+declarations (row 84). The receiver creates its own slots and nodes.
+An in-graph filter and capture from a live node after
 a run are instances of rows 1 and 2. A loaded graph is read-only for capture (61–62).
 An exported blueprint projected from a job is also read-only for capture (70).
 A slot declaration belongs to its receiver as soon as capture succeeds, even
@@ -228,7 +239,9 @@ their captures and declaration ownership before publishing to any of them. The
 live-input provenance check also applies when a job
 prepares a binding through instantiation, `bind` or its slot setter (69).
 An executable node constructed independently of any graph is a prebuilt
-stream and can still be bound as such (73).
+stream and can still be bound as such (73). A standalone operator descriptor
+can supply the schema of an implicit blueprint slot, to be bound to a
+compatible concrete stream when the blueprint is instantiated (row 86).
 
 ### 5.1 Refusal errors
 
@@ -351,6 +364,10 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 80 | Use a compiled blueprint or directly captured job DAG as a vertex collection | Iteration, sizing, reversal, comparison, set algebra, disjointness and membership of held vertices work | Some operations raise through their own membership guard | — | Held vertices | = main | **Preserve** main’s collection results and own-vertex queries, including NetworkX membership checks. |
 | 81 | Insert a foreign compiled node or invocation stream through the public DAG, as a vertex or either edge endpoint | Insertion succeeds silently and the invocation stream can subsequently be captured as an implicit source | Insertion succeeds and later capture can raise a bare `KeyError` | — | Foreign | Nothing | **Refuse** topology edits through the public DAG before mutation. Direct capture gives the existing foreign-source diagnostic. |
 | 82 | Capture a user-defined commutative join on `(a, b)` as `first` and on `(b, a)` as `second`. Capture `adjusted` over the second call. | One join, two downstream rows | Before the fix, two join vertices and no visible downstream rows despite two successful computations | `a`, `b` | Declared symmetry groups both calls under `first` | Main's bytes | **Accept** both calls using one graph vertex. Apply the declared argument grouping to built-in and user-defined operators. |
+| 83 | Capture a custom operator declaring a tuple and selecting its first argument, then reverse the arguments. | Silently keeps only the first branch. | Both branches run. | `a`, `b` | Same tuple of upstream keys | Rebuilt jobs write ordered hashes. Each revision reads the other's saved job and rows. | **Accept** both ordered branches. |
+| 84 | Reconstruct a two-step invocation graph with a foreign node substituted for the first output and used as the second input. | Invocation graphs carry no positional outputs. | Refuses the foreign object with the direct-capture diagnostic. | None (foreign) | — | Nothing | **Refuse** the substitution. An intact export reconstructs normally. |
+| 85 | In a later blueprint capture, feed a held compiled node into a new step. | Adds an implicit slot and the new step exposes no rows when only the original source is bound. | Links to the held node and exposes the downstream rows. | No new leaf under R4 | The held node's key under R4 | Differs from main under R3 | **Decision pending**. Preserve main's separate slot, edge, bytes and binding behavior, or approve the direct link and corresponding saved topology and results. Using the original invocation stream already gives matching bytes and rows. |
+| 86 | Capture a downstream step from a standalone operator descriptor in a blueprint. | Accepts it as an implicit input and runs with a compatible concrete binding. | = main | `<label>:<content digest>` | One leaf | = main | **Accept** the independent schema descriptor. |
 
 Section 7.2 records the public membership decision and adjacency results.
 
@@ -522,6 +539,10 @@ The follow-up examples use the same notation:
 | 80 | Use the public vertex collection with main’s `dict_keys` operations, and pass a held vertex to NetworkX’s singleton path check. | Main’s collection results and a successful path check. |
 | 81 | Insert a foreign compiled node or invocation stream with `dag.add_node` or `dag.add_edge`, then offer it to capture. | The edit raises `TypeError` before changing the topology. Capture raises the diagnostic from row 55 or 57. |
 | 82 | Subclass `Join` and capture it over `(a, b)` then `(b, a)` using the same roots. Read `adjusted` from the second call. | The run computes two rows, `adjusted` exposes `[206, 307]` in either mode, and a load-only run exposes the same rows. Main and step 3 save identical bytes. |
+| 83 | Override `argument_symmetry` with a tuple and select its first operand. Reverse the two inputs with distinct values. | Both graph kinds expose `first=[6,8]` and `second=[16,18]` in either mode. Main exposes only `first`. |
+| 84 | Submit the mismapped outputs via a new invocation graph or a replacement of a valid export. | Both receivers reject the foreign output as in row 55. The unmodified export reconstructs all three vertices. |
+| 85 | In a second blueprint capture, compare the held compiled node and the original invocation stream. | The original stream saves main's bytes and both revisions expose `[7,9]`. The held node saves a direct edge and exposes `[7,9]`; main saves an implicit slot and exposes `[]`. |
+| 86 | Capture from a standalone join descriptor and bind its implicit slot to a concrete source. | Blueprint topology and saved bytes equal main's. Both modes expose `[8,9]`. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -723,6 +744,9 @@ sync and async where the graph runs.
 | 80 | `test_r80_public_dag_vertex_operations_match_main` | The vertex collection matches main’s dictionary-key operations on held vertices. |
 | 81 | `test_r81_public_dag_rejects_foreign_insertions` | Both receivers reject foreign vertex and edge insertion before mutation and keep the capture diagnostic. |
 | 82 | `test_r82_reversed_custom_join_keeps_downstream_rows`, `test_custom_operator_execution_matrix` | Both run modes keep the second call's downstream rows, and job files match main. |
+| 83 | `test_r83_ordered_custom_operator_keeps_both_branches`, `test_custom_operator_execution_matrix`, `test_saved_jobs_read_each_others_stores` | Reversal of a declared tuple produces a separate branch. Both revisions read the results in either revision's saved job. |
+| 84 | `test_r84_import_refuses_a_foreign_invocation_output` | A foreign output cannot claim a prior output position in either receiver. |
+| 85–86 | `test_blueprint_capture_boundary_against_main` | Both run modes compare capture topology, exposed rows and saved bytes against main, including the pending held-node decision. |
 
 Property tests:
 
@@ -767,7 +791,14 @@ Property tests:
   overrides. It crosses both input orders, shared and distinct sources, direct
   job capture and live blueprints, and sync and async. Each successful live and
   load-only run exposes main's two downstream rows. Saved and re-saved jobs
-  compare byte for byte with main. The four matrices cover 1,056 cases.
+  compare byte for byte with main for commutative and unary operators. Ordered
+  cases verify distinct reversed vertices and byte-stable re-saves because main
+  used commutative hashes for these operators. The four matrices cover 1,056 cases.
+- The boundary matrices add 14 cases covering ordered branches, foreign
+  invocation substitutions, and late and standalone blueprint captures.
+  Six Delta store cases verify both read directions, in both run modes, for
+  functions and for commutative and ordered custom operators. Function and
+  commutative job bytes match across revisions.
 - Refused capture rows compare snapshots with `refused` or equivalent assertions,
   covering graph nodes and edges, capture registries, labels and bindings. Stacked tracker
   refusals compare both receivers and show that the declaration can be used afterward.

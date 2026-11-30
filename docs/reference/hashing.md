@@ -321,7 +321,8 @@ hash for stored table paths. Pipeline hashes include every commutative input
 occurrence (ITL-1590). In-memory topology uses node hashes, and saved blueprints
 keep their capture-time wire keys. DAG adjacency resolves the receiving graph's
 own node objects. Use `job.nodes[label]` or `job.<label>` to look up a node.
-Public graphs refuse object membership with `in`.
+The public DAG accepts membership queries for its own nodes. A foreign node,
+stream, or invocation raises `UndefinedGraphMembershipError`.
 The saved job format does not carry input symmetry yet. A loaded built-in with one
 input uses the saved pipeline hash and hashes that input's chains, even when
 its operator implementation is unavailable. An unavailable operator with multiple
