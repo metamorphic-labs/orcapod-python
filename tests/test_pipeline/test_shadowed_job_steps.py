@@ -12,9 +12,12 @@
 | Direct + two-slot MergeJoin, either order | Slots, joins and functions | 2/2, 0/2 on both levels | Existing error |
 | Direct + two-slot SemiJoin, either order | Slots, joins and functions | 2/2, 0/2 on both levels | Existing error |
 | Pending job with equal operators on aliased slots | Slots and operators | No run | Both slots and steps restored |
+| Temporarily aliased slots during recovery from a rejected capture | Slots and functions until restored | Correct rows after restoration | — |
 
 The pending read-only case is covered by
 `test_password_removal_preserves_source_object_consistency` in `test_saved_credentials.py`.
+Slot restoration is covered by `test_swapping_or_rotating_slots_blocks_capture_but_preserves_rows`
+in `test_source_object_registration.py`.
 """
 
 from __future__ import annotations

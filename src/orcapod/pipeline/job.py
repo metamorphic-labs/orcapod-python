@@ -7,7 +7,7 @@ import enum
 import logging
 import sys
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
@@ -313,6 +313,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._unresolved_database: dict[str, Any] | None = None
         self._execution_context = execution_context
         self._auto_compile = auto_compile
+        self._has_uncompiled_invocations = False
         # name → bound concrete source (user-facing API: job.sources).
         self._sources: dict[str, cp.StreamProtocol] = {}
         # Saved configs for untouched slots whose sources could not be rebuilt on load.
@@ -346,7 +347,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self, exc_type, exc_value, traceback
         )
         if exc_type is None and self._auto_compile:
-            self.compile()
+            if not self._compiled or self._has_uncompiled_invocations:
+                self.compile()
+            else:
+                # A block that accepted no invocations can leave bindings partway
+                # through a restore. Keep the normal refresh, and check the
+                # bindings on an explicit compile or before running.
+                self._compile_job()
+
+    def _record_invocation(self, invocation: PodInvocation) -> None:
+        super()._record_invocation(invocation)
+        self._has_uncompiled_invocations = True
 
     def _input_graph_key(self, upstream: cp.StreamProtocol) -> str:
         """Reuse an active slot's recorded key when capturing from that slot."""
@@ -456,8 +467,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def compile(self) -> None:
         """Compile recorded invocations into a frozen DAG of job nodes.
 
-        Delegates to ``AbstractPipelineBase.compile()`` which uses
-        ``source_node_class``, ``function_node_class``, and
+        The base class uses ``source_node_class``, ``function_node_class``, and
         ``operator_node_class`` to create job node instances.
 
         Concrete source bindings already in ``_sources`` are preserved.
@@ -474,12 +484,19 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ValueError: If distinct steps would share a vertex in the job graph
                 and one would lose its current-run rows (ITL-1767).
         """
+        self._compile_job(_refuse_shadowed_steps)
+
+    def _compile_job(
+        self, validate_nodes: Callable[[Iterable[JobNode]], None] | None = None
+    ) -> None:
+        """Rebuild the graph and wire the compiled job's bindings and databases."""
         previous_slots = [
             node
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         ]
-        super().compile()
+        self._compile_nodes(validate_nodes)
+        self._has_uncompiled_invocations = False
 
         for slot in previous_slots:
             slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
@@ -505,9 +522,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Wire databases if a database is already set.
         if self._database is not None:
             self._distribute_databases()
-
-    def _validate_compiled_nodes(self, nodes: Iterable[JobNode]) -> None:
-        _refuse_shadowed_steps(nodes)
 
     # ------------------------------------------------------------------
     # compiled_pipeline — lazy cache
