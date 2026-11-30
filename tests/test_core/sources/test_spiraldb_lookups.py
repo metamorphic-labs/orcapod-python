@@ -959,3 +959,39 @@ def test_a_forked_child_keeps_no_client_or_rows_of_its_parent(
         connector_module._kept_rows = kept  # pyright: ignore[reportPrivateUsage]
         connector_module._registry_lock = lock  # pyright: ignore[reportPrivateUsage]
     assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2]
+
+
+def test_an_async_job_scans_off_the_event_loop(
+    calls: collections.Counter[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scan of an async job's source node waits for a loop callback, and gets it.
+
+    A scan run on the event loop would wait out its time with the loop stopped; the
+    async job runs it on its reader thread, as the source's own async read did.
+    """
+    scanned = fake_spiral_sdk.FakeKeyedTable.scan
+    gate = threading.Event()
+    seen: list[tuple[str, bool]] = []
+
+    def gated(table: Any, *args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]  # passed through
+        if table._table["name"] != SCHEMA_TABLE:  # pyright: ignore[reportPrivateUsage]  # the fake's table
+            loop.call_soon_threadsafe(gate.set)
+            seen.append((threading.current_thread().name, gate.wait(2)))
+        return scanned(table, *args, **kwargs)
+
+    monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "scan", gated)
+    job = PipelineJob(name="lookups", database=InMemoryArrowDatabase())
+    with job:
+        SelectColumns(["subject", "k", "x", "y"])(_source("data_tags"), label="read")
+
+    async def run() -> None:
+        _ = await job.run_async()
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(run())
+    finally:
+        loop.close()
+    assert job.nodes["read"].as_table().num_rows == 3
+    assert [opened for _, opened in seen] == [True]
+    assert seen[0][0].startswith("orcapod-table-read")

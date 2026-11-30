@@ -10,12 +10,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import logging
 import threading
 import uuid
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from orcapod.channels import BroadcastChannel, Channel
@@ -225,6 +227,14 @@ class AsyncPipelineOrchestrator:
         database_error: OrcapodDatabaseError | TypeIdentityError | None = None
         # id of each exception a node raised -> that node's label.
         failed_nodes: dict[int, str] = {}
+        # The table route's reads that the row route did off the event loop (a
+        # SpiralDB scan, ``_reads_off_the_loop``) and the build of a stream handed on
+        # as rows (``RowsOnRead``) run on one reader thread, one at a time as on the
+        # sync path. A read still running when the run stops (cancelled or failed)
+        # ends on that thread and its result is dropped; nothing waits for it.
+        reader = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="orcapod-table-read"
+        )
         try:
             topo_order = list(graph.topological_sort())
             buf = self._buffer_size
@@ -309,6 +319,7 @@ class AsyncPipelineOrchestrator:
                                 table_outputs[node],
                                 None if channel is None else channel.writer,
                                 collectors.get(node),
+                                reader,
                                 observer=effective_observer,
                                 load_only=load_only,
                             ),
@@ -434,6 +445,7 @@ class AsyncPipelineOrchestrator:
             # raises it: a row's error under fail_fast, a side effect's delivery error.
             raise _single_failure(group, topo_order, failed_nodes)
         finally:
+            reader.shutdown(wait=False, cancel_futures=True)
             # A failing on_run_end must not replace a failed database read or write.
             with keep_database_error(database_error, "Observer on_run_end"):
                 effective_observer.on_run_end(run_id)
@@ -775,6 +787,30 @@ def _reads_a_snapshot(node: Any) -> bool:
     return bound is None or reads_iter_data_when_async(bound)
 
 
+def _reads_off_the_loop(node: Any) -> bool:
+    """Whether a table-route source node's bound source reads off the event loop.
+
+    True when its bound source overrides ``async_iter_data`` (a SpiralDB table, which
+    reads each batch on a reader thread): the row route read it off the loop, so the
+    table route runs its ``execute`` on the run's reader thread. A source with the
+    ``StreamBase`` default async read was read on the loop and still is, so the order
+    of the run's observer events stays the row route's.
+
+    Args:
+        node: A table-route source node.
+
+    Returns:
+        Whether its ``execute`` runs on the reader thread.
+    """
+    from orcapod.core.streams.base import StreamBase
+
+    bound = getattr(node, "bound_source", None)
+    if bound is None:
+        return False
+    read = getattr(type(bound), "async_iter_data", None)
+    return read is not StreamBase.async_iter_data
+
+
 class _TableOutput:
     """The output stream a table-route node handed on, kept for the run's result."""
 
@@ -796,12 +832,57 @@ class _TableOutput:
         return self._stream
 
 
+async def _off_loop(
+    reader: ThreadPoolExecutor, call: Callable[..., _T], *args: Any
+) -> _T:
+    """Run ``call(*args)`` on ``reader``, in a copy of the caller's context variables.
+
+    Cancelling the caller stops its wait at once. A call already running cannot be
+    interrupted: it ends on the reader thread and its result is dropped.
+
+    Args:
+        reader: The run's reader thread.
+        call: What to run.
+        *args: Its arguments.
+
+    Returns:
+        What ``call`` returned.
+    """
+    context = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(
+        reader, functools.partial(context.run, call, *args)
+    )
+
+
+async def _at_edge(
+    reader: ThreadPoolExecutor, stream: StreamProtocol
+) -> StreamProtocol:
+    """``at_edge(stream)``, built on ``reader`` when it reads rows (``RowsOnRead``).
+
+    A stream that needs no build is returned at once, without yielding to the loop,
+    so the order of the run's observer events stays that of the row route.
+
+    Args:
+        reader: The run's reader thread.
+        stream: An output a node handed on.
+
+    Returns:
+        The stream to give the next node.
+    """
+    from orcapod.core.operators.static_output_pod import RowsOnRead, at_edge
+
+    if isinstance(stream, RowsOnRead):
+        return await _off_loop(reader, at_edge, stream)
+    return stream
+
+
 async def _run_table_node(
     node: Any,
     inputs: list[asyncio.Future[StreamProtocol | None]],
     output: asyncio.Future[StreamProtocol | None],
     writer: WritableChannel[tuple[TagProtocol, DataProtocol]] | None,
     collector: _TableOutput | None,
+    reader: ThreadPoolExecutor,
     *,
     observer: ExecutionObserverProtocol,
     load_only: bool,
@@ -823,27 +904,34 @@ async def _run_table_node(
         output: Where its own output stream is handed on (``None``: not run).
         writer: The row channel of its successors that read rows, if any.
         collector: Keeps its output stream for the run's result, if collected.
+        reader: The run's reader thread, where a source node that reads off the
+            event loop runs its ``execute`` and a ``RowsOnRead`` output is built.
         observer: The run's observer.
         load_only: As for ``SyncPipelineOrchestrator.run``.
     """
-    from orcapod.core.operators.static_output_pod import at_edge
-
     try:
         streams: list[StreamProtocol] = []
         for upstream in inputs:
             stream = await upstream
             if stream is None:
                 return
-            streams.append(at_edge(stream))
+            streams.append(await _at_edge(reader, stream))
         if is_source_node(node):
-            result = node.execute(observer=observer)
+            if _reads_off_the_loop(node):
+                # A source whose own async read runs off the event loop (a database
+                # scan) is read off it here too: the scan never blocks the loop.
+                result = await _off_loop(
+                    reader, functools.partial(node.execute, observer=observer)
+                )
+            else:
+                result = node.execute(observer=observer)
         else:
             result = node.execute(*streams, observer=observer, load_only=load_only)
         if collector is not None:
             collector.keep(result)
         output.set_result(result)
         if writer is not None:
-            for row in at_edge(result).iter_data():
+            for row in (await _at_edge(reader, result)).iter_data():
                 await writer.send(row)
     finally:
         if not output.done():
