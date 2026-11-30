@@ -1344,8 +1344,9 @@ are defined in one module, `core/row_ids.py`; never build one of these preimages
    through unchanged.
 2. **Name-extending** — multi-input ops (join, merge join). Each input's system tag column
    name gets `::{pipeline_hash}:{canonical_position}` appended. Commutative operators
-   canonically order inputs by `pipeline_hash` and sort system tag values per row. `MergeJoin`
-   is ordered (ITL-1281): the position is the argument index and nothing is sorted.
+   canonically order inputs by `pipeline_hash`. For tied inputs, `Join` orders each row's
+   complete provenance bundles, keeping all of an input's source and record IDs together.
+   `MergeJoin` is ordered (ITL-1281): the position is the argument index.
 3. **Reducing** — many→one ops (`Batch`, `GroupBy`). Data columns become `list[T]`; `Batch`
    makes every user tag `list[T]` and keeps it a tag, while `GroupBy` keeps its scalar keys and
    drops every other user tag (ITL-1070). No tag ever moves to the data group. Source-info
@@ -1574,9 +1575,10 @@ data. The rules:
   and storage reads enter through the private Arrow stream factory. It preserves system-tag
   field declarations and requires string values without nulls. Cached source rows also
   require non-nullable fields without metadata, pending ITL-1561.
-  Join's sync and batch sort source and record ID pairs within each printed provenance
-  path. Join rows infer tied system-tag fields from values. Non-tied system-tag fields
-  keep their Arrow declarations.
+  Join sorts each row's complete provenance bundles among tied inputs after all operands
+  are present, keeping each input's source and record IDs together. The sync table, row
+  channel, and record-batch paths use the declared Arrow system-tag types and nullability,
+  widening corresponding fields among tied inputs when any declaration is nullable.
   Streams, rows and record batches declare every `_source_*` token field nullable (ITL-1557).
   The top-level flag comes from `arrow_utils.source_info_field` and is independent
   of the token values and of any list item fields. CachedSource writes these fields
