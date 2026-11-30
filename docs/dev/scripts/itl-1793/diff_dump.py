@@ -53,7 +53,7 @@ def _det_uuid7(*a, **k):
 
 
 for _module in (data_function, datagram):
-    _module.uuid7 = _det_uuid7
+    setattr(_module, "uuid7", _det_uuid7)  # noqa: B010 - a module attribute
 
 out_path, work = Path(sys.argv[1]), Path(sys.argv[2])
 shutil.rmtree(work, ignore_errors=True)
@@ -211,7 +211,7 @@ record(
     ),
 )
 csv = work / "t.csv"
-pl.from_arrow(other()).write_csv(csv)
+pl.DataFrame(other()).write_csv(csv)
 record(
     "csv",
     CSVSource(
@@ -222,7 +222,7 @@ record(
     ),
 )
 delta = work / "delta"
-pl.from_arrow(other()).write_delta(str(delta))
+pl.DataFrame(other()).write_delta(str(delta))
 record(
     "delta",
     DeltaTableSource(

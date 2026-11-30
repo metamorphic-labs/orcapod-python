@@ -26,6 +26,7 @@ src = ArrowTableSource(
 )
 src.as_table()
 best = []
+n = 0
 for _ in range(3):
     src2 = ArrowTableSource(
         t,
