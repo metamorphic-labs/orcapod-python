@@ -709,6 +709,15 @@ converted, rounded or clamped. Ranges of strings, binary values, booleans and ot
 unsupported types are refused, as are conditions such as `is_in`, null tests, `!=`,
 comparisons between columns, `|`, and `~`.
 
+How much of the table SpiralDB reads depends on the key columns. When the conditions fix
+the first key columns by equality, in key order, optionally followed by a range on the next
+key column (and name no later key column), the source also sends SpiralDB that part of the
+key as a key range, and only that part of the table is read. Any other condition (for
+example one with no condition on the first key column) reads through the whole table,
+keeping the matching rows. Either way the rows are the same. A key range is sent only for
+string and integer key columns. Conditions on timestamp, date and other key types use
+the filter alone until their key order can be verified.
+
 Use `filter` for float ranges. Orcapod evaluates `filter` after the read, treating `0.0` and
 `-0.0` as equal and all NaNs as one value ordered after every number. `where` pushes the
 condition into SpiralDB, whose IEEE 754 total order puts `-0.0` below `0.0`. For example,
