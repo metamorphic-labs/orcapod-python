@@ -1594,29 +1594,47 @@ class UniversalTypeConverter:
 
         This uses the main conversion logic and caches results for performance.
         """
-        # Prepare converters for each field
-        converters = {
+        converters = self._arrow_to_python_converters_of(arrow_table.schema)
+        return [
+            _python_values(row.items(), converters) for row in arrow_table.to_pylist()
+        ]
+
+    def arrow_table_row_converter(
+        self, arrow_table: pa.Table
+    ) -> Callable[[int], dict[str, Any]]:
+        """Return a function giving the Python values of one row of ``arrow_table``.
+
+        The values of row ``i`` are those of
+        ``arrow_table_to_python_dicts(arrow_table.slice(i, 1))[0]``, and raise what it
+        raises; only that row's cells are read and converted, so a caller can convert
+        each row when, and only when, its values are asked for (ITL-1793). The
+        converters are looked up once, here.
+
+        Args:
+            arrow_table: The rows.
+
+        Returns:
+            The function of a row index giving that row's values by column name.
+        """
+        converters = self._arrow_to_python_converters_of(arrow_table.schema)
+        columns = list(zip(arrow_table.column_names, arrow_table.columns, strict=True))
+
+        def row(index: int) -> dict[str, Any]:
+            return _python_values(
+                ((name, column[index].as_py()) for name, column in columns),
+                converters,
+            )
+
+        return row
+
+    def _arrow_to_python_converters_of(
+        self, schema: pa.Schema
+    ) -> dict[str, Callable[[Any], Any]]:
+        """The Arrow-to-Python converter of each field of ``schema``, by name."""
+        return {
             field.name: self.get_arrow_to_python_converter(field.type)
-            for field in arrow_table.schema
+            for field in schema
         }
-
-        python_dicts = []
-        for row in arrow_table.to_pylist():
-            python_dict = {}
-            for field_name, value in row.items():
-                if value is not None:
-                    try:
-                        python_dict[field_name] = converters[field_name](value)
-                    except NestedNoneNotRestorableError as exc:
-                        raise with_context(f"Column {field_name!r}", exc) from exc
-                    except RepeatedDictKeyError as exc:
-                        # The dict's own conversion cannot say which column it was in.
-                        raise exc.in_column(field_name) from exc
-                else:
-                    python_dict[field_name] = None
-            python_dicts.append(python_dict)
-
-        return python_dicts
 
     def get_python_to_arrow_converter(
         self, python_type: DataType
@@ -2547,3 +2565,30 @@ def get_conversion_functions(
     arrow_to_python = converter.get_arrow_to_python_converter(arrow_type)
 
     return python_to_arrow, arrow_to_python
+
+
+def _python_values(
+    items: Iterable[tuple[str, Any]], converters: Mapping[str, Callable[[Any], Any]]
+) -> dict[str, Any]:
+    """Convert one row's Arrow Python values (``as_py``) by their columns' converters.
+
+    Args:
+        items: The row's ``(column name, value)`` pairs, as ``to_pylist`` gives them.
+        converters: The converter of each column, by name.
+
+    Returns:
+        The row's Python values by column name; a null stays ``None``.
+    """
+    python_dict: dict[str, Any] = {}
+    for field_name, value in items:
+        if value is not None:
+            try:
+                python_dict[field_name] = converters[field_name](value)
+            except NestedNoneNotRestorableError as exc:
+                raise with_context(f"Column {field_name!r}", exc) from exc
+            except RepeatedDictKeyError as exc:
+                # The dict's own conversion cannot say which column it was in.
+                raise exc.in_column(field_name) from exc
+        else:
+            python_dict[field_name] = None
+    return python_dict

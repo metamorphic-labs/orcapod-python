@@ -33,7 +33,7 @@ SRC = constants.SOURCE_PREFIX
 META = constants.META_PREFIX
 CONTEXT = constants.CONTEXT_KEY
 EVERYTHING = ColumnConfig.all()
-LAZY_ROW_VALUES = ("_row_values", "_row_index")
+LAZY_ROW_VALUES = ("_row_converter", "_row_index")
 
 # --- Comparing two datagrams ------------------------------------------------------------
 
@@ -51,8 +51,9 @@ def _assert_same_datagram(built: Datagram, expected: Datagram) -> None:
     """Assert ``built`` holds and reports exactly what ``expected`` does."""
     assert type(built) is type(expected)
     # What it holds: the same attributes, each with the same value. A row read by
-    # ``rows_of`` also refers to the Python values of its table's rows, converted a
-    # window at a time (ITL-1793): no state, only where its own values come from.
+    # ``rows_of`` also refers to the converter of its table's rows, which converts
+    # its own data values when asked for (ITL-1793): no state, only how its own
+    # values are converted.
     held = {k: v for k, v in vars(built).items() if k not in LAZY_ROW_VALUES}
     wanted = vars(expected)
     assert sorted(held) == sorted(wanted)
@@ -603,7 +604,8 @@ def test_iterating_rows_twice_gives_the_same_objects(tmp_path: Path) -> None:
     assert all(a[0] is b[0] and a[1] is b[1] for a, b in zip(first, second))
 
 
-# --- Python values converted a window of rows at a time (ITL-1793) ----------------------
+# --- Python values: system tags, meta and source info a window of rows at a time, data
+# --- values row by row, only when asked for (ITL-1793) -----------------------------------
 
 
 def _wide_rows(n: int) -> pa.Table:
@@ -686,21 +688,33 @@ def test_values_are_the_constructors_in_any_order_of_asking() -> None:
 
 
 def test_conversions_are_per_window_not_per_row() -> None:
-    """Iterating rows and reading each row's values converts once per window."""
+    """Iterating rows and reading each row's values prepares once per window.
 
-    def conversions(n: int) -> int:
+    The system tags and meta are converted a window at a time, and each table's
+    converter of data rows is prepared once; a row converts only its own data.
+    """
+
+    def conversions(n: int) -> tuple[int, int]:
         stream = _many_rows(n, one_chunk_per_row=False)
         _ = stream.as_table()
-        converter = stream.data_context.type_converter
-        with mock.patch.object(
-            type(converter),
-            "arrow_table_to_python_dicts",
-            autospec=True,
-            side_effect=type(converter).arrow_table_to_python_dicts,
-        ) as counted:
+        converter_class = type(stream.data_context.type_converter)
+        with (
+            mock.patch.object(
+                converter_class,
+                "arrow_table_to_python_dicts",
+                autospec=True,
+                side_effect=converter_class.arrow_table_to_python_dicts,
+            ) as windows,
+            mock.patch.object(
+                converter_class,
+                "arrow_table_row_converter",
+                autospec=True,
+                side_effect=converter_class.arrow_table_row_converter,
+            ) as prepared,
+        ):
             for tag, data in stream.iter_data():
                 _ = tag.as_dict(), data.as_dict(), tag.system_tags()
-        return counted.call_count
+        return windows.call_count, prepared.call_count
 
     assert conversions(50) == conversions(5)
 
@@ -719,12 +733,12 @@ def _refusing_row(marker: str) -> Callable[..., list[dict[str, Any]]]:
     return refusing
 
 
-def test_a_failing_window_leaves_the_error_to_its_row() -> None:
-    """A value a conversion refuses raises at its own row only, as before.
+def test_a_failing_meta_window_leaves_the_error_to_its_row() -> None:
+    """A meta value a window's conversion refuses raises at its own row only.
 
     The window holding it is converted row by row: the other rows of that window
     and of every other window give their values, and the refused row raises the
-    conversion's own error when its values are asked for.
+    conversion's own error when it is built.
     """
     n = ROW_VALUES_WINDOW + 10
     table = _wide_rows(n).select(DATA_COLUMNS)
@@ -732,21 +746,22 @@ def test_a_failing_window_leaves_the_error_to_its_row() -> None:
     table = table.set_column(
         table.schema.get_field_index(f"{META}note"),
         pa.field(f"{META}note", pa.large_string()),
-        pa.array([f"n{i}" for i in range(n)], pa.large_string()),
-    ).set_column(
-        table.schema.get_field_index("spikes"),
-        pa.field("spikes", pa.list_(pa.int8())),
-        pa.array([[77] if i == bad else [1] for i in range(n)], pa.list_(pa.int8())),
+        pa.array(
+            [f"bad_{i}" if i == bad else f"n{i}" for i in range(n)], pa.large_string()
+        ),
     )
     converter_class = type(contexts.resolve_context(None).type_converter)
+    yielded: list[Data] = []
     with mock.patch.object(
-        converter_class, "arrow_table_to_python_dicts", _refusing_row("[77]")
+        converter_class, "arrow_table_to_python_dicts", _refusing_row("bad_")
     ):
-        datas = list(Data.rows_of(table))
-        for i in [0, bad - 1, bad + 1, ROW_VALUES_WINDOW + 1]:
-            assert datas[i].as_dict()["spikes"] == [1]
-        with pytest.raises(ValueError, match=r"cannot convert \[77\]"):
-            datas[bad].as_dict()
+        with pytest.raises(ValueError, match="cannot convert bad_"):
+            for data in Data.rows_of(table):
+                yielded.append(data)
+    assert len(yielded) == bad
+    assert [d.get_meta_info()[f"{META}note"] for d in yielded] == [
+        f"n{i}" for i in range(bad)
+    ]
 
 
 def test_a_failing_system_tag_window_raises_at_its_row() -> None:
@@ -780,5 +795,5 @@ def test_rows_with_their_own_contexts_convert_their_own_values() -> None:
     """Rows reading their data context from the table convert row by row."""
     table = _tags_with_meta_and_context()
     rows = list(Tag.rows_of(table))
-    assert all(row._row_values is None for row in rows)
+    assert all(row._row_converter is None for row in rows)
     assert datagram_module._RowValues is not None
