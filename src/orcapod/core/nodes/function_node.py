@@ -585,6 +585,8 @@ class FunctionNodeBase(StreamBase):
         if len(value) != 1:
             raise ValueError("FunctionPod can only have one upstream")
         with self._identity_lock:
+            if self._captured_rewire_is_noop(value):
+                return
             self._input_stream = value[0]
             invalidate_output_lineage()
             self._invalidate_pipeline_hash_cache()

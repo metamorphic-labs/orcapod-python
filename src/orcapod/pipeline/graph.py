@@ -25,6 +25,9 @@ from orcapod.core.nodes import (
     OperatorNode,
     SourceNode,
 )
+from orcapod.core.nodes.function_node import FunctionNodeBase
+from orcapod.core.nodes.operator_node import OperatorNodeBase
+from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import (
@@ -35,6 +38,7 @@ from orcapod.pipeline.dag import (
     project_legacy_graph,
 )
 from orcapod.pipeline.pod_invocation import PodInvocation
+from orcapod.pipeline.restrictions import streams_beneath
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectNode
 from orcapod.utils.lazy_module import LazyModule
@@ -155,12 +159,36 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         self, captured: dict[str, PodInvocation | cp.StreamProtocol]
     ) -> Callable[[], None]:
         """Freeze the legacy keys before adding the capture to the topology."""
-        keys = {
-            key: self._wire_key(key, element)
-            for key, element in captured.items()
-            if key not in self._captured_wire_keys
-        }
-        return lambda: self._captured_wire_keys.update(keys)
+        keys: dict[str, str] = {}
+        pending: list[cp.StreamProtocol] = []
+        for key, element in captured.items():
+            if key not in self._captured_wire_keys:
+                keys[key] = self._wire_key(key, element)
+            if isinstance(element, PodInvocation):
+                pending.extend(element.input_streams)
+            else:
+                pending.append(element)
+        seen: set[int] = set()
+        descriptors: list[FunctionNodeBase | OperatorNodeBase] = []
+        while pending:
+            stream = pending.pop()
+            token = id(stream)
+            if token in seen:
+                continue
+            seen.add(token)
+            if isinstance(stream, (FunctionNodeBase, OperatorNodeBase)):
+                descriptors.append(stream)
+            elif isinstance(stream, StreamBase) and self._held_key(stream) is not None:
+                # This invocation's inputs were guarded when it was recorded.
+                continue
+            pending.extend(streams_beneath(stream))
+
+        def publish() -> None:
+            for descriptor in descriptors:
+                descriptor._hold_wire_inputs(self)  # pyright: ignore[reportPrivateUsage]  # blueprint owns the wire capture
+            self._captured_wire_keys.update(keys)
+
+        return publish
 
     def _wire_key(self, key: str, element: PodInvocation | cp.StreamProtocol) -> str:
         """Resolve the legacy key for captured, restored, and job-derived nodes."""

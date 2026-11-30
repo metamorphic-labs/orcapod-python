@@ -1099,9 +1099,24 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Create the source node for a recorded leaf."""
         slot = self._capture_nodes[key]
         assert isinstance(slot, SourceNodeBase)
-        return self.source_node_class.from_stream(
+        current: SourceNodeBase = self.source_node_class.from_stream(
             self._source_streams[key], name=slot.name
         )
+        if current is not slot and (
+            current.output_schema() != slot.output_schema()
+            or any(
+                not old.equals(new, check_metadata=True)
+                for old, new in zip(
+                    slot.arrow_schemas, current.arrow_schemas, strict=True
+                )
+            )
+        ):
+            raise InconsistentSourceError(
+                f"Cannot recompile source slot {slot.name!r} because its captured "
+                "schema changed (ITL-1559). Restore the original schema or capture "
+                "the new schema in a new blueprint."
+            )
+        return current
 
     # ------------------------------------------------------------------
     # Diagram (ITL-1197)

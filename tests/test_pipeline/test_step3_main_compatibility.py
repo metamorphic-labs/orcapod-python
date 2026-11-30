@@ -47,7 +47,7 @@ from orcapod.sources import CSVSource, DictSource
 from orcapod.types import ColumnConfig, ContentHash, Schema, SchemaLike
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN = "c43240e863f9965ab9fb531c2c67caf210f88977"
+MAIN = "f8953abe2aea284310d1e82d9dd675ae052a7241"
 CALLS: list[int] = []
 
 
@@ -487,9 +487,13 @@ def increment(out: int) -> int:
     return out + 1
 
 
-def tagged(name: str, value: int) -> DictSource:
+def tagged(name: str, value: int, *, extra: bool = False) -> DictSource:
+    rows = [{"id": 1, "x": value}, {"id": 2, "x": value + 1}]
+    if extra:
+        for row in rows:
+            row["extra"] = row["x"] + 100
     return DictSource(
-        [{"id": 1, "x": value}, {"id": 2, "x": value + 1}],
+        rows,
         source_id=name,
         tag_columns=["id", "x"],
         tag_only_columns=["id"],
@@ -589,22 +593,47 @@ def triple(x: int) -> int:
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-def test_r87_refuses_recapturing_projection_over_rewired_descriptor(mode: str) -> None:
+@pytest.mark.parametrize("schema_change", [False, True], ids=["wire-key", "schema"])
+def test_r87_refuses_rewiring_a_captured_descriptor(
+    mode: str, schema_change: bool, tmp_path: Path
+) -> None:
     a, b = tagged("a", 3), tagged("b", 3)
     descriptor = OperatorNode(Join(), (a, b), label="external")
     slot = slot_name_for(descriptor)
-    projection = SelectTagColumns(["id"])
-    with Pipeline("rewired") as graph:
-        first = projection(descriptor, label="original")
-        _ = double.pod(first, label="early")
-        descriptor.upstreams = (a, b, b)
-        assert slot_name_for(descriptor) != slot
+    path = tmp_path / "blueprint.json"
+
+    def capture(external: OperatorNode) -> tuple[Pipeline, StreamProtocol]:
+        with Pipeline("rewired") as graph:
+            first = SelectTagColumns(["id"])(external, label="original")
+            _ = double.pod(first, label="early")
+        return graph, first
+
+    control, original = capture(OperatorNode(Join(), (a, b), label="external"))
+    with control:
+        _ = triple.pod(original, label="late")
+    control.save(path)
+    expected = path.read_bytes()
+
+    graph, first = capture(descriptor)
+    graph.save(path)
+    before = path.read_bytes()
+    inputs = (a, tagged("extra", 3, extra=True)) if schema_change else (a, b, b)
+
+    with graph:
         with pytest.raises(
             InconsistentSourceError,
-            match="different graph key.*new descriptor",
+            match="Cannot rewire.*external.*captured blueprint.*new descriptor",
         ):
-            _ = projection(descriptor, label="rewired")
+            descriptor.upstreams = inputs
+    graph.save(path)
+    assert path.read_bytes() == before
+    assert slot_name_for(descriptor) == slot
+
+    descriptor.upstreams = (a, b)
+    with graph:
         _ = triple.pod(first, label="late")
+    graph.save(path)
+    assert path.read_bytes() == expected
 
     assert set(graph.nodes) == {slot, "original", "early", "late"}
     for label in ("early", "late"):
@@ -619,6 +648,49 @@ def test_r87_refuses_recapturing_projection_over_rewired_descriptor(mode: str) -
     assert run_job(job, mode).ok
     assert sorted(job.early.as_table()["out"].to_pylist()) == [60, 62]
     assert sorted(job.late.as_table()["out"].to_pylist()) == [90, 93]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_r87_compile_refuses_a_changed_slot_schema(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    descriptor = OperatorNode(
+        Join(), (tagged("a", 3), tagged("b", 3)), label="external"
+    )
+    slot = slot_name_for(descriptor)
+    with Pipeline("changed_schema") as graph:
+        first = SelectTagColumns(["id"])(descriptor, label="original")
+        _ = double.pod(SelectDataColumns(["x"])(first), label="early")
+    path = tmp_path / "blueprint.json"
+    graph.save(path)
+    before = path.read_bytes()
+    held_slot = graph.nodes[slot]
+
+    # Simulate an external schema refresh independently of the guarded setter.
+    replacement = tagged("extra", 3, extra=True)
+    with monkeypatch.context() as changing:
+        changing.setattr(descriptor, "output_schema", replacement.output_schema)
+        changing.setattr(
+            descriptor,
+            "_typed_zero_row_table",
+            replacement._typed_zero_row_table,  # pyright: ignore[reportPrivateUsage]  # coherent Arrow schema for the refreshed metadata
+        )
+        with pytest.raises(
+            InconsistentSourceError, match="Cannot recompile.*slot.*schema changed"
+        ):
+            with graph:
+                pass
+        assert graph.nodes[slot] is held_slot
+
+    graph.save(path)
+    assert path.read_bytes() == before
+    job = PipelineJob.from_pipeline(
+        graph,
+        sources={slot: tagged("replacement", 30)},
+        database=InMemoryArrowDatabase(),
+    )
+    assert run_job(job, mode).ok
+    assert sorted(job.early.as_table()["out"].to_pylist()) == [60, 62]
 
 
 def cross_store_case(

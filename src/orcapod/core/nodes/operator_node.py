@@ -438,11 +438,15 @@ class OperatorNodeBase(StreamBase):
         Raises:
             ValueError: If the node caches (``LOG`` or ``REPLAY``) and a source
                 feeding ``value`` is restricted (ITL-1218); nothing changes.
+            InconsistentSourceError: If the replacement changes inputs held by
+                a captured blueprint (ITL-1559).
         """
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
-        refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
         with self._identity_lock:
+            if self._captured_rewire_is_noop(value):
+                return
+            refuse_restricted_operator_cache(self, self.cache_mode, streams=value)
             self._input_streams = value
             invalidate_output_lineage()
             self._invalidate_pipeline_hash_cache()

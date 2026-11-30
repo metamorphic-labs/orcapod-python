@@ -207,8 +207,10 @@ Row 83 records main's erroneous commutative hashes for declared ordered
 operators. Rebuilding those captures uses ordered hashes. Existing saved jobs
 retain their recorded hashes and can still read their prior rows. Row 85
 refuses capture from a held compiled blueprint step pending a decision on
-main's saved blueprint projection. Row 87 refuses a second call on the same
-pod and input objects when their graph key has changed.
+main's saved blueprint projection. Row 87 refuses an input replacement that
+would change a captured blueprint's wire identity. Recompilation checks the
+held slot's declared schema before publishing the graph. A second call on the
+same pod and input objects still refuses if their graph key changes.
 
 **R4. What this document does not decide is refused.** Where `main` refuses, step 3 keeps
 `main`'s error. The classifier resolves each input before deriving a name or computing a
@@ -259,6 +261,8 @@ Every new refusal raises `InconsistentSourceError` before anything is recorded o
 | Two slots share a legacy execution identity at capture or bind | 67, 74 | `Slots 'x' and 'y' share a legacy execution identity. Bind distinct sources to the slots, or read through one slot and branch from it (ITL-1559).` |
 | A declaration and a direct capture read the exact same source under one name | 53–54 | `The same source object is already declared under slot 'x'. Use the slot declaration or capture the source directly (ITL-1559).` |
 | Later capture from a compiled blueprint step | 85 | `Capturing compiled blueprint step 'first' is not supported yet (ITL-1559). Pass the original invocation stream to add a downstream step.` |
+| Rewire a descriptor used by a captured blueprint | 87 | `Cannot rewire 'external' because a captured blueprint uses its input identities (ITL-1559). Create a new descriptor for the rewired inputs.` |
+| Recompile a held slot after its schema changes | 87 | `Cannot recompile source slot 'slot' because its captured schema changed (ITL-1559). Restore the original schema or capture the new schema in a new blueprint.` |
 | Same pod and input objects resolve to a different graph key | 87 | `Capturing the same pod and input objects under a different graph key is not supported yet (ITL-1559). Create a new descriptor for the rewired inputs.` |
 
 The unknown-input error is `Capturing an input of type '<type>' is not supported yet
@@ -372,7 +376,7 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 84 | Reconstruct a two-step invocation graph with a foreign node substituted for the first output and used as the second input. | Invocation graphs carry no positional outputs. | Refuses the foreign object with the direct-capture diagnostic. | None (foreign) | — | Nothing | **Refuse** the substitution. An intact export reconstructs normally. |
 | 85 | In a later blueprint capture, feed a held compiled step into a new step. | Adds an implicit slot and the new step exposes no rows when only the original source is bound. | Refuses the capture. The original invocation stream works. | None | Held compiled blueprint step | Nothing from the refused capture | **Refuse** pending the developer's decision in §10. Use the original invocation stream. |
 | 86 | Capture a downstream step from a standalone operator descriptor in a blueprint. | Accepts it as an implicit input and runs with a compatible concrete binding. | = main | `<label>:<content digest>` | One leaf | = main | **Accept** the independent schema descriptor. |
-| 87 | Capture a projection over a standalone descriptor, rewire the descriptor and call the same projection again while holding its first output. | Can misroute downstream captures or fail to instantiate the resulting blueprint. | Refuses the second projection call. Earlier and later uses of the first output read the first slot. | Original slot only | The same call objects would resolve to a different key | Nothing from the refused capture | **Refuse** before publishing a second call. Create a new descriptor for the rewired inputs. |
+| 87 | Capture a projection over a standalone descriptor and replace the descriptor's inputs, or recompile after the input schema changes independently. | Can misroute downstream captures or fail to instantiate the resulting blueprint. | Refuses the rewire or recompilation. Earlier and later uses of the first output read the first slot with the original wire keys. | Original slot only | Replacement inputs can change a wire key even when the schema is identical | No change from the refused operation | **Refuse** the operation. Reassigning the same objects in the same positions is a no-op. Create a new descriptor for different inputs. |
 
 Section 7.2 records the public membership decision and adjacency results.
 
@@ -394,7 +398,7 @@ Section 7.2 records the public membership decision and adjacency results.
 | 69 | Binding another graph’s live output | Pass the source itself or use `node.as_source()` for stored results | — |
 | 70–72 | Additive capture into a job-derived blueprint, reuse of a foreign declaration, or taking a held name | Rebuild from live code, create a declaration for each receiver, or choose a distinct name | — |
 | 85 | Late capture using a compiled blueprint step | Pass the original invocation stream | Developer decision in section 10 |
-| 87 | Recapture using the same pod and descriptor after a rewire changes the graph key | Create a new descriptor for the rewired inputs | — |
+| 87 | Rewire a descriptor used by a captured blueprint or recompile a held slot with a changed schema | Create a new descriptor for different inputs. Restore the original schema or build a new blueprint for the changed schema. | — |
 
 Tests and documentation samples on `main` that use one of these routes, found by running
 `main` at `813c5110` with a probe that records each refused route (every test file that
@@ -550,7 +554,7 @@ The follow-up examples use the same notation:
 | 84 | Submit the mismapped outputs via a new invocation graph or a replacement of a valid export. | Both receivers reject the foreign output as in row 55. The unmodified export reconstructs all three vertices. |
 | 85 | In a second blueprint capture, compare the held compiled step and the original invocation stream. | The compiled step is refused and the saved blueprint is byte-identical before and after that capture. The original invocation stream saves main's bytes and both revisions expose `[7, 9]`. |
 | 86 | Capture from a standalone join descriptor and bind its implicit slot to a concrete source. | Blueprint topology and saved bytes equal main's. Both modes expose `[8,9]`. |
-| 87 | Hold a projection over a standalone join, attach an early consumer, change the join from `(a, b)` to `(a, b, b)`, and call the same projection again. | Capture refuses the second call. An early and a late consumer of the first projection both read from its original slot in sync and async. |
+| 87 | Hold a projection over a standalone join and attempt a same-schema rewire or a rewire that adds a data column. Separately, refresh the descriptor's schema and exit an empty capture block. | The setter refuses both rewires. The context exit refuses the changed schema. Both errors preserve the saved blueprint. Early and late consumers still read the original slot in sync and async. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -620,6 +624,18 @@ with the writer version pinned, the saved blueprint would change from 6,317 to
 5,114 bytes. With only the original source bound, `second` would return `[7, 9]`
 instead of `[]`. The original invocation stream already saves identical
 5,123-byte blueprints and returns `[7, 9]` on both revisions.
+
+**Row 87.** Step 3 keeps a captured blueprint's slot declaration and wire keys
+fixed. Replacing descriptor inputs requires a new descriptor. Reassigning the
+same input objects in the same positions has no effect. If current source metadata
+changes a held slot's schema, recompilation raises before replacing the compiled
+graph. A future alternative could snapshot the captured declaration and project
+downstream legacy keys through the original input identities, allowing the live
+descriptor to be rewired independently. That would require defining which
+downstream captures use the snapshot and which use the new descriptor identity.
+Refreshing a held slot in place would change the binding contract and stored
+addresses. Even a schema-preserving rewire can change a downstream wire key while
+keeping the same topology and rows.
 
 ## 11. Questions and the developer's answers (2026-11-29)
 
@@ -764,7 +780,7 @@ sync and async where the graph runs.
 | 84 | `test_r84_import_refuses_a_foreign_invocation_output` | A foreign output cannot claim a prior output position in either receiver. |
 | 85 | `test_r85_refuses_late_capture_of_compiled_blueprint_step`, `test_blueprint_capture_boundary_against_main` | Both modes verify the atomic refusal and compare the original invocation stream's topology, rows and bytes against main. |
 | 86 | `test_blueprint_capture_boundary_against_main` | A standalone descriptor's topology, rows and saved bytes match main in both modes. |
-| 87 | `test_r87_refuses_recapturing_projection_over_rewired_descriptor` | Both modes refuse the ambiguous capture and use the original projection for early and late consumers. |
+| 87 | `test_r87_refuses_rewiring_a_captured_descriptor`, `test_r87_compile_refuses_a_changed_slot_schema` | Both modes refuse identity-changing rewires and schema-changing recompiles, preserve saved bytes, and run through the original slot. |
 
 Property tests:
 

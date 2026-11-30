@@ -48,6 +48,7 @@ from orcapod.core.streams.view import (
     default_note,
     preview_html,
 )
+from orcapod.errors import InconsistentSourceError
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
     DataProtocol,
@@ -767,6 +768,31 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def _was_recorded_by(self, tracker: TrackerProtocol) -> bool:
         """Check recording provenance without comparing stream hashes."""
         return any(recording() is tracker for recording in self._recording_trackers)
+
+    _wire_capture_owners: tuple[ReferenceType[TrackerProtocol], ...] = ()
+
+    def _hold_wire_inputs(self, owner: TrackerProtocol) -> None:
+        """Keep the input identities while a blueprint needs their wire keys."""
+        with self._identity_lock:
+            owners = tuple(
+                held for held in self._wire_capture_owners if held() is not None
+            )
+            if not any(held() is owner for held in owners):
+                self._wire_capture_owners = (*owners, ref(owner))
+
+    def _captured_rewire_is_noop(self, inputs: tuple[StreamProtocol, ...]) -> bool:
+        """Refuse a change to inputs used by a live blueprint's wire projection."""
+        if not any(owner() is not None for owner in self._wire_capture_owners):
+            return False
+        upstreams = self.upstreams
+        if len(inputs) == len(upstreams) and all(
+            incoming is held for incoming, held in zip(inputs, upstreams, strict=True)
+        ):
+            return True
+        raise InconsistentSourceError(
+            f"Cannot rewire {self.label!r} because a captured blueprint uses its "
+            "input identities (ITL-1559). Create a new descriptor for the rewired inputs."
+        )
 
     @property
     def _identity_hasher(self) -> SemanticHasherProtocol:
