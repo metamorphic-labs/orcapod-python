@@ -1341,7 +1341,7 @@ def test_stored_result_rebind_cannot_alias_later_capture(incoming_role: str) -> 
         if incoming is None:
             job.record_operator_pod_invocation(project, (stored,), label="incoming")
         else:
-            job.record_function_pod_invocation(double.pod, incoming, label="incoming")
+            job.record_operator_pod_invocation(project, (incoming,), label="consumer")
     assert slot_name in str(caught.value)
     assert snapshot(job) == before
 
