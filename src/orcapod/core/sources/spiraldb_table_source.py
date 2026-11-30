@@ -1209,10 +1209,8 @@ class SpiralDBTableSource(RootSource):
         zero-row table without the same columns: never computed from a read.
 
         Returns:
-            The table, or ``None`` when ``data_columns`` names every data column
-            that is not a tag (nothing would be left unread) or the column
-            configuration requests a hash of each whole row (``content_hash``): the
-            caller then reads the whole table.
+            The table, or ``None`` when there are no data columns to omit or the
+            column configuration requests a hash of each whole row.
         """
         config = ColumnConfig.handle_config(columns)
         if config.content_hash:

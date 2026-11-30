@@ -21,7 +21,7 @@ from orcapod.core.sources import spiraldb_table_source as source_module
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.databases import spiraldb_connector as connector_module
 from orcapod.sources import SpiralDBTableSource
-from orcapod.types import Condition
+from orcapod.types import ColumnConfig, Condition
 from tests.test_databases import fake_spiral_sdk as fake
 
 _WRITTEN = pa.schema(
@@ -239,13 +239,39 @@ def test_the_projected_table_leaves_out_only_unread_data_columns(
     project: Any,
 ) -> None:
     source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
-    config = {"source": True, "system_tags": True}
+    config = {"source": True, "system_tags": True, "meta": True, "context": True}
     projected = source.projected_table(["x"], columns=config)
     assert projected is not None
     whole = source.as_table(columns=config)
     _assert_same_table(
         projected, whole.drop_columns(["y", "blob", "_source_y", "_source_blob"])
     )
+
+
+@pytest.mark.parametrize(
+    ("columns", "hash_name"),
+    [
+        ({"content_hash": True}, "_content_hash"),
+        (ColumnConfig(content_hash="row_hash"), "row_hash"),
+        ({"all_info": True}, "_content_hash"),
+        (ColumnConfig(all_info=True), "_content_hash"),
+    ],
+    ids=["default_name", "custom_name", "all_info_dict", "all_info_config"],
+)
+def test_projected_read_preserves_whole_row_content_hashes(
+    project: Any, columns: ColumnConfig | dict[str, Any], hash_name: str
+) -> None:
+    source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+    whole = source.as_table(columns=columns)
+    _clear_logs()
+
+    projected = source.projected_table(["x"], columns=columns)
+    result = source.as_table(columns=columns) if projected is None else projected
+
+    assert whole.num_rows == 6
+    assert result[hash_name].equals(whole[hash_name])
+    assert projected is None
+    assert _row_scans() == [_ALL]
 
 
 def test_a_function_pod_reads_only_its_parameters(
