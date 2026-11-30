@@ -428,11 +428,9 @@ async def test_empty_right_after_operator_node_is_rewired() -> None:
     """A node rewired to an unkeyed pair passes through its left rows."""
     left, other, right = _shared_operator_inputs(False, False)
     empty = right.polars_filter(u=0)
-    job = PipelineJob(name="rewired_semijoin", database=InMemoryArrowDatabase())
-    with job:
-        _ = SemiJoin()(left, empty, label="step")
-    node = job.nodes["step"]
-    assert isinstance(node, OperatorJobNode)
+    op = SemiJoin()
+    op.validate_inputs(left, empty)
+    node = OperatorJobNode(op, (left, empty))
     node.upstreams = (other, empty)
 
     actual = await _execute_node_rows(node, other, empty, run_async=True)
@@ -467,12 +465,11 @@ async def _execute_node_rows(
 async def test_rewired_semijoin_warns_once_for_the_same_names(run_async: bool) -> None:
     """Filtering an input keeps the ignored names and does not repeat their warning."""
     left, right = left_source(), right_same_tag_other_y()
-    job = PipelineJob(name="rewired_warning", database=InMemoryArrowDatabase())
-    with pytest.warns(SemiJoinIgnoredColumnWarning) as record, job:
-        _ = SemiJoin()(left, right, label="step")
+    op = SemiJoin()
+    with pytest.warns(SemiJoinIgnoredColumnWarning) as record:
+        op.validate_inputs(left, right)
     assert_warned_once(list(record), [("y", "data", "data")])
-    node = job.nodes["step"]
-    assert isinstance(node, OperatorJobNode)
+    node = OperatorJobNode(op, (left, right))
     filtered = left.polars_filter(x=10)
     assert filtered.pipeline_hash() != left.pipeline_hash()
     node.upstreams = (filtered, right)
@@ -488,11 +485,10 @@ async def test_rewired_semijoin_warns_once_for_the_same_names(run_async: bool) -
 async def test_rewired_semijoin_new_warning_is_retried(run_async: bool) -> None:
     """A new ignored name warns, including after each failed attempt to warn."""
     left, right = left_source(), right_same_tag_other_y()
-    job = PipelineJob(name="rewired_new_warning", database=InMemoryArrowDatabase())
-    with job:
-        _ = SemiJoin()(left, right_tags_only(), label="step")
-    node = job.nodes["step"]
-    assert isinstance(node, OperatorJobNode)
+    op = SemiJoin()
+    tags_only = right_tags_only()
+    op.validate_inputs(left, tags_only)
+    node = OperatorJobNode(op, (left, tags_only))
     filtered = left.polars_filter(x=10)
     node.upstreams = (filtered, right)
 

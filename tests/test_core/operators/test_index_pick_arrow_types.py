@@ -25,7 +25,7 @@ import pyarrow as pa
 import polars as pl
 import pytest
 
-from orcapod import PipelineJob, contexts
+from orcapod import contexts
 from orcapod.channels import Channel
 from orcapod.contexts import DataContext, get_default_type_converter
 from orcapod.core.operators import (
@@ -35,6 +35,7 @@ from orcapod.core.operators import (
     MapData,
     MapTags,
     Pick,
+    PolarsFilter,
     SelectDataColumns,
     SelectTagColumns,
 )
@@ -42,7 +43,6 @@ from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import ArrowTableSource, DictSource
 from orcapod.core.streams import ArrowTableStream
-from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import InputValidationError
 from orcapod.logical_types.base_logical_type import BaseLogicalType
 from orcapod.logical_types.registry import (
@@ -689,20 +689,15 @@ async def test_rewired_projection_uses_current_input(
     expected: object,
     expected_type: type,
 ) -> None:
-    """Schema prediction and both job paths follow a rewired upstream description."""
+    """Schema prediction and both node execution paths follow a rewired descriptor."""
     original = DictSource(
         [{"c": old_value, "x": 1}], data_schema={"c": old_type, "x": int}
     )
     current = DictSource(
         [{"c": current_value, "x": 1}], data_schema={"c": current_type, "x": int}
     )
-    job = PipelineJob(name="rewired", database=InMemoryArrowDatabase())
-    with job:
-        filtered = original.polars_filter(x=1, label="upstream")
-        _ = op(filtered, label="projection")
-    upstream, node = job.nodes["upstream"], job.nodes["projection"]
-    assert isinstance(upstream, OperatorJobNode)
-    assert isinstance(node, OperatorJobNode)
+    upstream = OperatorJobNode(PolarsFilter(constraints={"x": 1}), (original,))
+    node = OperatorJobNode(op, (upstream,))
     _ = upstream.pipeline_hash()
     upstream.upstreams = (current,)
     assert op.output_schema(upstream)[1]["c"] is expected_type

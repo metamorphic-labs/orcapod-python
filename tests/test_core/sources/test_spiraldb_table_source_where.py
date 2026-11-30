@@ -2006,13 +2006,11 @@ class TestOperatorCacheEntryPoints:
             assert len(fake_spiral_sdk.scan_log) == scans
 
 
-def _proxy_for(source: SpiralDBTableSource) -> Any:
+def _proxy_for(source: SpiralDBTableSource, *, system_tags: bool = True) -> Any:
     """A ``SourceProxy`` standing in for ``source``'s identity, unbound."""
     from orcapod.core.sources.source_proxy import SourceProxy
 
-    # With the system-tag columns, as a slot needs them (a loaded job's proxy has its
-    # node's schema).
-    tag_schema, data_schema = source.output_schema(columns={"system_tags": True})
+    tag_schema, data_schema = source.output_schema(columns={"system_tags": system_tags})
     return SourceProxy(
         source_id=source.source_id,
         content_hash_str=source.content_hash().to_string(),
@@ -2038,9 +2036,9 @@ class TestRestrictionThroughWrappers:
     """
 
     @staticmethod
-    def _bound_proxy(restriction: str) -> Any:
+    def _bound_proxy(restriction: str, *, system_tags: bool = True) -> Any:
         restricted = _RESTRICTIONS[restriction](_events())
-        proxy = _proxy_for(_events())
+        proxy = _proxy_for(_events(), system_tags=system_tags)
         proxy.bind(restricted)
         return proxy
 
@@ -2113,7 +2111,7 @@ class TestRestrictionThroughWrappers:
     def test_a_proxy_and_a_source_restricted_two_ways_are_refused_at_capture(
         self, project, tmp_path, order
     ):
-        proxy = self._bound_proxy("a condition")  # subject_id='m1'
+        proxy = self._bound_proxy("a condition", system_tags=False)
         other = _events().where(subject_id="m2")
         first, second = (proxy, other) if order == "proxy first" else (other, proxy)
         job = PipelineJob(
