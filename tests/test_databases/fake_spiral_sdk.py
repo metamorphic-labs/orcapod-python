@@ -776,11 +776,14 @@ class FakeKeyedTable:
                 raise SpiralError(
                     f"key range: column {name!r} is {stored.type}, got {wanted.type}"
                 )
+            given: Any = pa.array([wanted.value], wanted.type)
             if pa.types.is_temporal(wanted.type):
+                # Both as their counts: a date literal holds a Python date.
                 width = pa.int32() if pa.types.is_date32(wanted.type) else pa.int64()
-                stored = stored.cast(width)
+                stored, given = stored.cast(width), given.cast(width)
             values: list[Any] = stored.to_pylist()
-            keep = [k and v == wanted.value for k, v in zip(keep, values)]
+            (value,) = given.to_pylist()
+            keep = [k and v == value for k, v in zip(keep, values)]
         return keep
 
     def append(self, data: pa.Table) -> FakeKeyedTable:

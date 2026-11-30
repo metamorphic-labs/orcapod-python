@@ -62,6 +62,7 @@ from orcapod.core.sources.spiraldb_entries import (
     encoded_columns,
     presented_schema,
     reference_column,
+    require_only_encodings,
 )
 from orcapod.core.sources.derived_source import validate_tags_as_data
 from orcapod.core.sources.provisional import warn_provisional_tags_as_data
@@ -414,6 +415,7 @@ class SpiralDBTableSource(RootSource):
             # Columns stored in a Vortex encoding are presented as references to
             # their entries, never read or decoded (ITL-1789).
             self._encoded: tuple[str, ...] = tuple(encoded_columns(schema))
+            require_only_encodings(schema, self._encoded)
             self._primary_key: tuple[str, ...] = primary_key
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.

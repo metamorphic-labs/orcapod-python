@@ -446,3 +446,101 @@ def test_a_job_stores_references_and_computes_each_once(
     calls.clear()
     run()
     assert calls == []
+
+
+def test_another_stored_type_beside_an_encoding_in_a_struct_is_refused():
+    """CodeRabbit on PR 680 (spiraldb_entries.py:93): a struct column holding a Vortex
+    field and, in another field, a stored type that is not a Vortex encoding is refused
+    (``InputValidationError``), as that type is in any other column; it is not hidden
+    by the column becoming a reference."""
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    inner = _encoded_values(3)
+    holder = pa.StructArray.from_arrays(
+        [inner, pa.array([b"x", b"y", b"z"], pa.binary())],
+        fields=[
+            pa.field("model_a", _STORAGE, metadata=_ENCODING),
+            pa.field(
+                "blob",
+                pa.binary(),
+                metadata={b"ARROW:extension:name": b"some.other.type"},
+            ),
+        ],
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        table = project.create_table("default.mixed", key_schema=_key_schema())
+        table.write(_plain_rows())
+        table.write_encoded("embeddings", holder, pa.field("embeddings", holder.type))
+
+    with pytest.raises(InputValidationError, match="some.other.type"):
+        _source("mixed")
+
+
+def test_a_reference_over_a_date_key_reads_its_entry():
+    """CodeRabbit on PR 680 (fake_spiral_sdk.py:783): a reference whose primary key is
+    a ``date32`` and a string reads its own entry (the key text's date is turned back
+    into the column's date)."""
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    rows = pa.table(
+        {
+            "day": pa.array(
+                [datetime.date(2026, 1, d) for d in (1, 2, 3)], pa.date32()
+            ),
+            "unit": pa.array(["u1", "u1", "u2"], pa.large_string()),
+            "rate": pa.array([0.5, 1.5, 2.5], pa.float64()),
+            "label": pa.array(["a", "b", "c"], pa.large_string()),
+        }
+    )
+    values = _encoded_values(5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        table = project.create_table(
+            "default.dated",
+            key_schema=pa.schema([rows.schema.field("day"), rows.schema.field("unit")]),
+        )
+        table.write(rows)
+        table.write_encoded(
+            "vector", values, pa.field("vector", _STORAGE, metadata=_ENCODING)
+        )
+
+    entries = _entries(_table(_source("dated")), "vector")
+
+    assert [e.key for e in entries] == [
+        '{"day":"2026-01-01","unit":"u1"}',
+        '{"day":"2026-01-02","unit":"u1"}',
+        '{"day":"2026-01-03","unit":"u2"}',
+    ]
+    for index, entry in enumerate(entries):
+        assert entry.read().column("vector")[0] == values[index]
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+def test_a_projected_scan_filters_on_a_column_it_does_not_return(limit: int | None):
+    """CodeRabbit on PR 680 (spiraldb_connector.py:648): ``scan_batches(columns=...)``
+    with an equality applied here (a ``float16`` column, which has no SDK literal) on a
+    column outside ``columns`` reads that column, filters, and returns only
+    ``columns``, as without a projection."""
+    from orcapod.databases import SpiralDBConnector
+    from orcapod.types import Condition
+
+    rows = pa.table(
+        {
+            "k": list(range(6)),
+            "h": pa.array([1.0, 2.0] * 3, pa.float64()).cast(pa.float16()),
+            "s": ["x", "y", "x", "y", "x", "y"],
+        }
+    )
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        project.create_table("default.half", key_schema=[("k", pa.int64())]).write(rows)
+        table = SpiralDBConnector(_PROJECT).lookup_table("half")
+        batches = list(
+            table.scan_batches(
+                where=Condition.of(h=2.0), limit=limit, columns=["k", "s"]
+            )
+        )
+
+    found = pa.Table.from_batches(batches)
+    assert found.column_names == ["k", "s"]
+    assert found.column("k").to_pylist() == [1, 3, 5][:limit]

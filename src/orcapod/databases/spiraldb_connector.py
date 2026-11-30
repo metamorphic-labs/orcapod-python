@@ -642,10 +642,16 @@ class SpiralDBTable:
                 continue
             equals = sp.eq(sp.column(column), literal)
             predicate = equals if predicate is None else sp.and_(predicate, equals)
-        read = reading if columns is None else reading.project(columns)
+        # A column filtered here is read too, and left out again after the filter.
+        scanned = (
+            None
+            if columns is None
+            else [*columns, *dict.fromkeys(c for c, _ in local if c not in columns)]
+        )
+        read = reading if scanned is None else reading.project(scanned)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
-                None if columns is None else list(columns),
+                scanned,
                 filter=predicate,
                 # The limit counts rows that match every condition.
                 limit=None if local else limit,
@@ -661,6 +667,8 @@ class SpiralDBTable:
                 batch = read.prepare(batch)
                 for column, value in local:
                     batch = batch.filter(_equals(batch.column(column), value))
+                if columns is not None and scanned != list(columns):
+                    batch = batch.select(list(columns))
                 if local and left is not None:
                     batch = batch.slice(0, left)
                     left -= batch.num_rows

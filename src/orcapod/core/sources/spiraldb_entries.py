@@ -17,7 +17,10 @@ from typing import Any, cast
 
 import pyarrow as pa
 
-from orcapod.core.sources.stream_builder import row_identifiers
+from orcapod.core.sources.stream_builder import (
+    require_live_logical_types,
+    row_identifiers,
+)
 from orcapod.databases.spiraldb_connector import open_table_version, scan_one_key
 from orcapod.logical_types.spiraldb_entry_type import (
     SPIRALDB_ENTRY_STORAGE,
@@ -66,6 +69,54 @@ def encoded_columns(schema: pa.Schema) -> dict[str, tuple[str, ...]]:
         if names:
             found[field.name] = tuple(names)
     return found
+
+
+def _without_encodings(field: pa.Field[Any]) -> pa.Field[Any]:
+    """Return ``field`` with the Vortex encodings' extension metadata removed, at any
+    depth; every other field, type and metadata unchanged."""
+    metadata = dict(field.metadata or {})
+    name = metadata.get(_EXTENSION_NAME_KEY)
+    if name is not None and name.decode("utf-8", errors="replace").startswith(
+        ENCODING_PREFIX
+    ):
+        metadata = {k: v for k, v in metadata.items() if not k.startswith(b"ARROW:")}
+    arrow_type = field.type
+    if pa.types.is_struct(arrow_type):
+        arrow_type = pa.struct(
+            [
+                _without_encodings(arrow_type.field(i))
+                for i in range(arrow_type.num_fields)
+            ]
+        )
+    elif pa.types.is_large_list(arrow_type):
+        arrow_type = pa.large_list(_without_encodings(arrow_type.value_field))
+    elif pa.types.is_list(arrow_type):
+        arrow_type = pa.list_(_without_encodings(arrow_type.value_field))
+    elif pa.types.is_fixed_size_list(arrow_type):
+        arrow_type = pa.list_(
+            _without_encodings(arrow_type.value_field), arrow_type.list_size
+        )
+    return pa.field(field.name, arrow_type, field.nullable, metadata or None)
+
+
+def require_only_encodings(schema: pa.Schema, columns: Sequence[str]) -> None:
+    """Refuse an encoded column that also holds another stored logical type.
+
+    Such a column is presented whole as references, so what else it holds is never
+    read; a stored logical type that is not a Vortex encoding is still refused, as in
+    any other column.
+
+    Args:
+        schema: The table's schema as SpiralDB reports it.
+        columns: The encoded columns (``encoded_columns``).
+
+    Raises:
+        InputValidationError: If one of ``columns`` holds a stored logical type other
+            than a Vortex encoding.
+    """
+    require_live_logical_types(
+        pa.schema([_without_encodings(schema.field(c)) for c in columns])
+    )
 
 
 def reference_field(name: str) -> pa.Field[Any]:
