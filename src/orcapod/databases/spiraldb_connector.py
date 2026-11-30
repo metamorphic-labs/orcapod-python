@@ -486,6 +486,9 @@ class SpiralDBTable:
         self._readings: dict[str, _Reading] = {}
         # The SDK's handle of each other version opened (``_at``), by version.
         self._versions: dict[str, Any] = {}
+        # Each version's schema as SpiralDB reports it, by version: a snapshot's never
+        # changes, so a later lookup of the same table takes it over (ITL-1791).
+        self._found: dict[str, pa.Schema] = {}
 
     def with_connector(self, connector: SpiralDBConnector) -> SpiralDBTable:
         """Return this table read through ``connector``, which shares its SDK client.
@@ -499,12 +502,40 @@ class SpiralDBTable:
         duplicate._connector = connector
         return duplicate
 
+    def reuse_snapshots_of(self, earlier: SpiralDBTable) -> None:
+        """Take over what ``earlier``, a lookup of this same table, opened (ITL-1791).
+
+        A snapshot never changes, so the SDK's handle of each other version and each
+        version's schema as SpiralDB reports it are reused, with no round trip. The
+        schema each version's row in the schema table records is not taken over: it
+        is read again (the schema table is checked for a change), so a schema recorded
+        again since is still found.
+
+        Args:
+            earlier: An earlier lookup of the table. Of another table (another id), it
+                is ignored.
+        """
+        if earlier.table_id != self.table_id:
+            return
+        # The earlier lookup's own snapshot is one of the versions it opened.
+        earlier_version = str(earlier._table.version_id)
+        if earlier_version != str(self._table.version_id):
+            self._versions.setdefault(earlier_version, earlier._table)
+        for version, opened in earlier._versions.items():
+            self._versions.setdefault(version, opened)
+        for version, found in earlier._found.items():
+            self._found.setdefault(version, found)
+
     def _reading(self, table: Any) -> _Reading:
         """Return how a snapshot of this table is read, worked out once per version."""
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
         version = str(table.version_id)
         if version not in self._readings:
-            self._readings[version] = self._connector._reading(table, self._table_name)  # pyright: ignore[reportPrivateUsage]  # owns the handle
+            reading = self._connector._reading(  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                table, self._table_name, found=self._found.get(version)
+            )
+            self._found.setdefault(version, reading.found)
+            self._readings[version] = reading
         return self._readings[version]
 
     @property
@@ -874,16 +905,26 @@ class SpiralDBConnector:
             )
         return row.schema
 
-    def _reading(self, table: Any, table_name: str) -> _Reading:
+    def _reading(
+        self, table: Any, table_name: str, found: pa.Schema | None = None
+    ) -> _Reading:
         """Return how an opened snapshot of ``table_name`` is read.
+
+        Args:
+            table: The SDK's handle of the snapshot.
+            table_name: Plain table name.
+            found: The snapshot's schema as SpiralDB reports it, when known already;
+                ``None`` reads it (a round trip).
 
         Raises:
             TableSchemaError: If the table's row cannot be read or disagrees with it.
         """
         self._require_open()
         qualified = self._qualified(table_name)
-        with self._service_call("read the schema of", table_name):
-            found = table.schema()
+        if found is None:
+            with self._service_call("read the schema of", table_name):
+                reported: pa.Schema = table.schema()
+            found = reported
         with _about_table(qualified):
             recorded = self._recorded_schema(table, table_name, found)
         return _Reading(found, recorded, qualified)

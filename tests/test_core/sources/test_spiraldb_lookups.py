@@ -51,7 +51,8 @@ _FIELDS = {
 }
 # What is counted: "client" built; "lookup" of the user's table by name; "open_schemas" and
 # "read_schemas", the opening of the dataset's schema table and the reads of its rows;
-# "schema" of the user's table; "scan" of its rows and "count" of its keys.
+# "schema" of the user's table; "open_version", the opening of another version of it by
+# id; "scan" of its rows and "count" of its keys.
 
 
 def _schema(layout: list[str]) -> pa.Schema:
@@ -99,6 +100,9 @@ def calls(
     counted: dict[tuple[type, str], Callable[..., str | None]] = {
         (fake_spiral_sdk.FakeClient, "__init__"): lambda args, kwargs: "client",
         (fake_spiral_sdk.FakeClient, "keyed_table"): lookup_label,
+        (fake_spiral_sdk.FakeClient, "keyed_table_by_id"): lambda args, kwargs: (
+            "open_version"
+        ),
         (fake_spiral_sdk.FakeKeyedTable, "schema"): handle_label("schema"),
         (fake_spiral_sdk.FakeKeyedTable, "scan"): handle_label("scan"),
     }
@@ -205,8 +209,82 @@ def test_each_check_looks_the_table_up_once(
     for _ in range(2):
         calls.clear()
         assert source.check_for_new_data() is False
-        # Before ITL-1350: 3 lookups (id, schema, version).
-        assert calls == {"lookup": 1, "schema": 1, "open_schemas": 1}
+        # Before ITL-1350: 3 lookups (id, schema, version). Before ITL-1791 the
+        # unchanged version's schema was read again too ("schema": 1); the schema
+        # table is still opened, so a schema recorded again is found.
+        assert calls == {"lookup": 1, "open_schemas": 1}
+    sync, async_ = _sync_and_async_rows(source)
+    assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2])
+
+
+@pytest.mark.parametrize("role", sorted(ROLES))
+def test_an_unchanged_check_reuses_the_pinned_schema(
+    calls: collections.Counter[str], role: str
+) -> None:
+    """ITL-1791: a check of an unchanged version reads no schema of the table; a check
+    that pins a newer version reads that version's schema once."""
+    source = _source(role)
+    for _ in range(3):
+        calls.clear()
+        assert source.check_for_new_data() is False
+        assert calls == {"lookup": 1, "open_schemas": 1}
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    calls.clear()
+    assert source.check_for_new_data() is True
+    assert calls == {"lookup": 1, "open_schemas": 1, "schema": 1}
+    for _ in range(2):
+        calls.clear()
+        assert source.check_for_new_data() is False
+        assert calls == {"lookup": 1, "open_schemas": 1}
+    sync, async_ = _sync_and_async_rows(source)
+    assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2, 3])
+
+
+@pytest.mark.parametrize("role", sorted(ROLES))
+def test_a_check_of_a_given_version_reuses_its_snapshot(
+    calls: collections.Counter[str], role: str
+) -> None:
+    """ITL-1791: a source built with ``asof`` keeps its version's handle and schema
+    across checks, also once the table has a newer version; its record is read again."""
+    source = _source(role, asof=1)
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    for _ in range(2):
+        calls.clear()
+        assert source.check_for_new_data() is False
+        assert calls == {"lookup": 1, "open_schemas": 1}
+    assert source.pinned_version == 1
+    sync, async_ = _sync_and_async_rows(source)
+    assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2])
+
+
+def test_a_refusal_of_a_recorded_schema_is_held_until_a_check_accepts_it(
+    calls: collections.Counter[str],
+) -> None:
+    """ITL-1791 keeps ITL-1774's held refusals: a schema recorded again (no row written,
+    so the table's version is unchanged) is refused by the next check and by every
+    read; once the record is put back, a check accepts the table and reads work."""
+    source = _source("plain")
+    layout = _ARRANGED["layout"]
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.record(
+        pa.schema(
+            [
+                _FIELDS[name].with_nullable(True) if name == "x" else _FIELDS[name]
+                for name in layout
+            ]
+        )
+    )
+    with pytest.raises(ValueError, match="the table has column .x."):
+        source.check_for_new_data()
+    for read in _bare_reads(source).values():
+        with pytest.raises(ValueError, match="the table has column .x."):
+            read()
+    table.record(_schema(layout))
+    calls.clear()
+    assert source.check_for_new_data() is False
+    assert calls == {"lookup": 1, "open_schemas": 1, "read_schemas": 1}
     sync, async_ = _sync_and_async_rows(source)
     assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2])
 
@@ -507,18 +585,18 @@ def test_job_reuses_client_but_refreshes_table_each_run(
     calls.clear()
     job.run(orchestrator=runner)
     assert job.nodes["read"].as_table().num_rows == 3
-    # The run's check looks the table up once; its read reuses the pinned handle.
+    # The run's check looks the table up once; its read reuses the pinned handle, and
+    # the unchanged version's schema is the pinned handle's (ITL-1791).
     assert calls == {
         "lookup": 1,
         "open_schemas": 1,
-        "schema": 1,
         "count": 1,
         "scan": 1,
     }
 
     calls.clear()
     job.run(orchestrator=runner)
-    assert calls == {"lookup": 1, "open_schemas": 1, "schema": 1}
+    assert calls == {"lookup": 1, "open_schemas": 1}
 
 
 def test_freshness_catches_metadata_schema_changes(
@@ -537,7 +615,9 @@ def test_freshness_catches_metadata_schema_changes(
     calls.clear()
     with pytest.raises(ValueError, match="the table has column .x."):
         source.check_for_new_data()
-    assert calls == {"lookup": 1, "open_schemas": 1, "read_schemas": 1, "schema": 1}
+    # The recorded schema is read again; the unchanged version's own schema is the
+    # pinned handle's (ITL-1791).
+    assert calls == {"lookup": 1, "open_schemas": 1, "read_schemas": 1}
     # Every later read refuses too, before it scans (ITL-1774).
     calls.clear()
     for read in _bare_reads(source).values():
