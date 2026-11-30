@@ -161,7 +161,7 @@ class TestRefusedWhenBuilt:
     def test_and_with_something_else_is_refused(self):
         with pytest.raises(TypeError):
             _ = (col("t") > 1.0) & True  # pyright: ignore[reportOperatorIssue]
-        # A bare col("u") is a condition (col("u") == True, ITL-1769); a string is not.
+        # A bare col("u") is a condition (col("u") == True, ITL-1777); a string is not.
         with pytest.raises(TypeError):
             _ = (col("t") > 1.0) | "u"  # pyright: ignore[reportOperatorIssue]
 
