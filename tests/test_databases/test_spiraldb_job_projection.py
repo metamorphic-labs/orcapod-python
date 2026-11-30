@@ -11,6 +11,8 @@ and stored paths, and which columns were scanned.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import datetime
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -686,3 +688,311 @@ def test_a_source_without_a_snapshot_is_read_whole(
     )
     got = _run(_job(lambda s: s.select_data_columns(["x"], label="sx")), route, ["sx"])
     assert got["scans"] == expected["scans"] == [_ALL]
+
+
+# -- Every member of the collected output answers as main's (review of PR 687). --
+
+# Whether a member describes the stream (no row read), says when it was made (no row
+# read), reads the rows (one whole read of the pinned snapshot, in total), or builds a
+# step over the stream (nothing read until the step's rows are read, then at most one
+# whole read). Every public member of the class of main's collected output, and the
+# hooks below, must be classified here: a member added to that class later fails
+# ``test_every_member_of_the_collected_output_is_classified`` until it is.
+_HOOKS = (
+    "__eq__",
+    "__hash__",
+    "__iter__",
+    "__repr__",
+    "__str__",
+    "_repr_html_",
+    "_display_name",
+    "_identity_chains",
+    "_schema_requires_io",
+    "_typed_zero_row_table",
+)
+
+
+def _other() -> Any:
+    from orcapod.sources import ArrowTableSource
+
+    table = pa.table(
+        {
+            "unit": pa.array(["u1", "u2"], pa.large_string()),
+            "z": pa.array([1, 2], pa.int64()),
+        }
+    )
+    return ArrowTableSource(
+        table, tag_columns=["unit"], source_id="other", tag_only_columns=True
+    )
+
+
+def _identity_digest(s: Any) -> Any:
+    return s.data_context.semantic_hasher.hash_object(s.identity_structure())
+
+
+async def _async_rows(s: Any) -> list[Any]:
+    return [pair async for pair in s.async_iter_data()]
+
+
+async def _channel_table(channel: Any) -> pa.Table:
+    return (await channel.to_stream()).as_table(all_info=True)
+
+
+_DESCRIBE: dict[str, Callable[[Any], Any]] = {
+    "keys": lambda s: (s.keys(), s.keys(all_info=True)),
+    "output_schema": lambda s: (s.output_schema(), s.output_schema(all_info=True)),
+    "arrow_schema": lambda s: s.arrow_schema(),
+    "arrow_types_declared": lambda s: s.arrow_types_declared,
+    "data_tags": lambda s: s.data_tags,
+    "data_context": lambda s: s.data_context.context_key,
+    "data_context_key": lambda s: s.data_context_key,
+    "orcapod_config": lambda s: s.orcapod_config,
+    "label": lambda s: s.label,
+    "has_assigned_label": lambda s: s.has_assigned_label,
+    "computed_label": lambda s: s.computed_label(),
+    "producer": lambda s: s.producer,
+    "upstreams": lambda s: s.upstreams,
+    "explain": lambda s: s.explain().text(),
+    "content_hash_generation": lambda s: s.content_hash_generation() is not None,
+    "content_hash": lambda s: s.content_hash(),
+    "pipeline_hash": lambda s: s.pipeline_hash(),
+    "node_hash": lambda s: s.node_hash(),
+    "source_chain": lambda s: s.source_chain(),
+    "name_chain": lambda s: s.name_chain(),
+    "pipeline_identity_structure": lambda s: s.data_context.semantic_hasher.hash_object(
+        s.pipeline_identity_structure()
+    ),
+    # By content (the stream class) or by object (``RowsOnRead``), as main's.
+    "__hash__": lambda s: (hash(s) == hash(s), hash(s) == s.content_hash().to_int()),
+    "__str__": lambda s: str(s),
+    "__repr__": lambda s: repr(s),
+    "_display_name": lambda s: display_name(s),
+    "_typed_zero_row_table": lambda s: typed_zero_row_table(s),
+    "_schema_requires_io": lambda s: (
+        schema_requires_io(s, ColumnConfig()),
+        schema_requires_io(s, ColumnConfig.handle_config(None, all_info=True)),
+    ),
+    "_identity_chains": lambda s: (s.content_hash(), s.pipeline_hash()),
+    "head(0)": lambda s: s.head(0),
+    "head(0, all_info)": lambda s: s.head(0, all_info=True),
+    "hasattr": lambda s: tuple(
+        hasattr(s, name)
+        for name in ("data_tags", "as_polars_df", "_repr_html_", "source_id", "_x")
+    ),
+    "clear_cache": lambda s: s.clear_cache(),
+    # When it was made: present, and the same staleness.
+    "last_modified": lambda s: s.last_modified is not None,
+    "is_stale": lambda s: s.is_stale,
+    "updated_since": lambda s: s.updated_since(
+        datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc)
+    ),
+}
+
+_ROWS: dict[str, Callable[[Any], Any]] = {
+    "as_table": lambda s: s.as_table(all_info=True),
+    "iter_data": lambda s: list(s.iter_data()),
+    "__iter__": lambda s: list(s),
+    "flow": lambda s: s.flow(),
+    "run": lambda s: s.run(),
+    "head": lambda s: s.head(3, all_info=True),
+    "as_df": lambda s: s.as_df(all_info=True),
+    "as_polars_df": lambda s: s.as_polars_df(),
+    "as_lazy_frame": lambda s: s.as_lazy_frame().collect(),
+    "as_pandas_df": lambda s: s.as_pandas_df(index_by_tags=True),
+    "identity_structure": _identity_digest,
+    "__eq__": lambda s: s == s,
+    "_repr_html_": lambda s: s._repr_html_(),
+}
+
+_STEPS: dict[str, Callable[[Any], Any]] = {
+    "join": lambda s: s.join(_other()),
+    "rejoin": lambda s: s.rejoin(),
+    "semi_join": lambda s: s.semi_join(_other()),
+    "map_tags": lambda s: s.map_tags(unit="u"),
+    "map_data": lambda s: s.map_data(x="x2"),
+    "map_columns": lambda s: s.map_columns(y="y2"),
+    "batch": lambda s: s.batch(4),
+    "group_by": lambda s: s.group_by("unit"),
+    "polars_filter": lambda s: s.polars_filter(unit="u1"),
+    "filter": lambda s: s.filter(unit="u1"),
+    "drop_nulls": lambda s: s.drop_nulls(),
+    "tag_by": lambda s: s.tag_by("x"),
+    "add_tags": lambda s: s.add_tags(cohort="A"),
+    "select_tag_columns": lambda s: s.select_tag_columns(["unit"]),
+    "select_data_columns": lambda s: s.select_data_columns(["x"]),
+    "drop_tag_columns": lambda s: s.drop_tag_columns(["t"]),
+    "drop_data_columns": lambda s: s.drop_data_columns(["blob"]),
+    "drop_columns": lambda s: s.drop_columns("blob"),
+    "select_columns": lambda s: s.select_columns("unit", "t", "x"),
+    "pick": lambda s: s.pick("blob", "k"),
+    "index": lambda s: s.index("blob", 0),
+    "open_channel": lambda s: s.open_channel(),
+    "async_iter_data": lambda s: s.async_iter_data(),
+}
+
+
+def _consume(name: str, step: Any) -> Any:
+    """Read a step's rows."""
+    if name == "open_channel":
+        return asyncio.run(_channel_table(step))
+    if name == "async_iter_data":
+        return asyncio.run(_rows_of_generator(step))
+    return step.as_table(all_info=True)
+
+
+async def _rows_of_generator(generator: Any) -> list[Any]:
+    return [pair async for pair in generator]
+
+
+def _norm(value: Any) -> Any:
+    """``value`` in a form two runs' outputs compare by."""
+    import pandas as pd
+    import polars as pl
+
+    from orcapod.core.streams.view import StreamView
+
+    if isinstance(value, pa.Table):
+        return ("table", value.schema.to_string(show_schema_metadata=True), value)
+    if isinstance(value, pl.DataFrame):
+        return ("polars", _norm(value.to_arrow()))
+    if isinstance(value, pd.DataFrame):
+        return ("pandas", value.to_dict(orient="split"))
+    if isinstance(value, StreamView):
+        fields = dataclasses.asdict(value)
+        fields["table"] = _norm(value.table)
+        return ("view", fields)
+    if isinstance(value, list):
+        return [_norm(v) for v in value]
+    if isinstance(value, tuple) and len(value) == 2 and hasattr(value[1], "as_dict"):
+        tag, data = value
+        return (tag.as_dict(), data.as_dict(), data.content_hash())
+    if isinstance(value, tuple):
+        return tuple(_norm(v) for v in value)
+    return value
+
+
+def _same_value(got: Any, expected: Any) -> None:
+    if isinstance(got, pa.Table):
+        _same(got, expected)
+        return
+    if (
+        isinstance(got, tuple)
+        and len(got) == 3
+        and isinstance(got[0], str)
+        and got[0] == "table"
+    ):
+        assert got[1] == expected[1]
+        _same(got[2], expected[2])
+        return
+    if isinstance(got, (tuple, list)) and not isinstance(got, str):
+        assert type(got) is type(expected) and len(got) == len(expected)
+        for g, e in zip(got, expected, strict=True):
+            _same_value(g, e)
+        return
+    if isinstance(got, dict):
+        assert got.keys() == expected.keys()
+        for key in got:
+            _same_value(got[key], expected[key])
+        return
+    assert got == expected
+
+
+def _outcome(call: Callable[[], Any]) -> tuple[str, Any]:
+    try:
+        return "value", call()
+    except Exception as error:  # noqa: BLE001 - the same exception is the same answer
+        return "raises", (type(error).__name__, str(error))
+
+
+def _collected_output(route: str, *, whole: bool, monkeypatch: Any) -> Any:
+    """A select-only job's collected source output, run on ``route``; ``whole`` turns
+    the projection off (main's output)."""
+    with monkeypatch.context() as m:
+        if whole:
+            _read_whole(m)
+        job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+        with job:
+            source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+            source.select_data_columns(["x"], label="sx")
+        node = next(n for n in job.nodes.values() if n.node_type == "source")
+        dag: OrcaDAG[Any] = OrcaDAG()
+        dag.add_edge(node, job.nodes["sx"])
+        orchestrator = (
+            SyncPipelineOrchestrator()
+            if route == "sync"
+            else AsyncPipelineOrchestrator()
+        )
+        output = orchestrator.run(dag).node_outputs[node]
+    assert isinstance(output, ProjectedOutput) is not whole
+    return output
+
+
+def test_every_member_of_the_collected_output_is_classified(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each public member of main's collected output's class, and each hook, is
+    classified above and defined on ``ProjectedOutput`` itself, as is every member of
+    ``StreamProtocol``: nothing is answered by a lookup at run time."""
+    main_output = _collected_output("sync", whole=True, monkeypatch=monkeypatch)
+    public = {n for n in dir(type(main_output)) if not n.startswith("_")}
+    classified = (
+        {n for n in _DESCRIBE if n.isidentifier()} | set(_ROWS) | set(_STEPS)
+    ) - {"hasattr"}
+    assert public | set(_HOOKS) == classified
+    assert all(hasattr(type(main_output), name) for name in _HOOKS)
+    from orcapod.core.operators.static_output_pod import _stream_protocol_members
+
+    defined = set(vars(ProjectedOutput))
+    assert classified - defined == set()
+    assert set(_stream_protocol_members()) - defined == set()
+    assert "__getattr__" not in defined
+
+
+_MEMBER_CASES = (
+    [pytest.param("describe", name, id=f"describe-{name}") for name in _DESCRIBE]
+    + [pytest.param("rows", name, id=f"rows-{name}") for name in _ROWS]
+    + [pytest.param("step", name, id=f"step-{name}") for name in _STEPS]
+)
+
+
+@pytest.mark.filterwarnings(
+    "ignore::orcapod.core.operators.filters.PolarsFilterWarning"
+)
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize(("kind", "name"), _MEMBER_CASES)
+def test_each_member_answers_as_main_and_reads_only_for_rows(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: str, kind: str, name: str
+) -> None:
+    """Each member of the collected output gives main's value (or main's exception).
+    A member that describes the stream reads no row; a member that reads the rows
+    makes exactly one whole scan of the pinned snapshot; a step over the stream reads
+    nothing until its rows are read, then at most one whole scan (review of PR 687)."""
+    expected_output = _collected_output(route, whole=True, monkeypatch=monkeypatch)
+    got_output = _collected_output(route, whole=False, monkeypatch=monkeypatch)
+    calls = {"describe": _DESCRIBE, "rows": _ROWS, "step": _STEPS}[kind]
+    call = calls[name]
+
+    def answer(output: Any) -> tuple[tuple[str, Any], list[list[str]]]:
+        fake.scan_log.clear()
+        fake.count_log.clear()
+        kind_of, value = _outcome(lambda: call(output))
+        built_scans = _row_scans()
+        if kind == "step":
+            assert built_scans == [], "building a step reads nothing"
+            if kind_of == "value":
+                kind_of, value = _outcome(lambda: _consume(name, value))
+        return (kind_of, _norm(value)), _row_scans()
+
+    expected, _ = answer(expected_output)
+    got, scans = answer(got_output)
+    assert got[0] == expected[0], (got, expected)
+    _same_value(got[1], expected[1])
+    if kind == "describe":
+        assert scans == []
+    elif kind == "rows" and name == "__eq__" and route == "async":
+        # Main's output on this route (``RowsOnRead``) compares by object.
+        assert scans == []
+    elif kind == "rows":
+        assert scans == [_ALL]
+    else:
+        assert scans in ([], [_ALL])

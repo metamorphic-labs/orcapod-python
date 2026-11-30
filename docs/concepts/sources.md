@@ -663,7 +663,9 @@ for every column: reading it whole (its `as_table()`, its rows, or any read that
 columns the selections left out) reads the source again, whole, the first time, and so
 transfers those columns after all. That read is of the version the run used, also after
 a later check or run has pinned a newer version, so it gives the rows a whole read gave
-when the run made the output.
+when the run made the output. Describing that output reads nothing: its keys, schemas,
+hashes, `explain()` and a `head(0)`, and a step built on it reads only when its own rows
+are read.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:

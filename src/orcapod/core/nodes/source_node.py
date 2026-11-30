@@ -1540,7 +1540,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 rows = projected
                 if isinstance(projected, ProjectedOutput):
                     rows = projected.narrow
-                    whole = projected  # pyright: ignore[reportAssignmentType]  # a stream by delegation
+                    # Collected as this route collects a node's output: its rows.
+                    whole = projected.held_as_rows()  # pyright: ignore[reportAssignmentType]  # a stream by its members
                 for tag, data in rows.iter_data():
                     await output.send((tag, data))
             else:

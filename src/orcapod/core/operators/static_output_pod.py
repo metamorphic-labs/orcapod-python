@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
 import logging
 from abc import abstractmethod
 from collections.abc import (
@@ -30,7 +29,7 @@ from orcapod.channels import (
 from orcapod import contexts
 from orcapod.config import OrcapodConfig
 from orcapod.contexts import DataContext
-from orcapod.core.base import TraceableBase
+from orcapod.core.base import ContentIdentifiableBase, TraceableBase
 from orcapod.core.data_tags import (
     not_supported_yet,
     data_tag_names,
@@ -1687,26 +1686,34 @@ class ProjectedOutput(MaterializedOutput):
     The orchestrators give a source node the data columns its successors read
     (``pipeline.column_demand``) when every successor is a column selection. The node
     then reads only those columns (``SourceProtocol.projected_table``) and hands on this
-    output. It describes the whole node: its keys are those of the whole read, and its
-    identity (content and pipeline hash, identity chains, producer, upstreams, data
-    context) is the node's, as the whole output's is. A column selection asks it for
-    its table with ``projected_table`` (``column_selection._input_table``), and gets the
-    narrowed table: the whole output's table without the unread data columns and their
-    source-info columns.
+    output. It stands for the node's whole output, the stream the whole read gives
+    (``whole``), and answers every member of that stream's class as it does, each
+    member explicitly (review of PR 687): nothing is looked up by name at run time, so
+    ``hasattr`` and a runtime protocol check read nothing, and a member the class does
+    not have is not there. The members fall in four groups:
 
-    Every other member of the whole output's stream class is the whole output's, built
-    on first use by reading the source whole (``whole``), so a reader that needs the
-    whole row gets exactly what it got before. A probe never reads (review of PR 687):
-    a name the whole output's class does not have, and every private name, is not
-    there (``AttributeError``, so ``hasattr`` and a runtime protocol check on Python
-    3.11 read nothing), and the private members a library helper asks for (the zero-row
-    table, whether the schema needs a read, the display name) are answered without
-    reading. The whole read is of the source version the narrowed rows were read at:
-    ``whole`` reads the snapshot of the source pinned at production
-    (``SourceProtocol.pinned_snapshot``), so the whole rows are those a whole read
-    at production gave, also after a later check pins a newer version. The
-    projection is an execution detail: no hash, stored path, schema, record id or
-    stored row depends on it.
+    - What describes the stream (keys, schemas, data-tags, data context, label, the
+      identity: content, pipeline and node hash, identity chains, producer, upstreams,
+      ``explain``): the answers of ``described``, the node's output with no row, built
+      as the whole output is, from the node's zero-row table and the node's identity.
+      Nothing is read (the Arrow schema is never computed).
+    - When it was made (``last_modified``, ``is_stale``, ``updated_since``): the
+      narrowed output's, made where the whole one would have been.
+    - The rows (``as_table``, ``iter_data``, the data frames, ``flow``, ``run``,
+      ``head`` of one row or more, the identity structure, which holds the rows,
+      equality, the notebook preview): the whole output's, read on first use, once.
+    - A step over the stream (an operator method, ``open_channel``,
+      ``async_iter_data``): built over this output, reading nothing until its rows are
+      read. A column selection then asks it for its table with ``projected_table``
+      (``column_selection._input_table``) and gets the narrowed table: the whole
+      output's table without the unread data columns and their source-info columns.
+
+    The whole read is of the source version the narrowed rows were read at: ``whole``
+    reads the snapshot of the source pinned at production
+    (``SourceProtocol.pinned_snapshot``), so the whole rows are those a whole read at
+    production gave, also after a later check pins a newer version. The projection is
+    an execution detail: no hash, stored path, schema, record id or stored row depends
+    on it.
     """
 
     # Not a stream the row-built form already made: a channel opened on it reads it.
@@ -1720,6 +1727,7 @@ class ProjectedOutput(MaterializedOutput):
         *,
         node: StreamProtocol,
         bindings: OutputBindings,
+        held_as_rows: bool = False,
     ) -> None:
         """Hold the narrowed output and the way to the whole one.
 
@@ -1731,19 +1739,36 @@ class ProjectedOutput(MaterializedOutput):
                 the narrowed rows were read at (its snapshot pinned at production).
             node: The node whose output this is: it types the zero-row table.
             bindings: The bindings at production.
+            held_as_rows: Whether the route that collects it holds a node's output as
+                its rows (``RowsOnRead``, the async orchestrator's collected output)
+                rather than as the stream built from its table (the sync one's).
         """
         self._output_bindings = bindings
+        self._held_as_rows = held_as_rows
         self._narrow = narrow
         self._node = node
         self._keys = keys
         self._make_whole = whole
         self._whole: StreamProtocol | None = None
+        self._described: StreamProtocol | None = None
 
     @property
     def narrow(self) -> StreamProtocol:
         """The node's output over the narrowed read (fewer data columns)."""
         self._require_current_output()
         return self._narrow
+
+    def held_as_rows(self) -> ProjectedOutput:
+        """This output as the async orchestrator collects it: a node's output held as
+        its rows (``RowsOnRead``), so that ``described`` is of that class."""
+        return ProjectedOutput(
+            self._narrow,
+            self._keys,
+            self._make_whole,
+            node=self._node,
+            bindings=self._output_bindings,
+            held_as_rows=True,
+        )
 
     def built(self) -> StreamProtocol:
         """The whole output, read on the first call."""
@@ -1752,17 +1777,32 @@ class ProjectedOutput(MaterializedOutput):
             self._whole = self._make_whole()
         return self._whole
 
-    def keys(
-        self,
-        *,
-        columns: ColumnConfig | dict[str, Any] | None = None,
-        all_info: bool = False,
-    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """The whole output's keys; with column groups asked for, read from it."""
-        if columns is None and not all_info:
-            self._require_current_output()
-            return self._keys
-        return self.built().keys(columns=columns, all_info=all_info)
+    def described(self) -> StreamProtocol:
+        """The whole output with no row: its class, columns, types and identity.
+
+        Of the class the route that collects the output gives a whole read's output,
+        built as that is: the stream of the node's zero-row table
+        (``typed_zero_row_table``) in row order (``_as_upstream_stream`` of the node), or,
+        held as rows, the node's output holding no row (``RowsOnRead``). Reads nothing.
+        Each of its members checks the bindings as the whole output's does.
+        """
+        if self._described is None and self._held_as_rows:
+            self._described = rows_on_read(
+                [], self._node, bindings=self._output_bindings
+            )
+        if self._described is None:
+            table = typed_zero_row_table(self._node)
+            if table is None:  # pragma: no cover - a projected node types its rows
+                raise RuntimeError("A projected source node types its rows.")
+            tag_keys, data_keys = self._keys
+            self._described = StaticOutputOperatorPod._as_upstream_stream(
+                StaticOutputOperatorPod._in_row_order(table, tag_keys),
+                tag_keys,
+                data_tag_names(tag_keys, data_keys),
+                self._node,
+                bindings=self._output_bindings,
+            )
+        return self._described
 
     def projected_table(
         self,
@@ -1794,129 +1834,248 @@ class ProjectedOutput(MaterializedOutput):
         dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
         return table.drop_columns([c for c in table.column_names if c in dropped])
 
-    # The node's identity, which the narrowed output holds as the whole one does
-    # (``_as_upstream_stream`` of the node): reading it reads no row.
-    @property
-    def producer(self) -> Any:
-        return self._narrow.producer
+    # -- What describes the stream: ``described``'s answers; nothing is read. --
+
+    def keys(
+        self,
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+        all_info: bool = False,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return self.described().keys(columns=columns, all_info=all_info)
+
+    def output_schema(
+        self,
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+        all_info: bool = False,
+    ) -> tuple[Schema, Schema]:
+        return self.described().output_schema(columns=columns, all_info=all_info)
+
+    def arrow_schema(self) -> pa.Schema:
+        return self.described().arrow_schema()
 
     @property
-    def upstreams(self) -> tuple[StreamProtocol, ...]:
-        self._require_current_output()
-        return self._narrow.upstreams
+    def arrow_types_declared(self) -> bool:
+        return self.described().arrow_types_declared
+
+    @property
+    def data_tags(self) -> tuple[str, ...]:
+        return cast(ArrowTableStream, self.described()).data_tags
+
+    @property
+    def data_context(self) -> DataContext:
+        return cast(ArrowTableStream, self.described()).data_context
 
     @property
     def data_context_key(self) -> str:
-        return self._narrow.data_context_key
+        return self.described().data_context_key
+
+    @property
+    def orcapod_config(self) -> OrcapodConfig:
+        return cast(ArrowTableStream, self.described()).orcapod_config
 
     @property
     def label(self) -> Any:
-        return getattr(self._narrow, "label", None)
+        return self.described().label
 
     @property
-    def last_modified(self) -> Any:
-        """When the output was made: the narrowed output's, made where the whole one
-        would have been."""
+    def has_assigned_label(self) -> bool:
+        return cast(ArrowTableStream, self.described()).has_assigned_label
+
+    def computed_label(self) -> str | None:
+        return cast(ArrowTableStream, self.described()).computed_label()
+
+    @property
+    def producer(self) -> Any:
+        return self.described().producer
+
+    @property
+    def upstreams(self) -> tuple[StreamProtocol, ...]:
+        return self.described().upstreams
+
+    def explain(self) -> Any:
+        return cast(ArrowTableStream, self.described()).explain()
+
+    @staticmethod
+    def content_hash_generation() -> object:
+        return ArrowTableStream.content_hash_generation()
+
+    def content_hash(self, hasher=None) -> ContentHash:
+        return self.described().content_hash(hasher)
+
+    def pipeline_hash(self, hasher=None) -> ContentHash:
+        return self.described().pipeline_hash(hasher)
+
+    def node_hash(self) -> ContentHash:
+        return cast(ArrowTableStream, self.described()).node_hash()
+
+    def source_chain(self) -> ContentHash:
+        return self.described().source_chain()
+
+    def name_chain(self) -> ContentHash:
+        return self.described().name_chain()
+
+    def pipeline_identity_structure(self) -> Any:
+        return self.described().pipeline_identity_structure()
+
+    def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
+        return walk.visit(self.described())
+
+    def _typed_zero_row_table(self) -> pa.Table | None:
+        return typed_zero_row_table(self.described())
+
+    def _schema_requires_io(self, config: ColumnConfig) -> bool:
+        from orcapod.core.streams.base import schema_requires_io
+
+        return schema_requires_io(self.described(), config)
+
+    def _display_name(self) -> str | None:
+        return cast(ArrowTableStream, self.described())._display_name()  # pyright: ignore[reportPrivateUsage]  # the preview header of the whole output
+
+    def __hash__(self) -> int:
+        return hash(self.described())
+
+    def __str__(self) -> str:
+        return str(self.described())
+
+    def __repr__(self) -> str:
+        return repr(self.described())
+
+    # -- When it was made: the narrowed output's, made where the whole one would be. --
+
+    @property
+    def last_modified(self) -> datetime | None:
         self._require_current_output()
         return self._narrow.last_modified
 
     @property
-    def arrow_types_declared(self) -> bool:
-        """The narrowed output's: the same kind of stream, built by the same F.
-
-        A property, so it reads nothing: a runtime protocol check on Python 3.11 calls
-        every property getter of ``StreamProtocol``.
-        """
-        return self._narrow.arrow_types_declared
-
-    def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
-        """The narrowed output's, which are the node's."""
+    def is_stale(self) -> bool:
         self._require_current_output()
-        return walk.visit(self._narrow)
+        return cast(ArrowTableStream, self._narrow).is_stale
 
-    def source_chain(self) -> ContentHash:
-        with identity_lock:
-            self._require_current_output()
-            return self._narrow.source_chain()
-
-    def name_chain(self) -> ContentHash:
-        with identity_lock:
-            self._require_current_output()
-            return self._narrow.name_chain()
-
-    def content_hash(self, hasher=None) -> ContentHash:
-        with identity_lock:
-            self._require_current_output()
-            return self._narrow.content_hash(hasher)
-
-    def pipeline_hash(self, hasher=None) -> ContentHash:
-        with identity_lock:
-            self._require_current_output()
-            return self._narrow.pipeline_hash(hasher)
-
-    # What library helpers ask a stream for by private name, answered without reading.
-    def _typed_zero_row_table(self) -> pa.Table | None:
-        """The whole output's zero-row table: the node's, in row order; reads nothing."""
-        from orcapod.core.streams.base import typed_zero_row_table
-
+    def updated_since(self, timestamp: datetime) -> bool:
         self._require_current_output()
-        table = typed_zero_row_table(self._node)
-        if table is None:
-            return None
-        return StaticOutputOperatorPod._in_row_order(table, self._keys[0])
+        return cast(ArrowTableStream, self._narrow).updated_since(timestamp)
 
-    def _schema_requires_io(self, config: ColumnConfig) -> bool:
-        """The narrowed output's answer: the same node over the same upstreams."""
-        from orcapod.core.streams.base import schema_requires_io
+    def clear_cache(self) -> None:
+        cast(ArrowTableStream, self._narrow).clear_cache()
+        if self._whole is not None:
+            cast(ArrowTableStream, self._whole).clear_cache()
 
-        return schema_requires_io(self._narrow, config)
+    # -- The rows: the whole output's, read on first use. --
 
-    def _display_name(self) -> str | None:
-        """The node's label, as a preview header shows it; reads nothing."""
-        return getattr(self._narrow, "label", None)
+    def as_table(
+        self,
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+        all_info: bool = False,
+    ) -> pa.Table:
+        return self.built().as_table(columns=columns, all_info=all_info)
 
-    def __getattr__(self, name: str) -> Any:
-        # Every other public member of the whole output's stream class is the whole
-        # output's, read on first use. A probe never reads: a private name, or one the
-        # class does not have (a source's ``source_id``, which a runtime protocol check
-        # looks up on Python 3.11), is not there.
-        missing = object()
-        if name.startswith("_") or (
-            inspect.getattr_static(type(self._narrow), name, missing) is missing
-        ):
-            raise AttributeError(
-                f"{type(self).__name__!r} object has no attribute {name!r}"
-            )
-        return getattr(self.built(), name)
-
-    def __iter__(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+    def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         return self.built().iter_data()
 
-    def __repr__(self) -> str:
-        return f"ProjectedOutput({short_stream_repr(self._narrow)})"
+    def __iter__(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        return iter(cast(ArrowTableStream, self.built()))
 
+    def flow(self) -> list[tuple[TagProtocol, DataProtocol]]:
+        return cast(ArrowTableStream, self.built()).flow()
 
-def _delegated_to_whole(name: str) -> Any:
-    """A method of ``ProjectedOutput`` that is the whole output's."""
+    def run(self) -> StreamView:
+        return cast(ArrowTableStream, self.built()).run()
 
-    def delegate(self: ProjectedOutput, *args: Any, **kwargs: Any) -> Any:
-        return getattr(self.built(), name)(*args, **kwargs)
+    def as_polars_df(self, *args: Any, **kwargs: Any) -> Any:
+        return cast(ArrowTableStream, self.built()).as_polars_df(*args, **kwargs)
 
-    delegate.__name__ = name
-    return delegate
+    def as_df(self, *args: Any, **kwargs: Any) -> Any:
+        return cast(ArrowTableStream, self.built()).as_df(*args, **kwargs)
 
+    def as_lazy_frame(self, *args: Any, **kwargs: Any) -> Any:
+        return cast(ArrowTableStream, self.built()).as_lazy_frame(*args, **kwargs)
 
-for _name in _stream_protocol_members():
-    if _name not in vars(ProjectedOutput):
-        member = getattr(StreamProtocol, _name, None)
-        if isinstance(member, property):
-            setattr(
-                ProjectedOutput,
-                _name,
-                property(lambda self, n=_name: getattr(self.built(), n)),
+    def as_pandas_df(self, *args: Any, **kwargs: Any) -> Any:
+        return cast(ArrowTableStream, self.built()).as_pandas_df(*args, **kwargs)
+
+    def identity_structure(self) -> Any:
+        return self.built().identity_structure()
+
+    def __eq__(self, other: object) -> bool:
+        """As the whole output's class compares: by identity structure (the rows), or,
+        for a class that does not define it (``RowsOnRead``), by object."""
+        if not isinstance(self.described(), ContentIdentifiableBase):
+            return True if other is self else NotImplemented
+        if not isinstance(other, (ContentIdentifiableBase, ProjectedOutput)):
+            return NotImplemented
+        return self.identity_structure() == other.identity_structure()
+
+    def head(
+        self,
+        n: int = 10,
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+        all_info: bool = False,
+    ) -> StreamView:
+        """The whole output's head; with no row asked for, read from nothing.
+
+        ``head(0)`` is the described output's head, with the whole output's row
+        count: the narrowed output's, which holds the same rows.
+        """
+        check_head_size(n)
+        if n == 0:
+            view = cast(
+                StreamView,
+                self.described().head(0, columns=columns, all_info=all_info),
             )
-        else:
-            setattr(ProjectedOutput, _name, _delegated_to_whole(_name))
+            return dataclasses.replace(
+                view, total_rows=self._narrow.as_table().num_rows
+            )
+        return cast(
+            StreamView, self.built().head(n, columns=columns, all_info=all_info)
+        )
+
+    def _repr_html_(self) -> str:
+        """The whole output's notebook preview; a stale output shows its error."""
+        from orcapod.core.streams.view import preview_html
+
+        try:
+            shown = self.built()
+        except Exception:  # noqa: BLE001 - a display hook must not raise
+            # The narrowed output, of the whole output's class and label, raises the
+            # same error in its head, and the preview shows it.
+            shown = self._narrow
+        return preview_html(shown)
+
+    # -- A step over the stream: built over this output, reading nothing. --
+
+    join = StreamBase.join
+    rejoin = StreamBase.rejoin
+    semi_join = StreamBase.semi_join
+    map_tags = StreamBase.map_tags
+    map_data = StreamBase.map_data
+    map_columns = StreamBase.map_columns
+    batch = StreamBase.batch
+    group_by = StreamBase.group_by
+    polars_filter = StreamBase.polars_filter
+    filter = StreamBase.filter
+    drop_nulls = StreamBase.drop_nulls
+    tag_by = StreamBase.tag_by
+    add_tags = StreamBase.add_tags
+    select_tag_columns = StreamBase.select_tag_columns
+    select_data_columns = StreamBase.select_data_columns
+    drop_tag_columns = StreamBase.drop_tag_columns
+    drop_data_columns = StreamBase.drop_data_columns
+    drop_columns = StreamBase.drop_columns
+    select_columns = StreamBase.select_columns
+    pick = StreamBase.pick
+    index = StreamBase.index
+    open_channel = StreamBase.open_channel
+
+    async def async_iter_data(
+        self,
+    ) -> AsyncIterator[tuple[TagProtocol, DataProtocol]]:
+        for item in self.iter_data():
+            yield item
 
 
 def projected_output(
@@ -1927,7 +2086,7 @@ def projected_output(
     node: StreamProtocol,
     bindings: OutputBindings,
 ) -> StreamProtocol:
-    """``ProjectedOutput`` as a stream (it delegates every other member to the whole one).
+    """``ProjectedOutput`` as a stream (it answers every member as the whole output does).
 
     Args:
         narrow: The node's output over the narrowed read.
