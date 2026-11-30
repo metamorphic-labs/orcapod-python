@@ -1199,10 +1199,8 @@ and neither does a source's own `run()` outside a job (`source.run()` does what
 | `DerivedSource` | over a source, checks it; reads the origin's rows again when the origin's modified time moved since this source read them (a source that took in new data, a job node that ran again); holds the new rows if they changed; one that holds no rows (over a job node that had not run) moves when its origin's time moves |
 | `SourceProxy` | checks the source bound to it; its modified time follows that source's, and binding or unbinding moves it |
 
-Rows read again are compared with the rows read before, as read from the table or file
-(every column, a `system_tag_columns` column too), value by value, with a
-NaN equal to a NaN (and -0.0 equal to 0.0), so a table holding a NaN is not a change at every
-check. A check that raises part way changes nothing, so the next run checks again.
+A check compares every column from the original table or file, value by value. NaN equals
+NaN and -0.0 equals 0.0 for this comparison. A check that raises part way changes nothing, so the next run checks again.
 
 Row order follows the source's record id rule (developer, November 14, 2026). Without
 key columns a row's record id is its position: a change of row order is a change, so

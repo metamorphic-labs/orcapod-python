@@ -15,13 +15,14 @@ from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
     require_source_column_names,
-    declare_native_custom_system_tags,
-    require_supported_nullable_types,
     require_live_logical_types,
+    require_supported_nullable_types,
 )
 from orcapod.types import DataValue, SchemaLike
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import _normalize_column_list
+from orcapod.utils.schema_utils import (
+    _normalize_column_list,
+)
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
 
 from orcapod.semantic_types.narrow_float_keys import (
@@ -61,7 +62,6 @@ class DictSource(RootSource):
         self,
         data: Collection[Mapping[str, DataValue]],
         tag_columns: str | Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         data_schema: SchemaLike | pa.Schema | None = None,
         source_id: str | None = None,
         *,
@@ -71,10 +71,6 @@ class DictSource(RootSource):
         **kwargs: Any,
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
-        if not isinstance(data_schema, pa.Schema) and data_schema is not None:
-            require_python_schema_without_narrow_float_keys(
-                data_schema, self.data_context.type_converter
-            )
         tag_columns = _normalize_column_list(tag_columns)
 
         if data_schema is not None:
@@ -83,19 +79,21 @@ class DictSource(RootSource):
                 if isinstance(data_schema, pa.Schema)
                 else data_schema.keys()
             )
-            require_source_column_names(names, system_tag_columns)
+            require_source_column_names(names)
+        if not isinstance(data_schema, pa.Schema) and data_schema is not None:
+            require_python_schema_without_narrow_float_keys(
+                data_schema, self.data_context.type_converter
+            )
         # Retain the first mapping's origin if dict(row) would erase it.
         first_row = None
         if type(data) in (list, tuple) and all(type(row) is dict for row in data):
             # All keys are already available without advancing a user iterator.
-            require_source_column_names(
-                {name for row in data for name in row}, system_tag_columns
-            )
+            require_source_column_names({name for row in data for name in row})
             rows = [dict(row) for row in data]
         else:
             rows = []
             for row in data:
-                require_source_column_names(row.keys(), system_tag_columns)
+                require_source_column_names(row.keys())
                 if not rows:
                     first_row = row
                 rows.append(dict(row))
@@ -104,7 +102,7 @@ class DictSource(RootSource):
         # pa.Schema directly via data_schema; route to the converter accordingly.
         if isinstance(data_schema, pa.Schema):
             require_supported_nullable_types(data_schema)
-            require_live_logical_types(data_schema, exclude=system_tag_columns)
+            require_live_logical_types(data_schema)
             arrow_table = arrow_table_for_rows(
                 self.data_context.type_converter,
                 rows,
@@ -120,9 +118,6 @@ class DictSource(RootSource):
                 python_schema=data_schema,
             )
             if data_schema is None:
-                arrow_table = declare_native_custom_system_tags(
-                    arrow_table, system_tag_columns
-                )
                 # No explicit schema — infer nullable from actual values.
                 # The type converter defaults all fields to nullable=True; derive
                 # the correct flags here so the builder can trust the schema as-is.
@@ -140,7 +135,6 @@ class DictSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
-            system_tag_columns=system_tag_columns,
         )
 
         self._stream = result.stream
@@ -169,6 +163,7 @@ class DictSource(RootSource):
         Raises:
             NotImplementedError: Always.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "DictSource cannot be reconstructed from config — "
             "original data is not serializable."

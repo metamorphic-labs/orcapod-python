@@ -466,10 +466,8 @@ class TestEdgeCases:
         table = pa.table(
             {
                 "x": pa.array([1, 2], type=pa.int64()),
-                "_tag_something": pa.array(["a", "b"], type=pa.large_string()),
+                "_source_x": pa.array(["a", "b"], type=pa.large_string()),
             }
         )
-        with pytest.raises(
-            InputValidationError, match="'_tag_something'.*drop them first"
-        ):
+        with pytest.raises(InputValidationError, match="'_source_x'.*drop them first"):
             ArrowTableSource(table=table, infer_nullable=True)

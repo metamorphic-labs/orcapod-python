@@ -252,18 +252,17 @@ def test_the_message_gives_each_role_type_and_decoded_type() -> None:
 
 
 @pytest.mark.parametrize(
-    ("column", "role", "kwargs"),
+    ("column", "role"),
     [
-        ("rid", "system-tag", {"system_tag_columns": ["rid"]}),
-        ("_tag_source_id::abc", "system-tag", {}),
-        ("_source_v", "source-info", {}),
-        ("__note", "meta", {}),
-        ("_context_key", "data context", {}),
+        ("_tag_source_id::abc", "system-tag"),
+        ("_source_v", "source-info"),
+        ("__note", "meta"),
+        ("_context_key", "data context"),
     ],
-    ids=["named-system-tag", "prefixed-system-tag", "source-info", "meta", "context"],
+    ids=["prefixed-system-tag", "source-info", "meta", "context"],
 )
 def test_a_raw_stream_refuses_a_dictionary_in_orcapods_own_columns(
-    column: str, role: str, kwargs: dict[str, Any]
+    column: str, role: str
 ) -> None:
     """Orcapod writes these as plain strings; only a hand-built table can hold a
     dictionary there, and it is refused the same way, with its role."""
@@ -277,7 +276,7 @@ def test_a_raw_stream_refuses_a_dictionary_in_orcapods_own_columns(
         }
     )
     with pytest.raises(InputValidationError) as info:
-        ArrowTableStream(table, tag_columns=["a", "b"], **kwargs)
+        ArrowTableStream._from_derived_table(table, tag_columns=["a", "b"])
     assert f"- {role} column {column!r} has type dictionary<" in str(info.value)
 
 

@@ -11,7 +11,7 @@ import pytest
 import orcapod
 from orcapod.config import DEFAULT_CONFIG, DisplayConfig, HashingConfig, OrcapodConfig
 from orcapod.core.nodes import SourceNode
-from orcapod.core.operators import Join
+from orcapod.core.operators import Join, MapColumns
 from orcapod.core.sources import ArrowTableSource
 from orcapod.databases.in_memory_databases import InMemoryArrowDatabase
 from orcapod.errors import InputValidationError
@@ -92,6 +92,30 @@ def test_load_refuses_reserved_user_columns_in_saved_schema(spec_pipeline) -> No
 
     with pytest.raises(
         InputValidationError, match="'_key'.*'_score'.*reserved for Orcapod"
+    ):
+        Pipeline.load(path)
+
+
+def test_load_refuses_reserved_targets_in_saved_operator_config(tmp_path) -> None:
+    source = SourceNode(
+        name="origin",
+        tag_schema=Schema({"key": int}),
+        data_schema=Schema({"value": int}),
+    )
+    pipeline = Pipeline(name="rename")
+    with pipeline:
+        MapColumns({"key": "id", "value": "result"})(source, label="renamed")
+    path = tmp_path / "pipeline.json"
+    pipeline.save(path)
+    saved = json.loads(path.read_text())
+    rename = next(
+        node for node in saved["nodes"].values() if node["label"] == "renamed"
+    )
+    rename["operator_config"]["config"]["name_map"] = {"key": "_id", "value": "_result"}
+    path.write_text(json.dumps(saved))
+
+    with pytest.raises(
+        InputValidationError, match="'_id'.*'_result'.*reserved for Orcapod"
     ):
         Pipeline.load(path)
 

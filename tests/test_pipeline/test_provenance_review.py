@@ -198,7 +198,7 @@ def test_a_value_the_held_rows_do_not_hold_is_refused() -> None:
     changed = table.set_column(
         table.schema.get_field_index("x"), "x", pa.array([101, 104], pa.int64())
     )
-    vars(source)["_stream"] = ArrowTableStream(
+    vars(source)["_stream"] = ArrowTableStream._from_derived_table(
         changed, tag_columns=["k", "g"], data_context=stream.data_context
     )
     with pytest.raises(ProvenanceInconsistencyError):
@@ -436,7 +436,7 @@ def test_a_function_reading_a_source_refuses_a_changed_snapshot() -> None:
     changed = table.set_column(
         table.schema.get_field_index("x"), "x", pa.array([101], pa.int64())
     )
-    vars(source)["_stream"] = ArrowTableStream(
+    vars(source)["_stream"] = ArrowTableStream._from_derived_table(
         changed, tag_columns=["k", "g"], data_context=stream.data_context
     )
     with pytest.raises(ProvenanceInconsistencyError, match="not the input"):
@@ -1050,17 +1050,22 @@ def test_public_function_pod_validates_custom_declared_outputs(
 
 
 @pytest.mark.parametrize("missing_callable", [False, True], ids=["importable", "proxy"])
-def test_saved_function_pod_refuses_reserved_outputs(missing_callable: bool) -> None:
+@pytest.mark.parametrize("saved_form", ["keys", "schema", "both"])
+def test_saved_function_pod_refuses_reserved_outputs(
+    missing_callable: bool, saved_form: str
+) -> None:
     config = FunctionPod.from_fn(
         _pair_for_reserved_outputs, ["left", "right"]
     ).to_config()
     function_config = config["data_function"]["config"]
-    function_config["output_keys"] = ["_foo", "_content_hash"]
-    output_schema = function_config["output_data_schema"]
-    function_config["output_data_schema"] = {
-        "_foo": output_schema["left"],
-        "_content_hash": output_schema["right"],
-    }
+    if saved_form in ("keys", "both"):
+        function_config["output_keys"] = ["_foo", "_content_hash"]
+    if saved_form in ("schema", "both"):
+        output_schema = function_config["output_data_schema"]
+        function_config["output_data_schema"] = {
+            "_foo": output_schema["left"],
+            "_content_hash": output_schema["right"],
+        }
     if missing_callable:
         function_config["callable_name"] = "unavailable_function"
     with pytest.raises(InputValidationError, match="'_content_hash'.*'_foo'"):
@@ -1257,7 +1262,7 @@ def test_a_held_token_that_contradicts_the_mapping_raises() -> None:
         "_source_x",
         pa.array(["s::row_0::y"], pa.large_string()),
     )
-    vars(node)["_cached_output_stream"] = ArrowTableStream(
+    vars(node)["_cached_output_stream"] = ArrowTableStream._from_derived_table(
         changed, tag_columns=["k", "g"]
     )
     with pytest.raises(ProvenanceInconsistencyError, match="another column"):
@@ -1415,7 +1420,7 @@ def test_a_selection_token_that_contradicts_the_operator_raises(
         table.schema.field(at),
         pa.array(["a::row_0::y[0]"], table.schema.field(at).type),
     )
-    vars(node)["_cached_output_stream"] = ArrowTableStream(
+    vars(node)["_cached_output_stream"] = ArrowTableStream._from_derived_table(
         changed, tag_columns=["k", "i"], data_context=held.data_context
     )
     with pytest.raises(ProvenanceInconsistencyError):
@@ -1652,7 +1657,7 @@ def test_a_merged_key_token_is_verified() -> None:
         table.schema.field(at),
         pa.array(["a::row_0::k"], table.schema.field(at).type),
     )
-    vars(node)["_cached_output_stream"] = ArrowTableStream(
+    vars(node)["_cached_output_stream"] = ArrowTableStream._from_derived_table(
         changed,
         tag_columns=["k", "i"],
         data_tags=["k", "i"],
@@ -2761,7 +2766,7 @@ def test_a_full_id_asks_about_that_id_only_in_a_slot_of_several(
 
     a, b = feed("tenant:a", 1, 10), feed("tenant:b", 2, 20)
     tables = [s.as_table(columns={"source": True, "system_tags": True}) for s in (a, b)]
-    mixed = ArrowTableStream(
+    mixed = ArrowTableStream._from_derived_table(
         pa.concat_tables(tables), tag_columns=["rid"], label="mixed"
     )
     store = DeltaTableDatabase(tmp_path / "db")
@@ -2815,7 +2820,7 @@ def test_a_label_that_is_one_of_its_slots_ids_is_refused(
     a, b = feed("tenant:a", 1, 10), feed("tenant:b", 2, 20)
     slot = a.source_id if overlap else "slot"
     tables = [s.as_table(columns={"source": True, "system_tags": True}) for s in (a, b)]
-    mixed = ArrowTableStream(
+    mixed = ArrowTableStream._from_derived_table(
         pa.concat_tables(tables), tag_columns=["rid"], label="mixed"
     )
     store = DeltaTableDatabase(tmp_path / "db")
@@ -2949,7 +2954,11 @@ def test_repeated_identical_inputs_before_a_batch_never_trace_wrongly(
                 label="f",
             )
         )
-    job.bind(sources={"slot": ArrowTableStream(repeated, tag_columns=["k"])})
+    job.bind(
+        sources={
+            "slot": ArrowTableStream._from_derived_table(repeated, tag_columns=["k"])
+        }
+    )
     run(job, mode)
     batches = job.nodes["Batch"].as_table().to_pylist()
     assert sorted(k for b in batches for k in b["k"]) == sorted(order)
@@ -3167,7 +3176,7 @@ def test_a_folded_list_needs_one_element_per_member() -> None:
     longer = pa.array(
         [v + [0.5] for v in table.column(at).to_pylist()], table.schema.field(at).type
     )
-    vars(node)["_cached_output_stream"] = ArrowTableStream(
+    vars(node)["_cached_output_stream"] = ArrowTableStream._from_derived_table(
         table.set_column(at, table.schema.field(at), longer),
         tag_columns=["animal"],
         data_context=held.data_context,

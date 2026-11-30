@@ -385,7 +385,7 @@ def _list_token_stream(token_type: pa.DataType | None = None) -> ArrowTableStrea
         token_type: The token column's declared type; a plain large list of
             strings when not given.
     """
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
@@ -506,7 +506,7 @@ def test_a_token_sent_into_a_null_typed_source_info_column_is_taken() -> None:
     type is ``null`` is described by its tokens' type, as a row types a token, so a
     batch with a real token is accepted at send, and the result's column is
     ``large_string``. This pins the declined behaviour."""
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
@@ -550,7 +550,7 @@ def test_a_batch_with_a_column_twice_is_refused(declared: bool, kind: str) -> No
     stream = (
         source()
         if declared
-        else _UntypedStream(
+        else _UntypedStream._from_derived_table(
             table, tag_columns=["subject", "trial"], data_tags=["trial"]
         )
     )
@@ -822,7 +822,7 @@ def test_batches_of_one_input_that_declare_two_token_types_are_refused(
         StreamingSemiJoin,
     )
 
-    left = ArrowTableStream(
+    left = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
@@ -851,7 +851,7 @@ def test_batches_of_one_input_that_declare_two_token_types_are_refused(
     batches = [shallow, deep] if shallow_first else [deep, shallow]
     # The sync path: the same rows keep the type their stream declares.
     tokens = [[], [["b"]]] if shallow_first else [[["a"]], []]
-    mixed = ArrowTableStream(
+    mixed = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
@@ -1008,7 +1008,7 @@ def test_empty_channel_result_keeps_accepted_arrow_schema(
 def _deep_token_stream(tokens: list[Any], keys: list[int]) -> ArrowTableStream:  # pyright: ignore[reportExplicitAny]  # tokens of any shape
     """Tag ``k``, data ``x`` and ``y``, ``x``'s source info declared two list levels
     deep."""
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array(keys, pa.int64()),
@@ -1269,7 +1269,7 @@ def test_settled_tokens_against_an_input_with_no_rows_decide_as_the_sync_path(
     nothing = _deep_token_stream([], [])
     if kernel == "join":
         # Join needs disjoint data: the other input under other data names.
-        nothing = ArrowTableStream(
+        nothing = ArrowTableStream._from_derived_table(
             pa.table(
                 {
                     "k": pa.array([], pa.int64()),
@@ -1322,7 +1322,7 @@ def _typed_token_stream(
     ``x`` is a list in every stream, so a list token and a plain string token are
     both valid over it (the token-shape rule, ITL-1491).
     """
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array(keys, pa.int64()),

@@ -21,7 +21,7 @@ from orcapod.core.operators.filter_mask import (
     filter_table,
 )
 from orcapod.core.operators.meta_columns import WithoutMetaWriter
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.system_constants import constants
@@ -253,7 +253,7 @@ class Filter(UnaryOperator):
         )
         tag_columns, data_columns = stream.keys()
         self._check_arrow(table.schema, _user_columns(tag_columns, data_columns))
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             filter_table(table, self._condition),
             tag_columns=tag_columns,
             data_tags=stream_data_tags(stream),

@@ -24,8 +24,9 @@ import deltalake
 import pyarrow as pa
 import pytest
 
-from orcapod import PipelineJob, function_pod
-from orcapod.core.sources import ArrowTableSource
+from orcapod import function_pod
+from orcapod.sources import ArrowTableSource
+from orcapod.pipeline import PipelineJob
 from orcapod.databases import DeltaTableDatabase
 from orcapod.databases.delta_lake_databases import MERGE_RESERVED_COLUMNS
 from orcapod.errors import InputValidationError, UnstorableColumnError

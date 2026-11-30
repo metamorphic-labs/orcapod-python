@@ -696,16 +696,18 @@ RAW_LAYOUTS = {
 
 @pytest.mark.parametrize("tag_order", [("a", "b"), ("b", "a")], ids=["ab", "ba"])
 @pytest.mark.parametrize("layout", list(RAW_LAYOUTS))
-def test_meta_columns_of_a_raw_stream_stay_unmarked(
+def test_meta_columns_of_an_internal_stream_stay_unmarked(
     layout: str, tag_order: tuple[str, str]
 ) -> None:
-    """A raw stream lists its meta columns among its data keys; the display leaves
+    """An internal stream lists its meta columns among its data keys; the display leaves
     them unmarked and the legend counts them as nothing, while its data columns and
     its data-tag keep their marks."""
     values = {"a": [1, 2], "b": [3, 4], "x": [5, 6], "y": [7, 8]}
     values |= {"__debug": ["d1", "d2"], "__note": ["n1", "n2"]}
     table = pa.table({name: values[name] for name in RAW_LAYOUTS[layout]})
-    stream = ArrowTableStream(table, tag_columns=list(tag_order), data_tags=["b"])
+    stream = ArrowTableStream._from_derived_table(
+        table, tag_columns=list(tag_order), data_tags=["b"]
+    )
     assert {"__debug", "__note"} <= set(stream.keys()[1])
     meta = [c for c in RAW_LAYOUTS[layout] if c.startswith("__")]
     data = [c for c in RAW_LAYOUTS[layout] if c in ("x", "y")]

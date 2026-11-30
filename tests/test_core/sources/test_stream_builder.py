@@ -25,6 +25,21 @@ class TestSourceStreamBuilder:
         result = builder.build(table, tag_columns=["id"], kind_part="arrow_table_v1")
         assert isinstance(result, SourceStreamResult)
 
+    def test_build_refuses_user_system_tags(self, builder):
+        table = pa.table({"id": [1, 2], "x": [10, 20], "_tag_user": ["a", "b"]})
+        with pytest.raises(InputValidationError, match="'_tag_user'.*reserved"):
+            builder.build(table, tag_columns=["id"], kind_part="arrow_table_v1")
+
+    def test_build_has_no_system_tag_columns_argument(self, builder):
+        table = pa.table({"id": [1, 2], "x": [10, 20]})
+        with pytest.raises(TypeError, match="system_tag_columns"):
+            builder.build(
+                table,
+                tag_columns=["id"],
+                kind_part="arrow_table_v1",
+                system_tag_columns=["x"],
+            )
+
     def test_build_stream_has_correct_row_count(self, builder):
         table = pa.table({"id": pa.array([1, 2, 3]), "x": pa.array([10, 20, 30])})
         result = builder.build(table, tag_columns=["id"], kind_part="arrow_table_v1")

@@ -93,7 +93,7 @@ def _stream(
         ),
     )
     tags = ["g", "k", "x"] if role == "data_tag" else ["g", "k"]
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table, tag_columns=tags, data_tags=["x"] if role == "data_tag" else []
     )
 
@@ -379,7 +379,9 @@ def test_every_violating_column_is_named_once() -> None:
             "_source_z": pa.array(["s::0::z", None], STR),
         }
     )
-    message = _refusal(lambda: ArrowTableStream(table, tag_columns=["k"]))
+    message = _refusal(
+        lambda: ArrowTableStream._from_derived_table(table, tag_columns=["k"])
+    )
     assert message.count("'_source_x'") == 1 and message.count("'_source_y'") == 1
     assert "'_source_z'" not in message
 
@@ -434,7 +436,12 @@ def test_a_logical_list_counts_as_one_list_layer(aggregation: str) -> None:
         columns={"source": True, "system_tags": True}
     )
     tags = [n for n in ("g", "k") if n in system.column_names]
-    assert ArrowTableStream(system, tag_columns=tags).as_table().num_rows > 0
+    assert (
+        ArrowTableStream._from_derived_table(system, tag_columns=tags)
+        .as_table()
+        .num_rows
+        > 0
+    )
 
 
 def test_an_operator_over_a_valid_stream_keeps_it_valid() -> None:

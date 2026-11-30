@@ -1242,7 +1242,9 @@ def _other_context_stream(column: str = "x") -> ArrowTableStream:
         {"k": ["a", "b"], column: [1, 2], "_context_key": [OTHER, OTHER]},
         schema=schema,
     )
-    return ArrowTableStream(table, tag_columns=["k"], data_context=OTHER)
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=["k"], data_context=OTHER
+    )
 
 
 def _assert_names_both_contexts(error: InputValidationError) -> None:

@@ -129,7 +129,7 @@ def test_a_narrower_raw_bind_keeps_the_slots_system_tag_order() -> None:
     record_id = next(n for n in table.column_names if "record_id" in n)
     others = [n for n in table.column_names if n not in (source_id, record_id)]
     reversed_pair = table.select([*others, record_id, source_id])
-    raw = ArrowTableStream(reversed_pair, tag_columns=["k"])
+    raw = ArrowTableStream._from_derived_table(reversed_pair, tag_columns=["k"])
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="reversed_pair", database=database)
@@ -335,7 +335,10 @@ def test_a_bound_tap_stream_delivers_every_row_as_main_does() -> None:
     [
         pytest.param(lambda: _plain().select_data_columns(["x"]), id="operator"),
         pytest.param(
-            lambda: ArrowTableStream(_source_table(), tag_columns=["k"]), id="raw"
+            lambda: ArrowTableStream._from_derived_table(
+                _source_table(), tag_columns=["k"]
+            ),
+            id="raw",
         ),
     ],
 )
@@ -553,7 +556,7 @@ def test_an_operator_result_keeps_its_own_column_order() -> None:
             plain = [n for n in names if not n.startswith("_source_")]
             source = ["_source_y", "_source_x"]
             rest = [n for n in names if n.startswith("_source_") and n not in source]
-            return ArrowTableStream(
+            return ArrowTableStream._from_derived_table(
                 table.select([*plain, "y", "x", *source, *rest]), tag_columns=["k"]
             )
 
@@ -601,7 +604,7 @@ class _ReadsThroughAProperty(ArrowTableSource):
 
     @_stream.setter
     def _stream(self, base: Any) -> None:
-        self.saved_stream = _FilteringStream(
+        self.saved_stream = _FilteringStream._from_derived_table(
             base.as_table(columns={"source": True, "system_tags": True}),
             tag_columns=["k"],
         )
@@ -670,7 +673,7 @@ def _swapped(stream: Any, first: str, second: str, tags: list[str]) -> Any:
     names = list(table.column_names)
     a, b = names.index(first), names.index(second)
     names[a], names[b] = names[b], names[a]
-    return ArrowTableStream(table.select(names), tag_columns=tags)
+    return ArrowTableStream._from_derived_table(table.select(names), tag_columns=tags)
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["log", "replay"])
@@ -740,7 +743,7 @@ def test_a_result_of_another_stream_kind_takes_mains_row_path() -> None:
     class Filtering(SelectDataColumns):
         def unary_static_process(self, stream: Any) -> Any:
             table = stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
-            return _FilteringStream(table, tag_columns=["k"])
+            return _FilteringStream._from_derived_table(table, tag_columns=["k"])
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="other_kind", database=database)
@@ -849,7 +852,9 @@ def test_a_result_in_another_data_context_hands_on_its_own_rows(
                 constants.CONTEXT_KEY: pa.array([OTHER_CONTEXT] * 2, pa.large_string()),
             }
         )
-        return ArrowTableStream(table, tag_columns=["k"], data_context=other)
+        return ArrowTableStream._from_derived_table(
+            table, tag_columns=["k"], data_context=other
+        )
 
     node = OperatorJobNode(SelectDataColumns(["x"]), [stream()])
     output: Any = node.execute(stream())
@@ -921,7 +926,7 @@ class _AddSystemTag:
                     f"{constants.SYSTEM_TAG_PREFIX}region",
                     pa.array(values[: table.num_rows], pa.large_string()),
                 )
-                return kind(table, tag_columns=["k"])
+                return kind._from_derived_table(table, tag_columns=["k"])
 
         return AddSystemTag(["x"])
 
@@ -968,26 +973,28 @@ def test_a_nullable_raw_system_tag_is_stored_with_its_declared_field() -> None:
     )
 
 
-def test_a_source_refuses_a_non_text_custom_system_tag() -> None:
-    """Source-built system tags must be non-nullable text."""
+def test_a_source_refuses_a_prefixed_system_tag() -> None:
+    """Public tables reserve the system-tag prefix for Orcapod."""
     from orcapod.core.streams.base import system_tags_as_rows_give
 
     schema = pa.schema(
         [
             pa.field("k", pa.int64(), nullable=False),
             pa.field("x", pa.int64(), nullable=False),
-            pa.field("region", pa.int16(), nullable=False),
+            pa.field("_tag_region", pa.int16(), nullable=False),
         ]
     )
-    with pytest.raises(InputValidationError, match=r"'region'.*non-nullable string"):
+    with pytest.raises(InputValidationError, match=r"'_tag_region'.*reserved"):
         ArrowTableSource(
             pa.Table.from_pylist(
-                [{"k": 1, "x": 10, "region": 1}, {"k": 2, "x": 20, "region": 2}],
+                [
+                    {"k": 1, "x": 10, "_tag_region": 1},
+                    {"k": 2, "x": 20, "_tag_region": 2},
+                ],
                 schema=schema,
             ),
             tag_columns=["k"],
             tag_only_columns=True,
-            system_tag_columns=["region"],
             source_id="s",
         )
     stock = _plain()
@@ -1073,7 +1080,7 @@ def test_an_operator_runs_once_over_an_undated_upstream(
             if route == "eager":
                 return out
             table = out.as_table(columns={"source": True, "system_tags": True})
-            return Unproven(table, tag_columns=["k"])
+            return Unproven._from_derived_table(table, tag_columns=["k"])
 
     table = pa.table({"k": [1, 2], "x": [10, 20], "y": [1, 2]})
     upstream = Undated(table, tag_columns=["k"])
@@ -1107,7 +1114,7 @@ def test_a_lazy_output_describes_itself_without_converting_python_types(
     source = ArrowTableSource(
         base, tag_columns=["k"], tag_only_columns=True, source_id="s"
     )
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         source.as_table(columns={"source": True, "system_tags": True}),
         tag_columns=["k"],
     )
@@ -1191,7 +1198,7 @@ def _system_tag_outcome(case: str, asynchronous: bool) -> Any:
             table = out.as_table(columns={"source": True, "system_tags": True})
             field = pa.field(name, pa.large_string(), nullable=False, metadata=metadata)
             table = table.append_column(field, pa.array(values, pa.large_string()))
-            return ArrowTableStream(table, tag_columns=["k"])
+            return ArrowTableStream._from_derived_table(table, tag_columns=["k"])
 
     database = InMemoryArrowDatabase()
     job = PipelineJob(name="system_tag_kinds", database=database)

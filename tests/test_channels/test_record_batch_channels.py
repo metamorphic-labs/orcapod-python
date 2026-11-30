@@ -102,7 +102,9 @@ def test_raw_system_tag_fields_survive_a_record_batch_channel() -> None:
         ],
         schema=schema,
     )
-    stream = ArrowTableStream(table, tag_columns=("subject", "trial"))
+    stream = ArrowTableStream._from_derived_table(
+        table, tag_columns=("subject", "trial")
+    )
 
     async def forward() -> StreamProtocol:
         output = OutputChannel(stream)
@@ -169,7 +171,7 @@ def shaped_source(kind: pa.DataType, n: int = 2) -> ArrowTableStream:
         [nested_value("seed", kind)] * n,
         kind,
     )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table, tag_columns=["subject", "trial"], data_tags=["trial"]
     )
 
@@ -1168,7 +1170,7 @@ def test_the_first_batch_fixes_the_column_order(retain: bool, declared: bool) ->
     stream = (
         source()
         if declared
-        else _UntypedStream(
+        else _UntypedStream._from_derived_table(
             table, tag_columns=["subject", "trial"], data_tags=["trial"]
         )
     )
@@ -1224,7 +1226,7 @@ def test_a_reordered_batch_must_still_have_the_streams_columns(declared: bool) -
     stream = (
         source()
         if declared
-        else _UntypedStream(
+        else _UntypedStream._from_derived_table(
             table, tag_columns=["subject", "trial"], data_tags=["trial"]
         )
     )
@@ -1275,7 +1277,7 @@ def test_a_reordered_batch_must_still_have_the_streams_columns(declared: bool) -
 def test_what_a_description_does_not_say_is_accepted() -> None:
     """A ``null`` column travels as ``large_string``, and a source-info field's
     nullability is set over the complete table: neither is a mismatch."""
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2, 3], pa.int64()),
@@ -1637,7 +1639,7 @@ def test_without_arrow_types_the_names_are_still_the_streams() -> None:
     """A stream with no typed zero-row table: the first record batch gives the Arrow
     types, but a batch whose columns contradict the stream's keys is refused."""
     table = source().as_table(columns=ALL)
-    stream = _UntypedStream(
+    stream = _UntypedStream._from_derived_table(
         table, tag_columns=["subject", "trial"], data_tags=["trial"]
     )
     assert not stream.arrow_types_declared  # no Arrow types without rows
@@ -1660,7 +1662,7 @@ def test_without_arrow_types_the_names_are_still_the_streams() -> None:
 def test_a_refused_first_batch_sets_no_schema() -> None:
     """Without Arrow types in the description, a refused first batch sets nothing: a
     correct batch sent next is taken."""
-    stream = _UntypedStream(
+    stream = _UntypedStream._from_derived_table(
         source().as_table(columns=ALL),
         tag_columns=["subject", "trial"],
         data_tags=["trial"],
@@ -2152,7 +2154,7 @@ def test_a_batch_with_a_duplicate_column_is_refused() -> None:
     """Without Arrow types the names are compared as a multiset: a duplicate is refused
     (Codex on PR #485, round 5)."""
     table = source().as_table(columns=ALL)
-    stream = _UntypedStream(
+    stream = _UntypedStream._from_derived_table(
         table, tag_columns=["subject", "trial"], data_tags=["trial"]
     )
     (batch,) = batches_of(stream)
@@ -2276,7 +2278,7 @@ def test_batches_send_accepts_are_assembled(case: str) -> None:
     parts, declared, tokens = ONE_TYPE_CASES[case]
     stream = shaped_source(declared)
     if case == "zero_rows_first":
-        stream = _UntypedStream(
+        stream = _UntypedStream._from_derived_table(
             stream.as_table(columns=ALL),
             tag_columns=["subject", "trial"],
             data_tags=["trial"],
@@ -2323,7 +2325,7 @@ def test_a_batch_that_declares_another_token_type_is_refused_at_send(
         if order == "as_listed"
         else list(reversed(TWO_TYPE_CASES[case]))
     )
-    stream = _UntypedStream(
+    stream = _UntypedStream._from_derived_table(
         shaped_source(first).as_table(columns=ALL),
         tag_columns=["subject", "trial"],
         data_tags=["trial"],
@@ -2405,8 +2407,10 @@ def test_channel_keeps_first_system_tag_declaration_and_entry_id() -> None:
         [pa.array([1, 2]), pa.array([7, 8]), pa.array(["kept", "later"], field.type)],
         schema=pa.schema([pa.field("k", pa.int64()), pa.field("x", pa.int64()), field]),
     )
-    stream = _UntypedStream(table, tag_columns=["k"])
-    first, second = batches_of(ArrowTableStream(table, tag_columns=["k"]), rows=1)
+    stream = _UntypedStream._from_derived_table(table, tag_columns=["k"])
+    first, second = batches_of(
+        ArrowTableStream._from_derived_table(table, tag_columns=["k"]), rows=1
+    )
 
     async def read(pieces: Sequence[pa.RecordBatch]):
         channel = OutputChannel(stream)
@@ -2435,7 +2439,7 @@ def test_concrete_channel_refuses_first_batch_with_a_different_token_type(
     from orcapod.core.operators.static_output_pod import SourceInfoTypesDisagree
 
     declared = pa.large_list(pa.field("leaf", TOKEN, metadata={b"kind": b"token"}))
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "amplitude": pa.array([[1]], pa.large_list(pa.int64())),

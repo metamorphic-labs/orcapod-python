@@ -11,6 +11,7 @@ from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
+from orcapod.errors import ReservedColumnNameError
 from orcapod.types import Schema
 from orcapod.logical_types.canonical_form import (
     declaration_form_field,
@@ -758,7 +759,7 @@ def resolve_source_from_config(
         # All sources accept db_registry — always forward it.
         # Sources that don't embed database references simply ignore it.
         return cls.from_config(config, db_registry=db_registry)
-    except Warning:
+    except (ReservedColumnNameError, Warning):
         # A warning turned into an error (a ProvisionalHashWarning under an error
         # filter) propagates; it is not a source that could not be rebuilt (ITL-1331).
         raise
@@ -879,6 +880,8 @@ def _source_proxy_from_config(
         tag_schema_dict = config.get("tag_schema", {})
         data_schema_dict = config.get("data_schema", {})
         saved_nullable = config.get("nullable")
+
+    require_names_not_system((*tag_schema_dict, *data_schema_dict))
 
     if not content_hash or not pipeline_hash_val:
         raise ValueError(

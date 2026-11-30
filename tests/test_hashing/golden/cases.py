@@ -980,6 +980,8 @@ def _builder_table() -> pa.Table:
 
 @case("schema", "source_stream_builder")
 def schema_source_stream_builder() -> dict[str, Any]:
+    from orcapod.system_constants import constants
+
     # SourceStreamBuilder is not public API; the issue names it as a pinned call site.
     from orcapod.core.sources.stream_builder import SourceStreamBuilder
 
@@ -1003,7 +1005,13 @@ def schema_source_stream_builder() -> dict[str, Any]:
         out[f"{variant}.schema_hash"] = result.schema_hash
         out[f"{variant}.table_hash"] = result.table_hash.to_string()
         out[f"{variant}.source_id"] = result.source_id
-        out[f"{variant}.system_tag_columns"] = list(result.system_tag_columns)
+        out[f"{variant}.system_tag_columns"] = [
+            name
+            for name in result.stream.as_table(
+                columns={"system_tags": True}
+            ).column_names
+            if name.startswith(constants.SYSTEM_TAG_PREFIX)
+        ]
         out.update(_prefixed(variant, stream_summary(result.stream)))
     return out
 
@@ -3505,20 +3513,16 @@ def pipeline_tagless_producerless_stream() -> dict[str, Any]:
     def table(record_ids: list[str], xs: list[int]) -> pa.Table:
         return pa.table(
             [pa.array(record_ids, pa.string()), pa.array(xs, pa.int64())],
-            names=["record_id", "x"],
+            names=["_tag_record_id", "x"],
         )
 
     rows = table(["b", "c", "a"], [1, 2, 3])
     reordered = table(["c", "a", "b"], [2, 3, 1])
     return {
-        "as_given": ArrowTableStream(
-            rows, tag_columns=[], system_tag_columns=["record_id"]
-        )
+        "as_given": ArrowTableStream._from_derived_table(rows)
         .content_hash()
         .to_string(),
-        "reordered": ArrowTableStream(
-            reordered, tag_columns=[], system_tag_columns=["record_id"]
-        )
+        "reordered": ArrowTableStream._from_derived_table(reordered)
         .content_hash()
         .to_string(),
     }

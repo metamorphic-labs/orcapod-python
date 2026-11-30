@@ -25,19 +25,16 @@ from typing_extensions import override
 
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.base import RootSource
+from orcapod.errors import InputValidationError
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
-    declare_native_custom_system_tags,
     normalize_record_id_columns,
     read_arrow_frame_input,
-    require_custom_system_tags,
     require_source_column_names,
-    require_custom_system_tags_values,
     require_live_logical_types,
     require_supported_nullable_types,
 )
-from orcapod.errors import InputValidationError
-from orcapod.utils import arrow_utils, polars_data_utils
+from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import _normalize_column_list, reserved_system_names
 
 from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
@@ -73,13 +70,11 @@ class _FrameModelRow(BaseModel):
     __slots__: ClassVar[tuple[str, ...]] = (
         "_original",
         "_names",
-        "_system_tag_columns",
         "_dumped_fields",
     )
     if TYPE_CHECKING:
         _original: BaseModel
         _names: set[str]
-        _system_tag_columns: Collection[str]
         _dumped_fields: dict[str, object] | None
 
     @classmethod
@@ -87,13 +82,11 @@ class _FrameModelRow(BaseModel):
         cls,
         value: BaseModel,
         names: tuple[str, ...],
-        system_tag_columns: Collection[str],
     ) -> _FrameModelRow:
         """Wrap a model that has already been constructed and validated."""
         row = cls.model_construct()
         object.__setattr__(row, "_original", value)
         object.__setattr__(row, "_names", set(names))
-        object.__setattr__(row, "_system_tag_columns", system_tag_columns)
         object.__setattr__(row, "_dumped_fields", None)
         return row
 
@@ -123,7 +116,7 @@ class _FrameModelRow(BaseModel):
             raise InputValidationError(
                 "A serialized model row needs string field names."
             )
-        require_source_column_names(names, self._system_tag_columns)
+        require_source_column_names(names)
         if names != self._names:
             raise InputValidationError(
                 f"Serialized model row has different fields. Missing "
@@ -216,16 +209,14 @@ def _describe_frame_rows(values: Iterable[Any]) -> Iterator[_FrameRow | None]:
             raise InputValidationError(f"Source row {index} {exc}") from exc
 
 
-def _checked_frame_rows(
-    rows: Iterable[_FrameRow | None], system_tag_columns: Collection[str]
-) -> Iterator[_FrameRow | None]:
+def _checked_frame_rows(rows: Iterable[_FrameRow | None]) -> Iterator[_FrameRow | None]:
     """Check every named layout before yielding the row to Polars."""
     first: _FrameRow | None = None
     expected: set[str] = set()
     for index, row in enumerate(rows):
         if row is not None:
             try:
-                require_source_column_names(row.exposed_names, system_tag_columns)
+                require_source_column_names(row.exposed_names)
             except InputValidationError as exc:
                 raise InputValidationError(f"Source row {index}. {exc}") from exc
             names = set(row.exposed_names)
@@ -337,15 +328,13 @@ def _require_exact_mixed_rows(
             )
 
 
-def _require_materialized_row_names(
-    rows: Sequence[_FrameRow | None], system_tag_columns: Collection[str]
-) -> None:
+def _require_materialized_row_names(rows: Sequence[_FrameRow | None]) -> None:
     """Report all reserved names and the first row exposing one."""
     names = {name for row in rows if row is not None for name in row.exposed_names}
     try:
-        require_source_column_names(names, system_tag_columns)
+        require_source_column_names(names)
     except InputValidationError as exc:
-        reserved = reserved_system_names(names) - set(system_tag_columns)
+        reserved = reserved_system_names(names)
         first = next(
             index
             for index, row in enumerate(rows)
@@ -354,14 +343,12 @@ def _require_materialized_row_names(
         raise InputValidationError(f"Source row {first}. {exc}") from exc
 
 
-def _frame_from_rows(
-    data: Iterable[Any], system_tag_columns: Collection[str], *, materialized: bool
-) -> pl.DataFrame:
+def _frame_from_rows(data: Iterable[Any], *, materialized: bool) -> pl.DataFrame:
     """Use the regular Polars conversion after checking row or column names."""
     rows = _describe_frame_rows(data)
     if materialized:
         described = list(rows)
-        _require_materialized_row_names(described, system_tag_columns)
+        _require_materialized_row_names(described)
         rows = iter(described)
 
     leading_nulls = 0
@@ -374,11 +361,9 @@ def _frame_from_rows(
 
     all_rows = chain(repeat(None, leading_nulls), (first,), rows)
     if first.kind == "series" or (materialized and isinstance(first.value, np.ndarray)):
-        return _frame_from_columns(
-            all_rows, system_tag_columns, materialized=materialized
-        )
+        return _frame_from_columns(all_rows, materialized=materialized)
 
-    checked = _checked_frame_rows(all_rows, system_tag_columns)
+    checked = _checked_frame_rows(all_rows)
     if first.kind in ("mapping", "positional"):
         values = (row.value if row is not None else None for row in checked)
         return pl.DataFrame(list(values) if materialized else values)
@@ -394,9 +379,7 @@ def _frame_from_rows(
                 continue
             value = row.value
             if isinstance(value, BaseModel):
-                value = _FrameModelRow.from_model(
-                    row.value, row.exposed_names, system_tag_columns
-                )
+                value = _FrameModelRow.from_model(row.value, row.exposed_names)
             typed_rows.append((index, row, value))
             yield value
 
@@ -429,7 +412,6 @@ def _frame_from_rows(
 
 def _frame_from_columns(
     columns: Iterable[_FrameRow | None],
-    system_tag_columns: Collection[str],
     *,
     materialized: bool,
 ) -> pl.DataFrame:
@@ -443,7 +425,7 @@ def _frame_from_columns(
                 yield None
                 continue
             if not materialized:
-                require_source_column_names(column.exposed_names, system_tag_columns)
+                require_source_column_names(column.exposed_names)
             if column.kind == "series" and column.names:
                 named_series[index] = column.names[0]
             elif column.kind not in ("positional", "series"):
@@ -464,36 +446,31 @@ def _frame_from_columns(
     return frame
 
 
-def source_dataframe(
-    data: FrameInitTypes, system_tag_columns: Collection[str] = ()
-) -> pl.DataFrame:
+def source_dataframe(data: FrameInitTypes) -> pl.DataFrame:
     """Convert a polling batch, validating layouts before Polars infers columns.
 
     Args:
         data: Tabular or column input, or Python rows with a consistent named layout.
-        system_tag_columns: Columns nominated as custom system tags.
 
     Returns:
         The validated input converted with Polars' normal inference.
     """
     if isinstance(data, pd.DataFrame):
-        require_source_column_names(
-            [str(name) for name in data.columns], system_tag_columns
-        )
+        require_source_column_names([str(name) for name in data.columns])
     elif isinstance(data, (pa.Table, pa.RecordBatch)):
-        require_source_column_names(data.schema.names, system_tag_columns)
+        require_source_column_names(data.schema.names)
     elif isinstance(data, np.ndarray):
-        require_source_column_names(data.dtype.names or (), system_tag_columns)
+        require_source_column_names(data.dtype.names or ())
     elif isinstance(data, Mapping):
-        require_source_column_names(data.keys(), system_tag_columns)
+        require_source_column_names(data.keys())
     elif isinstance(data, Sequence):
-        return _frame_from_rows(data, system_tag_columns, materialized=True)
+        return _frame_from_rows(data, materialized=True)
     elif (
         isinstance(data, Iterable)
         and not isinstance(data, Sized)
         and not hasattr(data, "__arrow_c_stream__")
     ):
-        return _frame_from_rows(data, system_tag_columns, materialized=False)
+        return _frame_from_rows(data, materialized=False)
     return pl.DataFrame(data)
 
 
@@ -529,7 +506,6 @@ class DataFrameSource(RootSource):
         self,
         data: FrameInitTypes,
         tag_columns: str | Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         source_id: str | None = None,
         schema: pa.Schema | None = None,
         *,
@@ -541,21 +517,10 @@ class DataFrameSource(RootSource):
         super().__init__(source_id=source_id, **kwargs)
 
         if schema is not None:
-            require_source_column_names(schema.names, system_tag_columns)
+            require_source_column_names(schema.names)
         input_schema = arrow_input_schema = None
-        if (
-            arrow_frame := read_arrow_frame_input(
-                data, system_tag_columns=system_tag_columns
-            )
-        ) is not None:
+        if (arrow_frame := read_arrow_frame_input(data)) is not None:
             arrow_input, input_schema = arrow_frame
-            if schema is None:
-                require_custom_system_tags(arrow_input, system_tag_columns)
-            else:
-                require_custom_system_tags_values(arrow_input, system_tag_columns)
-                require_custom_system_tags(
-                    arrow_input, system_tag_columns, schema=schema
-                )
             arrow_input_schema = arrow_input.schema
             # Polars rechunks native tables but preserves chunks on exporter inputs.
             df = cast(
@@ -564,17 +529,10 @@ class DataFrameSource(RootSource):
             )
         else:
             df = pl.DataFrame(data)
-        require_source_column_names(df.columns, system_tag_columns)
+        require_source_column_names(df.columns)
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
-        for name in object_columns:
-            if name in system_tag_columns:
-                raise InputValidationError(
-                    f"Custom system-tag column {name!r} has type {pl.Object}. "
-                    "Declare a non-nullable string column with no null values "
-                    "and convert its values to text first."
-                )
         if object_columns:
             logger.info(
                 f"Converting {len(object_columns)} object column(s) to Arrow format"
@@ -586,11 +544,7 @@ class DataFrameSource(RootSource):
 
         tag_columns = _normalize_column_list(tag_columns)
 
-        system_schema = polars_data_utils.get_system_columns(df).to_arrow().schema
-        require_supported_nullable_types(system_schema)
-        if input_schema is None:
-            require_live_logical_types(system_schema)
-        df = polars_data_utils.drop_system_columns(df)
+        require_source_column_names(tag_columns)
 
         missing = set(tag_columns) - set(df.columns)
         if missing:
@@ -598,14 +552,9 @@ class DataFrameSource(RootSource):
 
         arrow_table = df.to_arrow()
         if input_schema is None:
-            require_live_logical_types(arrow_table.schema, exclude=system_tag_columns)
+            require_live_logical_types(arrow_table.schema)
         if schema is not None:
             require_supported_nullable_types(schema)
-            if arrow_input_schema is None:
-                require_custom_system_tags_values(arrow_table, system_tag_columns)
-                require_custom_system_tags(
-                    arrow_table, system_tag_columns, schema=schema
-                )
             require_live_logical_types(schema)
             arrow_table = arrow_table.cast(schema)
         elif arrow_input_schema is not None:
@@ -613,14 +562,9 @@ class DataFrameSource(RootSource):
                 arrow_table, arrow_input_schema
             )
         else:
-            arrow_table = declare_native_custom_system_tags(
-                arrow_table, system_tag_columns
-            )
             require_supported_nullable_types(arrow_table.schema)
             # Native frames carry no Arrow nullability declarations.
-            inferred = arrow_utils.infer_schema_nullable(
-                arrow_table.drop_columns(list(system_tag_columns))
-            )
+            inferred = arrow_utils.infer_schema_nullable(arrow_table)
             arrow_table = arrow_utils.restore_schema_nullability(arrow_table, inferred)
 
         self._key_columns = normalize_record_id_columns(record_id_columns) or ()
@@ -633,7 +577,6 @@ class DataFrameSource(RootSource):
             kind_part=self.kind_part(),
             record_id_columns=self._key_columns,
             hash_in_key_order=hash_in_key_order,
-            system_tag_columns=system_tag_columns,
             input_schema=input_schema if schema is None else schema,
         )
 
@@ -662,6 +605,7 @@ class DataFrameSource(RootSource):
         Raises:
             NotImplementedError: Always.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "DataFrameSource cannot be reconstructed from config — "
             "the original DataFrame is not serializable."

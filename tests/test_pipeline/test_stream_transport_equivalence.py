@@ -574,7 +574,7 @@ def test_a_source_info_depth_is_the_declared_one_in_the_description_and_the_rows
     ).as_table(columns={"source": True, "system_tags": True})
     position = table.schema.get_field_index("_source_x")
     strings = pa.large_list(pa.large_string())
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         table.set_column(
             position,
             pa.field("_source_x", strings, nullable=True),

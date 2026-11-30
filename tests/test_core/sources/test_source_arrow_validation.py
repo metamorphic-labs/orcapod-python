@@ -1,4 +1,4 @@
-"""Source boundaries validate Arrow Null and explicitly nominated system tags."""
+"""Source boundaries validate Arrow fields and reserve the system-tag namespace."""
 
 from __future__ import annotations
 
@@ -37,7 +37,6 @@ from orcapod.contexts import get_default_context
 from orcapod.contexts.stored import with_data_context
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
-from orcapod.core.row_ids import entry_id, instance_id, record_id
 from orcapod.core.sources import (
     ArrowTableSource,
     CachedSource,
@@ -66,7 +65,8 @@ from orcapod.operators import DropNulls
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import RootSource
-from orcapod.types import CacheMode, ColumnInfo, Cursor, DataValue
+from orcapod.system_constants import constants
+from orcapod.types import CacheMode, ColumnInfo, Cursor, DataValue, Schema
 from orcapod.utils.arrow_utils import (
     normalize_extension_columns,
     normalize_to_large_types,
@@ -97,7 +97,6 @@ class _SourceOptions(TypedDict):
     tag_columns: Collection[str]
     tag_only_columns: bool | Collection[str]
     source_id: str
-    system_tag_columns: Collection[str]
 
 
 class _Connector(MockDBConnector):
@@ -118,6 +117,14 @@ class _Connector(MockDBConnector):
             )
         ]
 
+
+class _PostgreSQLConnector(_Connector):
+    """Mock the PostgreSQL connector's location and saved connection settings."""
+
+    def __init__(self, table: pa.Table, dsn: str) -> None:
+        super().__init__(table)
+        self.dsn = dsn
+
     def current_location(self) -> tuple[str, int, str, str]:
         """Return the connected server's canonical location."""
         return "localhost", 5432, "test", "public"
@@ -126,6 +133,10 @@ class _Connector(MockDBConnector):
         """Return the server specified in the connection string."""
         return "localhost", ""
 
+    def to_config(self) -> dict[str, Any]:
+        """Return the connection settings read by PostgreSQLTableSource."""
+        return {"dsn": self.dsn}
+
 
 def _source(
     kind: str,
@@ -133,30 +144,41 @@ def _source(
     path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    system_tag_columns: Collection[str] = (),
     tag_columns: Collection[str] = TAGS,
     tag_only_columns: bool | Collection[str] = True,
-) -> StreamProtocol:
+    **kwargs: Any,
+) -> (
+    ArrowTableSource
+    | DictSource
+    | DataFrameSource
+    | CSVSource
+    | DeltaTableSource
+    | DBTableSource
+    | SpiralDBTableSource
+):
     """Build the named source over the same columns using its regular reader."""
     options: _SourceOptions = {
         "tag_columns": tag_columns,
         "tag_only_columns": tag_only_columns,
         "source_id": "rows",
-        "system_tag_columns": system_tag_columns,
     }
     if kind == "arrow":
-        return ArrowTableSource(table, **options)
+        return ArrowTableSource(table, **options, **kwargs)
     if kind == "dict":
-        return DictSource(table.to_pylist(), data_schema=table.schema, **options)
+        return DictSource(
+            table.to_pylist(), data_schema=table.schema, **options, **kwargs
+        )
     if kind == "dataframe":
-        return DataFrameSource(pl.from_arrow(table), schema=table.schema, **options)
+        return DataFrameSource(
+            pl.from_arrow(table), schema=table.schema, **options, **kwargs
+        )
     if kind == "csv":
         file = path / "rows.csv"
         pa_csv.write_csv(table, file)
-        return CSVSource(str(file), schema=table.schema, **options)
+        return CSVSource(str(file), schema=table.schema, **options, **kwargs)
     if kind == "delta":
         deltalake.write_deltalake(path / "delta", table)
-        return DeltaTableSource(path / "delta", **options)
+        return DeltaTableSource(path / "delta", **options, **kwargs)
     if kind == "sqlite":
         if any(field.metadata for field in table.schema):
             # SQLite cannot store Arrow field metadata. Supply it at the reader boundary.
@@ -164,7 +186,7 @@ def _source(
                 "orcapod.core.sources.sqlite_table_source.SQLiteConnector",
                 lambda *_: _Connector(table),
             )
-            return SQLiteTableSource(path / "rows.db", "rows", **options)
+            return SQLiteTableSource(path / "rows.db", "rows", **options, **kwargs)
         file = path / "rows.db"
         types = {pa.string(): "TEXT", pa.int64(): "INTEGER"}
         cols = ", ".join(
@@ -178,7 +200,7 @@ def _source(
                 f"INSERT INTO rows VALUES ({placeholders})",
                 [tuple(row.values()) for row in table.to_pylist()],
             )
-        return SQLiteTableSource(file, "rows", **options)
+        return SQLiteTableSource(file, "rows", **options, **kwargs)
     if kind == "spiral":
         with fake_spiral_sdk.install(path / "spiral"):
             project = fake_spiral_sdk.ExternalProject("project")
@@ -186,16 +208,17 @@ def _source(
                 "default.rows", key_schema=pa.schema([table.schema.field("k")])
             ).write(table)
             project.table("default.rows").record(table.schema)
-            return SpiralDBTableSource("project", "rows", **options)
-    connector = _Connector(table)
+            return SpiralDBTableSource("project", "rows", **options, **kwargs)
     if kind == "postgres":
         monkeypatch.setattr(
             "orcapod.core.sources.postgresql_table_source.PostgreSQLConnector",
-            lambda *args, **kwargs: connector,
+            lambda dsn: _PostgreSQLConnector(table, dsn),
         )
-        return PostgreSQLTableSource("postgresql://localhost/test", "rows", **options)
+        return PostgreSQLTableSource(
+            "postgresql://localhost/test", "rows", **options, **kwargs
+        )
     assert kind == "db"
-    return DBTableSource(connector, "rows", **options)
+    return DBTableSource(_Connector(table), "rows", **options, **kwargs)
 
 
 @pytest.mark.parametrize("kind", SOURCE_KINDS)
@@ -1071,6 +1094,80 @@ def _stored_paths() -> pa.Table:
 
 
 @pytest.mark.parametrize("kind", SOURCE_KINDS)
+@pytest.mark.parametrize("name", ["_tag_application", "_tag::application"])
+def test_source_refuses_reserved_system_tag_columns(
+    kind: str, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field(name, pa.string(), nullable=False), ["a", "b"])
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        _source(kind, table, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+def test_source_constructor_has_no_system_tag_columns_argument(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
+    with pytest.raises(TypeError, match="system_tag_columns"):
+        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=["extra"])
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+@pytest.mark.asyncio
+async def test_source_builds_its_provenance_pair(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
+    source = _source(kind, table, tmp_path, monkeypatch)
+    sync = source.as_table(columns={"system_tags": True})
+    batches = pa.Table.from_batches(await source.open_channel().collect())
+    names = [
+        name
+        for name in sync.column_names
+        if name.startswith(constants.SYSTEM_TAG_PREFIX)
+    ]
+    assert len(names) == 2
+    source_id = next(
+        name for name in names if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
+    )
+    record_id = next(
+        name for name in names if name.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX)
+    )
+    assert source_id.split("::", 1)[1] == record_id.split("::", 1)[1]
+    assert sync[source_id].to_pylist() == [source.source_id] * 2
+    assert len(set(sync[record_id].to_pylist())) == 2
+    assert batches.select(names).equals(sync.select(names))
+    assert "system_tag_columns" not in source.to_config()
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
+def test_saved_nonempty_system_tag_columns_are_refused(kind: str) -> None:
+    with pytest.raises(ValueError, match="system_tag_columns.*extra"):
+        SOURCE_KINDS[kind].from_config({"system_tag_columns": ["extra"]})
+
+
+@pytest.mark.parametrize("kind", ["csv", "delta", "sqlite", "postgres", "spiral"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_saved_config_loads_without_system_tags(
+    kind: str, legacy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
+    source = _source(kind, table, tmp_path, monkeypatch)
+    config = source.to_config()
+    if legacy:
+        config["system_tag_columns"] = []
+    sdk = (
+        fake_spiral_sdk.install(tmp_path / "spiral")
+        if kind == "spiral"
+        else contextlib.nullcontext()
+    )
+    with sdk:
+        restored = SOURCE_KINDS[kind].from_config(config)
+        assert restored.to_config() == source.to_config()
+        assert restored.as_table(all_info=True).equals(source.as_table(all_info=True))
+
+
+@pytest.mark.parametrize("kind", SOURCE_KINDS)
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("role", ["tag", "data", "data-tag"])
 def test_sources_refuse_stored_logical_columns(
@@ -1287,136 +1384,6 @@ def test_library_stored_logical_columns_are_still_decoded(
     assert asyncio.run(read()) == expected
 
 
-@pytest.mark.parametrize("kind", SOURCE_KINDS)
-@pytest.mark.parametrize(
-    ("arrow_type", "nullable", "values"),
-    [
-        (pa.int64(), False, [7, 8]),
-        (pa.string(), True, ["a", "b"]),
-        (pa.string(), True, ["a", None]),
-    ],
-)
-def test_rejects_invalid_custom_system_tag_columns(
-    kind: str,
-    arrow_type: pa.DataType,
-    nullable: bool,
-    values: list[Any],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    table = _table(pa.field("extra", arrow_type, nullable=nullable), values)
-    with pytest.raises(InputValidationError, match=r"'extra'.*non-null.*text"):
-        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=["rev", "extra"])
-
-
-@pytest.mark.parametrize("kind", SOURCE_KINDS)
-@pytest.mark.parametrize(
-    "names",
-    [("missing",), ("extra", "missing", "rev"), ("rev", "missing", "extra")],
-)
-def test_refuses_missing_custom_system_tag_columns(
-    kind: str,
-    names: tuple[str, ...],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
-    with pytest.raises(ValueError, match=r"system_tag_columns not found.*'missing'"):
-        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=names)
-
-
-@pytest.mark.parametrize("kind", SOURCE_KINDS)
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        {b"owner": b"research"},
-        {b"ARROW:extension:name": b"user.opaque", b"ARROW:extension:metadata": b""},
-    ],
-    ids=["ordinary", "extension"],
-)
-@pytest.mark.parametrize("names", [("extra",), ("extra", "rev"), ("rev", "extra")])
-def test_refuses_field_metadata_on_custom_system_tags(
-    kind: str,
-    metadata: dict[bytes, bytes],
-    names: tuple[str, ...],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    table = _table(
-        pa.field("extra", pa.string(), nullable=False, metadata=metadata), ["a", "b"]
-    )
-    with pytest.raises(
-        InputValidationError, match=r"'extra'.*[Rr]emove.*field metadata"
-    ):
-        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=names)
-
-
-def test_metadata_free_custom_system_tag_pins_its_row_ids() -> None:
-    schema = pa.schema(
-        [
-            pa.field("k", pa.int64(), False),
-            pa.field("g", pa.large_string(), False),
-            pa.field("x", pa.int64(), False),
-            pa.field("y", pa.large_string(), False),
-            pa.field("custom", pa.large_string(), False),
-        ]
-    )
-    raw = pa.Table.from_pydict(
-        {
-            "k": [1, 2],
-            "g": ["a", "b"],
-            "x": [3, 4],
-            "y": ["v", "w"],
-            "custom": ["p", "q"],
-        },
-        schema=schema,
-    )
-    source = ArrowTableSource(
-        raw,
-        tag_columns=TAGS,
-        tag_only_columns=True,
-        system_tag_columns=["custom"],
-        source_id="meta",
-    )
-    hasher = source.data_context.arrow_hasher
-    actual = []
-    for tag, data in source.iter_data():
-        entry = entry_id(hasher, tag, data)
-        instance = instance_id(hasher, tag, data)
-        record = record_id(hasher, source.content_hash(), instance, UUID(int=40))
-        actual.append((entry.to_hex(), instance.to_hex(), record.to_hex()))
-    # The instance and record IDs include the renamed input-token fields.
-    assert actual == [
-        (
-            "00000266ff2e58dd5c1cb957ac9ff249ae13e17918a263847f8e2f65d756f746b3f561",
-            "000002901df30a2ba140f32dbf43fec67d5d05b93d43bdb713c5ee9da604df0fba61fe",
-            "00000230cd4fe35505c96c89980db40437e444042e52df8f0117521f7f55ceb651db3b",
-        ),
-        (
-            "0000029689a4a738cf93bbcfde75085dc43bac31570b0b368eff34b0f3d0fa427769c1",
-            "0000023448cf6a0cceaa94adcfbf1b67e743d3cb08b4dc57f8dc43e2f26a7cc266bfa6",
-            "00000230008bd2bc72708ead139fe14cac0fe8107521cfc70089cc44c3b43e0d7a9df9",
-        ),
-    ]
-
-
-@pytest.mark.parametrize("kind", SOURCE_KINDS)
-def test_accepts_two_non_nullable_string_system_tags(
-    kind: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", "b"])
-    source = _source(
-        kind, table, tmp_path, monkeypatch, system_tag_columns=["extra", "rev"]
-    )
-    tags, _ = source.output_schema(columns={"system_tags": True})
-    assert {name: tags[name] for name in ("_tag_extra", "_tag_rev")} == {
-        "_tag_extra": str,
-        "_tag_rev": str,
-    }
-
-
 @pytest.mark.parametrize("kind", [kind for kind in SOURCE_KINDS if kind != "sqlite"])
 def test_refuses_arrow_null_from_readers(
     kind: str,
@@ -1442,17 +1409,6 @@ def test_dataframe_schema_can_type_null_values() -> None:
     assert source.as_table().schema.field("extra") == pa.field(
         "extra", pa.large_string()
     )
-
-
-@pytest.mark.parametrize(
-    "kind", ["arrow", "dict", "dataframe", "csv", "db", "postgres"]
-)
-def test_rejects_null_value_even_under_a_non_nullable_system_tag_field(
-    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    table = _table(pa.field("extra", pa.string(), nullable=False), ["a", None])
-    with pytest.raises(InputValidationError, match=r"'extra'.*contains null values"):
-        _source(kind, table, tmp_path, monkeypatch, system_tag_columns=["extra", "rev"])
 
 
 def test_sqlite_sql_null_is_a_value_in_a_typed_column(
@@ -1487,12 +1443,14 @@ def test_no_declared_type_for_python_none_still_infers_a_string() -> None:
 class _Poll:
     """Minimal impl for testing schema validation before the first fetch."""
 
-    def __init__(self, schema: pa.Schema | None, batch: FrameInitTypes) -> None:
+    def __init__(
+        self, schema: Schema | pa.Schema | None, batch: FrameInitTypes
+    ) -> None:
         self._schema = schema
         self._batch = batch
 
-    def schema(self) -> pa.Schema | None:
-        """Return the optional Arrow schema."""
+    def schema(self) -> Schema | pa.Schema | None:
+        """Return the optional schema declaration."""
         return self._schema
 
     def identity(self) -> str:
@@ -1618,6 +1576,17 @@ def test_polling_refuses_reserved_schema_and_batch_columns(
         source.check_for_new_data()
     assert "'_foo'" in str(info.value)
     assert "'_source_x'" in str(info.value)
+
+
+@pytest.mark.parametrize("name", ["_tag_application", "_tag::application"])
+@pytest.mark.parametrize("arrow", [False, True], ids=["python", "arrow"])
+def test_polling_refuses_system_tags_in_the_declared_schema(
+    name: str, arrow: bool
+) -> None:
+    table = pa.table({"k": [1], name: ["a"]})
+    schema = table.schema if arrow else Schema({"k": int, name: str})
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        PollingSource(_Poll(schema, table), ["k"], record_id_columns="k")
 
 
 @pytest.mark.parametrize("values", [[], [[None], []]])
@@ -1983,13 +1952,16 @@ def test_reopened_cache_refuses_legacy_system_tag_metadata(
         _table(pa.field("extra", pa.string(), False), ["a", "b"]),
         tag_columns=TAGS,
         tag_only_columns=True,
-        system_tag_columns=["extra"],
         source_id="rows",
     )
     cache = source.cached(DeltaTableDatabase(tmp_path))
     columns = {"source": True, "system_tags": True}
     records = source.as_table(columns=columns)
-    name = "_tag_extra"
+    name = next(
+        name
+        for name in records.column_names
+        if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
+    )
     pos = records.schema.get_field_index(name)
     field = records.schema.field(pos).with_metadata(
         {b"ARROW:extension:name": b"user.opaque"}
@@ -2011,7 +1983,7 @@ def test_reopened_cache_refuses_legacy_system_tag_metadata(
 
     with pytest.raises(
         InputValidationError,
-        match=r"'_tag_extra'.*cache.*written.*field metadata.*[Rr]ebuild",
+        match=r"_tag_source_id.*cache.*written.*field metadata.*[Rr]ebuild",
     ):
         if route == "table":
             reopened.as_table(columns=columns)
@@ -2055,76 +2027,6 @@ class _DualArrowExporter(_ArrowArrayExporter):
 
 
 @pytest.mark.parametrize(
-    "representation", ["table", "batch", "reader", "stream", "array", "dual"]
-)
-@pytest.mark.parametrize("row_count", [0, 2])
-@pytest.mark.parametrize("declare_schema", [False, True])
-@pytest.mark.parametrize("field_metadata", [None, {b"owner": b"research"}])
-def test_dataframe_source_validates_arrow_inputs_before_polars(
-    representation: str,
-    row_count: int,
-    declare_schema: bool,
-    field_metadata: dict[bytes | str, bytes | str] | None,
-) -> None:
-    clean = _table(pa.field("extra", pa.string(), False), ["a", "b"][:row_count])
-    pos = clean.schema.get_field_index("extra")
-    table = (
-        clean
-        if field_metadata is None
-        else clean.set_column(
-            pos,
-            clean.schema.field(pos).with_metadata(field_metadata),
-            clean.column(pos),
-        )
-    )
-    batch = pa.RecordBatch.from_arrays(
-        [c.combine_chunks() for c in table.columns], schema=table.schema
-    )
-    representations = {
-        "table": table,
-        "batch": batch,
-        "reader": table.to_reader(max_chunksize=1),
-        "stream": _ArrowStreamExporter(table),
-        "array": _ArrowArrayExporter(batch),
-        "dual": _DualArrowExporter(batch, clean),
-    }
-    data = representations[representation]
-    schema = clean.schema if declare_schema else None
-
-    if field_metadata is not None:
-        with pytest.raises(
-            InputValidationError, match=r"'extra'.*[Rr]emove.*field metadata"
-        ):
-            DataFrameSource(
-                data,
-                schema=schema,
-                tag_columns=TAGS,
-                system_tag_columns=["rev", "extra"],
-            )
-    else:
-        source = DataFrameSource(
-            data, schema=schema, tag_columns=TAGS, system_tag_columns=["rev", "extra"]
-        )
-        expected = DataFrameSource(
-            clean, schema=schema, tag_columns=TAGS, system_tag_columns=["rev", "extra"]
-        )
-        columns = {"system_tags": True, "source": True}
-        actual_table = source.as_table(columns=columns)
-        assert actual_table.num_rows == row_count
-        assert actual_table.equals(
-            expected.as_table(columns=columns), check_metadata=True
-        )
-        assert source.source_id == expected.source_id
-        assert source.content_hash() == expected.content_hash()
-        assert source.pipeline_hash() == expected.pipeline_hash()
-
-    if isinstance(data, (_ArrowArrayExporter, _ArrowStreamExporter)):
-        assert data.exports == 1
-    if isinstance(data, _DualArrowExporter):
-        assert data.stream_exports == 0
-
-
-@pytest.mark.parametrize(
     "route",
     [
         "bind",
@@ -2144,7 +2046,6 @@ def test_bound_proxy_refuses_delegated_system_tag_metadata(
         _table(pa.field("extra", pa.string(), False), ["a", "b"]),
         tag_columns=TAGS,
         tag_only_columns=True,
-        system_tag_columns=["extra"],
         source_id="rows",
     )
     tags, data = source.output_schema()
@@ -2159,9 +2060,14 @@ def test_bound_proxy_refuses_delegated_system_tag_metadata(
         proxy.bind(source)
     columns = {"system_tags": True}
     table = source.as_table(columns=columns)
-    pos = table.schema.get_field_index("_tag_extra")
+    name = next(
+        name
+        for name in table.column_names
+        if name.startswith(constants.SYSTEM_TAG_SOURCE_ID_PREFIX)
+    )
+    pos = table.schema.get_field_index(name)
     field = table.schema.field(pos).with_metadata({b"owner": b"research"})
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         table.set_column(pos, field, table.column(pos)),
         tag_columns=TAGS,
     )
@@ -2173,7 +2079,7 @@ def test_bound_proxy_refuses_delegated_system_tag_metadata(
         _ = [row async for row in proxy.async_iter_data()]
 
     with pytest.raises(
-        InputValidationError, match=r"'_tag_extra'.*[Rr]emove.*field metadata"
+        InputValidationError, match=r"_tag_source_id.*[Rr]emove.*field metadata"
     ):
         if route == "bind":
             proxy.bind(source)
@@ -2296,50 +2202,6 @@ def test_derived_source_checks_reserved_columns_before_filtering_storage(
         match=r"'__raw_missing'.*reserved.*odb_v3",
     ):
         derived.as_table()
-
-
-@pytest.mark.parametrize("metadata", [None, {b"owner": b"research"}])
-def test_spiral_validates_field_metadata_on_a_tag_copy_nominated_as_a_system_tag(
-    tmp_path: Path,
-    metadata: dict[bytes, bytes] | None,
-) -> None:
-    schema = pa.schema(
-        [pa.field("k", pa.string(), False, metadata), pa.field("x", pa.int8(), False)]
-    )
-    table = pa.Table.from_pylist([{"k": "a", "x": 1}, {"k": "b", "x": 2}], schema)
-    with fake_spiral_sdk.install(tmp_path):
-        external = fake_spiral_sdk.ExternalProject("project").create_table(
-            "default.rows", key_schema=pa.schema([schema.field("k")])
-        )
-        external.write(table)
-        external.record(schema)
-
-        def build() -> SpiralDBTableSource:
-            return SpiralDBTableSource(
-                "project",
-                "rows",
-                tag_columns=["k"],
-                tag_only_columns=True,
-                tags_as_data={"k": "copy"},
-                system_tag_columns=["copy"],
-            )
-
-        if metadata is not None:
-            with pytest.raises(
-                InputValidationError, match=r"'copy'.*[Rr]emove.*field metadata"
-            ):
-                build()
-            return
-        source = build()
-        columns = {"system_tags": True}
-        assert source.as_table(columns=columns).column("_tag_copy").to_pylist() == [
-            "a",
-            "b",
-        ]
-        assert [tag.system_tags()["_tag_copy"] for tag, _ in source.iter_data()] == [
-            "a",
-            "b",
-        ]
 
 
 def test_spiral_validates_reserved_null_in_an_empty_scan_batch(
@@ -2943,119 +2805,6 @@ def test_bound_proxy_keeps_projections_row_order() -> None:
     )
 
 
-@pytest.mark.parametrize("representation", ["table", "reader", "stream"])
-def test_dataframe_source_refuses_nullable_arrow_custom_system_tag(
-    representation: str,
-) -> None:
-    """Converting a declared nullable custom system tag never makes it required."""
-    table = _table(pa.field("extra", pa.string(), nullable=True), ["a", "b"])
-    if representation == "reader":
-        data = table.to_reader()
-    elif representation == "stream":
-        data = _ArrowStreamExporter(table)
-    else:
-        data = table
-    with pytest.raises(InputValidationError, match=r"'extra'.*nullable"):
-        ArrowTableSource(table, tag_columns=TAGS, system_tag_columns=["extra"])
-    with pytest.raises(InputValidationError, match=r"'extra'.*nullable"):
-        DataFrameSource(data, tag_columns=TAGS, system_tag_columns=["extra"])
-
-
-@pytest.mark.parametrize("representation", ["table", "reader", "stream"])
-@pytest.mark.parametrize("raw", ["text", "integer", "null", "metadata"])
-def test_dataframe_source_uses_explicit_custom_system_tag_declaration(
-    representation: str, raw: str
-) -> None:
-    base = pa.field("extra", pa.string(), nullable=True)
-    match = "non-text values"
-    if raw == "integer":
-        table = _table(pa.field("extra", pa.int64()), [1, 2])
-    elif raw == "null":
-        table = _table(base, ["a", None])
-        match = "contains null values"
-    elif raw == "metadata":
-        table = _table(base.with_metadata({b"origin": b"raw"}), ["a", "b"])
-        match = "field metadata"
-    else:
-        table = _table(base, ["a", "b"])
-    if representation == "reader":
-        data = table.to_reader()
-    elif representation == "stream":
-        data = _ArrowStreamExporter(table)
-    else:
-        data = table
-    schema = table.schema.set(
-        table.schema.get_field_index("extra"), base.with_nullable(False)
-    )
-    if raw != "text":
-        with pytest.raises(InputValidationError, match=match):
-            DataFrameSource(
-                data, schema=schema, tag_columns=TAGS, system_tag_columns=["extra"]
-            )
-        return
-    source = DataFrameSource(
-        data, schema=schema, tag_columns=TAGS, system_tag_columns=["extra"]
-    )
-    result = source.as_table(columns={"system_tags": True})
-    assert not result.schema.field("_tag_extra").nullable
-    assert result["_tag_extra"].to_pylist() == ["a", "b"]
-
-
-@pytest.mark.parametrize("representation", ["pandas", "polars"])
-def test_dataframe_source_declares_native_custom_system_tag_required_large_string(
-    representation: str,
-) -> None:
-    """Native frame system tags have a value-independent declared field."""
-    values = {
-        "g": ["a", "b"],
-        "k": ["a", "b"],
-        "x": [1, 2],
-        "extra": ["one", "two"],
-    }
-    data = pd.DataFrame(values) if representation == "pandas" else pl.DataFrame(values)
-    source = DataFrameSource(data, tag_columns=TAGS, system_tag_columns=["extra"])
-    field = source.as_table(columns={"system_tags": True}).schema.field("_tag_extra")
-    assert field.type == pa.large_string()
-    assert not field.nullable
-
-
-@pytest.mark.parametrize("representation", ["pandas", "polars"])
-@pytest.mark.parametrize("values", [["one", None], [1, 2]])
-@pytest.mark.parametrize("explicit_schema", [False, True])
-def test_dataframe_source_rejects_invalid_native_custom_system_tag(
-    representation: str, values: list[object], explicit_schema: bool
-) -> None:
-    """Native custom system tags reject null and non-text values."""
-    data_values = {
-        "g": ["a", "b"],
-        "k": ["a", "b"],
-        "x": [1, 2],
-        "extra": values,
-    }
-    data = (
-        pd.DataFrame(data_values)
-        if representation == "pandas"
-        else pl.DataFrame(data_values)
-    )
-    schema = (
-        pa.schema(
-            [
-                pa.field("g", pa.large_string()),
-                pa.field("k", pa.large_string()),
-                pa.field("x", pa.int64()),
-                pa.field("extra", pa.large_string(), nullable=False),
-            ]
-        )
-        if explicit_schema
-        else None
-    )
-    expected_type = "int64" if isinstance(values[0], int) else "large_string"
-    with pytest.raises(InputValidationError, match=rf"'extra'.*type {expected_type}"):
-        DataFrameSource(
-            data, schema=schema, tag_columns=TAGS, system_tag_columns=["extra"]
-        )
-
-
 def test_dataframe_source_preserves_declared_arrow_data_field() -> None:
     field = pa.field("x", pa.int64(), nullable=True, metadata={b"unit": b"kg"})
     table = pa.Table.from_arrays(
@@ -3065,29 +2814,21 @@ def test_dataframe_source_preserves_declared_arrow_data_field() -> None:
     assert source.as_table().schema.field("x").equals(field, check_metadata=True)
 
 
-def test_dict_source_declares_custom_system_tag_required_large_string() -> None:
-    """Dict system tags use the same fixed declaration as native frames."""
-    source = DictSource(
-        [
-            {"g": "a", "k": "a", "x": 1, "extra": "one"},
-            {"g": "b", "k": "b", "x": 2, "extra": "two"},
-        ],
-        tag_columns=TAGS,
-        system_tag_columns=["extra"],
-    )
-    field = source.as_table(columns={"system_tags": True}).schema.field("_tag_extra")
-    assert field.type == pa.large_string()
-    assert not field.nullable
-
-
-@pytest.mark.parametrize("values", [["one", None], [1, 2]])
-def test_dict_source_rejects_invalid_custom_system_tag(
-    values: list[str | None | int],
+@pytest.mark.parametrize("source_type", [ListSource, SourceProxy])
+def test_non_reconstructible_source_refuses_saved_system_tags(
+    source_type: type[ListSource] | type[SourceProxy],
 ) -> None:
-    """Dict system tags reject null and non-text values."""
-    rows = [
-        {"g": "a", "k": "a", "x": 1, "extra": values[0]},
-        {"g": "b", "k": "b", "x": 2, "extra": values[1]},
-    ]
-    with pytest.raises(InputValidationError, match=r"'extra'"):
-        _ = DictSource(rows, tag_columns=TAGS, system_tag_columns=["extra"])
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        source_type.from_config({"system_tag_columns": ["rev"]})
+
+
+def test_polling_source_refuses_saved_system_tags_before_loading_impl() -> None:
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        PollingSource.from_config(
+            {"system_tag_columns": ["rev"], "impl_module": "nonexistent_poll_impl"}
+        )
+
+
+def test_derived_source_refuses_saved_system_tags_before_loading_origin() -> None:
+    with pytest.raises(ValueError, match=r"system_tag_columns.*rev"):
+        DerivedSource.from_config({"system_tag_columns": ["rev"], "origin": {}})

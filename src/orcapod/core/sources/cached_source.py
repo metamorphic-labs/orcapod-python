@@ -23,7 +23,7 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.source_ids import parse_source_id
 from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
-    source_stream,
+    _source_stream,
     validate_source_table,
 )
 from orcapod.errors import (
@@ -266,6 +266,8 @@ class CachedSource(RootSource):
             resolve_source_from_config,
         )
 
+        # An invalid saved config cannot fall back to a proxy that replays its cache.
+        cls._require_no_saved_system_tags(config)
         cache_db_ref = config["cache_database"]
         if isinstance(cache_db_ref, str):
             if db_registry is None:
@@ -788,7 +790,7 @@ class CachedSource(RootSource):
 
         tag_keys = self._source.keys()[0]
         # Cached rows are this source's: give them its data context, not the default.
-        return source_stream(
+        return _source_stream(
             all_records,
             self.data_context.type_converter,
             tag_columns=tag_keys,

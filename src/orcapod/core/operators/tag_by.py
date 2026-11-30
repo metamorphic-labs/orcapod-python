@@ -7,9 +7,9 @@ from typing import Any, ClassVar
 
 from typing_extensions import override
 
-from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.data_tags import require_taggable_type, stream_data_tags
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.operators.base import UnaryOperator
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.system_constants import constants
@@ -216,7 +216,7 @@ class TagBy(UnaryOperator):
                 "sort_by_tags": False,
             }
         )
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             table,
             tag_columns=[*tag_columns, *self.columns],
             data_tags=[*stream_data_tags(stream), *self.columns],

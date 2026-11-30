@@ -32,6 +32,7 @@ from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
+    ReservedColumnNameError,
     UnboundSourceError,
 )
 from orcapod.pipeline.base import AbstractPipelineBase
@@ -2317,7 +2318,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         deepcopy(src_config)
                     )
                 source = sources_by_config[config_key]
-            except Warning:
+            except (ReservedColumnNameError, Warning):
                 # A warning treated as an error propagates (ITL-1331).
                 raise
             except Exception as exc:

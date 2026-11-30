@@ -666,7 +666,7 @@ def test_an_input_with_a_meta_data_column_gives_a_zero_row_table() -> None:
     A raw stream cannot be a job's input (ITL-1126: it has no system-tag pair), so
     the operator is applied to it directly, outside a job.
     """
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "id": pa.array([1, 2], pa.int8()),

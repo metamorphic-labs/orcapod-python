@@ -16,6 +16,7 @@ from orcapod.core.nodes import (
 )
 from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
+from orcapod.errors import ReservedColumnNameError
 from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.protocols import core_protocols as cp
@@ -538,7 +539,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         )
 
                         operator = resolve_operator_from_config(op_config)
-                    except Warning:
+                    except (ReservedColumnNameError, Warning):
                         # A warning turned into an error (a ProvisionalHashWarning
                         # under an error filter) propagates (ITL-1331).
                         raise

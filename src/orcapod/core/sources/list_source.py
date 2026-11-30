@@ -189,8 +189,10 @@ class ListSource(RootSource):
         """Not supported — ListSource data cannot be reconstructed from config.
 
         Raises:
-            NotImplementedError: Always.
+            ValueError: If the config names custom system tags.
+            NotImplementedError: For all other configs.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "ListSource cannot be reconstructed from config — "
             "original list data is not serializable."

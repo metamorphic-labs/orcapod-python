@@ -1444,11 +1444,17 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         import importlib
 
         inner = config.get("config", config)
+        keys = inner.get("output_keys") or ()
+        if isinstance(keys, str):
+            keys = (keys,)
+        schema_utils.require_names_not_system(
+            (*keys, *inner.get("output_data_schema", {}))
+        )
         module = importlib.import_module(inner["module_path"])
         func = getattr(module, inner["callable_name"])
         return cls(
             function=func,
-            output_keys=inner.get("output_keys"),
+            output_keys=keys,
             version=inner.get("version", "v0.0"),
         )
 

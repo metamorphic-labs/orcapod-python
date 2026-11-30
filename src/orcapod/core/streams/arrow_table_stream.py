@@ -4,7 +4,7 @@ import itertools
 import logging
 from collections.abc import Collection, Iterator
 from datetime import datetime
-from typing import Any
+from typing import Any, Self
 
 import pyarrow as pa
 
@@ -53,9 +53,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
     too) and every operator result presents large types. Width, nullability, field
     metadata and logical types are kept; large and non-large variants hash identically.
 
-    System tags contain only non-null strings. In a raw table a source-id or
-    record-id column must be paired with its counterpart at the same provenance
-    path.
+    System columns are reserved for Orcapod.
     """
 
     # The table's rows are held, not computed: a run() view says "all N rows", as
@@ -66,13 +64,10 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         self,
         table: "pa.Table",
         tag_columns: Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         source_info: dict[str, SourceInfoValue] | None = None,
         producer: PodProtocol | None = None,
         upstreams: tuple[StreamProtocol, ...] = (),
         data_tags: Collection[str] = (),
-        *,
-        _system_tags_are_derived: bool = False,
         **kwargs: Any,
     ) -> None:
         """Wrap ``table`` as a stream.
@@ -80,16 +75,12 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         Args:
             table: The user tag and data columns.
             tag_columns: The user tag columns.
-            system_tag_columns: Columns to rename into system tags.
             source_info: Source-info tokens to add, by column.
             producer: The pod that produced the stream, if any.
             upstreams: The streams the producer read.
             data_tags: The tag columns that are data-tags: each is also a data
                 column of the same name, stored once (specification "Referential
                 Tags", section 4). Must be a subset of ``tag_columns``.
-            _system_tags_are_derived: The library built the table and established
-                the system-tag roles. Custom tags can have names indistinguishable
-                from provenance IDs.
             **kwargs: Passed to ``StreamBase``.
 
         Raises:
@@ -101,15 +92,43 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
                 Also if a source-info token column does not have the shape of its
                 data column, or a token with a list layer is null
                 (``schema_utils.token_layers_fit``, ITL-1491).
-                Also if a system-tag column is not a string, contains
-                null values, or lacks its matching source-id or record-id column.
+                Also if a user column name begins with an underscore.
         """
-        if not _system_tags_are_derived:
-            schema_utils.require_names_not_system(
-                (*table.column_names, *tag_columns, *data_tags, *(source_info or ()))
-            )
+        schema_utils.require_names_not_system(
+            (*table.column_names, *tag_columns, *data_tags, *(source_info or ()))
+        )
         super().__init__(**kwargs)
+        self._initialize(
+            table, tag_columns, source_info, producer, upstreams, data_tags
+        )
 
+    @classmethod
+    def _from_derived_table(
+        cls,
+        table: pa.Table,
+        *,
+        tag_columns: Collection[str] = (),
+        data_tags: Collection[str] = (),
+        producer: PodProtocol | None = None,
+        upstreams: tuple[StreamProtocol, ...] = (),
+        data_context: str | contexts.DataContext | None = None,
+        label: str | None = None,
+    ) -> Self:
+        """Wrap a table whose system columns were built by Orcapod."""
+        stream = cls.__new__(cls)
+        super(ArrowTableStream, stream).__init__(data_context=data_context, label=label)
+        stream._initialize(table, tag_columns, None, producer, upstreams, data_tags)
+        return stream
+
+    def _initialize(
+        self,
+        table: pa.Table,
+        tag_columns: Collection[str],
+        source_info: dict[str, SourceInfoValue] | None,
+        producer: PodProtocol | None,
+        upstreams: tuple[StreamProtocol, ...],
+        data_tags: Collection[str],
+    ) -> None:
         self._producer = producer
         self._upstreams = upstreams
         if upstreams:
@@ -119,25 +138,17 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         # ITL-1277): every source and operator result becomes a stream here, so this
         # refuses them all, tags and data alike.
         if found := schema_utils.dictionary_columns(table.schema):
-            raise schema_utils.dictionary_columns_error(
-                found, tag_columns, data_tags, system_tag_columns
-            )
+            raise schema_utils.dictionary_columns_error(found, tag_columns, data_tags)
         # Nor are columns of a type the schema hash rejects (a union, a list view, a
         # run-end-encoded type; developer, November 21, 2026, ITL-640): a stream's
         # identity is its Arrow schema hash, which cannot hold them.
         if found := schema_utils.schema_hash_rejected_columns(table.schema):
             raise schema_utils.schema_hash_rejected_columns_error(
-                found, tag_columns, data_tags, system_tag_columns
+                found, tag_columns, data_tags
             )
 
-        system_tag_renames = {
-            name: f"{constants.SYSTEM_TAG_PREFIX}{name}" for name in system_tag_columns
-        }
-        # Check validity before a large-variant cast can reject a null under a
-        # non-nullable field with an Arrow error that omits the column name.
-        self._require_valid_system_tags(
-            table, system_tag_renames, require_pairs=not _system_tags_are_derived
-        )
+        # Check before normalization so an invalid value is reported with its column.
+        self._require_valid_system_tags(table)
         # Every table Orcapod presents is in its large variants (ITL-1122).
         table = arrow_utils.normalize_table_to_large_types(table, keep_null=True)
 
@@ -171,15 +182,6 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         self._system_tag_columns = tuple(
             c for c in table.column_names if c.startswith(constants.SYSTEM_TAG_PREFIX)
         )
-        if system_tag_renames:
-            table = table.rename_columns(
-                [system_tag_renames.get(c, c) for c in table.column_names]
-            )
-
-            self._system_tag_columns += tuple(
-                f"{constants.SYSTEM_TAG_PREFIX}{c}" for c in system_tag_columns
-            )
-
         self._all_tag_columns = self._tag_columns + self._system_tag_columns
         if delta := set(tag_columns) - set(self._tag_columns):
             raise ValueError(
@@ -235,8 +237,6 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         # nullable=True → T | None, nullable=False → T.
         # The tag schema lists the tags in tag order, as ``keys()`` does and as the
         # data schema follows ``_data_columns``; never in table layout (ITL-1365).
-        # A declared name the table does not hold (renamed into a system tag, or a
-        # system tag that is not there) is left out, as before.
         names = set(self._table.column_names)
         tag_schema = pa.schema(
             self._table.schema.field(name)
@@ -262,39 +262,12 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         self._update_modified_time()  # set modified time to now
 
     @staticmethod
-    def _require_valid_system_tags(
-        table: pa.Table, renames: dict[str, str], *, require_pairs: bool
-    ) -> None:
-        """Require non-null string values and complete provenance pairs.
-
-        Args:
-            table: The input table, before normalization.
-            renames: The final names of nominated system-tag columns.
-            require_pairs: Infer provenance IDs from their names in a raw table.
-
-        Raises:
-            InputValidationError: Naming a non-string, null or unpaired system tag.
-        """
-        system_tags = {
-            index: name
-            for index, original in enumerate(table.column_names)
-            if original != constants.CONTEXT_KEY
-            and (name := renames.get(original, original)).startswith(
-                constants.SYSTEM_TAG_PREFIX
-            )
-        }
-        if not system_tags:
-            return
-        names = set(system_tags.values())
-        schema = table.schema
-        source_prefix = (
-            constants.SYSTEM_TAG_SOURCE_ID_PREFIX + constants.BLOCK_SEPARATOR
-        )
-        record_prefix = (
-            constants.SYSTEM_TAG_RECORD_ID_PREFIX + constants.BLOCK_SEPARATOR
-        )
-        for index, name in system_tags.items():
-            field = schema.field(index)
+    def _require_valid_system_tags(table: pa.Table) -> None:
+        """Require non-null string values in every system-tag column."""
+        for index, field in enumerate(table.schema):
+            name = field.name
+            if not name.startswith(constants.SYSTEM_TAG_PREFIX):
+                continue
             if not (
                 pa.types.is_string(field.type)
                 or pa.types.is_large_string(field.type)
@@ -306,21 +279,6 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
             if table.column(index).null_count:
                 raise InputValidationError(
                     f"System-tag column {name!r} contains null values."
-                )
-
-            if not require_pairs:
-                continue
-            kind, sep, path = name.partition(constants.BLOCK_SEPARATOR)
-            prefix = kind + sep
-            if prefix == source_prefix:
-                partner = record_prefix + path
-            elif prefix == record_prefix:
-                partner = source_prefix + path
-            else:
-                continue
-            if partner not in names:
-                raise InputValidationError(
-                    f"System-tag column {name!r} requires matching column {partner!r}."
                 )
 
     @property
@@ -660,32 +618,3 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
             f"{self.__class__.__name__}(table={self._table.column_names}, "
             f"tag_columns={self._tag_columns}{refs})"
         )
-
-
-def stream_from_derived_table(
-    table: pa.Table,
-    *,
-    tag_columns: Collection[str] = (),
-    system_tag_columns: Collection[str] = (),
-    data_tags: Collection[str] = (),
-    producer: PodProtocol | None = None,
-    upstreams: tuple[StreamProtocol, ...] = (),
-    data_context: str | contexts.DataContext | None = None,
-) -> ArrowTableStream:
-    """Wrap a source, operator, row transport or store table built by the library.
-
-    A source nominates its custom tags and adds its own provenance pair. A
-    derived table carries existing system tags, possibly with added suffixes.
-    In both cases a custom tag may have the same prefix and path as an ID.
-    Validate the text while retaining the roles established by the caller.
-    """
-    return ArrowTableStream(
-        table,
-        tag_columns=tag_columns,
-        system_tag_columns=system_tag_columns,
-        data_tags=data_tags,
-        producer=producer,
-        upstreams=upstreams,
-        data_context=data_context,
-        _system_tags_are_derived=True,
-    )

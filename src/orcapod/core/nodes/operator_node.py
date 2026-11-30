@@ -54,10 +54,7 @@ from orcapod.core.operators.static_output_pod import (
     produced_stream,
     rows_on_read,
 )
-from orcapod.core.streams.arrow_table_stream import (
-    ArrowTableStream,
-    stream_from_derived_table,
-)
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
@@ -508,7 +505,7 @@ class OperatorNodeBase(StreamBase):
         saved = self._saved_zero_row_table()
         if saved is None:
             return None
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             saved,
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),
@@ -541,11 +538,11 @@ class OperatorNodeBase(StreamBase):
                 restored to a Python type (an unregistered logical type).
         """
         if self._operator is None:
-            from orcapod.pipeline.serialization import (
-                deserialize_output_schema,
-                SavedSchemaVersionError,
-            )
             from orcapod.logical_types.identifier import LogicalTypeIdentifierError
+            from orcapod.pipeline.serialization import (
+                SavedSchemaVersionError,
+                deserialize_output_schema,
+            )
 
             try:
                 return deserialize_output_schema(
@@ -1354,7 +1351,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 pa.field(constants.CONTEXT_KEY, pa.large_string(), nullable=False),
                 pa.array([self.data_context_key] * rows.num_rows, pa.large_string()),
             )
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             rows,
             tag_columns=self.keys()[0],
             data_tags=self.declared_data_tags(),
@@ -1873,8 +1870,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding ``input_streams`` is restricted (ITL-1218); nothing is
                 read, computed or written.
         """
-        from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
         from orcapod.pipeline.observer import NoOpObserver
+        from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         # A loaded node runs only in a load-only run, with its rebuilt operator.
         if self._loaded and (not load_only or self._operator is None):
@@ -2273,7 +2270,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return current.as_table(columns=columns, all_info=all_info)
         # Every node, one with an operator or one rebuilt without it, from the one
         # builder of its zero-row table (``_make_empty_table``).
-        empty_stream = stream_from_derived_table(
+        empty_stream = ArrowTableStream._from_derived_table(
             self._make_empty_table(),
             tag_columns=self.keys()[0],
             data_tags=stream_data_tags(self),
@@ -2474,8 +2471,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 feeding its ``upstreams`` (which the channels carry) is restricted
                 (ITL-1218); the output is closed, nothing read or written.
         """
-        from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
         from orcapod.pipeline.observer import NoOpObserver
+        from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         # A loaded node runs only in a load-only run, with its rebuilt operator.
         if self._loaded and (not load_only or self._operator is None):

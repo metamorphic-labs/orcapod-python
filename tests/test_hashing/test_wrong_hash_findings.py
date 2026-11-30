@@ -79,7 +79,7 @@ def _stream_with_source_ids(source_ids: list[str | None]) -> ArrowTableStream:
             ),
         }
     )
-    return ArrowTableStream(table, tag_columns=["g", "k"])
+    return ArrowTableStream._from_derived_table(table, tag_columns=["g", "k"])
 
 
 def _folded_source_id(stream: Any) -> str:

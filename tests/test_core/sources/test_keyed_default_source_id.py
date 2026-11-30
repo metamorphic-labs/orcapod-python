@@ -561,13 +561,12 @@ def test_build_takes_hash_in_key_order_by_keyword_only() -> None:
     table = pa.Table.from_pylist(ROWS, schema=SCHEMA)
     positional: Any = builder.build  # the signature refuses this; call it untyped
     with pytest.raises(TypeError):
-        positional(table, TAGS, None, TAGS, (), "arrow_table_v1", (), True)
+        positional(table, TAGS, None, TAGS, "arrow_table_v1", (), True)
     result = builder.build(
         table,
         TAGS,
         None,
         TAGS,
-        (),
         "arrow_table_v1",
         (),
         hash_in_key_order=True,

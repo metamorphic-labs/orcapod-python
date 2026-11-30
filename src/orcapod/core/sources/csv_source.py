@@ -11,21 +11,22 @@ from typing import Any, ClassVar
 import pyarrow as pa
 from typing_extensions import override
 
-from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.source_ids import location_source_name
+from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.sources.reload import keep_nullable_columns, same_rows
+from orcapod.core.sources.source_ids import location_source_name
 from orcapod.core.sources.stream_builder import (
-    normalize_record_id_columns,
     SourceStreamBuilder,
     SourceStreamResult,
-    require_custom_system_tags,
     require_source_column_names,
-    require_supported_nullable_types,
+    normalize_record_id_columns,
     require_live_logical_types,
+    require_supported_nullable_types,
 )
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import _normalize_column_list
+from orcapod.utils.schema_utils import (
+    _normalize_column_list,
+)
 
 _INFINITY = re.compile(r"\s*[+-]?inf(inity)?\s*", re.IGNORECASE)
 """The texts pyarrow's CSV reader reads as an infinity: ``inf`` or ``infinity``, any
@@ -69,9 +70,7 @@ def _csv_header_names(text: io.TextIOBase) -> list[str]:
         pos += 1
 
 
-def _require_csv_header_names(
-    stream: pa.NativeFile, system_tag_columns: Collection[str]
-) -> None:
+def _require_csv_header_names(stream: pa.NativeFile) -> None:
     """Check the first nonempty CSV record before Arrow parses any values."""
     with io.TextIOWrapper(
         stream,  # pyright: ignore[reportArgumentType]  # NativeFile implements the buffer methods TextIOWrapper uses.
@@ -80,7 +79,7 @@ def _require_csv_header_names(
         newline="",
     ) as text:
         names = _csv_header_names(text)
-    require_source_column_names(names, system_tag_columns)
+    require_source_column_names(names)
 
 
 def _storage_type(declared: pa.DataType) -> pa.DataType:
@@ -175,9 +174,7 @@ def _refuse_overflow(values: pa.ChunkedArray[Any], texts: pa.ChunkedArray[Any]) 
                 )
 
 
-def _read_declared(
-    path: str, schema: pa.Schema, system_tag_columns: Collection[str]
-) -> pa.Table:
+def _read_declared(path: str, schema: pa.Schema) -> pa.Table:
     """Read a CSV file with every column parsed as ``schema`` declares it (ITL-1322).
 
     The text of each cell is parsed as its column's declared type; nothing is
@@ -215,7 +212,7 @@ def _read_declared(
     # Check the same snapshot the typed parser will receive.
     with pa.input_stream(path) as stream:
         data = stream.read()
-    _require_csv_header_names(pa.BufferReader(data), system_tag_columns)
+    _require_csv_header_names(pa.BufferReader(data))
     reader_types: dict[str, pa.DataType] = {}
     for field in schema:
         try:
@@ -254,7 +251,7 @@ def _read_declared(
         table = parse(as_text(text_like, []))  # text-like columns only: one parse
     else:
         table = parse(pa_csv.ConvertOptions(column_types=reader_types))
-    require_source_column_names(table.column_names, system_tag_columns)
+    require_source_column_names(table.column_names)
     if table.column_names != schema.names:
         raise ValueError(
             f"the file's columns {table.column_names} are not the schema's fields "
@@ -307,8 +304,7 @@ def _read_declared(
         table = table.set_column(
             table.column_names.index(field.name), field.name, value
         )
-    require_custom_system_tags(table, system_tag_columns, schema=schema)
-    # A null in an ordinary non-nullable field raises here, naming the field.
+    # A null in a non-nullable field raises here, naming the field.
     return table.cast(schema)
 
 
@@ -348,7 +344,6 @@ class CSVSource(RootSource):
         self,
         file_path: str,
         tag_columns: str | Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         record_id_columns: str | Collection[str] | None = None,
         source_id: str | None = None,
         schema: pa.Schema | None = None,
@@ -368,7 +363,6 @@ class CSVSource(RootSource):
         self._access_path = os.path.abspath(file_path)
         self._schema = schema
         self._tag_columns: Collection[str] = _normalize_column_list(tag_columns)
-        self._system_tag_columns: Collection[str] = system_tag_columns
         self._record_id_columns = normalize_record_id_columns(record_id_columns)
         self._key_columns = self._record_id_columns or ()
         self._file_state = _file_state(self._access_path)
@@ -385,7 +379,6 @@ class CSVSource(RootSource):
         result = self._build(table)
         self._stream = result.stream
         self._tag_columns = result.tag_columns
-        self._system_tag_columns = result.system_tag_columns
         if self._source_name is None:
             self._source_name = result.source_name
 
@@ -404,20 +397,16 @@ class CSVSource(RootSource):
         import pyarrow.csv as pa_csv
 
         if self._schema is None:
-            _require_csv_header_names(
-                pa.input_stream(self._access_path), self._system_tag_columns
-            )
+            _require_csv_header_names(pa.input_stream(self._access_path))
             table: pa.Table = pa_csv.read_csv(self._access_path)
-            require_source_column_names(table.column_names, self._system_tag_columns)
+            require_source_column_names(table.column_names)
             require_supported_nullable_types(table.schema)
             return table.cast(arrow_utils.infer_schema_nullable(table))
-        require_source_column_names(self._schema.names, self._system_tag_columns)
+        require_source_column_names(self._schema.names)
         require_supported_nullable_types(self._schema)
-        require_live_logical_types(self._schema, exclude=self._system_tag_columns)
+        require_live_logical_types(self._schema)
         try:
-            return _read_declared(
-                self._access_path, self._schema, self._system_tag_columns
-            )
+            return _read_declared(self._access_path, self._schema)
         except ValueError as exc:  # pyarrow's ArrowInvalid is a ValueError
             # The reader names a column by its position in the file, which is the
             # schema's field order (a schema names every column, in order).
@@ -438,7 +427,6 @@ class CSVSource(RootSource):
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns or (),
-            system_tag_columns=self._system_tag_columns,
         )
 
     @override
@@ -449,7 +437,7 @@ class CSVSource(RootSource):
         file written again with the same rows (in another order too, given a
         ``record_id_columns``) leaves the held rows and
         the modified time as they are. The rows are compared as read from the file,
-        every column included (a ``system_tag_columns`` column too), in order unless a
+        every column included, in order unless a
         ``record_id_columns`` gives the record ids
         (``same_rows``).
 
@@ -513,7 +501,6 @@ class CSVSource(RootSource):
             "file_path": self._file_path,
             "tag_columns": list(self._tag_columns),
             **self._tag_only_config(),
-            "system_tag_columns": list(self._system_tag_columns),
             "record_id_columns": None
             if self._record_id_columns is None
             else list(self._record_id_columns),
@@ -546,7 +533,9 @@ class CSVSource(RootSource):
         from orcapod.pipeline.serialization import deserialize_arrow_schema
 
         try:
-            return deserialize_arrow_schema(config["schema"])
+            schema = deserialize_arrow_schema(config["schema"])
+            require_source_column_names(schema.names)
+            return schema
         except ValueError as exc:
             exc.add_note(f"saved CSVSource config over {config.get('file_path')!r}")
             raise
@@ -577,7 +566,6 @@ class CSVSource(RootSource):
                 file_path=config["file_path"],
                 tag_columns=config.get("tag_columns", ()),
                 tag_only_columns=saved_tag_only_columns(config),
-                system_tag_columns=config.get("system_tag_columns", ()),
                 record_id_columns=config.get("record_id_columns"),
                 source_id=name,
                 schema=cls.saved_schema(config),
