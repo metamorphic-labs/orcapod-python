@@ -106,20 +106,18 @@ class GraphProtocol(Protocol[NodeT]):
 
 def node_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
     """Use the graph's chosen key when it has one."""
-    return (
-        graph._key_for(node) if isinstance(graph, OrcaDAG) else default_node_key(node)
-    )
+    return graph._key_for(node) if isinstance(graph, OrcaDAG) else node
 
 
 def operand_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
     """Resolve a declared operand, including aliases in a projected execution DAG."""
     if isinstance(graph, OrcaDAG) and graph._key is not None:
         return graph._key(node)
-    return default_node_key(node)
+    return node
 
 
 def default_node_key(node: Hashable) -> Hashable:
-    """Resolve pipeline nodes and use caller-supplied keys for generic graphs."""
+    """Resolve explicit keys for pipeline-owned graphs."""
     return graph_key(node) if isinstance(node, IdentityChainsMixin) else node
 
 
@@ -423,7 +421,6 @@ class OrcaDAG(Generic[NodeT]):
         self._public = False
         self._nodes: dict[Hashable, NodeT] = {}
         self._pipeline_node_keys: dict[int, Hashable] = {}
-        self._has_pipeline_nodes = False
         self._attrs: dict[Hashable, dict[str, Any]] = {}
         self._successors: dict[Hashable, dict[Hashable, None]] = {}
         self._predecessors: dict[Hashable, dict[Hashable, None]] = {}
@@ -431,9 +428,11 @@ class OrcaDAG(Generic[NodeT]):
 
     def _key_for(self, node: NodeT) -> Hashable:
         """Return the identity used for this node in the graph."""
+        if self._key is None:
+            return node
         if isinstance(node, IdentityChainsMixin):
             return self._pipeline_node_keys[id(node)]
-        return default_node_key(node) if self._key is None else self._key(node)
+        return self._key(node)
 
     def _nodes_at(self, keys: Iterable[Hashable]) -> tuple[NodeT, ...]:
         return tuple(self._nodes[key] for key in keys)
@@ -457,11 +456,10 @@ class OrcaDAG(Generic[NodeT]):
         """
         if self._public:
             raise TypeError("Pipeline DAG topology is read-only. Use the pipeline API.")
-        key = default_node_key(node) if self._key is None else self._key(node)
+        key = node if self._key is None else self._key(node)
         if key not in self._attrs:
             self._nodes[key] = node
-            if isinstance(node, IdentityChainsMixin):
-                self._has_pipeline_nodes = True
+            if self._key is not None and isinstance(node, IdentityChainsMixin):
                 self._pipeline_node_keys[id(node)] = key
             self._attrs[key] = {}
             self._successors[key] = {}
@@ -548,7 +546,7 @@ class OrcaDAG(Generic[NodeT]):
         """
         if self._public:
             return PublicNodeView(self._nodes, self._attrs, self.__contains__)
-        if self._key is None and not self._has_pipeline_nodes:
+        if self._key is None:
             return cast("Iterable[NodeT]", self._nodes.keys())
         return NodeSet(self._nodes, self._key_for)
 
@@ -562,7 +560,7 @@ class OrcaDAG(Generic[NodeT]):
             Iterable of (u, v) tuples for every directed edge in the graph.
         """
         view = EdgeView(self._nodes, self._successors, self._key_for)
-        if self._key is None and not self._has_pipeline_nodes:
+        if self._key is None:
             return iter(view)
         return view
 

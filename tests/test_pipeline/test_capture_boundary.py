@@ -19,7 +19,7 @@ import pytest
 import orcapod
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
-from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
 from orcapod.core.operators import MergeJoin, SelectDataColumns
 from orcapod.core.nodes.source_node import SourceJobNode, slot_name_for
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
@@ -2471,3 +2471,86 @@ def test_r81_public_dag_rejects_foreign_insertions(receiver, form, edit) -> None
             lambda: plus.pod(outside),
             foreign(graph="job" if receiver is PipelineJob else "pipeline"),
         )
+
+
+def test_standalone_dag_distinguishes_bound_job_nodes() -> None:
+    template = blueprint()
+    left = PipelineJob.from_pipeline(template, sources={"slot": src("left")})
+    right = PipelineJob.from_pipeline(template, sources={"slot": src("right", 9)})
+    first, second = left.output, right.output
+    assert first != second
+
+    dag = OrcaDAG()
+    dag.add_node(first, branch="left")
+    dag.add_node(second, branch="right")
+    assert len(dag) == 2
+    assert first in dag and second in dag
+    assert dag.node_attrs(first) == {"branch": "left"}
+    assert dag.node_attrs(second) == {"branch": "right"}
+
+    edged = OrcaDAG()
+    edged.add_edge(first, second)
+    assert len(edged) == 2
+    assert list(edged.successors(first)) == [second]
+
+
+@pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])
+def test_refused_import_preserves_the_callers_declaration_and_descriptor(
+    receiver,
+) -> None:
+    with Pipeline("foreign") as foreign:
+        double.pod(src("foreign_slot"), label="foreign_output")
+    with new_job() as foreign_job:
+        echo.pod(src("foreign_job_slot"), label="foreign_output")
+
+    original = src("original")
+    descriptor = OperatorNode if receiver is Pipeline else OperatorJobNode
+    select = SelectDataColumns(["x"])
+    outside = descriptor(select, (original,))
+    declaration = SourceNode.from_stream(src("declared"), name="decl")
+    graph = InvocationGraph(
+        (
+            OperatorInvocation(select, (outside,), label="external"),
+            OperatorInvocation(select, (declaration,), label="first"),
+            OperatorInvocation(select, (foreign.foreign_output,), label="second"),
+        ),
+        {},
+    )
+    # Keep the failed receiver alive through the traceback when checking for leaks.
+    with pytest.raises(InconsistentSourceError, match="from outside this") as error:
+        receiver.from_invocations(graph)
+    assert error.traceback
+    outside.upstreams = (foreign_job.foreign_output,)
+    outside.upstreams = (original,)
+
+    with Pipeline("retry") as retry:
+        double.pod(declaration, label="first")
+    assert "first" in retry.nodes
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("kind", ["function", "operator"])
+def test_compiled_upstream_setter_refuses_foreign_job_node(mode, kind) -> None:
+    source = src()
+    with new_job() as job:
+        step = double.pod(source, label="first")
+        if kind == "function":
+            plus.pod(step, label="result")
+            column, expected = "plus", [7, 9]
+        else:
+            SelectDataColumns(["doubled"])(step, label="result")
+            column, expected = "doubled", [6, 8]
+
+    with new_job() as foreign:
+        double.pod(source, label="other")
+
+    before = snapshot(job)
+    with pytest.raises(InconsistentSourceError, match="from outside this job"):
+        job.result.upstreams = (foreign.other,)
+    assert snapshot(job) == before
+    assert job.result.upstreams[0] is job.first
+    run(job, mode)
+    assert (
+        job.result.as_table(columns={"sort_by_tags": True})[column].to_pylist()
+        == expected
+    )

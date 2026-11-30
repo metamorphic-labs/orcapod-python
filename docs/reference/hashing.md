@@ -465,7 +465,7 @@ id is a hash (site 8b).
 | observer events (`node_hash`) | `core/nodes/function_node.py:FunctionJobNode.execute`, `core/nodes/function_node.py:FunctionJobNode.async_execute`, `core/nodes/function_node.py:FunctionJobNode._execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_load_only`, `core/nodes/function_node.py:FunctionJobNode._async_execute_cache_only`, `core/nodes/operator_node.py:OperatorJobNode.execute`, `core/nodes/operator_node.py:OperatorJobNode.async_execute`, `core/nodes/source_node.py:SourceNodeBase.execute`, `core/nodes/source_node.py:SourceNodeBase.async_execute` |
 | hooks (`pod_hash`) | `core/function_pod.py:_FunctionPodBase._build_post_run_payload` |
 | in-memory graph keys | `core/identity_chains.py:graph_key`, `core/identity_chains.py:IdentityChainsMixin._legacy_graph_identity` (node hash or a namespaced key derived from structure and positioned upstream addresses) |
-| pipeline hash attached to an in-memory graph vertex | `pipeline/base.py:AbstractPipelineBase.compile` |
+| pipeline hash attached to an in-memory graph vertex | `pipeline/base.py:AbstractPipelineBase._compile_nodes` |
 | in-memory concrete-source checks | `pipeline/source_consistency.py:require_consistent_sources`, `pipeline/restrictions.py:sources_read`, `pipeline/base.py:AbstractPipelineBase._validate_invocation` |
 | in-memory validation of shared legacy execution identities across slots and steps | `pipeline/base.py:_legacy_key` |
 | exported invocation graph source keys | `pipeline/base.py:AbstractPipelineBase.to_invocations` |

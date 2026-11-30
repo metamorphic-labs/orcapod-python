@@ -602,7 +602,10 @@ Things to know about Spiral tables:
 Building a `SpiralDBTableSource` reads no rows. It reads the table's schema, key columns and
 table id, which takes about a second whatever the table's size. `output_schema()`, `keys()`,
 `content_hash()` and `pipeline_hash()` read no rows either. Rows are read when you ask for
-them, and every read scans the table again:
+them, and every read scans the table again. What the build read about the table (the table
+of the pinned version, its schema and its recorded schema) is kept and reused, so a read
+makes no metadata round trip and reads only the pinned version; a check
+([What a source does at a run](#what-a-source-does-at-a-run)) reads the metadata again:
 
 - `iter_data()` and a pipeline job hand the rows on in batches of at most `batch_rows`
   rows (default 8,192). SpiralDB sends a scan in batches that follow its stored fragments,
@@ -631,7 +634,11 @@ print(first.row_count_estimate)  # rows in the whole table; reads every key to c
 - `asof=` reads the table as of an earlier version, and keeps reading it. Without it, a
   source reads the version the table had when the source was built, in every read, until a
   run finds a newer one (see [What a source does at a run](#what-a-source-does-at-a-run)):
-  `head()`, `as_table()` and the preview outside a run never move it.
+  `head()`, `as_table()` and the preview outside a run never move it. To know, outside a
+  run, whether the reads are behind the table: `source.pinned_version` is the version every
+  read scans, and `source.has_newer_version()` says whether the table has a newer one (one
+  metadata lookup; it reads no row and moves nothing). `check_for_new_data()`, which every
+  run calls first, moves the pin. `head()` and the preview never ask.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:
@@ -1002,7 +1009,9 @@ every depth and metadata. The name is reserved, and listings leave it out.
   and dataset, how many tables, and a digest of their rows. When it is missing or does not
   fit, every read that opens a table of the dataset raises `TableSchemaError`, and so does a
   schema table that cannot be read. A connector's table handle that has already read one
-  version keeps the schema it read it with.
+  version keeps the schema it read it with, and so does a `SpiralDBTableSource`: it reads
+  the record when it is built and at each check, and refuses every read after a check that
+  raised `TableSchemaError`, until a check accepts the table again.
 - **Joins are type strict.** A key column that is `T` in a recorded table and `T | None` in one
   that is not is an error, not a conversion.
 
@@ -1211,7 +1220,13 @@ only the table's metadata.
 A table or file whose columns changed (a CSV file's types are inferred again on each read,
 so a null in a column that had none is a change of type), a table that is gone or empty, or a
 SpiralDB table dropped and created again, fails the check: the source's schema and table are
-part of its identity, so build a new source to read it. A column that loses its nulls keeps
+part of its identity, so build a new source to read it. A SpiralDB source whose check failed
+this way (or because the table is gone) refuses every read after it too, before scanning; a
+source built with `asof` is checked the same way, and its pin never moves. A SpiralDB read
+outside a run
+(`as_table()`, `iter_data()`, `head()`) makes no lookup of its own: it reads the pinned
+version of the table the source was built on, and finds a replaced table only at the next
+check. A column that loses its nulls keeps
 its nullable type (where nullability is inferred from the rows: a CSV file read without
 `schema=`, a database whose connector gives no column information), so it is not a
 change of columns.

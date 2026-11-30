@@ -294,6 +294,10 @@ def test_open_readers_refuse_too(project: Any, name: str, tag_only: bool) -> Non
     source = SpiralDBTableSource("p", name, tag_only_columns=tag_only)
     assert len(asyncio.run(_collect(source))) == len(list(source.iter_data())) == 2
     _edit_schema_table(table_count=9)
+    # A read reuses what the build checked (ITL-1774); the check, which every run
+    # makes first, reads the record again and refuses, and so does every read after it.
+    with pytest.raises(TableSchemaError):
+        source.check_for_new_data()
     for read in (
         source.as_table,
         lambda: list(source.iter_data()),
@@ -306,10 +310,36 @@ def test_open_readers_refuse_too(project: Any, name: str, tag_only: bool) -> Non
             read()
 
 
+def test_a_check_that_accepts_the_table_again_lifts_the_refusal(project: Any) -> None:
+    """ITL-1774: reads refuse while the latest check refused, and read again once a
+    later check accepts the table (the record was completed again)."""
+    fake.migrate("p", {"units": _WRITTEN, "trials": _WRITTEN})
+    source = SpiralDBTableSource("p", "units", tag_only_columns=True)
+    client = fake.FakeClient()
+    (marker,) = [
+        r
+        for r in client.keyed_table("p", "default", st.SCHEMA_TABLE)
+        .scan()
+        .to_table()
+        .to_pylist()
+        if r["table_id"] == st.MARKER_KEY
+    ]
+    _edit_schema_table(table_count=9)
+    with pytest.raises(TableSchemaError):
+        source.check_for_new_data()
+    with pytest.raises(TableSchemaError):
+        source.as_table()
+    _edit_schema_table(table_count=marker["table_count"])
+    assert source.check_for_new_data() is False
+    assert source.as_table().num_rows == 2
+
+
 def test_a_display_names_the_refusal_and_shows_no_row(project: Any) -> None:
     fake.migrate("p", {"units": _WRITTEN})
     source = SpiralDBTableSource("p", "units", tag_only_columns=True)
     _edit_schema_table(table_count=9)
+    with pytest.raises(TableSchemaError):
+        source.check_for_new_data()
     html = source._repr_html_()
     assert "could not read" in html and "completion marker" in html
     assert "<td>" not in html

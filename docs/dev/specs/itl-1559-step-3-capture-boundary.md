@@ -831,7 +831,10 @@ Property tests:
   load-only run exposes main's two downstream rows. Saved and re-saved jobs
   compare byte for byte with main for commutative and unary operators. Ordered
   cases verify distinct reversed vertices and byte-stable re-saves because main
-  used commutative hashes for these operators. The four matrices cover 1,056 cases.
+  used commutative hashes for these operators.
+- The 48 mutation cases cross rewire, bind, rebind and recompile with a new
+  slot or step, distinct or equal legacy identities, and identities that move
+  away from their previous value. The five matrices cover 1,104 cases.
 - The boundary matrices add 14 cases covering ordered branches, foreign
   invocation substitutions, and late and standalone blueprint captures.
   Six Delta store cases verify both read directions, in both run modes, for

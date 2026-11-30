@@ -343,6 +343,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._capture_names: dict[str, dict[str, _CaptureName]] = {}
         self._leaf_names_by_object: dict[tuple[bool, int], dict[str, None]] = {}
         self._capture_owner = object()
+        self._import_publications: list[Callable[[], None]] | None = None
         self._capture_nodes: dict[str, StreamProtocol] = {}
         self._captured_calls: dict[
             tuple[int, ...], tuple[str, tuple[Callable[[], object | None], ...]]
@@ -583,7 +584,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     stream._compiled_graph_key is None
                     and (imported is None or id(stream) not in imported)
                 ):
-                    stream._capture_owner = self._capture_owner
+                    self._publish_capture_effect(
+                        lambda stream=stream: setattr(
+                            stream, "_capture_owner", self._capture_owner
+                        )
+                    )
             for name, (leaf_key, stream, slot) in leaves.items():
                 self._remember_leaf(name, leaf_key, stream, slot)
             if previous_key is None:
@@ -678,6 +683,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     ) -> Callable[[], None]:
         """Prepare legacy wire keys when the capture itself is serializable."""
         return lambda: None
+
+    def _publish_capture_effect(self, publish: Callable[[], None]) -> None:
+        """Delay changes to caller-owned objects until reconstruction succeeds."""
+        if self._import_publications is None:
+            publish()
+        else:
+            self._import_publications.append(publish)
 
     def _record_edges(self, key: str) -> None:
         """Record each input occurrence with its argument position."""
@@ -1272,6 +1284,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             ValueError: If one source is read under two different restrictions
                 (ITL-1218), judged from what the recorded streams read now.
         """
+        self._compile_nodes()
+
+    def _compile_nodes(
+        self, validate_nodes: Callable[[Iterable[NodeT]], None] | None = None
+    ) -> None:
+        """Build and publish compiled nodes, optionally checking them first."""
         import networkx as _nx
 
         from orcapod.pipeline.restrictions import require_one_restriction
@@ -1341,6 +1359,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     i += 1
 
         node_map = self._ordered_node_map(node_map, self._hash_graph)
+        if validate_nodes is not None:
+            validate_nodes(node_map.values())
         self._persistent_node_map = node_map
         self._nodes.clear()
         self._nodes.update((node.label, node) for node in node_map.values())
@@ -1524,6 +1544,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         return exported
 
     @classmethod
+    @identity_transaction()
     def from_invocations(
         cls,
         graph: InvocationGraph,
@@ -1543,10 +1564,22 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             A compiled instance of ``cls``.
         """
         instance = cls(name=name)
+        publications: list[Callable[[], None]] = []
+        instance._import_publications = publications
+        try:
+            instance._import_invocations(graph)
+        finally:
+            instance._import_publications = None
+        for publish in publications:
+            publish()
+        return instance
+
+    def _import_invocations(self, graph: InvocationGraph) -> None:
+        """Build the scratch receiver before publishing caller-visible claims."""
         exported = graph._exported
         if not exported and graph.outputs:
             for output in graph.outputs:
-                instance._capture_input_key(output, {})
+                self._capture_input_key(output, {})
             raise InconsistentSourceError(
                 "Compiled output positions must come from to_invocations() (ITL-1559)."
             )
@@ -1560,46 +1593,56 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 stream._compiled_graph_key = None
                 stream._capture_owner = None
             else:
-                instance._capture_input_key(stream, {})
-            name = instance._leaf_name(stream)
-            slot = instance._capture_slot(stream, name)
+                self._capture_input_key(stream, {})
+            name = self._leaf_name(stream)
+            slot = self._capture_slot(stream, name)
             key = graph_key(slot, use_published=False)
             # Importing a blueprint gives the job unbound slots. The blueprint's
             # original input objects are only relevant to its own captures.
             leaf = (
                 slot
-                if instance.source_node_class is SourceJobNode
+                if self.source_node_class is SourceJobNode
                 and isinstance(stream, SourceNode)
                 else stream
             )
-            instance._claim_capture_name(namespace, name, _CaptureName(key, leaf))
-            instance._check_leaf_object({}, name, leaf)
-            if name not in instance._capture_leaves:
-                instance._remember_leaf(name, key, leaf, slot)
+            self._claim_capture_name(namespace, name, _CaptureName(key, leaf))
+            self._check_leaf_object({}, name, leaf)
+            if name not in self._capture_leaves:
+                self._remember_leaf(name, key, leaf, slot)
                 if not _has_execution_binding(leaf):
-                    instance._unbound_keys.add(key)
-                instance._source_streams[key] = stream
-            leaf_key, _ = instance._capture_leaves[name]
+                    self._unbound_keys.add(key)
+                self._source_streams[key] = stream
+            leaf_key, _ = self._capture_leaves[name]
             imported[id(original)] = leaf_key
-            instance._capture_graph.add_node(leaf_key)
-        require_live_source_bindings(instance._source_streams.values())
+            self._capture_graph.add_node(leaf_key)
+        require_live_source_bindings(self._source_streams.values())
         require_consistent_sources(
             (f"source {stream.label!r}", stream)
-            for stream in instance._source_streams.values()
+            for stream in self._source_streams.values()
         )
-        instance._execution_roles.prepare(
+        self._execution_roles.prepare(
             (name, _legacy_key(stream))
-            for name, (key, stream) in instance._capture_leaves.items()
-            if key not in instance._unbound_keys
+            for name, (key, stream) in self._capture_leaves.items()
+            if key not in self._unbound_keys
         )()
-        instance._prepare_wire_keys(dict(instance._source_streams))()
+        self._prepare_wire_keys(dict(self._source_streams))()
         for index, inv in enumerate(graph.invocations):
-            key = instance._record_invocation(inv, imported)
+            key = self._record_invocation(inv, imported)
             if exported:
                 imported[id(graph.outputs[index])] = key
-        instance.compile()
+        declarations = [
+            (stream, stream._compiled_graph_key, stream._label)
+            for stream in self._source_streams.values()
+            if isinstance(stream, SourceNode)
+        ]
+        try:
+            self.compile()
+        except BaseException:
+            for stream, key, label in declarations:
+                stream._compiled_graph_key = key
+                stream._label = label
+            raise
         if not exported:
             for stream in graph.source_streams.values():
                 if isinstance(stream, SourceNode):
-                    stream._capture_owner = instance._capture_owner
-        return instance
+                    stream._capture_owner = self._capture_owner

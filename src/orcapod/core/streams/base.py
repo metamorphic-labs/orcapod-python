@@ -795,9 +795,22 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             "input identities (ITL-1559). Create a new descriptor for the rewired inputs."
         )
 
-    _rewire_validators: tuple[WeakMethod[Callable[[], Callable[[], None]]], ...] = ()
+    _rewire_validators: tuple[
+        WeakMethod[
+            Callable[
+                [StreamBase, tuple[StreamProtocol, ...]],
+                Callable[[], Callable[[], None]],
+            ]
+        ],
+        ...,
+    ] = ()
 
-    def _watch_rewire(self, validate: Callable[[], Callable[[], None]]) -> None:
+    def _watch_rewire(
+        self,
+        validate: Callable[
+            [StreamBase, tuple[StreamProtocol, ...]], Callable[[], Callable[[], None]]
+        ],
+    ) -> None:
         """Register a job that uses this descriptor's live inputs."""
         validators = tuple(entry for entry in self._rewire_validators if entry())
         if not any(entry() == validate for entry in validators):
@@ -810,6 +823,11 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     ) -> None:
         """Validate every affected graph before publishing new upstreams."""
         previous = self.upstreams
+        prepare = [
+            validate(self, inputs)
+            for entry in self._rewire_validators
+            if (validate := entry()) is not None
+        ]
 
         def install(upstreams: tuple[StreamProtocol, ...]) -> None:
             assign(upstreams)
@@ -820,11 +838,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
 
         try:
             install(inputs)
-            publications = [
-                validate()
-                for entry in self._rewire_validators
-                if (validate := entry()) is not None
-            ]
+            publications = [validate_proposal() for validate_proposal in prepare]
         except BaseException:
             install(previous)
             raise

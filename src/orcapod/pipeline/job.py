@@ -138,6 +138,26 @@ def _backend(database: WriteDatabase) -> WriteDatabase:
     return database
 
 
+def _refuse_shadowed_steps(nodes: Iterable[cp.StreamProtocol]) -> None:
+    """Refuse distinct steps that the legacy execution projection would merge."""
+    steps: dict[str, list[cp.StreamProtocol]] = {}
+    for node in nodes:
+        if isinstance(node, SourceJobNode):
+            continue
+        digest = _legacy_key(node)
+        if digest is None:
+            continue
+        candidates = steps.setdefault(digest, [])
+        for previous in candidates:
+            if previous is not node and previous == node:
+                raise ValueError(
+                    f"Steps {previous.label!r} and {node.label!r} have the same "
+                    "identity in this job (ITL-1767). Put them in separate jobs or use "
+                    "only one of the two forms."
+                )
+        candidates.append(node)
+
+
 def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
     """Recognize stores whose durable rows we can distinguish from pending ones."""
     return isinstance(
@@ -338,6 +358,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._unresolved_database: dict[str, Any] | None = None
         self._execution_context = execution_context
         self._auto_compile = auto_compile
+        self._has_uncompiled_invocations = False
         # name → bound concrete source (user-facing API: job.sources).
         self._sources: dict[str, cp.StreamProtocol] = {}
         # Saved configs for untouched slots whose sources could not be rebuilt on load.
@@ -375,7 +396,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self, exc_type, exc_value, traceback
         )
         if exc_type is None and self._auto_compile and not self._loaded:
-            self.compile()
+            if not self._compiled or self._has_uncompiled_invocations:
+                self.compile()
+            else:
+                # An empty block still refreshes an already compiled graph.
+                self._compile_job()
+
+    def _remember_invocation(
+        self, key: str, invocation: PodInvocation, input_keys: tuple[str, ...]
+    ) -> None:
+        super()._remember_invocation(key, invocation, input_keys)
+        self._has_uncompiled_invocations = True
 
     def _validate_capture_state(self) -> None:
         """Require a live graph with its original bindings before recording."""
@@ -472,7 +503,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 continue
             seen.add(id(stream))
             if isinstance(stream, (FunctionNodeBase, OperatorNodeBase)):
-                stream._watch_rewire(self._prepare_rewired_roles)  # pyright: ignore[reportPrivateUsage]  # the descriptor validates its dependent jobs
+                self._publish_capture_effect(
+                    lambda stream=stream: stream._watch_rewire(self._prepare_rewire)  # pyright: ignore[reportPrivateUsage]  # the descriptor validates its dependent jobs
+                )
             elif (
                 isinstance(stream, DerivedSource)
                 and (origin := stream.stored_result_origin) is not None
@@ -481,6 +514,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     origin
                 )
             pending.extend(streams_beneath(stream))
+
+    def _prepare_rewire(
+        self, node: StreamBase, inputs: tuple[cp.StreamProtocol, ...]
+    ) -> Callable[[], Callable[[], None]]:
+        """Check new input ownership before the proposed edge is installed."""
+        for stream in inputs:
+            if any(stream is previous for previous in node.upstreams):
+                continue
+            _ = self._capture_input_key(stream, {})
+        return self._prepare_rewired_roles
 
     def _prepare_rewired_roles(self) -> Callable[[], None]:
         """Validate the job against a descriptor's proposed upstreams."""
@@ -491,6 +534,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
             with live_content_hashes():
                 graph = self._prospective_binding_nodes((), slots)
+                _refuse_shadowed_steps(
+                    node
+                    for key, node in graph.nodes.items()
+                    if key not in graph.unbound
+                )
         except SourceSpecMismatchError:
             # An invalid binding has no roles to publish. The existing read
             # and capture checks report the binding error if it is used.
@@ -616,8 +664,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def compile(self) -> None:
         """Compile recorded invocations into a frozen DAG of job nodes.
 
-        Delegates to ``AbstractPipelineBase.compile()`` which uses
-        ``source_node_class``, ``function_node_class``, and
+        The base class uses ``source_node_class``, ``function_node_class``, and
         ``operator_node_class`` to create job node instances.
 
         Concrete source bindings already in ``_sources`` are preserved.
@@ -629,14 +676,30 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         If ``_database`` is set, distributes databases to all function and
         operator job nodes.
+
+        Raises:
+            ValueError: If distinct steps would share a vertex in the job graph
+                and one would lose its current-run rows (ITL-1767).
         """
+        self._compile_job(
+            lambda nodes: _refuse_shadowed_steps(
+                node for node in nodes if _has_execution_binding(node)
+            )
+        )
+
+    @identity_transaction()
+    def _compile_job(
+        self, validate_nodes: Callable[[Iterable[JobNode]], None] | None = None
+    ) -> None:
+        """Rebuild the graph and wire the compiled job's bindings and databases."""
         previous_slots = [
             node
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         ]
-        super().compile()
+        self._compile_nodes(validate_nodes)
         self._pending_source_slots.clear()
+        self._has_uncompiled_invocations = False
 
         for slot in previous_slots:
             slot._set_binding_owner(None)  # pyright: ignore[reportPrivateUsage]  # the replaced slot no longer belongs to this job
@@ -778,7 +841,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             A new ``PipelineJob`` ready to run (or ``bind()`` further).
 
         Raises:
-            ValueError: If *pipeline* has not been compiled.
+            ValueError: If *pipeline* has not been compiled or the supplied
+                bindings would make distinct steps share a job graph vertex (ITL-1767).
         """
         from orcapod.core.nodes.source_node import SourceNodeBase
 
@@ -815,6 +879,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Bind concrete sources and distribute databases.
         if bound_sources:
             job.bind(sources=bound_sources)
+            _refuse_shadowed_steps(job._persistent_node_map.values())
         if database is not None:
             job._distribute_databases()
 
@@ -1905,9 +1970,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             (f"node {node.label!r}", node)
             for node in self._persistent_node_map.values()
         )
-        # Once source preflight passes, stored row counts may change during the run.
-        self._last_run_finished = False
-
         hash_dag: OrcaDAG[str] = OrcaDAG()
         for u, v in self._graph_edges:
             hash_dag.add_edge(u, v)
@@ -1956,11 +2018,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         "results with node.as_source()."
                     )
 
+        # Later bindings can make previously distinct graph vertices equal.
+        runnable_nodes = [
+            node
+            for key, node in self._persistent_node_map.items()
+            if key not in excluded_hashes
+        ]
+        _refuse_shadowed_steps(runnable_nodes)
+        # Once preflight passes, stored row counts may change during the run.
+        self._last_run_finished = False
+
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
         exec_dag: OrcaDAG[JobNode] = keyed_dag(default_node_key)
-        for node_hash, node in self._persistent_node_map.items():
-            if node_hash not in excluded_hashes:
-                exec_dag.add_node(node)
+        for node in runnable_nodes:
+            exec_dag.add_node(node)
         for u_hash, v_hash in self._graph_edges:
             if (
                 u_hash not in excluded_hashes

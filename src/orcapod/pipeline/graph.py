@@ -185,7 +185,9 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
 
         def publish() -> None:
             for descriptor in descriptors:
-                descriptor._hold_wire_inputs(self)  # pyright: ignore[reportPrivateUsage]  # blueprint owns the wire capture
+                self._publish_capture_effect(
+                    lambda descriptor=descriptor: descriptor._hold_wire_inputs(self)  # pyright: ignore[reportPrivateUsage]  # blueprint owns the wire capture
+                )
             self._captured_wire_keys.update(keys)
 
         return publish
