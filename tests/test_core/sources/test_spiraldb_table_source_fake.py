@@ -1,6 +1,6 @@
 """SpiralDBTableSource end to end against the disk-backed pyspiral fake (no live SpiralDB).
 
-Covers the public interface (ITL-926): keyed-table-shaped tables (every
+Covers the public interface (ITL-926): synthetic keyed tables (every
 column nullable, composite keys with string, timestamp and uint32 columns) -> Join of two
 Spiral sources -> function pod -> PipelineJob with a Delta store -> re-run -> save and load.
 See ``tests/test_databases/fake_spiral_sdk.py`` for the storage behaviour modelled.
@@ -43,7 +43,7 @@ def _all_nullable(table: pa.Table) -> pa.Table:
 
 @pytest.fixture()
 def spiral_root(tmp_path: Path):
-    """Provide a fake root with keyed-table-shaped, all-nullable ``session`` and ``experiment``."""
+    """Provide a fake root with two keyed tables whose columns are all nullable."""
     root = tmp_path / "spiral"
     with fake_spiral_sdk.install(root):
         project = fake_spiral_sdk.ExternalProject(_PROJECT)

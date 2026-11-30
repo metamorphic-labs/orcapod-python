@@ -559,7 +559,7 @@ from orcapod.databases import SpiralDBConnector
 
 with SpiralDBConnector("my-project-123456", dataset="my_dataset") as spiral:
     print(spiral.get_table_names())
-    print(spiral.get_pk_columns("session"))
+    print(spiral.get_pk_columns("sensor_reading"))
 ```
 
 The table's key columns become the tag columns, and every other column is a data column:
@@ -568,10 +568,9 @@ The table's key columns become the tag columns, and every other column is a data
 ```python
 from orcapod.sources import SpiralDBTableSource
 
-sessions = SpiralDBTableSource("my-project-123456", "session", dataset="my_dataset")
-events = SpiralDBTableSource("my-project-123456", "session_event", dataset="my_dataset")
-print(sessions.output_schema())
-sessions.as_df()  # also as_polars_df(), as_pandas_df(), as_lazy_frame(), as_table()
+readings = SpiralDBTableSource("my-project-123456", "sensor_reading", dataset="my_dataset")
+print(readings.output_schema())
+readings.as_df()  # also as_polars_df(), as_pandas_df(), as_lazy_frame(), as_table()
 ```
 
 Things to know about Spiral tables:
@@ -589,12 +588,12 @@ Things to know about Spiral tables:
 - **Source identity.** A Spiral source is identified by where its table is, never by its
   rows. The default `source_id` is `spiraldb_table_v1:<project id>.<dataset>.<table>@<Spiral
   table id>`, for example
-  `spiraldb_table_v1:my-project-123456.my_dataset.session@table_example12345`. The table id is
+  `spiraldb_table_v1:my-project-123456.my_dataset.sensor_reading@table_example12345`. The table id is
   SpiralDB's own, so tables with the same name in different projects stay apart, and a table
   that is dropped and created again under the same name is a different source: nothing
   recorded for the old table is reused. A renamed table also gets a new `source_id`.
 - **Record identity.** A row is identified by its primary key: its record ID is the
-  canonical JSON of its key columns (`{"session_id":"s1"}`). A row keeps its record ID when
+  canonical JSON of its key columns (`{"sensor_id":106,"site_id":2,"timestamp":0}`). A row keeps its record ID when
   other rows are added, and has
   the same one whichever read returned it.
 
@@ -680,11 +679,11 @@ sent downstream during a run are only the rows that run read.
 `source.where(column=value, ...)` returns a new source on the same table that reads only the
 rows in which every named column equals its value. Several conditions can be given in one
 call, as keywords or as a mapping, or across chained calls:
-`events.where(unit_id=106, session_index=2)` and
-`events.where(unit_id=106).where(session_index=2)` are the same restriction, reading the
+`readings.where(sensor_id=106, site_id=2)` and
+`readings.where(sensor_id=106).where(site_id=2)` are the same restriction, reading the
 same rows. The conditions are a `Condition` (`orcapod.types`): `where(...)` builds one with
 `Condition.of(...)`, which takes the same arguments, and a `Condition` built beforehand can be
-given instead (`events.where(Condition.of(unit_id=106, session_index=2))`). A source
+given instead (`readings.where(Condition.of(sensor_id=106, site_id=2))`). A source
 restricted by a condition, a `limit=`, or both is **restricted**. Every source states its
 restriction through two read-only properties: `condition` (the empty `Condition` when it
 reads every row) and `row_limit` (`None` without a limit).
@@ -703,9 +702,9 @@ when it has none.
 from orcapod import col
 
 hour = 3_600_000_000
-first_hour = events.where(col("timestamp") >= 0, col("timestamp") < hour)
-second_hour = events.where(col("timestamp") >= hour, col("timestamp") < 2 * hour)
-one_unit = first_hour.where(unit_id=106)  # a range and an equality
+first_hour = readings.where(col("timestamp") >= 0, col("timestamp") < hour)
+second_hour = readings.where(col("timestamp") >= hour, col("timestamp") < 2 * hour)
+one_sensor = first_hour.where(sensor_id=106)  # a range and an equality
 ```
 
 Ranges and equalities all must hold, on one column or several, given in one call or across
@@ -895,7 +894,7 @@ print(Condition.of(day=day, started=started, recorded=recorded))
   two 01:30 of a daylight-saving overlap (`fold`) are two. This equality decides whether two
   restrictions are one restriction (for the one-restriction rule above); it does not decide
   which rows a source returns.
-  `str(condition)` (or `condition.text()`) reads `unit_id=106, session_index=2`, and
+  `str(condition)` (or `condition.text()`) reads `sensor_id=106, site_id=2`, and
   `condition.equalities` maps each column to its value. A `Condition` has a Python hash,
   consistent with that equality, so it can be a dictionary key or a set member; it never
   enters an Orcapod source or pipeline hash.

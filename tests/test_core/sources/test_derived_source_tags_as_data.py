@@ -4,8 +4,7 @@ A derived source built with ``tags_as_data`` is a new root source over another s
 job node. Its tags are the origin's tags; its data columns are the origin's data columns plus
 a copy of each mapped tag column under the given name. It has source provenance of its own.
 
-The synthetic ``session`` and ``experiment`` tables model a case where
-``session_start_datetime`` is a key that a pod also needs as an input for time arithmetic.
+The synthetic tables share a time key that a pod also needs for time arithmetic.
 """
 
 from __future__ import annotations
@@ -54,7 +53,7 @@ def _micros(t: dt.datetime) -> int:
 
 
 def _experiment_table(*, nullable_keys: bool = False) -> pa.Table:
-    """Return the synthetic ``experiment`` table (two experiments per session)."""
+    """Return the fixture with two rows for each start time."""
     schema = pa.schema(
         [
             pa.field("subject_id", pa.large_string(), nullable=nullable_keys),
@@ -79,7 +78,7 @@ def _experiment_table(*, nullable_keys: bool = False) -> pa.Table:
 
 
 def _session_table() -> pa.Table:
-    """Return the synthetic ``session`` table (subject ``m1`` has two sessions)."""
+    """Return the fixture with distinct start times for the same entity."""
     schema = pa.schema(
         [
             pa.field("subject_id", pa.large_string(), nullable=False),

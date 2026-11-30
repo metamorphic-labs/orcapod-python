@@ -1,7 +1,7 @@
 """A time-series pipeline on data-tags, end to end (ITL-1023).
 
 Specification "Orcapod v0.4 — Referential Tags" (ITL-1004), section 15.7: two time series
-(spikes, gaze) share five key columns and each has a key column ``timestamp``.
+share five key columns and each has a key column ``timestamp``.
 A third table is keyed on a subset of the keys. Each ``timestamp`` is
 renamed in both roles with ``map_tags`` (developer, November 12, 2026) so the join does not
 equate them, both time series are grouped by the shared keys, the three are joined, and a
