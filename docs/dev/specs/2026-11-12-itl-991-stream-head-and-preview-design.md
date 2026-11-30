@@ -98,7 +98,7 @@ Header line (rendered by `StreamHead`, one wording table so #333 and every class
 |---|---|
 | ROWS, total known, total > n | `ArrowTableSource[readings] — first 10 of 1,234 rows` |
 | ROWS, total ≤ n | `ArrowTableSource[readings] — all 7 rows` |
-| ROWS, estimate | `SpiralDBTableSource[sensor_reading] — first 10 rows of about 25,000` |
+| ROWS, estimate | `SpiralDBTableSource[spike_event] — first 10 rows of about 63,349` |
 | ROWS, total unknown | `… — first 10 rows` |
 | ROWS from a node's store | `FunctionJobNode[score] — first 10 of 1,234 stored rows` |
 | ROWS from a stream's cache | `FunctionPodStream[score] — first 10 of 500 computed rows` |
@@ -323,7 +323,7 @@ no slack).
 
 #333 adds `StreamBase._preview(columns, all_info) -> (pl.DataFrame, note)` (default:
 today's behaviour) and a Spiral override that reads ≤ 10 rows with Spiral's `limit` and
-renders `SpiralDBTableSource[sensor_reading] — first 10 rows of about 25,000`.
+renders `SpiralDBTableSource[spike_event] — first 10 rows of about 63,349`.
 
 - `StreamBase._preview` is removed; `head` is the override point.
 - The Spiral override becomes:

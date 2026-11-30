@@ -6,7 +6,7 @@
 **Issue:** ITL-186
 
 `SpiralDBTableSource` inherited `DBTableSource`'s constructor, which read every row and built
-provenance for the whole table: about 4.6 GB for a table with roughly 8 million rows. Design and
+provenance for the whole table: about 4.6 GB for the 8,087,906-row `spike_event`. Design and
 measurements: `docs/dev/specs/2026-11-12-itl-186-streaming-spiral-source-design.md`.
 
 **Fix:** the source is built from metadata only (schema, key columns, SpiralDB's table id) and

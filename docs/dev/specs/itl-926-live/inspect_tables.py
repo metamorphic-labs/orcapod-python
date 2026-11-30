@@ -1,10 +1,11 @@
 """READ-ONLY inspection of a SpiralDB project's tables for ITL-926.
 
 Calls only read methods (``list_tables``, ``Table.schema``, ``Table.key_schema``,
-``Table.get_metadata`` and a ``limit``-ed scan), so it can inspect a project without writing. Run after ``spiral login``, from the repository root:
+``Table.get_metadata`` and a ``limit``-ed scan), so it is safe on the workshop's EDI sample
+projects. Run after ``spiral login``, from the repository root:
 
-    uv run python docs/dev/specs/itl-926-live/inspect_tables.py my-project-123456 \
-        [--tables session,session_event] [--limit 3] > inspect.txt
+    uv run python superpowers/specs/itl-926-live/inspect_tables.py edi-sample-v1-855632 \
+        [--tables session,experiment] [--limit 3] > inspect.txt
 
 For every table it prints the key schema, the Arrow schema ``Table.schema().to_arrow()``
 reports (``!`` marks a non-null field), the Arrow type and nullability a ``limit``-ed scan

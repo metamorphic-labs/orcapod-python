@@ -9,7 +9,7 @@ Unsupported leaf type: fixed_size_list<item: uint8>[3]`` from ``arrow_hasher.has
 Since PR #305 the source names the column: ``cannot hash column 'rgb' of type
 fixed_size_list<item: uint8>[3]: ...``. EDI sample tables
 with such columns: experiment_display_params, experiment_freeviewing_params,
-a synthetic sensor timeseries (``fixed_size_list(f32)[384]``).
+experiment_screen_capture_event, lfp_timeseries (``fixed_size_list(f32)[384]``).
 """
 
 import pyarrow as pa

@@ -66,7 +66,7 @@ into a struct of null fields ("SpiralDB doesn't allow struct-level nullability")
 * A path is a list of segments: the top-level column name, then a struct field name, or `"[]"`
   for the item of a `list` / `large_list` / `fixed_size_list`. Segments are read against the
   type, so a struct field literally named `"[]"` is not ambiguous. Map interiors are not
-  recorded (the inspected tables had no maps; SpiralDB maps unverified): writing a table whose map item
+  recorded (no EDI table has maps; SpiralDB maps unverified): writing a table whose map item
   field is declared non-null raises rather than silently widening it.
 * It asserts exactly: each listed field is non-nullable (Arrow meaning: no null in its array).
   Every field not listed keeps whatever nullability SpiralDB reports (list items stay
@@ -225,7 +225,7 @@ if read_nullability_record(table.get_metadata()) != read_nullability_record(kv):
 
 - [ ] Full suite (one Python version), ruff, basedpyright, golden hashes unchanged.
 - [ ] Live check script under `superpowers/specs/itl-936-live/` + exact commands for the
-  coordinator to run against a test project.
+  coordinator on `edi-tutorial-v1-841226`.
 - [ ] Merge origin/main, push, PR (stacked on #305), attach, worker_done.
 
 ## Notes
@@ -245,7 +245,7 @@ non-null flag SpiralDB does not keep:
 
 ### Pinned hashes for an UNRECORDED table (computed at 49956a6a, before any library change)
 
-One-row synthetic fixture (`subject_id`, `sex`; written non-null, stored nullable),
+One-row `edi-sample-a/default/subject` (`subject_id`, `sex`; written non-null, stored nullable),
 `source_id="subject"`:
 
 * `output_schema`: `({'subject_id': str | None}, {'sex': str | None})`

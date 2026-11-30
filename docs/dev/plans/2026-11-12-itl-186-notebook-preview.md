@@ -39,9 +39,9 @@ manifest row count only when the head is not the whole read. A private class swi
 | Case | Header after `SpiralDBTableSource[<label>] — ` |
 |---|---|
 | fewer than 10 rows came back, or own `limit` <= 10 | `all 4 rows` |
-| head of a larger read, no `where` | `first 10 rows of about 25,000` (min of `limit` and the estimate) |
-| head of a larger read, with `where` | `first 10 matching rows (where sensor_id=106); the table has about 25,000 rows` |
-| switch off | `rows not read; the table has about 25,000 rows` (zero-row frame) |
+| head of a larger read, no `where` | `first 10 rows of about 63,349` (min of `limit` and the estimate) |
+| head of a larger read, with `where` | `first 10 matching rows (where unit_id=106); the table has about 63,349 rows` |
+| switch off | `rows not read; the table has about 63,349 rows` (zero-row frame) |
 
 ## Tasks
 

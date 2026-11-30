@@ -4,7 +4,7 @@ Run from the repository root:
 
     uv run python superpowers/specs/itl-926-live/repros/source_id_collision_across_projects.py
 
-Uses the pyspiral fake. Two projects each have a ``item`` table with the same schema but
+Uses the pyspiral fake. Two projects each have a ``subject`` table with the same schema but
 different rows; the same job (same name, same store) runs on project A, then on project B,
 with the default ``source_id``. Prints each source's ``source_id`` and ``content_hash``, the
 function calls each run makes, and what ``get_all_records()`` returns after the B run.
@@ -36,30 +36,30 @@ def to_kg(weight_g: float) -> float:
 
 schema = pa.schema(
     [
-        pa.field("item_id", pa.string(), False),
+        pa.field("subject_id", pa.string(), False),
         pa.field("weight_g", pa.float64(), False),
     ]
 )
 with fake_pyspiral.install(work / "spiral"):
     for project, weights in (
-        ("test-project-a", [1000.0, 2000.0]),
-        ("test-project-b", [3000.0, 4000.0]),
+        ("edi-sample-a", [1000.0, 2000.0]),
+        ("edi-sample-b", [3000.0, 4000.0]),
     ):
         table = (
             fake_pyspiral.FakeSpiral()
             .project(project)
             .create_table(
-                "my_dataset.item",
-                key_schema=pa.schema([pa.field("item_id", pa.string(), False)]),
+                "default.subject",
+                key_schema=pa.schema([pa.field("subject_id", pa.string(), False)]),
             )
         )
         table.write(
-            pa.table({"item_id": ["a", "b"], "weight_g": weights}, schema=schema)
+            pa.table({"subject_id": ["m1", "m2"], "weight_g": weights}, schema=schema)
         )
 
-    for project in ("test-project-a", "test-project-b"):
+    for project in ("edi-sample-a", "edi-sample-b"):
         calls.clear()
-        source = SpiralDBTableSource(project, "item", dataset="my_dataset")
+        source = SpiralDBTableSource(project, "subject")
         job = PipelineJob(name="workshop", database=DeltaTableDatabase(work / "store"))
         with job:
             to_kg.pod(source, label="kg")
@@ -72,10 +72,7 @@ with fake_pyspiral.install(work / "spiral"):
 
     later = PipelineJob(name="workshop", database=DeltaTableDatabase(work / "store"))
     with later:
-        to_kg.pod(
-            SpiralDBTableSource("test-project-b", "item", dataset="my_dataset"),
-            label="kg",
-        )
+        to_kg.pod(SpiralDBTableSource("edi-sample-b", "subject"), label="kg")
     records = later.nodes["kg"].get_all_records()
     print(
         "project B job, get_all_records():",
