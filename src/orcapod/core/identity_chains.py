@@ -167,6 +167,9 @@ class IdentityWalk:
         self.hasher = hasher
         self.include_sources = include_sources
         self._consumer: IdentityChainsMixin | None = None
+        self._delegated_chains: dict[
+            int, tuple[IdentityChainsMixin, IdentityChains]
+        ] = {}
 
     def depend_on(self, element: IdentityChainsMixin) -> None:
         """Record a dependency for the node whose chains are being evaluated."""
@@ -196,9 +199,11 @@ class IdentityWalk:
         if self._consumer is not None:
             self.depend_on(element)
             cached = element._cached_identity_chains(self)
-            if cached is None:
-                raise _UncachedIdentityChains(element)
-            return cached
+            if cached is not None:
+                return cached
+            if (delegated := self._delegated_chains.get(id(element))) is not None:
+                return delegated[1]
+            raise _UncachedIdentityChains(element)
 
         from orcapod.core.streams.base import StreamBase
 
@@ -224,11 +229,16 @@ class IdentityWalk:
                     active.add(id(upstream))
                     pending.append(upstream)
                 else:
+                    # A materialized view can delegate to its origin without
+                    # writing its own persistent memo. Retain it for this walk.
+                    if current._cached_identity_chains(self) is None:
+                        self._delegated_chains[id(current)] = (current, chains)
                     active.remove(id(pending.pop()))
                     if not pending:
                         return chains
         finally:
             self._consumer = None
+            self._delegated_chains.clear()
 
 
 @dataclass(slots=True)

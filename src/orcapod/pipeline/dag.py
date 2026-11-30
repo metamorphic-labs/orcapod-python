@@ -115,7 +115,7 @@ def operand_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
     """Resolve a declared operand, including aliases in a projected execution DAG."""
     if isinstance(graph, OrcaDAG) and graph._key is not None:
         return graph._key(node)
-    return node_key_in(graph, node)
+    return default_node_key(node)
 
 
 def default_node_key(node: Hashable) -> Hashable:
