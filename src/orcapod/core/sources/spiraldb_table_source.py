@@ -8,9 +8,10 @@ primary-key (key-schema) columns are the tag columns by default.
 Requires the ``spiraldb`` optional extra: ``pip install orcapod[spiraldb]``.
 Authentication is spiral-sdk's: ``SPIRAL_*`` environment variables, or the credentials
 ``spiral login`` saved.
-The SDK client is reused for reads and freshness checks, including on restricted copies.
-Use a new source after changing the SDK endpoint, credentials or options. Use the source
-as a context manager or call ``close()`` after its reads and jobs have finished.
+The SDK client is used by every source of one service address and sign-in in a process
+(ITL-1457), and by its restricted copies. Use a new source after changing the SDK
+endpoint, credentials or options: it signs in again. Use the source as a context manager
+or call ``close()`` after its reads and jobs have finished; no other source is affected.
 
 Example::
 
@@ -986,7 +987,7 @@ class SpiralDBTableSource(RootSource):
             ) from exc
 
     def _batch_streams(
-        self, *, with_source_info: bool = True
+        self, *, with_source_info: bool = True, count_first: bool = True
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once and yield its rows as streams of at most ``batch_rows`` rows.
 
@@ -994,6 +995,7 @@ class SpiralDBTableSource(RootSource):
 
         Args:
             with_source_info: As for ``_read_batches``.
+            count_first: As for ``_read_batches``.
 
         Raises:
             SourceTooLargeError: If the read would return, or returns, more than
@@ -1009,6 +1011,7 @@ class SpiralDBTableSource(RootSource):
             limit=self._limit,
             max_rows=self._max_rows,
             with_source_info=with_source_info,
+            count_first=count_first,
         )
 
     def _read_batches(
@@ -1019,6 +1022,7 @@ class SpiralDBTableSource(RootSource):
         limit: int | None,
         max_rows: int | None,
         with_source_info: bool = True,
+        count_first: bool = True,
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once, reading at most ``limit`` rows, in streams of ``batch_rows``.
 
@@ -1032,6 +1036,11 @@ class SpiralDBTableSource(RootSource):
             with_source_info: Whether each stream holds its rows' source-info tokens.
                 ``False`` only where the caller returns no source-info column and
                 hashes no row (``_whole_table``): the streams then hold null tokens.
+            count_first: Whether an unrestricted read that ``limit`` does not keep under
+                ``max_rows`` counts the table's rows before it hands any row on. A
+                caller that hands no row on before the read ends (``as_table``) passes
+                ``False``: the scan then stops one row past ``max_rows`` and raises the
+                same error, with no separate count (ITL-1457).
 
         Raises:
             SourceTooLargeError: If the read would return, or returns, more than
@@ -1039,26 +1048,30 @@ class SpiralDBTableSource(RootSource):
             ValueError: If a batch's columns differ from the source's schema, or a
                 key column holds a null.
         """
-        if (
-            max_rows is not None
-            and self._condition.is_empty
-            and (limit is None or limit > max_rows)
-        ):
-            # Nothing but limit bounds the read, and the limit does not keep it
-            # under the cap: the table's row count decides, before any row is
-            # handed on (so no row reaches a function of a job that would fail).
-            # Counting stops one past the cap.
-            if table.count_rows(asof=asof, at_most=max_rows + 1) > max_rows:
-                bound = "" if limit is None else f" (limit={limit:,})"
-                raise self._too_large(
-                    f"the table has more than {max_rows:,} rows{bound}"
-                )
+        # Nothing but limit bounds the read, and the limit does not keep it under the
+        # cap: the table's row count decides.
+        cap = (
+            max_rows
+            if self._condition.is_empty and (limit is None or limit > (max_rows or 0))
+            else None
+        )
+        bound = "" if limit is None else f" (limit={limit:,})"
+        too_many = f"the table has more than {cap or 0:,} rows{bound}"
+        scan_limit = limit
+        if cap is not None and count_first:
+            # Before any row is handed on (so no row reaches a function of a job that
+            # would fail). Counting stops one past the cap.
+            if table.count_rows(asof=asof, at_most=cap + 1) > cap:
+                raise self._too_large(too_many)
+        elif cap is not None:
+            # The rows are held until the read ends: read one past the cap and count.
+            scan_limit = cap + 1
         seen = 0
         # Keys must be unique across the whole read, not only within a slice.
         identifiers: set[str] = set()
         for batch in table.scan_batches(
             where=None if self._condition.is_empty else self._condition,
-            limit=limit,
+            limit=scan_limit,
             asof=asof,
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
@@ -1078,7 +1091,11 @@ class SpiralDBTableSource(RootSource):
                     )
                 seen += rows.num_rows
                 if max_rows is not None and seen > max_rows:
-                    raise self._too_large("the read returned more rows")
+                    raise self._too_large(
+                        too_many
+                        if cap is not None and not count_first
+                        else "the read returned more rows"
+                    )
                 # Tokens first: they refuse a null key before it is copied into
                 # a non-nullable column.
                 tokens = self._key_tokens(rows)
@@ -1139,7 +1156,10 @@ class SpiralDBTableSource(RootSource):
         """Scan the table and return its rows as one PyArrow table (all held in memory)."""
         config = ColumnConfig.handle_config(columns, all_info=all_info)
         return self._whole_table(
-            self._batch_streams(with_source_info=_reads_source_info(config)),
+            # The rows are held until the read ends: no separate count (ITL-1457).
+            self._batch_streams(
+                with_source_info=_reads_source_info(config), count_first=False
+            ),
             columns=columns,
             all_info=all_info,
         )

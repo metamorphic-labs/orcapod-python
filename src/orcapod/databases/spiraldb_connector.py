@@ -16,6 +16,7 @@ Example::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -27,8 +28,9 @@ import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
-from threading import local
+from threading import Lock, local
 from typing import TYPE_CHECKING, Any, cast
+from weakref import WeakValueDictionary
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -41,11 +43,12 @@ from orcapod.databases.spiraldb_nullability import (
 )
 from orcapod.databases.spiraldb_schema_table import (
     SCHEMA_TABLE,
+    KeptRows,
     SchemaTable,
     compared_columns,
     describe_difference,
 )
-from orcapod.databases.spiraldb_sign_in import require_sign_in
+from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBWriteNotSupportedError,
@@ -144,12 +147,14 @@ class SpiralDBTableNotFoundError(ValueError):
 
 
 @contextmanager
-def _service_call(doing: str) -> Iterator[None]:
+def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
     """Note on a failing SDK call what Orcapod was doing: SpiralDB's errors often hold a
     status only.
 
     Args:
         doing: What the call does, and to what.
+        health: That of the client the call is made through: a failing call keeps the
+            client from new connectors (``_client_for``).
     """
     try:
         yield
@@ -157,11 +162,17 @@ def _service_call(doing: str) -> Iterator[None]:
         # The SDK's own error class is not named here: it may not be installed.
         if not isinstance(exc, (TableSchemaError, NullInNonNullableColumnError)):
             exc.add_note(f"SpiralDB: could not {doing}")
+            if health is not None:
+                health.failed = True
         raise
 
 
 def _open_keyed_table(
-    client: Any, project_id: str, dataset: str, name: str
+    client: Any,
+    project_id: str,
+    dataset: str,
+    name: str,
+    health: _Health | None = None,
 ) -> Any | None:
     """Return the latest snapshot of a keyed table, or ``None`` if there is none.
 
@@ -169,7 +180,7 @@ def _open_keyed_table(
     name means "no such table"; a missing project, a refused sign-in or a transport
     failure has another and is raised.
     """
-    with _service_call(f"open table {project_id}/{dataset}/{name}"):
+    with _service_call(f"open table {project_id}/{dataset}/{name}", health):
         try:
             return client.keyed_table(project_id, dataset, name)
         except sp.SpiralError as exc:
@@ -266,10 +277,11 @@ def _api_url(overrides: Mapping[str, str] | None) -> str | None:
     return api_url
 
 
-def _new_client(overrides: Mapping[str, str] | None) -> Any:
-    """Return a spiral-sdk client.
+def _client_class(overrides: Mapping[str, str] | None) -> tuple[str | None, Any]:
+    """Return the service address and spiral-sdk's client class, a sign-in being present.
 
     Raises:
+        ValueError: As ``_api_url``.
         SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
         ImportError: If spiral-sdk is not installed, or another package provides the
             ``spiral`` module (``pyspiral``, which must not be installed beside it).
@@ -284,7 +296,111 @@ def _new_client(overrides: Mapping[str, str] | None) -> Any:
             'install "orcapod[spiraldb]"'
         ) from exc
     require_sign_in()
-    return client_class(api_url=api_url)
+    return api_url, client_class
+
+
+class _Health:
+    """Whether a call of one SDK client failed (``_SharedClient``)."""
+
+    failed = False
+
+
+class _SharedClient:
+    """One spiral-sdk client, used by every connector of one service address and sign-in
+    in a process (ITL-1457).
+
+    Connectors hold it; the registry of clients does not, so it is released when the last
+    connector that uses it is closed.
+
+    Attributes:
+        sdk: spiral-sdk's client.
+        health: Whether a call through it failed: it is then given to no new connector,
+            which signs in again.
+        counts: The row counts taken through it, by table id and version
+            (``SpiralDBTable.count_rows``): a version never changes.
+    """
+
+    def __init__(self, sdk: Any) -> None:
+        self.sdk = sdk
+        self.health = _Health()
+        self.counts: dict[tuple[str, str], tuple[int, bool]] = {}
+
+
+# The clients of this process, and the rows of the schema tables it read. A forked child
+# starts with neither (``_forget_in_child``): a client of the parent hangs there, and a
+# lock a thread of the parent held stays locked.
+_clients: WeakValueDictionary[Any, _SharedClient] = WeakValueDictionary()
+_kept_rows: dict[tuple[str | None, str, str], KeptRows] = {}
+_registry_lock = Lock()  # held for the registries' own operations only
+
+
+def _forget_in_child() -> None:
+    """In a forked child: leave the parent's clients, kept rows and lock."""
+    global _clients, _kept_rows, _registry_lock
+    _clients = WeakValueDictionary()
+    _kept_rows = {}
+    _registry_lock = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_in_child)
+
+
+def _sign_in_key() -> Any | None:
+    """Return what decides whom a new client signs in as, without keeping a credential.
+
+    It is a digest of the whole environment (spiral-sdk documents ``SPIRAL_*`` and takes
+    more: proxies, a home folder) and the state of the saved login's file, whose content
+    is not read. ``None`` when it cannot be told: the client is then not shared.
+    """
+    try:
+        environ = dict(os.environ)
+        path = saved_login_path(environ)
+        digest = hashlib.sha256(repr(sorted(environ.items())).encode()).hexdigest()
+    except (KeyError, RuntimeError, UnicodeError):
+        return None  # changed while it was read, or no home folder
+    try:
+        found = path.stat()
+        state = (found.st_dev, found.st_ino, found.st_size)
+        state = (*state, found.st_mtime_ns, found.st_ctime_ns)
+    except OSError:
+        state = None
+    return digest, str(path), state
+
+
+def _client_for(overrides: Mapping[str, str] | None) -> _SharedClient:
+    """Return this process's client of one service address and sign-in, made on first
+    use (ITL-1457).
+
+    Connectors built at the same time may each make one; they all use the first that was
+    registered. No lock is held while a client is made.
+
+    Raises:
+        ValueError: As ``_api_url``; ``ImportError`` and ``SpiralDBSignInError`` as
+            ``_client_class``.
+    """
+    api_url, client_class = _client_class(overrides)
+    sign_in = _sign_in_key()
+    key = (os.getpid(), client_class, api_url, sign_in)
+    with _registry_lock:
+        shared = None if sign_in is None else _clients.get(key)
+    if shared is not None and not shared.health.failed:
+        return shared
+    made = _SharedClient(client_class(api_url=api_url))
+    if sign_in is None or sign_in != _sign_in_key():
+        return made  # the sign-in changed meanwhile: whose it is is not known
+    with _registry_lock:
+        other = _clients.get(key)
+        if other is not None and not other.health.failed:
+            return other
+        _clients[key] = made
+        return made
+
+
+def _kept_rows_for(api_url: str | None, project_id: str, dataset: str) -> KeptRows:
+    """Return where this process keeps the rows of a dataset's schema table (ITL-1457)."""
+    with _registry_lock:
+        return _kept_rows.setdefault((api_url, project_id, dataset), KeptRows())
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -780,16 +896,23 @@ class SpiralDBConnector:
         self._dataset = dataset
         self._overrides = overrides
         self._closed = False
-        self._client = _new_client(overrides)
+        # One client per service address and sign-in in the process (ITL-1457).
+        shared = _client_for(overrides)
+        self._shared = shared
+        self._client = client = shared.sdk
+        # Kept after close(): a read may end after it.
+        self._health = health = shared.health
         self._pid = os.getpid()
-        # Shared by every connector on this client (``share_client``).
-        self._counts: dict[tuple[str, str], tuple[int, bool]] = {}
-        client = self._client
+        # Shared by every connector on this client.
+        self._counts = shared.counts
         self._schemas = SchemaTable(
             project_id,
             dataset,
-            lambda: _open_keyed_table(client, project_id, dataset, SCHEMA_TABLE),
-            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}"),
+            lambda: _open_keyed_table(
+                client, project_id, dataset, SCHEMA_TABLE, health
+            ),
+            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+            _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
 
     def _require_open(self) -> None:
@@ -809,7 +932,7 @@ class SpiralDBConnector:
 
     def _service_call(self, doing: str, table_name: str) -> Any:
         """Return a context that notes on a failing SDK call what it was doing."""
-        return _service_call(f"{doing} {self._qualified(table_name)}")
+        return _service_call(f"{doing} {self._qualified(table_name)}", self._health)
 
     def _require_user_table(self, table_name: str) -> None:
         """Refuse the reserved name of the dataset's schema table."""
@@ -871,7 +994,7 @@ class SpiralDBConnector:
         ):
             raise SpiralDBTableNotFoundError(missing)
         table = _open_keyed_table(
-            self._client, self._project_id, self._dataset, table_name
+            self._client, self._project_id, self._dataset, table_name, self._health
         )
         if table is None:
             raise SpiralDBTableNotFoundError(missing)
@@ -1214,8 +1337,10 @@ class SpiralDBConnector:
         """Close this connector and release its SDK client. Idempotent."""
         if not self._closed:
             self._closed = True
-            # spiral-sdk's client has no close method. Drop the owning references.
+            # spiral-sdk's client has no close method. Drop the owning references: the
+            # client goes with the last connector that uses it.
             del self._client
+            del self._shared
             del self._schemas
 
     def __enter__(self) -> SpiralDBConnector:

@@ -325,13 +325,14 @@ class TestRowCap:
     """``max_rows`` refuses a read that could exceed it."""
 
     def test_a_read_over_the_cap_is_refused_before_scanning(self, project):
-        """A read over ``max_rows`` fails before any scan, saying how to narrow it."""
+        """A read that hands rows on over ``max_rows`` fails before any scan, saying
+        how to narrow it."""
         source = SpiralDBTableSource(
             _PROJECT, "event", max_rows=3, tag_only_columns=True
         )
 
         with pytest.raises(SourceTooLargeError) as raised:
-            source.as_table()
+            next(source.iter_data())
 
         assert fake_spiral_sdk.scan_log == []
         message = str(raised.value)
@@ -339,8 +340,24 @@ class TestRowCap:
         # Counting stopped one past the cap.
         assert [c.limit for c in fake_spiral_sdk.count_log] == [4]
         assert "limit=" in message and "where=" in message
-        with pytest.raises(SourceTooLargeError):
-            list(source.iter_data())
+
+    def test_a_whole_table_over_the_cap_is_refused_without_a_count(self, project):
+        """``as_table`` hands no row on before it ends: it reads one row past the cap
+        and refuses with the error a counted read gives, with no separate count
+        (ITL-1457)."""
+        source = SpiralDBTableSource(
+            _PROJECT, "event", max_rows=3, tag_only_columns=True
+        )
+
+        with pytest.raises(SourceTooLargeError) as raised:
+            source.as_table()
+
+        assert fake_spiral_sdk.count_log == []
+        assert [s.limit for s in fake_spiral_sdk.scan_log] == [4]
+        with pytest.raises(SourceTooLargeError) as counted:
+            next(source.iter_data())
+        assert [c.limit for c in fake_spiral_sdk.count_log] == [4]
+        assert str(raised.value) == str(counted.value)
 
     def test_a_limit_within_the_cap_is_read(self, project):
         """A ``limit`` within ``max_rows`` lets a larger table be read."""
