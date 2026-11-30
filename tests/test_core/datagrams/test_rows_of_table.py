@@ -20,7 +20,8 @@ import pytest
 
 from orcapod import contexts
 from orcapod.core.datagrams import Data, Tag
-from orcapod.core.datagrams.datagram import Datagram
+from orcapod.core.datagrams import datagram as datagram_module
+from orcapod.core.datagrams.datagram import ROW_VALUES_WINDOW, Datagram
 from orcapod.core.streams import ArrowTableStream
 from orcapod.sources import ArrowTableSource, DictSource
 from orcapod.system_constants import constants
@@ -32,6 +33,7 @@ SRC = constants.SOURCE_PREFIX
 META = constants.META_PREFIX
 CONTEXT = constants.CONTEXT_KEY
 EVERYTHING = ColumnConfig.all()
+LAZY_ROW_VALUES = ("_row_values", "_row_index")
 
 # --- Comparing two datagrams ------------------------------------------------------------
 
@@ -48,8 +50,11 @@ def _same_table(left: pa.Table | None, right: pa.Table | None) -> bool:
 def _assert_same_datagram(built: Datagram, expected: Datagram) -> None:
     """Assert ``built`` holds and reports exactly what ``expected`` does."""
     assert type(built) is type(expected)
-    # What it holds: the same attributes, each with the same value.
-    held, wanted = vars(built), vars(expected)
+    # What it holds: the same attributes, each with the same value. A row read by
+    # ``rows_of`` also refers to the Python values of its table's rows, converted a
+    # window at a time (ITL-1793): no state, only where its own values come from.
+    held = {k: v for k, v in vars(built).items() if k not in LAZY_ROW_VALUES}
+    wanted = vars(expected)
     assert sorted(held) == sorted(wanted)
     for name, value in wanted.items():
         if isinstance(value, pa.Table) or isinstance(held[name], pa.Table):
@@ -596,3 +601,184 @@ def test_iterating_rows_twice_gives_the_same_objects(tmp_path: Path) -> None:
     second = list(stream.iter_data())
 
     assert all(a[0] is b[0] and a[1] is b[1] for a, b in zip(first, second))
+
+
+# --- Python values converted a window of rows at a time (ITL-1793) ----------------------
+
+
+def _wide_rows(n: int) -> pa.Table:
+    """``n`` rows of tags, system tags, meta, data and source info, small types."""
+    return pa.table(
+        {
+            "subject": pa.array([f"m{i % 3}" for i in range(n)], pa.string()),
+            "trial": pa.array([i if i % 7 else None for i in range(n)], pa.int16()),
+            f"{SYS}source:abc": pa.array(["events"] * n, pa.string()),
+            f"{SYS}record_id:abc": pa.array([f"row_{i}" for i in range(n)]),
+            f"{META}note": pa.array([f"n{i}" if i % 5 else None for i in range(n)]),
+            "amplitude": pa.array([0.5 * i for i in range(n)], pa.float32()),
+            "spikes": pa.array(
+                [[i % 100, i % 100 + 1] if i % 4 else [] for i in range(n)],
+                pa.list_(pa.int8()),
+            ),
+            f"{SRC}amplitude": pa.array([f"src::row_{i}::amplitude" for i in range(n)]),
+            f"{SRC}spikes": pa.array([None] * n, pa.large_string()),
+        }
+    )
+
+
+TAG_COLUMNS = ["subject", "trial", f"{SYS}source:abc", f"{SYS}record_id:abc"]
+DATA_COLUMNS = [f"{META}note", "amplitude", "spikes", f"{SRC}amplitude", f"{SRC}spikes"]
+
+
+@pytest.mark.parametrize("given_context", [False, True])
+@pytest.mark.parametrize("layout", ["one_chunk", "one_chunk_per_row"])
+def test_rows_over_several_windows_are_the_constructors(
+    given_context: bool, layout: str
+) -> None:
+    """Rows of a table of several conversion windows hold the constructor's values.
+
+    The rows of each window, the last one partial, take their values from one
+    conversion of the window, in any chunking of the table.
+    """
+    n = 2 * ROW_VALUES_WINDOW + 3
+    table = _wide_rows(n)
+    if layout == "one_chunk_per_row":
+        table = pa.concat_tables(
+            [
+                table.slice(0, 5),
+                table.slice(5, ROW_VALUES_WINDOW),
+                table.slice(5 + ROW_VALUES_WINDOW),
+            ]
+        )
+    context = contexts.get_default_context_key() if given_context else None
+    tags = list(Tag.rows_of(table.select(TAG_COLUMNS), context))
+    datas = list(Data.rows_of(table.select(DATA_COLUMNS), context))
+    assert len(tags) == len(datas) == n
+    # Every row of the first and last window and around each window boundary.
+    picked = sorted(
+        {0, 1, n - 1, n - 2}
+        | {
+            b + d
+            for b in (ROW_VALUES_WINDOW, 2 * ROW_VALUES_WINDOW)
+            for d in (-1, 0, 1)
+        }
+    )
+    for i in picked:
+        row = table.slice(i, 1)
+        _assert_same_datagram(
+            tags[i], Tag(row.select(TAG_COLUMNS), data_context=context)
+        )
+        _assert_same_datagram(
+            datas[i], Data(row.select(DATA_COLUMNS), data_context=context)
+        )
+
+
+def test_values_are_the_constructors_in_any_order_of_asking() -> None:
+    """Asking rows for their values out of order still gives each row its own."""
+    n = ROW_VALUES_WINDOW + 10
+    table = _wide_rows(n).select(DATA_COLUMNS)
+    datas = list(Data.rows_of(table))
+    for i in [n - 1, 0, ROW_VALUES_WINDOW, 3, ROW_VALUES_WINDOW - 1, n - 2]:
+        expected = Data(table.slice(i, 1))
+        assert datas[i].as_dict(columns=EVERYTHING) == expected.as_dict(
+            columns=EVERYTHING
+        )
+
+
+def test_conversions_are_per_window_not_per_row() -> None:
+    """Iterating rows and reading each row's values converts once per window."""
+
+    def conversions(n: int) -> int:
+        stream = _many_rows(n, one_chunk_per_row=False)
+        _ = stream.as_table()
+        converter = stream.data_context.type_converter
+        with mock.patch.object(
+            type(converter),
+            "arrow_table_to_python_dicts",
+            autospec=True,
+            side_effect=type(converter).arrow_table_to_python_dicts,
+        ) as counted:
+            for tag, data in stream.iter_data():
+                _ = tag.as_dict(), data.as_dict(), tag.system_tags()
+        return counted.call_count
+
+    assert conversions(50) == conversions(5)
+
+
+def _refusing_row(marker: str) -> Callable[..., list[dict[str, Any]]]:
+    """A conversion that raises on any table holding ``marker``, else converts."""
+    convert = type(
+        contexts.resolve_context(None).type_converter
+    ).arrow_table_to_python_dicts
+
+    def refusing(self: Any, table: pa.Table) -> list[dict[str, Any]]:
+        if marker in str(table.to_pylist()):
+            raise ValueError(f"cannot convert {marker}")
+        return convert(self, table)
+
+    return refusing
+
+
+def test_a_failing_window_leaves_the_error_to_its_row() -> None:
+    """A value a conversion refuses raises at its own row only, as before.
+
+    The window holding it is converted row by row: the other rows of that window
+    and of every other window give their values, and the refused row raises the
+    conversion's own error when its values are asked for.
+    """
+    n = ROW_VALUES_WINDOW + 10
+    table = _wide_rows(n).select(DATA_COLUMNS)
+    bad = 7
+    table = table.set_column(
+        table.schema.get_field_index(f"{META}note"),
+        pa.field(f"{META}note", pa.large_string()),
+        pa.array([f"n{i}" for i in range(n)], pa.large_string()),
+    ).set_column(
+        table.schema.get_field_index("spikes"),
+        pa.field("spikes", pa.list_(pa.int8())),
+        pa.array([[77] if i == bad else [1] for i in range(n)], pa.list_(pa.int8())),
+    )
+    converter_class = type(contexts.resolve_context(None).type_converter)
+    with mock.patch.object(
+        converter_class, "arrow_table_to_python_dicts", _refusing_row("[77]")
+    ):
+        datas = list(Data.rows_of(table))
+        for i in [0, bad - 1, bad + 1, ROW_VALUES_WINDOW + 1]:
+            assert datas[i].as_dict()["spikes"] == [1]
+        with pytest.raises(ValueError, match=r"cannot convert \[77\]"):
+            datas[bad].as_dict()
+
+
+def test_a_failing_system_tag_window_raises_at_its_row() -> None:
+    """System tags are converted as rows are built: a refused one stops there.
+
+    The rows before it are yielded, as when each row converted its own.
+    """
+    n = 20
+    bad = 12
+    table = _wide_rows(n).select(TAG_COLUMNS)
+    table = table.set_column(
+        table.schema.get_field_index(f"{SYS}record_id:abc"),
+        pa.field(f"{SYS}record_id:abc", pa.string()),
+        pa.array([f"bad_{i}" if i == bad else f"row_{i}" for i in range(n)]),
+    )
+    converter_class = type(contexts.resolve_context(None).type_converter)
+    yielded: list[Tag] = []
+    with mock.patch.object(
+        converter_class, "arrow_table_to_python_dicts", _refusing_row("bad_")
+    ):
+        with pytest.raises(ValueError, match="cannot convert bad_"):
+            for tag in Tag.rows_of(table):
+                yielded.append(tag)
+    assert len(yielded) == bad
+    assert [t.system_tags()[f"{SYS}record_id:abc"] for t in yielded] == [
+        f"row_{i}" for i in range(bad)
+    ]
+
+
+def test_rows_with_their_own_contexts_convert_their_own_values() -> None:
+    """Rows reading their data context from the table convert row by row."""
+    table = _tags_with_meta_and_context()
+    rows = list(Tag.rows_of(table))
+    assert all(row._row_values is None for row in rows)
+    assert datagram_module._RowValues is not None

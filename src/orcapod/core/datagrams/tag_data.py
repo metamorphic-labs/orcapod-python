@@ -190,13 +190,28 @@ class Tag(Datagram):
         self._system_tags_table: "pa.Table | None" = None
         self._system_tags_from_arrow = False
 
-    def _set_system_tag_table(self, table: "pa.Table") -> None:
-        """Hold the system-tag fields and values supplied by an Arrow table."""
+    def _set_system_tag_table(
+        self,
+        table: "pa.Table",
+        values: "dict[str, DataValue] | None" = None,
+        python_schema: "Schema | None" = None,
+    ) -> None:
+        """Hold the system-tag fields and values supplied by an Arrow table.
+
+        Args:
+            table: The one-row table of the system tags.
+            values: The Python values of ``table``, already converted with the rows
+                of its table; ``None`` converts them here.
+            python_schema: The Python schema of ``table``, given with ``values``.
+        """
         self._system_tags_table = table
-        self._system_tags = self.converter.arrow_table_to_python_dicts(table)[0]
-        self._system_tags_python_schema = Schema(
-            self.converter.arrow_schema_to_python_schema(table.schema)
-        )
+        if values is None or python_schema is None:
+            values = self.converter.arrow_table_to_python_dicts(table)[0]
+            python_schema = Schema(
+                self.converter.arrow_schema_to_python_schema(table.schema)
+            )
+        self._system_tags = values
+        self._system_tags_python_schema = python_schema
         self._system_tags_from_arrow = True
 
     @classmethod
@@ -228,11 +243,12 @@ class Tag(Datagram):
         rows = cls._rows_of_table(
             table, data_context, apart_prefix=constants.SYSTEM_TAG_PREFIX
         )
-        for tag, system_tag_row, _ in rows:
-            if system_tag_row is None:
+        for row in rows:
+            tag = row.datagram
+            if row.apart is None:
                 tag._set_system_tags({})
             else:
-                tag._set_system_tag_table(system_tag_row)
+                tag._set_system_tag_table(row.apart, row.apart_values, row.apart_schema)
             yield tag
 
     # ------------------------------------------------------------------
@@ -521,12 +537,21 @@ class Data(Datagram):
         return data_table, prefixed_tables[constants.SOURCE_PREFIX]
 
     @staticmethod
-    def _source_info_of_row(si_table: "pa.Table") -> "dict[str, SourceInfoValue]":
-        """Return the tokens of a one-row source-info table, by data column name."""
+    def _source_info_of_row(
+        si_table: "pa.Table", values: "dict[str, Any] | None" = None
+    ) -> "dict[str, SourceInfoValue]":
+        """Return the tokens of a one-row source-info table, by data column name.
+
+        Args:
+            si_table: The one-row source-info table.
+            values: ``si_table.to_pylist()[0]``, already read with the rows of its
+                table; ``None`` reads it here.
+        """
         if si_table.num_columns > 0 and si_table.num_rows > 0:
+            if values is None:
+                values = si_table.to_pylist()[0]
             return {
-                k.removeprefix(constants.SOURCE_PREFIX): v
-                for k, v in si_table.to_pylist()[0].items()
+                k.removeprefix(constants.SOURCE_PREFIX): v for k, v in values.items()
             }
         return {}
 
@@ -563,9 +588,12 @@ class Data(Datagram):
         if data_table.num_columns == 0:
             raise ValueError("Data table must contain at least one data column.")
         rows = cls._rows_of_table(data_table, data_context, beside=si_table)
-        for data, _, source_info_row in rows:
+        for row in rows:
+            data, source_info_row = row.datagram, row.beside
             assert source_info_row is not None
-            data._source_info = cls._source_info_of_row(source_info_row)
+            data._source_info = cls._source_info_of_row(
+                source_info_row, row.beside_values
+            )
             data._source_info_table = None
             data._typed_source_info = source_info_row
             yield data
