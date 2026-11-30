@@ -46,7 +46,6 @@ from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
-    SourceSpecMismatchError,
     UnboundSourceError,
 )
 from orcapod.pipeline.base import (
@@ -337,6 +336,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     # Node-factory class attributes (used by AbstractPipelineBase.compile())
     # ------------------------------------------------------------------
 
+    _capture_receiver = "job"
+
     source_node_class = SourceJobNode
     function_node_class = FunctionJobNode
     operator_node_class = OperatorJobNode
@@ -530,7 +531,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, node: StreamBase, inputs: tuple[cp.StreamProtocol, ...]
     ) -> Callable[[], Callable[[], None]]:
         """Check new input ownership before the proposed edge is installed."""
-        _ = self._rewire_input_keys(node, inputs)
+        require_live_source_bindings(
+            chain(self._binding_slots().values(), self._persistent_node_map.values()),
+            rewire=(node, inputs),
+        )
+        _ = self._rewire_input_keys(node, inputs, binding=True)
         return self._prepare_rewired_roles
 
     @override
@@ -561,22 +566,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _prepare_rewired_roles(self) -> Callable[[], None]:
         """Validate the job against a descriptor's proposed upstreams."""
-        try:
-            slots = self._binding_slots().values()
-            require_live_source_bindings(
-                chain(slots, self._persistent_node_map.values())
-            )
-            with live_content_hashes():
-                graph = self._prospective_binding_nodes((), slots)
-                graph.refuse_shadowed_steps()
-        except SourceSpecMismatchError:
-            # An invalid binding has no roles to publish. The existing read
-            # and capture checks report the binding error if it is used.
-            return self._invalidate_execution_roles
+        slots = self._binding_slots().values()
+        with live_content_hashes():
+            graph = self._prospective_binding_nodes((), slots)
+            graph.refuse_shadowed_steps()
         return lambda: self._publish_execution_graph(graph)
-
-    def _invalidate_execution_roles(self) -> None:
-        self._execution_lineage_version = None
 
     def _publish_execution_graph(self, graph: _ExecutionGraph) -> None:
         self._execution_graph = graph

@@ -11,7 +11,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar, cast
 from weakref import ref
 
 from orcapod.core.identity_chains import (
@@ -455,6 +455,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     # Abstract — subclass node-factory declarations
     # ------------------------------------------------------------------
 
+    _capture_receiver: ClassVar[Literal["pipeline", "job"]]
+
     @property
     @abstractmethod
     def source_node_class(self) -> type:
@@ -550,10 +552,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             }
             for token, stream in claims.items():
                 if token in declarations:
-                    receiver = (
-                        "job" if self.source_node_class is SourceJobNode else "pipeline"
-                    )
-                    raise self._foreign_capture_input(stream, receiver)
+                    raise self._foreign_capture_input(stream)
             declarations.update(claims)
             publications.append(publish)
         else:
@@ -634,7 +633,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         unbound = (
             bool(unbound_leaves)
             or any(input_key in self._unbound_keys for input_key in input_keys)
-            or self.source_node_class is SourceNode
+            or self._capture_receiver == "pipeline"
             and self._node_graph is not None
             and any(
                 self._node_graph._contains_node(stream)  # pyright: ignore[reportPrivateUsage]  # capture checks the receiving graph's objects
@@ -718,14 +717,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     ) -> str | None:
         """Classify a capture input and check wrappers before choosing a slot."""
         from orcapod.core.function_pod import FunctionPodStream
-        from orcapod.core.nodes.function_node import FunctionJobNode
-        from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
+        from orcapod.core.nodes.operator_node import OperatorNodeBase
         from orcapod.core.operators.static_output_pod import DynamicPodStream
         from orcapod.core.streams.arrow_table_stream import ArrowTableStream
         from orcapod.pipeline.restrictions import streams_beneath
         from orcapod.side_effects import SideEffectPodStream
 
-        receiver = "job" if self.source_node_class is SourceJobNode else "pipeline"
         pending = [(stream, False)]
         seen: set[tuple[int, bool]] = set()
         resolved: str | None = None
@@ -748,11 +745,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     raise InconsistentSourceError(
                         f"Capturing a prebuilt stream over source slot {name!r} "
                         f"is not supported yet (ITL-1559). Build the step inside the "
-                        f"{receiver} from its slot, or pass the source itself."
+                        f"{self._capture_receiver} from its slot, or pass the source itself."
                     )
                 if current is stream:
                     if (
-                        self.source_node_class is SourceNode
+                        self._capture_receiver == "pipeline"
                         and isinstance(current, StreamBase)
                         and current._compiled_graph_key is not None
                     ):
@@ -773,25 +770,20 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 or isinstance(current, StreamBase)
                 and current._recorded_in_graph
             ):
-                raise self._foreign_capture_input(current, receiver)
+                raise self._foreign_capture_input(current)
             elif isinstance(current, SourceNode):
                 if current._declared_stream is not None:
                     pending.append((current._declared_stream, prebuilt))
             elif isinstance(current, RootSource):
                 self._validate_capture_root(current)
-            elif (
-                isinstance(current, OperatorNode)
-                and self.source_node_class is SourceNode
-            ):
-                prebuilt = True
             elif isinstance(
                 current,
                 (
                     ArrowTableStream,
                     DynamicPodStream,
-                    FunctionJobNode,
+                    FunctionNodeBase,
                     FunctionPodStream,
-                    OperatorJobNode,
+                    OperatorNodeBase,
                     SideEffectNode,
                     SideEffectPodStream,
                 ),
@@ -808,13 +800,17 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         return resolved
 
     def _rewire_input_keys(
-        self, node: StreamBase, inputs: tuple[StreamProtocol, ...]
+        self,
+        node: StreamBase,
+        inputs: tuple[StreamProtocol, ...],
+        *,
+        binding: bool = False,
     ) -> tuple[str | None, ...]:
         """Classify introduced edges using the capture boundary."""
         return tuple(
             self._held_key(stream)
             if any(stream is previous for previous in node.upstreams)
-            else self._capture_input_key(stream, {})
+            else self._capture_input_key(stream, {}, binding=binding)
             for stream in inputs
         )
 
@@ -824,12 +820,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Check input ownership before a compiled node refuses a topology edit."""
         _ = self._rewire_input_keys(node, inputs)
 
-    def _foreign_capture_input(
-        self, stream: StreamProtocol, receiver: str
-    ) -> InconsistentSourceError:
+    def _foreign_capture_input(self, stream: StreamProtocol) -> InconsistentSourceError:
         name = self._capture_boundary_name(stream)
         return InconsistentSourceError(
-            f"Capturing source slot {name!r} from outside this {receiver} "
+            f"Capturing source slot {name!r} from outside this {self._capture_receiver} "
             "is not supported yet (ITL-1559). Pass the source itself, or "
             "use node.as_source() to read another job's stored results."
         )
@@ -954,7 +948,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         return key, input_keys, node, new_leaves
 
     def _leaf_object_key(self, stream: StreamProtocol) -> tuple[bool, int]:
-        declared = self.source_node_class is SourceNode and isinstance(
+        declared = self._capture_receiver == "pipeline" and isinstance(
             stream, SourceNode
         )
         return declared, id(_leaf_object(stream))
@@ -971,7 +965,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # the same object is also captured directly, in either order.
         other_key = (
             (not declared, token)
-            if self.source_node_class is SourceNode
+            if self._capture_receiver == "pipeline"
             else (declared, token)
         )
         for other_name in chain(
@@ -1323,8 +1317,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         require_consistent_sources(uses)
         require_one_restriction(stream for _, stream in uses)
 
-        source_node_cls = self.source_node_class
-
         # 1. Resolve source nodes in hash order, then insert them by their slot
         # labels. The original stream hash breaks ties between identical labels.
         sources = [
@@ -1411,10 +1403,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 6. Populate fields used by is_runnable(), run(), and save().
         self._node_lut = {
-            h: n for h, n in node_map.items() if not isinstance(n, source_node_cls)
+            h: n for h, n in node_map.items() if not isinstance(n, SourceNodeBase)
         }
         self._upstreams = {
-            h: n for h, n in node_map.items() if isinstance(n, source_node_cls)
+            h: n for h, n in node_map.items() if isinstance(n, SourceNodeBase)
         }
         self._graph_edges = graph_edges
 
@@ -1500,17 +1492,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 "Use 'with pipeline:' or call compile() first."
             )
 
-        source_node_cls = self.source_node_class
-        fn_node_cls = self.function_node_class
         source_streams: dict[str, StreamProtocol] = {}
         inv_by_node_hash: dict[str, PodInvocation] = {}
 
         for node_hash, node in self._persistent_node_map.items():
-            if isinstance(node, source_node_cls):
+            if isinstance(node, SourceNodeBase):
                 source_streams[
                     graph_hash(cast("IdentityChainProtocol", node)).to_string()
                 ] = cast("StreamProtocol", node)
-            elif isinstance(node, fn_node_cls):
+            elif isinstance(node, FunctionNodeBase):
                 if node._function_pod is None:
                     raise RuntimeError(
                         f"to_invocations() cannot serialise FunctionNode {node_hash!r}: "
@@ -1631,8 +1621,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             # original input objects are only relevant to its own captures.
             leaf = (
                 slot
-                if self.source_node_class is SourceJobNode
-                and isinstance(stream, SourceNode)
+                if self._capture_receiver == "job" and isinstance(stream, SourceNode)
                 else stream
             )
             self._claim_capture_name(namespace, name, _CaptureName(key, leaf))

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypeAlias, cast
 
 from orcapod.errors import (
     InconsistentSourceError,
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from orcapod.types import ContentHash
 
 SourceUse = tuple[str, "StreamProtocol"]
+Rewire: TypeAlias = "tuple[StreamProtocol, tuple[StreamProtocol, ...]]"
 
 
 def binding_dependency_error(
@@ -74,6 +75,7 @@ def _binding_dependency(
     streams: Iterable[StreamProtocol],
     binding: _Binding | None = None,
     rebinding: Rebinding = (),
+    rewire: Rewire | None = None,
 ) -> StreamProtocol | None:
     """Walk live and stored-result dependencies before a read resolves them.
 
@@ -86,6 +88,11 @@ def _binding_dependency(
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.derived_source import DerivedSource
     from orcapod.pipeline.restrictions import streams_beneath
+
+    def dependencies(stream: StreamProtocol) -> tuple[StreamProtocol, ...]:
+        if rewire is not None and stream is rewire[0]:
+            return rewire[1]
+        return streams_beneath(stream, rebinding)
 
     pending = [(stream, binding, False) for stream in reversed(tuple(streams))]
     active: dict[int, StreamProtocol] = {}
@@ -139,7 +146,7 @@ def _binding_dependency(
                 current_binding = _Binding(slot_owner, stream)
             pending.extend(
                 (upstream, current_binding, False)
-                for upstream in reversed(streams_beneath(stream, rebinding))
+                for upstream in reversed(dependencies(stream))
             )
 
     checked_origins: set[tuple[int, int]] = set()
@@ -162,7 +169,7 @@ def _binding_dependency(
             ):
                 ancestry.append(stored_origin)
             else:
-                ancestry.extend(reversed(streams_beneath(stream, rebinding)))
+                ancestry.extend(reversed(dependencies(stream)))
     return None
 
 
@@ -176,10 +183,13 @@ def independent_source_dependency(
 
 
 def require_live_source_bindings(
-    streams: Iterable[StreamProtocol], rebinding: Rebinding = ()
+    streams: Iterable[StreamProtocol],
+    rebinding: Rebinding = (),
+    *,
+    rewire: Rewire | None = None,
 ) -> None:
     """Check live bindings before resolving schemas or hashes, reading rows or running."""
-    _binding_dependency(streams, rebinding=rebinding)
+    _binding_dependency(streams, rebinding=rebinding, rewire=rewire)
 
 
 def invocation_source_uses(invocations: Iterable[PodInvocation]) -> Iterable[SourceUse]:

@@ -33,11 +33,12 @@ from orcapod.errors import (
     UnboundSourceError,
     UndefinedGraphMembershipError,
 )
+from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.base import ExecutionRoles, InvocationGraph
 from orcapod.pipeline.networkx_backend import NetworkxBackend
 from orcapod.pipeline.observer import NoOpObserver
-from orcapod.pipeline.pod_invocation import OperatorInvocation
+from orcapod.pipeline.pod_invocation import OperatorInvocation, PodInvocation
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import ArrowTableSource, CachedSource, DictSource
 from orcapod.types import Schema, SchemaLike
@@ -2664,3 +2665,178 @@ def test_compiled_upstream_setter_refuses_foreign_job_node(mode, kind) -> None:
         job.result.as_table(columns={"sort_by_tags": True})[column].to_pylist()
         == expected
     )
+
+
+class CustomSourceNode(SourceNode):
+    pass
+
+
+class CustomSourceJobNode(SourceJobNode):
+    pass
+
+
+class CustomPipeline(Pipeline):
+    source_node_class = CustomSourceNode
+
+
+class CustomPipelineJob(PipelineJob):
+    source_node_class = CustomSourceJobNode
+
+
+def test_custom_blueprint_factory_refuses_held_compiled_step() -> None:
+    with CustomPipeline("custom") as graph:
+        first = double.pod(src("root"), label="first")
+    assert isinstance(graph.root, CustomSourceNode)
+    with graph:
+        refused(
+            graph,
+            lambda: plus.pod(graph.first, label="second"),
+            "Capturing compiled blueprint step 'first' is not supported yet "
+            "(ITL-1559). Pass the original invocation stream to add a downstream step.",
+        )
+        plus.pod(first, label="second")
+    assert graph.dag.predecessors(graph.second) == {graph.first}
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_custom_blueprint_factory_allows_separate_declarations(mode: str) -> None:
+    example = src("example")
+    with CustomPipeline("custom") as graph:
+        double.pod(SourceNode.from_stream(example, name="left"), label="first")
+        double.pod(SourceNode.from_stream(example, name="right"), label="second")
+    job = CustomPipelineJob.from_pipeline(
+        graph,
+        sources={"left": src("left"), "right": src("right", 9)},
+        database=InMemoryArrowDatabase(),
+    )
+    assert isinstance(job.left, CustomSourceJobNode)
+    assert isinstance(job.right, CustomSourceJobNode)
+    run(job, mode)
+    assert job.first.as_table(columns={"sort_by_tags": True})[
+        "doubled"
+    ].to_pylist() == [6, 8]
+    assert job.second.as_table(columns={"sort_by_tags": True})[
+        "doubled"
+    ].to_pylist() == [18, 20]
+
+
+def test_custom_job_factory_keeps_foreign_job_diagnostic() -> None:
+    owner = instance(src("root"))
+    with CustomPipelineJob("custom") as graph:
+        refused(graph, lambda: plus.pod(owner.output), foreign(graph="job"))
+
+
+@pytest.mark.parametrize("kind", ["function", "operator", "side_effect"])
+def test_stacked_capture_runs_public_preflight(kind: str) -> None:
+    class ValidatingPipeline(Pipeline):
+        def prepare_invocation(self, invocation: PodInvocation) -> Callable[[], None]:
+            if invocation.label == "blocked":
+                raise ValueError("Blocked by the capture policy")
+            return super().prepare_invocation(invocation)
+
+    first, second = Pipeline("first"), ValidatingPipeline("second")
+    before = snapshot(first), snapshot(second)
+    source = src("example")
+    with (
+        first,
+        second,
+        pytest.raises(ValueError, match="Blocked by the capture policy"),
+    ):
+        if kind == "function":
+            double.pod(source, label="blocked")
+        elif kind == "operator":
+            SelectDataColumns(["x"])(source, label="blocked")
+        else:
+
+            def deliver(x: int, ctx) -> None:
+                pass
+
+            SideEffectPod(deliver)(source, label="blocked")
+    assert (snapshot(first), snapshot(second)) == before
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_job_binding_refuses_descriptor_rewire_to_live_slot(mode: str) -> None:
+    with Pipeline("template") as graph:
+        double.pod(SourceNode.from_stream(src("example"), name="left"), label="first")
+        double.pod(SourceNode.from_stream(src("other"), name="right"), label="second")
+    external = src("external")
+    descriptor = OperatorJobNode(SelectDataColumns(["x"]), (external,))
+    descriptor.run()
+    job = PipelineJob.from_pipeline(
+        graph,
+        sources={"left": descriptor, "right": src("right", 9)},
+        database=InMemoryArrowDatabase(),
+    )
+    run(job, mode)
+    assert job.first.as_table(columns={"sort_by_tags": True})[
+        "doubled"
+    ].to_pylist() == [6, 8]
+    before = snapshot(job)
+    with pytest.raises(
+        SourceSpecMismatchError,
+        match="Binding source slot 'left' to a source that depends on source slot 'right'",
+    ):
+        descriptor.upstreams = (job.right,)
+    assert descriptor.upstreams[0] is external
+    assert snapshot(job) == before
+    run(job, mode)
+    assert job.first.as_table(columns={"sort_by_tags": True})[
+        "doubled"
+    ].to_pylist() == [6, 8]
+
+
+def test_job_binding_refuses_descriptor_rewire_to_owned_invocation() -> None:
+    select = SelectDataColumns(["x"])
+    external = src("external")
+    descriptor = OperatorJobNode(select, (external,))
+    with new_job() as job:
+        double.pod(descriptor, label="first")
+        invocation = select(src("live", 12), label="project")
+
+    before = snapshot(job)
+    with pytest.raises(
+        InconsistentSourceError, match=re.escape(foreign("live", "job"))
+    ):
+        descriptor.upstreams = (invocation,)
+    assert descriptor.upstreams[0] is external
+    assert snapshot(job) == before
+
+
+@pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])
+@pytest.mark.parametrize("kind", ["function", "operator"])
+def test_as_node_wrapper_reports_foreign_slot(receiver, kind: str) -> None:
+    with new_job() as owner:
+        echo.pod(src("function_input"), label="function")
+        SelectDataColumns(["x"])(src("operator_input"), label="operator")
+    wrapper = owner.nodes[kind].as_node()
+    with receiver("receiver") as graph:
+        refused(
+            graph,
+            lambda: double.pod(wrapper),
+            foreign(f"{kind}_input", "job" if receiver is PipelineJob else "pipeline"),
+        )
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("adapter", [OrcaDAG, NetworkxBackend])
+def test_standalone_dag_run_keeps_independent_bindings(mode: str, adapter) -> None:
+    template = blueprint()
+    left = PipelineJob.from_pipeline(
+        template, sources={"slot": src("left")}, database=InMemoryArrowDatabase()
+    )
+    right = PipelineJob.from_pipeline(
+        template, sources={"slot": src("right", 8)}, database=InMemoryArrowDatabase()
+    )
+    graph = adapter()
+    for job in (left, right):
+        graph.add_edge(job.slot, job.output)
+    result = (
+        SyncPipelineOrchestrator().run(graph)
+        if mode == "sync"
+        else asyncio.run(AsyncPipelineOrchestrator().run_async(graph))
+    )
+    assert len(result.node_outputs) == 4
+    for job, expected in ((left, [6, 8]), (right, [16, 18])):
+        table = result.node_outputs[job.output].as_table(columns={"sort_by_tags": True})
+        assert table["doubled"].to_pylist() == expected

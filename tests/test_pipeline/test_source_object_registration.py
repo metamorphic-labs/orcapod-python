@@ -430,7 +430,7 @@ def test_binding_refuses_projection_over_the_receiving_slot(
 @pytest.mark.parametrize(
     "entry", ["sync", "async_orchestrator", "run_async", "slot", "node"]
 )
-def test_run_refuses_slot_cycle_created_by_upstream_replacement(
+def test_run_refuses_slot_cycle_in_existing_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, load_only: bool
 ) -> None:
     from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -444,7 +444,10 @@ def test_run_refuses_slot_cycle_created_by_upstream_replacement(
     job.bind(sources={"a": projection})
     _ = projection.run()
     assert slot.run().table.to_pylist() == ROWS
-    projection.upstreams = (slot,)
+    # Simulate an invalid binding that predates validation at the setter.
+    with monkeypatch.context() as patch:
+        patch.setattr(projection, "_rewire_validators", ())
+        projection.upstreams = (slot,)
 
     def unexpected_check() -> bool:
         pytest.fail("A source was checked before the invalid binding was refused")
@@ -1775,7 +1778,7 @@ def test_own_stored_results_introduced_by_proxy_rebind_are_refused(
 
 @pytest.mark.parametrize("read", ["iter_data", "async_iter_data", "held_row_count"])
 def test_cold_function_held_reads_refuse_a_slot_cycle(
-    tmp_path: Path, read: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read: str
 ) -> None:
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.operators import SelectDataColumns
@@ -1785,7 +1788,9 @@ def test_cold_function_held_reads_refuse_a_slot_cycle(
     function = job.nodes["result_a"]
     projection = OperatorJobNode(SelectDataColumns(["x", "y"]), [job.sources["a"]])
     job.bind(sources={"a": projection})
-    projection.upstreams = (slot,)
+    with monkeypatch.context() as patch:
+        patch.setattr(projection, "_rewire_validators", ())
+        projection.upstreams = (slot,)
 
     async def read_async() -> None:
         _ = [row async for row in function.async_iter_data()]

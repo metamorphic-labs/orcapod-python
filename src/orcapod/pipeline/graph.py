@@ -84,6 +84,8 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
     # Node-factory class attributes (used by AbstractPipelineBase.compile())
     # ------------------------------------------------------------------
 
+    _capture_receiver = "pipeline"
+
     source_node_class = SourceNode
     function_node_class = FunctionNode
     operator_node_class = OperatorNode

@@ -106,16 +106,14 @@ class GraphProtocol(Protocol[NodeT]):
 
 def node_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
     """Use the graph's chosen key when it has one."""
-    return (
-        graph._key_for(node) if isinstance(graph, OrcaDAG) else default_node_key(node)
-    )
+    return graph._key_for(node) if isinstance(graph, OrcaDAG) else node
 
 
 def operand_key_in(graph: GraphProtocol[NodeT], node: NodeT) -> Hashable:
     """Resolve a declared operand, including aliases in a projected execution DAG."""
     if isinstance(graph, OrcaDAG):
         return node if graph._key is None else graph._key(node)
-    return default_node_key(node)
+    return node
 
 
 def default_node_key(node: Hashable) -> Hashable:

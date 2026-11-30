@@ -3,10 +3,21 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
-from typing import Any, Protocol, runtime_checkable
+from functools import partial
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from orcapod.core.output_bindings import identity_transaction
 from orcapod.protocols import core_protocols as cp
+
+if TYPE_CHECKING:
+    from orcapod.pipeline.pod_invocation import PodInvocation
+
+
+@runtime_checkable
+class _PreparesInvocation(Protocol):
+    """Optional validation before dispatching a capture to multiple trackers."""
+
+    def prepare_invocation(self, invocation: PodInvocation) -> Callable[[], None]: ...
 
 
 @runtime_checkable
@@ -50,7 +61,10 @@ class BasicTrackerManager:
         label: str | None = None,
     ) -> None:
         """Record the invocation of a pod in the tracker."""
+        from orcapod.pipeline.pod_invocation import OperatorInvocation
+
         self._record(
+            partial(OperatorInvocation, pod, upstreams, label),
             lambda tracker: tracker.record_operator_pod_invocation(
                 pod, upstreams, label=label
             ),
@@ -63,7 +77,10 @@ class BasicTrackerManager:
         label: str | None = None,
     ) -> None:
         """Record the invocation of a data function to the tracker."""
+        from orcapod.pipeline.pod_invocation import FunctionInvocation
+
         self._record(
+            partial(FunctionInvocation, pod, (input_stream,), label),
             lambda tracker: tracker.record_function_pod_invocation(
                 pod, input_stream, label=label
             ),
@@ -76,19 +93,34 @@ class BasicTrackerManager:
         label: str | None = None,
     ) -> None:
         """Record a side-effect pod invocation in all active trackers."""
+        from orcapod.pipeline.pod_invocation import SideEffectInvocation
+
         self._record(
+            partial(SideEffectInvocation, pod, (input_stream,), label),
             lambda tracker: tracker.record_side_effect_pod_invocation(
                 pod, input_stream, label=label
             ),
         )
 
     @identity_transaction()
-    def _record(self, record: Callable[[cp.TrackerProtocol], None]) -> None:
+    def _record(
+        self,
+        make_invocation: Callable[[], PodInvocation],
+        record: Callable[[cp.TrackerProtocol], None],
+    ) -> None:
         """Publish graph captures only after every tracker has accepted the call."""
         trackers = self.get_active_trackers()
         if len(trackers) == 1:
             record(trackers[0])
             return
+
+        preparers = [
+            tracker for tracker in trackers if isinstance(tracker, _PreparesInvocation)
+        ]
+        if preparers:
+            invocation = make_invocation()
+            for tracker in preparers:
+                _ = tracker.prepare_invocation(invocation)
 
         declarations: set[int] = set()
         publications: list[Callable[[], None]] = []
