@@ -1380,6 +1380,13 @@ silent widening; convert explicitly.
   A second limit: a data column of the Arrow `null` type (or a list of it) is typed
   `large_string` in a row, so the async path, which carries rows, types it so too
   (ITL-1319).
+- **An async job moves tables between operators.** In a job run asynchronously
+  (`job.run_async()`, or `job.run(orchestrator=AsyncPipelineOrchestrator())`), a source
+  node, and an operator node whose every input is a source node or such an operator node,
+  run as in a sync run and hand their output on as one Arrow table, with the sync run's
+  rows in the sync run's order. A node that takes rows (a function or side-effect pod, or
+  an operator after one) gets the rows of that table. A source whose own async read
+  streams new rows (`PollingSource`) is still read row by row, as before.
 
 ```python
 import pyarrow as pa

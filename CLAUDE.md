@@ -1632,6 +1632,13 @@ data. The rules:
   datagrams' Arrow tables (`as_table()`), never from `as_dict()` values, and take the data
   context from those datagrams (`data_context_key`). Add new async operators to
   `tests/test_core/operators/test_async_sync_equivalence.py`.
+- The async orchestrator's table route (ITL-1800): a source node whose bound source's
+  `async_iter_data` is marked `async_read_is_iter_data` (the `StreamBase` default and
+  SpiralDB's; never `PollingSource` or an override that decides when rows arrive), and an
+  operator node whose every input is such a node, run their sync `execute` and hand on
+  their output stream, as the sync orchestrator does (`_table_route`, `_run_table_node` in
+  `pipeline/async_orchestrator.py`); a node that takes rows gets `at_edge(output).iter_data()`.
+  Mark a new `async_iter_data` override only when it gives exactly the rows of `iter_data`.
 - Record-batch channels (ITL-1347, ITL-1362; not wired into nodes or orchestrators yet):
   `InputChannel` (`core/streams/record_batch_input.py`) and `OutputChannel`
   (`core/record_batch_channels.py`) carry a stream's rows as Arrow record batches; operators

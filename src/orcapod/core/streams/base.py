@@ -17,7 +17,7 @@ from collections.abc import (
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
 from weakref import ReferenceType, ref
 
 import pandas as pd
@@ -726,6 +726,43 @@ def _rename_map(
             f"old and new column names must be strings, got {not_strings!r}"
         )
     return {str(old): str(new) for old, new in pairs.items()}
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+_ASYNC_READ_IS_ITER_DATA = "_orcapod_async_read_is_iter_data"
+
+
+def async_read_is_iter_data(method: _F) -> _F:
+    """Mark an ``async_iter_data`` that gives exactly the rows of ``iter_data`` (ITL-1800).
+
+    Such an async read is a snapshot of the stream, as ``iter_data`` is: the async
+    orchestrator may then read a source node bound to the stream as the sync
+    orchestrator does (``reads_iter_data_when_async``). An override that streams new
+    rows while it is read (``PollingSource``) or decides when its rows arrive is not
+    marked.
+
+    Args:
+        method: The ``async_iter_data`` implementation.
+
+    Returns:
+        The same method, marked.
+    """
+    setattr(method, _ASYNC_READ_IS_ITER_DATA, True)
+    return method
+
+
+def reads_iter_data_when_async(stream: object) -> bool:
+    """Whether ``stream``'s ``async_iter_data`` is marked ``async_read_is_iter_data``.
+
+    Args:
+        stream: Any stream.
+
+    Returns:
+        ``True`` when its class's async read gives exactly its ``iter_data`` rows.
+    """
+    method = getattr(type(stream), "async_iter_data", None)
+    return getattr(method, _ASYNC_READ_IS_ITER_DATA, False) is True
 
 
 class StreamBase(TraceableBase, IdentityChainsMixin):
@@ -1561,6 +1598,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         require_current_outputs(self)
         return InputChannel(self, CompleteStreamFeed(self))
 
+    @async_read_is_iter_data
     async def async_iter_data(
         self,
     ) -> AsyncIterator[tuple[TagProtocol, DataProtocol]]:
@@ -1568,7 +1606,8 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
 
         Default implementation wraps ``iter_data`` as an async generator.
         Subclasses override this to provide true async streaming behaviour
-        (e.g. ``PollingSource``).
+        (e.g. ``PollingSource``). An override that gives exactly the rows of
+        ``iter_data`` is marked ``async_read_is_iter_data`` (ITL-1800).
         """
         for item in self.iter_data():
             yield item

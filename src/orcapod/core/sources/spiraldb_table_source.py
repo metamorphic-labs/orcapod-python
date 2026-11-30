@@ -74,7 +74,7 @@ from orcapod.core.sources.stream_builder import (
 from orcapod.core.streams.arrow_table_stream import (
     ArrowTableStream,
 )
-from orcapod.core.streams.base import check_head_size
+from orcapod.core.streams.base import async_read_is_iter_data, check_head_size
 from orcapod.core.streams.view import StreamView, ViewStatus
 from orcapod.databases.spiraldb_connector import (
     SpiralDBConnector,
@@ -1119,10 +1119,13 @@ class SpiralDBTableSource(RootSource):
         for stream in self._batch_streams():
             yield from stream.iter_data()
 
+    @async_read_is_iter_data
     async def async_iter_data(
         self,
     ) -> AsyncIterator["tuple[TagProtocol, DataProtocol]"]:
         """Yield the table's ``(tag, data)`` pairs, reading each batch off the event loop.
+
+        The rows are exactly those of ``iter_data`` (``async_read_is_iter_data``).
 
         One thread owns the reader for its whole life. When the consumer stops or is
         cancelled, that thread closes it, after a read in progress has ended.

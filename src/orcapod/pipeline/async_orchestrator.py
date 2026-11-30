@@ -242,40 +242,54 @@ class AsyncPipelineOrchestrator:
                 for position, upstream in enumerate(predecessors):
                     out_edges[upstream].append((node, position))
 
-            # Create channels for each edge
+            # Source nodes and operator nodes over them hand on their output stream,
+            # an Arrow table, as on the sync path (ITL-1800); every other node moves
+            # rows over channels.
+            table_route = _table_route(
+                topo_order, in_edges, held_rows if held_rows is not None else {}
+            )
+            table_outputs: dict[Any, asyncio.Future[StreamProtocol | None]] = {
+                node: asyncio.get_running_loop().create_future() for node in table_route
+            }
+
+            # Create a row channel for each edge into a node that reads rows
             node_output_channels: dict[Any, Channel | BroadcastChannel] = {}
             edge_readers: dict[tuple[Any, int], Any] = {}
 
             for node, downstreams in out_edges.items():
-                if len(downstreams) == 1:
+                row_downstreams = [d for d in downstreams if d[0] not in table_route]
+                if not row_downstreams:
+                    continue
+                if len(row_downstreams) == 1:
                     ch = Channel(buffer_size=buf)
                     node_output_channels[node] = ch
-                    edge_readers[downstreams[0]] = ch.reader
+                    edge_readers[row_downstreams[0]] = ch.reader
                 else:
                     bch = BroadcastChannel(buffer_size=buf)
                     node_output_channels[node] = bch
-                    for ds in downstreams:
+                    for ds in row_downstreams:
                         edge_readers[ds] = bch.add_reader()
 
-            # Terminal nodes need sink channels
+            # Terminal nodes of the row route need sink channels
             terminal_channels: list[Channel] = []
             for node in topo_order:
-                if node not in node_output_channels:
+                if node not in node_output_channels and node not in table_route:
                     ch = Channel(buffer_size=buf)
                     node_output_channels[node] = ch
                     terminal_channels.append(ch)
 
-            # Result collection
-            collectors: dict[Any, list[tuple[TagProtocol, DataProtocol]]] = {}
+            # Result collection: the rows a row-route node sends, or the output
+            # stream of a table-route node.
+            collectors: dict[Any, Any] = {}
             bindings_at_collection = {}
             if materialize_results:
                 for node in topo_order:
-                    collectors[node] = []
+                    collectors[node] = _TableOutput() if node in table_route else []
                     bindings_at_collection[id(node)] = capture_output_bindings(node)
 
-            def collected_output(
-                rows: list[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
-            ) -> StreamProtocol:
+            def collected_output(rows: Any, node: StreamProtocol) -> StreamProtocol:
+                if isinstance(rows, _TableOutput):
+                    return rows.stream()
                 return rows_on_read(
                     rows, node, bindings=bindings_at_collection[id(node)]
                 )
@@ -283,6 +297,24 @@ class AsyncPipelineOrchestrator:
             # Launch all nodes concurrently
             async with asyncio.TaskGroup() as tg:
                 for node in topo_order:
+                    if node in table_route:
+                        channel = node_output_channels.get(node)
+                        _start_node(
+                            tg,
+                            failed_nodes,
+                            node,
+                            _run_table_node(
+                                node,
+                                [table_outputs[p] for p in in_edges.get(node, [])],
+                                table_outputs[node],
+                                None if channel is None else channel.writer,
+                                collectors.get(node),
+                                observer=effective_observer,
+                                load_only=load_only,
+                            ),
+                        )
+                        continue
+
                     writer = node_output_channels[node].writer
 
                     if materialize_results:
@@ -684,6 +716,140 @@ async def _send_held(
             await writer.send(row)
     finally:
         await writer.close()
+
+
+def _table_route(
+    topo_order: list[Any],
+    in_edges: Mapping[Any, list[Any]],
+    held: Mapping[Any, Any],
+) -> set[Any]:
+    """The nodes that run as on the sync path and hand on their output stream (ITL-1800).
+
+    A source node whose bound source's async read is its sync rows
+    (``_reads_a_snapshot``; not a ``PollingSource``, which keeps streaming), unless
+    the run holds it, and an operator node whose every input is such a node. Each runs its
+    ``execute`` over its inputs' output streams, exactly as the sync orchestrator
+    runs it, so its output is the sync path's, and no row is made between them. A
+    node that reads rows (a function or side-effect node, an operator over one, a
+    held node) gets the rows of that stream, as the sync path reads them.
+
+    Args:
+        topo_order: The run's nodes in topological order.
+        in_edges: Each node's predecessors, an operator's in its inputs' order.
+        held: The nodes the run holds rather than runs.
+
+    Returns:
+        The nodes of the table route.
+    """
+    route: set[Any] = set()
+    for node in topo_order:
+        if node in held:
+            continue
+        if is_source_node(node):
+            if _reads_a_snapshot(node):
+                route.add(node)
+        elif is_operator_node(node):
+            predecessors = in_edges.get(node, [])
+            if predecessors and all(p in route for p in predecessors):
+                route.add(node)
+    return route
+
+
+def _reads_a_snapshot(node: Any) -> bool:
+    """Whether a source node's async read gives exactly its sync rows.
+
+    True when its bound source's ``async_iter_data`` is marked
+    ``async_read_is_iter_data``, or when nothing is bound (both reads raise). A
+    source that streams new rows while read asynchronously (``PollingSource``), or
+    decides when its rows arrive, keeps its async read.
+
+    Args:
+        node: A source node.
+
+    Returns:
+        Whether the node may run as on the sync path.
+    """
+    from orcapod.core.streams.base import reads_iter_data_when_async
+
+    bound = getattr(node, "bound_source", None)
+    return bound is None or reads_iter_data_when_async(bound)
+
+
+class _TableOutput:
+    """The output stream a table-route node handed on, kept for the run's result."""
+
+    def __init__(self) -> None:
+        self._stream: StreamProtocol | None = None
+
+    def keep(self, stream: StreamProtocol) -> None:
+        """Keep the node's output stream."""
+        self._stream = stream
+
+    def stream(self) -> StreamProtocol:
+        """The node's output stream.
+
+        Raises:
+            RuntimeError: If the node handed on no output (it did not complete).
+        """
+        if self._stream is None:
+            raise RuntimeError("The node did not complete; it has no output.")
+        return self._stream
+
+
+async def _run_table_node(
+    node: Any,
+    inputs: list[asyncio.Future[StreamProtocol | None]],
+    output: asyncio.Future[StreamProtocol | None],
+    writer: WritableChannel[tuple[TagProtocol, DataProtocol]] | None,
+    collector: _TableOutput | None,
+    *,
+    observer: ExecutionObserverProtocol,
+    load_only: bool,
+) -> None:
+    """Run a table-route node as the sync orchestrator runs it (ITL-1800).
+
+    Waits for its inputs' output streams, runs the node's ``execute`` over them
+    (``at_edge``, as the sync orchestrator gives them) and hands its output stream on:
+    to its table-route successors through ``output``, and as rows (the rows the sync
+    path's successor reads) to the successors that read rows through ``writer``.
+
+    A node whose input did not complete (its producer failed or was cancelled) is not
+    run: it hands on nothing and closes its row output, as a node whose input
+    channel closes early; the run fails with the producer's error.
+
+    Args:
+        node: A source node or an operator node.
+        inputs: The output streams of its predecessors, in its inputs' order.
+        output: Where its own output stream is handed on (``None``: not run).
+        writer: The row channel of its successors that read rows, if any.
+        collector: Keeps its output stream for the run's result, if collected.
+        observer: The run's observer.
+        load_only: As for ``SyncPipelineOrchestrator.run``.
+    """
+    from orcapod.core.operators.static_output_pod import at_edge
+
+    try:
+        streams: list[StreamProtocol] = []
+        for upstream in inputs:
+            stream = await upstream
+            if stream is None:
+                return
+            streams.append(at_edge(stream))
+        if is_source_node(node):
+            result = node.execute(observer=observer)
+        else:
+            result = node.execute(*streams, observer=observer, load_only=load_only)
+        if collector is not None:
+            collector.keep(result)
+        output.set_result(result)
+        if writer is not None:
+            for row in at_edge(result).iter_data():
+                await writer.send(row)
+    finally:
+        if not output.done():
+            output.set_result(None)
+        if writer is not None:
+            await writer.close()
 
 
 def _start_node(
