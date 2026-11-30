@@ -310,11 +310,15 @@ class TestRestrictions:
         assert source.to_config()["asof"] == 1
 
     def test_a_given_version_zero_is_used(self, project):
-        """Version zero remains pinned for the empty read and subsequent check."""
-        source = SpiralDBTableSource(_PROJECT, "event", asof=0, tag_only_columns=True)
-        assert source.pinned_version == 0
-        assert source.check_for_new_data() is False
-        assert source.as_table().num_rows == 0
+        """An ``asof`` of ``0`` is used, not taken as unset.
+
+        The source is built from the version it reads (CodeRabbit on #675), and
+        version 0 is the table before its first write: key columns only, so the
+        source is refused for having no data column. Taken as unset, it would
+        read the latest version and be built.
+        """
+        with pytest.raises(ValueError, match="No data columns"):
+            SpiralDBTableSource(_PROJECT, "event", asof=0, tag_only_columns=True)
 
 
 class TestRowCap:

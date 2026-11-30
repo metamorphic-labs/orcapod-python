@@ -65,8 +65,8 @@ from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     key_column_type_allowed,
     normalize_record_id_columns,
-    require_source_column_names,
     require_live_logical_types,
+    require_source_column_names,
     require_supported_nullable_types,
     row_identifiers,
 )
@@ -405,13 +405,6 @@ class SpiralDBTableSource(RootSource):
             # record), also a given older one, so a read makes no metadata call.
             schema = table.arrow_schema(asof=asof)
             require_source_column_names(schema.names)
-            if asof is not None and set(schema.names) == set(primary_key):
-                # Before the first write SpiralDB exposes only the keys. Keep the
-                # empty result's data columns from the current schema.
-                schema = arrow_utils.drop_system_columns(
-                    table.arrow_schema().empty_table()
-                ).schema
-                require_source_column_names(schema.names)
             require_supported_nullable_types(schema)
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.
@@ -910,7 +903,7 @@ class SpiralDBTableSource(RootSource):
             try:
                 moved = self._check_table()
             # Every refusal is held: TableSchemaError and a missing table are
-            # ValueErrors, a reserved column name an InputValidationError.
+            # ValueErrors, a reserved system-tag column an InputValidationError.
             except (ValueError, InputValidationError) as exc:
                 self._refusal = exc
                 raise
@@ -935,17 +928,10 @@ class SpiralDBTableSource(RootSource):
         raw_schema = table.arrow_schema(asof=given)
         require_source_column_names(raw_schema.names)
         schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema
-        # A snapshot before the first write exposes only the keys. Its output
-        # template has data columns, but the check compares the pinned schemas.
-        expected = (
-            self._table_schema
-            if given is None
-            else self._handle.arrow_schema(asof=given)
-        )
-        if not schema.equals(expected, check_metadata=True):
+        if not schema.equals(self._table_schema, check_metadata=True):
             raise ValueError(
                 f"SpiralDB table {self._qualified!r}: "
-                f"{_schema_difference(schema, expected)}. Build the "
+                f"{_schema_difference(schema, self._table_schema)}. Build the "
                 "source again to read it as it is now."
             )
         if given is not None:
