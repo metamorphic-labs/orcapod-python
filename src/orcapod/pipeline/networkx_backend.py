@@ -27,15 +27,9 @@ from __future__ import annotations
 import heapq
 from collections.abc import Hashable
 from graphlib import TopologicalSorter
-from typing import TYPE_CHECKING, Any, Generic, Iterable, Iterator, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Iterable, Iterator, TypeVar
 
-from orcapod.pipeline.dag import (
-    Comparable,
-    ComparableNodeT,
-    EdgeView,
-    NodeSet,
-    default_node_key,
-)
+from orcapod.pipeline.dag import ComparableNodeT
 from orcapod.utils.lazy_module import LazyModule
 
 if TYPE_CHECKING:
@@ -69,11 +63,6 @@ class NetworkxBackend(Generic[NodeT]):
 
     def __init__(self) -> None:
         self._graph: nx.DiGraph = nx.DiGraph()
-        self._nodes: dict[Hashable, NodeT] = {}
-        self._has_pipeline_nodes = False
-
-    def _snapshot(self, keys: Iterable[Hashable]) -> frozenset[NodeT]:
-        return frozenset(self._nodes[key] for key in keys)
 
     # ------------------------------------------------------------------
     # Construction
@@ -89,13 +78,10 @@ class NetworkxBackend(Generic[NodeT]):
             node: The node to add.
             **attrs: Attribute key/value pairs to store on the node.
         """
-        key = default_node_key(node)
-        if key not in self._graph:
-            self._nodes[key] = node
-            self._has_pipeline_nodes |= key is not node
-            self._graph.add_node(key, **attrs)
+        if node not in self._graph:
+            self._graph.add_node(node, **attrs)
         elif attrs:
-            self._graph.nodes[key].update(attrs)
+            self._graph.nodes[node].update(attrs)
 
     def add_edge(self, u: NodeT, v: NodeT) -> None:
         """Add a directed edge from *u* to *v*.
@@ -107,9 +93,7 @@ class NetworkxBackend(Generic[NodeT]):
             u: Source node.
             v: Target node.
         """
-        self.add_node(u)
-        self.add_node(v)
-        self._graph.add_edge(default_node_key(u), default_node_key(v))
+        self._graph.add_edge(u, v)
 
     # ------------------------------------------------------------------
     # Node attribute access
@@ -129,21 +113,23 @@ class NetworkxBackend(Generic[NodeT]):
         Raises:
             KeyError: If *node* is not in the graph.
         """
-        return self._graph.nodes[default_node_key(node)]
+        if node not in self._graph:
+            raise KeyError(node)
+        return self._graph.nodes[node]
 
     # ------------------------------------------------------------------
     # Membership and sizing
     # ------------------------------------------------------------------
 
     def __contains__(self, node: object) -> bool:
-        return default_node_key(cast(NodeT, node)) in self._graph
+        return node in self._graph
 
     def __len__(self) -> int:
         return len(self._graph)
 
     def __iter__(self) -> Iterator[NodeT]:
         """Iterate over all nodes (insertion order, Python ≥ 3.7+)."""
-        return iter(self._nodes.values())
+        return iter(self._graph)
 
     # ------------------------------------------------------------------
     # Traversal
@@ -155,8 +141,6 @@ class NetworkxBackend(Generic[NodeT]):
         Returns:
             Iterable of all nodes.
         """
-        if self._has_pipeline_nodes:
-            return NodeSet(self._nodes, default_node_key)
         return self._graph.nodes()
 
     def edges(self) -> Iterable[tuple[NodeT, NodeT]]:
@@ -165,49 +149,45 @@ class NetworkxBackend(Generic[NodeT]):
         Returns:
             Iterable of (u, v) tuples for every directed edge in the graph.
         """
-        if self._has_pipeline_nodes:
-            return EdgeView(self._nodes, self._graph.succ, default_node_key)
         return self._graph.edges()
 
     def successors(self, node: NodeT) -> frozenset[NodeT]:
         """Return the immediate successors (outgoing neighbours) of *node*.
 
-        Returns a read-only snapshot so callers cannot mutate internal graph
+        Returns a snapshot `frozenset` so callers cannot mutate internal graph
         state through the returned value.
 
         Args:
             node: The source node.
 
         Returns:
-            Read-only set of nodes that *node* has a directed edge to.
+            Frozen set of nodes that *node* has a directed edge to.
 
         Raises:
             KeyError: If *node* is not in the graph.
         """
-        key = default_node_key(node)
-        if key not in self._graph:
-            raise KeyError(key)
-        return self._snapshot(self._graph.successors(key))
+        if node not in self._graph:
+            raise KeyError(node)
+        return frozenset(self._graph.successors(node))
 
     def predecessors(self, node: NodeT) -> frozenset[NodeT]:
         """Return the immediate predecessors (incoming neighbours) of *node*.
 
-        Returns a read-only snapshot so callers cannot mutate internal graph
+        Returns a snapshot `frozenset` so callers cannot mutate internal graph
         state through the returned value.
 
         Args:
             node: The target node.
 
         Returns:
-            Read-only set of nodes that have a directed edge to *node*.
+            Frozen set of nodes that have a directed edge to *node*.
 
         Raises:
             KeyError: If *node* is not in the graph.
         """
-        key = default_node_key(node)
-        if key not in self._graph:
-            raise KeyError(key)
-        return self._snapshot(self._graph.predecessors(key))
+        if node not in self._graph:
+            raise KeyError(node)
+        return frozenset(self._graph.predecessors(node))
 
     def in_degree(self, node: NodeT) -> int:
         """Return the number of incoming edges for *node*.
@@ -221,22 +201,22 @@ class NetworkxBackend(Generic[NodeT]):
         Raises:
             KeyError: If *node* is not in the graph.
         """
-        key = default_node_key(node)
-        if key not in self._graph:
-            raise KeyError(key)
-        return self._graph.in_degree[key]
+        if node not in self._graph:
+            raise KeyError(node)
+        # nx.DiGraph.in_degree(node) returns an int when the node is present.
+        return self._graph.in_degree(node)  # type: ignore[return-value]
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _build_predecessor_dict(self) -> dict[Hashable, tuple[Hashable, ...]]:
+    def _build_predecessor_dict(self) -> dict[NodeT, set[NodeT]]:
         """Build the predecessor mapping required by `TopologicalSorter`.
 
         Returns:
-            Mapping of each node to its predecessors in edge insertion order.
+            Mapping of each node to a fresh copy of its predecessor set.
         """
-        return {key: tuple(self._graph.predecessors(key)) for key in self._graph}
+        return {node: set(self._graph.predecessors(node)) for node in self._graph}
 
     # ------------------------------------------------------------------
     # Ordering
@@ -255,8 +235,8 @@ class NetworkxBackend(Generic[NodeT]):
         Raises:
             graphlib.CycleError: If the graph contains a cycle.
         """
-        ts = TopologicalSorter(self._build_predecessor_dict())
-        return [self._nodes[key] for key in ts.static_order()]
+        ts: TopologicalSorter[NodeT] = TopologicalSorter(self._build_predecessor_dict())
+        return list(ts.static_order())
 
     def topological_sort_deterministic(
         self: "NetworkxBackend[ComparableNodeT]",
@@ -276,18 +256,20 @@ class NetworkxBackend(Generic[NodeT]):
         Raises:
             graphlib.CycleError: If the graph contains a cycle.
         """
-        in_deg: dict[Hashable, int] = dict(self._graph.in_degree())
-        frontier = [cast(Comparable, key) for key, d in in_deg.items() if d == 0]
+        in_deg: dict[ComparableNodeT, int] = {
+            node: self._graph.in_degree(node) for node in self._graph
+        }
+        frontier: list[ComparableNodeT] = [n for n, d in in_deg.items() if d == 0]
         heapq.heapify(frontier)
         ordered: list[ComparableNodeT] = []
 
         while frontier:
-            key = heapq.heappop(frontier)
-            ordered.append(self._nodes[key])
-            for successor in self._graph.successors(key):
+            node: ComparableNodeT = heapq.heappop(frontier)
+            ordered.append(node)
+            for successor in sorted(self._graph.successors(node)):
                 in_deg[successor] -= 1
                 if in_deg[successor] == 0:
-                    heapq.heappush(frontier, cast(Comparable, successor))
+                    heapq.heappush(frontier, successor)
 
         if len(ordered) != len(self._graph):
             # Delegate to TopologicalSorter so the CycleError has its .cycle
@@ -306,12 +288,11 @@ class NetworkxBackend(Generic[NodeT]):
             node: The node whose ancestors to find.
 
         Returns:
-            Read-only set of all nodes from which there is a directed path to
+            Frozen set of all nodes from which there is a directed path to
             *node*. Empty if *node* is a source (no incoming edges).
         """
-        key = default_node_key(node)
-        if key not in self._graph:
-            raise KeyError(key)
+        if node not in self._graph:
+            raise KeyError(node)
         import networkx as nx
 
-        return self._snapshot(nx.ancestors(self._graph, key))
+        return frozenset(nx.ancestors(self._graph, node))

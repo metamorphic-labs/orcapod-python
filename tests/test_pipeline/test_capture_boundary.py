@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import networkx as nx
+import pyarrow as pa
 import pytest
 
 import orcapod
@@ -22,6 +23,7 @@ from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
 from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
 from orcapod.core.operators import MergeJoin, SelectDataColumns
 from orcapod.core.nodes.source_node import SourceJobNode, slot_name_for
+from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.errors import (
@@ -33,11 +35,13 @@ from orcapod.errors import (
 )
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.base import ExecutionRoles, InvocationGraph
+from orcapod.pipeline.networkx_backend import NetworkxBackend
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.pipeline.pod_invocation import OperatorInvocation
 from orcapod.side_effects import SideEffectPod
-from orcapod.sources import CachedSource, DictSource
+from orcapod.sources import ArrowTableSource, CachedSource, DictSource
 from orcapod.types import Schema, SchemaLike
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import StreamProtocol
@@ -2473,25 +2477,131 @@ def test_r81_public_dag_rejects_foreign_insertions(receiver, form, edit) -> None
         )
 
 
-def test_standalone_dag_distinguishes_bound_job_nodes() -> None:
+@pytest.mark.parametrize("adapter", [OrcaDAG, NetworkxBackend])
+def test_standalone_dag_distinguishes_bound_job_nodes(adapter) -> None:
     template = blueprint()
     left = PipelineJob.from_pipeline(template, sources={"slot": src("left")})
     right = PipelineJob.from_pipeline(template, sources={"slot": src("right", 9)})
     first, second = left.output, right.output
     assert first != second
 
-    dag = OrcaDAG()
+    dag = adapter()
     dag.add_node(first, branch="left")
     dag.add_node(second, branch="right")
     assert len(dag) == 2
     assert first in dag and second in dag
     assert dag.node_attrs(first) == {"branch": "left"}
     assert dag.node_attrs(second) == {"branch": "right"}
+    dag.add_edge(first, second)
+    [(upstream, downstream)] = list(dag.edges())
+    assert upstream is first and downstream is second
+    assert dag.node_attrs(first) == {"branch": "left"}
+    assert dag.node_attrs(second) == {"branch": "right"}
 
-    edged = OrcaDAG()
+    edged = adapter()
     edged.add_edge(first, second)
     assert len(edged) == 2
     assert list(edged.successors(first)) == [second]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("kind", ["function", "operator"])
+@pytest.mark.parametrize("receiver", ["pipeline", "job"])
+@pytest.mark.parametrize("replacement", ["foreign", "fresh", "held"])
+def test_compiled_upstream_setter_preserves_captured_edges(
+    mode: str, kind: str, receiver: str, replacement: str
+) -> None:
+    source = src("left")
+    alternate = src("right", 10)
+    with new_job() as foreign_job:
+        echo.pod(alternate, label="foreign")
+    graph = Pipeline("blueprint") if receiver == "pipeline" else new_job()
+    with graph:
+        if kind == "function":
+            double.pod(source, label="result")
+            column, expected = "doubled", [6, 8]
+        else:
+            SelectDataColumns(["x"])(source, label="result")
+            column, expected = "x", [3, 4]
+        echo.pod(alternate, label="alternate")
+    before = snapshot(graph)
+    held = graph.result.upstreams
+    graph.result.upstreams = held
+    incoming = {
+        "foreign": foreign_job.foreign,
+        "fresh": src("fresh", 20),
+        "held": graph.right,
+    }[replacement]
+    message = "from outside this" if replacement == "foreign" else "Cannot rewire"
+    with pytest.raises(InconsistentSourceError, match=message):
+        graph.result.upstreams = (incoming,)
+    assert graph.result.upstreams[0] is held[0]
+    assert snapshot(graph) == before
+    job = (
+        graph
+        if isinstance(graph, PipelineJob)
+        else PipelineJob.from_pipeline(
+            graph,
+            sources={"left": source, "right": alternate},
+            database=InMemoryArrowDatabase(),
+        )
+    )
+    run(job, mode)
+    assert (
+        job.result.as_table(columns={"sort_by_tags": True})[column].to_pylist()
+        == expected
+    )
+
+
+@pytest.mark.parametrize("receiver", ["loaded-blueprint", "loaded-job", "derived"])
+@pytest.mark.parametrize("kind", ["function", "operator"])
+def test_restored_and_derived_setters_refuse_foreign_edges(
+    receiver: str, kind: str, tmp_path: Path
+) -> None:
+    with Pipeline("blueprint") as graph:
+        if kind == "function":
+            double.pod(src("left"), label="result")
+        else:
+            SelectDataColumns(["x"])(src("left"), label="result")
+    with new_job() as foreign_job:
+        echo.pod(src("foreign"), label="other")
+
+    path = tmp_path / "graph.json"
+    restored: Pipeline | PipelineJob
+    if receiver == "loaded-blueprint":
+        graph.save(path)
+        restored = Pipeline.load(path)
+    else:
+        job = PipelineJob.from_pipeline(graph)
+        if receiver == "loaded-job":
+            job.save(path)
+            restored = PipelineJob.load(path, database=InMemoryArrowDatabase())
+        else:
+            restored = job.as_pipeline()
+    held = restored.result.upstreams
+    before = snapshot(restored)
+    with pytest.raises(InconsistentSourceError, match="from outside this"):
+        restored.result.upstreams = (foreign_job.other,)
+    assert restored.result.upstreams[0] is held[0]
+    assert snapshot(restored) == before
+
+
+def test_blueprint_refuses_reserved_names_in_bound_proxy_schema() -> None:
+    source = ArrowTableSource(
+        pa.table({"x": [3, 4]}), source_id="proxy", infer_nullable=True
+    )
+    proxy = SourceProxy(
+        source.source_id,
+        source.content_hash().to_string(),
+        source.pipeline_hash().to_string(),
+        *source.output_schema(columns={"system_tags": True}),
+    )
+    proxy.bind(source)
+    graph = Pipeline("blueprint")
+    before = snapshot(graph)
+    with graph, pytest.raises(ReservedColumnNameError):
+        double.pod(proxy, label="result")
+    assert snapshot(graph) == before
 
 
 @pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])

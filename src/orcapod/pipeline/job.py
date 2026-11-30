@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
+from typing_extensions import override
+
 import orcapod
 from orcapod.core.base import live_content_hashes
 from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
@@ -60,7 +62,6 @@ from orcapod.pipeline.dag import (
     keyed_dag,
     node_key_in,
     nodes_of,
-    public_dag,
     successors_of,
 )
 from orcapod.pipeline.node_run import (
@@ -512,9 +513,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 continue
             seen.add(id(stream))
             if isinstance(stream, (FunctionNodeBase, OperatorNodeBase)):
-                self._publish_capture_effect(
-                    lambda stream=stream: stream._watch_rewire(self._prepare_rewire)  # pyright: ignore[reportPrivateUsage]  # the descriptor validates its dependent jobs
-                )
+                if stream._compiled_graph_key is None:  # pyright: ignore[reportPrivateUsage]  # compiled nodes have their own setter preflight
+                    self._publish_capture_effect(
+                        lambda stream=stream: stream._watch_rewire(self._prepare_rewire)  # pyright: ignore[reportPrivateUsage]  # the descriptor validates its dependent jobs
+                    )
             elif (
                 isinstance(stream, DerivedSource)
                 and (origin := stream.stored_result_origin) is not None
@@ -528,11 +530,34 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self, node: StreamBase, inputs: tuple[cp.StreamProtocol, ...]
     ) -> Callable[[], Callable[[], None]]:
         """Check new input ownership before the proposed edge is installed."""
-        for stream in inputs:
-            if any(stream is previous for previous in node.upstreams):
-                continue
-            _ = self._capture_input_key(stream, {})
+        _ = self._rewire_input_keys(node, inputs)
         return self._prepare_rewired_roles
+
+    @override
+    def _validate_compiled_rewire(
+        self, node: StreamBase, inputs: tuple[cp.StreamProtocol, ...]
+    ) -> None:
+        """Preserve the shadowed-step refusal for proposals between held nodes."""
+        import networkx as nx
+
+        keys = self._rewire_input_keys(node, inputs)
+        node_key = graph_key(node)
+        if (
+            self._loaded
+            or self._persistent_node_map.get(node_key) is not node
+            or any(
+                key is None
+                or self._persistent_node_map.get(key) is not stream
+                or nx.has_path(self._hash_graph, node_key, key)
+                for key, stream in zip(keys, inputs, strict=True)
+            )
+        ):
+            return
+        with live_content_hashes():
+            graph = self._prospective_binding_nodes(
+                (), self._binding_slots().values(), rewire=(node, inputs)
+            )
+            graph.refuse_shadowed_steps()
 
     def _prepare_rewired_roles(self) -> Callable[[], None]:
         """Validate the job against a descriptor's proposed upstreams."""
@@ -1066,6 +1091,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]
         ],
         binding_slots: Iterable[SourceJobNode],
+        *,
+        rewire: tuple[StreamBase, tuple[cp.StreamProtocol, ...]] | None = None,
     ) -> _ExecutionGraph:
         """Resolve proposed upstreams and check live execution identities."""
         # Use fresh copies for changed slots and affected steps. Inspecting the
@@ -1101,8 +1128,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if isinstance(node, SourceJobNode):
                 continue
             candidate: ContentIdentifiableProtocol = node
-            upstreams = node.upstreams
-            if not self._loaded and any(id(up) in shadow for up in upstreams):
+            rewire_inputs = (
+                rewire[1] if rewire is not None and node is rewire[0] else None
+            )
+            upstreams = node.upstreams if rewire_inputs is None else rewire_inputs
+            if not self._loaded and (
+                rewire_inputs is not None or any(id(up) in shadow for up in upstreams)
+            ):
                 inputs = tuple(shadow.get(id(up), up) for up in upstreams)
                 if isinstance(node, SideEffectJobNode):
                     pod = node.producer
@@ -1510,7 +1542,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             bp_dag.add_node(node)
         for up_h, down_h in new_graph_edges:
             bp_dag.add_edge(new_node_map[up_h], new_node_map[down_h])
-        pipeline._node_graph = public_dag(bp_dag)
+        pipeline._publish_compiled_dag(bp_dag)
 
         pipeline._compiled = True
 
@@ -3027,7 +3059,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             v_node = job._persistent_node_map.get(v_hash)
             if u_node is not None and v_node is not None:
                 job_dag.add_edge(u_node, v_node)
-        job._node_graph = public_dag(job_dag)
+        job._publish_compiled_dag(job_dag)
 
         restored_slots = job._binding_slots()
         job._bind_sources(

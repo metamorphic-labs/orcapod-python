@@ -34,7 +34,6 @@ from orcapod.pipeline.dag import (
     OrcaDAG,
     default_node_key,
     keyed_dag,
-    public_dag,
     project_legacy_graph,
 )
 from orcapod.pipeline.pod_invocation import PodInvocation
@@ -845,7 +844,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             down_node = reconstructed.get(down_hash)
             if up_node is not None and down_node is not None:
                 node_dag.add_edge(up_node, down_node)
-        pipeline._node_graph = public_dag(node_dag)
+        pipeline._publish_compiled_dag(node_dag)
 
         pipeline._graph_edges = edges
         pipeline._hash_graph = nx.DiGraph()

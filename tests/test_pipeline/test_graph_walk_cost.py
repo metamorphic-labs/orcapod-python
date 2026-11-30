@@ -28,11 +28,18 @@ from typing import Any
 
 import pytest
 
-from orcapod import PipelineJob, function_pod
+from orcapod import FunctionPod, PipelineJob, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import DictSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import InputValidationError, SourceSpecMismatchError
+from orcapod.errors import (
+    InconsistentSourceError,
+    InputValidationError,
+    SourceSpecMismatchError,
+)
+from orcapod.operators import MapData
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 
 STAGES = 20
@@ -526,14 +533,6 @@ def _rename_job() -> PipelineJob:
     return job
 
 
-def _function_job() -> PipelineJob:
-    """Return a job with one function node, ``plus_one``, over ``src``."""
-    job = PipelineJob(name="rebind_function", database=InMemoryArrowDatabase())
-    with job:
-        _branch_a.pod(_one_row_source(1), label="plus_one")
-    return job
-
-
 class TestMemoInvalidation:
     """A memoized schema is predicted again when an input of the prediction changes."""
 
@@ -576,8 +575,7 @@ class TestMemoInvalidation:
 
     def test_setting_an_operator_nodes_upstreams_changes_its_schema(self) -> None:
         """Setting an operator node's ``upstreams`` changes its own schema."""
-        job = _rename_job()
-        node = job.nodes["renamed"]
+        node = OperatorJobNode(MapData({"x": "y"}), (_one_row_source(1),))
         assert node.output_schema()[1]["y"] is int
 
         node.upstreams = (_one_row_source(1.5),)
@@ -586,8 +584,9 @@ class TestMemoInvalidation:
 
     def test_setting_a_function_nodes_upstreams_changes_its_schema(self) -> None:
         """Setting a function node's ``upstreams`` changes its own schema."""
-        job = _function_job()
-        node = job.nodes["plus_one"]
+        pod = _branch_a.pod
+        assert isinstance(pod, FunctionPod)
+        node = FunctionJobNode(pod, _one_row_source(1))
         assert node.output_schema()[0]["id"] is int
         other = DictSource(
             [{"id": "one", "x": 1}],
@@ -600,19 +599,14 @@ class TestMemoInvalidation:
 
         assert node.output_schema()[0]["id"] is str
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "Setting a wired node's upstreams clears its own memo only; the nodes "
-            "downstream of it keep theirs (ITL-1111). Nothing in orcapod sets "
-            "upstreams after construction."
-        ),
-    )
-    def test_setting_upstreams_changes_downstream_schemas(self) -> None:
-        """Setting a node's ``upstreams`` should change the schemas downstream of it."""
+    def test_compiled_node_refuses_upstream_changes_and_preserves_schemas(self) -> None:
+        """A refused topology edit leaves the downstream schema intact."""
         job = _rename_job()
         assert job.nodes["renamed_again"].output_schema()[1]["z"] is int
 
-        job.nodes["renamed"].upstreams = (_one_row_source(1.5),)
+        with pytest.raises(
+            InconsistentSourceError, match="Cannot rewire compiled step"
+        ):
+            job.nodes["renamed"].upstreams = (_one_row_source(1.5),)
 
-        assert job.nodes["renamed_again"].output_schema()[1]["z"] is float
+        assert job.nodes["renamed_again"].output_schema()[1]["z"] is int

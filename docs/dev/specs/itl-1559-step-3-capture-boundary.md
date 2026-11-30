@@ -238,6 +238,18 @@ for reconstruction transfers declarations and mapped argument positions from tha
 export. An independently constructed graph or a replacement of an export
 follows the normal capture boundary and cannot authorize foreign outputs or
 declarations (row 84). The receiver creates its own slots and nodes.
+The compiled function and operator setters use the same input classifier. A
+replacement would change the published topology, so these setters refuse it
+before changing the node. Reassigning the same objects in the same order is
+allowed. Jobs keep the existing shadowed-step diagnostic for an in-graph
+proposal that would share another step's execution identity. Source overrides
+go through slot binding. A standalone descriptor can still be edited subject
+to its receivers' validation.
+
+The standalone DAG and NetworkX adapter use the caller's objects as keys.
+Blueprint slot declarations preserve main's reserved-column refusal, including
+when a bound source proxy supplies a schema containing system tags.
+
 An in-graph filter and capture from a live node after
 a run are instances of rows 1 and 2. A loaded graph is read-only for capture (61–62).
 An exported blueprint projected from a job is also read-only for capture (70).

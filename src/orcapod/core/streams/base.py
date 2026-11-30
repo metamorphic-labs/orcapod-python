@@ -804,6 +804,15 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         ],
         ...,
     ] = ()
+    _compiled_rewire_validator: (
+        WeakMethod[Callable[[StreamBase, tuple[StreamProtocol, ...]], None]] | None
+    ) = None
+
+    def _watch_compiled_rewire(
+        self, validate: Callable[[StreamBase, tuple[StreamProtocol, ...]], None]
+    ) -> None:
+        """Remember the graph that published this node's inputs."""
+        self._compiled_rewire_validator = WeakMethod(validate)
 
     def _watch_rewire(
         self,
@@ -823,6 +832,19 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     ) -> None:
         """Validate every affected graph before publishing new upstreams."""
         previous = self.upstreams
+        if self._compiled_graph_key is not None:
+            if len(inputs) == len(previous) and all(
+                incoming is held
+                for incoming, held in zip(inputs, previous, strict=True)
+            ):
+                return
+            entry = self._compiled_rewire_validator
+            if entry is not None and (validate_compiled := entry()) is not None:
+                validate_compiled(self, inputs)
+            raise InconsistentSourceError(
+                f"Cannot rewire compiled step {self.label!r} (ITL-1559). "
+                "Build a new graph with the desired inputs."
+            )
         prepare = [
             validate(self, inputs)
             for entry in self._rewire_validators

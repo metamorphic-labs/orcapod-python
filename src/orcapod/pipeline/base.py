@@ -807,6 +807,23 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             )
         return resolved
 
+    def _rewire_input_keys(
+        self, node: StreamBase, inputs: tuple[StreamProtocol, ...]
+    ) -> tuple[str | None, ...]:
+        """Classify introduced edges using the capture boundary."""
+        return tuple(
+            self._held_key(stream)
+            if any(stream is previous for previous in node.upstreams)
+            else self._capture_input_key(stream, {})
+            for stream in inputs
+        )
+
+    def _validate_compiled_rewire(
+        self, node: StreamBase, inputs: tuple[StreamProtocol, ...]
+    ) -> None:
+        """Check input ownership before a compiled node refuses a topology edit."""
+        _ = self._rewire_input_keys(node, inputs)
+
     def _foreign_capture_input(
         self, stream: StreamProtocol, receiver: str
     ) -> InconsistentSourceError:
@@ -1379,7 +1396,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             down_node = node_map.get(down_hash)
             if up_node is not None and down_node is not None:
                 node_dag.add_edge(up_node, down_node)
-        self._node_graph = public_dag(node_dag)
+        self._publish_compiled_dag(node_dag)
 
         # 5. Enrich hash_graph node attributes (used by serialization).
         for node_hash, node in node_map.items():
@@ -1403,6 +1420,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         self._compiled = True
         publish_roles()
+
+    def _publish_compiled_dag(self, dag: OrcaDAG[NodeT]) -> None:
+        """Publish read-only topology and register the compiled setter preflight."""
+        from orcapod.core.nodes.operator_node import OperatorNodeBase
+
+        for node in dag:
+            if isinstance(node, (FunctionNodeBase, OperatorNodeBase)):
+                node._watch_compiled_rewire(self._validate_compiled_rewire)
+        self._node_graph = public_dag(dag)
 
     def _node_from_invocation(
         self, invocation: PodInvocation, upstreams: tuple[cp.StreamProtocol, ...]

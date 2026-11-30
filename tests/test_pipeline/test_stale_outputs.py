@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from typing_extensions import override
 
-from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod import FunctionPod, Pipeline, PipelineJob, SourceNode, function_pod
 from orcapod.channels import Channel
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -588,18 +588,22 @@ def test_derived_source_tracks_slot_added_by_upstream_replacement(
     run_async: bool,
 ) -> None:
     _, job, a, b, _, _ = _job(as_function=True)
-    origin = job.nodes["step"]
     slot = job.nodes["input"]
-    assert isinstance(origin, FunctionJobNode)
     assert isinstance(slot, SourceJobNode)
-    origin.upstreams = (a,)
-    _run(job, run_async)
+    database = InMemoryArrowDatabase()
+    pod = add.pod
+    assert isinstance(pod, FunctionPod)
+    origin = FunctionJobNode(
+        pod, a, pipeline_database=database, result_database=database
+    )
+    _ = origin.run()
     derived = origin.as_source()
     assert derived.as_table()["value"].to_pylist() == [12]
 
     origin.upstreams = (slot,)
     job.bind(sources={"input": b})
     _run(job, run_async)
+    _ = origin.run()
     assert derived.check_for_new_data()
     assert derived.as_table()["value"].to_pylist() == [112]
     rows = derived.iter_data()
@@ -633,13 +637,11 @@ def test_derived_head_reads_stored_results_after_rebound_origin_runs(
 
 @pytest.mark.asyncio
 async def test_operator_async_preflight_rejection_clears_held_rows() -> None:
-    _, job, _, _, _, _ = _job(as_function=False)
-    _, other_job, _, b, _, _ = _job(as_function=False)
-    consumer = job.nodes["step"]
+    _, other_job, a, b, _, _ = _job(as_function=False)
+    consumer = OperatorJobNode(SelectDataColumns(["x", "y"]), (a,))
     external = other_job.nodes["input"]
-    assert isinstance(consumer, OperatorJobNode)
     assert isinstance(external, SourceJobNode)
-    _run(job, run_async=False)
+    _ = consumer.run()
     assert consumer.as_table().num_rows == 1
 
     upstreams = consumer.upstreams

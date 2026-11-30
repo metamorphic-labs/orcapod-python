@@ -1610,8 +1610,6 @@ class SourceNode(SourceNodeBase):
         """
         if isinstance(stream, SourceNode):
             return stream
-        from orcapod.core.sources.source_proxy import SourceProxy
-
         tag_schema, data_schema = stream.output_schema()
         slot_name = name if name is not None else slot_name_for(stream)
         if isinstance(stream, SourceNodeBase):
@@ -1619,21 +1617,6 @@ class SourceNode(SourceNodeBase):
         else:
             _require_stream_arrow_types(stream, slot_name)
             arrow_schemas = typed_arrow_schemas(stream)
-            if (
-                isinstance(stream, SourceProxy)
-                and (delegate := stream.delegate) is not None
-            ):
-                # A declaration derives system tags from the user fields.
-                source_ids, record_ids, _ = _system_tag_columns(
-                    delegate, delegate.keys()[0]
-                )
-                tag_schema = tag_schema.drop(*source_ids, *record_ids)
-                tags, data = arrow_schemas
-                for system_tag in (*source_ids, *record_ids):
-                    index = tags.get_field_index(system_tag)
-                    if index >= 0:
-                        tags = tags.remove(index)
-                arrow_schemas = (tags, data)
         node = cls(
             name=slot_name,
             tag_schema=tag_schema,
