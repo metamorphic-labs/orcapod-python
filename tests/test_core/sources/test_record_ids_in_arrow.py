@@ -13,19 +13,23 @@ from __future__ import annotations
 
 import datetime
 import json
-from typing import Any
+import os
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from orcapod.core.sources.arrow_table_source import ArrowTableSource
 from orcapod.core.sources.stream_builder import (
     _row_identifiers_per_row,
+    _wide_key_columns,
     key_row_identifier,
     row_identifiers,
 )
 from orcapod.errors import RowIdentifierError
+from orcapod.system_constants import constants
 
 _SECONDS_YEAR_1 = -62_135_596_800
 _SECONDS_YEAR_10000 = 253_402_300_800
@@ -324,3 +328,103 @@ class TestFixedCases:
         day = datetime.date(2000, 2, 29)
         table = pa.table({"d": pa.array([day], pa.date32())})
         assert row_identifiers(table, ["d"]) == ['{"d":"2000-02-29"}']
+
+
+# A ``string`` key column whose chunks hold more than 2 GiB in all, which one
+# ``string`` array cannot (32-bit offsets). Each chunk is the same 32 MiB array, so
+# the table itself holds 32 MiB of text.
+_CHUNK_BYTES = 32 * 1024 * 1024
+_CHUNKS_ABOVE_2_GIB = 65
+
+
+def _wide_string_key(first: pa.Array[Any] | None = None) -> pa.ChunkedArray[Any]:
+    chunk = pa.array(["x" * _CHUNK_BYTES], pa.string())
+    chunks = [chunk] * _CHUNKS_ABOVE_2_GIB
+    return pa.chunked_array(chunks if first is None else [first, *chunks])
+
+
+def _keyed_source(key: pa.ChunkedArray[Any]) -> ArrowTableSource:
+    table = pa.Table.from_arrays(
+        [
+            key,
+            pa.chunked_array([pa.array(range(len(key)), pa.int64())]),
+            pa.chunked_array([pa.array([1] * len(key), pa.int64())]),
+        ],
+        names=["key", "part", "value"],
+    )
+    assert table.column("key").nbytes > 2**31
+    return ArrowTableSource(
+        table,
+        tag_columns=["key", "part"],
+        tag_only_columns=True,
+        record_id_columns=["key", "part"],
+    )
+
+
+def _record_ids(source: ArrowTableSource) -> list[str]:
+    table = source.as_table(columns={"system_tags": True})
+    [name] = [
+        c
+        for c in table.column_names
+        if c.startswith(constants.SYSTEM_TAG_RECORD_ID_PREFIX)
+    ]
+    return cast("list[str]", table.column(name).to_pylist())
+
+
+class TestStringKeyAbove2GiB:
+    """A ``string`` key column above 2 GiB across its chunks is read as on main."""
+
+    def test_a_null_key_is_refused_as_by_the_per_row_form(self) -> None:
+        # Overflowed concatenating the key's chunks (ArrowInvalid) before the null
+        # was found.
+        with pytest.raises(RowIdentifierError) as error:
+            _ = _keyed_source(_wide_string_key(pa.array([None], pa.string())))
+        assert str(error.value) == (
+            "key column 'key' is null in row 0: a key value identifies the row and "
+            "cannot be null"
+        )
+
+    def test_the_key_columns_combine_and_take_without_overflow(self) -> None:
+        # The helper the vectorized form reads the keys through: a narrow string
+        # column comes back as ``large_string``, with every chunk and value kept, so
+        # combining it or taking rows from it never needs 32-bit offsets.
+        key = _wide_string_key()
+        table = pa.Table.from_arrays(
+            [key, pa.chunked_array([pa.array(range(len(key)), pa.int64())])],
+            names=["key", "part"],
+        )
+        keys = _wide_key_columns(table, ["part", "key", "part"])
+        assert keys.column_names == ["part", "key"]
+        assert keys.schema.field("key").type == pa.large_string()
+        assert keys.column("key").num_chunks == key.num_chunks
+        taken = keys.take(pa.array([0, len(key) - 1]))
+        assert taken.column("key").to_pylist() == ["x" * _CHUNK_BYTES] * 2
+
+
+_LARGE_MEMORY = pytest.mark.skipif(
+    os.environ.get("ORCAPOD_LARGE_MEMORY_TESTS") != "1",
+    reason="builds several GiB of key text; set ORCAPOD_LARGE_MEMORY_TESTS=1",
+)
+
+
+@_LARGE_MEMORY
+class TestStringKeyAbove2GiBLarge:
+    """The same key column read in full: several GiB of identifiers."""
+
+    def test_a_valid_key_gives_the_per_row_identifiers(self) -> None:
+        # Overflowed concatenating the key's chunks (ArrowInvalid).
+        source = _keyed_source(_wide_string_key())
+        assert _record_ids(source) == [
+            key_row_identifier([("key", "x" * _CHUNK_BYTES), ("part", i)])
+            for i in range(_CHUNKS_ABOVE_2_GIB)
+        ]
+
+    def test_a_key_that_json_escapes_is_written_by_the_per_row_form(self) -> None:
+        # The escaped rows are taken from the key columns: taking from the narrow
+        # column overflowed too.
+        source = _keyed_source(_wide_string_key(pa.array(['a"b'], pa.string())))
+        ids = _record_ids(source)
+        assert ids[0] == key_row_identifier([("key", 'a"b'), ("part", 0)])
+        assert ids[-1] == key_row_identifier(
+            [("key", "x" * _CHUNK_BYTES), ("part", _CHUNKS_ABOVE_2_GIB)]
+        )

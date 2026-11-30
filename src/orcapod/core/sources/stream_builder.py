@@ -421,11 +421,16 @@ def row_identifiers(table: pa.Table, record_id_columns: Sequence[str]) -> list[s
             )
     if table.num_rows == 0:
         return []
+    if any(table.column(c).null_count for c in record_id_columns):
+        # A null key: the per-row form finds the first one in row order and words
+        # the error.
+        return _row_identifiers_per_row(table, record_id_columns)
+    keys = _wide_key_columns(table, record_id_columns)
     texts: dict[str, pa.Array[Any]] = {}
     needs_escape: pa.Array[Any] | None = None
-    for column in dict.fromkeys(record_id_columns):
+    for column in keys.column_names:
         try:
-            text, escape = _key_value_texts(table.column(column))
+            text, escape = _key_value_texts(keys.column(column))
         except OverflowError as exc:
             raise _key_out_of_range_error(table, column) from exc
         texts[column] = text
@@ -436,15 +441,11 @@ def row_identifiers(table: pa.Table, record_id_columns: Sequence[str]) -> list[s
     identifiers = _joined_key_texts(texts)
     if needs_escape is not None and pc.any(needs_escape).as_py():
         identifiers = _with_escaped_rows(
-            identifiers, needs_escape, table, record_id_columns
+            identifiers, needs_escape, keys, record_id_columns
         )
-    # The key columns' own nulls: a row written again holds ``null`` as text.
-    if (
-        any(table.column(c).null_count for c in texts)
-        or pc.count_distinct(identifiers).as_py() != table.num_rows
-    ):
-        # A null or a repeated key: the per-row form finds the first one in row
-        # order and words the error.
+    if pc.count_distinct(identifiers).as_py() != table.num_rows:
+        # A repeated key: the per-row form finds the first one in row order and
+        # words the error.
         return _row_identifiers_per_row(table, record_id_columns)
     # Through NumPy: the same ``str`` values, without a pyarrow scalar per row.
     return cast("list[str]", identifiers.to_numpy(zero_copy_only=False).tolist())
@@ -491,6 +492,33 @@ def _require_iso_years(values: pa.Array[Any], start: int, stop: int) -> None:
         raise OverflowError("key value outside years 1 to 9999")
 
 
+def _wide_key_columns(table: pa.Table, record_id_columns: Sequence[str]) -> pa.Table:
+    """Return the key columns, each once, with a ``string`` column as ``large_string``.
+
+    A ``string`` column may hold more than 2 GiB across its chunks, which one
+    ``string`` array cannot (its offsets are 32-bit): concatenating or taking from
+    it raises. The cast is made chunk by chunk, before anything concatenates the
+    chunks, so every array built from the keys has 64-bit offsets. The values are
+    unchanged.
+
+    Args:
+        table: The source's rows.
+        record_id_columns: The key columns, in key order.
+
+    Returns:
+        A table of the key columns in key order, each named once.
+    """
+    keys = table.select(list(dict.fromkeys(record_id_columns)))
+    for i, field in enumerate(keys.schema):
+        if pa.types.is_string(field.type):
+            keys = keys.set_column(
+                i,
+                field.with_type(pa.large_string()),
+                keys.column(i).cast(pa.large_string()),
+            )
+    return keys
+
+
 def _key_value_texts(
     column: "pa.ChunkedArray[Any]",
 ) -> tuple[pa.Array[Any], pa.Array[Any] | None]:
@@ -504,7 +532,9 @@ def _key_value_texts(
     values, which the caller writes again row by row.
 
     Args:
-        column: A key column of an allowed type (``key_column_type_allowed``).
+        column: A key column of an allowed type (``key_column_type_allowed``), a
+            string column as ``large_string`` (``_wide_key_columns``), so that its
+            chunks combine into one array whatever their total size.
 
     Returns:
         One ``large_string`` text per row (null for a null value), and for a string
@@ -590,7 +620,7 @@ def _joined_key_texts(texts: dict[str, pa.Array[Any]]) -> pa.Array[Any]:
 def _with_escaped_rows(
     identifiers: pa.Array[Any],
     rows: pa.Array[Any],
-    table: pa.Table,
+    keys: pa.Table,
     record_id_columns: Sequence[str],
 ) -> pa.Array[Any]:
     """Write the identifiers of the marked rows again with ``key_row_identifier``.
@@ -598,15 +628,14 @@ def _with_escaped_rows(
     Args:
         identifiers: The joined identifiers, wrong at the marked rows.
         rows: Marks the rows holding a string key value that JSON escapes.
-        table: The source's rows.
+        keys: The key columns (``_wide_key_columns``), so that taking rows from a
+            string column never concatenates it with 32-bit offsets.
         record_id_columns: The key columns, in key order.
 
     Returns:
         ``identifiers`` with each marked row's identifier replaced.
     """
-    marked = table.select(list(dict.fromkeys(record_id_columns))).take(
-        pc.indices_nonzero(rows)
-    )
+    marked = keys.take(pc.indices_nonzero(rows))
     columns = {
         c: _key_values(marked.column(c)) for c in dict.fromkeys(record_id_columns)
     }
