@@ -546,6 +546,13 @@ from the saved login. With neither, Orcapod raises `SpiralDBSignInError` instead
 the client start a sign-in. A saved login that has expired is not detected: the client may
 then print a sign-in prompt and wait. Stop it and run `uv run spiral login` again.
 
+The SpiralDB sources of one process that use one service address and one sign-in share one
+spiral-sdk client, and a dataset's schema table is read once for each of its versions: a new
+source of an already-read dataset opens the schema table to see its version, and reads it
+again only when the version moved. A changed environment or saved login, or a client one of
+whose calls failed, gives the next new source a new client. Closing a source affects no other;
+the client goes with the last source that uses it, and a forked process starts with none.
+
 Orcapod only reads SpiralDB for now. Writing a SpiralDB table (`SpiralDBConnector`, or a job
 whose database is on one) raises `SpiralDBWriteNotSupportedError`; store a job's results in
 another database, such as `DeltaTableDatabase`.
@@ -645,7 +652,9 @@ would return more raises `SourceTooLargeError`, which says so and gives the ways
 `limit=`, `where=`, or a larger `max_rows` (`max_rows=None` removes the cap). When nothing
 but `limit=` bounds the read, the source decides before it hands on any row, by counting the
 table's keys. SpiralDB keeps no row count of a keyed table, so the count is a read of one key
-column; it stops one past the cap and is remembered for the version. The cap is there
+column; it stops one past the cap and is remembered for the version. `as_table()` hands on no
+row before it ends, so it does not count first: it reads at most one row past the cap and
+raises the same error. The cap is there
 because a pipeline job keeps every row it processes in memory, about 5 KB per row for each
 node, so 100,000 rows cost about 0.5 GB per node. A table of millions of rows can be iterated
 with `max_rows=None`, but it cannot yet be run through a job on a laptop.
