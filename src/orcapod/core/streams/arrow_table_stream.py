@@ -575,8 +575,15 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         """
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
-        if config.sort_by_tags and n:
-            # No row asked for: nothing to sort (a projected output reads no row).
+        if config.sort_by_tags and (
+            n or self._row_loader is None or config.content_hash
+        ):
+            # A stream that holds its rows always sorts them all, as main does. Only a
+            # projected output with its whole read pending (ITL-1798) asked for no row
+            # and no row hash reads no row: its zero-row table is sorted instead, which
+            # refuses exactly what sorting its rows would (the refusal is the tag
+            # type's). A row hash is computed from the rows, so asking for one reads
+            # them whole and hashes them all, raising what main raises.
             table = self._assemble_table(config, limit=None).slice(0, n)
         else:
             table = self._assemble_table(config, limit=n)

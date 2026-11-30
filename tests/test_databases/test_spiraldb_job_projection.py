@@ -773,7 +773,8 @@ _DESCRIBE: dict[str, Callable[[Any], Any]] = {
     ),
     "_identity_chains": lambda s: (s.content_hash(), s.pipeline_hash()),
     "head(0)": lambda s: s.head(0),
-    "head(0, all_info)": lambda s: s.head(0, all_info=True),
+    # Sorted, without a row hash: the zero-row table is sorted, no row is read.
+    "head(0, sorted)": lambda s: s.head(0, columns={"sort_by_tags": True}),
     "hasattr": lambda s: tuple(
         hasattr(s, name)
         for name in ("data_tags", "as_polars_df", "_repr_html_", "source_id", "_x")
@@ -794,6 +795,9 @@ _ROWS: dict[str, Callable[[Any], Any]] = {
     "flow": lambda s: s.flow(),
     "run": lambda s: s.run(),
     "head": lambda s: s.head(3, all_info=True),
+    # ``all_info`` asks for a row hash, sorted: every row is hashed, as on main
+    # (review of PR 687 at 267a5edc, finding 2).
+    "head(0, all_info)": lambda s: s.head(0, all_info=True),
     "as_df": lambda s: s.as_df(all_info=True),
     "as_polars_df": lambda s: s.as_polars_df(),
     "as_lazy_frame": lambda s: s.as_lazy_frame().collect(),
@@ -1067,3 +1071,64 @@ def test_the_async_output_keeps_release_built(
     output.release_built()
     _same(output.as_table(all_info=True), expected.as_table(all_info=True))
     assert _row_scans() == [_ALL]
+
+
+_WITH_MAP = pa.schema(
+    [
+        pa.field("unit", pa.large_string(), False),
+        pa.field("t", pa.int64(), False),
+        pa.field("x", pa.float64(), False),
+        pa.field("m", pa.map_(pa.int32(), pa.int32())),
+    ]
+)
+
+
+def test_a_source_over_a_table_with_a_map_column_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No projected output holds a map: the source refuses the table when it is built,
+    as on main (a map cannot be hashed), so a sorted ``head(0)`` asking for a row hash
+    cannot meet one there (review of PR 687 at 267a5edc, finding 2)."""
+    monkeypatch.setattr(connector_module, "_warned_unrecorded", set())
+    rows = pa.Table.from_pylist(
+        [{"unit": "u1", "t": 1, "x": 0.5, "m": [(1, 1)]}], schema=_WITH_MAP
+    )
+    with fake.install(tmp_path / "spiral"):
+        made = fake.ExternalProject("p")
+        made.create_table(
+            "default.maps", key_schema=[_WITH_MAP.field("unit"), _WITH_MAP.field("t")]
+        ).write(rows)
+        fake.migrate("p", {"maps": _WITH_MAP})
+        with pytest.raises(ValueError, match="map"):
+            SpiralDBTableSource("p", "maps", tag_only_columns=True)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"sort_by_tags": True, "content_hash": True},
+        {"sort_by_tags": True, "content_hash": True, "source": True},
+    ],
+    ids=["hash", "hash_and_source"],
+)
+def test_a_sorted_head_0_with_a_row_hash_takes_mains_path_on_a_projected_output(
+    project: Any, config: dict[str, Any]
+) -> None:
+    """Asked for a row hash, a projected output's sorted ``head(0)`` reads its rows
+    whole and hashes them all, as main does on the populated table, so it raises what
+    main raises; without one it sorts its zero-row table and reads no row (review of
+    PR 687 at 267a5edc, finding 2)."""
+    output, whole, _ = _projected(project)
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    sorted_only = output.head(0, columns={"sort_by_tags": True})
+    assert _row_scans() == []
+    expected_sorted = whole.head(0, columns={"sort_by_tags": True})
+    assert sorted_only.table.equals(expected_sorted.table, check_metadata=True)
+    assert sorted_only.total_rows == expected_sorted.total_rows
+    shown = output.head(0, columns=config)
+    assert _row_scans() == [_ALL]
+    expected = whole.head(0, columns=config)
+    assert shown.table.equals(expected.table, check_metadata=True)
+    assert shown.total_rows == expected.total_rows
+    assert shown.header() == expected.header()
