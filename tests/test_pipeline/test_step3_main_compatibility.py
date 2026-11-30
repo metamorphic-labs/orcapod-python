@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Collection, Iterator, Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone, tzinfo
 from itertools import count, product
 from pathlib import Path
@@ -31,8 +31,10 @@ from orcapod.core.nodes.source_node import slot_name_for
 from orcapod.core.operators import Join, SelectDataColumns, SelectTagColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError, UnboundSourceError
+from orcapod.operators import MergeJoin
 from orcapod.pipeline import StatusObserver
 from orcapod.pipeline.base import InvocationGraph
+from orcapod.pipeline.dag import OrcaDAG
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.pipeline.pod_invocation import FunctionInvocation
 from orcapod.pipeline.run_summary import RunSummary
@@ -1130,10 +1132,112 @@ def test_r65_duplicate_explicit_labels_and_public_lifecycle_match_main(
         assert actual == probe(baseline, "public", str(tmp_path / "main.json"), mode)
 
 
+@dataclass(frozen=True, order=True)
+class Vertex:
+    key: str
+    metadata: str = field(compare=False)
+
+
+def standalone_edge_operands(alias_end: str) -> dict[str, Any]:
+    held = Vertex("held", "vertex registration")
+    alias = Vertex("held", "edge registration")
+    other = Vertex("other", "other endpoint")
+    graph: OrcaDAG[Vertex] = OrcaDAG()
+    graph.add_node(other)
+    graph.add_node(held)
+    up, down = (alias, other) if alias_end == "source" else (other, alias)
+    graph.add_edge(up, down)
+    # Equal operands on a repeated insertion keep the original edge keys.
+    duplicate = (held, other) if alias_end == "source" else (other, held)
+    graph.add_edge(*duplicate)
+    return {
+        "nodes": [node.metadata for node in graph.nodes()],
+        "edges": [[u.metadata, v.metadata] for u, v in graph.edges()],
+        "successors": [node.metadata for node in graph.successors(up)],
+        "predecessors": [node.metadata for node in graph.predecessors(down)],
+        "ancestors": [node.metadata for node in graph.ancestors(down)],
+        "topological": [node.metadata for node in graph.topological_sort()],
+        "deterministic": [
+            node.metadata for node in graph.topological_sort_deterministic()
+        ],
+    }
+
+
+@pytest.mark.parametrize("alias_end", ["source", "target"])
+def test_standalone_dag_retains_edge_operands(
+    baseline: Path | None, alias_end: str
+) -> None:
+    actual = standalone_edge_operands(alias_end)
+    if baseline is not None:
+        assert actual == probe(baseline, "standalone-edges", alias_end)
+    assert actual["nodes"] == ["other endpoint", "vertex registration"]
+    if alias_end == "source":
+        assert actual["edges"] == [["vertex registration", "other endpoint"]]
+        assert actual["predecessors"] == actual["ancestors"] == ["edge registration"]
+        assert actual["topological"] == ["edge registration", "other endpoint"]
+    else:
+        assert actual["edges"] == [["other endpoint", "edge registration"]]
+        assert actual["successors"] == ["edge registration"]
+        assert actual["deterministic"] == ["other endpoint", "edge registration"]
+
+
+def standalone_join(binding: str, order: str, state: str) -> dict[str, Any]:
+    with Pipeline("blueprint") as blueprint:
+        double.pod(source("slot", 0), label="output")
+    left = source("left", 3)
+    right = left if binding == "same" else source("right", 8)
+    first, second = (
+        PipelineJob.from_pipeline(
+            blueprint, sources={"slot": bound}, database=InMemoryArrowDatabase()
+        )
+        for bound in (left, right)
+    )
+    inputs = (first.output, second.output)
+    if order == "reverse":
+        inputs = inputs[::-1]
+    if state == "warm":
+        first.run()
+        second.run()
+    CALLS.clear()
+    operator = MergeJoin()
+    operator.validate_inputs(*inputs)
+    joined = OperatorJobNode(operator, inputs, label="combined")
+    return {
+        "rows": joined.run().as_table()["out"].to_pylist(),
+        "equal_content": inputs[0].content_hash() == inputs[1].content_hash(),
+        "computed_inputs": sorted(CALLS),
+    }
+
+
+@pytest.mark.parametrize("binding", ["distinct", "same"])
+@pytest.mark.parametrize("order", ["forward", "reverse"])
+@pytest.mark.parametrize("state", ["cold", "warm"])
+@pytest.mark.filterwarnings("ignore:MergeJoin is provisional")
+def test_standalone_join_of_two_job_instances_matches_main(
+    baseline: Path | None, binding: str, order: str, state: str
+) -> None:
+    rows = [[6, 6], [8, 8]] if binding == "same" else [[6, 16], [8, 18]]
+    if order == "reverse":
+        rows = [row[::-1] for row in rows]
+    cold_calls = [3, 4] if binding == "same" else [3, 4, 8, 9]
+    expected = {
+        "rows": rows,
+        "equal_content": binding == "same",
+        "computed_inputs": [] if state == "warm" else cold_calls,
+    }
+    if baseline is not None:
+        assert expected == probe(baseline, "standalone-join", binding, order, state)
+    assert standalone_join(binding, order, state) == expected
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[0] == "edges":
         print(json.dumps(public_edge_iteration(args[1])))
+    elif args[0] == "standalone-edges":
+        print(json.dumps(standalone_edge_operands(args[1])))
+    elif args[0] == "standalone-join":
+        print(json.dumps(standalone_join(args[1], args[2], args[3])))
     elif args[0] == "public":
         print(json.dumps(public_lifecycle(Path(args[1]), args[2]), default=str))
     elif args[0] == "operators":

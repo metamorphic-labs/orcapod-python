@@ -285,7 +285,9 @@ class RunPlan:
     held_rows: Mapping[Any, list[Any]]
 
 
-def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> RunPlan:
+def plan_run(
+    graph: OrcaDAG[Any], *, load_only: bool, outside: Sequence[Any] = ()
+) -> RunPlan:
     """Choose the nodes a run runs: the state rule of every job node's run (ITL-1095).
 
     A node that holds a current run (``holds_current_run``) is not run; a source slot
@@ -311,8 +313,7 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
     from orcapod.core.nodes.staleness import RunHoldingNode
     from orcapod.pipeline.dag import (
         NodeMap,
-        keyed_dag,
-        node_key_in,
+        empty_dag_like,
         predecessors_of,
         successors_of,
     )
@@ -355,7 +356,7 @@ def plan_run(graph: Any, *, load_only: bool, outside: Sequence[Any] = ()) -> Run
         )
         if any(node is r for r in to_run) or feeds_a_run:
             included.append(node)
-    dag = keyed_dag(lambda node: node_key_in(graph, node))
+    dag = empty_dag_like(graph)
     for node in included:
         dag.add_node(node)
     for node in to_run:
@@ -462,20 +463,22 @@ def run_with_dependencies(
         ValueError: For a load-only run, if a node it would run reads an input that
             computes or delivers when read (``refuse_unloadable_inputs``); nothing has run then.
     """
+    from orcapod.core.identity_chains import graph_key
     from orcapod.core.nodes.source_node import SourceJobNode
-    from orcapod.pipeline.dag import keyed_dag, nodes_of
+    from orcapod.pipeline.dag import OrcaDAG, keyed_dag, nodes_of
     from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 
-    from orcapod.core.identity_chains import graph_key
-
-    graph: OrcaDAG[Any] = keyed_dag(graph_key)
-    active: set[str] = set()
-    seen: set[str] = set()
+    compiled = target._compiled_graph_key is not None
+    # A standalone cascade can cross job boundaries. Walk its live objects and
+    # keep the caller's content equality when adding them to the temporary DAG.
+    graph: OrcaDAG[Any] = keyed_dag(graph_key) if compiled else OrcaDAG()
+    active: set[str | int] = set()
+    seen: set[str | int] = set()
     outside: list[Any] = []
 
     def visit(node: Any) -> None:
         """Add ``node`` and what it depends on, up to the sources of the job."""
-        key = graph_key(node)
+        key = graph_key(node) if compiled else id(node)
         if key in active:
             raise live_input_cycle_error()
         if key in seen:
@@ -494,11 +497,12 @@ def run_with_dependencies(
         active.remove(key)
 
     visit(target)
-    try:
-        graph = legacy_execution_dag(graph)
-    except NotImplementedError:
-        # Saved stubs can lack the equality structure used by the projection.
-        pass
+    if compiled:
+        try:
+            graph = legacy_execution_dag(graph)
+        except NotImplementedError:
+            # Saved stubs can lack the equality structure used by the projection.
+            pass
     plan = plan_run(graph, load_only=load_only, outside=outside)
     databases = _databases(plan.to_run)
     counter = RunCountingObserver()

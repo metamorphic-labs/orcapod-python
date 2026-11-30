@@ -141,6 +141,13 @@ def keyed_dag(key: Callable[[NodeT], Hashable]) -> OrcaDAG[NodeT]:
     return dag
 
 
+def empty_dag_like(graph: OrcaDAG[NodeT]) -> OrcaDAG[NodeT]:
+    """Build an empty subgraph with the parent graph's key resolution."""
+    if graph._key is None:
+        return OrcaDAG()
+    return keyed_dag(graph._key_for)
+
+
 def public_dag(dag: OrcaDAG[NodeT]) -> OrcaDAG[NodeT]:
     """Publish a compiled DAG with read-only topology."""
     dag._public = True
@@ -198,6 +205,8 @@ def successors_of(graph: GraphProtocol[NodeT], node: NodeT) -> Collection[NodeT]
 
 def ancestors_of(graph: OrcaDAG[NodeT], node: NodeT) -> Iterable[NodeT]:
     """Read transitive adjacency without collapsing distinct keyed endpoints."""
+    if graph._key is None:
+        return graph.ancestors(node)
     return graph._nodes_at(graph._ancestor_keys(node))
 
 
@@ -485,6 +494,8 @@ class OrcaDAG(Generic[NodeT]):
     # ------------------------------------------------------------------
 
     def __contains__(self, node: object) -> bool:
+        if self._key is None:
+            return node in self._attrs
         if self._contains_node(node):
             return True
         if self._public:
@@ -522,14 +533,23 @@ class OrcaDAG(Generic[NodeT]):
         return NodeSet(self._nodes, self._key_for)
 
     def _snapshot(self, keys: Iterable[Hashable]) -> frozenset[NodeT]:
+        if self._key is None:
+            return frozenset(cast("Iterable[NodeT]", keys))
         return frozenset(self._nodes[key] for key in keys)
 
     def edges(self) -> Iterator[tuple[NodeT, NodeT]]:
         """Iterate over all (source, target) edge pairs.
 
         Yields:
-            The held endpoint objects for each directed edge.
+            The source and target objects for each directed edge.
         """
+        if self._key is None:
+            # The source comes from vertex registration, and the target from
+            # the first insertion of this edge, as in an object-keyed DAG.
+            for up, successors in self._successors.items():
+                for down in successors:
+                    yield cast(NodeT, up), cast(NodeT, down)
+            return
         for up, successors in self._successors.items():
             for down in successors:
                 yield self._nodes[up], self._nodes[down]
@@ -612,6 +632,8 @@ class OrcaDAG(Generic[NodeT]):
             graphlib.CycleError: If the graph contains a cycle.
         """
         ts = TopologicalSorter(self._build_predecessor_dict())
+        if self._key is None:
+            return list(cast("Iterator[NodeT]", ts.static_order()))
         return [self._nodes[key] for key in ts.static_order()]
 
     def topological_sort_deterministic(
@@ -644,11 +666,17 @@ class OrcaDAG(Generic[NodeT]):
 
         while frontier:
             key = heapq.heappop(frontier)
-            ordered.append(self._nodes[key])
-            for successor in self._successors[key]:
+            successors = self._successors[key]
+            if self._key is None:
+                ordered.append(cast(ComparableNodeT, key))
+                next_keys = sorted(cast("Iterable[Comparable]", successors))
+            else:
+                ordered.append(self._nodes[key])
+                next_keys = cast("Iterable[Comparable]", successors)
+            for successor in next_keys:
                 in_deg[successor] -= 1
                 if in_deg[successor] == 0:
-                    heapq.heappush(frontier, cast(Comparable, successor))
+                    heapq.heappush(frontier, successor)
 
         if len(ordered) != len(self._attrs):
             # Kahn's detected a cycle (unprocessed nodes remain). Delegate to
