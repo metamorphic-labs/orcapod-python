@@ -1280,12 +1280,18 @@ def test_the_async_projected_route_holds_no_more_than_main(
         finally:
             tracemalloc.stop()
 
-    main = peak(projected=False)
-    got = peak(projected=True)
-    # Both hold one batch: the peaks differ only by the narrowed batch's own stream
-    # (about 2% here). A route that kept the narrowed read whole held 14 times
-    # main's peak on this table, growing with its rows.
-    assert got <= main * 1.1, (got, main)
+    # Each route once untraced first, so one-time costs (imports, caches, the first
+    # thread pool) count for neither; then the lowest of three traced runs, since a
+    # tracer or coverage adds noise to a single one.
+    peak(projected=False)
+    peak(projected=True)
+    main = min(peak(projected=False) for _ in range(3))
+    got = min(peak(projected=True) for _ in range(3))
+    # Both hold one batch: locally the peaks differ by about 2% (the narrowed batch's
+    # own stream). A route that kept the narrowed read whole held 14 times main's
+    # peak on this table, growing with its rows; the margin absorbs the noise of a
+    # traced run under coverage without letting that through.
+    assert got <= main * 1.5, (got, main)
 
 
 # -- Several columns kept, in both orders, as plain tags and as data-tags (review of
