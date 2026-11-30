@@ -1575,9 +1575,10 @@ data. The rules:
   and storage reads enter through the private Arrow stream factory. It preserves system-tag
   field declarations and requires string values without nulls. Cached source rows also
   require non-nullable fields without metadata, pending ITL-1561.
-  Join's sync and batch sort source and record ID pairs within each printed provenance
-  path. Join rows infer tied system-tag fields from values. Non-tied system-tag fields
-  keep their Arrow declarations.
+  Join sorts each row's complete provenance bundles among tied inputs after all operands
+  are present, keeping each input's source and record IDs together. The sync table, row
+  channel, and record-batch paths use the declared Arrow system-tag types and nullability,
+  widening corresponding fields among tied inputs when any declaration is nullable.
   Streams, rows and record batches declare every `_source_*` token field nullable (ITL-1557).
   The top-level flag comes from `arrow_utils.source_info_field` and is independent
   of the token values and of any list item fields. CachedSource writes these fields
