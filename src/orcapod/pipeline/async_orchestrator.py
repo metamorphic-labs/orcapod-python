@@ -215,6 +215,7 @@ class AsyncPipelineOrchestrator:
         from orcapod.core.operators.static_output_pod import (
             rows_on_read,
         )
+        from orcapod.pipeline.column_demand import read_columns
         from orcapod.pipeline.observer import NoOpObserver
 
         run_id = run_id or str(uuid.uuid4())
@@ -307,7 +308,9 @@ class AsyncPipelineOrchestrator:
                             tg,
                             failed_nodes,
                             node,
-                            node.async_execute(writer, observer=effective_observer),
+                            _source_execution(
+                                node, writer, effective_observer, graph, read_columns
+                            ),
                         )
                     elif is_function_node(node) or is_side_effect_function_node(node):
                         predecessors = in_edges.get(node, [])
@@ -405,6 +408,21 @@ class AsyncPipelineOrchestrator:
             # A failing on_run_end must not replace a failed database read or write.
             with keep_database_error(database_error, "Observer on_run_end"):
                 effective_observer.on_run_end(run_id)
+
+
+def _source_execution(
+    node: Any,
+    writer: Any,
+    observer: Any,
+    graph: Any,
+    read_columns: Callable[[Any, Any], frozenset[str] | None],
+) -> Coroutine[Any, Any, None]:
+    """A source node's ``async_execute``, given its successors' columns when known
+    (ITL-1798); without them, called exactly as before."""
+    demand = read_columns(node, graph)
+    if demand is None:
+        return node.async_execute(writer, observer=observer)
+    return node.async_execute(writer, observer=observer, read_columns=demand)
 
 
 def _run_on_own_thread(

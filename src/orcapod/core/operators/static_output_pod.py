@@ -6,6 +6,7 @@ import logging
 from abc import abstractmethod
 from collections.abc import (
     AsyncIterator,
+    Callable,
     Collection,
     Iterable,
     Iterator,
@@ -1677,6 +1678,215 @@ def rows_on_read(
     # ``RowsOnRead`` stands for the stream it builds; the checker cannot see that
     # through its delegation, so the cast goes through object.
     return cast(StreamProtocol, cast(object, RowsOnRead(rows, node, bindings=bindings)))
+
+
+class ProjectedOutput(MaterializedOutput):
+    """A source node's output in a job, read with fewer data columns (ITL-1798).
+
+    The orchestrators give a source node the data columns its successors read
+    (``pipeline.column_demand``) when every successor is a column selection. The node
+    then reads only those columns (``SourceProtocol.projected_table``) and hands on this
+    output. It describes the whole node: its keys are those of the whole read, and its
+    identity (content and pipeline hash, identity chains, producer, upstreams, data
+    context) is the node's, as the whole output's is. A column selection asks it for
+    its table with ``projected_table`` (``column_selection._input_table``), and gets the
+    narrowed table: the whole output's table without the unread data columns and their
+    source-info columns.
+
+    Every other member is the whole output's, built on first use by reading the source
+    whole (``whole``), so a reader that needs the whole row gets exactly what it got
+    before. The projection is an execution detail: no hash, stored path, schema, record
+    id or stored row depends on it.
+    """
+
+    # Not a stream the row-built form already made: a channel opened on it reads it.
+    _orcapod_row_built_output = False
+
+    def __init__(
+        self,
+        narrow: StreamProtocol,
+        keys: tuple[tuple[str, ...], tuple[str, ...]],
+        whole: Callable[[], StreamProtocol],
+        *,
+        bindings: OutputBindings,
+    ) -> None:
+        """Hold the narrowed output and the way to the whole one.
+
+        Args:
+            narrow: The node's output over the narrowed read, with the node's identity
+                (``_output_stream`` of the narrowed table).
+            keys: The tag and data keys of the whole output.
+            whole: Returns the whole output, reading the source whole.
+            bindings: The bindings at production.
+        """
+        self._output_bindings = bindings
+        self._narrow = narrow
+        self._keys = keys
+        self._make_whole = whole
+        self._whole: StreamProtocol | None = None
+
+    @property
+    def narrow(self) -> StreamProtocol:
+        """The node's output over the narrowed read (fewer data columns)."""
+        self._require_current_output()
+        return self._narrow
+
+    def built(self) -> StreamProtocol:
+        """The whole output, read on the first call."""
+        self._require_current_output()
+        if self._whole is None:
+            self._whole = self._make_whole()
+        return self._whole
+
+    def keys(
+        self,
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+        all_info: bool = False,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """The whole output's keys; with column groups asked for, read from it."""
+        if columns is None and not all_info:
+            self._require_current_output()
+            return self._keys
+        return self.built().keys(columns=columns, all_info=all_info)
+
+    def projected_table(
+        self,
+        data_columns: Collection[str],
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+    ) -> pa.Table | None:
+        """The whole output's table without the data columns not in ``data_columns``.
+
+        As ``SourceProtocol.projected_table`` (ITL-1776): the data columns not in
+        ``data_columns`` (never a tag, also a data-tag) and their source-info columns
+        are left out; every other column is the whole output's. ``data_columns`` must be
+        among those read; any other request is answered from the whole output.
+
+        Returns:
+            The table, or ``None`` when it would not be the whole output's table
+            without those columns: the caller then reads the whole output.
+        """
+        self._require_current_output()
+        config = ColumnConfig.handle_config(columns)
+        tag_keys, data_keys = self._keys
+        read = set(self._narrow.keys()[1])
+        wanted = set(data_columns)
+        if config.content_hash or config.meta or not wanted <= read:
+            # A row hash covers every data column; a request beyond the read.
+            return None
+        table = self._narrow.as_table(columns=config)
+        unread = {c for c in data_keys if c not in wanted and c not in tag_keys}
+        dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
+        return table.drop_columns([c for c in table.column_names if c in dropped])
+
+    # The node's identity, which the narrowed output holds as the whole one does
+    # (``_as_upstream_stream`` of the node): reading it reads no row.
+    @property
+    def producer(self) -> Any:
+        return self._narrow.producer
+
+    @property
+    def upstreams(self) -> tuple[StreamProtocol, ...]:
+        self._require_current_output()
+        return self._narrow.upstreams
+
+    @property
+    def data_context_key(self) -> str:
+        return self._narrow.data_context_key
+
+    @property
+    def label(self) -> Any:
+        return getattr(self._narrow, "label", None)
+
+    @property
+    def last_modified(self) -> Any:
+        """When the output was made: the narrowed output's, made where the whole one
+        would have been."""
+        self._require_current_output()
+        return self._narrow.last_modified
+
+    def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
+        """The narrowed output's, which are the node's."""
+        self._require_current_output()
+        return walk.visit(self._narrow)
+
+    def source_chain(self) -> ContentHash:
+        with identity_lock:
+            self._require_current_output()
+            return self._narrow.source_chain()
+
+    def name_chain(self) -> ContentHash:
+        with identity_lock:
+            self._require_current_output()
+            return self._narrow.name_chain()
+
+    def content_hash(self, hasher=None) -> ContentHash:
+        with identity_lock:
+            self._require_current_output()
+            return self._narrow.content_hash(hasher)
+
+    def pipeline_hash(self, hasher=None) -> ContentHash:
+        with identity_lock:
+            self._require_current_output()
+            return self._narrow.pipeline_hash(hasher)
+
+    def __getattr__(self, name: str) -> Any:
+        # Every other member is the whole output's.
+        return getattr(self.built(), name)
+
+    def __iter__(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
+        return self.built().iter_data()
+
+    def __repr__(self) -> str:
+        return f"ProjectedOutput({short_stream_repr(self._narrow)})"
+
+
+def _delegated_to_whole(name: str) -> Any:
+    """A method of ``ProjectedOutput`` that is the whole output's."""
+
+    def delegate(self: ProjectedOutput, *args: Any, **kwargs: Any) -> Any:
+        return getattr(self.built(), name)(*args, **kwargs)
+
+    delegate.__name__ = name
+    return delegate
+
+
+for _name in _stream_protocol_members():
+    if _name not in vars(ProjectedOutput):
+        member = getattr(StreamProtocol, _name, None)
+        if isinstance(member, property):
+            setattr(
+                ProjectedOutput,
+                _name,
+                property(lambda self, n=_name: getattr(self.built(), n)),
+            )
+        else:
+            setattr(ProjectedOutput, _name, _delegated_to_whole(_name))
+
+
+def projected_output(
+    narrow: StreamProtocol,
+    keys: tuple[tuple[str, ...], tuple[str, ...]],
+    whole: Callable[[], StreamProtocol],
+    *,
+    bindings: OutputBindings,
+) -> StreamProtocol:
+    """``ProjectedOutput`` as a stream (it delegates every other member to the whole one).
+
+    Args:
+        narrow: The node's output over the narrowed read.
+        keys: The whole output's tag and data keys.
+        whole: Returns the whole output, reading the source whole.
+        bindings: The bindings at production.
+
+    Returns:
+        The output.
+    """
+    return cast(
+        StreamProtocol,
+        cast(object, ProjectedOutput(narrow, keys, whole, bindings=bindings)),
+    )
 
 
 def at_edge(stream: StreamProtocol) -> StreamProtocol:

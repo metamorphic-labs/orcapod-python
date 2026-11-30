@@ -400,6 +400,11 @@ class RootSource(StreamBase):
         its kind can be limited (``SpiralDBTableSource(limit=...)``)."""
         return None
 
+    PROJECTS_COLUMNS: ClassVar[bool] = False
+    """Whether ``projected_table`` can read fewer columns (ITL-1798). A job asks a
+    source node's source for a narrower read only when its class says so, so a
+    source that cannot changes nothing in how a job runs."""
+
     def projected_table(
         self,
         data_columns: Collection[str],

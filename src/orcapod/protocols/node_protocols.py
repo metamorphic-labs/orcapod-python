@@ -11,7 +11,7 @@ are internal. Orchestrators are topology schedulers.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkable
 
 if TYPE_CHECKING:
@@ -67,6 +67,7 @@ class SourceNodeProtocol(_NodeIdentityProtocol, Protocol):
         self,
         *,
         observer: ExecutionObserverProtocol | None = None,
+        read_columns: Collection[str] | None = None,
     ) -> StreamProtocol: ...
 
     async def async_execute(
@@ -74,6 +75,7 @@ class SourceNodeProtocol(_NodeIdentityProtocol, Protocol):
         output: WritableChannel[tuple[TagProtocol, DataProtocol]],
         *,
         observer: ExecutionObserverProtocol | None = None,
+        read_columns: Collection[str] | None = None,
     ) -> None: ...
 
 

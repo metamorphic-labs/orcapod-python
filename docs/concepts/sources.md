@@ -653,8 +653,11 @@ selection a function pod adds before itself for columns it does not take) asks S
 the columns it keeps, so a wide column it drops (images, long arrays) is never transferred.
 Every tag column, every key column and the columns of a `where` condition are still read.
 This is only how the rows are read: the result, its hashes, schema and record ids are those
-of the whole read followed by the selection. For now it applies to a stream read outside a
-job; a pipeline job reads each SpiralDB source whole.
+of the whole read followed by the selection. In a pipeline job, a source node reads only
+the columns its steps keep when every step that reads it directly is a `select_data_columns`
+or `select_columns` (several such steps read the union of their columns); any other step on
+the source (a drop, a join, a function pod given the source's every column) means the whole
+table is read. The job's rows, stored rows, hashes and stored paths are the same either way.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:

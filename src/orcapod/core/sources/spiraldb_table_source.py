@@ -1187,6 +1187,8 @@ class SpiralDBTableSource(RootSource):
             all_info=all_info,
         )
 
+    PROJECTS_COLUMNS: ClassVar[bool] = True
+
     @override
     def projected_table(
         self,
