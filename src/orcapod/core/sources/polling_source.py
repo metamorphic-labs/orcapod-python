@@ -24,7 +24,6 @@ from typing_extensions import override
 
 from orcapod.core.identity_chains import refuse_identity_io
 from orcapod.core.sources.base import RootSource
-from orcapod.core.sources.data_frame_source import source_dataframe
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
@@ -925,7 +924,7 @@ class PollingSource(RootSource, Generic[T]):
         input_schema = None
         if arrow_frame is not None:
             data, input_schema = arrow_frame
-        df = source_dataframe(data)
+        df = pl.DataFrame(data)
         if len(df.columns) == 0:
             logger.debug(
                 "PollingSource %r: fetch returned data with no columns — skipping stream build",

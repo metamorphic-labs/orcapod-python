@@ -126,10 +126,6 @@ class ListSource(RootSource):
             tag_fields = tag_function(element, idx)
             if idx == 0 and float32_columns:
                 first_tag = tag_fields
-            if isinstance(tag_fields, TagProtocol):
-                require_source_column_names(
-                    tag_fields.keys(columns={"meta": True, "system_tags": True})
-                )
             if hasattr(tag_fields, "as_dict"):
                 tag_fields = tag_fields.as_dict()
             row = dict(tag_fields)

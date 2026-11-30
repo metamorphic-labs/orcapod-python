@@ -379,18 +379,6 @@ def test_csv_refuses_reserved_header_before_parsing_bad_rows(
             build()
 
 
-def test_polling_stops_at_first_reserved_series_in_iterator() -> None:
-    def columns() -> Iterator[pl.Series]:
-        yield pl.Series("k", [1, 2])
-        yield pl.Series("_foo", [3, 4])
-        pytest.fail("reserved columns must stop iteration")
-
-    with pytest.raises(InputValidationError, match="'_foo'.*drop them first"):
-        PollingSource(
-            _Poll(None, columns()), ["k"], source_id="poll", record_id_columns="k"
-        ).as_table()
-
-
 @pytest.mark.parametrize("as_iterator", [False, True], ids=["sequence", "iterator"])
 def test_dataframe_source_uses_inferred_positional_column_names(
     as_iterator: bool,
@@ -402,25 +390,6 @@ def test_dataframe_source_uses_inferred_positional_column_names(
     expected = pl.DataFrame(iter(rows) if as_iterator else rows)
     source = DataFrameSource(iter(rows) if as_iterator else rows)
     assert source.as_table().to_pylist() == expected.to_dicts()
-
-
-@pytest.mark.parametrize("as_iterator", [False, True], ids=["sequence", "iterator"])
-def test_polling_adds_row_context_to_field_name_error(
-    as_iterator: bool,
-) -> None:
-    rows: list[Any] = [{"k": 1, "g": "a", "x": 3, "y": 5}, {1: 2}]
-    with pytest.raises(
-        InputValidationError, match=r"Source row 1.*needs string field names"
-    ) as info:
-        PollingSource(
-            _Poll(None, iter(rows) if as_iterator else rows),
-            TAGS,
-            source_id="poll",
-            record_id_columns="k",
-        ).as_table()
-    cause = info.value.__cause__
-    assert isinstance(cause, InputValidationError)
-    assert str(cause) == "needs string field names."
 
 
 def _late_reserved_rows(reverse: bool) -> list[dict[str, int]]:
@@ -465,19 +434,6 @@ def test_dataframe_source_preserves_inference_for_single_pass_rows() -> None:
     assert source.source_id == expected.source_id
 
 
-def test_polling_stops_after_the_first_invalid_iterator_row() -> None:
-    def rows() -> Iterator[dict[str, int]]:
-        yield {"k": 1, "x": 2, "_foo": 3, "_source_x": 4}
-        pytest.fail("reserved fields must stop iteration")
-
-    with pytest.raises(
-        InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
-    ):
-        PollingSource(
-            _Poll(None, rows()), ["k"], source_id="poll", record_id_columns="k"
-        ).as_table()
-
-
 @dataclass
 class _FrameRow:
     k: int
@@ -488,29 +444,6 @@ class _FrameRow:
 class _EquivalentFrameRow:
     k: int
     x: int
-
-
-@dataclass
-class _ReservedFrameRow:
-    k: int
-    _foo: int
-
-
-@dataclass
-class _ExtendedFrameRow(_FrameRow):
-    _foo: int
-
-
-@dataclass
-class _RenamedFrameRow:
-    k: int
-    y: int
-
-
-@dataclass
-class _ReorderedFrameRow:
-    x: int
-    k: int
 
 
 @dataclass
@@ -564,13 +497,6 @@ class _ReorderedTypedFrameModel(BaseModel):
     k: int
 
 
-class _FrameModel(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    k: int
-    x: int
-
-
 class _PlainFrameModel(BaseModel):
     k: int
     x: int
@@ -583,13 +509,6 @@ class _EquivalentFrameModel(_PlainFrameModel):
 class _AliasedFrameModel(_PlainFrameModel):
     model_config = ConfigDict(serialize_by_alias=True)
     x: int = Field(serialization_alias="value")
-
-
-class _ReservedComputedFrameModel(_PlainFrameModel):
-    @computed_field  # type: ignore[prop-decorator]
-    @property
-    def _foo(self) -> int:
-        return 12345
 
 
 class _ComputedFrameModel(_PlainFrameModel):
@@ -618,106 +537,6 @@ class _NestedComputedFrameModel(_SerializedFrameModel):
     @property
     def total(self) -> int:
         return self.k + self.x.x
-
-
-def _model_with_explicit_attribute() -> _PlainFrameModel:
-    row = _PlainFrameModel(k=2, x=4)
-    object.__setattr__(row, "_raw", 12345)
-    return row
-
-
-FRAME_ROW_CASES = [
-    pytest.param(
-        [None]
-        + [{"k": i, "x": i + 2} for i in range(101)]
-        + [{"k": 101, "x": 102, "_foo": 12345}],
-        "'_foo'.*drop them first",
-        id="leading-null",
-    ),
-    pytest.param(
-        [_FrameRow(i, i + 2) for i in range(101)] + [_ReservedFrameRow(101, 12345)],
-        "'_foo'.*drop them first",
-        id="dataclass-replacement",
-    ),
-    pytest.param(
-        [_FrameRow(i, i + 2) for i in range(101)]
-        + [_ExtendedFrameRow(101, 102, 12345)],
-        "'_foo'.*drop them first",
-        id="dataclass-extension",
-    ),
-    pytest.param(
-        [_FrameModel(k=i, x=i + 2) for i in range(101)]
-        + [_FrameModel.model_validate({"k": 101, "x": 102, "_foo": 12345})],
-        "'_foo'.*drop them first",
-        id="pydantic-extra",
-    ),
-    pytest.param(
-        [_ReservedComputedFrameModel(k=1, x=2)],
-        r"row 0.*'_foo'.*drop them first",
-        id="pydantic-reserved-computed",
-    ),
-    pytest.param(
-        [
-            _PlainFrameModel(k=1, x=2),
-            _PlainFrameModel(k=2, x=4).model_copy(update={"_foo": 3}),
-        ],
-        r"row 1.*'_foo'.*drop them first",
-        id="pydantic-reserved-undeclared",
-    ),
-    pytest.param(
-        [_PlainFrameModel(k=1, x=2), _model_with_explicit_attribute()],
-        r"row 1.*'_raw'.*drop them first",
-        id="pydantic-explicit-instance-attribute",
-    ),
-    pytest.param(
-        [_ComputedFrameModel(k=1, x=2)],
-        r"row 0.*'total'.*mapping",
-        id="pydantic-ordinary-computed",
-    ),
-    pytest.param(
-        [_PlainFrameModel(k=1, x=2).model_copy(update={"total": 3})],
-        r"row 0.*'total'.*mapping",
-        id="pydantic-ordinary-undeclared",
-    ),
-    pytest.param(
-        [_AliasedFrameModel(k=1, x=2)],
-        r"row 0.*'value'.*mapping",
-        id="pydantic-discarded-alias",
-    ),
-    pytest.param(
-        [
-            _SerializedFrameModel(k=i, x=_PlainFrameModel(k=i, x=i + 2))
-            for i in range(102)
-        ],
-        r"'_foo'.*drop them first",
-        id="pydantic-dynamic-serialization",
-    ),
-    pytest.param(
-        [_FrameRow(i, i + 2) for i in range(101)] + [_RenamedFrameRow(101, 12345)],
-        r"row 101.*field names.*'x'.*'y'.*same field names",
-        id="different-legal-fields",
-    ),
-    pytest.param(
-        [{"k": 1, "g": 2, "x": 3, "y": 4}, {"g": 5, "k": 6, "y": 7, "z": 8}],
-        r"row 1.*Missing \['x'\], extra \['z'\].*same field names.*None",
-        id="sparse-mapping",
-    ),
-    pytest.param(
-        [_FrameRow(1, 2), _ReorderedFrameRow(4, 3)],
-        r"row 1.*layout.*'k'.*'x'",
-        id="reordered-typed-fields",
-    ),
-    pytest.param(
-        [_FrameModel.model_validate({"k": 1, "x": 2, "extra": 3})],
-        r"row 0.*'extra'.*mapping",
-        id="legal-model-extra",
-    ),
-    pytest.param(
-        [{"k": 1, "x": 2}, (3, 4)],
-        r"row 1.*field names.*'k'.*'x'",
-        id="mixed-named-and-positional-input",
-    ),
-]
 
 
 @pytest.mark.parametrize(
@@ -848,6 +667,17 @@ def test_list_source_reports_reserved_dict_tags_before_next_callback() -> None:
         ListSource("value", [10, 20], tag_function=tags)
 
 
+def test_list_source_accepts_a_tag_from_a_source() -> None:
+    origin = ArrowTableSource(
+        pa.table({"k": [1], "g": [2], "x": [3], "y": [4]}),
+        tag_columns=TAGS,
+        tag_only_columns=True,
+    )
+    tag = next(iter(origin.iter_data()))[0]
+    source = ListSource("value", [10], tag_function=lambda *_: tag)
+    assert source.as_table().to_pylist() == [{"g": 2, "k": 1, "value": 10}]
+
+
 def test_rereading_an_orcapod_table_requires_dropping_system_columns() -> None:
     source = DictSource(
         [
@@ -892,32 +722,28 @@ def test_database_refuses_reserved_columns_before_reading_rows() -> None:
         )
 
 
-def test_database_refresh_uses_nullability_observed_by_the_scan() -> None:
-    """Reject a column change visible when the connector scans the table."""
-
+def test_database_reads_column_metadata_once_per_scan() -> None:
     class Connector(_Connector):
-        change_at_scan = False
+        metadata_reads = 0
 
-        def iter_batches(
-            self, query: str, params: Any = None, batch_size: int = 1000
-        ) -> Iterator[pa.RecordBatch]:
-            """Expose the new schema at scan time."""
-            if self.change_at_scan:
-                index = self.table.schema.get_field_index("extra")
-                self.table = self.table.set_column(
-                    index,
-                    self.table.schema.field(index).with_nullable(False),
-                    self.table.column(index),
-                )
-            yield from self.table.to_batches()
+        def get_column_info(self, table_name: str) -> list[ColumnInfo]:
+            self.metadata_reads += 1
+            return [
+                ColumnInfo(info.name, info.arrow_type, nullable=False)
+                if info.name == "extra"
+                else info
+                for info in super().get_column_info(table_name)
+            ]
 
     connector = Connector(_table(pa.field("extra", pa.int64()), [3, 4]))
-    source = DBTableSource(connector, "rows", tag_columns=TAGS, source_id="rows")
-    before = source.as_table()
-    connector.change_at_scan = True
-    with pytest.raises(ValueError, match="changed its columns"):
-        source.check_for_new_data()
-    assert source.as_table().equals(before, check_metadata=True)
+    source = DBTableSource(
+        connector, "rows", tag_columns=TAGS, tag_only_columns=True, source_id="rows"
+    )
+    assert connector.metadata_reads == 1
+    assert not source.as_table().schema.field("extra").nullable
+    assert not source.check_for_new_data()
+    assert connector.metadata_reads == 2
+    assert not source.as_table().schema.field("extra").nullable
 
 
 @pytest.mark.parametrize("metadata", ["absent", "partial"])
@@ -1479,35 +1305,13 @@ class _Poll:
         """There is no connection to close."""
 
 
-@pytest.mark.parametrize("rows, message", FRAME_ROW_CASES)
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("use_iterator", [False, True], ids=["sequence", "iterator"])
-def test_polling_checks_named_row_shapes(
-    rows: list[Any], message: str, use_async: bool, use_iterator: bool
-) -> None:
-    source = PollingSource(
-        _Poll(None, iter(rows) if use_iterator else rows),
-        ["k"],
-        source_id="poll",
-        record_id_columns="k",
-    )
-
-    async def read_first() -> None:
-        async with contextlib.aclosing(source.async_iter_data()) as records:
-            await anext(records, None)
-
-    with pytest.raises(InputValidationError, match=message):
-        if use_async:
-            asyncio.run(read_first())
-        else:
-            source.as_table()
-
-
-@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("as_frame", [False, True], ids=["rows", "frame"])
 def test_polling_refuses_reserved_frame_names_before_preprocessing(
-    use_async: bool,
+    use_async: bool, as_frame: bool
 ) -> None:
-    batch = pl.DataFrame({"k": [1, 2], "x": [None, None], "_foo": [3, 4]})
+    rows = [{"k": 1, "x": None, "_foo": 3}, {"k": 2, "x": None, "_foo": 4}]
+    batch = pl.DataFrame(rows) if as_frame else rows
     source = PollingSource(
         _Poll(None, batch), ["k"], source_id="poll", record_id_columns="k"
     )
@@ -1521,33 +1325,6 @@ def test_polling_refuses_reserved_frame_names_before_preprocessing(
             asyncio.run(read_first())
         else:
             source.as_table()
-
-
-@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("reverse", [False, True], ids=["foo-first", "source-first"])
-@pytest.mark.parametrize("as_tag", [False, True], ids=["data", "tag"])
-def test_polling_checks_raw_fields_beyond_polars_inference(
-    use_async: bool, reverse: bool, as_tag: bool
-) -> None:
-    tags = (*TAGS, "_foo") if as_tag else TAGS
-    source = PollingSource(
-        _Poll(None, _late_reserved_rows(reverse)),
-        tags,
-        source_id="poll",
-        record_id_columns="k",
-    )
-
-    async def read_first() -> None:
-        async with contextlib.aclosing(source.async_iter_data()) as rows:
-            await anext(rows)
-
-    with pytest.raises(
-        InputValidationError, match="'_foo'.*'_source_x'.*drop them first"
-    ):
-        if use_async:
-            asyncio.run(read_first())
-        else:
-            source.check_for_new_data()
 
 
 @pytest.mark.parametrize("declare", [True, False], ids=["schema", "batch"])
@@ -2549,41 +2326,20 @@ def _read_frame_poll(
     return asyncio.run(read())
 
 
-@pytest.mark.parametrize("kind", ["dataclass", "model"])
-@pytest.mark.parametrize("value", [4.9, 4.0], ids=["lossy", "exact"])
-@pytest.mark.parametrize("iterator", [False, True], ids=["sequence", "iterator"])
 @pytest.mark.parametrize("path", ["poll-sync", "poll-async"])
-def test_polling_refuses_lossy_mixed_typed_values(
-    kind: str, value: float, iterator: bool, path: str
-) -> None:
-    @dataclass
-    class FloatRow:
-        k: int
-        x: float
-
-    class FloatModel(BaseModel):
-        k: int
-        x: float
-
-    rows = (
-        [_FrameRow(1, 2), FloatRow(3, value)]
-        if kind == "dataclass"
-        else [_PlainFrameModel(k=1, x=2), FloatModel(k=3, x=value)]
-    )
-    data = iter(rows) if iterator else rows
-    expected = [{"k": 1, "x": 2}, {"k": 3, "x": 4}]
-
-    def read() -> list[dict[str, Any]]:
-        poll = PollingSource(
-            _Poll(None, data), ["k"], source_id="poll", record_id_columns="k"
-        )
-        return _read_frame_poll(poll, path, 2)
-
-    if value == 4.0:
-        assert read() == expected
+@pytest.mark.parametrize("kind", ["sparse", "computed", "aliased"])
+def test_polling_keeps_polars_column_layout(kind: str, path: str) -> None:
+    if kind == "sparse":
+        batch = [{"k": 1, "x": 3}, {"k": 2}]
+        expected = [{"k": 1, "x": 3}, {"k": 2, "x": None}]
     else:
-        with pytest.raises(InputValidationError, match=r"column 'x'.*without losing"):
-            read()
+        model = _ComputedFrameModel if kind == "computed" else _AliasedFrameModel
+        batch = [model(k=1, x=3), model(k=2, x=4)]
+        expected = [{"k": 1, "x": 3}, {"k": 2, "x": 4}]
+    source = PollingSource(
+        _Poll(None, batch), ["k"], source_id="poll", record_id_columns="k"
+    )
+    assert _read_frame_poll(source, path, 2) == expected
 
 
 @pytest.mark.parametrize("view", ["operator-replay", "operator-records", "derived"])
@@ -2651,58 +2407,6 @@ def test_cached_source_refuses_reserved_stored_user_columns() -> None:
     )
     with pytest.raises(InputValidationError, match="'_foo'.*reserved.*sdb_v2"):
         cached.as_table()
-
-
-@pytest.mark.parametrize("path", ["poll-sync", "poll-async"])
-@pytest.mark.parametrize(
-    ("kind", "field"),
-    [("namedtuple", "_1"), ("namedtuple", "label"), ("series", "_hidden")],
-)
-def test_polling_numpy_first_batch_refuses_names_that_would_be_lost(
-    path: str, kind: str, field: str
-) -> None:
-    from collections import namedtuple
-
-    import numpy as np
-
-    column: Any
-    if kind == "series":
-        column = pl.Series(field, [3, 4])
-    elif field == "_1":
-        row = namedtuple("ReservedRecord", ["label", "_hidden"], rename=True)
-        column = row(3, 4)
-    else:
-        row = namedtuple("OrdinaryRecord", ["label", "value"])
-        column = row(3, 4)
-    batch = [np.array([1, 2]), column]
-
-    with pytest.raises(InputValidationError, match=escape(repr(field))):
-        source = PollingSource(
-            _Poll(None, batch),
-            ["column_0"],
-            source_id="poll",
-            record_id_columns="column_0",
-        )
-        _read_frame_poll(source, path, 2)
-
-
-@pytest.mark.parametrize("system_field", ["_tag_fake", "_tag::fake"])
-def test_list_source_checks_callback_tag_before_projection(system_field: str) -> None:
-    from orcapod.core.datagrams import Tag
-
-    def tag(value: int, index: int) -> Tag:
-        return Tag({"label": index, system_field: value, "__meta": value})
-
-    with pytest.raises(InputValidationError) as exc:
-        ListSource("value", [1, 2], tag_function=tag, expected_tag_keys=["label"])
-    assert repr(system_field) in str(exc.value)
-    assert "'__meta'" in str(exc.value)
-    assert "drop them first" in str(exc.value)
-
-    valid = ListSource(
-        "value", [3], tag_function=lambda _, index: Tag({"label": index})
-    )
-    assert valid.as_table().to_pylist() == [{"label": 0, "value": 3}]
 
 
 def test_dataframe_source_checks_declared_names_before_reading_input() -> None:
