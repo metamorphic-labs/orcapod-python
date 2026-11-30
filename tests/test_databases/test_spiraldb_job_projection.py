@@ -11,6 +11,7 @@ and stored paths, and which columns were scanned.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import datetime
 from collections.abc import Callable
@@ -21,7 +22,11 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
-from orcapod.core.operators.static_output_pod import ProjectedOutput
+from orcapod.core.operators.static_output_pod import (
+    RowsOnRead,
+    _RowsOfStream,  # pyright: ignore[reportPrivateUsage]  # main's sync output class
+)
+from orcapod.core.streams.arrow_table_stream import pending_whole_read
 from orcapod.core.sources import spiraldb_table_source as source_module
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.databases import spiraldb_connector as connector_module
@@ -376,13 +381,15 @@ def test_the_projected_output_describes_the_whole_node(project: Any) -> None:
     fake.scan_log.clear()
     fake.count_log.clear()
     output = node.execute(read_columns=["x"])
-    assert isinstance(output, ProjectedOutput)
+    assert type(output) is type(whole)
     assert _row_scans() == [["t", "unit", "x"]]
     assert output.keys() == whole.keys()
     assert output.content_hash() == whole.content_hash()
     assert output.pipeline_hash() == whole.pipeline_hash()
     config = {"source": True, "system_tags": True, "context": True}
-    narrowed = output.projected_table(["x"], columns=config)
+    whole_read = pending_whole_read(output)
+    assert whole_read is not None
+    narrowed = whole_read.projected_table(["x"], columns=config)
     assert narrowed is not None
     _same(
         narrowed,
@@ -391,12 +398,14 @@ def test_the_projected_output_describes_the_whole_node(project: Any) -> None:
         ),
     )
     # A request beyond the read, or a row hash, is answered from the whole read.
-    assert output.projected_table(["y"], columns=config) is None
-    assert output.projected_table(["x"], columns={"content_hash": True}) is None
+    assert whole_read.projected_table(["y"], columns=config) is None
+    assert whole_read.projected_table(["x"], columns={"content_hash": True}) is None
     assert _row_scans() == [["t", "unit", "x"]]
     # Any other read is the whole output's, read whole once.
     _same(output.as_table(all_info=True), whole.as_table(all_info=True))
     assert _row_scans() == [_ALL, ["t", "unit", "x"]]
+    # Once read, the output holds the whole rows: no narrowed read is offered.
+    assert pending_whole_read(output) is None
 
 
 class _Graph:
@@ -518,7 +527,8 @@ def _projected(project: Any) -> tuple[Any, Any, SpiralDBTableSource]:
     node = next(n for n in job.nodes.values() if n.node_type == "source")
     whole = node.execute()
     output = node.execute(read_columns=["x"])
-    assert isinstance(output, ProjectedOutput)
+    assert type(output) is type(whole)
+    assert pending_whole_read(output) is not None
     return output, whole, source
 
 
@@ -652,14 +662,16 @@ def test_a_whole_read_after_the_pin_moved_reads_the_pinned_version(
     """The whole rows of a projected output are of the version its narrowed rows
     were read at, also after a check pinned a newer one (review of PR 687, thread 2)."""
     output, whole, source = _projected(project)
-    narrowed = output.projected_table(["x"])
+    whole_read = pending_whole_read(output)
+    assert whole_read is not None
+    narrowed = whole_read.projected_table(["x"])
     assert narrowed is not None
     expected = whole.as_table(all_info=True)
     _write_newer_version(project)
     assert source.check_for_new_data() is True
     _same(output.as_table(all_info=True), expected)
     # The narrowed rows are still those read at production.
-    again = output.projected_table(["x"])
+    again = whole_read.projected_table(["x"])
     assert again is not None
     _same(again, narrowed)
 
@@ -695,21 +707,8 @@ def test_a_source_without_a_snapshot_is_read_whole(
 # Whether a member describes the stream (no row read), says when it was made (no row
 # read), reads the rows (one whole read of the pinned snapshot, in total), or builds a
 # step over the stream (nothing read until the step's rows are read, then at most one
-# whole read). Every public member of the class of main's collected output, and the
-# hooks below, must be classified here: a member added to that class later fails
-# ``test_every_member_of_the_collected_output_is_classified`` until it is.
-_HOOKS = (
-    "__eq__",
-    "__hash__",
-    "__iter__",
-    "__repr__",
-    "__str__",
-    "_repr_html_",
-    "_display_name",
-    "_identity_chains",
-    "_schema_requires_io",
-    "_typed_zero_row_table",
-)
+# whole read). The collected output is main's own class, so every member is main's;
+# these cases check that only its row access reads the source.
 
 
 def _other() -> Any:
@@ -923,29 +922,9 @@ def _collected_output(route: str, *, whole: bool, monkeypatch: Any) -> Any:
             else AsyncPipelineOrchestrator()
         )
         output = orchestrator.run(dag).node_outputs[node]
-    assert isinstance(output, ProjectedOutput) is not whole
+    # Main's own class on each route: the table-built stream, or the rows.
+    assert type(output) is (_RowsOfStream if route == "sync" else RowsOnRead)
     return output
-
-
-def test_every_member_of_the_collected_output_is_classified(
-    project: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each public member of main's collected output's class, and each hook, is
-    classified above and defined on ``ProjectedOutput`` itself, as is every member of
-    ``StreamProtocol``: nothing is answered by a lookup at run time."""
-    main_output = _collected_output("sync", whole=True, monkeypatch=monkeypatch)
-    public = {n for n in dir(type(main_output)) if not n.startswith("_")}
-    classified = (
-        {n for n in _DESCRIBE if n.isidentifier()} | set(_ROWS) | set(_STEPS)
-    ) - {"hasattr"}
-    assert public | set(_HOOKS) == classified
-    assert all(hasattr(type(main_output), name) for name in _HOOKS)
-    from orcapod.core.operators.static_output_pod import _stream_protocol_members
-
-    defined = set(vars(ProjectedOutput))
-    assert classified - defined == set()
-    assert set(_stream_protocol_members()) - defined == set()
-    assert "__getattr__" not in defined
 
 
 _MEMBER_CASES = (
@@ -996,3 +975,95 @@ def test_each_member_answers_as_main_and_reads_only_for_rows(
         assert scans == [_ALL]
     else:
         assert scans in ([], [_ALL])
+
+
+# -- The review findings on the mirror class (review of PR 687, head b3d9eac7). --
+
+
+def test_outputs_of_two_routes_compare_and_hash_as_main(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sync and async outputs, and two outputs of one route, compare and hash as
+    main's do (the mirror compared a sync and an async output equal with unequal
+    hashes)."""
+
+    def answers(*, whole: bool) -> tuple[Any, ...]:
+        sync_a = _collected_output("sync", whole=whole, monkeypatch=monkeypatch)
+        sync_b = _collected_output("sync", whole=whole, monkeypatch=monkeypatch)
+        async_a = _collected_output("async", whole=whole, monkeypatch=monkeypatch)
+        async_b = _collected_output("async", whole=whole, monkeypatch=monkeypatch)
+        fake.scan_log.clear()
+        fake.count_log.clear()
+        cross = (
+            sync_a == async_a,
+            async_a == sync_a,
+            sync_a != async_a,
+            hash(sync_a) == hash(async_a),
+        )
+        cross_scans = _row_scans()
+        same_route = (
+            sync_a == sync_b,
+            hash(sync_a) == hash(sync_b),
+            async_a == async_b,
+            async_a == async_a,
+            hash(async_a) == hash(async_b),
+        )
+        return cross, cross_scans, same_route
+
+    got = answers(whole=False)
+    expected = answers(whole=True)
+    assert got[0] == expected[0]
+    assert got[0][:3] == (False, False, True)
+    # Comparing two routes' outputs reads nothing, as on main.
+    assert got[1] == expected[1] == []
+    assert got[2] == expected[2]
+
+
+def test_a_shallow_copy_shares_the_one_whole_read(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shallow copy of a collected output, made before either is read, reads the
+    pinned snapshot at most once with its original: the whole read is held by an
+    object both reference (the mirror read it once per copy)."""
+    expected = _collected_output("sync", whole=True, monkeypatch=monkeypatch)
+    output = _collected_output("sync", whole=False, monkeypatch=monkeypatch)
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    copied = copy.copy(output)
+    assert _row_scans() == []
+    assert type(copied) is type(expected)
+    _same(copied.as_table(all_info=True), expected.as_table(all_info=True))
+    _same(output.as_table(all_info=True), expected.as_table(all_info=True))
+    assert _row_scans() == [_ALL]
+    # A copy of the async output fails as main's does (``RowsOnRead.__getattr__``).
+    async_expected = _collected_output("async", whole=True, monkeypatch=monkeypatch)
+    async_output = _collected_output("async", whole=False, monkeypatch=monkeypatch)
+    got = _outcome(lambda: copy.copy(async_output))
+    want = _outcome(lambda: copy.copy(async_expected))
+    assert got[0] == want[0]
+    if got[0] == "raises":
+        assert got[1][0] == want[1][0]
+
+
+@pytest.mark.parametrize("read_first", [True, False])
+def test_the_async_output_keeps_release_built(
+    project: Any, monkeypatch: pytest.MonkeyPatch, read_first: bool
+) -> None:
+    """The async collected output is main's ``RowsOnRead``, with ``release_built``: a
+    read after it builds the same table again, from the one whole read of the
+    pinned snapshot (the mirror had no ``release_built``)."""
+    expected = _collected_output("async", whole=True, monkeypatch=monkeypatch)
+    output = _collected_output("async", whole=False, monkeypatch=monkeypatch)
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    if read_first:
+        _same(output.as_table(all_info=True), expected.as_table(all_info=True))
+    output.release_built()
+    expected.release_built()
+    assert _row_scans() == ([_ALL] if read_first else [])
+    _same(output.as_table(all_info=True), expected.as_table(all_info=True))
+    rows = [(t.as_dict(), d.as_dict(), d.content_hash()) for t, d in output]
+    assert rows == [(t.as_dict(), d.as_dict(), d.content_hash()) for t, d in expected]
+    output.release_built()
+    _same(output.as_table(all_info=True), expected.as_table(all_info=True))
+    assert _row_scans() == [_ALL]
