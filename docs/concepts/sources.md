@@ -658,6 +658,12 @@ the columns its steps keep when every step that reads it directly is a `select_d
 or `select_columns` (several such steps read the union of their columns); any other step on
 the source (a drop, a join, a function pod given the source's every column) means the whole
 table is read. The job's rows, stored rows, hashes and stored paths are the same either way.
+The source node's own output, as an orchestrator collects it (`node_outputs`), still stands
+for every column: reading it whole (its `as_table()`, its rows, or any read that needs the
+columns the selections left out) reads the source again, whole, the first time, and so
+transfers those columns after all. That read is of the version the narrowed columns were
+read at; once a check has pinned a newer version, it is refused (`StaleOutputError`): read
+the node again.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:

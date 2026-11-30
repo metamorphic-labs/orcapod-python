@@ -60,7 +60,11 @@ from orcapod.core.streams.view import (
 from orcapod.core.streams.base import (
     check_head_size,
 )
-from orcapod.errors import SourceSpecMismatchError, UnboundSourceError
+from orcapod.errors import (
+    SourceSpecMismatchError,
+    StaleOutputError,
+    UnboundSourceError,
+)
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.logical_types.user_class_identity import equivalent_hints
 from orcapod.system_constants import constants
@@ -2200,6 +2204,9 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         zero_rows = typed_zero_row_table(source)
         if zero_rows is None:
             return None
+        # The source's version the narrowed rows are read at: a check that pins a newer
+        # one moves the modified time (``check_for_new_data``).
+        read_at = source.last_modified
         table = source.projected_table(read_columns, columns=ZERO_ROW_INPUT_COLUMNS)
         if table is None:
             return None
@@ -2220,10 +2227,20 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         if table.num_rows == 0:
             # The node's zero-row output: what the whole read hands on with no row.
             return narrow
+
+        def whole() -> StreamProtocol:
+            # The whole read is of the version the narrowed rows were read at, or
+            # refused: never whole rows of a newer version than the narrowed ones.
+            _require_same_version(source, read_at)
+            output = self._whole_output(bindings)
+            _require_same_version(source, read_at)
+            return output
+
         return projected_output(
             narrow,
             keys_of_rows(zero_rows, source_keys),
-            lambda: self._whole_output(bindings),
+            whole,
+            node=self,
             bindings=bindings,
         )
 
@@ -2553,3 +2570,21 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         )
         node._take_saved_state_of(self)
         return node
+
+
+def _require_same_version(source: StreamProtocol, read_at: object) -> None:
+    """Refuse a whole read of ``source`` once it has moved past ``read_at``.
+
+    A projected output's narrowed rows were read at ``read_at`` (the source's modified
+    time then); a check that pins a newer version moves it, and the source can no longer
+    read the version those rows came from (review of PR 687).
+
+    Raises:
+        StaleOutputError: If the source's modified time is no longer ``read_at``.
+    """
+    if source.last_modified != read_at:
+        raise StaleOutputError(
+            "This output's columns were read at an earlier version of its source, "
+            "which has since moved to a newer one: its other columns cannot be read "
+            "at that version. Please read the node again."
+        )

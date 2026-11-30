@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import logging
 from abc import abstractmethod
 from collections.abc import (
@@ -1693,10 +1694,17 @@ class ProjectedOutput(MaterializedOutput):
     narrowed table: the whole output's table without the unread data columns and their
     source-info columns.
 
-    Every other member is the whole output's, built on first use by reading the source
-    whole (``whole``), so a reader that needs the whole row gets exactly what it got
-    before. The projection is an execution detail: no hash, stored path, schema, record
-    id or stored row depends on it.
+    Every other member of the whole output's stream class is the whole output's, built
+    on first use by reading the source whole (``whole``), so a reader that needs the
+    whole row gets exactly what it got before. A probe never reads (review of PR 687):
+    a name the whole output's class does not have, and every private name, is not
+    there (``AttributeError``, so ``hasattr`` and a runtime protocol check on Python
+    3.11 read nothing), and the private members a library helper asks for (the zero-row
+    table, whether the schema needs a read, the display name) are answered without
+    reading. The whole read is of the source version the narrowed rows were read at:
+    ``whole`` refuses once the source has moved on (``StaleOutputError``). The
+    projection is an execution detail: no hash, stored path, schema, record id or
+    stored row depends on it.
     """
 
     # Not a stream the row-built form already made: a channel opened on it reads it.
@@ -1708,6 +1716,7 @@ class ProjectedOutput(MaterializedOutput):
         keys: tuple[tuple[str, ...], tuple[str, ...]],
         whole: Callable[[], StreamProtocol],
         *,
+        node: StreamProtocol,
         bindings: OutputBindings,
     ) -> None:
         """Hold the narrowed output and the way to the whole one.
@@ -1716,11 +1725,14 @@ class ProjectedOutput(MaterializedOutput):
             narrow: The node's output over the narrowed read, with the node's identity
                 (``_output_stream`` of the narrowed table).
             keys: The tag and data keys of the whole output.
-            whole: Returns the whole output, reading the source whole.
+            whole: Returns the whole output, reading the source whole at the version
+                the narrowed rows were read at, or raises ``StaleOutputError``.
+            node: The node whose output this is: it types the zero-row table.
             bindings: The bindings at production.
         """
         self._output_bindings = bindings
         self._narrow = narrow
+        self._node = node
         self._keys = keys
         self._make_whole = whole
         self._whole: StreamProtocol | None = None
@@ -1806,6 +1818,15 @@ class ProjectedOutput(MaterializedOutput):
         self._require_current_output()
         return self._narrow.last_modified
 
+    @property
+    def arrow_types_declared(self) -> bool:
+        """The narrowed output's: the same kind of stream, built by the same F.
+
+        A property, so it reads nothing: a runtime protocol check on Python 3.11 calls
+        every property getter of ``StreamProtocol``.
+        """
+        return self._narrow.arrow_types_declared
+
     def _identity_chains(self, walk: IdentityWalkProtocol) -> IdentityChains:
         """The narrowed output's, which are the node's."""
         self._require_current_output()
@@ -1831,8 +1852,39 @@ class ProjectedOutput(MaterializedOutput):
             self._require_current_output()
             return self._narrow.pipeline_hash(hasher)
 
+    # What library helpers ask a stream for by private name, answered without reading.
+    def _typed_zero_row_table(self) -> pa.Table | None:
+        """The whole output's zero-row table: the node's, in row order; reads nothing."""
+        from orcapod.core.streams.base import typed_zero_row_table
+
+        self._require_current_output()
+        table = typed_zero_row_table(self._node)
+        if table is None:
+            return None
+        return StaticOutputOperatorPod._in_row_order(table, self._keys[0])
+
+    def _schema_requires_io(self, config: ColumnConfig) -> bool:
+        """The narrowed output's answer: the same node over the same upstreams."""
+        from orcapod.core.streams.base import schema_requires_io
+
+        return schema_requires_io(self._narrow, config)
+
+    def _display_name(self) -> str | None:
+        """The node's label, as a preview header shows it; reads nothing."""
+        return getattr(self._narrow, "label", None)
+
     def __getattr__(self, name: str) -> Any:
-        # Every other member is the whole output's.
+        # Every other public member of the whole output's stream class is the whole
+        # output's, read on first use. A probe never reads: a private name, or one the
+        # class does not have (a source's ``source_id``, which a runtime protocol check
+        # looks up on Python 3.11), is not there.
+        missing = object()
+        if name.startswith("_") or (
+            inspect.getattr_static(type(self._narrow), name, missing) is missing
+        ):
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}"
+            )
         return getattr(self.built(), name)
 
     def __iter__(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
@@ -1870,6 +1922,7 @@ def projected_output(
     keys: tuple[tuple[str, ...], tuple[str, ...]],
     whole: Callable[[], StreamProtocol],
     *,
+    node: StreamProtocol,
     bindings: OutputBindings,
 ) -> StreamProtocol:
     """``ProjectedOutput`` as a stream (it delegates every other member to the whole one).
@@ -1877,7 +1930,9 @@ def projected_output(
     Args:
         narrow: The node's output over the narrowed read.
         keys: The whole output's tag and data keys.
-        whole: Returns the whole output, reading the source whole.
+        whole: Returns the whole output, reading the source whole at the version the
+            narrowed rows were read at, or raises ``StaleOutputError``.
+        node: The node whose output this is.
         bindings: The bindings at production.
 
     Returns:
@@ -1885,7 +1940,9 @@ def projected_output(
     """
     return cast(
         StreamProtocol,
-        cast(object, ProjectedOutput(narrow, keys, whole, bindings=bindings)),
+        cast(
+            object, ProjectedOutput(narrow, keys, whole, node=node, bindings=bindings)
+        ),
     )
 
 

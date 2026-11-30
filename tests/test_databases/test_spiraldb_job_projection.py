@@ -28,9 +28,13 @@ from orcapod.pipeline import (
     SyncPipelineOrchestrator,
     column_demand,
 )
+from orcapod.core.streams.base import schema_requires_io, typed_zero_row_table
+from orcapod.core.streams.view import display_name
+from orcapod.errors import StaleOutputError
 from orcapod.pipeline.dag import OrcaDAG
+from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.sources import SpiralDBTableSource
-from orcapod.types import CacheMode, Condition
+from orcapod.types import CacheMode, ColumnConfig, Condition
 from tests.test_databases import fake_spiral_sdk as fake
 
 if TYPE_CHECKING:
@@ -502,3 +506,94 @@ def test_a_direct_projected_read_with_a_row_hash_is_refused(project: Any) -> Non
     assert source.projected_table(["x"], columns={"content_hash": True}) is None
     narrowed = source.projected_table(["x"])
     assert narrowed is not None
+
+
+def _projected(project: Any) -> tuple[Any, Any, SpiralDBTableSource]:
+    """A source node's projected output (``x`` read), its whole output, and the source."""
+    source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        source.select_data_columns(["x"], label="sx")
+    node = next(n for n in job.nodes.values() if n.node_type == "source")
+    whole = node.execute()
+    output = node.execute(read_columns=["x"])
+    assert isinstance(output, ProjectedOutput)
+    return output, whole, source
+
+
+def test_probing_the_projected_output_reads_nothing(project: Any) -> None:
+    """A protocol check, ``hasattr`` and the private members library helpers ask for
+    read no row: on Python 3.11 ``isinstance`` against a runtime protocol looks each
+    member up on the instance, which used to read the source whole (review of PR 687,
+    thread 1)."""
+    output, whole, _ = _projected(project)
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    assert not isinstance(output, SourceProtocol)
+    for name in ("source_id", "condition", "row_limit", "to_config", "_no_such"):
+        assert not hasattr(output, name)
+    assert isinstance(output, StreamProtocol)
+    zero_rows = typed_zero_row_table(output)
+    expected = typed_zero_row_table(whole)
+    assert zero_rows is not None and expected is not None
+    assert zero_rows.schema.equals(expected.schema, check_metadata=True)
+    assert schema_requires_io(output, ColumnConfig()) is False
+    assert display_name(output) == display_name(whole)
+    assert _row_scans() == []
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_select_only_job_makes_no_whole_read(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """The column selection's input check never reads the source whole, on every
+    supported Python (review of PR 687, thread 1)."""
+    whole_reads = 0
+    original = source_module.SpiralDBTableSource.as_table
+
+    def counted(self: Any, *args: Any, **kwargs: Any) -> pa.Table:
+        nonlocal whole_reads
+        whole_reads += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(source_module.SpiralDBTableSource, "as_table", counted)
+    build = _job(lambda s: s.select_data_columns(["x"], label="sx"))
+    job, _ = build()
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    if route == "sync":
+        job.run()
+    else:
+        asyncio.run(job.run_async())
+    assert whole_reads == 0
+    assert _row_scans() == [["t", "unit", "x"]]
+
+
+def test_a_whole_read_after_the_pin_moved_is_refused(project: Any) -> None:
+    """The whole rows of a projected output are of the version its narrowed rows were
+    read at: once a check pins a newer version, reading them whole is refused (review
+    of PR 687, thread 2)."""
+    output, _, source = _projected(project)
+    narrowed = output.projected_table(["x"])
+    assert narrowed is not None
+    newer = _rows().slice(0, 2)
+    project.table("default.wide").write(
+        newer.set_column(2, "x", pa.array([9.0, 9.0], pa.float64()))
+    )
+    assert source.check_for_new_data() is True
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    with pytest.raises(StaleOutputError, match="earlier version of its source"):
+        output.as_table()
+    assert _row_scans() == []
+    # The narrowed rows are still those read at production.
+    again = output.projected_table(["x"])
+    assert again is not None
+    _same(again, narrowed)
+
+
+def test_a_whole_read_at_the_pin_of_production_is_allowed(project: Any) -> None:
+    """Without a pin move the whole read is made, once, of the same version."""
+    output, whole, source = _projected(project)
+    assert source.check_for_new_data() is False
+    _same(output.as_table(all_info=True), whole.as_table(all_info=True))

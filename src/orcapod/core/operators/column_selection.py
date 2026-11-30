@@ -52,7 +52,8 @@ def _input_table(
     result, identity and route are those of the whole read (a narrowed input
     stream would instead meet the "nothing to drop" shortcut).
     """
-    if isinstance(stream, (SourceProtocol, ProjectedOutput)):
+    # ``ProjectedOutput`` first: a plain class check looks up nothing on the instance.
+    if isinstance(stream, (ProjectedOutput, SourceProtocol)):
         projected = stream.projected_table(kept_data, columns=columns)
         if projected is not None:
             return projected
