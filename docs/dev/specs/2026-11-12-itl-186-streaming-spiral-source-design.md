@@ -267,7 +267,8 @@ counter:
 * a job on both orchestrators: function pod, Join with a small source, second run computes
   nothing, appended row is the only one computed; save and load.
 
-Opt-in live tests (skipped unless `ORCAPOD_SPIRAL_LIVE_PROJECT` is set), read-only against a configured project:
+The opt-in live tests require `ORCAPOD_SPIRALDB_TEST_PROJECT`,
+`ORCAPOD_SPIRALDB_TEST_DATASET`, and `ORCAPOD_SPIRALDB_TEST_TABLE` to select a keyed table:
 construction of the selected table makes no scan and takes under 5 s;
 `limit=1000`; one `where`; an async job over `limit=2000`. One write test confined to a
 `scratch.` table of that project: append rows between two runs.

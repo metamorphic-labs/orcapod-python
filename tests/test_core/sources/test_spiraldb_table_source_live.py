@@ -154,8 +154,13 @@ def test_tags_as_data_keeps_grouped_timestamps_in_order():
 
     assert "event_time" in per_unit.keys()[1]
     rows = per_unit.as_table().to_pylist()
-    assert len(rows) > 1
-    assert sum(len(r["event_time"]) for r in rows) == source.as_table().num_rows
+    sample = source.as_table()
+    expected_keys = {
+        tuple(row[key] for key in unit_key)
+        for row in sample.select(unit_key).to_pylist()
+    }
+    assert len(rows) == len(expected_keys)
+    assert sum(len(r["event_time"]) for r in rows) == sample.num_rows
     for row in rows:
         assert row["event_time"] == sorted(row["event_time"])
 
