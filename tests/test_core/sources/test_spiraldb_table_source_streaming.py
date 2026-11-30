@@ -23,7 +23,7 @@ from orcapod.pipeline.serialization import resolve_source_from_config
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk
 
-_PROJECT = "edi-sample"
+_PROJECT = "example-project"
 _KEYS = pa.schema(
     [pa.field("subject_id", pa.string()), pa.field("timestamp", pa.uint64())]
 )

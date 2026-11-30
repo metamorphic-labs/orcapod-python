@@ -1,8 +1,8 @@
-"""An EDI-shaped pipeline on data-tags, end to end (ITL-1023).
+"""A time-series pipeline on data-tags, end to end (ITL-1023).
 
 Specification "Orcapod v0.4 — Referential Tags" (ITL-1004), section 15.7: two time series
-(spikes, gaze) share five key columns and each has a key column ``timestamp`` (as the real
-EDI tables do); a third table is keyed on a subset of the keys. Each ``timestamp`` is
+(spikes, gaze) share five key columns and each has a key column ``timestamp``.
+A third table is keyed on a subset of the keys. Each ``timestamp`` is
 renamed in both roles with ``map_tags`` (developer, November 12, 2026) so the join does not
 equate them, both time series are grouped by the shared keys, the three are joined, and a
 function reads the timestamp lists and a key column by name. A source's declared tags are
@@ -103,7 +103,7 @@ def _streams() -> tuple[Any, Any, Any]:
 
 
 def _build(job: PipelineJob) -> None:
-    """Record the EDI-shaped pipeline in ``job``."""
+    """Record the time-series pipeline in ``job``."""
     with job:
         # Automatic join and automatic select of the pod call (ITL-807).
         align.pod(*_streams(), label="align")
@@ -142,7 +142,7 @@ def _delta(tmp_path: Path) -> ArrowDatabaseProtocol:
     [SyncPipelineOrchestrator, AsyncPipelineOrchestrator],
     ids=["sync", "async"],
 )
-def test_edi_shaped_pipeline_runs_and_second_run_computes_nothing(
+def test_time_series_pipeline_runs_and_second_run_computes_nothing(
     tmp_path: Path,
     make_store: Callable[[Path], ArrowDatabaseProtocol],
     orchestrator: type[SyncPipelineOrchestrator | AsyncPipelineOrchestrator],

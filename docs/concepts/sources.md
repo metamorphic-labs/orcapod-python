@@ -543,13 +543,14 @@ Orcapod only reads SpiralDB for now. Writing a SpiralDB table (`SpiralDBConnecto
 whose database is on one) raises `SpiralDBWriteNotSupportedError`; store a job's results in
 another database, such as `DeltaTableDatabase`.
 
-To find the tables of a project and their key columns:
+Replace the example project, dataset and table names with identifiers you can access.
+To find the tables of a dataset and their key columns:
 
 <!-- docs-test: skip -->
 ```python
 from orcapod.databases import SpiralDBConnector
 
-with SpiralDBConnector("edi-sample-v1-855632") as spiral:
+with SpiralDBConnector("my-project-123456", dataset="my_dataset") as spiral:
     print(spiral.get_table_names())
     print(spiral.get_pk_columns("session"))
 ```
@@ -560,8 +561,8 @@ The table's key columns become the tag columns, and every other column is a data
 ```python
 from orcapod.sources import SpiralDBTableSource
 
-sessions = SpiralDBTableSource("edi-sample-v1-855632", "session")
-experiments = SpiralDBTableSource("edi-sample-v1-855632", "experiment")
+sessions = SpiralDBTableSource("my-project-123456", "session", dataset="my_dataset")
+events = SpiralDBTableSource("my-project-123456", "session_event", dataset="my_dataset")
 print(sessions.output_schema())
 sessions.as_df()  # also as_polars_df(), as_pandas_df(), as_lazy_frame(), as_table()
 ```
@@ -581,7 +582,7 @@ Things to know about Spiral tables:
 - **Source identity.** A Spiral source is identified by where its table is, never by its
   rows. The default `source_id` is `spiraldb_table_v1:<project id>.<dataset>.<table>@<Spiral
   table id>`, for example
-  `spiraldb_table_v1:edi-tutorial-v1-841226.default.session@table_Jo7J0lpkLcOM`. The table id is
+  `spiraldb_table_v1:my-project-123456.my_dataset.session@table_example12345`. The table id is
   SpiralDB's own, so tables with the same name in different projects stay apart, and a table
   that is dropped and created again under the same name is a different source: nothing
   recorded for the old table is reused. A renamed table also gets a new `source_id`.
@@ -609,9 +610,11 @@ Orcapod applies to the rows it receives, and then the limit):
 
 <!-- docs-test: skip -->
 ```python
-first = SpiralDBTableSource("edi-tutorial-v1-841226", "spike_event", limit=1000)
-unit = SpiralDBTableSource(
-    "edi-tutorial-v1-841226", "spike_event", where={"unit_id": 106}
+first = SpiralDBTableSource(
+    "my-project-123456", "sensor_reading", dataset="my_dataset", limit=1000
+)
+sensor = SpiralDBTableSource(
+    "my-project-123456", "sensor_reading", dataset="my_dataset", where={"sensor_id": 106}
 )
 print(first.row_count_estimate)  # rows in the whole table; reads every key to count them
 ```
@@ -642,12 +645,12 @@ rows, in one scan to which the row cap does not apply, so a table of any size ca
 at; `head(n)` reads `n`. The preview shows the rows it read in tag order (it asks for
 `sort_by_tags`, as does `head(columns={"sort_by_tags": True})` or `all_info=True`): the rows
 read, sorted, not the first `n` of the table in tag order. The header line says what is
-shown, for example `SpiralDBTableSource[spike_event] — 10 rows read, sorted by tags, of
-about 63,349` (the table's row count, from its keys; above 100,000 rows, or `max_rows` when
+shown, for example `SpiralDBTableSource[sensor_reading] — 10 rows read, sorted by tags, of
+about 25,000` (the table's row count, from its keys; above 100,000 rows, or `max_rows` when
 that is smaller, it says `of more than 100,000`), `all 4 rows, sorted
 by tags` when the source reads no more than that, or `10 matching rows read, sorted by tags
-(where unit_id=106); the table has about 63,349 rows` with `where=`. The unsorted `head()`
-says `first 10 rows of about 63,349`. Tag columns come first, and the line above the table
+(where sensor_id=106); the table has about 25,000 rows` with `where=`. The unsorted `head()`
+says `first 10 rows of about 25,000`. Tag columns come first, and the line above the table
 names them. To see more rows, use `as_df()` with a `limit=` or `where=` source.
 
 **Restrictions are not part of identity.** `where`, `limit` and `asof` choose rows of the
@@ -722,7 +725,7 @@ A restriction is not an operator:
   still keeps its record ID. It adds no node, so a job bound to a restricted source is the
   same job, run over fewer rows.
 
-Use a restriction to work on part of a table (one subject, one session) with the pipeline you
+Use a restriction to work on part of a table (one sensor, one site) with the pipeline you
 will later run on all of it: results computed under the restriction are stored under the same
 identities and reused by the full run. Use an operator when selecting rows is part of what
 the pipeline computes. Restrict on tag (key) columns where you can; a condition on a data
@@ -743,14 +746,18 @@ selection lives:
 ```python
 from orcapod import col
 
+readings = SpiralDBTableSource(
+    "my-project-123456", "sensor_reading", dataset="my_dataset", source_id="readings"
+)
+
 # Exploring: the source reads only these rows; no step is added and no hash moves.
-explore = events.where(unit_id=106, session_index=2)
+explore = readings.where(sensor_id=106, site_id=2)
 
 # The pipeline: the same selection as a step, part of every downstream identity.
-kept = events.filter(unit_id=106, session_index=2)
+kept = readings.filter(sensor_id=106, site_id=2)
 
 # Use a filter for conditions such as is_in that where cannot apply.
-late = events.filter(col("spike_time_us") >= 1_000_000, col("unit_id").is_in([106, 107]))
+late = readings.filter(col("timestamp") >= 1_000_000, col("sensor_id").is_in([106, 107]))
 ```
 
 A filter directly over a source reads every row the source reads (the whole table, or what
@@ -760,7 +767,7 @@ pushed into the source. `where` reads only the matching rows. On a large table, 
 above apply to the source. This holds for equalities on integer, string, bytes, bool, date and
 timestamp columns, on a source without a `limit`. With a `limit` it does not: the source
 reads the first rows that match the `where`, so the `filter` sees other rows than it would
-over the source alone (with `limit=2` and unit ids `[1, 2, 2]`, `filter(unit_id=2)` alone
+over the source alone (with `limit=2` and sensor ids `[1, 2, 2]`, `filter(sensor_id=2)` alone
 keeps one row, the `where` and the `filter` together keep two). On a float column it does
 not either when the value is `0.0`: `where` matches by the table system's equality (`0.0`
 does not match `-0.0`), `filter` by Orcapod's (it does), so `where` can drop rows the `filter`
@@ -768,31 +775,33 @@ alone would keep. For such a value, use `filter` on its own.
 
 <!-- docs-test: skip -->
 ```python
-events = SpiralDBTableSource("my-project-123456", "spike_event", source_id="spikes")
-one_unit = events.where(unit_id=106)  # or events.where({"unit_id": 106})
-one_session = one_unit.where(session_index=2)  # conditions add up
-same_session = events.where(unit_id=106, session_index=2)  # both in one call
-print(one_session.condition)
-# unit_id=106, session_index=2
-print(one_session.row_limit)
+readings = SpiralDBTableSource(
+    "my-project-123456", "sensor_reading", dataset="my_dataset", source_id="readings"
+)
+one_sensor = readings.where(sensor_id=106)  # or readings.where({"sensor_id": 106})
+one_site = one_sensor.where(site_id=2)  # conditions add up
+same_site = readings.where(sensor_id=106, site_id=2)  # both in one call
+print(one_site.condition)
+# sensor_id=106, site_id=2
+print(one_site.row_limit)
 # None
 
-assert same_session.to_config() == one_session.to_config()
-assert one_unit.content_hash() == events.content_hash()
-job.bind(sources={"spikes": one_unit})  # the slot the unrestricted source fills
+assert same_site.to_config() == one_site.to_config()
+assert one_sensor.content_hash() == readings.content_hash()
+job.bind(sources={"readings": one_sensor})  # the slot the unrestricted source fills
 summary = job.run()
 print(summary.conditions)
-# {'spikes': Condition.of({'unit_id': 106})}
+# {'readings': Condition.of({'sensor_id': 106})}
 print(summary.restricted_source_ids)
-# {'spikes': 'spikes'}
+# {'readings': 'readings'}
 ```
 
 (This sample needs a SpiralDB project, so it is not run with the documentation; `job` is a
-job built over `events`, whose slot is named by the source id.)
+job built over `readings`, whose slot is named by the source id.)
 
 To restrict on two columns, pass separate equality keywords such as
-`events.where(unit_id=106, session_index=2)`. Combining comparisons as
-`(col("unit_id") == 106) and (col("session_index") == 2)` raises `TypeError`.
+`readings.where(sensor_id=106, site_id=2)`. Combining comparisons as
+`(col("sensor_id") == 106) and (col("site_id") == 2)` raises `TypeError`.
 When building a `Condition` to pass to `where()`, combine parenthesized equalities with `&`.
 
 ```python
@@ -800,13 +809,13 @@ from orcapod import col
 from orcapod.types import Condition
 
 try:
-    Condition.of((col("unit_id") == 106) and (col("session_index") == 2))
+    Condition.of((col("sensor_id") == 106) and (col("site_id") == 2))
 except TypeError as error:
     print(str(error).split(".")[0])
 # Condition has no truth value
 
-both = (col("unit_id") == 106) & (col("session_index") == 2)
-assert both == Condition.of(unit_id=106, session_index=2)
+both = (col("sensor_id") == 106) & (col("site_id") == 2)
+assert both == Condition.of(sensor_id=106, site_id=2)
 ```
 
 A date or a time written as text is converted explicitly, with the function of its column's
@@ -932,30 +941,29 @@ type, never null:
 
 <!-- docs-test: skip -->
 ```python
-spikes = SpiralDBTableSource(
-    "edi-tutorial-v1-841226", "spike_event", tags_as_data={"timestamp": "spike_time_us"}
+readings = SpiralDBTableSource(
+    "my-project-123456",
+    "sensor_reading",
+    dataset="my_dataset",
+    tag_only_columns=True,
+    tags_as_data={"timestamp": "reading_time"},
 )
-unit_key = [
-    "spike_extraction_hash", "subject_id", "session_start_datetime",
-    "recording_index", "probe_index", "unit_id",
-]
-per_unit = spikes.group_by(unit_key)
-print(per_unit.keys())
-# (('spike_extraction_hash', 'subject_id', 'session_start_datetime', 'recording_index', 'probe_index', 'unit_id'), ('spike_amplitude_uv', 'spike_time_us'))
+per_sensor = readings.group_by(["sensor_id", "site_id"])
+print(per_sensor.keys())
+# (('sensor_id', 'site_id'), ('temperature', 'reading_time'))
 ```
 
-`per_unit` has one row per unit, and its `spike_time_us` list is in time order: `group_by`
-orders the members of a group by the tags outside the group key, and on the full unit key
-the only such tag is `timestamp`. The `timestamp` tag itself is dropped, as `group_by` drops
-every tag outside the key; its copy `spike_time_us` is data and stays. `group_by(["unit_id"])` alone sorts by
-`spike_extraction_hash`, subject, session, recording, probe, then `timestamp`, so time order
-holds only within one session and probe; group on the full unit key.
+The example table is keyed by `sensor_id`, `site_id` and `timestamp` and stores `temperature`.
+`per_sensor` has one row per sensor and site. `group_by` orders the members by `timestamp`,
+the only tag outside the group key. It drops the `timestamp` tag and keeps its copy as the
+time-ordered `reading_time` list. Grouping by `sensor_id` alone would order the members by
+`site_id` and then `timestamp`, so time order would hold only within a site.
 
 The copies are data columns, so they are part of the schema, the `content_hash` and the
 `pipeline_hash`; the mapping itself is part of the `content_hash` too, because two mappings
 can give the same schema while the copy holds different values. The `source_id` and every
 row's record id are the same as without the option. Compared with
-`DerivedSource(spikes, tags_as_data=...)`, which reads the whole table as soon as its schema
+`DerivedSource(readings, tags_as_data=...)`, which reads the whole table as soon as its schema
 or rows are asked for (building a job asks for the schema), the option keeps a Spiral source,
 whose schema is known without a scan.
 

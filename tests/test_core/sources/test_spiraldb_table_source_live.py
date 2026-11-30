@@ -1,12 +1,12 @@
 """SpiralDBTableSource against a live SpiralDB project (ITL-186). Opt-in.
 
-Skipped unless ``ORCAPOD_SPIRAL_LIVE_PROJECT`` names a project that spiral-sdk's sign-in
-can read, with a ``default.spike_event`` table of more than 1,000 rows (the workshop
-project is ``edi-tutorial-v1-841226``, 63,349 rows); the tests that need that many skip
-when the table holds fewer. Every test is read-only.
+Set ``ORCAPOD_SPIRALDB_TEST_PROJECT``, ``ORCAPOD_SPIRALDB_TEST_DATASET`` and
+``ORCAPOD_SPIRALDB_TEST_TABLE`` to select a keyed table that spiral-sdk can read.
+The table needs ``unit_id`` and ``timestamp`` key columns and a floating-point
+``spike_amplitude_uv`` data column. Use a table with more than 1,000 rows across
+multiple units for full coverage. Every test is read-only.
 
-    ORCAPOD_SPIRAL_LIVE_PROJECT=edi-tutorial-v1-841226 \\
-        uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py
+    uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py
 """
 
 from __future__ import annotations
@@ -26,34 +26,47 @@ from orcapod.errors import SourceTooLargeError
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.sources import SpiralDBTableSource
 
-PROJECT = os.environ.get("ORCAPOD_SPIRAL_LIVE_PROJECT", "")
+_SETTINGS = (
+    "ORCAPOD_SPIRALDB_TEST_PROJECT",
+    "ORCAPOD_SPIRALDB_TEST_DATASET",
+    "ORCAPOD_SPIRALDB_TEST_TABLE",
+)
+_PROJECT, _DATASET, _TABLE = (os.environ.get(name, "") for name in _SETTINGS)
+_MISSING_SETTINGS = [name for name in _SETTINGS if not os.environ.get(name)]
 
 pytestmark = pytest.mark.skipif(
-    not PROJECT, reason="Set ORCAPOD_SPIRAL_LIVE_PROJECT to run the live Spiral tests"
+    bool(_MISSING_SETTINGS),
+    reason=f"Set {', '.join(_MISSING_SETTINGS)} to run the live SpiralDB source tests",
 )
 
-# The rows ``default.spike_event`` must record for the tests that read or refuse many.
 _MIN_ROWS = 1_000
 
 
+def _live_source(**options: Any) -> SpiralDBTableSource:
+    """Build a source for the configured keyed table."""
+    return SpiralDBTableSource(
+        _PROJECT, _TABLE, dataset=_DATASET, tag_only_columns=True, **options
+    )
+
+
 def _require_a_large_table() -> None:
-    """Skip the calling test unless ``spike_event`` records more than ``_MIN_ROWS`` rows."""
-    recorded = SpiralDBTableSource(
-        PROJECT, "spike_event", tag_only_columns=True
-    ).row_count_estimate
+    """Skip the calling test unless the table records more than ``_MIN_ROWS`` rows."""
+    recorded = _live_source().row_count_estimate
     if recorded <= _MIN_ROWS:
-        pytest.skip(f"spike_event records {recorded} rows; these tests need more")
+        pytest.skip(
+            f"The configured table has {recorded} rows; need more than {_MIN_ROWS}"
+        )
 
 
 def test_building_a_source_is_quick_and_names_the_table():
     """Building a source takes under 10 seconds and names the table and its id."""
     start = time.monotonic()
-    source = SpiralDBTableSource(PROJECT, "spike_event", tag_only_columns=True)
+    source = _live_source()
     elapsed = time.monotonic() - start
 
     assert elapsed < 10
     assert source.source_id == (
-        f"spiraldb_table_v1:{PROJECT}.default.spike_event@{source.table_id}"
+        f"spiraldb_table_v1:{_PROJECT}.{_DATASET}.{_TABLE}@{source.table_id}"
     )
     assert source.table_id.startswith("table_")
     assert "unit_id" in source.keys()[0]
@@ -63,9 +76,7 @@ def test_building_a_source_is_quick_and_names_the_table():
 def test_limit_reads_the_first_rows():
     """``limit=1000`` reads 1,000 rows with distinct record ids."""
     _require_a_large_table()
-    source = SpiralDBTableSource(
-        PROJECT, "spike_event", limit=1000, tag_only_columns=True
-    )
+    source = _live_source(limit=1000)
 
     table = source.as_table(all_info=True)
 
@@ -80,17 +91,9 @@ def test_limit_reads_the_first_rows():
 
 def test_where_reads_only_matching_rows_with_the_same_record_ids():
     """``where`` reads only matching rows, each with its unfiltered record id."""
-    first = SpiralDBTableSource(
-        PROJECT, "spike_event", limit=1, tag_only_columns=True
-    ).as_table(all_info=True)
+    first = _live_source(limit=1).as_table(all_info=True)
     unit_id = first.column("unit_id")[0].as_py()
-    source = SpiralDBTableSource(
-        PROJECT,
-        "spike_event",
-        where={"unit_id": unit_id},
-        max_rows=None,
-        tag_only_columns=True,
-    )
+    source = _live_source(where={"unit_id": unit_id}, max_rows=None)
 
     table = source.as_table(all_info=True)
 
@@ -103,9 +106,7 @@ def test_where_reads_only_matching_rows_with_the_same_record_ids():
 def test_a_whole_table_over_the_cap_is_refused_without_reading():
     """A table over ``max_rows`` is refused within 10 seconds, without a read."""
     _require_a_large_table()
-    source = SpiralDBTableSource(
-        PROJECT, "spike_event", max_rows=10, tag_only_columns=True
-    )
+    source = _live_source(max_rows=10)
 
     start = time.monotonic()
     with pytest.raises(SourceTooLargeError, match="limit="):
@@ -127,12 +128,7 @@ def test_an_async_job_over_a_limited_read(tmp_path: Path):
         """Build the job over a 500-row read and run it asynchronously."""
         job = PipelineJob(name="live", database=DeltaTableDatabase(tmp_path / "store"))
         with job:
-            double.pod(
-                SpiralDBTableSource(
-                    PROJECT, "spike_event", limit=500, tag_only_columns=True
-                ),
-                label="double",
-            )
+            double.pod(_live_source(limit=500), label="double")
         job.run(orchestrator=AsyncPipelineOrchestrator())
         return job
 
@@ -143,31 +139,25 @@ def test_an_async_job_over_a_limited_read(tmp_path: Path):
     assert calls == []
 
 
-def test_tags_as_data_gives_each_unit_its_spike_times_in_time_order():
+def test_tags_as_data_keeps_grouped_timestamps_in_order():
     """Grouped on the unit key, each unit's copied spike times are in time order (ITL-996).
 
     ``timestamp`` is the only key column outside the unit key, so it alone orders the
     members of a group.
     """
     _require_a_large_table()
-    spikes = SpiralDBTableSource(
-        PROJECT,
-        "spike_event",
-        tags_as_data={"timestamp": "spike_time_us"},
-        limit=20_000,
-        tag_only_columns=True,
-    )
-    unit_key = [c for c in spikes.keys()[0] if c != "timestamp"]
+    source = _live_source(tags_as_data={"timestamp": "event_time"}, limit=20_000)
+    unit_key = [c for c in source.keys()[0] if c != "timestamp"]
 
     # GroupBy keeps only its keys, so ``timestamp`` is dropped already (ITL-1070).
-    per_unit = spikes.group_by(unit_key)
+    per_unit = source.group_by(unit_key)
 
-    assert "spike_time_us" in per_unit.keys()[1]
+    assert "event_time" in per_unit.keys()[1]
     rows = per_unit.as_table().to_pylist()
     assert len(rows) > 1
-    assert sum(len(r["spike_time_us"]) for r in rows) == spikes.as_table().num_rows
+    assert sum(len(r["event_time"]) for r in rows) == source.as_table().num_rows
     for row in rows:
-        assert row["spike_time_us"] == sorted(row["spike_time_us"])
+        assert row["event_time"] == sorted(row["event_time"])
 
 
 def _one_unit() -> tuple[SpiralDBTableSource, list[Any]]:
@@ -177,12 +167,10 @@ def _one_unit() -> tuple[SpiralDBTableSource, list[Any]]:
     PR 574): ``unit_id`` alone can name units of several sessions or probes, whose
     timestamps the scan reads one group after another, not in one sorted run.
     """
-    first = SpiralDBTableSource(PROJECT, "spike_event", limit=1, tag_only_columns=True)
+    first = _live_source(limit=1)
     row = first.as_table().to_pylist()[0]
     unit_key = {c: row[c] for c in first.keys()[0] if c != "timestamp"}
-    unit = SpiralDBTableSource(
-        PROJECT, "spike_event", max_rows=None, tag_only_columns=True
-    ).where(unit_key)
+    unit = _live_source(max_rows=None).where(unit_key)
     times: list[Any] = sorted(
         t for t in unit.as_table().column("timestamp").to_pylist() if t is not None
     )
@@ -229,9 +217,9 @@ def test_a_window_with_a_limit_and_head_reads_its_first_rows():
         .to_pylist()
         == first[:3]
     )
-    limited = SpiralDBTableSource(
-        PROJECT, "spike_event", limit=2, max_rows=None, tag_only_columns=True
-    ).where(unit.condition, col("timestamp") >= times[2])
+    limited = _live_source(limit=2, max_rows=None).where(
+        unit.condition, col("timestamp") >= times[2]
+    )
     assert limited.as_table()["timestamp"].to_pylist() == first[:2]
 
 

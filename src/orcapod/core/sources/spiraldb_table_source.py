@@ -15,29 +15,29 @@ as a context manager or call ``close()`` after its reads and jobs have finished.
 Example::
 
     # Default dataset, PK columns become tag columns automatically
-    source = SpiralDBTableSource("my-project-123456", "spike_event", limit=1000)
+    source = SpiralDBTableSource("my-project-123456", "sensor_reading", limit=1000)
 
-    # Only the rows of one unit
+    # Only the rows of one sensor
     source = SpiralDBTableSource(
-        "my-project-123456", "spike_event", where={"unit_id": 106}
+        "my-project-123456", "sensor_reading", where={"sensor_id": 106}
     )
 
     # The same restriction added to a built source: a new source, same identity
-    source = SpiralDBTableSource("my-project-123456", "spike_event").where(unit_id=106)
+    source = SpiralDBTableSource("my-project-123456", "sensor_reading").where(sensor_id=106)
 
     # Only a window of a column, half-open: col("timestamp") >= start and < stop
-    source = SpiralDBTableSource("my-project-123456", "spike_event").where(
+    source = SpiralDBTableSource("my-project-123456", "sensor_reading").where(
         col("timestamp") >= start, col("timestamp") < stop
     )
 
-    # The spike time is a key column (a tag); also offer it as data
+    # The reading time is a key column (a tag); also offer it as data
     source = SpiralDBTableSource(
-        "my-project-123456", "spike_event", tags_as_data={"timestamp": "spike_time_us"}
+        "my-project-123456", "sensor_reading", tags_as_data={"timestamp": "reading_time"}
     )
 
     # Explicit dataset, tag columns overridden
     source = SpiralDBTableSource(
-        "my-project-123456", "spike_event", dataset="prod", tag_columns=["unit_id"]
+        "my-project-123456", "sensor_reading", dataset="my_dataset", tag_columns=["sensor_id"]
     )
 """
 

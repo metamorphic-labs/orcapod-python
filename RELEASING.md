@@ -334,6 +334,22 @@ If the key may have been exposed (for example printed in a log), remove it from 
 first (`spiral workloads keys rm`), so it stops signing in at once, then add a new key and
 replace the secret as above. The job fails in between; that is the price of containment.
 
+### Live SpiralDB source tests
+
+The read-only `SpiralDBTableSource` tests are opt-in. Sign in with spiral-sdk and set
+`ORCAPOD_SPIRALDB_TEST_PROJECT`, `ORCAPOD_SPIRALDB_TEST_DATASET` and
+`ORCAPOD_SPIRALDB_TEST_TABLE` to select a keyed table you can read. The table needs
+`unit_id` and `timestamp` key columns and a floating-point `spike_amplitude_uv` data
+column. For full coverage, use more than 1,000 rows across multiple units, with at
+least eight timestamps for the first unit.
+
+```sh
+uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py
+```
+
+These tests skip when any of the three settings is missing. The `spiral-integration`
+job runs the connector conformance tests on a separate test project.
+
 ### Moving the spiral-sdk pin
 
 `pyproject.toml` pins one version of `spiral-sdk` (the `spiraldb` extra): a pre-alpha that

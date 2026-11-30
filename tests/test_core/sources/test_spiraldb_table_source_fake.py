@@ -1,6 +1,6 @@
 """SpiralDBTableSource end to end against the disk-backed pyspiral fake (no live SpiralDB).
 
-Covers the workshop path (ITL-926) through the public interface: EDI-shaped tables (every
+Covers the public interface (ITL-926): keyed-table-shaped tables (every
 column nullable, composite keys with string, timestamp and uint32 columns) -> Join of two
 Spiral sources -> function pod -> PipelineJob with a Delta store -> re-run -> save and load.
 See ``tests/test_databases/fake_spiral_sdk.py`` for the storage behaviour modelled.
@@ -25,7 +25,7 @@ from orcapod.sources import SpiralDBTableSource
 from orcapod.types import Schema
 from tests.test_databases import fake_spiral_sdk
 
-_PROJECT = "edi-sample"
+_PROJECT = "example-project"
 _TS = pa.timestamp("us")
 _SESSION_KEYS = pa.schema(
     [pa.field("subject_id", pa.string()), pa.field("session_start_datetime", _TS)]
@@ -37,13 +37,13 @@ _STARTS = [dt.datetime(2026, 1, 1, 9), dt.datetime(2026, 1, 2, 9)]
 
 
 def _all_nullable(table: pa.Table) -> pa.Table:
-    """Mark every column nullable, as the EDI sample tables are."""
+    """Mark every column nullable, as the fake reports unrecorded columns."""
     return table.cast(pa.schema([pa.field(f.name, f.type, True) for f in table.schema]))
 
 
 @pytest.fixture()
 def spiral_root(tmp_path: Path):
-    """Provide a fake root with EDI-shaped, all-nullable ``session`` and ``experiment``."""
+    """Provide a fake root with keyed-table-shaped, all-nullable ``session`` and ``experiment``."""
     root = tmp_path / "spiral"
     with fake_spiral_sdk.install(root):
         project = fake_spiral_sdk.ExternalProject(_PROJECT)
@@ -261,7 +261,7 @@ class TestSourceId:
         with fake_spiral_sdk.install(tmp_path / "spiral"):
             rows = pa.table({"subject_id": ["m1"], "sex": ["F"]}, schema=self._SUBJECT)
             keys = pa.schema([pa.field("subject_id", pa.string(), False)])
-            for project in ("edi-sample-a", "edi-sample-b"):
+            for project in ("example-project-a", "example-project-b"):
                 fake = fake_spiral_sdk.ExternalProject(project)
                 fake.create_table("default.subject", key_schema=keys)
                 fake.table("default.subject").write(rows)
@@ -289,15 +289,19 @@ class TestSourceId:
         self, two_projects
     ):
         """The default source id is the project, dataset, table and table id."""
-        source = SpiralDBTableSource("edi-sample-a", "subject", tag_only_columns=True)
-        expected = f"spiraldb_table_v1:edi-sample-a.default.subject@{source.table_id}"
+        source = SpiralDBTableSource(
+            "example-project-a", "subject", tag_only_columns=True
+        )
+        expected = (
+            f"spiraldb_table_v1:example-project-a.default.subject@{source.table_id}"
+        )
         assert source.source_id == expected
         assert self._identity(source)[2] == f"{expected}::{self._M1}::sex"
 
     def test_same_table_in_two_projects_does_not_collide(self, two_projects):
         """One table in two projects shares the pipeline hash only."""
-        a = SpiralDBTableSource("edi-sample-a", "subject", tag_only_columns=True)
-        b = SpiralDBTableSource("edi-sample-b", "subject", tag_only_columns=True)
+        a = SpiralDBTableSource("example-project-a", "subject", tag_only_columns=True)
+        b = SpiralDBTableSource("example-project-b", "subject", tag_only_columns=True)
         assert a.pipeline_hash() == b.pipeline_hash()  # schema only
         (hash_a, rid_a, token_a), (hash_b, rid_b, token_b) = (
             self._identity(a),
@@ -318,7 +322,10 @@ class TestSourceId:
         # nullability record, because key fields are hashed as non-nullable.
         """An unrecorded table reads all-optional, with its pinned hashes."""
         source = SpiralDBTableSource(
-            "edi-sample-a", "unrecorded", source_id="subject", tag_only_columns=True
+            "example-project-a",
+            "unrecorded",
+            source_id="subject",
+            tag_only_columns=True,
         )
         assert source.output_schema() == (
             Schema({"subject_id": str | None}),
@@ -348,7 +355,7 @@ class TestSourceId:
         # hashes are those of the table as written.
         """A recorded table with a given source id keeps its pinned hashes."""
         source = SpiralDBTableSource(
-            "edi-sample-a", "subject", source_id="subject", tag_only_columns=True
+            "example-project-a", "subject", source_id="subject", tag_only_columns=True
         )
         # The content hash and the token moved once for ITL-1425 (the source id gained
         # its kind part, and the class name left the identity).

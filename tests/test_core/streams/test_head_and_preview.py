@@ -663,9 +663,9 @@ def test_an_unlabelled_source_is_shown_by_its_source_id() -> None:
         [{"id": 1, "x": 2}],
         tag_columns=["id"],
         tag_only_columns=True,
-        source_id="spike_event",
+        source_id="sensor_reading",
     )
-    assert source.head().header() == "DictSource[spike_event] — all 1 row"
+    assert source.head().header() == "DictSource[sensor_reading] — all 1 row"
     assert source.label == "DictSource"
 
 
