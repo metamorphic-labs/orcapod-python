@@ -316,7 +316,7 @@ class TestGroupByOrdering:
                 "v": [2, 1],
             }
             table = pa.table({k: [v[i] for i in order] for k, v in rows.items()})
-            stream = ArrowTableStream(table, tag_columns=["g"])
+            stream = ArrowTableStream._from_derived_table(table, tag_columns=["g"])
             return GroupBy(by=["g"]).process(stream).as_table().column("v").to_pylist()
 
         assert grouped([0, 1]) == grouped([1, 0]) == [[1, 2]]

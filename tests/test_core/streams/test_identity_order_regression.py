@@ -116,7 +116,12 @@ def build(shape: tuple[Any, ...], rows: list[int] | None = None) -> ArrowTableSt
     table = pa.table([columns[c] for c in names], names=names)
     if rows is not None:
         table = table.take(pa.array(rows, pa.int64()))
-    return ArrowTableStream(table, tag_columns=tags, system_tag_columns=system)
+    return ArrowTableStream._from_derived_table(
+        table.rename_columns(
+            ["_tag_" + name if name in system else name for name in table.column_names]
+        ),
+        tag_columns=tags,
+    )
 
 
 @pytest.mark.parametrize("shape", shapes())

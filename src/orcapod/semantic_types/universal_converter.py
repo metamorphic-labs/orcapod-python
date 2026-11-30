@@ -48,6 +48,9 @@ from orcapod.semantic_types.nested_none import (
     unrestorable_none_error,
     with_context,
 )
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.semantic_types.nested_storage import (
     NestedTypeNotStorableError,
     UserClassSetNotStorableError,
@@ -62,11 +65,11 @@ if TYPE_CHECKING:
     from orcapod.hashing.semantic_hashing.type_handler_registry import (
         PythonTypeHandlerRegistry,
     )
-    from orcapod.logical_types.registry import LogicalTypeRegistry
     from orcapod.logical_types.protocols import (
         LogicalTypeFactoryProtocol,
         LogicalTypeProtocol,
     )
+    from orcapod.logical_types.registry import LogicalTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -640,7 +643,7 @@ class UniversalTypeConverter:
                 )
 
             # Factory dispatch via MRO walk
-            factory = self._find_factory_for_class(annotation)
+            factory = self.get_logical_type_factory_for_python_class(annotation)
             if factory is None:
                 raise TypeError(
                     f"No LogicalType or LogicalTypeFactory registered for {annotation!r}. "
@@ -734,14 +737,14 @@ class UniversalTypeConverter:
             existing = lt
         return existing.get_arrow_extension_type()
 
-    def _find_factory_for_class(
+    def get_logical_type_factory_for_python_class(
         self,
         python_type: type,
     ) -> "LogicalTypeFactoryProtocol | None":
-        """Find the most-specific registered factory for ``python_type``.
+        """Find the write-side factory for ``python_type`` without building its codec.
 
-        Walks ``python_type.__mro__`` and returns the first factory in
-        ``_python_class_factories`` whose ``supports_class(python_type)`` returns True.
+        Used when there is no registered logical type for the class. Walks the
+        class MRO and uses the first factory that supports the class.
         Falls back to an ``issubclass`` scan for ABC-registered factories.
 
         Args:
@@ -750,6 +753,8 @@ class UniversalTypeConverter:
         Returns:
             The matching ``LogicalTypeFactoryProtocol``, or ``None`` if none found.
         """
+        if self._logical_type_registry is None:
+            return None
         factories = self._logical_type_registry._python_class_factories
 
         # MRO walk — most-specific base first
@@ -1177,6 +1182,11 @@ class UniversalTypeConverter:
         (Optional[T]) maps to ``nullable=True``; plain ``T`` maps to
         ``nullable=False``.  This uses caches for type conversion.
         """
+        require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_schema_to_arrow_schema(python_schema)
+
+    def _python_schema_to_arrow_schema(self, python_schema: SchemaLike) -> pa.Schema:
+        """Convert types already known to the caller."""
         fields = []
         for field_name, python_type in python_schema.items():
             try:
@@ -1379,6 +1389,20 @@ class UniversalTypeConverter:
 
         This uses the main conversion logic and caches results for performance.
         """
+        if python_schema is not None:
+            require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_dicts_to_struct_dicts(
+            python_dicts, python_schema, _explicit_arrow_schema=_explicit_arrow_schema
+        )
+
+    def _python_dicts_to_struct_dicts(
+        self,
+        python_dicts: list[dict[str, Any]],
+        python_schema: SchemaLike | None = None,
+        *,
+        _explicit_arrow_schema: pa.Schema | None = None,
+    ) -> list[dict[str, Any]]:
+        """Convert rows under an existing or inferred schema."""
         if python_schema is None:
             python_schema = infer_python_schema_from_pylist_data(python_dicts)
 
@@ -1513,6 +1537,19 @@ class UniversalTypeConverter:
         Returns:
             A PyArrow ``Table`` containing the converted data.
         """
+        if python_schema is not None:
+            require_python_schema_without_narrow_float_keys(python_schema, self)
+        return self._python_dicts_to_arrow_table(
+            python_dicts, python_schema, arrow_schema
+        )
+
+    def _python_dicts_to_arrow_table(
+        self,
+        python_dicts: list[dict[str, Any]],
+        python_schema: SchemaLike | None = None,
+        arrow_schema: pa.Schema | None = None,
+    ) -> pa.Table:
+        """Materialize rows under an existing or inferred schema."""
         explicit_arrow_schema = None
         if python_schema is not None and arrow_schema is not None:
             explicit_arrow_schema = arrow_schema
@@ -1532,7 +1569,7 @@ class UniversalTypeConverter:
             # a no-op for primitives and already-registered types.
             assert python_schema is not None, "Python schema should not be None here"
             self.ensure_types_registered_for_schemas(python_schema)
-            arrow_schema = self.python_schema_to_arrow_schema(python_schema)
+            arrow_schema = self._python_schema_to_arrow_schema(python_schema)
 
         if python_schema is None:
             assert arrow_schema is not None, (
@@ -1540,7 +1577,7 @@ class UniversalTypeConverter:
             )
             python_schema = self.arrow_schema_to_python_schema(arrow_schema)
 
-        struct_dicts = self.python_dicts_to_struct_dicts(
+        struct_dicts = self._python_dicts_to_struct_dicts(
             python_dicts,
             python_schema=python_schema,
             _explicit_arrow_schema=explicit_arrow_schema,

@@ -145,7 +145,7 @@ from .operators.several_items import (
     make_source,
 )
 from .order_rules import KNOWN_VIOLATIONS, ORDER_EXCEPTIONS
-from .sources.test_source_arrow_validation import _Connector
+from .sources.test_source_arrow_validation import _Connector, _PostgreSQLConnector
 from tests.test_databases import fake_spiral_sdk
 
 pytestmark = [
@@ -677,6 +677,46 @@ def test_the_order_of_the_inputs_of_a_commutative_operator_changes_nothing(
     )
 
 
+def test_tied_join_diamond_keeps_each_branch_together() -> None:
+    """The outer Join keeps (0, a, z) and (0, b, c) as intact cohorts."""
+    table = pa.table({"k": [1, 2]})
+    shared, a, b, c, z = [
+        ArrowTableSource(table, tag_columns=["k"], source_id=name)
+        for name in ("0", "a", "b", "c", "z")
+    ]
+    results = {}
+    for left in itertools.permutations((shared, a, z)):
+        for right in itertools.permutations((shared, b, c)):
+            branches = (Join()(*left), Join()(*right))
+            assert branches[0].pipeline_hash() == branches[1].pipeline_hash()
+            digest = branches[0].pipeline_hash().to_hex()
+            branch_values = [
+                sorted(
+                    str(value)
+                    for name, value in tag.system_tags().items()
+                    if name.startswith("_tag_source_id::")
+                )
+                for branch in branches
+                for tag, _ in itertools.islice(branch.iter_data(), 1)
+            ]
+            for reverse in (False, True):
+                joined = Join()(*(branches[::-1] if reverse else branches))
+                for tag, _ in joined.iter_data():
+                    cohorts = [
+                        sorted(
+                            str(value)
+                            for name, value in tag.system_tags().items()
+                            if name.startswith("_tag_source_id::")
+                            and name.endswith(f"::{digest}:{i}")
+                        )
+                        for i in range(2)
+                    ]
+                    assert cohorts == branch_values
+                results[str(len(results))] = with_async(joined)
+    assert len(results) == 72
+    assert_all_equal(results)
+
+
 def test_the_commutative_case_is_the_join() -> None:
     """``Join`` declares itself commutative; ``SemiJoin`` and ``MergeJoin`` (ITL-1281)
     are ordered."""
@@ -1113,12 +1153,11 @@ def test_database_stream_and_rows_agree_on_tag_data_and_token_fields(
                 )
                 _assert_stream_and_row_fields(stream, native_async=False)
         else:
-            connector = _Connector(raw)
             # The shared fixture defaults to a different key; use this table's key.
             if kind is PostgreSQLTableSource:
                 monkeypatch.setattr(
                     "orcapod.core.sources.postgresql_table_source.PostgreSQLConnector",
-                    lambda *args, **kwargs: connector,
+                    lambda dsn: _PostgreSQLConnector(raw, dsn),
                 )
                 stream = PostgreSQLTableSource(
                     "postgresql://localhost/test",
@@ -1129,7 +1168,7 @@ def test_database_stream_and_rows_agree_on_tag_data_and_token_fields(
                 )
             else:
                 stream = DBTableSource(
-                    connector,
+                    _Connector(raw),
                     "rows",
                     tag_columns=tags,
                     source_id="rows",

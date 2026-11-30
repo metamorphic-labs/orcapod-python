@@ -10,12 +10,12 @@ from typing import Any, ClassVar
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.operators.meta_columns import WithoutMetaWriter
 from orcapod.channels import ReadableChannel, WritableChannel
+from orcapod.core.data_tags import stream_data_tags
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.operators.base import UnaryOperator
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.operators.meta_columns import WithoutMetaWriter
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.system_constants import constants
@@ -325,7 +325,7 @@ class DropNulls(UnaryOperator):
             }
         )
         tag_columns, data_columns = stream.keys()
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             self._narrow_table(table, self._target_columns(tag_columns, data_columns)),
             tag_columns=tag_columns,
             data_tags=stream_data_tags(stream),

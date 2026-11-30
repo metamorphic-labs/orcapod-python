@@ -197,7 +197,9 @@ def async_semijoin_rows(left: StreamProtocol, right: StreamProtocol) -> list[Row
 def zero_rows(stream: StreamProtocol) -> ArrowTableStream:
     """``stream`` with no rows, keeping its schema, source info and system tags."""
     table = stream.as_table(columns=ALL_COLUMNS)
-    return ArrowTableStream(table.slice(0, 0), tag_columns=stream.keys()[0])
+    return ArrowTableStream._from_derived_table(
+        table.slice(0, 0), tag_columns=stream.keys()[0]
+    )
 
 
 # ── nested and logical non-key columns ──────────────────────────────────────

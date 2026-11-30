@@ -170,7 +170,7 @@ def _raw_stream() -> ArrowTableStream:
     schema = table.schema.set(
         position, table.schema.field(position).with_metadata({b"m": b"v"})
     )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.Table.from_arrays(table.columns, schema=schema), tag_columns=["k", "j"]
     )
 
@@ -246,7 +246,7 @@ def _with_source_x(values: list[Any], kind: pa.DataType) -> ArrowTableStream:
     (the token-shape rule, ITL-1491). The stream keeps the source's system-tag pair,
     so a job slot accepts it (Codex on PR #485).
     """
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         with_token_column(_source_table(), "x", values, kind), tag_columns=["k"]
     )
 
@@ -497,4 +497,8 @@ def test_a_source_with_a_nullable_system_tag_is_not_bound() -> None:
     )
     slot = next(label for label in job.nodes if label != "selected")
     with pytest.raises(SourceSpecMismatchError, match="record_id"):
-        job.bind(sources={slot: ArrowTableStream(with_null, tag_columns=["k"])})
+        job.bind(
+            sources={
+                slot: ArrowTableStream._from_derived_table(with_null, tag_columns=["k"])
+            }
+        )

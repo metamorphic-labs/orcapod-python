@@ -1263,10 +1263,12 @@ and `k` such stages stacked carry each one `2 ** k` times (ITL-1114). The table 
 `head()` and the notebook preview of a stream that has not run are built from carries the system
 tag columns too, so those calls are as wide as the joins make them (ITL-1132).
 
-Join sorts source and record IDs as pairs within each printed provenance path.
-Sync and record-batch tables keep custom system tags in their input positions.
-Standalone row channels sort custom tags on the same path with the ID pair.
-Join rows on these tied paths infer their system-tag fields from values.
+For inputs with the same pipeline hash, Join orders each row's complete provenance bundles.
+All source and record IDs of one input travel together, including IDs from earlier joins
+and folds. It orders provenance paths by name and compares the source ID before the record
+ID at each path. A standalone raw stream has an empty provenance bundle, which comes first.
+Tables, row channels, and record batches keep the same field declarations. A field is
+nullable if any corresponding field that can move into it is nullable.
 
 ---
 

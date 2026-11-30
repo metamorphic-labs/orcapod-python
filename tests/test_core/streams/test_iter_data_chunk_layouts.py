@@ -211,7 +211,7 @@ def _system_tag_stream(
     )
     columns["x"] = _chunked([i * 10 for i in range(n)], data_sizes, pa.int64())
     columns["y"] = _chunked([f"v{i}" for i in range(n)], data_sizes, pa.large_string())
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.Table.from_pydict(columns),
         tag_columns=["id"] if tag_sizes is not None else [],
     )

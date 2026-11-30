@@ -679,7 +679,7 @@ def test_no_argument_leaves_system_and_source_columns_alone() -> None:
     source_x = f"{constants.SOURCE_PREFIX}x"
     position = before.schema.get_field_index(source_x)
     nullable_token = before.schema.field(position).with_nullable(True)
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         before.set_column(
             position,
             nullable_token,
@@ -820,7 +820,7 @@ def test_no_argument_leaves_meta_columns_alone() -> None:
         pa.field(meta, pa.large_string(), nullable=True),
         pa.array([None, "m2", "m3", "m4"], pa.large_string()),
     )
-    stream = ArrowTableStream(table, tag_columns=["id"])
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
     result = DropNulls()(stream)
     rows = list(result.iter_data())
     assert [tag["id"] for tag, _ in rows] == [1]

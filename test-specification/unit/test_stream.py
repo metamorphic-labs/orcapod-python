@@ -76,17 +76,13 @@ class TestConstruction:
         stream = _make_stream()
         assert stream is not None
 
-    def test_construction_with_system_tag_columns(self):
-        """Stream accepts system_tag_columns parameter."""
-        table = pa.table(
-            {
-                "id": pa.array([1, 2], type=pa.int64()),
-                "value": pa.array(["a", "b"], type=pa.large_string()),
-                "sys": pa.array(["s1", "s2"], type=pa.large_string()),
-            }
-        )
-        stream = ArrowTableStream(table, tag_columns=["id"], system_tag_columns=["sys"])
-        assert stream is not None
+    def test_system_tag_namespace_is_reserved(self):
+        """Public Arrow streams refuse reserved system-tag columns."""
+        from orcapod.errors import InputValidationError
+
+        table = _simple_table().append_column("_tag_sys", pa.array(["s"] * 3))
+        with pytest.raises(InputValidationError, match="'_tag_sys'.*reserved"):
+            ArrowTableStream(table, tag_columns=["id"])
 
     def test_construction_with_source_info(self):
         """Stream accepts source_info dict parameter."""
@@ -173,12 +169,10 @@ class TestKeys:
             {
                 "id": pa.array([1], type=pa.int64()),
                 "value": pa.array(["a"], type=pa.large_string()),
-                "sys_col": pa.array(["s"], type=pa.large_string()),
+                "_tag_sys_col": pa.array(["s"], type=pa.large_string()),
             }
         )
-        stream = ArrowTableStream(
-            table, tag_columns=["id"], system_tag_columns=["sys_col"]
-        )
+        stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
         tag_keys_default, _ = stream.keys()
         tag_keys_all, _ = stream.keys(columns=ColumnConfig(system_tags=True))
         # Default: system tags excluded from keys
@@ -190,12 +184,10 @@ class TestKeys:
             {
                 "id": pa.array([1], type=pa.int64()),
                 "value": pa.array(["a"], type=pa.large_string()),
-                "sys_col": pa.array(["s"], type=pa.large_string()),
+                "_tag_sys_col": pa.array(["s"], type=pa.large_string()),
             }
         )
-        stream = ArrowTableStream(
-            table, tag_columns=["id"], system_tag_columns=["sys_col"]
-        )
+        stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
         tag_keys_all, _ = stream.keys(all_info=True)
         assert len(tag_keys_all) > 1  # id + system tag(s)
 
@@ -272,10 +264,10 @@ class TestOutputSchema:
             {
                 "id": pa.array([1], type=pa.int64()),
                 "value": pa.array(["a"], type=pa.large_string()),
-                "sys": pa.array(["s"], type=pa.large_string()),
+                "_tag_sys": pa.array(["s"], type=pa.large_string()),
             }
         )
-        stream = ArrowTableStream(table, tag_columns=["id"], system_tag_columns=["sys"])
+        stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
         tag_schema_default, _ = stream.output_schema()
         tag_schema_with_sys, _ = stream.output_schema(
             columns=ColumnConfig(system_tags=True)
@@ -385,12 +377,10 @@ class TestColumnConfigFiltering:
             {
                 "id": pa.array([1], type=pa.int64()),
                 "val": pa.array(["x"], type=pa.large_string()),
-                "stag": pa.array(["t"], type=pa.large_string()),
+                "_tag_stag": pa.array(["t"], type=pa.large_string()),
             }
         )
-        stream = ArrowTableStream(
-            table, tag_columns=["id"], system_tag_columns=["stag"]
-        )
+        stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
         tag_keys, _ = stream.keys()
         # System tag columns are prefixed with _tag_ internally
         assert all(not k.startswith("_tag_") for k in tag_keys)
@@ -422,12 +412,10 @@ class TestColumnConfigFiltering:
             {
                 "id": pa.array([1], type=pa.int64()),
                 "val": pa.array(["x"], type=pa.large_string()),
-                "stag": pa.array(["t"], type=pa.large_string()),
+                "_tag_stag": pa.array(["t"], type=pa.large_string()),
             }
         )
-        stream = ArrowTableStream(
-            table, tag_columns=["id"], system_tag_columns=["stag"]
-        )
+        stream = ArrowTableStream._from_derived_table(table, tag_columns=["id"])
         table_default = stream.as_table()
         table_with_sys = stream.as_table(columns=ColumnConfig(system_tags=True))
         assert table_with_sys.num_columns > table_default.num_columns

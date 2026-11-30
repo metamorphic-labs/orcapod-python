@@ -1045,3 +1045,23 @@ async def test_unmappable_pick_fallback_raises_where_needed(
     monkeypatch.undo()
     with pytest.raises(ValueError, match=r"Pick: .*'c'.*int"):
         _ = await _execute_rows(op, source)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_tag_forged",
+        "_tag::forged",
+        "_source_forged",
+        "_input_source_forged",
+        "__forged",
+        "_context_key",
+    ],
+)
+@pytest.mark.parametrize("operator", ["index", "pick"])
+def test_index_and_pick_refuse_reserved_output_names(name: str, operator: str) -> None:
+    with pytest.raises(InputValidationError, match=rf"{name!r}.*reserved"):
+        if operator == "index":
+            Index("values", 0, out=name)
+        else:
+            Pick("values", "x", out=name)

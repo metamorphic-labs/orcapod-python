@@ -33,7 +33,7 @@ from orcapod.core.sources.stream_builder import (
     require_supported_nullable_types,
     validate_source_table,
 )
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     check_head_size,
     typed_zero_row_table,
@@ -51,18 +51,22 @@ from orcapod.errors import (
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
-from orcapod.utils import arrow_utils
+from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
     compute_schema_hash,
     declared_arrow_schema,
 )
 
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
+
 if TYPE_CHECKING:
     from polars._typing import FrameInitTypes
 
-    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols.sources import DynamicSourceProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import Schema
@@ -335,6 +339,13 @@ class PollingSource(RootSource, Generic[T]):
         # schema of the declared Python types; it fixes the source's identity.
         self._declared_arrow: pa.Schema | None = None
         unified_schema = self._impl.schema()
+        if unified_schema is not None:
+            names = (
+                unified_schema.names
+                if isinstance(unified_schema, pa.Schema)
+                else tuple(unified_schema.keys())
+            )
+            schema_utils.require_names_not_system_tags(names)
         if isinstance(unified_schema, pa.Schema):
             require_supported_nullable_types(unified_schema)
             require_live_logical_types(unified_schema)
@@ -371,6 +382,9 @@ class PollingSource(RootSource, Generic[T]):
                 {k: v for k, v in unified_schema.items() if k not in tag_cols_set}
             )
             if self._declared_arrow is None:
+                require_python_schema_without_narrow_float_keys(
+                    unified_schema, self.data_context.type_converter
+                )
                 self._declared_arrow = declared_arrow_schema(
                     unified_schema, self.data_context.type_converter
                 )
@@ -589,7 +603,7 @@ class PollingSource(RootSource, Generic[T]):
             table = typed_zero_row_table(batch)
             if table is None:
                 return None
-            zero_rows = stream_from_derived_table(
+            zero_rows = ArrowTableStream._from_derived_table(
                 table=validate_source_table(table), tag_columns=self._tag_columns
             )
             result = zero_rows if result is None else self._combine(result, zero_rows)
@@ -753,6 +767,7 @@ class PollingSource(RootSource, Generic[T]):
         """
         import importlib
 
+        cls._require_no_saved_system_tags(config)
         module = importlib.import_module(config["impl_module"])
         # Walk dotted qualname to support nested classes (e.g. "Outer.Inner")
         impl_class: Any = module
@@ -930,11 +945,12 @@ class PollingSource(RootSource, Generic[T]):
         # Handle Object-dtype columns (same pattern as DataFrameSource)
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
         if object_columns:
-            sub_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-                df.select(object_columns).to_dicts()
+            sub_table = arrow_table_for_rows(
+                self.data_context.type_converter, df.select(object_columns).to_dicts()
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
+        schema_utils.require_names_not_system_tags(df.columns)
         raw = df.to_arrow()
         require_supported_nullable_types(raw.schema)
         # An Arrow input has already been checked against its authoritative schema.
@@ -1124,7 +1140,7 @@ class PollingSource(RootSource, Generic[T]):
             ],
             promote_options="default",
         )
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             table=validate_source_table(combined), tag_columns=self._tag_columns
         )
 
