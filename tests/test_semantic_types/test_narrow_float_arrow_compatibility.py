@@ -101,7 +101,7 @@ def _ipc_storage_round_trip(table: pa.Table) -> pa.Table:
     return pa.ipc.open_file(buffer.getvalue()).read_all()
 
 
-def _snapshot_dataclass(name: str, fields: list[tuple[str, Any]]) -> type:
+def _snapshot_dataclass(name: str, fields: list[tuple[str, object]]) -> type:
     """Create a class with the module name embedded in the main snapshot."""
     cls = make_dataclass(name, fields)
     # make_dataclass handles namespace["__module__"] differently on 3.11 and
