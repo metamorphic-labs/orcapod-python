@@ -57,7 +57,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.core_protocols.streams import RecordBatchInput
 from orcapod.system_constants import constants
-from orcapod.types import ColumnConfig, Condition, ContentHash, Schema
+from orcapod.types import ColumnConfig, ColumnRef, Condition, ContentHash, Schema
 from orcapod.utils import arrow_utils
 
 if TYPE_CHECKING:
@@ -1123,7 +1123,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
 
     def filter(
         self,
-        *conditions: Condition | Mapping[str, object],
+        *conditions: Condition | ColumnRef | Mapping[str, object],
         label: str | None = None,
         **columns: object,
     ) -> StreamBase:
@@ -1137,7 +1137,9 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         ``orcapod.core.operators.Filter``.
 
         Args:
-            *conditions: Conditions (built with ``col`` or ``Condition.of``) and
+            *conditions: Conditions (built with ``col`` or ``Condition.of``; a bare
+                ``col(c)`` of a boolean column keeps its true rows, ``~col(c)`` its
+                false rows) and
                 mappings of column name to value.
             label: Optional node label for the pipeline graph. A column named
                 ``label`` is written ``filter({"label": ...})`` or with ``col``.
