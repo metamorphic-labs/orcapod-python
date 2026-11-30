@@ -81,7 +81,7 @@ from orcapod.databases.spiraldb_connector import (
     require_same_process,
 )
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
-from orcapod.types import ColumnConfig, Condition
+from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import check_float_equalities, check_restriction
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import (
@@ -534,7 +534,7 @@ class SpiralDBTableSource(RootSource):
     def where(
         self,
         /,
-        *conditions: "Mapping[str, object] | Condition | None",
+        *conditions: "Mapping[str, object] | Condition | ColumnRef | None",
         **columns: object,
     ) -> "SpiralDBTableSource":
         """Return a new source on the same table that reads only the matching rows.
@@ -552,7 +552,10 @@ class SpiralDBTableSource(RootSource):
         ``limit``, the new source reads the first ``limit`` rows that match.
 
         Two kinds of condition are taken, all of which must hold: a column equal to a
-        value (a keyword, a mapping, ``col(c) == v``), and a range of an integer,
+        value (a keyword, a mapping, ``col(c) == v``; a bare ``col(c)`` of a boolean
+        column is ``col(c) == True`` and ``~col(c)`` is ``col(c) == False``, sent to
+        SpiralDB as those equalities, so a null row is read by neither), and a range
+        of an integer,
         timestamp or date column (``col("t") >= start``, ``col("t") < stop``,
         ``col("t").between(a, b)``, which includes both ends). Write a window half-open,
         ``>= start`` and ``< stop``: adjacent windows then neither overlap nor leave a

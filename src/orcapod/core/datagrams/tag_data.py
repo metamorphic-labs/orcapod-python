@@ -38,6 +38,11 @@ from orcapod.types import (
 )
 from orcapod.utils import arrow_utils
 
+from orcapod.semantic_types._schema_conversion import (
+    arrow_schema_for_types,
+    arrow_table_for_rows,
+)
+
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import DataProtocol
 
@@ -97,6 +102,7 @@ class Tag(Datagram):
             # self._data_table (same pattern as the legacy ArrowTag).
             super().__init__(
                 data,
+                python_schema=python_schema,
                 meta_info=meta_info,
                 data_context=data_context,
                 record_uuid=record_uuid,
@@ -158,14 +164,15 @@ class Tag(Datagram):
             for field in schema:
                 if not field.nullable and replacements[field.name] is None:
                     raise ValueError(f"Column {field.name!r} is declared non-nullable")
-            updated = self.converter.python_dicts_to_arrow_table(
-                [replacements], arrow_schema=schema
+            updated = arrow_table_for_rows(
+                self.converter, [replacements], arrow_schema=schema
             )
             table = arrow_utils.hstack_tables(
                 table.drop_columns(list(replacements)), updated
             ).select(table.column_names)
         if additions:
-            added = self.converter.python_dicts_to_arrow_table(
+            added = arrow_table_for_rows(
+                self.converter,
                 [additions],
                 python_schema=infer_python_schema_from_pylist_data(
                     [additions], default_type=str
@@ -234,11 +241,10 @@ class Tag(Datagram):
 
     def _ensure_system_tags_table(self) -> "pa.Table":
         if self._system_tags_table is None:
-            self._system_tags_table = (
-                self._data_context.type_converter.python_dicts_to_arrow_table(
-                    [self._system_tags],
-                    python_schema=self._system_tags_python_schema,
-                )
+            self._system_tags_table = arrow_table_for_rows(
+                self._data_context.type_converter,
+                [self._system_tags],
+                python_schema=self._system_tags_python_schema,
             )
         return self._system_tags_table
 
@@ -321,7 +327,10 @@ class Tag(Datagram):
         data = self.as_dict(columns=columns, all_info=all_info)
         python_schema = self.schema(columns=columns, all_info=all_info)
         return Datagram(
-            data, python_schema=python_schema, data_context=self._data_context
+            data,
+            python_schema=python_schema,
+            data_context=self._data_context,
+            _inherited_schema=True,
         )
 
     def copy(self, include_cache: bool = True, preserve_id: bool = False) -> Self:
@@ -428,6 +437,7 @@ class Data(Datagram):
             data_table, si_table = self._data_and_source_info_tables(data, source_info)
             super().__init__(
                 data_table,
+                python_schema=python_schema,
                 meta_info=meta_info,
                 data_context=data_context,
                 record_uuid=record_uuid,
@@ -648,16 +658,12 @@ class Data(Datagram):
         fields = list(
             output_arrow_schema
             if output_arrow_schema is not None
-            else data_context.type_converter.python_schema_to_arrow_schema(
-                python_schema
-            )
+            else arrow_schema_for_types(data_context.type_converter, python_schema)
         )
         fields.append(context_key_field())
         if meta_python_schema:
             fields.extend(
-                data_context.type_converter.python_schema_to_arrow_schema(
-                    meta_python_schema
-                )
+                arrow_schema_for_types(data_context.type_converter, meta_python_schema)
             )
         # A data function's source-info token is always a string (see
         # ``PythonDataFunction``): the type is the one a string token gives.
@@ -1031,7 +1037,10 @@ class Data(Datagram):
         data = self.as_dict(columns=columns, all_info=all_info)
         python_schema = self.schema(columns=columns, all_info=all_info)
         return Datagram(
-            data=data, python_schema=python_schema, data_context=self._data_context
+            data=data,
+            python_schema=python_schema,
+            data_context=self._data_context,
+            _inherited_schema=True,
         )
 
     def with_columns_of(self, other: "DataProtocol", names: "Sequence[str]") -> Self:

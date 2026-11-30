@@ -489,6 +489,7 @@ def check_value_for_column(
             f"to {expected.__name__} (a "
             "NumPy scalar with .item(), a date or time string with date.fromisoformat "
             "or datetime.fromisoformat): Orcapod converts no value"
+            + _bare_reference_hint(value)
         )
     if isinstance(value, datetime):
         zoned = getattr(arrow_type, "tz", None) is not None
@@ -525,6 +526,21 @@ def check_value_for_column(
         raise TypeError(
             f"holds {arrow_type}, which cannot hold {_literal_repr(value)} exactly"
         )
+
+
+def _bare_reference_hint(value: object) -> str:
+    """Return what a bool value given for a column of another type may come from.
+
+    A bare reference (``col(c)``, ``~col(c)``) is the equality to ``True`` or ``False``,
+    so a bare reference to a column that is not boolean meets the value check here.
+    """
+    if type(value) is not bool:
+        return ""
+    return (
+        ". A bare col(c) stands for col(c) == True and ~col(c) for col(c) == False: "
+        "both take a boolean column only; compare a column of another type with a "
+        "value of its own type"
+    )
 
 
 def _literal_repr(value: object) -> str:
@@ -716,7 +732,7 @@ def check_condition_columns(
                 raise TypeError(
                     f"column {term.path.column!r} holds {getattr(column_type, '__name__', column_type)}, "
                     f"but the value {one!r} is a {type(one).__name__}; convert it "
-                    "explicitly: Orcapod converts no value"
+                    "explicitly: Orcapod converts no value" + _bare_reference_hint(one)
                 )
 
 
@@ -871,7 +887,7 @@ def _matched_by_bits(value: object) -> bool:
 
 
 def check_float_equalities(
-    *conditions: Mapping[str, object] | Condition | None, **columns: object
+    *conditions: Mapping[str, object] | Condition | ColumnRef | None, **columns: object
 ) -> None:
     """For now, refuse equality to ``-0.0`` or NaN before merging (ITL-1480).
 
@@ -1106,6 +1122,55 @@ class ColumnRef:
     def __ge__(self, other: object) -> Condition:
         return self._term(">=", other)
 
+    def is_true(self) -> Condition:
+        """Return the condition that this boolean column is true: ``col(c) == True``.
+
+        A bare reference stands for it wherever a condition is taken
+        (``filter(col("flag"))``, ``col("flag") & (col("t") > 1)``), so the two forms
+        are one condition, with one identity. A null is not true, so a row with a null
+        is not kept. The column must be boolean, checked when the condition meets a
+        stream.
+
+        Returns:
+            The condition.
+        """
+        return self._term(EQUALS, True)
+
+    def __invert__(self) -> Condition:
+        """Return the condition that this boolean column is false: ``col(c) == False``.
+
+        ``~col("flag")`` and ``col("flag") == False`` are one condition, with one
+        identity. A null is neither true nor false, so a row with a null is kept by
+        neither ``col("flag")`` nor ``~col("flag")``.
+        """
+        return self._term(EQUALS, False)
+
+    def __and__(self, other: object) -> Condition:
+        """Return ``self.is_true() & other`` (``other`` a condition or a reference)."""
+        right = _as_condition(other)
+        if right is None:
+            return NotImplemented
+        return self.is_true() & right
+
+    def __rand__(self, other: object) -> Condition:
+        left = _as_condition(other)
+        if left is None:
+            return NotImplemented
+        return left & self.is_true()
+
+    def __or__(self, other: object) -> Condition:
+        """Return ``self.is_true() | other`` (``other`` a condition or a reference)."""
+        right = _as_condition(other)
+        if right is None:
+            return NotImplemented
+        return self.is_true() | right
+
+    def __ror__(self, other: object) -> Condition:
+        left = _as_condition(other)
+        if left is None:
+            return NotImplemented
+        return left | self.is_true()
+
     __hash__ = None  # pyright: ignore[reportAssignmentType]  # == builds a condition, so no hash
 
     def __bool__(self) -> Never:
@@ -1127,6 +1192,16 @@ class ColumnRef:
         )
 
 
+def _as_condition(value: object) -> Condition | None:
+    """Return ``value`` as a condition: a bare reference is ``is_true()``; ``None`` for
+    anything that is neither a condition nor a reference."""
+    if isinstance(value, ColumnRef):
+        return value.is_true()
+    if isinstance(value, Condition):
+        return value
+    return None
+
+
 def col(name: str) -> ColumnRef:
     """Return a reference to the column ``name``, to build conditions on.
 
@@ -1135,7 +1210,10 @@ def col(name: str) -> ColumnRef:
     ``not`` raise ``TypeError``. Pass separate conditions to ``filter()`` (or
     separate equality keywords to ``where()``), or combine conditions with ``&``,
     ``|`` and ``~``, putting each comparison in parentheses. For a range, use
-    ``col("t").between(1, 5)``, which includes both ends.
+    ``col("t").between(1, 5)``, which includes both ends. A bare reference to a boolean
+    column is a condition too: ``col("flag")`` keeps the rows where it is true
+    (``col("flag") == True``) and ``~col("flag")`` those where it is false
+    (``col("flag") == False``); a null is kept by neither.
 
     Example::
 
@@ -1249,7 +1327,7 @@ class Condition:
     def of(
         cls,
         /,
-        *conditions: Mapping[str, object] | Condition | None,
+        *conditions: Mapping[str, object] | Condition | ColumnRef | None,
         **columns: object,
     ) -> Condition:
         """Build a condition from conditions and column values, as ``where()`` and
@@ -1258,7 +1336,8 @@ class Condition:
         ``Condition.of(unit_id=106)``, ``Condition.of({"unit_id": 106})`` and both
         together are one condition: each named column must equal its value. A positional
         argument is a mapping (column name to value) or a condition (built beforehand,
-        or with ``col``); all of them and every keyword must hold. Given one condition
+        or with ``col``; a bare ``col(c)`` of a boolean column is ``col(c) == True``);
+        all of them and every keyword must hold. Given one condition
         and nothing else, it returns it unchanged.
 
         Args:
@@ -1293,8 +1372,10 @@ class Condition:
             for argument in conditions:
                 if argument is None:
                     continue
-                if isinstance(argument, Condition):
-                    built.append(argument)
+                if isinstance(argument, (Condition, ColumnRef)):
+                    condition_argument = _as_condition(argument)
+                    assert condition_argument is not None
+                    built.append(condition_argument)
                 elif isinstance(argument, Mapping):
                     for column, given in argument.items():
                         value = _checked_value(column, given)
@@ -1449,17 +1530,21 @@ class Condition:
             children.append(node)
         return Condition._of_children(tuple(children))
 
-    def __and__(self, other: Condition) -> Condition:
-        """Return ``self.combined(other)``: both must hold."""
-        if not isinstance(other, Condition):
+    def __and__(self, other: Condition | ColumnRef) -> Condition:
+        """Return ``self.combined(other)``: both must hold (a bare reference to a
+        boolean column is ``is_true()``)."""
+        right = _as_condition(other)
+        if right is None:
             return NotImplemented
-        return self.combined(other)
+        return self.combined(right)
 
-    def __or__(self, other: Condition) -> Condition:
+    def __or__(self, other: Condition | ColumnRef) -> Condition:
         """Return the condition that this one or ``other`` holds (Kleene: unknown or
-        true is true)."""
-        if not isinstance(other, Condition):
+        true is true; a bare reference to a boolean column is ``is_true()``)."""
+        converted = _as_condition(other)
+        if converted is None:
             return NotImplemented
+        other = converted
         if self.is_empty or other.is_empty:
             raise ValueError(
                 "an empty condition holds for every row, so 'or' with it holds for "

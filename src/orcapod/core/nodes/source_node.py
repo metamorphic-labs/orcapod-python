@@ -22,6 +22,9 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 
 from orcapod import contexts
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
 from orcapod.core.base import ContentIdentifiableBase, TraceableBase
@@ -554,6 +557,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         label: str | None = None,
         config: OrcapodConfig | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
+        *,
+        _inherited_types: bool = False,
     ) -> None:
         super().__init__(label=label, data_context=data_context, config=config)
         if isinstance(tag_schema, pa.Schema) or isinstance(data_schema, pa.Schema):
@@ -577,6 +582,11 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             arrow_schemas = (tag_schema, data_schema)
             tag_schema = Schema(converter.arrow_schema_to_python_schema(tag_schema))
             data_schema = Schema(converter.arrow_schema_to_python_schema(data_schema))
+        elif not _inherited_types:
+            converter = self.data_context.type_converter
+            require_python_schema_without_narrow_float_keys(
+                tag_schema, converter, data_schema
+            )
         self._name = name
         self._tag_schema = tag_schema
         self._data_schema = data_schema
@@ -1600,6 +1610,7 @@ class SourceNode(SourceNodeBase):
                 if isinstance(stream, SourceNodeBase)
                 else typed_arrow_schemas(stream)
             ),
+            _inherited_types=True,
         )
         if isinstance(stream, SourceNodeBase):
             # A loaded job's slot keeps all its saved state (ITL-1138, ITL-640),
@@ -1653,6 +1664,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         bound_source: StreamProtocol | None = None,
         data_context: str | contexts.DataContext | None = None,
         arrow_schemas: "tuple[pa.Schema, pa.Schema] | None" = None,
+        *,
+        _inherited_types: bool = False,
     ) -> None:
         from orcapod.pipeline.source_consistency import (
             binding_dependency_error,
@@ -1666,6 +1679,12 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 raise ValueError(
                     "SourceJobNode requires either explicit tag_schema/data_schema "
                     "or a bound_source to derive schemas from."
+                )
+            declared_schema = tag_schema if tag_schema is not None else data_schema
+            if declared_schema is not None and not _inherited_types:
+                converter = contexts.resolve_context(data_context).type_converter
+                require_python_schema_without_narrow_float_keys(
+                    declared_schema, converter
                 )
             derived_tag, derived_data = bound_source.output_schema()
             if arrow_schemas is None:
@@ -1687,12 +1706,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                 tag_schema = derived_tag
             if data_schema is None:
                 data_schema = derived_data
+            _inherited_types = True
         super().__init__(
             name=name,
             tag_schema=tag_schema,
             data_schema=data_schema,
             data_context=data_context,
             arrow_schemas=arrow_schemas,
+            _inherited_types=_inherited_types,
         )
         self._bound_source: StreamProtocol | None = None
         self._binding_generation = 0
@@ -2302,6 +2323,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=stream.data_schema,
                     arrow_schemas=stream._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                     bound_source=stream.bound_source,
+                    _inherited_types=True,
                 )
                 node._take_saved_state_of(stream)
                 return node
@@ -2313,6 +2335,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=stream.data_schema,
                     arrow_schemas=stream._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
                     bound_source=None,
+                    _inherited_types=True,
                 )
                 node._take_saved_state_of(stream)
                 return node
@@ -2339,6 +2362,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
                     data_schema=data_schema,
                     arrow_schemas=typed_arrow_schemas(stream),
                     bound_source=stream,
+                    _inherited_types=True,
                 )
 
     @classmethod
@@ -2363,6 +2387,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             tag_schema=slot.tag_schema,
             data_schema=slot.data_schema,
             arrow_schemas=slot._given_arrow_schemas,  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
+            _inherited_types=True,
         )
         node._take_saved_state_of(slot)
         if bound_source is not None:
@@ -2380,6 +2405,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             tag_schema=self._tag_schema,
             data_schema=self._data_schema,
             arrow_schemas=self._given_arrow_schemas,
+            _inherited_types=True,
         )
         node._take_saved_state_of(self)
         return node

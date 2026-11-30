@@ -22,6 +22,8 @@ from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.utils import schema_utils
 
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
+
 if TYPE_CHECKING:
     from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 
@@ -224,7 +226,8 @@ class AddTags(UnaryOperator):
         """
         cached = self._one_row.get(id(converter))
         if cached is None or cached[0] is not converter:
-            one_row = converter.python_dicts_to_arrow_table(
+            one_row = arrow_table_for_rows(
+                converter,
                 [dict(self._tags)],
                 python_schema={name: type(value) for name, value in self._tags.items()},
             )
