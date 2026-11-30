@@ -813,12 +813,13 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
 
         def install(upstreams: tuple[StreamProtocol, ...]) -> None:
             assign(upstreams)
+            invalidate_output_lineage()
             self._invalidate_pipeline_hash_cache()
             self._invalidate_identity_chains(names=True)
             self._forget_output_schema()
 
-        install(inputs)
         try:
+            install(inputs)
             publications = [
                 validate()
                 for entry in self._rewire_validators
@@ -827,7 +828,6 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         except BaseException:
             install(previous)
             raise
-        invalidate_output_lineage()
         for publish in publications:
             publish()
 

@@ -44,6 +44,7 @@ from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
+    SourceSpecMismatchError,
     UnboundSourceError,
 )
 from orcapod.pipeline.base import (
@@ -346,7 +347,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._pending_source_slots: dict[str, SourceJobNode] = {}
         self._execution_graph: _ExecutionGraph | None = None
         self._stored_execution_bindings: dict[int, OutputBindings] = {}
-        self._execution_lineage_version = output_lineage_version()
+        self._execution_lineage_version: int | None = output_lineage_version()
         self._has_run: bool = False
         # True only while the last run started has finished and committed its writes:
         # what the database then holds for each node is what that run left (ITL-1043).
@@ -483,9 +484,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _prepare_rewired_roles(self) -> Callable[[], None]:
         """Validate the job against a descriptor's proposed upstreams."""
-        with live_content_hashes():
-            graph = self._prospective_binding_nodes((), self._binding_slots().values())
+        try:
+            slots = self._binding_slots().values()
+            require_live_source_bindings(
+                chain(slots, self._persistent_node_map.values())
+            )
+            with live_content_hashes():
+                graph = self._prospective_binding_nodes((), slots)
+        except SourceSpecMismatchError:
+            # An invalid binding has no roles to publish. The existing read
+            # and capture checks report the binding error if it is used.
+            return self._invalidate_execution_roles
         return lambda: self._publish_execution_graph(graph)
+
+    def _invalidate_execution_roles(self) -> None:
+        self._execution_lineage_version = None
 
     def _publish_execution_graph(self, graph: _ExecutionGraph) -> None:
         self._execution_graph = graph
@@ -533,11 +546,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         graph = self._execution_graph
         # A stored-result source can follow a binding in another job. Refresh
         # the receiving index before testing a new role against that source.
-        refresh = bool(self._stored_execution_bindings) and (
-            self._execution_lineage_version != output_lineage_version()
-            or any(
-                bindings_changed(inputs)
-                for inputs in self._stored_execution_bindings.values()
+        refresh = self._execution_lineage_version is None or (
+            bool(self._stored_execution_bindings)
+            and (
+                self._execution_lineage_version != output_lineage_version()
+                or any(
+                    bindings_changed(inputs)
+                    for inputs in self._stored_execution_bindings.values()
+                )
             )
         )
         if refresh:
