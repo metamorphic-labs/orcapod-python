@@ -45,7 +45,9 @@ for table in sys.argv[2].split(","):
         h.update(repr(tag.system_tags()).encode())
         h.update(repr(data.source_info()).encode())
         digests.append(h.hexdigest())
-    # iter_data on fresh objects of the same table already read: build + read excluded.
+    # End-to-end timing of iter_data plus as_dict on a fresh source object: a
+    # SpiralDBTableSource does not cache rows, so iter_data scans the table again
+    # after as_table(); the time includes that scan, iteration and conversion.
     best = None
     for _ in range(3):
         s2 = SpiralDBTableSource(PROJECT, table, max_rows=None)

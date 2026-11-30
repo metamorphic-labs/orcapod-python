@@ -45,9 +45,9 @@ class TypeConverterProtocol(Protocol):
         self, arrow_table: "pa.Table"
     ) -> list[dict[str, Any]]: ...
 
-    def arrow_table_row_converter(
-        self, arrow_table: "pa.Table"
-    ) -> "Callable[[int], dict[str, Any]]": ...
+    def arrow_row_converter(
+        self, arrow_schema: "pa.Schema"
+    ) -> "Callable[[pa.Table], dict[str, Any]]": ...
 
     def get_python_to_arrow_converter(
         self, python_type: type

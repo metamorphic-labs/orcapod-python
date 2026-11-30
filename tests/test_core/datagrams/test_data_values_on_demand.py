@@ -10,7 +10,10 @@ and no constructor runs for a row nobody read.
 
 from __future__ import annotations
 
+import gc
+import sys
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -19,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import function_pod
+from orcapod.core.datagrams.datagram import ROW_VALUES_WINDOW, _RowValues
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.pipeline import (
     AsyncPipelineOrchestrator,
@@ -215,3 +219,120 @@ def test_a_refused_value_raises_at_its_own_row(counted_source: DictSource) -> No
     with pytest.raises(ValueError, match="refused 1500"):
         _ = rows[1500][1]["item"]
     assert Counted.constructed == [0, 1499, 1501, 2099, 1500]
+
+
+# --- What an unread row keeps alive -------------------------------------------------------
+
+CHUNKS = 8
+ROWS_PER_CHUNK = 4
+
+
+def _chunked_wide_table() -> pa.Table:
+    """``CHUNKS`` chunks of ``ROWS_PER_CHUNK`` wide rows, allocated by Arrow's pool.
+
+    ``large_binary`` already, so a datagram's normalization copies nothing: every
+    row's one-row table is a slice of its own chunk.
+    """
+    batches = [
+        pa.record_batch(
+            {
+                "blob": pa.array(
+                    [
+                        bytes([c * ROWS_PER_CHUNK + r]) * ROW_BYTES
+                        for r in range(ROWS_PER_CHUNK)
+                    ],
+                    pa.large_binary(),
+                )
+            }
+        )
+        for c in range(CHUNKS)
+    ]
+    return pa.Table.from_batches(batches)
+
+
+def test_an_unread_row_keeps_only_its_own_chunk_alive() -> None:
+    """A datagram kept unread does not keep the other chunks of its table alive.
+
+    Each row converts its own data values when they are asked for; what it holds
+    for that is its own one-row table (a slice of its chunk) and the converters,
+    never the whole table. Discarding the table and every other row releases the
+    other chunks.
+    """
+    from orcapod.core.datagrams import Data
+
+    before = pa.total_allocated_bytes()
+    table = _chunked_wide_table()
+    rows = list(Data.rows_of(table))
+    kept = rows[5]
+    del rows, table
+    gc.collect()
+    held = pa.total_allocated_bytes() - before
+    # One chunk is ROWS_PER_CHUNK * ROW_BYTES (1 MB); the table is CHUNKS times that.
+    assert held < 2 * ROWS_PER_CHUNK * ROW_BYTES, held
+    assert kept.as_dict()["blob"] == bytes([5]) * ROW_BYTES
+
+
+# --- Rows read from several threads at once -------------------------------------------
+
+
+def test_rows_of_several_windows_read_concurrently_give_their_own_values() -> None:
+    """Threads reading rows of different windows at once each get their own row.
+
+    Data values are converted per row from the row's own table; system tags and
+    source info were converted a window at a time while the rows were built. No
+    state is shared between rows that a concurrent read can see half changed.
+    """
+    n = 3 * ROW_VALUES_WINDOW + 7
+    source = ArrowTableSource(
+        pa.table(
+            {
+                "k": pa.array(range(n), pa.int64()),
+                "v": pa.array([f"v{i}" for i in range(n)], pa.large_string()),
+            }
+        ),
+        tag_columns=["k"],
+        record_id_columns=["k"],
+        tag_only_columns=True,
+        source_id="threads",
+    )
+    rows = list(source.iter_data())
+    # Interleave windows: each thread reads rows of every window.
+    order = [
+        i for j in range(ROW_VALUES_WINDOW) for i in range(j, n, ROW_VALUES_WINDOW)
+    ]
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(
+                pool.map(
+                    lambda i: (i, rows[i][0].as_dict(), rows[i][1].as_dict()), order
+                )
+            )
+    finally:
+        sys.setswitchinterval(old)
+    for i, tag, data in results:
+        assert tag == {"k": i}
+        assert data == {"v": f"v{i}"}
+
+
+def test_a_window_provider_called_concurrently_gives_each_row_its_values() -> None:
+    """``_RowValues`` called from several threads at once never mixes windows.
+
+    The window it holds is one immutable pair, start and values, replaced whole:
+    a call that sees one window's start always reads that window's values. The
+    provider is called only while rows are built; this holds even if it is not.
+    """
+    n = 4 * ROW_VALUES_WINDOW
+    table = pa.table({"i": pa.array(range(n), pa.int64())})
+    provider = _RowValues(table, lambda window: window.column("i").to_pylist())
+    indices = [i for j in range(256) for i in range(j, n, ROW_VALUES_WINDOW)]
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(5):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                got = list(pool.map(provider.row, indices))
+            assert got == indices
+    finally:
+        sys.setswitchinterval(old)

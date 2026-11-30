@@ -33,7 +33,7 @@ SRC = constants.SOURCE_PREFIX
 META = constants.META_PREFIX
 CONTEXT = constants.CONTEXT_KEY
 EVERYTHING = ColumnConfig.all()
-LAZY_ROW_VALUES = ("_row_converter", "_row_index")
+LAZY_ROW_VALUES = ("_row_converter",)
 
 # --- Comparing two datagrams ------------------------------------------------------------
 
@@ -707,9 +707,9 @@ def test_conversions_are_per_window_not_per_row() -> None:
             ) as windows,
             mock.patch.object(
                 converter_class,
-                "arrow_table_row_converter",
+                "arrow_row_converter",
                 autospec=True,
-                side_effect=converter_class.arrow_table_row_converter,
+                side_effect=converter_class.arrow_row_converter,
             ) as prepared,
         ):
             for tag, data in stream.iter_data():

@@ -155,9 +155,12 @@ class _RowValues:
     tags, meta, source info: short strings and lists of them), never for data
     values: those can be wide (a binary column of a megabyte a row), and converting
     them can run user code (a user class's constructor), so a row converts its own
-    data values, and only when they are asked for (``arrow_table_row_converter``).
+    data values, and only when they are asked for (``arrow_row_converter``).
 
-    Only the window last converted is held. A conversion that raises is not
+    Only the window last converted is held, as one immutable pair of its start
+    and its values, replaced whole: a call never reads the start of one window
+    with the values of another, so concurrent calls each get their own row's
+    values. A conversion that raises is not
     reported here: ``row`` returns ``None`` for every row of that window, and each
     row's own conversion then raises what it raises today, at that row.
 
@@ -166,29 +169,31 @@ class _RowValues:
         convert: Gives the values of each row of a slice of ``table``, in row order.
     """
 
-    __slots__ = ("_table", "_convert", "_start", "_values")
+    __slots__ = ("_table", "_convert", "_window")
 
     def __init__(
         self, table: pa.Table, convert: Callable[[pa.Table], list[Any]]
     ) -> None:
         self._table: pa.Table = table
         self._convert: Callable[[pa.Table], list[Any]] = convert
-        self._start: int = -1
-        self._values: list[Any] | None = None
+        # The window last converted: its first row and its values (``None`` if its
+        # conversion raised). Replaced whole, never changed in place.
+        self._window: tuple[int, list[Any] | None] = (-1, None)
 
     def row(self, index: int) -> Any | None:
         """Return the values of row ``index``, or ``None`` if its window failed."""
         start = index - index % ROW_VALUES_WINDOW
-        if start != self._start:
+        held_start, values = self._window
+        if held_start != start:
             window = self._table.slice(start, ROW_VALUES_WINDOW)
             try:
-                self._values = self._convert(window)
+                values = self._convert(window)
             except Exception:  # noqa: BLE001 - the row's own conversion raises it
-                self._values = None
-            self._start = start
-        if self._values is None:
+                values = None
+            self._window = (start, values)
+        if values is None:
             return None
-        return self._values[index - start]
+        return values[index - start]
 
 
 def context_key_field() -> pa.Field[Any]:
@@ -215,10 +220,11 @@ class Datagram(ContentIdentifiableBase):
     # ------------------------------------------------------------------
 
     # A datagram read from a table by ``_rows_of_table`` converts its own row's
-    # data values, the first time they are asked for, through a converter of its
-    # table's rows prepared once for them all (``arrow_table_row_converter``).
-    _row_converter: Callable[[int], dict[str, DataValue]] | None = None
-    _row_index: int = 0
+    # data values (its one-row ``_data_table``), the first time they are asked for,
+    # through a converter of its table's rows prepared once for them all
+    # (``arrow_row_converter``). The converter holds no table, so an unread
+    # datagram keeps only its own row's table alive.
+    _row_converter: Callable[[pa.Table], dict[str, DataValue]] | None = None
 
     def __init__(
         self,
@@ -458,7 +464,7 @@ class Datagram(ContentIdentifiableBase):
         apart or read beside) are converted a window of rows at a time
         (``_RowValues``, ITL-1793). A row's data values are converted from that row
         alone, the first time they are asked for, through a converter of the
-        table's rows prepared once (``arrow_table_row_converter``): reading one
+        table's rows prepared once (``arrow_row_converter``): reading one
         row's data never converts another row's. Rows that read their data context
         from the table each convert their own values, since their converters may
         differ.
@@ -514,7 +520,7 @@ class Datagram(ContentIdentifiableBase):
         )
         # Built with the first row, from the converter of the one data context every
         # row has here (rows with a context of their own convert their own values).
-        data_values: Callable[[int], dict[str, DataValue]] | None = None
+        data_values: Callable[[pa.Table], dict[str, DataValue]] | None = None
         meta_values: _RowValues | None = None
         meta_schema: Schema | None = None
         apart_values: _RowValues | None = None
@@ -529,7 +535,7 @@ class Datagram(ContentIdentifiableBase):
             if row_contexts is None:
                 if i == 0:
                     converter = contexts.resolve_context(data_context).type_converter
-                    data_values = converter.arrow_table_row_converter(data_table)
+                    data_values = converter.arrow_row_converter(data_table.schema)
                     if meta_table is None:
                         meta_schema = Schema.empty()
                     else:
@@ -547,7 +553,6 @@ class Datagram(ContentIdentifiableBase):
                             converter.arrow_schema_to_python_schema(apart_table.schema)
                         )
                 row._row_converter = data_values
-                row._row_index = i
                 row._init_from_row(
                     parts[0],
                     meta_row,
@@ -579,7 +584,7 @@ class Datagram(ContentIdentifiableBase):
         if self._data_dict is None:
             assert self._data_table is not None
             if self._row_converter is not None:
-                self._data_dict = self._row_converter(self._row_index)
+                self._data_dict = self._row_converter(self._data_table)
                 self._row_converter = None
             else:
                 self._data_dict = self.converter.arrow_table_to_python_dicts(

@@ -1599,29 +1599,35 @@ class UniversalTypeConverter:
             _python_values(row.items(), converters) for row in arrow_table.to_pylist()
         ]
 
-    def arrow_table_row_converter(
-        self, arrow_table: pa.Table
-    ) -> Callable[[int], dict[str, Any]]:
-        """Return a function giving the Python values of one row of ``arrow_table``.
+    def arrow_row_converter(
+        self, arrow_schema: pa.Schema
+    ) -> Callable[[pa.Table], dict[str, Any]]:
+        """Return a function giving the Python values of a one-row table.
 
-        The values of row ``i`` are those of
-        ``arrow_table_to_python_dicts(arrow_table.slice(i, 1))[0]``, and raise what it
-        raises; only that row's cells are read and converted, so a caller can convert
-        each row when, and only when, its values are asked for (ITL-1793). The
-        converters are looked up once, here.
+        The function takes a one-row table whose columns are fields of
+        ``arrow_schema`` (all of them, or some, in any order) and gives what
+        ``arrow_table_to_python_dicts(row)[0]`` gives, raising what it raises. The
+        converters are looked up once, here, so a caller holding many rows of one
+        table converts each row when, and only when, its values are asked for
+        (ITL-1793). The function holds no table: a row converted with it keeps
+        only its own one-row table alive.
 
         Args:
-            arrow_table: The rows.
+            arrow_schema: The schema of the rows to convert.
 
         Returns:
-            The function of a row index giving that row's values by column name.
+            The function of a one-row table giving that row's values by column name.
         """
-        converters = self._arrow_to_python_converters_of(arrow_table.schema)
-        columns = list(zip(arrow_table.column_names, arrow_table.columns, strict=True))
+        converters = self._arrow_to_python_converters_of(arrow_schema)
 
-        def row(index: int) -> dict[str, Any]:
+        def row(table: pa.Table) -> dict[str, Any]:
             return _python_values(
-                ((name, column[index].as_py()) for name, column in columns),
+                (
+                    (name, column[0].as_py())
+                    for name, column in zip(
+                        table.column_names, table.columns, strict=True
+                    )
+                ),
                 converters,
             )
 
