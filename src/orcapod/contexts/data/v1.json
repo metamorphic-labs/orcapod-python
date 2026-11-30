@@ -253,10 +253,10 @@
                 "date": "2026-11-29",
                 "release": null,
                 "added": {
-                    "pipeline-02.json": "cca93cb45ed48622bc58e77d344f8e536a89ee1d5da63c6a8d0b121361c64b5f"
+                    "pipeline-02.json": "b4566234fe4fe71cb0eece34ee2987c95dac503beb40896df1d7acb4d17121f6"
                 },
                 "previous": "4d7e6efa1eb0e72175a18d6b40b933d61c6817b1499d590b10e7d016b642f6ba",
-                "digest": "a900909f035bbec5eb67869b6b0c87648bcf3446171f2d16a862f5f3e672c437"
+                "digest": "5f06ae2f640b36fe24b6c04648495dd2d6643d7d4c501cfaa3f87803ebf8a917"
             }
         ],
         "provisional": {
