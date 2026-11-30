@@ -1,4 +1,4 @@
-"""C3 repro: memory used to build a source over a spike_event-shaped table.
+"""C3 repro: memory used to build a source over a sensor_reading-shaped table.
 
 Run from the repository root:
 
@@ -38,7 +38,7 @@ scale = (
 )  # ru_maxrss: bytes on macOS, KiB on Linux
 before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / scale
 start = time.time()
-ArrowTableSource(table, tag_columns=table.column_names[:7], source_id="spike_event")
+ArrowTableSource(table, tag_columns=table.column_names[:7], source_id="sensor_reading")
 after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / scale
 print(
     f"rows={n} arrow={table.nbytes / 1e6:.1f} MB build={time.time() - start:.1f}s "

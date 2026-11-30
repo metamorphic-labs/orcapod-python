@@ -339,9 +339,9 @@ replace the secret as above. The job fails in between; that is the price of cont
 The read-only `SpiralDBTableSource` tests are opt-in. Sign in with spiral-sdk and set
 `ORCAPOD_SPIRALDB_TEST_PROJECT`, `ORCAPOD_SPIRALDB_TEST_DATASET` and
 `ORCAPOD_SPIRALDB_TEST_TABLE` to select a keyed table you can read. The table needs
-`unit_id` and `timestamp` key columns and a floating-point `spike_amplitude_uv` data
-column. For full coverage, use more than 1,000 rows across multiple units, with at
-least eight timestamps for the first unit.
+`sensor_id` and `timestamp` key columns and a floating-point `reading_value` data
+column. For full coverage, use more than 1,000 rows across multiple sensors, with at
+least eight timestamps for the first sensor.
 
 ```sh
 uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py

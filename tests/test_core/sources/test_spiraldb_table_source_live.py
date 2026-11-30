@@ -2,9 +2,9 @@
 
 Set ``ORCAPOD_SPIRALDB_TEST_PROJECT``, ``ORCAPOD_SPIRALDB_TEST_DATASET`` and
 ``ORCAPOD_SPIRALDB_TEST_TABLE`` to select a keyed table that spiral-sdk can read.
-The table needs ``unit_id`` and ``timestamp`` key columns and a floating-point
-``spike_amplitude_uv`` data column. Use a table with more than 1,000 rows across
-multiple units for full coverage. Every test is read-only.
+The table needs ``sensor_id`` and ``timestamp`` key columns and a floating-point
+``reading_value`` data column. Use a table with more than 1,000 rows across
+multiple sensors for full coverage. Every test is read-only.
 
     uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py
 """
@@ -69,7 +69,7 @@ def test_building_a_source_is_quick_and_names_the_table():
         f"spiraldb_table_v1:{_PROJECT}.{_DATASET}.{_TABLE}@{source.table_id}"
     )
     assert source.table_id.startswith("table_")
-    assert "unit_id" in source.keys()[0]
+    assert "sensor_id" in source.keys()[0]
     assert source.row_count_estimate > 0
 
 
@@ -92,13 +92,13 @@ def test_limit_reads_the_first_rows():
 def test_where_reads_only_matching_rows_with_the_same_record_ids():
     """``where`` reads only matching rows, each with its unfiltered record id."""
     first = _live_source(limit=1).as_table(all_info=True)
-    unit_id = first.column("unit_id")[0].as_py()
-    source = _live_source(where={"unit_id": unit_id}, max_rows=None)
+    sensor_id = first.column("sensor_id")[0].as_py()
+    source = _live_source(where={"sensor_id": sensor_id}, max_rows=None)
 
     table = source.as_table(all_info=True)
 
     assert table.num_rows > 0
-    assert set(table.column("unit_id").to_pylist()) == {unit_id}
+    assert set(table.column("sensor_id").to_pylist()) == {sensor_id}
     record_id = next(n for n in table.column_names if n.startswith("_tag_record_id::"))
     assert first.column(record_id)[0].as_py() in table.column(record_id).to_pylist()
 
@@ -119,10 +119,10 @@ def test_an_async_job_over_a_limited_read(tmp_path: Path):
     calls: list[float | None] = []
 
     @function_pod(output_keys="doubled")
-    def double(spike_amplitude_uv: float | None) -> float | None:
-        """Return twice ``spike_amplitude_uv``, recording the call."""
-        calls.append(spike_amplitude_uv)
-        return None if spike_amplitude_uv is None else 2 * spike_amplitude_uv
+    def double(reading_value: float | None) -> float | None:
+        """Return twice ``reading_value``, recording the call."""
+        calls.append(reading_value)
+        return None if reading_value is None else 2 * reading_value
 
     def run() -> PipelineJob:
         """Build the job over a 500-row read and run it asynchronously."""
@@ -140,9 +140,9 @@ def test_an_async_job_over_a_limited_read(tmp_path: Path):
 
 
 def test_tags_as_data_keeps_grouped_timestamps_in_order():
-    """Grouped on the unit key, each unit's copied spike times are in time order (ITL-996).
+    """Grouping by the non-timestamp keys orders each group's copied timestamps (ITL-996).
 
-    ``timestamp`` is the only key column outside the unit key, so it alone orders the
+    ``timestamp`` is the only key column outside the group key, so it alone orders the
     members of a group.
     """
     _require_a_large_table()
@@ -161,10 +161,10 @@ def test_tags_as_data_keeps_grouped_timestamps_in_order():
 
 
 def _one_unit() -> tuple[SpiralDBTableSource, list[Any]]:
-    """Return a source on the first unit's rows, and that unit's sorted timestamps.
+    """Return a source on the first sensor's rows, and that unit's sorted timestamps.
 
     The unit is every key column of the first row but ``timestamp`` (CodeRabbit on
-    PR 574): ``unit_id`` alone can name units of several sessions or probes, whose
+    PR 574): ``sensor_id`` alone can name units of several sites, whose
     timestamps the scan reads one group after another, not in one sorted run.
     """
     first = _live_source(limit=1)
@@ -175,7 +175,7 @@ def _one_unit() -> tuple[SpiralDBTableSource, list[Any]]:
         t for t in unit.as_table().column("timestamp").to_pylist() if t is not None
     )
     if len(times) < 8:
-        pytest.skip("the first unit holds too few rows for a window")
+        pytest.skip("the first sensor holds too few rows for a window")
     return unit, times
 
 

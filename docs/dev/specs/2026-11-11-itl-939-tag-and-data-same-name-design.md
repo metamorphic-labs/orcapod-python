@@ -134,7 +134,7 @@ Workshop-style computations that need a key as data:
 4. **Days since chamber implant**: `session_start_datetime - chamber_implant_date`. This needs
    the key as data, and also `chamber_id` promoted from data to tag in `penetration` to join
    `chamber`. Both directions in one exercise.
-5. **Spike-train statistics per unit** (rate, ISI, PSTH): `spike_event.timestamp` is a key, but
+5. **Spike-train statistics per unit** (rate, ISI, PSTH): `sensor_reading.timestamp` is a key, but
    `GroupBy(by=[... "unit_id"])` already passes the timestamps to the pod as a `list[int]` data
    column (exp03 section 6 shows the mechanism). **No feature needed.**
 

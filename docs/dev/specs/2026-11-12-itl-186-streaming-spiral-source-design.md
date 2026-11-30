@@ -21,29 +21,28 @@ part of the first PR.
 
 ## What was measured
 
-Live, read-only, pyspiral 0.16.33, project `edi-tutorial-v1-841226` (largest tables:
-`lfp_timeseries` 86,331 rows, `spike_event` 63,349 rows). Scripts: `.untracked/itl186_probe_*.py`.
+Live, read-only measurements using pyspiral 0.16.33 on a keyed table with tens of thousands
+of rows. Identifiers in the examples below are synthetic.
 
-| Question | Result on `spike_event` (63,349 rows, 8 columns) |
+| Question | Result on a keyed table |
 |---|---|
 | Metadata without a scan | row count, key columns, table id, last-modified time: 0.4 to 1.5 s per table |
-| Does a scan yield batches? | Yes: 2 batches of 14,771 and 48,578 rows. Batch size follows Spiral's stored fragments and cannot be set |
+| Does a scan yield batches? | Yes, two unequal batches. Batch size follows Spiral's stored fragments and cannot be set |
 | Time to first batch | 0.02 to 0.24 s; whole scan 0.3 to 0.9 s, 13.2 MB of Arrow |
 | `limit=1000` | 1,000 rows, 0.21 MB: applied by Spiral |
 | Column selection | one column: 0.25 MB instead of 13.2 MB: applied by Spiral |
 | `where=` equality | works on `uint32`, string and timestamp key columns, and as a conjunction |
-| `key_ranges=` | **not usable**: a key holding a timestamp raises `TypeError` (datetime and Arrow scalar both); every large EDI table has `session_start_datetime` in its key |
+| `key_ranges=` | **not usable**: a key holding a timestamp raises `TypeError` (datetime and Arrow scalar both); the tables of interest all have a timestamp in their key |
 | `asof=` (a table version) | works; `Table.last_modified_at()` gives the current version |
-| `Table.to_polars_lazy_frame()` | raises `ImportError` in our lock (`betterproto2` 0.9.1). With 0.10: column selection and `head` are pushed down, but `filter(unit_id == 106)` fails ("Substrait is only capable of representing unsafe casts") |
+| `Table.to_polars_lazy_frame()` | raises `ImportError` in our lock (`betterproto2` 0.9.1). With 0.10: column selection and `head` are pushed down, but a filter on an integer key fails ("Substrait is only capable of representing unsafe casts") |
 | `Table.to_arrow_dataset()` | fails on `count_rows` ("Reading key columns without ... column group") |
 | `Scan.lazy()` | experimental; refuses a scan with a limit |
-| Table id on rename | unchanged (`table_6p9S6T9WzymR` before and after `rename_table`) |
-| Table id on drop and recreate, same name | new id (`table_8tEglDEJMS5P`) |
+| Table id on rename | unchanged (`table_example_before` before and after `rename_table`) |
+| Table id on drop and recreate, same name | new id (`table_example_after`) |
 
-The last two rows used one throwaway table, `scratch.itl186_idprobe`, created and dropped in
-`edi-tutorial-v1-841226`. Nothing else was written.
+The last two rows used one throwaway table created and dropped in a scratch dataset. Nothing else was written.
 
-Offline, on spike_event-shaped synthetic data (script in the session scratchpad):
+Offline, on sensor_reading-shaped synthetic data (script in the session scratchpad):
 
 | Step | Speed | Memory |
 |---|---|---|
@@ -52,7 +51,7 @@ Offline, on spike_event-shaped synthetic data (script in the session scratchpad)
 | Keeping the pairs (what a job node does) | | about 5.3 KB per row: 200,000 rows = +1,065 MB |
 
 So the proposed read path costs about 90 MB whatever the table size (today: about 4.6 GB at
-construction for the 8,087,906-row `spike_event`). Iterating that table row by row would
+construction for a table with about 8 million rows). Iterating that table row by row would
 still take about 15 minutes before any pod runs.
 
 **What a job keeps (read from the code).** `OperatorNode.async_execute` appends every output
@@ -61,7 +60,7 @@ and starts each run by loading all stored records (`_load_cached_entries`). The 
 orchestrator does `list(iter_data())` on the source. The async `Join` keeps every row of both
 inputs. With `materialize_results=True` (the default) the orchestrator keeps a further copy.
 So on either orchestrator a job over N rows holds about N × 5 KB per node: 100,000 rows is
-about 0.5 GB per node, 8,087,906 rows about 43 GB.
+about 0.5 GB per node, and a table with about 8 million rows needs roughly 43 GB.
 
 ## D1. Locator and source id
 
@@ -82,15 +81,15 @@ same-named table of the same schema share identity. Not changed here; listed for
 Options for where the table id lives:
 
 * **A (recommended): inside the source id.** Default
-  `edi-tutorial-v1-841226/default.spike_event@table_W7C01nkLTmEJ`. Readable and unique
+  `my-project-123456/my_dataset.sensor_reading@table_example12345`. Readable and unique
   everywhere the source id goes (source-info tokens, record ids, `SourceRegistry`).
   `identity_structure` keeps its form `(class, schema, source_id)`. Cost: a renamed table gets
   a new source id, so its pipeline records are entered again (function results are still
   reused, because they are found by row content).
 * **B: source id is `<project>/<table id>` only**, the readable name shown in `label`, `repr`
   and the saved file. A renamed table keeps its whole identity. Cost: every provenance token
-  in stored data reads `edi-tutorial-v1-841226/table_W7C01nkLTmEJ::...`, which no longer says
-  `spike_event`.
+  in stored data reads `my-project-123456/table_example12345::...`, which no longer says
+  `sensor_reading`.
 * **C: readable source id, table id only in `identity_structure`.** Rejected: the content hash
   is unique, but record ids and tokens of a recreated table collide with the old table's.
 
@@ -132,10 +131,10 @@ FIXED: from the primary key, never from row content.
   to fewer, non-unique columns. `record_id_column` is no longer needed for this source and is
   removed from it.
 * Token format, options:
-  * **(recommended) readable**: `subject_id=Goliath,unit_id=106,...` in key order, values as
+  * **(recommended) readable**: `site_id=north,sensor_id=106,...` in key order, values as
     Arrow renders them, with `%`, `,`, `=` and `:` percent-escaped. Escaping is required:
     the real `spike_extraction_hash` values contain `::`, the separator inside source-info
-    values. About 290 characters for `spike_event`.
+    values. About 290 characters for `sensor_reading`.
   * short: a hex digest of the key values. Fixed length, but a person can no longer find the
     row from a provenance token.
 * Record id stays `uuid5(source_id + "::" + token)`, as for every source.
@@ -149,7 +148,7 @@ FIXED: from the primary key, never from row content.
 
 One scan per read: `scan(table.select(), where=, limit=, asof=).to_record_batches()`. Each
 Spiral batch is cut into slices of at most `batch_rows` rows (default **8,192**; Spiral's own
-batches were up to 48,578 rows), normalized to large types, checked against the nullability
+batches exceeded the default), normalized to large types, checked against the nullability
 record (#308), enriched in Arrow, and yielded row by row. Nothing is accumulated. No
 `to_pylist()` of a table, no table hash. Memory: about 90 MB at the default.
 
@@ -166,8 +165,8 @@ hash; `SelectDataColumns` exists downstream).
 | `as_table`, `as_df`, `as_polars_df`, `as_pandas_df`, `as_lazy_frame` | read the (restricted) rows into one Arrow table; `as_lazy_frame` stays `as_polars_df().lazy()` |
 | `len` / count | none exists today; none added |
 
-First N rows: `SpiralDBTableSource(project, "spike_event", limit=1000)`. A subset:
-`where={"subject_id": "Goliath", "unit_id": 106}` (equality only, combined with "and"; it is
+First N rows: `SpiralDBTableSource(project, "sensor_reading", limit=1000)`. A subset:
+`where={"site_id": "north", "sensor_id": 106}` (equality only, combined with "and"; it is
 saved in the job file). Key ranges are not offered (see the measurements).
 
 The size guard, options:
@@ -177,7 +176,7 @@ The size guard, options:
   fails when row `max_rows + 1` arrives. The message gives the count and the three ways out:
   `limit=`, `where=`, or a larger `max_rows` (`None` removes the cap). 100,000 rows is about
   0.5 GB per job node.
-* Cap only on the `as_table` family: `job.run()` on the full `spike_event` would then exhaust
+* Cap only on the `as_table` family: `job.run()` on the full `sensor_reading` would then exhaust
   a laptop's memory.
 * No cap.
 
@@ -189,8 +188,8 @@ The size guard, options:
   PostgreSQL and SQLite sources are untouched.
 
   ```python
-  SpiralDBTableSource("edi-tutorial-v1-841226", "spike_event",
-                      where={"unit_id": 106}, limit=None, max_rows=100_000)
+  SpiralDBTableSource("my-project-123456", "sensor_reading",
+                      dataset="my_dataset", where={"sensor_id": 106}, max_rows=100_000)
   ```
   Saved form (`source_type` stays `spiraldb_table`):
   `{project_id, dataset, table_name, table_id, where, limit, asof, max_rows, batch_rows,
@@ -268,8 +267,8 @@ counter:
 * a job on both orchestrators: function pod, Join with a small source, second run computes
   nothing, appended row is the only one computed; save and load.
 
-Opt-in live tests (skipped unless `ORCAPOD_SPIRAL_LIVE_PROJECT` is set), read-only on
-`edi-tutorial-v1-841226`: construction of `spike_event` makes no scan and takes under 5 s;
+Opt-in live tests (skipped unless `ORCAPOD_SPIRAL_LIVE_PROJECT` is set), read-only against a configured project:
+construction of the selected table makes no scan and takes under 5 s;
 `limit=1000`; one `where`; an async job over `limit=2000`. One write test confined to a
 `scratch.` table of that project: append rows between two runs.
 
