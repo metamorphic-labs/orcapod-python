@@ -14,8 +14,6 @@
 | Pending job with equal operators on aliased slots | Slots and operators | No run | Both slots and steps restored |
 | Temporarily aliased slots during recovery from a rejected capture | Slots and functions until restored | Correct rows after restoration | — |
 
-The pending read-only case is covered by
-`test_password_removal_preserves_source_object_consistency` in `test_saved_credentials.py`.
 Slot restoration is covered by `test_swapping_or_rotating_slots_blocks_capture_but_preserves_rows`
 in `test_source_object_registration.py`.
 """
@@ -23,17 +21,20 @@ in `test_source_object_registration.py`.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import TYPE_CHECKING, cast
 
 import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.core.operators.column_selection import SelectDataColumns
 from orcapod.databases import DeltaTableDatabase
 from orcapod.operators import Join, MergeJoin, SemiJoin
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
-from orcapod.sources import ArrowTableSource
+from orcapod.sources import ArrowTableSource, CSVSource
 from orcapod.types import CacheMode
 
 if TYPE_CHECKING:
@@ -52,10 +53,16 @@ def triple(value: int) -> int:
     return 3 * value
 
 
-def _source(name: str) -> ArrowTableSource:
+def _source(name: str, *, null_keys: bool = False) -> ArrowTableSource:
     # Keep two data-tags so the function can read a scalar after any join.
     return ArrowTableSource(
-        pa.table({"key": [1, 2], "value": [10, 20], "other": [30, 40]}),
+        pa.table(
+            {
+                "key": pa.array([None, None] if null_keys else [1, 2], type=pa.int64()),
+                "value": [10, 20],
+                "other": [30, 40],
+            }
+        ),
         tag_columns=["key", "value", "other"],
         tag_only_columns=["key"],
         source_id=name,
@@ -64,17 +71,24 @@ def _source(name: str) -> ArrowTableSource:
 
 
 def _capture(
-    pipeline: Pipeline | PipelineJob, case: str, *, reverse: bool = False
+    pipeline: Pipeline | PipelineJob,
+    case: str,
+    *,
+    reverse: bool = False,
+    null_keys: bool = False,
 ) -> dict[str, StreamProtocol]:
-    a, b = _source("a"), _source("b")
+    a, b = _source("a", null_keys=null_keys), _source("b")
     bindings: dict[str, StreamProtocol] = {"a": a}
     with pipeline:
         left = SourceNode.from_stream(a, name="a")
         other = SourceNode.from_stream(a, name="a2")
         if case in ("unary", "distinct"):
-            double.pod(left, label="first")
-            pod = double if case == "unary" else triple
-            pod.pod(other, label="second")
+            second = double if case == "unary" else triple
+            function_branches = [("first", left, double), ("second", other, second)]
+            if reverse:
+                function_branches.reverse()
+            for label, source, pod in function_branches:
+                _ = pod.pod(source, label=label)
             bindings["a2"] = a
         elif case == "third":
             third = SourceNode.from_stream(b, name="b")
@@ -106,7 +120,16 @@ _REFUSALS = [
     )
     for case in ("mixed", "merge", "semi")
     for reverse in (False, True)
-] + [pytest.param("unary", False, id="unary")]
+] + [pytest.param("unary", reverse, id=f"unary-{reverse}") for reverse in (False, True)]
+
+
+def _refusal_message(case: str) -> str:
+    first, second = ("first", "second") if case == "unary" else ("direct", "slots")
+    labels = rf"(?:'{first}' and '{second}'|'{second}' and '{first}')"
+    return (
+        rf"Steps {labels} have the same identity in this job \(ITL-1767\)\. "
+        + re.escape("Put them in separate jobs or use only one of the two forms.")
+    )
 
 
 @pytest.mark.parametrize(("case", "reverse"), _REFUSALS)
@@ -116,8 +139,7 @@ def test_refuses_shadowed_steps_at_compile(
 ) -> None:
     database_path = tmp_path / "db"
     database = DeltaTableDatabase(database_path)
-    labels = ("first", "second") if case == "unary" else ("direct", "slots")
-    message = rf"Steps '{labels[0]}' and '{labels[1]}' have the same identity.*ITL-1767"
+    message = _refusal_message(case)
     if direct_capture:
         job = PipelineJob("matrix", database=database)
         bindings = _capture(job, case, reverse=reverse)
@@ -128,17 +150,20 @@ def test_refuses_shadowed_steps_at_compile(
         pipeline = Pipeline("matrix")
         bindings = _capture(pipeline, case, reverse=reverse)
         with pytest.raises(ValueError, match=message):
-            PipelineJob.from_pipeline(pipeline, database=database, sources=bindings)
+            _ = PipelineJob.from_pipeline(pipeline, database=database, sources=bindings)
     assert not list(database_path.rglob("_delta_log"))
 
 
-def _run(job: PipelineJob, asynchronous: bool) -> None:
+def _run(job: PipelineJob, asynchronous: bool, *, load_only: bool = False) -> None:
     if asynchronous:
-        asyncio.run(
-            job.run_async(orchestrator=AsyncPipelineOrchestrator(buffer_size=1))
+        _ = asyncio.run(
+            job.run_async(
+                orchestrator=AsyncPipelineOrchestrator(buffer_size=1),
+                load_only=load_only,
+            )
         )
     else:
-        job.run(orchestrator=SyncPipelineOrchestrator())
+        _ = job.run(orchestrator=SyncPipelineOrchestrator(), load_only=load_only)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -188,11 +213,12 @@ def test_working_cases_run_and_reload(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(("case", "reverse"), _REFUSALS)
 def test_rechecks_when_later_bindings_make_steps_equal(
-    asynchronous: bool, tmp_path: Path
+    case: str, reverse: bool, asynchronous: bool, tmp_path: Path
 ) -> None:
     pipeline = Pipeline("matrix")
-    bindings = _capture(pipeline, "unary")
+    bindings = _capture(pipeline, case, reverse=reverse)
     job = cast(
         "PipelineJob",
         PipelineJob.from_invocations(pipeline.to_invocations(), name="matrix"),
@@ -200,19 +226,73 @@ def test_rechecks_when_later_bindings_make_steps_equal(
     database_path = tmp_path / "db"
     job.bind(database=DeltaTableDatabase(database_path), sources=bindings)
 
-    with pytest.raises(
-        ValueError, match="Steps 'first' and 'second' have the same identity"
-    ):
+    with pytest.raises(ValueError, match=_refusal_message(case)):
         _run(job, asynchronous)
     assert not list(database_path.rglob("_delta_log"))
 
 
-def test_load_keeps_existing_refusal_of_colliding_stubs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["direct-first", "slots-first"])
+@pytest.mark.parametrize("scenario", ["null-keys", "both-current"])
+def test_step_collision_is_independent_of_rows_and_run_state(
+    scenario: str, reverse: bool, asynchronous: bool, tmp_path: Path
+) -> None:
     pipeline = Pipeline("matrix")
-    bindings = _capture(pipeline, "unary")
+    bindings = _capture(
+        pipeline, "mixed", reverse=reverse, null_keys=scenario == "null-keys"
+    )
+    database = DeltaTableDatabase(tmp_path / "db")
+    if scenario == "null-keys":
+        with pytest.raises(ValueError, match=_refusal_message("mixed")):
+            _ = PipelineJob.from_pipeline(pipeline, database=database, sources=bindings)
+    job = PipelineJob.from_pipeline(pipeline, database=database)
+    job.bind(sources=bindings)
+    expected = 0 if scenario == "null-keys" else 2
+    for label in ("direct_result", "slots_result"):
+        node = cast("FunctionJobNode", job.nodes[label])
+        _ = node.run()
+        assert node.as_table().num_rows == expected
+        assert node.holds_current_run()
+
+    with pytest.raises(ValueError, match=_refusal_message("mixed")):
+        _run(job, asynchronous)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_pending_operator_steps_on_aliased_slots_can_be_saved_and_loaded(
+    asynchronous: bool, tmp_path: Path
+) -> None:
+    data_path = tmp_path / "rows.csv"
+    _ = data_path.write_text("key,value\n1,10\n2,20\n")
+    source = CSVSource(
+        str(data_path), source_id="shared", tag_columns=["key"], tag_only_columns=True
+    )
+    database = DeltaTableDatabase(tmp_path / "db")
+    with PipelineJob("matrix", database=database) as job:
+        for slot, label in (("a", "first"), ("b", "second")):
+            _ = SelectDataColumns(["value"])(
+                SourceNode.from_stream(source, name=slot), label=label
+            )
+    job.bind(sources={"a": source, "b": source})
+    path = tmp_path / "job.json"
+    job.save(path)
+
+    loaded = PipelineJob.load(path)
+    assert loaded.sources["a"] is loaded.sources["b"]
+    assert set(loaded.nodes) == {"a", "b", "first", "second"}
+    with pytest.raises(ValueError, match=_refusal_message("unary")):
+        _run(loaded, asynchronous, load_only=True)
+
+
+@pytest.mark.parametrize(("case", "reverse"), _REFUSALS)
+def test_load_keeps_existing_refusal_of_colliding_stubs(
+    case: str, reverse: bool, tmp_path: Path
+) -> None:
+    pipeline = Pipeline("matrix")
+    bindings = _capture(pipeline, case, reverse=reverse)
     job = PipelineJob.from_pipeline(pipeline)
     job.bind(sources=bindings)
     path = tmp_path / "job.json"
     job.save(path)
     with pytest.raises(NotImplementedError, match=r"StreamBase\.identity_structure"):
-        PipelineJob.load(path)
+        _ = PipelineJob.load(path)

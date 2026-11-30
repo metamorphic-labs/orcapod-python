@@ -117,8 +117,8 @@ def _refuse_shadowed_steps(nodes: Iterable[JobNode]) -> None:
         if previous is not node:
             raise ValueError(
                 f"Steps {previous.label!r} and {node.label!r} have the same "
-                "identity in this job, so one would read the other's rows. "
-                "Put them in separate jobs or use only one of the two forms (ITL-1767)."
+                "identity in this job (ITL-1767). Put them in separate jobs or use "
+                "only one of the two forms."
             )
 
 

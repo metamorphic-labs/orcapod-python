@@ -459,7 +459,10 @@ Every job also carries its blueprint as `job.pipeline`.
 
 ## Job graph limitations
 
-Orcapod rejects distinct steps that would share one execution graph vertex and lose a step’s current-run rows (ITL-1767), so put a direct self-join and its two-slot equivalent in separate jobs or use just one form.
+Orcapod refuses to build a job graph when distinct steps would share an execution vertex (ITL-1767).
+This includes a direct self-join alongside a join of two slots bound to the same source, or the
+same function pod applied to both slots. Put the conflicting steps in separate jobs or use just
+one form in the job.
 
 
 ## Seeing the graph
