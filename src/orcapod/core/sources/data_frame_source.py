@@ -22,6 +22,8 @@ from orcapod.utils.schema_utils import (
     require_names_not_system_tags,
 )
 
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
+
 if TYPE_CHECKING:
     from polars._typing import FrameInitTypes
 
@@ -88,8 +90,8 @@ class DataFrameSource(RootSource):
             logger.info(
                 f"Converting {len(object_columns)} object column(s) to Arrow format"
             )
-            sub_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-                df.select(object_columns).to_dicts()
+            sub_table = arrow_table_for_rows(
+                self.data_context.type_converter, df.select(object_columns).to_dicts()
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 

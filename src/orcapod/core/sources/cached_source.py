@@ -63,6 +63,8 @@ from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 from orcapod.types import ColumnConfig, Schema
 from orcapod.utils import schema_utils
 
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
 if TYPE_CHECKING:
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.database_protocols import DatabaseRegistryProtocol
@@ -827,7 +829,7 @@ class CachedSource(RootSource):
         merged = dict(tag_schema)
         merged.update(data_schema)
         type_converter = self.data_context.type_converter
-        arrow_schema = type_converter.python_schema_to_arrow_schema(merged)
+        arrow_schema = arrow_schema_for_types(type_converter, merged)
         require_supported_nullable_types(arrow_schema)
         return pa.Table.from_pylist([], schema=arrow_schema)
 

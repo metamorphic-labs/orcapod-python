@@ -285,6 +285,17 @@ output (ITL-1150). The same types are faithful as a column, inside a list, and a
 dataclass, an `orcapod.dataclass` or a pydantic model: hold such a value in a dataclass
 field, or declare the plain type (`dict[str, list[int]]`).
 
+A Python declaration of a dictionary key or set element as `np.float32` or
+`np.float16` raises `NarrowFloatKeyError` when the pod is defined (ITL-1591).
+The check follows nested Python types, including the stored fields of user classes.
+Two distinct values can narrow to the same stored value and lose an entry. Declare
+the key or element as `float` to retain double precision. Narrow floats are supported
+as plain values, list elements and dictionary values.
+
+The same check applies when a source, stream input slot or `Data` declares a Python
+schema. Arrow tables and Arrow schemas use the existing Arrow conversion path.
+A narrow-float key or set element arriving as Arrow data can still lose an entry.
+
 A pod definition can declare a set of user classes stored as structs. When the first
 returned value is converted to native set storage, Orcapod 0.4.0 reports an
 `OutputTypeError` for that output. Use `list[T]` to return these values, including inside
