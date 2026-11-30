@@ -152,6 +152,15 @@ def _reads_source_info(config: ColumnConfig) -> bool:
     return bool(config.source or config.content_hash)
 
 
+def _joined(tables: list["pa.Table"]) -> "pa.Table":
+    """Return ``tables`` (one schema) as one table of one chunk per column, in order.
+
+    One chunk, so that the rows handed on one by one are sliced from a single array
+    (ITL-1799). The copy is of one chunk of a read, at most ``batch_rows`` rows.
+    """
+    return tables[0] if len(tables) == 1 else pa.concat_tables(tables).combine_chunks()
+
+
 def _schema_difference(found: "pa.Schema", expected: "pa.Schema") -> str:
     """Describe how the table's columns as found differ from the ones the source expects."""
     if found.names != expected.names:
@@ -1164,7 +1173,7 @@ class SpiralDBTableSource(RootSource):
             held_bytes += rows.nbytes
             if held_rows < size and held_bytes < _CHUNK_BYTES:
                 continue
-            joined = pa.concat_tables(held) if len(held) > 1 else held[0]
+            joined = _joined(held)
             start = 0
             # Full chunks of ``size`` rows; a part below ``size`` is kept for the next
             # chunk, unless the bytes bound was reached.
@@ -1179,7 +1188,7 @@ class SpiralDBTableSource(RootSource):
             held_rows = rest.num_rows
             held_bytes = rest.nbytes if rest.num_rows else 0
         if held:
-            yield pa.concat_tables(held) if len(held) > 1 else held[0]
+            yield _joined(held)
 
     def iter_data(self) -> Iterator["tuple[TagProtocol, DataProtocol]"]:
         """Scan the table and yield its ``(tag, data)`` pairs, one batch held at a time."""
