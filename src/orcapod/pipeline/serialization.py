@@ -25,6 +25,7 @@ from orcapod.logical_types.identifier import (
 )
 
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+from orcapod.utils.schema_utils import require_names_not_system
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -1434,6 +1435,9 @@ def deserialize_output_schema(
             such as an unregistered logical type, or a saved nullable column name is
             not a saved column. The message names the column and its saved type string.
     """
+    tag_columns = output_schema.get("tag", {})
+    data_columns = output_schema.get("data", {})
+    require_names_not_system((*tag_columns, *data_columns))
     saved_nullable: dict[str, list[str]] | None = output_schema.get("nullable")
 
     def restore(columns: dict[str, str], nullable: list[str] | None) -> Schema:
@@ -1465,11 +1469,11 @@ def deserialize_output_schema(
 
     return (
         restore(
-            output_schema.get("tag", {}),
+            tag_columns,
             None if saved_nullable is None else saved_nullable["tag"],
         ),
         restore(
-            output_schema.get("data", {}),
+            data_columns,
             None if saved_nullable is None else saved_nullable["data"],
         ),
     )

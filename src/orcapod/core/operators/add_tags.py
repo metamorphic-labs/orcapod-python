@@ -134,7 +134,6 @@ class AddTags(UnaryOperator):
             raise TypeError(f"add_tags: tag names must be strings, got {not_strings!r}")
         if "" in tags:
             raise ValueError("add_tags: a tag name must not be empty")
-        schema_utils.require_names_not_meta(list(tags))
         schema_utils.require_names_not_system(list(tags))
         schema_utils.require_names_without_separator(list(tags))
         # In name order: the order the tags are given in is not kept (ITL-1269).

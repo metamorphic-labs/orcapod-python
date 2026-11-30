@@ -78,7 +78,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         """Wrap ``table`` as a stream.
 
         Args:
-            table: The rows: tag, data, system-tag and source-info columns.
+            table: The user tag and data columns.
             tag_columns: The user tag columns.
             system_tag_columns: Columns to rename into system tags.
             source_info: Source-info tokens to add, by column.
@@ -104,6 +104,10 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
                 Also if a system-tag column is not a string, contains
                 null values, or lacks its matching source-id or record-id column.
         """
+        if not _system_tags_are_derived:
+            schema_utils.require_names_not_system(
+                (*table.column_names, *tag_columns, *data_tags, *(source_info or ()))
+            )
         super().__init__(**kwargs)
 
         self._producer = producer
@@ -162,8 +166,6 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
 
         prefix_info = {constants.SOURCE_PREFIX: source_info}
 
-        # A tag never has a meta column's name (ITL-1080).
-        schema_utils.require_names_not_meta(tag_columns)
         # determine tag columns first and then exclude any source info
         self._tag_columns = tuple(c for c in tag_columns if c in table.column_names)
         self._system_tag_columns = tuple(

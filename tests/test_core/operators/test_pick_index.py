@@ -32,7 +32,9 @@ from orcapod.core.operators import Index
     ["_", "_foo", "_tag_y", "_tag::y", "_source_y", "_content_hash", "_context_key"],
 )
 def test_operators_refuse_reserved_column_names(build, name: str) -> None:
-    with pytest.raises(InputValidationError, match=escape(repr(name))):
+    with pytest.raises(
+        InputValidationError, match=rf"{escape(repr(name))}.*reserved for Orcapod"
+    ):
         build(name)
 
 
@@ -92,9 +94,9 @@ def test_pick_out_collision_raises(dict_stream):
 
 
 def test_pick_out_with_the_meta_prefix_raises():
-    """``__`` is reserved for meta columns, which no operator carries (ITL-1080): an
+    """``__`` is reserved for Orcapod, which no operator carries (ITL-1080): an
     ``out`` named with it would be dropped on every path, so it is refused at once."""
-    with pytest.raises(InputValidationError, match="reserved for meta columns"):
+    with pytest.raises(InputValidationError, match="reserved for Orcapod"):
         Pick("scores", "speed", out="__speed")
 
 
@@ -267,9 +269,9 @@ def test_index_out_collision_raises():
 
 
 def test_index_out_with_the_meta_prefix_raises():
-    """``__`` is reserved for meta columns, which no operator carries (ITL-1080): an
+    """``__`` is reserved for Orcapod, which no operator carries (ITL-1080): an
     ``out`` named with it would be dropped on every path, so it is refused at once."""
-    with pytest.raises(InputValidationError, match="reserved for meta columns"):
+    with pytest.raises(InputValidationError, match="reserved for Orcapod"):
         Index("items", 0, out="__first")
 
 

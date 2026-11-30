@@ -82,6 +82,7 @@ def validate_tags_as_data(
             name is already a column, is used twice, or starts with the prefix
             reserved for system columns.
     """
+    schema_utils.require_names_not_system(tags_as_data.values())
     seen: set[str] = set()
     for tag, name in tags_as_data.items():
         if tag not in tag_keys:
@@ -99,11 +100,6 @@ def validate_tags_as_data(
             raise InputValidationError(
                 f"tags_as_data: the name {name!r} is given to more than one tag. "
                 "Each copy needs its own name."
-            )
-        if name.startswith(constants.DATAGRAM_PREFIX):
-            raise InputValidationError(
-                f"tags_as_data: cannot copy tag {tag!r} to {name!r}: names starting "
-                f"with {constants.DATAGRAM_PREFIX!r} are reserved for system columns."
             )
         seen.add(name)
 

@@ -808,7 +808,7 @@ class SourceStreamBuilder:
             )
 
         # 1. Refuse reserved names before any system columns could be dropped.
-        schema_utils.require_names_not_meta(tag_columns_tuple)
+        require_source_column_names(tag_columns_tuple)
         table = arrow_utils.drop_system_columns(table)
         require_custom_system_tags(table, system_tag_columns_tuple)
 

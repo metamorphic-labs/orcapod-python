@@ -67,7 +67,6 @@ class Pick(UnaryOperator):
         self.column = column
         self.key = key
         if out is not None:
-            schema_utils.require_names_not_meta([out])
             schema_utils.require_names_not_system([out])
             schema_utils.require_names_without_separator([out])
         self.out = out

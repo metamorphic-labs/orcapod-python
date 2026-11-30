@@ -74,6 +74,7 @@ from orcapod.utils.schema_utils import (
     arrow_schema_identity,
     compute_schema_hash,
     declared_arrow_schema,
+    require_names_not_system,
 )
 
 if TYPE_CHECKING:
@@ -563,6 +564,15 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         *,
         _inherited_types: bool = False,
     ) -> None:
+        tag_names = (
+            tag_schema.names if isinstance(tag_schema, pa.Schema) else tag_schema.keys()
+        )
+        data_names = (
+            data_schema.names
+            if isinstance(data_schema, pa.Schema)
+            else data_schema.keys()
+        )
+        require_names_not_system((*tag_names, *data_names))
         super().__init__(label=label, data_context=data_context, config=config)
         if isinstance(tag_schema, pa.Schema) or isinstance(data_schema, pa.Schema):
             # A slot declared in Arrow holds exactly those types (ITL-640).

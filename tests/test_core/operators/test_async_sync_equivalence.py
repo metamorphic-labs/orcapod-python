@@ -2886,7 +2886,7 @@ def _table_with_meta_named_column() -> pa.Table:
 
 
 def test_a_stream_refuses_a_tag_named_with_the_meta_prefix() -> None:
-    with pytest.raises(InputValidationError, match="'__g'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__g'.*reserved for Orcapod"):
         _ = ArrowTableStream(_table_with_meta_named_column(), tag_columns=["k", "__g"])
 
 
@@ -2903,7 +2903,7 @@ def test_a_source_refuses_a_tag_named_with_the_meta_prefix() -> None:
 
 def test_map_tags_refuses_a_meta_named_target() -> None:
     """Refused when built, so neither path nor the prediction can produce one."""
-    with pytest.raises(InputValidationError, match="'__t'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__t'.*reserved for Orcapod"):
         _ = MapTags({"ta": "__t"})
 
 
@@ -2998,7 +2998,7 @@ def test_map_tags_dropping_every_tag_agrees_on_both_paths() -> None:
 
 def test_map_data_refuses_a_meta_named_target() -> None:
     """A data column never gets a meta column's name: refused when built."""
-    with pytest.raises(InputValidationError, match="'__x'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__x'.*reserved for Orcapod"):
         _ = MapData({"i8": "__x"})
 
 

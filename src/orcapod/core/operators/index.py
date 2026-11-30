@@ -65,7 +65,6 @@ class Index(UnaryOperator):
         self.column = column
         self.i = i
         if out is not None:
-            schema_utils.require_names_not_meta([out])
             schema_utils.require_names_not_system([out])
             schema_utils.require_names_without_separator([out])
         self.out = out

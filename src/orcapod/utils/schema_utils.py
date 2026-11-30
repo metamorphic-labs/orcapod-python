@@ -1247,8 +1247,8 @@ def require_names_not_system(names: Collection[str]) -> None:
     if reserved:
         columns = ", ".join(repr(name) for name in reserved)
         raise InputValidationError(
-            f"Column names {columns} start with {prefix!r}, which is reserved "
-            "for system columns. A tag or data column needs another name."
+            f"Column names {columns} start with {prefix!r}. Names beginning with "
+            f"{prefix!r} are reserved for Orcapod. Use another column name."
         )
 
 

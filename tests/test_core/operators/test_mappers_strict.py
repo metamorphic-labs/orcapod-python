@@ -376,7 +376,7 @@ def test_map_columns_refuses_leaving_no_data_column() -> None:
 
 
 def test_map_columns_refuses_a_meta_named_target() -> None:
-    with pytest.raises(InputValidationError, match="'__x'.*reserved for meta"):
+    with pytest.raises(InputValidationError, match="'__x'.*reserved for Orcapod"):
         MapColumns({"age": "__x"})
 
 
