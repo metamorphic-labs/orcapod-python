@@ -1495,7 +1495,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         *,
         observer: ExecutionObserverProtocol | None = None,
         read_columns: Collection[str] | None = None,
-    ) -> None:
+    ) -> StreamProtocol | None:
         """Push all (tag, data) pairs to the output channel.
 
         Delegates to ``async_iter_data`` so that dynamic sources
@@ -1510,6 +1510,13 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 that read, each without the unread data columns, which every
                 successor drops.
 
+        Returns:
+            The node's whole output when the rows sent are a narrowed read's (a
+            ``ProjectedOutput``, which reads the source whole only when read): the
+            node's output is that, never the narrowed rows sent, so a caller that
+            collects the node's output takes it in their place. ``None`` when the
+            rows sent are the node's whole output.
+
         Raises:
             UnboundSourceError: When no concrete data is available.
         """
@@ -1522,6 +1529,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             if observer is not None:
                 observer.on_node_start(node_label, node_hash)
             projected = None
+            whole: StreamProtocol | None = None
             if read_columns is not None:
                 bindings = capture_output_bindings(self)
                 projected = await asyncio.to_thread(
@@ -1529,11 +1537,10 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 )
             if projected is not None:
                 # The narrowed read's rows (a projected output's, or no row at all).
-                rows = (
-                    projected.narrow
-                    if isinstance(projected, ProjectedOutput)
-                    else projected
-                )
+                rows = projected
+                if isinstance(projected, ProjectedOutput):
+                    rows = projected.narrow
+                    whole = projected  # pyright: ignore[reportAssignmentType]  # a stream by delegation
                 for tag, data in rows.iter_data():
                     await output.send((tag, data))
             else:
@@ -1541,6 +1548,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                     await output.send((tag, data))
             if observer is not None:
                 observer.on_node_end(node_label, node_hash)
+            return whole
         finally:
             await output.close()
 

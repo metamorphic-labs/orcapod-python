@@ -1210,8 +1210,14 @@ class SpiralDBTableSource(RootSource):
 
         Returns:
             The table, or ``None`` when ``data_columns`` names every data column
-            that is not a tag (nothing would be left unread).
+            that is not a tag (nothing would be left unread) or the column
+            configuration requests a hash of each whole row (``content_hash``): the
+            caller then reads the whole table.
         """
+        config = ColumnConfig.handle_config(columns)
+        if config.content_hash:
+            # A row hash covers every data column, not only those read.
+            return None
         tag_columns, data_keys = self._stream.keys()
         wanted = set(data_columns)
         unread = {c for c in data_keys if c not in wanted and c not in tag_columns}
@@ -1221,7 +1227,6 @@ class SpiralDBTableSource(RootSource):
         table_columns = [
             c for c in self._table_schema.names if c not in unread or c in keys
         ]
-        config = ColumnConfig.handle_config(columns)
         table = self._whole_table(
             self._batch_streams(
                 with_source_info=_reads_source_info(config),

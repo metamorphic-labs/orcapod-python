@@ -76,7 +76,7 @@ class SourceNodeProtocol(_NodeIdentityProtocol, Protocol):
         *,
         observer: ExecutionObserverProtocol | None = None,
         read_columns: Collection[str] | None = None,
-    ) -> None: ...
+    ) -> StreamProtocol | None: ...
 
 
 @runtime_checkable

@@ -23,7 +23,12 @@ from orcapod.core.operators.static_output_pod import ProjectedOutput
 from orcapod.core.sources import spiraldb_table_source as source_module
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.databases import spiraldb_connector as connector_module
-from orcapod.pipeline import column_demand
+from orcapod.pipeline import (
+    AsyncPipelineOrchestrator,
+    SyncPipelineOrchestrator,
+    column_demand,
+)
+from orcapod.pipeline.dag import OrcaDAG
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import CacheMode, Condition
 from tests.test_databases import fake_spiral_sdk as fake
@@ -428,3 +433,72 @@ def test_demand_is_known_only_for_selections_directly_on_the_source(
     assert demand(sx, drop) is None
     assert demand(sx, f) is None
     assert demand(job.nodes["deeper"]) is None
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_the_orchestrator_result_holds_the_whole_source_output(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """A projected source node's collected output is the whole node's, as without the
+    projection: its keys, rows, row hashes and table (review of PR 687, F1)."""
+
+    def collected(*, whole: bool) -> tuple[Any, Any]:
+        job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+        with job:
+            source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+            source.select_data_columns(["x"], label="sx")
+            source.select_data_columns(["y", "x"], label="sxy")
+        node = next(n for n in job.nodes.values() if n.node_type == "source")
+        dag: OrcaDAG[Any] = OrcaDAG()
+        dag.add_edge(node, job.nodes["sx"])
+        dag.add_edge(node, job.nodes["sxy"])
+        orchestrator = (
+            SyncPipelineOrchestrator()
+            if route == "sync"
+            else AsyncPipelineOrchestrator()
+        )
+        fake.scan_log.clear()
+        fake.count_log.clear()
+        with monkeypatch.context() as m:
+            if whole:
+                _read_whole(m)
+            result = orchestrator.run(dag)
+            scans = _row_scans()
+            outputs = result.node_outputs
+            source_output = outputs[node]
+            rows = [
+                (tag.as_dict(), data.as_dict(), data.content_hash())
+                for tag, data in source_output.iter_data()
+            ]
+            return (
+                scans,
+                (
+                    source_output.keys(),
+                    rows,
+                    source_output.as_table(all_info=True),
+                    source_output.content_hash(),
+                    outputs[job.nodes["sx"]].as_table(all_info=True),
+                    outputs[job.nodes["sxy"]].as_table(all_info=True),
+                ),
+            )
+
+    got_scans, got = collected(whole=False)
+    expected_scans, expected = collected(whole=True)
+    assert got_scans == [["t", "unit", "x", "y"]]
+    assert expected_scans == [_ALL]
+    assert got[0] == expected[0] == (("unit", "t"), ("blob", "x", "y"))
+    assert got[1] == expected[1]
+    for g, e in zip(got[2:], expected[2:], strict=True):
+        if isinstance(g, pa.Table):
+            _same(g, e)
+        else:
+            assert g == e
+
+
+def test_a_direct_projected_read_with_a_row_hash_is_refused(project: Any) -> None:
+    """``projected_table`` asked for a row hash returns ``None``: a row hash covers
+    every data column, so the caller reads the whole table (PR #679's contract)."""
+    source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+    assert source.projected_table(["x"], columns={"content_hash": True}) is None
+    narrowed = source.projected_table(["x"])
+    assert narrowed is not None
