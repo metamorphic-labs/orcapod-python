@@ -799,7 +799,7 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         WeakMethod[
             Callable[
                 [StreamBase, tuple[StreamProtocol, ...]],
-                Callable[[], Callable[[], None]],
+                Callable[[], Callable[[], None]] | None,
             ]
         ],
         ...,
@@ -817,7 +817,8 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
     def _watch_rewire(
         self,
         validate: Callable[
-            [StreamBase, tuple[StreamProtocol, ...]], Callable[[], Callable[[], None]]
+            [StreamBase, tuple[StreamProtocol, ...]],
+            Callable[[], Callable[[], None]] | None,
         ],
     ) -> None:
         """Register a job that uses this descriptor's live inputs."""
@@ -846,9 +847,10 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
                 "Build a new graph with the desired inputs."
             )
         prepare = [
-            validate(self, inputs)
+            prepare_rewire
             for entry in self._rewire_validators
             if (validate := entry()) is not None
+            if (prepare_rewire := validate(self, inputs)) is not None
         ]
 
         def install(upstreams: tuple[StreamProtocol, ...]) -> None:

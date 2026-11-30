@@ -80,7 +80,6 @@ from orcapod.pipeline.restrictions import (
     refuse_restricted_operator_caches,
     refuse_restriction_conflicts,
     restrictions_in_force,
-    streams_beneath,
     warn_restricted_aggregation,
 )
 from orcapod.pipeline.run_summary import (
@@ -97,6 +96,7 @@ from orcapod.pipeline.source_consistency import (
     require_consistent_sources,
     require_distinct_slot_bindings,
     require_live_source_bindings,
+    walk_live_inputs,
 )
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectJobNode, SideEffectNode
@@ -506,13 +506,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _watch_execution_inputs(self, streams: Iterable[cp.StreamProtocol]) -> None:
         """Find descriptors that can change the execution roles of this job."""
-        pending = list(streams)
-        seen: set[int] = set()
-        while pending:
-            stream = pending.pop()
-            if id(stream) in seen:
-                continue
-            seen.add(id(stream))
+        for stream in walk_live_inputs(streams):
             if isinstance(stream, (FunctionNodeBase, OperatorNodeBase)):
                 if stream._compiled_graph_key is None:  # pyright: ignore[reportPrivateUsage]  # compiled nodes have their own setter preflight
                     self._publish_capture_effect(
@@ -525,16 +519,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 self._stored_execution_bindings[id(stream)] = capture_output_bindings(
                     origin
                 )
-            pending.extend(streams_beneath(stream))
 
     def _prepare_rewire(
         self, node: StreamBase, inputs: tuple[cp.StreamProtocol, ...]
-    ) -> Callable[[], Callable[[], None]]:
+    ) -> Callable[[], Callable[[], None]] | None:
         """Check new input ownership before the proposed edge is installed."""
-        require_live_source_bindings(
-            chain(self._binding_slots().values(), self._persistent_node_map.values()),
-            rewire=(node, inputs),
+        roots = (
+            *self._binding_slots().values(),
+            *self._persistent_node_map.values(),
         )
+        if not any(stream is node for stream in walk_live_inputs(roots)):
+            return None
+        require_live_source_bindings(roots, rewire=(node, inputs))
         _ = self._rewire_input_keys(node, inputs, binding=True)
         return self._prepare_rewired_roles
 

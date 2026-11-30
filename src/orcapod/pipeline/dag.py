@@ -430,7 +430,9 @@ class OrcaDAG(Generic[NodeT]):
         """Return the identity used for this node in the graph."""
         if self._key is None:
             return node
-        if isinstance(node, IdentityChainsMixin):
+        if self._public and isinstance(node, str):
+            raise KeyError("Pass a DAG vertex object. Look up nodes by label first.")
+        if self._public or isinstance(node, IdentityChainsMixin):
             return self._pipeline_node_keys[id(node)]
         return self._key(node)
 
@@ -459,7 +461,7 @@ class OrcaDAG(Generic[NodeT]):
         key = node if self._key is None else self._key(node)
         if key not in self._attrs:
             self._nodes[key] = node
-            if self._key is not None and isinstance(node, IdentityChainsMixin):
+            if self._key is not None:
                 self._pipeline_node_keys[id(node)] = key
             self._attrs[key] = {}
             self._successors[key] = {}

@@ -2840,3 +2840,105 @@ def test_standalone_dag_run_keeps_independent_bindings(mode: str, adapter) -> No
     for job, expected in ((left, [6, 8]), (right, [16, 18])):
         table = result.node_outputs[job.output].as_table(columns={"sort_by_tags": True})
         assert table["doubled"].to_pylist() == expected
+
+
+@pytest.fixture(params=["table", "rows"])
+def executed_slot_output(request: pytest.FixtureRequest) -> StreamProtocol:
+    source = src("root")
+    stream = source if request.param == "table" else raw(source)
+    with new_job() as owner:
+        double.pod(SourceNode.from_stream(stream, name="root"), label="before")
+    owner.bind(sources={"root": stream})
+    output = owner.root.execute()
+    assert isinstance(output, ArrowTableStream) == (request.param == "table")
+    return output
+
+
+@pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])
+def test_executed_foreign_slot_refused_at_capture(
+    receiver, executed_slot_output: StreamProtocol
+) -> None:
+    with receiver("receiver") as graph:
+        refused(
+            graph,
+            lambda: double.pod(executed_slot_output, label="after"),
+            foreign("root", "job" if receiver is PipelineJob else "pipeline"),
+        )
+
+
+@pytest.mark.parametrize("entry", ["from_pipeline", "bind", "setter"])
+def test_executed_foreign_slot_refused_at_binding(
+    entry: str, executed_slot_output: StreamProtocol
+) -> None:
+    template = blueprint()
+    initial = src("initial", 10)
+    job = PipelineJob.from_pipeline(template, sources={"slot": initial})
+    bind = {
+        "from_pipeline": lambda: PipelineJob.from_pipeline(
+            template, sources={"slot": executed_slot_output}
+        ),
+        "bind": lambda: job.bind(sources={"slot": executed_slot_output}),
+        "setter": lambda: setattr(job.slot, "bound_source", executed_slot_output),
+    }[entry]
+    refused(
+        job,
+        bind,
+        "Binding source slot 'slot' to a source that depends on source slot "
+        "'root' is not supported yet (ITL-1559). Pass the underlying source, "
+        "or use a non-slot node's as_source() to read stored results.",
+        SourceSpecMismatchError,
+    )
+    assert job.slot.bound_source is initial
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_detached_binding_descriptor_can_be_rewired(mode: str) -> None:
+    with Pipeline("template") as graph:
+        double.pod(SourceNode.from_stream(src("example"), name="left"), label="first")
+        double.pod(SourceNode.from_stream(src("other"), name="right"), label="second")
+    descriptor = OperatorJobNode(SelectDataColumns(["x"]), (src("external"),))
+    descriptor.run()
+    job = PipelineJob.from_pipeline(
+        graph,
+        sources={"left": descriptor, "right": src("right", 8)},
+        database=InMemoryArrowDatabase(),
+    )
+    run(job, mode)
+    replacement = src("replacement", 15)
+    job.bind(sources={"left": replacement})
+    run(job, mode)
+    assert job.left.bound_source is replacement
+
+    descriptor.upstreams = (job.right,)
+    assert descriptor.upstreams[0] is job.right
+    descriptor.run()
+    assert descriptor.as_table(columns={"sort_by_tags": True})["x"].to_pylist() == [
+        8,
+        9,
+    ]
+    run(job, mode)
+    assert job.first.as_table(columns={"sort_by_tags": True})[
+        "doubled"
+    ].to_pylist() == [30, 32]
+
+
+@pytest.mark.parametrize("receiver", [Pipeline, PipelineJob])
+def test_public_dag_refuses_internal_key_strings(receiver) -> None:
+    with receiver("receiver") as graph:
+        double.pod(src("root"), label="after")
+    dag = graph.dag
+    key = graph.after.node_hash().to_string()
+    assert key not in dag
+    assert key not in dag.nodes()
+    assert key not in graph.nodes
+    assert (graph.root, key) not in dag.edges()
+    for query in (
+        dag.node_attrs,
+        dag.predecessors,
+        dag.successors,
+        dag.ancestors,
+        dag.in_degree,
+    ):
+        with pytest.raises(KeyError, match="Pass a DAG vertex object"):
+            _ = query(key)
+    assert graph.root in dag.predecessors(graph.after)

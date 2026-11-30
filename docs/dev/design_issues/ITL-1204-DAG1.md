@@ -23,5 +23,6 @@ the DAG on bind; each needs a check of other places that put job nodes in sets o
 **Fix:** Step 3 of ITL-1559 keys the DAG by a stable graph key and resolves owned objects
 for adjacency. Adjacency keeps working after a binding changes a node's current content
 hash. Membership of a held vertex succeeds by object identity, and foreign stream, node
-and invocation operands raise `UndefinedGraphMembershipError`. The compiled DAG rejects
-topology edits. Use the label mapping to access a node.
+and invocation operands raise `UndefinedGraphMembershipError`. Internal graph-key strings
+are absent from public membership and vertex lookups. The compiled DAG rejects topology
+edits. Use the label mapping to access a node.

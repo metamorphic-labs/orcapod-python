@@ -730,7 +730,7 @@ sync and async where the graph runs.
 | 17 | `test_r17_raw_once` | Accept |
 | 18 | `test_r18_raw_two_distinct` (job and blueprint) | Accept |
 | 19 | `test_r19_raw_two_equal_refused` | Refused |
-| 20 | `test_r20_other_job_into_job_refused` | `main`'s error |
+| 20 | `test_r20_other_job_into_job_refused`, `test_executed_foreign_slot_refused_at_capture` | `main`'s error for direct foreign slots and nodes. Both receivers also refuse slot outputs backed by a table or buffered rows. |
 | 21 | `test_r21_other_job_bound_node_refused` | Refused, `main`'s text for a pipeline |
 | 22 | `test_r22_other_job_unbound_node_refused` | Refused |
 | 23 | `test_r23_instances_same_binding_refused` | Refused |
@@ -778,7 +778,7 @@ sync and async where the graph runs.
 | 66 | `test_r66_same_leaf_different_mixed_slot_names_refused` | Refused in both orders |
 | 67 | `test_r67_slot_and_step_legacy_alias_refused`, `test_bind_namespace_cross_product`, `test_r67_rebind_checks_current_step_identity`, `test_r67_binding_checks_pending_capture`, `test_r67_instantiation_checks_bound_execution_roles`, `test_r67_load_checks_restored_execution_roles` | Both capture orders and receivers, pending and compiled binding routes, and a warmed step identity after rebinding |
 | 68 | `test_r68_implicit_name_matches_one_of_two_explicit_slots` | Refused before a third branch |
-| 69 | `test_r69_foreign_live_binding_refused` | Refused through all three binding entry points |
+| 69 | `test_r69_foreign_live_binding_refused`, `test_executed_foreign_slot_refused_at_binding`, `test_job_binding_refuses_descriptor_rewire_to_live_slot`, `test_detached_binding_descriptor_can_be_rewired` | All three binding entry points refuse foreign live inputs, including executed slot outputs. A live descriptor's proposed slot dependency is refused. After rebinding detaches the descriptor, both run modes preserve the rewired descriptor's rows and the receiving job's replacement rows, as on main. |
 | 70 | `test_r70_capture_into_job_derived_blueprint_refused` | Refused and compiled blueprint preserved |
 | 71 | `test_r71_foreign_declaration_refused_at_capture`, `test_r71_stacked_capture_refuses_without_recording` | Sequential and stacked receivers, with graph and registry snapshots |
 | 72 | `test_r72_slot_and_step_name_collision_refused`, `test_r72_generated_step_name_is_reserved` | Refused before changing the graph |
@@ -789,7 +789,7 @@ sync and async where the graph runs.
 | 77 | `test_r77_capture_reads_each_invocation_a_constant_number_of_times` | Linear execution-role record visits during capture |
 | 78 | `test_public_graph_attribute_is_removed` | **Removed (developer, 2026-11-29)**. The former edit surface is gone. |
 | 79 | `test_r79_pending_bind_storage_refusal_is_atomic` | The proposed pipeline or result database is refused before sources, database views or job registries change. |
-| 80 | `test_r80_public_dag_vertex_operations_match_main` | The vertex collection matches main’s dictionary-key operations on held vertices. |
+| 80 | `test_r80_public_dag_vertex_operations_match_main`, `test_public_dag_refuses_internal_key_strings` | The vertex collection matches main’s dictionary-key operations on held vertices. Internal key strings are absent from public membership queries and raise `KeyError` in vertex lookups. |
 | 81 | `test_r81_public_dag_rejects_foreign_insertions` | Both receivers reject foreign vertex and edge insertion before mutation and keep the capture diagnostic. |
 | 82 | `test_r82_reversed_custom_join_keeps_downstream_rows`, `test_custom_operator_execution_matrix` | Both run modes keep the second call's downstream rows, and job files match main. |
 | 83 | `test_r83_ordered_custom_operator_keeps_both_branches`, `test_custom_operator_execution_matrix`, `test_saved_jobs_read_each_others_stores` | Reversal of a declared tuple produces a separate branch. Both revisions read the results in either revision's saved job. |

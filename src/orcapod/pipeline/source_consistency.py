@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias, cast
 
@@ -27,6 +27,36 @@ if TYPE_CHECKING:
 
 SourceUse = tuple[str, "StreamProtocol"]
 Rewire: TypeAlias = "tuple[StreamProtocol, tuple[StreamProtocol, ...]]"
+
+
+def live_inputs(
+    stream: StreamProtocol, rebinding: Rebinding = ()
+) -> tuple[StreamProtocol, ...]:
+    """Follow live input provenance, including the origin of materialized rows."""
+    from orcapod.core.operators.static_output_pod import RowsOnRead
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+    from orcapod.pipeline.restrictions import streams_beneath
+
+    if isinstance(stream, RowsOnRead):
+        return (stream._node,)  # pyright: ignore[reportPrivateUsage]  # inspect provenance without building rows
+    if isinstance(stream, ArrowTableStream):
+        origin = stream._identity_origin  # pyright: ignore[reportPrivateUsage]  # row-backed identity retains its producer
+        if origin is not None:
+            return (origin,)
+    return streams_beneath(stream, rebinding)
+
+
+def walk_live_inputs(streams: Iterable[StreamProtocol]) -> Iterator[StreamProtocol]:
+    """Visit each reachable live input once, leaving stored-result origins opaque."""
+    pending = list(streams)
+    seen: dict[int, StreamProtocol] = {}
+    while pending:
+        stream = pending.pop()
+        if id(stream) in seen:
+            continue
+        seen[id(stream)] = stream
+        yield stream
+        pending.extend(live_inputs(stream))
 
 
 def binding_dependency_error(
@@ -87,12 +117,11 @@ def _binding_dependency(
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.derived_source import DerivedSource
-    from orcapod.pipeline.restrictions import streams_beneath
 
     def dependencies(stream: StreamProtocol) -> tuple[StreamProtocol, ...]:
         if rewire is not None and stream is rewire[0]:
             return rewire[1]
-        return streams_beneath(stream, rebinding)
+        return live_inputs(stream, rebinding)
 
     pending = [(stream, binding, False) for stream in reversed(tuple(streams))]
     active: dict[int, StreamProtocol] = {}

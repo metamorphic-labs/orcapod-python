@@ -49,6 +49,7 @@ from orcapod.pipeline.pod_invocation import (
 from orcapod.pipeline.restrictions import streams_beneath
 from orcapod.pipeline.source_consistency import (
     invocation_source_uses,
+    live_inputs,
     require_consistent_sources,
     require_distinct_slot_bindings,
     require_live_source_bindings,
@@ -718,9 +719,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """Classify a capture input and check wrappers before choosing a slot."""
         from orcapod.core.function_pod import FunctionPodStream
         from orcapod.core.nodes.operator_node import OperatorNodeBase
-        from orcapod.core.operators.static_output_pod import DynamicPodStream
+        from orcapod.core.operators.static_output_pod import (
+            DynamicPodStream,
+            RowsOnRead,
+        )
         from orcapod.core.streams.arrow_table_stream import ArrowTableStream
-        from orcapod.pipeline.restrictions import streams_beneath
         from orcapod.side_effects import SideEffectPodStream
 
         pending = [(stream, False)]
@@ -784,6 +787,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     FunctionNodeBase,
                     FunctionPodStream,
                     OperatorNodeBase,
+                    RowsOnRead,
                     SideEffectNode,
                     SideEffectPodStream,
                 ),
@@ -794,9 +798,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     f"Capturing an input of type {type(current).__name__!r} is not "
                     "supported yet (ITL-1559). Pass a source or a supported stream."
                 )
-            pending.extend(
-                (upstream, prebuilt) for upstream in streams_beneath(current)
-            )
+            pending.extend((upstream, prebuilt) for upstream in live_inputs(current))
         return resolved
 
     def _rewire_input_keys(
@@ -831,8 +833,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     @staticmethod
     def _capture_boundary_name(stream: StreamProtocol) -> str:
         """Find a diagnostic slot name without reading data or hashing."""
-        from orcapod.pipeline.restrictions import streams_beneath
-
         pending = [stream]
         seen: set[int] = set()
         while pending:
@@ -844,7 +844,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 return current.name
             if isinstance(current, RootSource):
                 return current.source_name
-            upstreams = streams_beneath(current)
+            upstreams = live_inputs(current)
             if not upstreams and isinstance(current, StreamBase):
                 upstreams = current._identity_inputs()
             pending.extend(reversed(upstreams))
