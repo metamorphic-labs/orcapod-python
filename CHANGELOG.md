@@ -389,7 +389,7 @@ the dataframe methods. See "Reading a Spiral table" in `docs/concepts/sources.md
 What changes for existing code:
 
 - **Default `source_id`.** It is now `<project id>/<dataset>.<table>@<Spiral table id>`, for
-  example `my-project-123456/my_dataset.session@table_example12345` (it was
+  example `edi-tutorial-v1-841226/default.session@table_Jo7J0lpkLcOM` (it was
   `<project id>/<dataset>/<table>`). SpiralDB's own table id makes it unique: a table dropped
   and created again under the same name is a different source. For a Spiral source built
   without `source_id`, the `content_hash`, every record ID and every source-info token
@@ -681,22 +681,28 @@ format 2, prefix `00 00 02`) is lossless; this is a fix, so the old values are n
 #### A Spiral source's default `source_id` is `<project id>/<dataset>/<table>` (ITL-926)
 
 `SpiralDBTableSource` used the bare table name as its default `source_id`. Tables with the
-same name in different projects then had the same `content_hash`, record IDs and source-info
-tokens. In one store, a job on one project read back the other project's pipeline records
-along with its own (cached results
+same name in different projects (the EDI sample projects all share their table names) then
+had the same `content_hash`, record IDs and source-info tokens. In one store, a job on one
+project read back the other project's pipeline records along with its own (cached results
 were never mixed up: they are keyed on the row's data). The default is now the project id,
-the dataset and the table name, for example `my-project-123456/my_dataset/session`.
+the dataset and the table name, for example `edi-sample-v1-855632/default/session`.
 
 For a Spiral source built without `source_id`, the `content_hash`, every record ID and every
 source-info token change, so pipeline records stored by 0.2 for such a source are not found
 again. The rows are recorded once more and no result is recomputed, because function results
-are keyed on the data. In the example above, the default `source_id` changes from `session`
-to `my-project-123456/my_dataset/session`.
+are keyed on the data. For example, table `subject` (key `subject_id`, one row) in project
+`edi-sample-v1-855632`:
+
+- `source_id`: `subject` becomes `edi-sample-v1-855632/default/subject`.
+- `content_hash`: `semantic_v0.1:0380725acb90...e7f4f6` becomes
+  `semantic_v0.1:3a659ed610bb...29a93`.
+- Row 0's record ID: `18d1efa53fbc52b6a40f406eca35ca81` becomes
+  `096c4e22981c52daa2b088bffe729ee7`.
 
 `pipeline_hash` does not change (it depends only on the schema), nor does anything for a
 source given an explicit `source_id`. To keep 0.2 identities, pass the old value:
-`SpiralDBTableSource(project, "session", dataset="my_dataset", source_id="session")`.
-Jobs saved by 0.2 store their `source_id` explicitly and keep it when loaded.
+`SpiralDBTableSource(project, "subject", source_id="subject")`. Jobs saved by 0.2 store
+their `source_id` explicitly and keep it when loaded.
 
 #### The Delta store keeps every column's Arrow type; rebuild a Delta store written by an earlier v0.3 build (ITL-928)
 
@@ -1383,8 +1389,8 @@ hash changes: only declarations that used to be accepted are refused.
 - `SpiralDBTableSource(..., max_rows=, batch_rows=)`, the `row_count_estimate` and `table_id`
   properties, and `orcapod.errors.SourceTooLargeError` (ITL-186).
 - A `SpiralDBTableSource` shown in a notebook (its `head()`) reads only its first 10 rows,
-  in one scan to which `max_rows` does not apply, and its header includes an estimate of the
-  table's row count (ITL-186).
+  in one scan to which `max_rows` does not apply, and its header says how many rows the
+  table has, for example `first 10 rows of about 63,349` (ITL-186).
 - `SpiralDBConnector.scan_batches(table, where=, limit=, asof=)`, `get_arrow_schema`,
   `get_spiral_table_id`, `get_table_version` and `get_row_count_estimate`: a restricted scan
   and metadata-only reads (ITL-186).
