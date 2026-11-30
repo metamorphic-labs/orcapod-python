@@ -180,6 +180,12 @@ class ExecutionRoles:
         self._steps: dict[str, set[str]] = {}
         self._step_roles: dict[str, str] = {}
 
+    def shared_step_keys(self) -> set[str]:
+        """Return steps whose legacy digest is also held by a different step."""
+        return {
+            key for steps in self._steps.values() if len(steps) > 1 for key in steps
+        }
+
     def prepare(
         self,
         slots: Iterable[tuple[str, str | None]],
@@ -1253,7 +1259,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     # ------------------------------------------------------------------
 
     def _prepare_compiled_roles(
-        self, nodes: dict[str, cp.StreamProtocol]
+        self, nodes: dict[str, cp.StreamProtocol], *, validate_steps: bool
     ) -> Callable[[], None]:
         """Prepare role validation for a replacement compiled graph."""
         return lambda: None
@@ -1286,9 +1292,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         """
         self._compile_nodes()
 
-    def _compile_nodes(
-        self, validate_nodes: Callable[[Iterable[NodeT]], None] | None = None
-    ) -> None:
+    def _compile_nodes(self, *, validate_steps: bool = True) -> None:
         """Build and publish compiled nodes, optionally checking them first."""
         import networkx as _nx
 
@@ -1324,7 +1328,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             upstream_nodes = [node_map[up] for up in self._invocation_input_keys[key]]
             node_map[key] = self._node_from_invocation(inv, tuple(upstream_nodes))
 
-        publish_roles = self._prepare_compiled_roles(node_map)
         for key, node in node_map.items():
             assign_graph_key(node, key)
         self._hash_graph = self._capture_graph
@@ -1359,8 +1362,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     i += 1
 
         node_map = self._ordered_node_map(node_map, self._hash_graph)
-        if validate_nodes is not None:
-            validate_nodes(node_map.values())
+        publish_roles = self._prepare_compiled_roles(
+            node_map, validate_steps=validate_steps
+        )
         self._persistent_node_map = node_map
         self._nodes.clear()
         self._nodes.update((node.label, node) for node in node_map.values())

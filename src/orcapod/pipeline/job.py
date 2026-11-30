@@ -290,6 +290,14 @@ class _ExecutionGraph:
     unbound: set[str]
     roles: ExecutionRoles
 
+    def refuse_shadowed_steps(self) -> None:
+        """Check the legacy equality of steps already known to share a hash."""
+        shared = self.roles.shared_step_keys()
+        if shared:
+            _refuse_shadowed_steps(
+                node for key, node in self.nodes.items() if key in shared
+            )
+
 
 class PipelineJob(AbstractPipelineBase[JobNode]):
     """Pipeline + source bindings + execution context.
@@ -535,11 +543,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
             with live_content_hashes():
                 graph = self._prospective_binding_nodes((), slots)
-                _refuse_shadowed_steps(
-                    node
-                    for key, node in graph.nodes.items()
-                    if key not in graph.unbound
-                )
+                graph.refuse_shadowed_steps()
         except SourceSpecMismatchError:
             # An invalid binding has no roles to publish. The existing read
             # and capture checks report the binding error if it is used.
@@ -557,7 +561,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._watch_execution_inputs(graph.nodes.values())
 
     def _prepare_compiled_roles(
-        self, nodes: dict[str, cp.StreamProtocol]
+        self, nodes: dict[str, cp.StreamProtocol], *, validate_steps: bool
     ) -> Callable[[], None]:
         slots = [
             (node.name, node)
@@ -577,6 +581,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         graph = _ExecutionGraph(
             dict(nodes), set(unbound.values()), execution_roles_for(slots, steps)
         )
+        if validate_steps:
+            graph.refuse_shadowed_steps()
         # These are new descriptors. Role validation can pool their hashes,
         # then the compiled graph starts with the usual lazy source-chain cache.
         for node in nodes.values():
@@ -682,23 +688,17 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             ValueError: If distinct steps would share a vertex in the job graph
                 and one would lose its current-run rows (ITL-1767).
         """
-        self._compile_job(
-            lambda nodes: _refuse_shadowed_steps(
-                node for node in nodes if _has_execution_binding(node)
-            )
-        )
+        self._compile_job(validate_steps=True)
 
     @identity_transaction()
-    def _compile_job(
-        self, validate_nodes: Callable[[Iterable[JobNode]], None] | None = None
-    ) -> None:
+    def _compile_job(self, *, validate_steps: bool = False) -> None:
         """Rebuild the graph and wire the compiled job's bindings and databases."""
         previous_slots = [
             node
             for node in self._persistent_node_map.values()
             if isinstance(node, SourceJobNode)
         ]
-        self._compile_nodes(validate_nodes)
+        self._compile_nodes(validate_steps=validate_steps)
         self._pending_source_slots.clear()
         self._has_uncompiled_invocations = False
 
@@ -880,7 +880,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Bind concrete sources and distribute databases.
         if bound_sources:
             job.bind(sources=bound_sources)
-            _refuse_shadowed_steps(job._persistent_node_map.values())
         if database is not None:
             job._distribute_databases()
 
@@ -1187,6 +1186,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if prepared or database_change is not None:
             with live_content_hashes():
                 execution_graph = self._prospective_binding_nodes(prepared, slots)
+                if not restoring:
+                    execution_graph.refuse_shadowed_steps()
                 prospective = execution_graph.nodes
                 if database_change is not None or has_pending_steps:
                     database, result_database = database_change or (
