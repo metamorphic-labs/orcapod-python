@@ -20,6 +20,11 @@ from orcapod.types import SchemaLike
 from orcapod.utils import arrow_utils
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
 
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
+
 if TYPE_CHECKING:
     pass
 
@@ -85,6 +90,10 @@ class ListSource(RootSource):
             **kwargs: Passed on to ``RootSource``.
         """
         super().__init__(source_id=source_id, **kwargs)
+        if data_schema is not None:
+            require_python_schema_without_narrow_float_keys(
+                data_schema, self.data_context.type_converter
+            )
 
         declared_names = {name}
         if expected_tag_keys is not None:
@@ -138,8 +147,8 @@ class ListSource(RootSource):
             warn_first_python_float(
                 rows[0], float32_columns, first_tag, python_column=name
             )
-        arrow_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-            rows, python_schema=data_schema
+        arrow_table = arrow_table_for_rows(
+            self.data_context.type_converter, rows, python_schema=data_schema
         )
         if data_schema is None:
             # Canonical pattern for Python-origin sources: the type converter

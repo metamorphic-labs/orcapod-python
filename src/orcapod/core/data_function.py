@@ -65,6 +65,11 @@ from orcapod.utils.tensor_conversions import describe, tensor_conversions, warn_
 
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
 
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
+
 if TYPE_CHECKING:
     from orcapod.logical_types.protocols import (
         TypeConverterProtocol as LogicalTypeConverterProtocol,
@@ -836,6 +841,8 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         data_context: str | DataContext | None = None,
         config: OrcapodConfig | None = None,
         executor: PythonFunctionExecutorProtocol | None = None,
+        *,
+        _ctx_arg_name: str | None = None,
     ) -> None:
 
         # default to the basic PythonFunctionExecutor
@@ -921,6 +928,15 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
             self._output_keys,
             input_typespec=input_schema,
             output_typespec=output_schema,
+        )
+
+        declared_inputs = {
+            name: annotation
+            for name, annotation in self._input_schema.items()
+            if name != _ctx_arg_name
+        }
+        require_python_schema_without_narrow_float_keys(
+            declared_inputs, self.data_context.type_converter, self._output_schema
         )
 
         # get git info for the function
@@ -1115,6 +1131,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
                 source_info=source_info,
                 record_uuid=new_record_uuid,
                 python_schema=output_schema,
+                _inherited_schema=True,
                 data_context=self.data_context,
             )
         # Validate storage eagerly, but retain compatible user-class instances. Reading
@@ -1129,6 +1146,7 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         return Data(
             normalized,
             python_schema=output_schema,
+            _inherited_schema=True,
             source_info=source_info,
             record_uuid=new_record_uuid,
             data_context=self.data_context,
@@ -1172,15 +1190,17 @@ class PythonDataFunction(DataFunctionBase[PythonFunctionExecutorProtocol]):
         """
         converter = self.data_context.type_converter
         try:
-            return converter.python_dicts_to_arrow_table(
-                [output_data], python_schema=output_schema
+            return arrow_table_for_rows(
+                converter, [output_data], python_schema=output_schema
             )
         except Exception as exc:
             # Find the output that fails on its own, so the error can name it.
             for key, value in output_data.items():
                 try:
-                    _ = converter.python_dicts_to_arrow_table(
-                        [{key: value}], python_schema={key: output_schema[key]}
+                    _ = arrow_table_for_rows(
+                        converter,
+                        [{key: value}],
+                        python_schema={key: output_schema[key]},
                     )
                 except UnstorableDatetimeError as failure:
                     # The datetime rule says what is wrong and how to convert,
@@ -1636,11 +1656,13 @@ class CachedDataFunction(DataFunctionWrapper):
         variation_datagram = Datagram(
             self.get_function_variation_data(),
             python_schema=self.get_function_variation_data_schema(),
+            _inherited_schema=True,
             data_context=self.data_context,
         )
         execution_datagram = Datagram(
             self.get_execution_data(),
             python_schema=self.get_execution_data_schema(),
+            _inherited_schema=True,
             data_context=self.data_context,
         )
         return variation_datagram, execution_datagram

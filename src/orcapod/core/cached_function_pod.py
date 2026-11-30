@@ -43,6 +43,8 @@ from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.observability_protocols import DataExecutionLoggerProtocol
 from orcapod.utils.schema_utils import require_names_not_system
 
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
 if TYPE_CHECKING:
     import pyarrow as pa
 
@@ -117,8 +119,8 @@ class CachedFunctionPod(WrappedFunctionPod):
             },
             **pf.output_data_schema,
         }
-        declared = self.data_context.type_converter.python_schema_to_arrow_schema(
-            python_schema
+        declared = arrow_schema_for_types(
+            self.data_context.type_converter, python_schema
         )
         schema = pa.schema(
             [
@@ -251,11 +253,13 @@ class CachedFunctionPod(WrappedFunctionPod):
             var_dg = Datagram(
                 pf.get_function_variation_data(),
                 python_schema=pf.get_function_variation_data_schema(),
+                _inherited_schema=True,
                 data_context=pf.data_context,
             )
             exec_dg = Datagram(
                 pf.get_execution_data(),
                 python_schema=pf.get_execution_data_schema(),
+                _inherited_schema=True,
                 data_context=pf.data_context,
             )
             # Write if missing (ITL-1503): a result stored for this input since the
@@ -320,11 +324,13 @@ class CachedFunctionPod(WrappedFunctionPod):
             var_dg = Datagram(
                 pf.get_function_variation_data(),
                 python_schema=pf.get_function_variation_data_schema(),
+                _inherited_schema=True,
                 data_context=pf.data_context,
             )
             exec_dg = Datagram(
                 pf.get_execution_data(),
                 python_schema=pf.get_execution_data_schema(),
+                _inherited_schema=True,
                 data_context=pf.data_context,
             )
             # Write if missing (ITL-1503): a result stored for this input since the
