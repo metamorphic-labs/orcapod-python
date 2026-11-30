@@ -53,11 +53,16 @@ from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
 from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
     compute_schema_hash,
     declared_arrow_schema,
 )
+
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 if TYPE_CHECKING:
     from polars._typing import FrameInitTypes
@@ -371,6 +376,9 @@ class PollingSource(RootSource, Generic[T]):
                 {k: v for k, v in unified_schema.items() if k not in tag_cols_set}
             )
             if self._declared_arrow is None:
+                require_python_schema_without_narrow_float_keys(
+                    unified_schema, self.data_context.type_converter
+                )
                 self._declared_arrow = declared_arrow_schema(
                     unified_schema, self.data_context.type_converter
                 )
@@ -930,8 +938,8 @@ class PollingSource(RootSource, Generic[T]):
         # Handle Object-dtype columns (same pattern as DataFrameSource)
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
         if object_columns:
-            sub_table = self.data_context.type_converter.python_dicts_to_arrow_table(
-                df.select(object_columns).to_dicts()
+            sub_table = arrow_table_for_rows(
+                self.data_context.type_converter, df.select(object_columns).to_dicts()
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 

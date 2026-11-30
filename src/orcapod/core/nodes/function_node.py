@@ -141,6 +141,8 @@ from orcapod.types import (
 )
 from orcapod.utils import arrow_utils, schema_utils
 
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
 logger = logging.getLogger(__name__)
 
 PIPELINE_RUN_ID_COL = "__pipeline_run_id"
@@ -856,8 +858,9 @@ class FunctionNodeBase(StreamBase):
             tag_python_schema, data_python_schema = self.output_schema(all_info=True)
             return pa.Table.from_pylist(
                 [],
-                schema=self.data_context.type_converter.python_schema_to_arrow_schema(
-                    tag_python_schema + data_python_schema
+                schema=arrow_schema_for_types(
+                    self.data_context.type_converter,
+                    tag_python_schema + data_python_schema,
                 ),
             )
         try:

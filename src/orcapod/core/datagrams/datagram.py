@@ -37,9 +37,17 @@ from orcapod.errors import CanonicalOrderError
 from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
 from orcapod.semantic_types import infer_python_schema_from_pylist_data
 from orcapod.semantic_types.canonical_order import canonical_python_value
+from orcapod.semantic_types.narrow_float_keys import (
+    require_python_schema_without_narrow_float_keys,
+)
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, DataType, DataValue, Schema, SchemaLike
 from orcapod.utils import arrow_utils
+
+from orcapod.semantic_types._schema_conversion import (
+    arrow_schema_for_types,
+    arrow_table_for_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -139,15 +147,26 @@ class Datagram(ContentIdentifiableBase):
         record_uuid: uuid.UUID | None = None,
         data_context: str | contexts.DataContext | None = None,
         config: OrcapodConfig | None = None,
+        *,
+        _inherited_schema: bool = False,
     ) -> None:
         if isinstance(data, pa.RecordBatch):
             data = pa.Table.from_batches([data])
 
         if isinstance(data, pa.Table):
             self._init_from_table(data, meta_info, data_context, record_uuid)
+            if python_schema is not None and not _inherited_schema:
+                require_python_schema_without_narrow_float_keys(
+                    python_schema, self.converter
+                )
         else:
             self._init_from_dict(
-                data, python_schema, meta_info, data_context, record_uuid
+                data,
+                python_schema,
+                meta_info,
+                data_context,
+                record_uuid,
+                inherited_schema=_inherited_schema,
             )
 
     def _init_from_dict(
@@ -157,6 +176,8 @@ class Datagram(ContentIdentifiableBase):
         meta_info: Mapping[str, DataValue] | None,
         data_context: str | contexts.DataContext | None,
         record_uuid: uuid.UUID | None,
+        *,
+        inherited_schema: bool,
     ) -> None:
         data_columns: dict[str, DataValue] = {}
         meta_columns: dict[str, DataValue] = {}
@@ -173,6 +194,10 @@ class Datagram(ContentIdentifiableBase):
 
         super().__init__(data_context=data_context or extracted_context)
         self._datagram_uuid = record_uuid
+        if python_schema is not None and not inherited_schema:
+            require_python_schema_without_narrow_float_keys(
+                python_schema, self.converter
+            )
 
         self._data_dict: dict[str, DataValue] | None = data_columns
         self._data_table: pa.Table | None = None
@@ -284,7 +309,7 @@ class Datagram(ContentIdentifiableBase):
                 else f"{constants.META_PREFIX}{k}": v
                 for k, v in meta_info.items()
             }
-            new_meta = self.converter.python_dicts_to_arrow_table([normalized_meta])
+            new_meta = arrow_table_for_rows(self.converter, [normalized_meta])
             if meta_table is None:
                 meta_table = new_meta
             else:
@@ -412,7 +437,8 @@ class Datagram(ContentIdentifiableBase):
         """
         if self._data_table is None:
             assert self._data_dict is not None
-            self._data_table = self.converter.python_dicts_to_arrow_table(
+            self._data_table = arrow_table_for_rows(
+                self.converter,
                 [self._data_dict],
                 self._data_python_schema,
             )
@@ -441,8 +467,8 @@ class Datagram(ContentIdentifiableBase):
             if self._data_table is not None:
                 self._data_arrow_schema = self._data_table.schema
             else:
-                self._data_arrow_schema = self.converter.python_schema_to_arrow_schema(
-                    self._ensure_python_schema()
+                self._data_arrow_schema = arrow_schema_for_types(
+                    self.converter, self._ensure_python_schema()
                 )
         return self._data_arrow_schema
 
@@ -465,8 +491,8 @@ class Datagram(ContentIdentifiableBase):
         if not self._meta:
             return None
         if self._meta_table is None:
-            self._meta_table = self.converter.python_dicts_to_arrow_table(
-                [self._meta], python_schema=self._meta_python_schema
+            self._meta_table = arrow_table_for_rows(
+                self.converter, [self._meta], python_schema=self._meta_python_schema
             )
         return self._meta_table
 
@@ -762,7 +788,8 @@ class Datagram(ContentIdentifiableBase):
             )
         if prefixed:
             tables.append(
-                self.converter.python_dicts_to_arrow_table(
+                arrow_table_for_rows(
+                    self.converter,
                     [prefixed],
                     python_schema=Schema({k: merged[k] for k in prefixed}),
                 )
@@ -1010,8 +1037,8 @@ class Datagram(ContentIdentifiableBase):
             sub_schema = arrow_utils.schema_select(
                 self._data_table.schema, list(updates.keys())
             )
-            update_table = self.converter.python_dicts_to_arrow_table(
-                [updates], arrow_schema=sub_schema
+            update_table = arrow_table_for_rows(
+                self.converter, [updates], arrow_schema=sub_schema
             )
             new_d = self.copy(include_cache=False)
             new_d._data_table = arrow_utils.hstack_tables(
@@ -1090,14 +1117,16 @@ class Datagram(ContentIdentifiableBase):
         tables: list[pa.Table] = []
         if python_schema:
             tables.append(
-                self.converter.python_dicts_to_arrow_table(
+                arrow_table_for_rows(
+                    self.converter,
                     [{n: updates[n] for n in python_schema}],
                     python_schema=python_schema,
                 )
             )
         if arrow_fields:
             tables.append(
-                self.converter.python_dicts_to_arrow_table(
+                arrow_table_for_rows(
+                    self.converter,
                     [{n: updates[n] for n in arrow_fields}],
                     arrow_schema=pa.schema(list(arrow_fields.values())),
                 )
@@ -1152,6 +1181,14 @@ class Datagram(ContentIdentifiableBase):
                 f"Use update() to modify existing columns."
             )
 
+        if declared_python_types := {
+            name: declared
+            for name, declared in (column_types or {}).items()
+            if name in updates and not isinstance(declared, (pa.DataType, pa.Field))
+        }:
+            require_python_schema_without_narrow_float_keys(
+                declared_python_types, self.converter
+            )
         has_arrow_types = column_types is not None and any(
             isinstance(t, (pa.DataType, pa.Field)) for t in column_types.values()
         )

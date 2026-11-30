@@ -13,6 +13,8 @@ from orcapod.errors import InputValidationError
 from orcapod.types import ContentHash, Schema, SchemaLike
 from orcapod.utils.output_containers import EXCLUDED_OUTPUT_CONTAINERS
 
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
 logger = logging.getLogger(__name__)
 
 TokenShapeViolation = tuple[str, str, pa.DataType, pa.DataType, int | None]
@@ -622,7 +624,7 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
         TypeError, ValueError: If a field has no Arrow type even after registration.
     """
     try:
-        return converter.python_schema_to_arrow_schema(schema)
+        return arrow_schema_for_types(converter, schema)
     except (TypeError, ValueError):
         pass
     optional = getattr(schema, "optional_fields", frozenset())
@@ -632,10 +634,10 @@ def declared_arrow_schema(schema: SchemaLike, converter: Any) -> "pa.Schema":
             {name: python_type}, optional_fields=[name] if name in optional else None
         )
         try:
-            converted = converter.python_schema_to_arrow_schema(single)
+            converted = arrow_schema_for_types(converter, single)
         except (TypeError, ValueError):
             converter.ensure_types_registered_for_schemas(single)
-            converted = converter.python_schema_to_arrow_schema(single)
+            converted = arrow_schema_for_types(converter, single)
         fields.append(converted.field(name))
     return pa.schema(fields)
 

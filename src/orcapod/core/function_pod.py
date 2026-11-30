@@ -95,6 +95,8 @@ from orcapod.hooks import (
     RunStats,
 )
 
+from orcapod.semantic_types._schema_conversion import struct_dicts_for_rows
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -1001,6 +1003,7 @@ class FunctionPod(_FunctionPodBase):
             version=version,
             label=label,
             data_context=data_context,
+            _ctx_arg_name=ctx_arg_name,
         )
         return cls(
             data_function=data_function,
@@ -1736,8 +1739,8 @@ class FunctionPodStream(StreamBase):
         # typed from their values.
         python_schema = dict(infer_python_schema_from_pylist_data(all_data))
         python_schema.update(self.output_schema()[1])
-        struct_data = converter.python_dicts_to_struct_dicts(
-            all_data, python_schema=python_schema
+        struct_data = struct_dicts_for_rows(
+            converter, all_data, python_schema=python_schema
         )
         all_tags_as_tables = arrow_utils.concat_tables_by_name(tag_tables)
         all_data_as_tables: pa.Table = pa.Table.from_pylist(
@@ -2033,6 +2036,7 @@ def function_pod(
             version=version,
             label=label,
             executor=executor,
+            _ctx_arg_name=ctx_arg,
             **kwargs,
         )
 

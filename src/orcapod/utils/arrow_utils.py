@@ -33,7 +33,9 @@ def make_empty_table(
     Returns:
         A zero-row ``pa.Table`` with the correct Arrow schema.
     """
-    arrow_schema = type_converter.python_schema_to_arrow_schema(python_schema)
+    from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
+    arrow_schema = arrow_schema_for_types(type_converter, python_schema)
     return pa.Table.from_batches([], schema=arrow_schema)
 
 

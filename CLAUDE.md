@@ -1653,6 +1653,13 @@ data. The rules:
   input (`to_stream()`); `Batch` with a size has its own form, grouping rows by arrival. A new
   operator whose output rows each come from one input row declares `ROW_BY_ROW`; write no
   other per-operator batch code.
+- A Python declaration with a `float32` or `float16` dict key or set element raises
+  `NarrowFloatKeyError` (ITL-1591, D16, D25 and D41). Narrowing can turn two distinct
+  keys or elements into one stored value and lose an entry. The check in
+  `semantic_types/narrow_float_keys.py` reads Python annotations at declaration
+  boundaries, including native user-class fields at any depth. A registered custom
+  logical type owns its storage. Inferred types and Arrow inputs use their existing
+  conversion paths. Plain narrow floats, list elements and dict values are supported.
 - The type converter keys synthesized struct classes by the large-normalized struct, so
   `struct<b: string>` and `struct<b: large_string>` are one Python type (a workaround,
   `TODO(ITL-841)`).
