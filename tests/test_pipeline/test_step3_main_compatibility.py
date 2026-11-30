@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import operator
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone, tzinfo
 from itertools import count, product
@@ -32,9 +33,10 @@ from orcapod.core.operators import Join, SelectDataColumns, SelectTagColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError, UnboundSourceError
 from orcapod.operators import MergeJoin
-from orcapod.pipeline import StatusObserver
+from orcapod.pipeline import AsyncPipelineOrchestrator, StatusObserver
 from orcapod.pipeline.base import InvocationGraph
 from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.networkx_backend import NetworkxBackend
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.pipeline.pod_invocation import FunctionInvocation
 from orcapod.pipeline.run_summary import RunSummary
@@ -49,7 +51,7 @@ from orcapod.sources import CSVSource, DictSource
 from orcapod.types import ColumnConfig, ContentHash, Schema, SchemaLike
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN = "f8953abe2aea284310d1e82d9dd675ae052a7241"
+MAIN = "26efe35aa0079aed07a29249b6a3d6ac071f805b"
 CALLS: list[int] = []
 
 
@@ -1230,9 +1232,260 @@ def test_standalone_join_of_two_job_instances_matches_main(
     assert standalone_join(binding, order, state) == expected
 
 
+@function_pod(output_keys="adjusted")
+def adjust_output(out: int) -> int:
+    return out + 1
+
+
+def standalone_graph_surface() -> dict[str, Any]:
+    """Observe public topology, object representatives, views, and graph errors."""
+
+    def caught(call: Callable[[], Any]) -> Any:
+        try:
+            return call()
+        except Exception as error:
+            return [type(error).__name__, str(error)]
+
+    def adjacency(nodes: frozenset[Any], describe: Callable[[Any], str]) -> list[Any]:
+        return [type(nodes).__name__, sorted(map(describe, nodes))]
+
+    def topology(
+        dag: Any, describe: Callable[[Any], str], operands: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "length": len(dag),
+            "iteration": [describe(node) for node in dag],
+            "vertices": [describe(node) for node in dag.nodes()],
+            "edges": [[describe(up), describe(down)] for up, down in dag.edges()],
+            "topological": caught(
+                lambda: [describe(node) for node in dag.topological_sort()]
+            ),
+            "deterministic": caught(
+                lambda: [
+                    describe(node) for node in dag.topological_sort_deterministic()
+                ]
+            ),
+            "operands": {
+                name: {
+                    "contains": caught(lambda: node in dag),
+                    "attributes": caught(lambda: dict(dag.node_attrs(node))),
+                    "in_degree": caught(lambda: dag.in_degree(node)),
+                    "successors": caught(
+                        lambda: adjacency(dag.successors(node), describe)
+                    ),
+                    "predecessors": caught(
+                        lambda: adjacency(dag.predecessors(node), describe)
+                    ),
+                    "ancestors": caught(
+                        lambda: adjacency(dag.ancestors(node), describe)
+                    ),
+                }
+                for name, node in operands.items()
+            },
+        }
+
+    def vertex_view(
+        view: Any, node: Any, other: Any, describe: Callable[[Any], str]
+    ) -> dict[str, Any]:
+        def members(vertices: set[Any]) -> list[str]:
+            return sorted("missing" if v is other else describe(v) for v in vertices)
+
+        return {
+            "length": len(view),
+            "member": node in view,
+            "disjoint": view.isdisjoint([other]),
+            "equal": view == set(view),
+            "subset": view <= set(view),
+            "proper_subset": view < (set(view) | {other}),
+            "superset": view >= {node},
+            "proper_superset": view > {node},
+            "union": members(view | {other}),
+            "intersection": members(view & {node, other}),
+            "difference": members(view - {node}),
+            "reverse_difference": members({node, other} - view),
+            "symmetric_difference": members(view ^ {node, other}),
+            "reversed": caught(lambda: list(reversed(view)) == list(view)[::-1]),
+        }
+
+    @dataclass(frozen=True, order=True)
+    class Vertex:
+        key: int
+        name: str = field(compare=False)
+
+    cases = {}
+    for dag in (OrcaDAG[Vertex](), NetworkxBackend[Vertex]()):
+        backend = type(dag).__name__
+        root = Vertex(1, "registered root")
+        leaf = Vertex(2, "registered leaf")
+        alias_root = Vertex(1, "edge root")
+        alias_leaf = Vertex(2, "edge leaf")
+        missing = Vertex(3, "missing")
+        isolated = Vertex(0, "isolated")
+        describe = operator.attrgetter("name")
+        operands = {
+            "root": root,
+            "leaf": leaf,
+            "root alias": alias_root,
+            "leaf alias": alias_leaf,
+            "missing": missing,
+            "isolated": isolated,
+        }
+        cases[f"{backend} empty"] = topology(dag, describe, {})
+        first_vertex = dag.add_node(root, marker=42)
+        dag.add_node(leaf)
+        view: Any = dag.nodes()
+        attrs: Any = view.mapping if isinstance(dag, OrcaDAG) else view
+        before = (
+            dict(attrs[root]) if isinstance(attrs[root], dict) else repr(attrs[root])
+        )
+        dag.add_node(alias_root, label="merged")
+        dag.node_attrs(root)["marker"] = 43
+        first_edge = dag.add_edge(alias_root, alias_leaf)
+        dag.add_edge(root, leaf)
+        dag.add_node(isolated)
+        after = (
+            dict(attrs[root]) if isinstance(attrs[root], dict) else repr(attrs[root])
+        )
+        cases[backend] = {
+            "topology": topology(dag, describe, operands),
+            "view": vertex_view(view, root, missing, describe),
+            "view_attributes": [before, after],
+            "mutator_returns": [first_vertex, first_edge],
+        }
+        dag.add_edge(leaf, root)
+        cyclic = topology(dag, describe, {})
+        cases[f"{backend} cycle"] = {
+            kind: cyclic[kind] for kind in ("topological", "deterministic")
+        }
+
+    for receiver in (Pipeline, PipelineJob):
+        root = source("slot", 3)
+        with receiver("compiled") as graph:
+            output = double.pod(root, label="step")
+            adjust_output.pod(output, label="output")
+        with receiver("compiled") as other:
+            output = double.pod(root, label="step")
+            adjust_output.pod(output, label="output")
+        own = graph.nodes["slot"], graph.nodes["step"], graph.nodes["output"]
+        alias = other.nodes["step"]
+        dag = graph.dag
+        describe = operator.attrgetter("label")
+        topology_before = topology(dag, describe, {node.label: node for node in own})
+        view = dag.nodes()
+        # Compiled graph policy changes are compared separately from shared behavior.
+        cases[receiver.__name__] = {
+            "topology": topology_before,
+            "view": vertex_view(view, own[0], "unregistered", describe),
+            "labels": list(graph.nodes),
+            "label_objects": [getattr(graph, node.label) is node for node in own],
+            "view_mapping": [
+                view.mapping[node] == dag.node_attrs(node) for node in own
+            ],
+            "policy": {
+                "graph_property": hasattr(graph, "graph"),
+                "foreign_member": caught(lambda: alias in dag),
+                "foreign_view_member": caught(lambda: alias in view),
+                "foreign_degree": caught(lambda: dag.in_degree(alias)),
+                "add_node": caught(lambda: dag.add_node(alias, marker=42)),
+                "add_edge": caught(lambda: dag.add_edge(own[0], own[2])),
+            },
+        }
+
+    def build_job() -> PipelineJob:
+        with PipelineJob("result", database=InMemoryArrowDatabase()) as job:
+            double.pod(root_source, label="output")
+        return job
+
+    root_source = source("slot", 3)
+    job, twin = build_job(), build_job()
+    dag = OrcaDAG[Any]()
+    dag.add_edge(job.nodes["slot"], job.nodes["output"])
+    original, alias = job.nodes["output"], twin.nodes["output"]
+    outputs = AsyncPipelineOrchestrator().run(dag).node_outputs
+    cases["async equal alias"] = {
+        "equal": alias == original,
+        "distinct": alias is not original,
+        "member": alias in outputs,
+        "rows": caught(lambda: outputs[alias].as_table()["out"].to_pylist()),
+        "cached_identity": caught(lambda: outputs[alias] is outputs[original]),
+        "iterates_original": any(node is original for node in outputs),
+    }
+    outputs = AsyncPipelineOrchestrator().run(dag).node_outputs
+    job.bind(sources={"slot": source("replacement", 8)})
+    cases["async result after rebind"] = {
+        "member": original in outputs,
+        "rows": caught(lambda: outputs[original].as_table()["out"].to_pylist()),
+    }
+
+    with Pipeline("blueprint") as blueprint:
+        double.pod(source("slot", 0), label="output")
+    first, second = (
+        PipelineJob.from_pipeline(
+            blueprint,
+            sources={"slot": source(name, value)},
+            database=InMemoryArrowDatabase(),
+        )
+        for name, value in (("first", 3), ("second", 8))
+    )
+    first.run()
+    second.run()
+    inputs = first.nodes["output"], second.nodes["output"]
+    join = MergeJoin()
+    join.validate_inputs(*inputs)
+    combined = OperatorJobNode(join, inputs, label="combined")
+    rows = combined.run().as_table()["out"].to_pylist()
+    trace = combined.trace({"id": 1}, "out")
+    cases["standalone join provenance"] = {
+        "rows": rows,
+        "matched": trace.matched,
+        "cells": [[cell.source_id, cell.value] for cell in trace.source_cells()],
+        "absence": {
+            name: caught(lambda: combined.why_missing(name, "row_0").status)
+            for name in ("first", "second", "dict_v1:first", "dict_v1:second", "slot")
+        },
+    }
+    return cases
+
+
+@pytest.mark.filterwarnings("ignore:MergeJoin is provisional")
+def test_standalone_and_compiled_graph_operations_match_main(
+    baseline: Path | None,
+) -> None:
+    if baseline is None:
+        pytest.skip(f"Reviewed main commit {MAIN} is unavailable")
+    main = probe(baseline, "graph-surface")
+    actual = standalone_graph_surface()
+    for receiver in ("Pipeline", "PipelineJob"):
+        main_policy = main[receiver].pop("policy")
+        policy = actual[receiver].pop("policy")
+        assert main_policy == {
+            "graph_property": True,
+            "foreign_member": True,
+            "foreign_view_member": True,
+            "foreign_degree": 1,
+            "add_node": None,
+            "add_edge": None,
+        }
+        assert policy["graph_property"] is False
+        assert policy["foreign_member"][0] == "UndefinedGraphMembershipError"
+        assert policy["foreign_view_member"] == policy["foreign_member"]
+        assert policy["foreign_degree"][0] == "KeyError"
+        assert (
+            policy["add_node"]
+            == policy["add_edge"]
+            == [
+                "TypeError",
+                "Pipeline DAG topology is read-only. Use the pipeline API.",
+            ]
+        )
+    assert actual == main
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args[0] == "edges":
+    if args[0] == "graph-surface":
+        print(json.dumps(standalone_graph_surface()))
+    elif args[0] == "edges":
         print(json.dumps(public_edge_iteration(args[1])))
     elif args[0] == "standalone-edges":
         print(json.dumps(standalone_edge_operands(args[1])))

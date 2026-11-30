@@ -529,7 +529,7 @@ class OrcaDAG(Generic[NodeT]):
         if self._public:
             return PublicNodeView(self._nodes, self._attrs, self.__contains__)
         if self._key is None:
-            return cast("Iterable[NodeT]", self._nodes.keys())
+            return cast("Iterable[NodeT]", self._attrs.keys())
         return NodeSet(self._nodes, self._key_for)
 
     def _snapshot(self, keys: Iterable[Hashable]) -> frozenset[NodeT]:

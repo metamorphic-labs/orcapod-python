@@ -165,7 +165,7 @@ The table gives the remedy when capture or binding raises `InconsistentSourceErr
 | Two `DerivedSource(tags_as_data=...)` objects with the same hash | Build one derived source and reuse it. |
 | A source or its cache paired with a `SourceProxy` restored for it | Choose one source object and reuse it. |
 | One source object on two slots of a job, including in a saved job | Bind it to one slot and branch from that slot. |
-| Two independently built streams or declarations sharing a slot name | Reuse the original object, or declare one under another name with `SourceNode.from_stream(stream, name=...)`. |
+| Two streams or declarations with different leaf objects sharing a slot name | Reuse the original object, or declare one under another name with `SourceNode.from_stream(stream, name=...)`. |
 | An explicit slot and a different root source taking one name | Declare the two leaves under distinct names. |
 | An explicit slot and a direct capture of its exact source | Use one capture form and branch from it until ITL-1553 defines source and stream equivalence. |
 | Two bound slots sharing an execution identity | Bind distinct sources, or read through one slot and branch from it. |

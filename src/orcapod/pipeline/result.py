@@ -40,30 +40,42 @@ class StreamsOnRead(Mapping[Any, "StreamProtocol"]):
             rows: Each node's rows.
             build: Builds a node's stream from its rows, given ``(rows, node)``.
             keep: Keep a stream once built, so a second read returns it again.
+            graph: The graph that owns the row keys, when available.
         """
-        self._rows = rows
-        self._build = build
-        self._keep = keep
-        self._built: MutableMapping[Any, StreamProtocol] = (
+        self._node_ids: MutableMapping[Any, int] = (
             NodeMap(graph) if graph is not None else {}
         )
+        # A rebind can change a live node's hash. Keep its run rows and the
+        # original node together so a first read can check its saved bindings.
+        self._entries: dict[int, tuple[Any, Any]] = {}
+        for node, node_rows in rows.items():
+            key = id(node)
+            self._node_ids[node] = key
+            self._entries[key] = (node, node_rows)
+        self._build = build
+        self._keep = keep
+        self._built: dict[int, StreamProtocol] = {}
 
     def __getitem__(self, node: Any) -> "StreamProtocol":
-        if node in self._built:
-            return self._built[node]
-        stream = self._build(self._rows[node], node)
+        key = id(node)
+        if key not in self._entries:
+            key = self._node_ids[node]
+        if key in self._built:
+            return self._built[key]
+        original_node, rows = self._entries[key]
+        stream = self._build(rows, original_node)
         if self._keep:
-            self._built[node] = stream
+            self._built[key] = stream
         return stream
 
     def __contains__(self, node: object) -> bool:
-        return node in self._rows
+        return id(node) in self._entries or node in self._node_ids
 
     def __iter__(self) -> Iterator[Any]:
-        return iter(self._rows)
+        return (node for node, _ in self._entries.values())
 
     def __len__(self) -> int:
-        return len(self._rows)
+        return len(self._entries)
 
 
 @dataclass
