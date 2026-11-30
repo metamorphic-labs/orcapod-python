@@ -36,7 +36,6 @@ from orcapod import contexts
 from orcapod.core.output_bindings import (
     OutputBindings,
     capture_output_bindings,
-    invalidate_output_lineage,
 )
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.function_pod import (
@@ -587,11 +586,10 @@ class FunctionNodeBase(StreamBase):
         with self._identity_lock:
             if self._captured_rewire_is_noop(value):
                 return
-            self._input_stream = value[0]
-            invalidate_output_lineage()
-            self._invalidate_pipeline_hash_cache()
-            self._invalidate_identity_chains(names=True)
-        self._forget_output_schema()
+            self._rewire(value, self._assign_upstreams)
+
+    def _assign_upstreams(self, value: tuple[StreamProtocol, ...]) -> None:
+        self._input_stream = value[0]
 
     # ------------------------------------------------------------------
     # Read-only overrides (for deserialized nodes without live function_pod)

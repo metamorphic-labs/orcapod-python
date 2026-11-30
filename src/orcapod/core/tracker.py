@@ -5,6 +5,7 @@ from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any, Protocol, runtime_checkable
 
+from orcapod.core.output_bindings import identity_transaction
 from orcapod.protocols import core_protocols as cp
 
 
@@ -81,6 +82,7 @@ class BasicTrackerManager:
             ),
         )
 
+    @identity_transaction()
     def _record(self, record: Callable[[cp.TrackerProtocol], None]) -> None:
         """Publish graph captures only after every tracker has accepted the call."""
         trackers = self.get_active_trackers()

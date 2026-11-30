@@ -27,6 +27,7 @@ from orcapod.core.nodes.source_node import (
     SourceNodeBase,
     slot_name_for,
 )
+from orcapod.core.output_bindings import identity_transaction
 from orcapod.core.sources.base import RootSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
@@ -224,11 +225,11 @@ class ExecutionRoles:
         return publish
 
 
-def require_distinct_execution_roles(
+def execution_roles_for(
     slots: Iterable[tuple[str, StreamProtocol]],
-    steps: Iterable[ContentIdentifiableProtocol],
-) -> None:
-    """Refuse aliases with the prospective bindings, using only concrete identities."""
+    steps: Iterable[tuple[str, ContentIdentifiableProtocol]],
+) -> ExecutionRoles:
+    """Build a validated index for a resolved graph."""
     roles = ExecutionRoles()
     roles.prepare(
         (
@@ -242,8 +243,9 @@ def require_distinct_execution_roles(
         for name, stream in slots
         if _has_execution_binding(stream)
     )()
-    for index, step in enumerate(steps):
-        roles.prepare((), str(index), _legacy_key(step))()
+    for key, step in steps:
+        roles.prepare((), key, _legacy_key(step))()
+    return roles
 
 
 def _leaf_description(stream: cp.StreamProtocol, name: str) -> str:
@@ -525,6 +527,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             SideEffectInvocation(pod=pod, input_streams=(input_stream,), label=label)
         )
 
+    @identity_transaction()
     def _record_invocation(
         self, invocation: PodInvocation, imported: dict[int, str] | None = None
     ) -> str:
@@ -564,30 +567,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 "is not supported yet (ITL-1559). Create a new descriptor for the "
                 "rewired inputs."
             )
-        unbound_leaves = {
-            leaf_key
-            for leaf_key, stream, _ in leaves.values()
-            if not _has_execution_binding(stream)
-        }
-        unbound = (
-            bool(unbound_leaves)
-            or any(input_key in self._unbound_keys for input_key in input_keys)
-            or self.source_node_class is SourceNode
-            and self._node_graph is not None
-            and any(
-                self._node_graph._contains_node(stream)  # pyright: ignore[reportPrivateUsage]  # capture checks the receiving graph's objects
-                for stream in invocation.input_streams
-            )
-        )
         retained = self._prefer_invocation(invocation, self._invocation_lut.get(key))
-        publish_roles = self._execution_roles.prepare(
-            (
-                (name, _legacy_key(stream))
-                for name, (leaf_key, stream, _) in leaves.items()
-                if leaf_key not in unbound_leaves
-            ),
-            key if retained else None,
-            _legacy_key(invocation) if retained and not unbound else None,
+        publish_roles = self._prepare_capture_roles(
+            invocation, key, input_keys, leaves, retained
         )
         captured: dict[str, PodInvocation | StreamProtocol] = {key: invocation}
         captured.update((leaf_key, stream) for leaf_key, stream, _ in leaves.values())
@@ -596,12 +578,6 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         def publish() -> None:
             publish_wire_keys()
             publish_roles()
-            self._unbound_keys.update(unbound_leaves)
-            if retained:
-                if unbound:
-                    self._unbound_keys.add(key)
-                else:
-                    self._unbound_keys.discard(key)
             for stream in invocation.input_streams:
                 if isinstance(stream, SourceNode) and (
                     stream._compiled_graph_key is None
@@ -629,6 +605,51 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             self._record_edges(key)
 
         return key, publish
+
+    def _prepare_capture_roles(
+        self,
+        invocation: PodInvocation,
+        key: str,
+        input_keys: tuple[str, ...],
+        leaves: dict[str, tuple[str, StreamProtocol, SourceNodeBase]],
+        retained: bool,
+    ) -> Callable[[], None]:
+        """Check the execution roles introduced by one recording."""
+        unbound_leaves = {
+            leaf_key
+            for leaf_key, stream, _ in leaves.values()
+            if not _has_execution_binding(stream)
+        }
+        unbound = (
+            bool(unbound_leaves)
+            or any(input_key in self._unbound_keys for input_key in input_keys)
+            or self.source_node_class is SourceNode
+            and self._node_graph is not None
+            and any(
+                self._node_graph._contains_node(stream)  # pyright: ignore[reportPrivateUsage]  # capture checks the receiving graph's objects
+                for stream in invocation.input_streams
+            )
+        )
+        publish_roles = self._execution_roles.prepare(
+            (
+                (name, _legacy_key(stream))
+                for name, (leaf_key, stream, _) in leaves.items()
+                if leaf_key not in unbound_leaves
+            ),
+            key if retained else None,
+            _legacy_key(invocation) if retained and not unbound else None,
+        )
+
+        def publish() -> None:
+            publish_roles()
+            self._unbound_keys.update(unbound_leaves)
+            if retained:
+                if unbound:
+                    self._unbound_keys.add(key)
+                else:
+                    self._unbound_keys.discard(key)
+
+        return publish
 
     def _captured_call_key(
         self, call: tuple[object, ...], call_id: tuple[int, ...]
@@ -800,6 +821,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             pending.extend(reversed(upstreams))
         return stream.label
 
+    @identity_transaction()
     def prepare_invocation(self, invocation: PodInvocation) -> Callable[[], None]:
         """Validate *invocation* and prepare to update the topology graph.
 
@@ -1218,6 +1240,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     # compile() — single-pass, class-property driven
     # ------------------------------------------------------------------
 
+    def _prepare_compiled_roles(
+        self, nodes: dict[str, cp.StreamProtocol]
+    ) -> Callable[[], None]:
+        """Prepare role validation for a replacement compiled graph."""
+        return lambda: None
+
+    @identity_transaction()
     def compile(self) -> None:
         """Compile recorded invocations into a frozen DAG.
 
@@ -1277,6 +1306,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             upstream_nodes = [node_map[up] for up in self._invocation_input_keys[key]]
             node_map[key] = self._node_from_invocation(inv, tuple(upstream_nodes))
 
+        publish_roles = self._prepare_compiled_roles(node_map)
         for key, node in node_map.items():
             assign_graph_key(node, key)
         self._hash_graph = self._capture_graph
@@ -1348,6 +1378,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._graph_edges = graph_edges
 
         self._compiled = True
+        publish_roles()
 
     def _node_from_invocation(
         self, invocation: PodInvocation, upstreams: tuple[cp.StreamProtocol, ...]

@@ -195,6 +195,9 @@ the slot supplies schemas and supports leaf-object comparison. A collision that 
 on bindings is decided using the proposed bindings and their downstream identities (row 75).
 Capture stages only new slot records and the retained step against an index of published
 execution roles. It publishes the index changes together with the graph (row 77).
+A job validates the proposed execution roles when a live descriptor is rewired, when
+bindings change, and when the graph is recompiled. A later capture uses those roles,
+including a prebuilt slot's current digest under its original slot name (rows 67 and 74).
 
 **R3. Keys are fixed at capture, and only this graph's keys are used.** A graph key published
 by another graph (a compiled key, another job's node hash) is never used as this graph's

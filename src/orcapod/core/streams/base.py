@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Self, cast
-from weakref import ReferenceType, ref
+from weakref import ReferenceType, WeakMethod, ref
 
 import pandas as pd
 import polars as pl
@@ -27,6 +27,7 @@ import pyarrow as pa
 from orcapod.core.output_bindings import (
     OutputBindings,
     capture_output_bindings,
+    invalidate_output_lineage,
     require_current_bindings,
     require_current_outputs,
 )
@@ -793,6 +794,42 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             f"Cannot rewire {self.label!r} because a captured blueprint uses its "
             "input identities (ITL-1559). Create a new descriptor for the rewired inputs."
         )
+
+    _rewire_validators: tuple[WeakMethod[Callable[[], Callable[[], None]]], ...] = ()
+
+    def _watch_rewire(self, validate: Callable[[], Callable[[], None]]) -> None:
+        """Register a job that uses this descriptor's live inputs."""
+        validators = tuple(entry for entry in self._rewire_validators if entry())
+        if not any(entry() == validate for entry in validators):
+            self._rewire_validators = (*validators, WeakMethod(validate))
+
+    def _rewire(
+        self,
+        inputs: tuple[StreamProtocol, ...],
+        assign: Callable[[tuple[StreamProtocol, ...]], None],
+    ) -> None:
+        """Validate every affected graph before publishing new upstreams."""
+        previous = self.upstreams
+
+        def install(upstreams: tuple[StreamProtocol, ...]) -> None:
+            assign(upstreams)
+            self._invalidate_pipeline_hash_cache()
+            self._invalidate_identity_chains(names=True)
+            self._forget_output_schema()
+
+        install(inputs)
+        try:
+            publications = [
+                validate()
+                for entry in self._rewire_validators
+                if (validate := entry()) is not None
+            ]
+        except BaseException:
+            install(previous)
+            raise
+        invalidate_output_lineage()
+        for publish in publications:
+            publish()
 
     @property
     def _identity_hasher(self) -> SemanticHasherProtocol:

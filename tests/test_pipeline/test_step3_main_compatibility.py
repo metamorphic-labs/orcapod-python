@@ -26,7 +26,7 @@ from typing_extensions import override
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
 from orcapod.channels import ReadableChannel, WritableChannel
-from orcapod.core.nodes.operator_node import OperatorNode
+from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
 from orcapod.core.nodes.source_node import slot_name_for
 from orcapod.core.operators import Join, SelectDataColumns, SelectTagColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
@@ -371,6 +371,108 @@ def custom_operator_matrix(path: Path, operator: str) -> dict[str, Any]:
         key = "-".join(case)
         result[key] = custom_operator_case(path / key, operator, *case)
     return result
+
+
+def capture_after_mutation(
+    path: Path, mutation: str, mode: str, incoming: str, relation: str, clean: bool
+) -> dict[str, Any]:
+    """Observe a job whose first branch changes before the second capture."""
+    initial = source("left", 3)
+    other = source("right", 8)
+    final = other if relation == "moves_away" else initial
+    offered = (
+        final
+        if relation == "equal"
+        else (initial if relation == "moves_away" else other)
+    )
+    rewires = mutation in ("rewire", "recompile") and not clean
+    before = (initial if relation == "moves_away" else other) if rewires else final
+    project = SelectDataColumns(["x"])
+    holder = OperatorJobNode(project, (before,), label="holder")
+    job = PipelineJob("mutation", database=InMemoryArrowDatabase())
+    with job:
+        double.pod(holder, label="held_result")
+    slot_name = slot_name_for(holder)
+    if rewires:
+        holder.upstreams = (final,)
+    if mutation == "bind":
+        job.bind(sources={slot_name: holder})
+    elif mutation == "rebind":
+        slot = job.source_pods[slot_name]
+        slot.bound_source = project(initial if final is other else other)
+        # Extending a job requires its captured binding to be restored.
+        slot.bound_source = holder
+    elif mutation == "recompile":
+        job.compile()
+    _ = holder.run()
+
+    before_labels = sorted(job.nodes)
+    external = project(offered, label="incoming") if incoming == "slot" else None
+    try:
+        with job:
+            step = project(offered, label="incoming") if external is None else external
+            double.pod(step, label="new_result")
+    except InconsistentSourceError as exc:
+        assert sorted(job.nodes) == before_labels
+        return {"refused": str(exc)}
+
+    with (
+        patch("orcapod.pipeline.job.uuid", SimpleNamespace(uuid4=lambda: UUID(int=1))),
+        patch("orcapod.__version__", "0.4.0"),
+    ):
+        try:
+            summary = asyncio.run(job.run_async()) if mode == "async" else job.run()
+            rows = {
+                label: sorted(job.nodes[label].as_table()["out"].to_pylist())
+                for label in ("held_result", "new_result")
+            }
+        except KeyError:
+            return {"legacy_missing_input": True}
+        job.save(path)
+    return {"ok": summary.ok, "rows": rows, "saved": path.read_text()}
+
+
+def capture_mutation_matrix(directory: Path, mode: str, clean: bool) -> dict[str, Any]:
+    directory.mkdir(parents=True, exist_ok=True)
+    results = {}
+    for mutation, incoming, relation in product(
+        ("rewire", "bind", "rebind", "recompile"),
+        ("step", "slot"),
+        ("distinct", "equal", "moves_away"),
+    ):
+        key = f"{mutation}-{incoming}-{relation}"
+        results[key] = capture_after_mutation(
+            directory / f"{key}.json", mutation, mode, incoming, relation, clean
+        )
+    return results
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_capture_after_mutation_against_main(
+    tmp_path: Path, baseline: Path | None, mode: str
+) -> None:
+    actual = probe(ROOT / "src", "capture-mutation", str(tmp_path / "head"), mode)
+    # Main's capture keys are tied to the original input digest. Start main
+    # from the final inputs so its expected rows can also cover rewired jobs.
+    expected = (
+        probe(baseline, "capture-mutation", str(tmp_path / "main"), mode, "clean")
+        if baseline is not None
+        else {}
+    )
+    for key, observed in actual.items():
+        if key.endswith("-equal"):
+            assert "share a legacy execution identity" in observed["refused"], key
+        else:
+            rows = (
+                {"held_result": [16, 18], "new_result": [6, 8]}
+                if key.endswith("-moves_away")
+                else {"held_result": [6, 8], "new_result": [16, 18]}
+            )
+            assert observed["ok"] and observed["rows"] == rows, key
+            if key in expected:
+                assert observed["rows"] == expected[key]["rows"], key
+                if key.startswith(("bind-", "rebind-")):
+                    assert observed["saved"] == expected[key]["saved"], key
 
 
 @pytest.mark.parametrize("operator", [cls.__name__ for cls in CUSTOM_OPERATORS])
@@ -975,6 +1077,10 @@ if __name__ == "__main__":
         print(json.dumps(public_lifecycle(Path(args[1]), args[2]), default=str))
     elif args[0] == "operators":
         print(json.dumps(custom_operator_matrix(Path(args[1]), args[2])))
+    elif args[0] == "capture-mutation":
+        print(
+            json.dumps(capture_mutation_matrix(Path(args[1]), args[2], "clean" in args))
+        )
     elif args[0] == "ordered":
         print(json.dumps(ordered_case(args[1], args[2])))
     elif args[0] == "blueprint":

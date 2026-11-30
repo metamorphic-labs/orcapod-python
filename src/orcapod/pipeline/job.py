@@ -18,10 +18,11 @@ from orcapod.core.base import live_content_hashes
 from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
 from orcapod.core.identity_chains import assign_graph_key, graph_key
 from orcapod.core.nodes import JobNode
-from orcapod.core.nodes.function_node import FunctionJobNode
-from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.core.nodes.function_node import FunctionJobNode, FunctionNodeBase
+from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNodeBase
 from orcapod.core.nodes.source_node import SourceJobNode, SourceNodeBase
 from orcapod.core.nodes.staleness import RunHoldingNode
+from orcapod.core.output_bindings import identity_transaction
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
@@ -37,8 +38,10 @@ from orcapod.errors import (
 )
 from orcapod.pipeline.base import (
     AbstractPipelineBase,
+    ExecutionRoles,
     _has_execution_binding,
-    require_distinct_execution_roles,
+    _legacy_key,
+    execution_roles_for,
 )
 from orcapod.pipeline.dag import (
     OrcaDAG,
@@ -66,6 +69,7 @@ from orcapod.pipeline.restrictions import (
     refuse_restricted_operator_caches,
     refuse_restriction_conflicts,
     restrictions_in_force,
+    streams_beneath,
     warn_restricted_aggregation,
 )
 from orcapod.pipeline.run_summary import (
@@ -246,6 +250,15 @@ def _warn_run_completion(summary: RunSummary) -> None:
         raise row_error
 
 
+@dataclass
+class _ExecutionGraph:
+    """Resolved nodes and availability of their execution identities."""
+
+    nodes: dict[str, cp.StreamProtocol]
+    unbound: set[str]
+    roles: ExecutionRoles
+
+
 class PipelineJob(AbstractPipelineBase[JobNode]):
     """Pipeline + source bindings + execution context.
 
@@ -321,6 +334,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._rebound_source_keys: set[str] = set()
         self._sources_as_captured: dict[str, cp.StreamProtocol | None] = {}
         self._pending_source_slots: dict[str, SourceJobNode] = {}
+        self._execution_graph: _ExecutionGraph | None = None
         self._has_run: bool = False
         # True only while the last run started has finished and committed its writes:
         # what the database then holds for each node is what that run left (ITL-1043).
@@ -435,6 +449,110 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         assert isinstance(captured, SourceNodeBase)
         return self.source_node_class.from_stream(stream, name=captured.name)
 
+    def _watch_execution_inputs(self, streams: Iterable[cp.StreamProtocol]) -> None:
+        """Find descriptors that can change the execution roles of this job."""
+        pending = list(streams)
+        seen: set[int] = set()
+        while pending:
+            stream = pending.pop()
+            if id(stream) in seen:
+                continue
+            seen.add(id(stream))
+            if isinstance(stream, (FunctionNodeBase, OperatorNodeBase)):
+                stream._watch_rewire(self._prepare_rewired_roles)  # pyright: ignore[reportPrivateUsage]  # the descriptor validates its dependent jobs
+            pending.extend(streams_beneath(stream))
+
+    def _prepare_rewired_roles(self) -> Callable[[], None]:
+        """Validate the job against a descriptor's proposed upstreams."""
+        with live_content_hashes():
+            graph = self._prospective_binding_nodes((), self._binding_slots().values())
+        return lambda: self._publish_execution_graph(graph)
+
+    def _publish_execution_graph(self, graph: _ExecutionGraph) -> None:
+        self._execution_graph = graph
+        self._execution_roles = graph.roles
+        self._watch_execution_inputs(graph.nodes.values())
+
+    def _prepare_compiled_roles(
+        self, nodes: dict[str, cp.StreamProtocol]
+    ) -> Callable[[], None]:
+        slots = [
+            (node.name, node)
+            for node in nodes.values()
+            if isinstance(node, SourceJobNode)
+        ]
+        unbound: dict[int, str] = {}
+        steps: list[tuple[str, cp.StreamProtocol]] = []
+        for key, node in nodes.items():
+            if isinstance(node, SourceJobNode):
+                if not _has_execution_binding(node):
+                    unbound[id(node)] = key
+            elif any(id(upstream) in unbound for upstream in node.upstreams):
+                unbound[id(node)] = key
+            else:
+                steps.append((key, node))
+        graph = _ExecutionGraph(
+            dict(nodes), set(unbound.values()), execution_roles_for(slots, steps)
+        )
+        return lambda: self._publish_execution_graph(graph)
+
+    def _prepare_capture_roles(
+        self,
+        invocation: PodInvocation,
+        key: str,
+        input_keys: tuple[str, ...],
+        leaves: dict[str, tuple[str, cp.StreamProtocol, SourceNodeBase]],
+        retained: bool,
+    ) -> Callable[[], None]:
+        graph = self._execution_graph
+        added: dict[str, cp.StreamProtocol] = {}
+        unbound: set[str] = set()
+        if graph is None:
+            publish_roles = super()._prepare_capture_roles(
+                invocation, key, input_keys, leaves, retained
+            )
+        else:
+            concrete_slots: list[tuple[str, str | None]] = []
+            for name, (leaf_key, stream, _) in leaves.items():
+                slot = self.source_node_class.from_stream(stream, name=name)
+                added[leaf_key] = slot
+                if not _has_execution_binding(slot):
+                    unbound.add(leaf_key)
+                else:
+                    source = slot.bound_source
+                    assert source is not None
+                    concrete_slots.append((name, _legacy_key(source)))
+            role = None
+            if retained:
+                step: cp.StreamProtocol = self._node_from_invocation(
+                    invocation,
+                    tuple(
+                        added[up] if up in added else graph.nodes[up]
+                        for up in input_keys
+                    ),
+                )
+                added[key] = step
+                if any(up in unbound or up in graph.unbound for up in input_keys):
+                    unbound.add(key)
+                else:
+                    role = _legacy_key(step)
+            publish_roles = graph.roles.prepare(
+                concrete_slots,
+                key if retained else None,
+                role,
+            )
+
+        def publish() -> None:
+            publish_roles()
+            if graph is not None:
+                graph.nodes.update(added)
+                graph.unbound.difference_update(added)
+                graph.unbound.update(unbound)
+            self._watch_execution_inputs(stream for _, stream, _ in leaves.values())
+
+        return publish
+
+    @identity_transaction()
     def compile(self) -> None:
         """Compile recorded invocations into a frozen DAG of job nodes.
 
@@ -823,7 +941,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             tuple[SourceJobNode, cp.StreamProtocol | None, _DeclaredForm | None]
         ],
         binding_slots: Iterable[SourceJobNode],
-    ) -> Iterable[cp.StreamProtocol]:
+    ) -> _ExecutionGraph:
         """Resolve proposed upstreams and check live execution identities."""
         # Use fresh copies for changed slots and affected steps. Inspecting the
         # proposal must not invalidate live caches or advance modification times.
@@ -834,7 +952,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             candidate._apply_binding(source, form)  # pyright: ignore[reportPrivateUsage]  # only the temporary slot is changed
             shadow[id(slot)] = candidate
 
-        steps: list[ContentIdentifiableProtocol] = []
+        steps: list[tuple[str, ContentIdentifiableProtocol]] = []
         slots: list[tuple[str, cp.StreamProtocol]] = []
         # A loaded step uses its saved identity even when a formerly bound
         # upstream source could not be rebuilt in this process.
@@ -885,22 +1003,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if any(id(up) in unbound for up in upstreams):
                 unbound.add(id(node))
             else:
-                steps.append(candidate)
+                steps.append((graph_key(node), candidate))
 
         resolved: dict[str, cp.StreamProtocol] = {
             graph_key(node): shadow.get(id(node), cast("cp.StreamProtocol", node))
             for node in chain(nodes, binding_slots)
+        }
+        unbound_keys = {
+            graph_key(node)
+            for node in chain(nodes, binding_slots)
+            if id(node) in unbound
         }
         if self._invocation_lut.keys() - self._persistent_node_map.keys():
             import networkx as nx
 
             # Resolve new branches even when inputs are unbound. Their declared
             # schemas still determine what the candidate databases must store.
-            unbound_keys = {
-                graph_key(node)
-                for node in chain(nodes, binding_slots)
-                if id(node) in unbound
-            }
             for key in nx.topological_sort(self._capture_graph):
                 if key in resolved:
                     continue
@@ -913,12 +1031,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 if any(up in unbound_keys for up in input_keys):
                     unbound_keys.add(key)
                 else:
-                    steps.append(step)
+                    steps.append((key, step))
             refuse_restriction_conflicts(resolved.values())
-        if prepared:
-            require_distinct_execution_roles(slots, steps)
-        return resolved.values()
+        return _ExecutionGraph(
+            resolved, unbound_keys, execution_roles_for(slots, steps)
+        )
 
+    @identity_transaction()
     def _bind_sources(
         self,
         rebinding: Rebinding,
@@ -938,9 +1057,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             self._invocation_lut.keys() - self._persistent_node_map.keys()
         )
         attach_databases = None
+        execution_graph = None
         if prepared or database_change is not None:
             with live_content_hashes():
-                prospective = self._prospective_binding_nodes(prepared, slots)
+                execution_graph = self._prospective_binding_nodes(prepared, slots)
+                prospective = execution_graph.nodes
                 if database_change is not None or has_pending_steps:
                     database, result_database = database_change or (
                         self._database,
@@ -948,14 +1069,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     )
                     if database is not None:
                         views = self._database_views(database, result_database)
-                        self._require_storable_tables(prospective, *views)
+                        self._require_storable_tables(prospective.values(), *views)
                         if database_change is not None:
                             attach_databases = self._prepare_database_attachments(
                                 *views,
                                 result_database_unresolved=result_database_unresolved,
                             )
                     elif result_database is not None:
-                        for node in prospective:
+                        for node in prospective.values():
                             if isinstance(node, FunctionJobNode):
                                 node.require_storable_results(result_database)
         if not prepared:
@@ -980,6 +1101,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for node in self._persistent_node_map.values():
             if isinstance(node, StreamBase):
                 node._forget_output_schema()  # pyright: ignore[reportPrivateUsage]  # the job owns its nodes' bindings
+        assert execution_graph is not None
+        self._publish_execution_graph(execution_graph)
 
         return attach_databases
 

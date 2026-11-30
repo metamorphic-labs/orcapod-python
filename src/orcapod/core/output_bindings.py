@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import RLock
 from typing import Protocol, TypeAlias, TypeVar, cast
@@ -12,6 +13,13 @@ from orcapod.errors import StaleOutputError
 # Bindings and identity memos share this lock so a capture sees the same graph
 # as an identity read.
 identity_lock = RLock()
+
+
+@contextmanager
+def identity_transaction() -> Iterator[None]:
+    """Keep a graph mutation's validation and publication in one identity read."""
+    with identity_lock:
+        yield
 
 
 class _UpstreamElement(Protocol):

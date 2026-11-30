@@ -19,6 +19,7 @@ import pytest
 import orcapod
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.operators import MergeJoin, SelectDataColumns
 from orcapod.core.nodes.source_node import SourceJobNode, slot_name_for
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
@@ -1257,6 +1258,66 @@ def test_r74_equal_prebuilt_streams_with_different_inferred_names(
     )
     run(job, mode)
     assert job.p.as_table(columns={"sort_by_tags": True})["plus"].to_pylist() == [7, 9]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("incoming_role", ["step", "slot"])
+def test_rewired_job_input_cannot_alias_later_capture(
+    mode: str, incoming_role: str
+) -> None:
+    left, right = src("left"), src("right", 9)
+    project = SelectDataColumns(["x"])
+    name = "outside"
+    outside = OperatorJobNode(project, (right,), label=name)
+    slot_name = slot_name_for(outside)
+    with new_job() as job:
+        double.pod(outside, label="outside_result")
+    outside.upstreams = (left,)
+
+    incoming = project(left, label="incoming") if incoming_role == "slot" else None
+    message = (
+        f"Slots {slot_name!r} and {slot_name_for(incoming)!r} share a legacy execution "
+        "identity. Bind distinct sources to the slots, or read through one slot "
+        "and branch from it (ITL-1559)."
+        if incoming is not None
+        else f"Slot {slot_name!r} and an in-graph step share a legacy execution identity. "
+        "Capture the step inside the graph and reuse its output (ITL-1559)."
+    )
+
+    def capture() -> None:
+        with job:
+            step = project(left, label="incoming") if incoming is None else incoming
+            double.pod(step, label="inside_result")
+
+    refused(job, capture, message)
+    with job:
+        double.pod(project(right, label="distinct"), label="distinct_result")
+    run(job, mode)
+    assert job.distinct_result.as_table(columns={"sort_by_tags": True})[
+        "doubled"
+    ].to_pylist() == [18, 20]
+
+
+@pytest.mark.parametrize("incoming_role", ["step", "slot"])
+def test_rewire_refuses_an_existing_execution_alias(incoming_role: str) -> None:
+    left, right = src("left"), src("right", 9)
+    project = SelectDataColumns(["x"])
+    outside = OperatorJobNode(project, (right,), label="outside")
+    incoming = project(left, label="incoming") if incoming_role == "slot" else None
+    with new_job() as job:
+        double.pod(outside, label="first")
+        second = project(left, label="incoming") if incoming is None else incoming
+        triple.pod(second, label="second")
+
+    before = snapshot(job)
+    identity = outside.content_hash()
+    with pytest.raises(
+        InconsistentSourceError, match="share a legacy execution identity"
+    ):
+        outside.upstreams = (left,)
+    assert snapshot(job) == before
+    assert outside.upstreams[0] is right
+    assert outside.content_hash() == identity
 
 
 def test_r74_invocation_import_validates_its_slots(
