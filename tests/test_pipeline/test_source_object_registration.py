@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -1579,6 +1579,11 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
             *,
             columns: ColumnConfig | dict[str, Any] | None = None,
         ) -> pa.Table | None:
+            return None
+
+        def projected_batch_streams(
+            self, data_columns: Collection[str]
+        ) -> Iterator[StreamProtocol] | None:
             return None
 
         def pinned_snapshot(self) -> SourceProtocol | None:

@@ -1227,15 +1227,10 @@ class SpiralDBTableSource(RootSource):
         if config.content_hash:
             # A row hash covers every data column, not only those read.
             return None
-        tag_columns, data_keys = self._stream.keys()
-        wanted = set(data_columns)
-        unread = {c for c in data_keys if c not in wanted and c not in tag_columns}
-        if not unread:
+        scan = self._projected_scan(data_columns)
+        if scan is None:
             return None
-        keys = set(self._key_columns)
-        table_columns = [
-            c for c in self._table_schema.names if c not in unread or c in keys
-        ]
+        table_columns, unread = scan
         table = self._whole_table(
             self._batch_streams(
                 with_source_info=_reads_source_info(config),
@@ -1247,6 +1242,61 @@ class SpiralDBTableSource(RootSource):
         )
         dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
         return table.drop_columns([c for c in table.column_names if c in dropped])
+
+    @override
+    def projected_batch_streams(
+        self, data_columns: Collection[str]
+    ) -> "Iterator[ArrowTableStream] | None":
+        """Scan only the columns needed for ``data_columns``, in batches (ITL-1798).
+
+        As ``iter_data`` reads the table, one SpiralDB batch held at a time, the
+        count first, in streams of at most ``batch_rows`` rows: each stream holds the
+        rows ``iter_data`` gives for its batch, without the data columns not in
+        ``data_columns`` and their source-info columns. The columns scanned are
+        those of ``projected_table``.
+
+        Returns:
+            The streams, read as they are asked for, or ``None`` when there are no
+            data columns to omit.
+        """
+        scan = self._projected_scan(data_columns)
+        if scan is None:
+            return None
+        table_columns, unread = scan
+        return self._narrowed_streams(table_columns, unread)
+
+    def _projected_scan(
+        self, data_columns: Collection[str]
+    ) -> tuple[list[str], set[str]] | None:
+        """The table columns a read of ``data_columns`` scans, and the data columns it
+        leaves out; ``None`` when it leaves none out (see ``projected_table``)."""
+        tag_columns, data_keys = self._stream.keys()
+        wanted = set(data_columns)
+        unread = {c for c in data_keys if c not in wanted and c not in tag_columns}
+        if not unread:
+            return None
+        keys = set(self._key_columns)
+        table_columns = [
+            c for c in self._table_schema.names if c not in unread or c in keys
+        ]
+        return table_columns, unread
+
+    def _narrowed_streams(
+        self, table_columns: list[str], unread: set[str]
+    ) -> Generator["ArrowTableStream", None, None]:
+        """``_batch_streams`` over ``table_columns``, each without ``unread``."""
+        dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
+        enriched = {"source": True, "system_tags": True}
+        for stream in self._batch_streams(table_columns=table_columns):
+            table = stream.as_table(columns=enriched)
+            yield ArrowTableStream._from_derived_table(
+                table=table.drop_columns(
+                    [c for c in table.column_names if c in dropped]
+                ),
+                tag_columns=self._tag_columns,
+                data_tags=self._data_tags,
+                data_context=stream.data_context,
+            )
 
     def _whole_table(
         self,

@@ -52,23 +52,28 @@ class WholeRead:
     def __init__(
         self,
         read: Callable[[], ArrowTableStream],
-        narrow: ArrowTableStream,
+        narrow: ArrowTableStream | None,
         keys: tuple[tuple[str, ...], tuple[str, ...]],
+        num_rows: int,
     ) -> None:
         """Hold the narrowed read and the way to the whole one.
 
         Args:
             read: Returns the node's whole output, built from its table, reading the
                 source whole at the version the narrowed rows were read at.
-            narrow: The node's output over the narrowed read.
+            narrow: The node's output over the narrowed read, or ``None`` when it was
+                not kept (the async route sends it batch by batch): a column
+                selection on the output then reads the whole output.
             keys: The tag and data keys of the whole output.
+            num_rows: The whole output's row count: the narrowed read's, which holds
+                the same rows.
         """
         self._read = read
         self._narrow = narrow
         self._keys = keys
         self._whole: ArrowTableStream | None = None
         self._lock = threading.Lock()
-        self.num_rows: int = narrow.as_table().num_rows
+        self.num_rows: int = num_rows
         """The whole output's row count: the narrowed read's, which holds the same rows."""
 
     @property
@@ -97,19 +102,21 @@ class WholeRead:
 
         Returns:
             The table, or ``None`` when it would not be the whole output's table
-            without those columns (a row hash, meta columns, a column not read): the
-            caller then reads the whole output.
+            without those columns (a row hash, meta columns, a column not read), or
+            the narrowed read was not kept: the caller then reads the whole output.
         """
         config = ColumnConfig.handle_config(columns)
         tag_keys, data_keys = self._keys
         wanted = set(data_columns)
+        narrow = self._narrow
         if (
-            config.content_hash
+            narrow is None
+            or config.content_hash
             or config.meta
-            or not wanted <= set(self._narrow.keys()[1])
+            or not wanted <= set(narrow.keys()[1])
         ):
             return None
-        table = self._narrow.as_table(columns=config)
+        table = narrow.as_table(columns=config)
         unread = {c for c in data_keys if c not in wanted and c not in tag_keys}
         dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
         return table.drop_columns([c for c in table.column_names if c in dropped])
@@ -354,6 +361,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         self._table = whole._table
         self._source_info_table = whole._source_info_table
         self._data_context_table = whole._data_context_table
+        # Cleared last: a reader that finds no loader finds the whole rows.
         self._row_loader = None
 
     @staticmethod
@@ -575,9 +583,10 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         """
         check_head_size(n)
         config = ColumnConfig.handle_config(columns, all_info=all_info)
-        if config.sort_by_tags and (
-            n or self._row_loader is None or config.content_hash
-        ):
+        # Read once: a concurrent full read of this stream clears it after taking the
+        # whole rows (``_load_rows``), and its count is then the table's.
+        loader = self._row_loader
+        if config.sort_by_tags and (n or loader is None or config.content_hash):
             # A stream that holds its rows always sorts them all, as main does. Only a
             # projected output with its whole read pending (ITL-1798) asked for no row
             # and no row hash reads no row: its zero-row table is sorted instead, which
@@ -591,11 +600,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
             self,
             table,
             tag_columns=self.keys(columns=config)[0],
-            total_rows=(
-                self._table.num_rows
-                if self._row_loader is None
-                else self._row_loader.num_rows
-            ),
+            total_rows=self._table.num_rows if loader is None else loader.num_rows,
         )
 
     def _typed_zero_row_table(self) -> "pa.Table":

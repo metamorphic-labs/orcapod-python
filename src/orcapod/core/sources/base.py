@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from orcapod import contexts
@@ -426,6 +426,23 @@ class RootSource(StreamBase):
         Returns:
             ``None``: the source is read whole. ``SpiralDBTableSource`` scans fewer
             columns.
+        """
+        return None
+
+    def projected_batch_streams(
+        self, data_columns: Collection[str]
+    ) -> "Iterator[StreamProtocol] | None":
+        """This source's rows in batches, read with only ``data_columns``, or ``None``.
+
+        A kind that can scan fewer columns hands on, as its ``async_iter_data`` reads
+        them, streams of the rows it gives without the data columns not in
+        ``data_columns`` (and their source-info columns). A job's async route sends a
+        source node's rows from them (ITL-1798), one batch held at a time, as it
+        sends a whole read's.
+
+        Returns:
+            ``None``: this kind reads every column. ``SpiralDBTableSource`` returns its
+            batches.
         """
         return None
 

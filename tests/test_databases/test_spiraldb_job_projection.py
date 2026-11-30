@@ -88,6 +88,22 @@ def _read_whole(monkeypatch: pytest.MonkeyPatch) -> None:
         "projected_table",
         lambda self, data_columns, *, columns=None: None,
     )
+    monkeypatch.setattr(
+        source_module.SpiralDBTableSource,
+        "projected_batch_streams",
+        lambda self, data_columns: None,
+    )
+
+
+def _pair(tag: Any, data: Any) -> tuple[Any, Any, Any]:
+    """A row as two runs' rows compare: its tags with its system tags (the source
+    id and record id), its data with each column's source-info token, and the data's
+    row hash."""
+    return (
+        tag.as_dict(columns={"system_tags": True}),
+        data.as_dict(columns={"source": True}),
+        data.content_hash(),
+    )
 
 
 def _row_scans() -> list[list[str]]:
@@ -480,10 +496,7 @@ def test_the_orchestrator_result_holds_the_whole_source_output(
             scans = _row_scans()
             outputs = result.node_outputs
             source_output = outputs[node]
-            rows = [
-                (tag.as_dict(), data.as_dict(), data.content_hash())
-                for tag, data in source_output.iter_data()
-            ]
+            rows = [_pair(tag, data) for tag, data in source_output.iter_data()]
             return (
                 scans,
                 (
@@ -632,10 +645,7 @@ def test_a_kept_run_output_reads_the_version_its_run_used(
             source_output = outputs[node]
             return (
                 source_output.as_table(all_info=True),
-                [
-                    (tag.as_dict(), data.as_dict(), data.content_hash())
-                    for tag, data in source_output.iter_data()
-                ],
+                [_pair(tag, data) for tag, data in source_output.iter_data()],
                 outputs[job.nodes["sx"]].as_table(all_info=True),
             )
 
@@ -868,7 +878,7 @@ def _norm(value: Any) -> Any:
         return [_norm(v) for v in value]
     if isinstance(value, tuple) and len(value) == 2 and hasattr(value[1], "as_dict"):
         tag, data = value
-        return (tag.as_dict(), data.as_dict(), data.content_hash())
+        return _pair(tag, data)
     if isinstance(value, tuple):
         return tuple(_norm(v) for v in value)
     return value
@@ -1066,8 +1076,8 @@ def test_the_async_output_keeps_release_built(
     expected.release_built()
     assert _row_scans() == ([_ALL] if read_first else [])
     _same(output.as_table(all_info=True), expected.as_table(all_info=True))
-    rows = [(t.as_dict(), d.as_dict(), d.content_hash()) for t, d in output]
-    assert rows == [(t.as_dict(), d.as_dict(), d.content_hash()) for t, d in expected]
+    rows = [_pair(t, d) for t, d in output]
+    assert rows == [_pair(t, d) for t, d in expected]
     output.release_built()
     _same(output.as_table(all_info=True), expected.as_table(all_info=True))
     assert _row_scans() == [_ALL]
@@ -1132,3 +1142,278 @@ def test_a_sorted_head_0_with_a_row_hash_takes_mains_path_on_a_projected_output(
     assert shown.table.equals(expected.table, check_metadata=True)
     assert shown.total_rows == expected.total_rows
     assert shown.header() == expected.header()
+
+
+# -- The async route streams the narrowed read batch by batch, as main streams the
+# -- whole one (review of PR 687, thread on ``SourceNodeBase.async_execute``). --
+
+
+class _RecordingWriter:
+    """An output channel that records each row sent, in the shared event log."""
+
+    def __init__(self, events: list[tuple[str, int]]) -> None:
+        self._events = events
+        self.rows: list[Any] = []
+
+    async def send(self, item: Any) -> None:
+        self.rows.append(item)
+        self._events.append(("send", 1))
+
+    async def close(self) -> None:
+        self._events.append(("close", 0))
+
+
+def _record_scanned_batches(
+    monkeypatch: pytest.MonkeyPatch, events: list[tuple[str, int]]
+) -> None:
+    """Record each batch the source hands on and the end of its scan."""
+    original = source_module.SpiralDBTableSource._read_batches  # pyright: ignore[reportPrivateUsage]  # the scan under test
+
+    def recorded(self: Any, *args: Any, **kwargs: Any) -> Any:
+        for stream in original(self, *args, **kwargs):
+            events.append(("batch", stream.as_table().num_rows))
+            yield stream
+        events.append(("scan_end", 0))
+
+    monkeypatch.setattr(source_module.SpiralDBTableSource, "_read_batches", recorded)
+
+
+def _async_source_run(
+    monkeypatch: pytest.MonkeyPatch, *, projected: bool, **source_args: Any
+) -> tuple[list[tuple[str, int]], list[Any]]:
+    """A source node's ``async_execute`` (``x`` read when ``projected``, else main's
+    whole route): the events of its scan and sends, and the rows sent."""
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        SpiralDBTableSource(
+            "p", "wide", tag_only_columns=True, **source_args
+        ).select_data_columns(["x"], label="sx")
+    node = next(n for n in job.nodes.values() if n.node_type == "source")
+    events: list[tuple[str, int]] = []
+    writer = _RecordingWriter(events)
+    with monkeypatch.context() as m:
+        _record_scanned_batches(m, events)
+        columns = ["x"] if projected else None
+        asyncio.run(node.async_execute(writer, read_columns=columns))
+    return events, writer.rows
+
+
+def _most_rows_held(events: list[tuple[str, int]]) -> int:
+    """The most rows read from the scan and not yet sent, at any point."""
+    held = most = 0
+    for kind, rows in events:
+        if kind == "batch":
+            held += rows
+        elif kind == "send":
+            held -= rows
+        most = max(most, held)
+    return most
+
+
+@pytest.mark.parametrize("batch_rows", [1, 4])
+def test_the_async_projected_route_streams_as_mains_whole_route(
+    project: Any, monkeypatch: pytest.MonkeyPatch, batch_rows: int
+) -> None:
+    """The first row reaches the output before the scan ends, and the scan and the
+    sends interleave exactly as on main's whole route: at most one batch is held."""
+    got, got_rows = _async_source_run(
+        monkeypatch, projected=True, batch_rows=batch_rows
+    )
+    main, main_rows = _async_source_run(
+        monkeypatch, projected=False, batch_rows=batch_rows
+    )
+    assert got.index(("send", 1)) < got.index(("scan_end", 0))
+    assert got == main
+    assert _most_rows_held(got) == _most_rows_held(main) <= batch_rows
+    assert len(got_rows) == len(main_rows) == 6
+    # The rows sent are main's, without the data columns no successor reads.
+    for (tag, data), (main_tag, main_data) in zip(got_rows, main_rows, strict=True):
+        assert tag.as_dict(all_info=True) == main_tag.as_dict(all_info=True)
+        assert data.keys() == ("x",)
+        assert data.as_dict(all_info=True) == {
+            k: v
+            for k, v in main_data.as_dict(all_info=True).items()
+            if k not in ("y", "blob", "_source_y", "_source_blob")
+        }
+
+
+def test_the_async_projected_route_holds_no_more_than_main(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Peak memory while sending a larger table's rows: the projected route's is
+    main's whole route's, one batch held (Python allocations, ``tracemalloc``)."""
+    import tracemalloc
+
+    monkeypatch.setattr(fake, "scan_batch_rows", 64)
+    many = pa.Table.from_pylist(
+        [
+            {"unit": f"u{i % 7}", "t": i, "x": i * 0.5, "y": i, "blob": bytes(256)}
+            for i in range(3000)
+        ],
+        schema=_WRITTEN,
+    )
+    project.table("default.wide").write(many)
+
+    def peak(*, projected: bool) -> int:
+        job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+        with job:
+            SpiralDBTableSource(
+                "p", "wide", tag_only_columns=True, batch_rows=64
+            ).select_data_columns(["x"], label="sx")
+        node = next(n for n in job.nodes.values() if n.node_type == "source")
+
+        class _Dropping:
+            async def send(self, item: Any) -> None:
+                del item
+
+            async def close(self) -> None:
+                pass
+
+        tracemalloc.start()
+        try:
+            asyncio.run(
+                node.async_execute(
+                    _Dropping(), read_columns=["x"] if projected else None
+                )
+            )
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    main = peak(projected=False)
+    got = peak(projected=True)
+    # Both hold one batch: the peaks differ only by the narrowed batch's own stream
+    # (about 2% here). A route that kept the narrowed read whole held 14 times
+    # main's peak on this table, growing with its rows.
+    assert got <= main * 1.1, (got, main)
+
+
+# -- Several columns kept, in both orders, as plain tags and as data-tags (review of
+# -- PR 687, thread on the selection cases). --
+
+_SEVERAL: dict[str, Callable[[SpiralDBTableSource, list[str]], object]] = {
+    "select_data_columns": lambda s, names: s.select_data_columns(names, label="sel"),
+    "select_columns": lambda s, names: s.select_columns(*names, label="sel"),
+}
+
+
+@pytest.mark.filterwarnings(
+    "ignore::orcapod.core.data_tags.DataTagMaterializationWarning"
+)
+@pytest.mark.parametrize("route", ["sync", "async"])
+@pytest.mark.parametrize("operator", sorted(_SEVERAL))
+@pytest.mark.parametrize("data_tags", [False, True], ids=["plain_tags", "data_tags"])
+def test_several_kept_columns_in_either_order_give_the_whole_reads_rows(
+    project: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    operator: str,
+    data_tags: bool,
+) -> None:
+    """Two data columns kept and one left out, named in either order: the scan holds
+    exactly the kept columns, the rows, stored rows and hashes are the whole read's,
+    and the result keeps the source's column order whatever the order named. With
+    data-tags, ``select_data_columns`` names one data-tag (``unit``) and leaves the
+    other (``t``) a plain tag; ``select_columns`` names both."""
+    names = ["x", "y"]
+    if operator == "select_columns":
+        names = ["t", "unit", *names]
+    if data_tags:
+        names = [*names, "unit"] if operator == "select_data_columns" else names
+    results = []
+    for order in (names, list(reversed(names))):
+        build = _job(
+            lambda s, order=order: _SEVERAL[operator](s, order),
+            log_labels=("sel",),
+            tag_only_columns=not data_tags,
+        )
+        got, _ = _compare(monkeypatch, build, route, ["sel"])
+        assert got["scans"] == [["t", "unit", "x", "y"]]
+        results.append(got)
+    forward, backward = results
+    _same(backward["nodes"]["sel"], forward["nodes"]["sel"])
+    assert backward["hashes"]["sel"][2] == forward["hashes"]["sel"][2]
+    tag_keys, data_keys = forward["hashes"]["sel"][2]
+    assert tag_keys == ("unit", "t")
+    expected_data = ("unit", "x", "y") if data_tags else ("x", "y")
+    if data_tags and operator == "select_columns":
+        expected_data = ("unit", "t", "x", "y")
+    assert data_keys == expected_data
+
+
+# -- Two concurrent readers of one projected output (review of PR 687, threads on
+# -- ``RowsOnRead.iter_data`` and ``head(0)``). --
+
+
+def _interleave(output: Any, other_reader: Callable[[], Any]) -> list[Any]:
+    """Make ``output``'s first read of its pending whole read wait while another
+    thread runs ``other_reader`` to its end (which takes the rows and clears the
+    pending read): the interleaving two concurrent readers can meet. Returns the
+    other thread's outcome, once it ran."""
+    import threading
+
+    pending = output.__dict__.pop("_row_loader")
+    outcome: list[Any] = []
+    state = {"waited": False}
+
+    class Interleaved:
+        def __get__(self, instance: Any, owner: Any) -> Any:
+            if instance is None:
+                return self
+            value = instance.__dict__["_interleaved_loader"]
+            if not state["waited"]:
+                # The first reader has read the attribute; the other one runs now.
+                state["waited"] = True
+                other = threading.Thread(
+                    target=lambda: outcome.append(_outcome(other_reader))
+                )
+                other.start()
+                other.join()
+            return value
+
+        def __set__(self, instance: Any, value: Any) -> None:
+            instance.__dict__["_interleaved_loader"] = value
+
+    output.__dict__["_interleaved_loader"] = pending
+    output.__class__ = type(
+        type(output).__name__, (type(output),), {"_row_loader": Interleaved()}
+    )
+    return outcome
+
+
+def test_two_threads_reading_the_async_output_both_get_mains_rows(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``iter_data`` reads the pending whole read once: a second thread that takes the
+    rows between the check and the call leaves the first one main's rows."""
+    expected_output = _collected_output("async", whole=True, monkeypatch=monkeypatch)
+    expected = [_pair(t, d) for t, d in expected_output.iter_data()]
+    output = _collected_output("async", whole=False, monkeypatch=monkeypatch)
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    other = _interleave(output, lambda: [_pair(t, d) for t, d in output.iter_data()])
+    got = _outcome(lambda: [_pair(t, d) for t, d in output.iter_data()])
+    assert other == [("value", expected)]
+    assert got == ("value", expected)
+    assert _row_scans() == [_ALL]
+
+
+@pytest.mark.parametrize("sort", [False, True], ids=["unsorted", "sorted"])
+def test_two_threads_head_0_and_a_full_read_both_answer_as_main(
+    project: Any, sort: bool
+) -> None:
+    """``head(0)`` reads the pending whole read once: a full read in another thread
+    that takes the rows between the check and the count leaves it main's head."""
+    output, whole, _ = _projected(project)
+    columns = {"sort_by_tags": sort}
+    expected = whole.head(0, columns=columns)
+    fake.scan_log.clear()
+    fake.count_log.clear()
+    other = _interleave(output, lambda: output.as_table(all_info=True))
+    shown = _outcome(lambda: output.head(0, columns=columns))
+    assert _row_scans() == [_ALL]
+    assert len(other) == 1 and other[0][0] == "value"
+    _same(other[0][1], whole.as_table(all_info=True))
+    assert shown[0] == "value", shown
+    assert shown[1].table.equals(expected.table, check_metadata=True)
+    assert shown[1].total_rows == expected.total_rows == 6

@@ -657,7 +657,9 @@ of the whole read followed by the selection. In a pipeline job, a source node re
 the columns its steps keep when every step that reads it directly is a `select_data_columns`
 or `select_columns` (several such steps read the union of their columns); any other step on
 the source (a drop, a join, a function pod given the source's every column) means the whole
-table is read. The job's rows, stored rows, hashes and stored paths are the same either way.
+table is read. With `run_async()`, the narrowed rows are read and sent batch by batch, as a
+whole read's are: the first row reaches the next step before the scan ends, and one batch
+is held at a time. The job's rows, stored rows, hashes and stored paths are the same either way.
 The source node's own output, as an orchestrator collects it (`node_outputs`), still stands
 for every column: reading it whole (its `as_table()`, its rows, or any read that needs the
 columns the selections left out) reads the source again, whole, the first time, and so

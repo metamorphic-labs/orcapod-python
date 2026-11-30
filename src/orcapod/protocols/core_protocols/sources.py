@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 from orcapod.protocols.core_protocols.streams import StreamProtocol
@@ -60,6 +60,17 @@ class SourceProtocol(StreamProtocol, Protocol):
         not in ``data_columns`` and their source-info columns, or ``None`` when the
         source is read whole. An execution detail asked by a column selection on
         the source (ITL-1776): it changes no identity, schema or record id.
+        """
+        ...
+
+    def projected_batch_streams(
+        self, data_columns: Collection[str]
+    ) -> Iterator[StreamProtocol] | None:
+        """This source's rows in batches without the data columns not in
+        ``data_columns``, or ``None`` when this kind reads every column.
+
+        A job's async route sends a source node's rows from them, one batch held at a
+        time, as it sends a whole read's (ITL-1798).
         """
         ...
 

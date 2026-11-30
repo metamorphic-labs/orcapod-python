@@ -1480,10 +1480,12 @@ class RowsOnRead(MaterializedOutput):
         self._require_current_output()
         if self._stream is None:
             refuse_identity_io("this stream requires materializing rows")
-            if self._row_loader is not None:
+            # Read once: a concurrent ``iter_data`` clears it after taking the rows.
+            loader = self._row_loader
+            if loader is not None:
                 # Rows not read yet: the stream reads them on its first row access.
                 stream = whole_on_read(
-                    self._node, self._row_loader, bindings=self._output_bindings
+                    self._node, loader, bindings=self._output_bindings
                 )
             else:
                 stream = StaticOutputOperatorPod._materialize_upstream(
@@ -1506,8 +1508,11 @@ class RowsOnRead(MaterializedOutput):
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """The rows it holds, unchanged (their meta columns included), as ``main``."""
         self._require_current_output()
-        if self._row_loader is not None:
-            self._rows = list(self._row_loader().iter_data())
+        # Read once: a concurrent reader clears it after taking the rows (the rows
+        # are set first, so a reader that finds no loader finds them).
+        loader = self._row_loader
+        if loader is not None:
+            self._rows = list(loader().iter_data())
             self._row_loader = None
         if not self._output_bindings:
             return iter(self._rows)
