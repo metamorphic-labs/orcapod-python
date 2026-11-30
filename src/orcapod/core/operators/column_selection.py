@@ -3,6 +3,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Sequence
 from typing import Any, ClassVar
 
+import pyarrow as pa
+
 from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.core.data_tags import stream_data_tags, warn_materialized
 from orcapod.core.operators.base import UnaryOperator
@@ -28,6 +30,21 @@ def _canonical_columns(columns: str | Collection[str]) -> tuple[str, ...]:
     (ITL-942 F). A tuple is stored, never the caller's own collection.
     """
     return tuple(sorted(set(column_names(columns))))
+
+
+
+def _input_table(
+    stream: StreamProtocol, kept_data: Collection[str], columns: dict[str, Any]
+) -> "pa.Table":
+    """PROTOTYPE (ITL-1776): the input's table, read with only ``kept_data`` among its
+    data columns when the input can read narrower (a SpiralDB source), else whole.
+
+    The rows of the kept columns are those of the whole read: the caller drops only
+    the columns present.
+    """
+    narrower = getattr(stream, "read_data_columns", None)
+    reader = narrower(frozenset(kept_data)) if callable(narrower) else None
+    return (stream if reader is None else reader).as_table(columns=columns)
 
 
 def require_a_data_column(remaining: Collection[str]) -> None:
@@ -229,8 +246,10 @@ class SelectDataColumns(UnaryOperator):
             logger.info("All data columns are selected. Returning stream unaltered.")
             return stream
 
-        table = stream.as_table(
-            columns={
+        table = _input_table(
+            stream,
+            new_data_columns,
+            {
                 "source": True,
                 "system_tags": True,
                 "context": True,
@@ -245,8 +264,12 @@ class SelectDataColumns(UnaryOperator):
         # tag with the same values (specification section 7.2).
         data_tags = stream_data_tags(stream)
         modified_table = table.drop_columns(
-            [c for c in data_columns_to_drop if c not in data_tags]
-            + associated_source_fields
+            [
+                c
+                for c in [c for c in data_columns_to_drop if c not in data_tags]
+                + associated_source_fields
+                if c in table.column_names
+            ]
         )
 
         return ArrowTableStream._from_derived_table(
@@ -774,13 +797,15 @@ class _TagAndDataColumnsOperator(UnaryOperator, ABC):
     def unary_static_process(self, stream: StreamProtocol) -> StreamProtocol:
         tag_columns, data_columns = self._user_columns(stream)
         tags_removed, data_removed = self._removals(tag_columns, data_columns)
-        table = stream.as_table(
-            columns={
+        table = _input_table(
+            stream,
+            [c for c in data_columns if c not in data_removed],
+            {
                 "source": True,
                 "system_tags": True,
                 "context": True,
                 "sort_by_tags": False,
-            }
+            },
         )
         removed = {
             *tags_removed,

@@ -374,6 +374,8 @@ class SpiralDBTableSource(RootSource):
         self._pid = os.getpid()
         self._closed = False
         self._condition = Condition()
+        # PROTOTYPE (ITL-1776): the table columns a projected reader scans.
+        self._read_columns: frozenset[str] | None = None
         self._limit = limit
         self._max_rows = max_rows
         self._batch_rows = batch_rows
@@ -665,6 +667,37 @@ class SpiralDBTableSource(RootSource):
         duplicate._content_hash_cache = {}
         duplicate._pipeline_hash_cache = {}
         return duplicate
+
+    def read_data_columns(self, columns: Collection[str]) -> "SpiralDBTableSource | None":
+        """PROTOTYPE (ITL-1776): a reader of this source's rows with only ``columns``
+        among the data columns, or ``None`` when that is every data column.
+
+        Every tag column and every key column is read (record ids, system tags and
+        source-info tokens are those of the whole read); the system-tag column names
+        keep the whole source's schema hash. The returned object is a reader only:
+        its keys and zero-row table are the narrowed ones, its identity the source's.
+        """
+        tag_columns, data_columns = self._stream.keys()
+        kept = [c for c in data_columns if c in columns or c in tag_columns]
+        if len(kept) == len(data_columns):
+            return None
+        reader = self._copy()
+        copies = set(self._tags_as_data.values())
+        reader._read_columns = frozenset(
+            {*tag_columns, *self._key_columns, *(c for c in kept)}
+            | {k for k, v in self._tags_as_data.items() if v in kept}
+        ) - (copies - set(kept))
+        # The narrowed zero-row template: the user columns the reader returns.
+        reader._stream = self._builder.build(
+            self._stream.as_table().select(
+                [*tag_columns, *(c for c in kept if c not in tag_columns)]
+            ),
+            tag_columns=self._tag_columns,
+            source_name=self._source_name,
+            kind_part=self.kind_part(),
+            data_tags=self._data_tags,
+        ).stream
+        return reader
 
     def _apply_restriction(self, condition: Condition) -> None:
         """Add ``condition`` to the condition this source reads under, in place.
@@ -1050,10 +1083,18 @@ class SpiralDBTableSource(RootSource):
         seen = 0
         # Keys must be unique across the whole read, not only within a slice.
         identifiers: set[str] = set()
+        read_columns = self._read_columns
+        expected_schema = self._table_schema
+        if read_columns is not None:
+            expected_schema = pa.schema(
+                [f for f in self._table_schema if f.name in read_columns],
+                metadata=self._table_schema.metadata,
+            )
         for batch in table.scan_batches(
             where=None if self._condition.is_empty else self._condition,
             limit=limit,
             asof=asof,
+            columns=None if read_columns is None else expected_schema.names,
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
@@ -1063,10 +1104,10 @@ class SpiralDBTableSource(RootSource):
                 rows = arrow_utils.drop_system_columns(raw)
                 # Metadata too: field metadata is how a column's logical type is
                 # recorded, and the schema hash was computed at construction.
-                if not rows.schema.equals(self._table_schema, check_metadata=True):
+                if not rows.schema.equals(expected_schema, check_metadata=True):
                     raise ValueError(
                         f"SpiralDB table {self._qualified!r}: "
-                        f"{_schema_difference(rows.schema, self._table_schema)}. "
+                        f"{_schema_difference(rows.schema, expected_schema)}. "
                         "The table changed after the source was built; build the "
                         "source again to read it as it is now."
                     )
@@ -1084,6 +1125,15 @@ class SpiralDBTableSource(RootSource):
                         "must be unique, so each row has its own identifier"
                     )
                 rows = self._with_tag_copies(rows)
+                if read_columns is not None:
+                    # Copies a projected read does not return.
+                    rows = rows.select(
+                        [
+                            c
+                            for c in rows.column_names
+                            if c in read_columns or c not in self._tags_as_data.values()
+                        ]
+                    )
                 if not rows.num_rows:
                     continue
                 identifiers.update(tokens)
