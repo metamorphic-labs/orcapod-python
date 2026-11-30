@@ -20,6 +20,10 @@ dependencies -- it sits at the root of the computational graph. Key properties:
 
 ### Concrete source types
 
+Names beginning with `_` are reserved for Orcapod. Rename or drop any such columns
+before passing data or a schema to a source. If you have the original stream,
+`stream.as_table()` gives you the user-facing columns for a new source.
+
 All sources follow the same pattern: convert input data to a PyArrow Table, then pass it
 through `SourceStreamBuilder` which handles enrichment (provenance columns, system tags,
 hashing) and produces the final immutable stream.
@@ -378,6 +382,9 @@ A data frame kept whole as a value in a cell (a pandas or polars `DataFrame` hol
 categorical column) is not a dictionary column: it is a library value, stored and hashed as one
 (see [Arrays and other library values](arrays.md)), and is accepted. Supporting
 dictionary-encoded columns themselves is future work (ITL-1277).
+
+`DataFrameSource` uses Polars to infer the columns of Python inputs and checks the
+resulting column names for reserved names.
 
 ### A bare list of key/value structs is a dict
 

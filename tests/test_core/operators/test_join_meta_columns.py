@@ -174,7 +174,7 @@ def _plain_table_stream(value_column: str, computed: bool) -> ArrowTableStream:
             f"{META}computed": pa.array([computed, computed], pa.bool_()),
         }
     )
-    return ArrowTableStream(table, tag_columns=["id"])
+    return ArrowTableStream._from_derived_table(table, tag_columns=["id"])
 
 
 CASES.append(

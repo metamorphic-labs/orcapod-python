@@ -25,6 +25,7 @@ from orcapod.logical_types.identifier import (
 )
 
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_not_system
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -757,7 +758,7 @@ def resolve_source_from_config(
         # All sources accept db_registry — always forward it.
         # Sources that don't embed database references simply ignore it.
         return cls.from_config(config, db_registry=db_registry)
-    except Warning:
+    except (ReservedColumnNameError, Warning):
         # A warning turned into an error (a ProvisionalHashWarning under an error
         # filter) propagates; it is not a source that could not be rebuilt (ITL-1331).
         raise
@@ -878,6 +879,8 @@ def _source_proxy_from_config(
         tag_schema_dict = config.get("tag_schema", {})
         data_schema_dict = config.get("data_schema", {})
         saved_nullable = config.get("nullable")
+
+    require_names_not_system((*tag_schema_dict, *data_schema_dict))
 
     if not content_hash or not pipeline_hash_val:
         raise ValueError(
@@ -1434,6 +1437,9 @@ def deserialize_output_schema(
             such as an unregistered logical type, or a saved nullable column name is
             not a saved column. The message names the column and its saved type string.
     """
+    tag_columns = output_schema.get("tag", {})
+    data_columns = output_schema.get("data", {})
+    require_names_not_system((*tag_columns, *data_columns))
     saved_nullable: dict[str, list[str]] | None = output_schema.get("nullable")
 
     def restore(columns: dict[str, str], nullable: list[str] | None) -> Schema:
@@ -1465,11 +1471,11 @@ def deserialize_output_schema(
 
     return (
         restore(
-            output_schema.get("tag", {}),
+            tag_columns,
             None if saved_nullable is None else saved_nullable["tag"],
         ),
         restore(
-            output_schema.get("data", {}),
+            data_columns,
             None if saved_nullable is None else saved_nullable["data"],
         ),
     )

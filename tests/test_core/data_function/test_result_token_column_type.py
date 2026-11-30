@@ -110,6 +110,18 @@ def test_the_declared_token_column_is_a_nullable_large_string() -> None:
     assert RESULT_TOKEN_COLUMN.python_type is str
 
 
+def test_record_data_refuses_reserved_output_names(tmp_path: Path) -> None:
+    """A manual cache write leaves no record if it has reserved output keys."""
+    function = _function(_database("memory", tmp_path), ("total", "label"))
+    input_data = Data({"x": 3, "y": 4})
+    with pytest.raises(InputValidationError, match="'_bad'.*'_tag_fake'.*reserved"):
+        function.record_data(
+            input_data, Data({"total": 7, "label": "3+4", "_bad": 1, "_tag_fake": 2})
+        )
+    assert _stored_rows(function) == 0
+    assert function.get_cached_output_for_data(input_data) is None
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("keys", KEY_ORDERS)
 @pytest.mark.parametrize("tokens", LIST_TOKENS, ids=repr)

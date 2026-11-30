@@ -628,10 +628,15 @@ class TestValidation:
             )
 
     def test_reserved_name(self):
-        with pytest.raises(InputValidationError, match="_hidden"):
+        with pytest.raises(
+            InputValidationError, match="'_hidden'.*'_private'.*reserved for Orcapod"
+        ):
             DerivedSource(
                 _experiment(),
-                tags_as_data={"session_start_datetime": "_hidden"},
+                tags_as_data={
+                    "session_start_datetime": "_hidden",
+                    "subject_id": "_private",
+                },
                 source_id="with_tags_as_data",
             )
 

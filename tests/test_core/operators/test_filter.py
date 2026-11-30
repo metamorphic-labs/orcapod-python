@@ -262,7 +262,7 @@ class TestPassThrough:
                 ),
             }
         )
-        stream = ArrowTableStream(table, tag_columns=["k"])
+        stream = ArrowTableStream._from_derived_table(table, tag_columns=["k"])
         kept = Filter(col("k") >= 2)(stream).as_table(all_info=True)
         assert kept["_context_key"].to_pylist() == ["held-b", "held-c"]
         selected = SelectDataColumns(["v", "w"])(stream).as_table(all_info=True)
@@ -276,7 +276,7 @@ class TestPassThrough:
                 "__note": pa.array(["a", "b"], pa.large_string()),
             }
         )
-        stream = ArrowTableStream(table, tag_columns=["k"])
+        stream = ArrowTableStream._from_derived_table(table, tag_columns=["k"])
         out = Filter(col("v") > 10)(stream)
         assert "__note" not in out.as_table(all_info=True).column_names
         assert "__note" not in out.output_schema(all_info=True)[1]

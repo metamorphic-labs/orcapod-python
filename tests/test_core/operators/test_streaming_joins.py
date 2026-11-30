@@ -1132,7 +1132,7 @@ def test_an_empty_run_ends_with_the_types_of_the_sync_result(
 
 
 @pytest.mark.parametrize("row_count", [0, 2])
-@pytest.mark.parametrize("column", ["k", "x", "__unused"])
+@pytest.mark.parametrize("column", ["k", "x", "unused", "__unused"])
 @pytest.mark.parametrize(
     "bad_type",
     [
@@ -1161,10 +1161,12 @@ def test_a_source_refuses_a_null_typed_column(
             [arrays[name] for name in order],
             schema=pa.schema([fields[name] for name in order]),
         )
-        with pytest.raises(
-            InputValidationError,
-            match=rf"{column!r}.*declare a supported nullable type",
-        ):
+        message = (
+            rf"{column!r}.*drop them first"
+            if column == "__unused"
+            else rf"{column!r}.*declare a supported nullable type"
+        )
+        with pytest.raises(InputValidationError, match=message):
             ArrowTableSource(
                 table, tag_columns=["k", "g"], tag_only_columns=True, source_id="s"
             )
@@ -1180,7 +1182,7 @@ def _tokens_stream(
     """
     token_list = pa.large_list(pa.large_string())
     values = pa.large_list(pa.int64())
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([[key] for key in keys], values),
@@ -1340,7 +1342,7 @@ def _token_stream(tokens: list[Any], token_type: pa.DataType) -> ArrowTableStrea
     from tests.token_shapes import data_for, data_type_for
 
     data_type = data_type_for(token_type)
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),

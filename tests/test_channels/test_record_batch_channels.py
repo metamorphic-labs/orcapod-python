@@ -1277,7 +1277,7 @@ def test_a_reordered_batch_must_still_have_the_streams_columns(declared: bool) -
 def test_what_a_description_does_not_say_is_accepted() -> None:
     """A ``null`` column travels as ``large_string``, and a source-info field's
     nullability is set over the complete table: neither is a mismatch."""
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2, 3], pa.int64()),
@@ -2439,7 +2439,7 @@ def test_concrete_channel_refuses_first_batch_with_a_different_token_type(
     from orcapod.core.operators.static_output_pod import SourceInfoTypesDisagree
 
     declared = pa.large_list(pa.field("leaf", TOKEN, metadata={b"kind": b"token"}))
-    stream = ArrowTableStream(
+    stream = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "amplitude": pa.array([[1]], pa.large_list(pa.int64())),

@@ -12,6 +12,7 @@ import pytest
 
 from orcapod.core.streams import ArrowTableStream
 from orcapod.core.streams.base import StreamBase
+from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols.pod import PodProtocol
 from orcapod.protocols.core_protocols.streams import StreamProtocol
 from orcapod.types import Schema
@@ -19,6 +20,22 @@ from orcapod.types import Schema
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_raw_stream_refuses_all_reserved_columns(reverse: bool) -> None:
+    fields = [
+        ("tag", [1]),
+        ("_private", [2]),
+        ("_source_value", ["token"]),
+        ("value", [3]),
+    ]
+    if reverse:
+        fields.reverse()
+    with pytest.raises(
+        InputValidationError, match="'_private'.*'_source_value'.*reserved for Orcapod"
+    ):
+        ArrowTableStream(pa.table(dict(fields)), tag_columns=["tag"])
 
 
 def make_table_stream(

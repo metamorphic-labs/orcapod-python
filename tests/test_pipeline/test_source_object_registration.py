@@ -316,12 +316,15 @@ def test_itl_1554_loading_shared_slots_feeding_the_same_pod(tmp_path: Path) -> N
             total.pod(_source(tmp_path, "dict", slot), label=f"total_{slot}")
     source = _source(tmp_path, "csv", "shared")
     job.bind(sources={"a": source, "b": source})
-    job.run()
     path = tmp_path / "job.json"
     job.save(path)
 
     with pytest.raises(NotImplementedError, match="StreamBase.identity_structure"):
         PipelineJob.load(path, database=db)
+    with pytest.raises(
+        ValueError, match="Steps 'total_a' and 'total_b' have the same identity"
+    ):
+        job.run()
 
 
 @pytest.mark.parametrize("kind", ["equal", "different", "csv"])

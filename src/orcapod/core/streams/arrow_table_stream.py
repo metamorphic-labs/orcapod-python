@@ -53,7 +53,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
     too) and every operator result presents large types. Width, nullability, field
     metadata and logical types are kept; large and non-large variants hash identically.
 
-    System-tag columns are reserved for Orcapod's provenance.
+    System columns are reserved for Orcapod.
     """
 
     # The table's rows are held, not computed: a run() view says "all N rows", as
@@ -73,7 +73,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         """Wrap ``table`` as a stream.
 
         Args:
-            table: The rows: tag, data and source-info columns.
+            table: The user tag and data columns.
             tag_columns: The user tag columns.
             source_info: Source-info tokens to add, by column.
             producer: The pod that produced the stream, if any.
@@ -92,9 +92,11 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
                 Also if a source-info token column does not have the shape of its
                 data column, or a token with a list layer is null
                 (``schema_utils.token_layers_fit``, ITL-1491).
-                Also if a column name is reserved for system tags.
+                Also if a user column name begins with an underscore.
         """
-        schema_utils.require_names_not_system_tags(table.column_names)
+        schema_utils.require_names_not_system(
+            (*table.column_names, *tag_columns, *data_tags, *(source_info or ()))
+        )
         super().__init__(**kwargs)
         self._initialize(
             table, tag_columns, source_info, producer, upstreams, data_tags
@@ -112,7 +114,7 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
         data_context: str | contexts.DataContext | None = None,
         label: str | None = None,
     ) -> Self:
-        """Wrap a table whose system tags were built by Orcapod."""
+        """Wrap a table whose system columns were built by Orcapod."""
         stream = cls.__new__(cls)
         super(ArrowTableStream, stream).__init__(data_context=data_context, label=label)
         stream._initialize(table, tag_columns, None, producer, upstreams, data_tags)
@@ -175,8 +177,6 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
 
         prefix_info = {constants.SOURCE_PREFIX: source_info}
 
-        # A tag never has a meta column's name (ITL-1080).
-        schema_utils.require_names_not_meta(tag_columns)
         # determine tag columns first and then exclude any source info
         self._tag_columns = tuple(c for c in tag_columns if c in table.column_names)
         self._system_tag_columns = tuple(

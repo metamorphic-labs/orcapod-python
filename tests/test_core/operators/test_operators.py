@@ -589,7 +589,7 @@ class TestJoinMetaColumnCollision:
                 "__computed": pa.array([meta_val] * len(id_vals), type=pa.bool_()),
             }
         )
-        return ArrowTableStream(table, tag_columns=["id"])
+        return ArrowTableStream._from_derived_table(table, tag_columns=["id"])
 
     def test_three_way_join_with_shared_meta_column_succeeds(self):
         """Three streams each carrying ``__computed`` should join without DuplicateError."""

@@ -66,6 +66,7 @@ from orcapod.core.sources.stream_builder import (
     key_column_type_allowed,
     normalize_record_id_columns,
     require_live_logical_types,
+    require_source_column_names,
     require_supported_nullable_types,
     row_identifiers,
 )
@@ -84,10 +85,7 @@ from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLa
 from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import check_float_equalities, check_restriction
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import (
-    _normalize_column_list,
-    require_names_not_system_tags,
-)
+from orcapod.utils.schema_utils import _normalize_column_list
 
 if TYPE_CHECKING:
     from orcapod import contexts
@@ -406,7 +404,7 @@ class SpiralDBTableSource(RootSource):
             # The version every read scans is prepared now (its schema and schema
             # record), also a given older one, so a read makes no metadata call.
             schema = table.arrow_schema(asof=asof)
-            require_names_not_system_tags(schema.names)
+            require_source_column_names(schema.names)
             require_supported_nullable_types(schema)
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.
@@ -794,7 +792,7 @@ class SpiralDBTableSource(RootSource):
                 again, other columns (build the source again to read it), or a schema
                 record that cannot be read (``TableSchemaError``).
             InputValidationError: If the latest check refused the table for a column
-                in the system-tag namespace.
+                in the reserved namespace.
         """
         self._connector()  # the source is open, and in the process that made it
         refusal = self._refusal
@@ -884,7 +882,7 @@ class SpiralDBTableSource(RootSource):
         sources first: a table this check refuses (dropped and created again, other
         columns, a schema record that cannot be read) is refused by every read of this
         source too, before it scans, until a later check accepts the table. A
-        column in the system-tag namespace is refused and held the same way.
+        column in the reserved namespace is refused and held the same way.
         A source built with ``asof`` is checked too (the table id, and its own
         version's schema record), and its pin never moves. A missing table is refused
         the same way. ``has_newer_version`` tells whether a newer version exists
@@ -898,8 +896,7 @@ class SpiralDBTableSource(RootSource):
                 or its columns changed: build the source again to read it.
             TableSchemaError: If the table's row in the dataset's schema table cannot
                 be read, or disagrees with the table.
-            InputValidationError: If the table now has a column in the system-tag
-                namespace.
+            InputValidationError: If the table now has a reserved column name.
         """
         require_same_process(self._pid)  # before a lock inherited by a fork
         with self._check_lock:
@@ -920,8 +917,7 @@ class SpiralDBTableSource(RootSource):
             ValueError: If the table was dropped and created again, or its columns
                 changed.
             TableSchemaError: If its schema record cannot be read.
-            InputValidationError: If the table now has a column in the system-tag
-                namespace.
+            InputValidationError: If the table now has a reserved column name.
         """
         # One lookup per check (ITL-1350): a table dropped and created again since
         # is found by this lookup, and its schema and version come from it.
@@ -930,7 +926,7 @@ class SpiralDBTableSource(RootSource):
         # handle reads it afresh) and compared, as reads used to do before ITL-1774.
         given = self._given_asof
         raw_schema = table.arrow_schema(asof=given)
-        require_names_not_system_tags(raw_schema.names)
+        require_source_column_names(raw_schema.names)
         schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema
         if not schema.equals(self._table_schema, check_metadata=True):
             raise ValueError(
@@ -1061,7 +1057,7 @@ class SpiralDBTableSource(RootSource):
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
-                require_names_not_system_tags(raw.column_names)
+                require_source_column_names(raw.column_names)
                 require_supported_nullable_types(raw.schema)
                 require_live_logical_types(raw.schema)
                 rows = arrow_utils.drop_system_columns(raw)

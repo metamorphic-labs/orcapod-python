@@ -38,7 +38,11 @@ from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
-from orcapod.errors import OrcapodDatabaseReadError, TypeIdentityError
+from orcapod.errors import (
+    InputValidationError,
+    OrcapodDatabaseReadError,
+    TypeIdentityError,
+)
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.system_constants import constants
@@ -241,7 +245,16 @@ def test_persistent_hit_in_ephemeral_mode(
 ) -> None:
     """The persistent result is used: no call, no write, recorded as persistent."""
     counted = _Counted()
-    source = _input({"a": 1, "b": 2, "c": 3}, marker=marker, arrangement=arrangement)
+    inputs = {"a": 1, "b": 2, "c": 3}
+    if marker:
+        # The raw stream refuses the column before either execution path can run.
+        with pytest.raises(
+            InputValidationError, match=rf"{OLD_MARKER!r}.*reserved for Orcapod"
+        ):
+            _input(inputs, marker=True, arrangement=arrangement)
+        return
+
+    source = _input(inputs, arrangement=arrangement)
     persistent, ephemeral = InMemoryArrowDatabase(), InMemoryArrowDatabase()
     stored = _seed(persistent, counted, source, {"a", "b", "c"})
 
@@ -266,10 +279,6 @@ def test_persistent_hit_in_ephemeral_mode(
         key: {"result_id": stored[key], "is_ephemeral": False, "computed": False}
         for key in "abc"
     }
-    if marker:
-        # A user tag with the old marker's name is an ordinary tag.
-        assert all(tag.as_dict()[OLD_MARKER] is True for tag, _ in rows)
-        assert set(node.keys()[0]) == {"key", "group", OLD_MARKER}
 
 
 @PATHS

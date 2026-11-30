@@ -598,6 +598,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             ValueError: If one source is read under two different restrictions
                 (ITL-1218), judged from what the recorded streams read now.
         """
+        self._compile_nodes()
+
+    def _compile_nodes(
+        self, validate_nodes: Callable[[Iterable[NodeT]], None] | None = None
+    ) -> None:
+        """Build and publish compiled nodes, optionally checking them first."""
         import networkx as _nx
 
         from orcapod.pipeline.restrictions import require_one_restriction
@@ -718,6 +724,8 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     i += 1
 
         node_map = self._ordered_node_map(node_map, self._hash_graph)
+        if validate_nodes is not None:
+            validate_nodes(node_map.values())
         self._persistent_node_map = node_map
         self._nodes.clear()
         self._nodes.update((node.label, node) for node in node_map.values())

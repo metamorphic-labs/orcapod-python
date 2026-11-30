@@ -679,6 +679,16 @@ class CachedSource(RootSource):
         records = self._read_cache_table()
         if records is None:
             return None
+        try:
+            schema_utils.require_stored_stream_column_names(
+                records.column_names,
+                (self.HASH_COLUMN_NAME, constants.DATA_CONTEXT_COL),
+            )
+        except InputValidationError as exc:
+            location = "/".join(self._cache_database.base_path + self.cache_path)
+            raise InputValidationError(
+                f"{exc} Stored stream table: {location}"
+            ) from exc
         stored_rows = records.num_rows
         records = keep_rows_of_data_context(records, self.data_context_key)
         if records.num_rows < stored_rows and not self._skipped_rows_reported:

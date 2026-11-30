@@ -566,7 +566,7 @@ def _list_session_table(session: str) -> pa.Table:
 def _token_stream(kind: str, session: str = "first") -> ArrowTableStream:
     """The list-valued session rows with a token column ``_source_a`` of the kind."""
     tokens = {**TOKEN_KINDS, **NULL_LIST_TOKENS}[kind]
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         _list_session_table(session).append_column(
             pa.field("_source_a", tokens.type), tokens
         ),
