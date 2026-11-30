@@ -404,9 +404,9 @@ def _grouped() -> Any:
     return _joined().group_by(["g"])
 
 
-def _raw_stream_without_tags() -> Any:
-    """A raw stream with no tag column, a meta column and a column with no values."""
-    return ArrowTableStream(
+def _stream_without_tags() -> Any:
+    """An internal stream with no tags, a meta column and a column with no values."""
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "x": pa.array([1, 2, 3], pa.int32()),
@@ -436,7 +436,7 @@ STREAMS: dict[str, Callable[[], Any]] = {
     "source_in_another_arrangement": _source_in_another_arrangement,
     "joined": _joined,
     "grouped": _grouped,
-    "raw_stream_without_tags": _raw_stream_without_tags,
+    "stream_without_tags": _stream_without_tags,
     "raw_stream_in_two_chunks": _raw_stream_in_two_chunks,
 }
 
@@ -487,13 +487,13 @@ def test_a_streams_rows_are_the_constructors(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", [name for name in STREAMS if name != "raw_stream_without_tags"]
+    "name", [name for name in STREAMS if name != "stream_without_tags"]
 )
 def test_a_streams_rows_rebuild_its_table(name: str) -> None:
     """The rows' own tables, put side by side, are the stream's table.
 
-    Not for the raw stream with a meta column: a row's data holds that column as meta,
-    the stream as a column like any other.
+    The constructor comparison covers the metadata case, where each row's data
+    exposes the column as metadata.
     """
     stream = STREAMS[name]()
     columns = {"system_tags": True, "source": True}
