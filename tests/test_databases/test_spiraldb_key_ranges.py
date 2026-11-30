@@ -25,13 +25,15 @@ from orcapod.types.condition import FieldPath, Term, col
 from tests.test_databases import fake_spiral_sdk as fake
 
 _UTC = dt.timezone.utc
-_T0 = dt.datetime(2026, 1, 1, tzinfo=_UTC)
+_T0 = dt.datetime(2026, 1, 1)
 _KEYS = ["a", "b", "t"]
 _TYPES: dict[str, pa.DataType] = {
     "a": pa.string(),
     "b": pa.int64(),
-    "t": pa.timestamp("us", tz="UTC"),
+    "t": pa.timestamp("us"),
+    "tz": pa.timestamp("us", tz="UTC"),
     "d": pa.date32(),
+    "u": pa.uint64(),
     "f": pa.float64(),
     "bin": pa.binary(),
     "v": pa.int64(),
@@ -137,12 +139,11 @@ def test_terms_on_other_columns_do_not_matter() -> None:
     )
 
 
-def test_a_date_range_after_a_prefix() -> None:
-    day = dt.date(2026, 1, 2)
-    assert _shape(_plan(col("d") < day, a="x", keys=["a", "d"])) == (
+def test_an_unsigned_range_after_a_prefix() -> None:
+    assert _shape(_plan(col("u") > 2**63, a="x", keys=["a", "u"])) == (
         (("a", "x"),),
+        ("u", ">", 2**63),
         None,
-        ("d", "<", day),
     )
 
 
@@ -210,6 +211,17 @@ def test_a_key_equality_of_an_unconfirmed_type(
     assert _plan(where, a="x", keys=keys) is None
 
 
+@pytest.mark.parametrize(
+    ("column", "low"),
+    [("d", dt.date(2026, 1, 2)), ("tz", dt.datetime(2026, 1, 1, tzinfo=_UTC))],
+    ids=["date", "zoned timestamp"],
+)
+def test_a_key_column_spiral_sdk_cannot_create(column: str, low: Any) -> None:
+    # No live table could confirm their key order: the filter alone.
+    assert _plan(col(column) >= low, a="x", keys=["a", column]) is None
+    assert _plan({column: low}, keys=[column, "a"]) is None
+
+
 def test_a_range_on_a_string_key_column() -> None:
     # A string range is not a restriction a source takes, and never a key range.
     terms = [Term(FieldPath("a"), ">", "m")]
@@ -222,7 +234,7 @@ _ROWS_SCHEMA = pa.schema(
     [
         pa.field("a", pa.large_string(), False),
         pa.field("b", pa.int64(), False),
-        pa.field("t", pa.timestamp("us", tz="UTC"), False),
+        pa.field("t", pa.timestamp("us"), False),
         pa.field("v", pa.int64()),
     ]
 )
@@ -254,7 +266,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         yield made
 
 
-def _sent(where: Condition) -> tuple[list[int], Any]:
+def _sent(where: Condition) -> tuple[list[Any], Any]:
     """The ``v`` of the rows read, and the key ranges the scan was sent."""
     fake.scan_log.clear()
     batches = SpiralDBConnector("p").scan_batches("keyed", where=where)
@@ -263,7 +275,7 @@ def _sent(where: Condition) -> tuple[list[int], Any]:
     return found, scan.key_ranges
 
 
-def _expected(where: Condition) -> list[int]:
+def _expected(where: Condition) -> list[Any]:
     """The rows the filter alone selects, in key order."""
     fake.scan_log.clear()
     with pytest.MonkeyPatch.context() as patch:
@@ -381,12 +393,14 @@ def test_a_source_reads_the_same_rows_sync_and_async(project: Any) -> None:
     )
     fake.scan_log.clear()
     table = source.as_table()
-    assert [_bounds(r) for r in fake.scan_log[-1].key_ranges] == [
+    sent = fake.scan_log[-1].key_ranges
+    assert sent is not None
+    assert [_bounds(r) for r in sent] == [
         ((("x", 1, _US), True), (("x", 1, _US + 2_000_000), False))
     ]
     assert table.column("v").to_pylist() == _expected(source.condition)
 
-    async def rows() -> list[int]:
+    async def rows() -> list[Any]:
         return [d.as_dict()["v"] async for _, d in source.async_iter_data()]
 
     sync = [d.as_dict()["v"] for _, d in source.iter_data()]

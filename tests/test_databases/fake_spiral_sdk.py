@@ -616,9 +616,7 @@ def _in_key_range(rows: pa.Table, keys: list[str], key_range: KeyRange) -> list[
     SpiralDB does: the prefix ``("a",)``, inclusive, takes every key that starts with
     ``"a"`` at either end.
     """
-    width = max(
-        (len(b.values) for b in key_range if b is not None), default=0
-    )
+    width = max((len(b.values) for b in key_range if b is not None), default=0)
     columns: list[list[Any]] = []
     for name, position in zip(keys, range(width)):
         stored: Any = rows.column(name)
