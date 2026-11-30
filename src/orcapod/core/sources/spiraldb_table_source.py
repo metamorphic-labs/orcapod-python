@@ -403,7 +403,9 @@ class SpiralDBTableSource(RootSource):
                     "record_id_columns=[...]."
                 )
             self._table_id = table.table_id
-            schema = table.arrow_schema()
+            # The version every read scans is prepared now (its schema and schema
+            # record), also a given older one, so a read makes no metadata call.
+            schema = table.arrow_schema(asof=asof)
             require_names_not_system_tags(schema.names)
             require_supported_nullable_types(schema)
             # One version for every read of this source object. A given version is
@@ -415,7 +417,7 @@ class SpiralDBTableSource(RootSource):
             # What the latest check refused the table for (replaced, other columns,
             # a schema record that cannot be read): every read refuses with it, before
             # scanning, until a check accepts the table again.
-            self._refusal: ValueError | None = None
+            self._refusal: ValueError | InputValidationError | None = None
 
             # The default tags are the primary key, whatever identifies the rows.
             resolved_tags = (
@@ -791,6 +793,8 @@ class SpiralDBTableSource(RootSource):
             ValueError: If the latest check refused the table: dropped and created
                 again, other columns (build the source again to read it), or a schema
                 record that cannot be read (``TableSchemaError``).
+            InputValidationError: If the latest check refused the table for a column
+                in the system-tag namespace.
         """
         self._connector()  # the source is open, and in the process that made it
         refusal = self._refusal
@@ -879,7 +883,8 @@ class SpiralDBTableSource(RootSource):
         A read makes no metadata call of its own (ITL-1774), and a run checks its
         sources first: a table this check refuses (dropped and created again, other
         columns, a schema record that cannot be read) is refused by every read of this
-        source too, before it scans, until a later check accepts the table.
+        source too, before it scans, until a later check accepts the table. A
+        column in the system-tag namespace is refused and held the same way.
         A source built with ``asof`` is checked too (the table id, and its own
         version's schema record), and its pin never moves. A missing table is refused
         the same way. ``has_newer_version`` tells whether a newer version exists
@@ -893,12 +898,16 @@ class SpiralDBTableSource(RootSource):
                 or its columns changed: build the source again to read it.
             TableSchemaError: If the table's row in the dataset's schema table cannot
                 be read, or disagrees with the table.
+            InputValidationError: If the table now has a column in the system-tag
+                namespace.
         """
         require_same_process(self._pid)  # before a lock inherited by a fork
         with self._check_lock:
             try:
                 moved = self._check_table()
-            except ValueError as exc:  # TableSchemaError and a missing table are ones
+            # Every refusal is held: TableSchemaError and a missing table are
+            # ValueErrors, a reserved system-tag column an InputValidationError.
+            except (ValueError, InputValidationError) as exc:
                 self._refusal = exc
                 raise
             self._refusal = None
@@ -911,6 +920,8 @@ class SpiralDBTableSource(RootSource):
             ValueError: If the table was dropped and created again, or its columns
                 changed.
             TableSchemaError: If its schema record cannot be read.
+            InputValidationError: If the table now has a column in the system-tag
+                namespace.
         """
         # One lookup per check (ITL-1350): a table dropped and created again since
         # is found by this lookup, and its schema and version come from it.

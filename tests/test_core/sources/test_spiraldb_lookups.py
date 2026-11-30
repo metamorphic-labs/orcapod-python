@@ -27,6 +27,7 @@ from orcapod.databases import (
     SpiralDBConnector,
 )
 from orcapod.databases.spiraldb_schema_table import SCHEMA_TABLE
+from orcapod.errors import InputValidationError
 from orcapod.operators import SelectColumns
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.sources import SpiralDBTableSource
@@ -758,3 +759,46 @@ def test_checks_of_one_source_run_one_at_a_time(
     for thread in threads:
         thread.join()
     assert most == 1
+
+
+def test_a_check_refusing_a_reserved_system_tag_column_is_held_by_every_read(
+    calls: collections.Counter[str],
+) -> None:
+    """CodeRabbit on #675: a check that refuses because the table now has a column in
+    the system-tag namespace (an ``InputValidationError``, not a ``ValueError``) is
+    held like every other refusal: every later read refuses with it, before
+    scanning, until a check accepts the table again."""
+    source = _source("plain")
+    layout = _ARRANGED["layout"]
+    reserved = "_tag_source_id::x"
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    widened = _rows(layout, [0, 1, 2]).append_column(
+        pa.field(reserved, pa.large_string()), pa.array(["r"] * 3, pa.large_string())
+    )
+    table.write(widened)
+    table.record(widened.schema)
+    with pytest.raises(InputValidationError, match="reserved for Orcapod system tags"):
+        source.check_for_new_data()
+    calls.clear()
+    for read in _bare_reads(source).values():
+        with pytest.raises(
+            InputValidationError, match="reserved for Orcapod system tags"
+        ):
+            read()
+    assert calls == {}
+
+
+def test_a_given_older_version_is_prepared_at_build(
+    calls: collections.Counter[str],
+) -> None:
+    """CodeRabbit on #675: a source built with an ``asof`` older than the table's
+    latest version prepares that version's schema and schema record at build, so its
+    first read makes no metadata read (ITL-1774)."""
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    source = _source("plain", asof=1)
+    calls.clear()
+    keys = sorted(cast("list[int]", source.as_table()["k"].to_pylist()))
+    assert keys == [0, 1, 2]
+    assert "schema" not in calls and "read_schemas" not in calls
+    assert "open_schemas" not in calls and "lookup" not in calls
