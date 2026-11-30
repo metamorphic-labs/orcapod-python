@@ -1084,23 +1084,34 @@ class SpiralDBTableSource(RootSource):
         elif cap is not None:
             # The rows are held until the read ends: read one past the cap and count.
             scan_limit = cap + 1
-        seen = 0
+
+        def counted(
+            batches: Iterable["pa.RecordBatch"],
+        ) -> Generator["pa.Table", None, None]:
+            """Check each reader batch, and the cap on the rows seen, as it is taken."""
+            seen = 0
+            for batch in batches:
+                rows = self._checked_rows(batch)
+                seen += rows.num_rows
+                if max_rows is not None and seen > max_rows:
+                    raise self._too_large(
+                        too_many
+                        if cap is not None and not count_first
+                        else "the read returned more rows"
+                    )
+                yield rows
+
         # Keys must be unique across the whole read, not only within a chunk.
         identifiers: set[str] = set()
         for rows in self._chunks(
-            table.scan_batches(
-                where=None if self._condition.is_empty else self._condition,
-                limit=scan_limit,
-                asof=asof,
+            counted(
+                table.scan_batches(
+                    where=None if self._condition.is_empty else self._condition,
+                    limit=scan_limit,
+                    asof=asof,
+                )
             )
         ):
-            seen += rows.num_rows
-            if max_rows is not None and seen > max_rows:
-                raise self._too_large(
-                    too_many
-                    if cap is not None and not count_first
-                    else "the read returned more rows"
-                )
             # Tokens first: they refuse a null key before it is copied into
             # a non-nullable column.
             tokens = self._key_tokens(rows)
@@ -1146,67 +1157,48 @@ class SpiralDBTableSource(RootSource):
         return rows
 
     def _chunks(
-        self, batches: Iterable["pa.RecordBatch"]
+        self, tables: Iterable["pa.Table"]
     ) -> Generator["pa.Table", None, None]:
-        """Yield the rows of ``batches`` in order, in chunks of at most ``batch_rows`` rows.
+        """Yield the rows of ``tables`` in order, in chunks of at most ``batch_rows`` rows.
 
         SpiralDB may send a scan in batches much smaller than asked for (about 1,000
         rows), and provenance has a fixed cost per chunk, so small reader batches are
-        joined (ITL-1799) and large ones sliced. A joined chunk holds at most
-        ``batch_rows`` rows and ``_CHUNK_BYTES`` bytes: rows held are handed on before
-        a reader batch that would take them over the byte bound, and a reader batch
-        gives a joined chunk only the rows that fill it. The rest of a reader batch is
-        handed on in slices of it, never copied, so a reader batch larger than the byte
-        bound is handed on as it was before. A streamed read holds at most one joined
-        chunk and the reader batch being taken. Rows and values are the reader's, in
-        its order; no row is read that the scan would not read. Each reader batch is
-        checked when it is taken, before any of its rows is handed on.
-
-        Raises:
-            ValueError: If a batch's columns differ from the source's schema.
+        joined (ITL-1799). Only whole reader batches are joined, into a chunk of at most
+        ``batch_rows`` rows and ``_CHUNK_BYTES`` bytes; held rows are handed on before a
+        batch that would take them over either bound. A reader batch of ``batch_rows``
+        rows or more, or of ``_CHUNK_BYTES`` bytes or more, is handed on as before, in
+        slices of it, all before the next batch is taken: a slice shares its batch's
+        buffers, so none is ever held. A streamed read holds at most one joined chunk
+        and the reader batch being taken. Rows and values are the reader's, in its
+        order.
         """
         size = self._batch_rows
         held: list[pa.Table] = []
         held_rows = 0
         held_bytes = 0
-        for batch in batches:
-            rows = self._checked_rows(batch)
+        for rows in tables:
             if not rows.num_rows:
                 continue
-            if held and held_bytes + rows.nbytes > _CHUNK_BYTES:
+            large = rows.num_rows >= size or rows.nbytes >= _CHUNK_BYTES
+            if held and (
+                large
+                or held_rows + rows.num_rows > size
+                or held_bytes + rows.nbytes > _CHUNK_BYTES
+            ):
                 yield _joined(held)
                 held, held_rows, held_bytes = [], 0, 0
-            start = 0
-            if held:
-                # Only the rows that fill the held chunk; the batch is within the
-                # byte bound with them (above).
-                part = rows.slice(0, min(size - held_rows, rows.num_rows))
-                held.append(part)
-                held_rows += part.num_rows
-                held_bytes += part.nbytes
-                start = part.num_rows
-                # Held in ``held`` only: a flush below then releases the batch.
-                del part
-                if held_rows == size:
-                    yield _joined(held)
-                    held, held_rows, held_bytes = [], 0, 0
-            # Whatever is left of the batch: full chunks as slices of it, the rest held
-            # (nothing is held here unless the whole batch went into the held chunk).
-            while rows.num_rows - start >= size:
-                yield rows.slice(start, size)
-                start += size
-            if start < rows.num_rows:
-                rest = rows.slice(start)
-                if rest.nbytes >= _CHUNK_BYTES:
-                    yield rest
-                else:
-                    held, held_rows, held_bytes = [rest], rest.num_rows, rest.nbytes
-                del rest
+            if large:
+                for start in range(0, rows.num_rows, size):
+                    yield rows.slice(start, size)
+            else:
+                held.append(rows)
+                held_rows += rows.num_rows
+                held_bytes += rows.nbytes
         if held:
             yield _joined(held)
 
     def iter_data(self) -> Iterator["tuple[TagProtocol, DataProtocol]"]:
-        """Scan the table and yield its ``(tag, data)`` pairs, one batch held at a time."""
+        """Scan the table and yield its ``(tag, data)`` pairs, one chunk held at a time."""
         for stream in self._batch_streams():
             yield from stream.iter_data()
 

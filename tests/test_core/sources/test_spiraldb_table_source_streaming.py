@@ -142,7 +142,8 @@ class TestNoRowIsReadUntilAsked:
     def test_batches_handed_on_hold_at_most_batch_rows(self, project, monkeypatch):
         """Batches handed on hold at most ``batch_rows`` rows, whatever is scanned.
 
-        A scan batch of 4 rows is sliced; what is left is joined with the next.
+        A scan batch of 4 rows is sliced and its rest handed on alone (a slice
+        shares its batch's buffers, so it is never held), then the last row.
         """
         monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 4)
         source = SpiralDBTableSource(
@@ -152,7 +153,42 @@ class TestNoRowIsReadUntilAsked:
         # About the non-public batching: no public method shows the batch sizes.
         sizes = [s.as_table().num_rows for s in source._batch_streams()]  # pyright: ignore[reportPrivateUsage]
 
-        assert sizes == [3, 2]
+        assert sizes == [3, 1, 1]
+
+    @pytest.mark.parametrize("read", ["sync", "async"])
+    def test_the_rest_of_a_sliced_batch_is_handed_on_before_the_next_is_taken(
+        self, project, monkeypatch, read
+    ):
+        """No part of a sliced scan batch waits for the next one (ITL-1799).
+
+        A slice shares its scan batch's buffers, so a held rest would keep the whole
+        batch alive while the next is read. 3-row scan batches, ``batch_rows=2``: the
+        third row is handed on with only the first batch taken.
+        """
+        monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 3)
+        source = SpiralDBTableSource(
+            _PROJECT, "event", batch_rows=2, tag_only_columns=True
+        )
+        taken: list[int] = []
+
+        def note(timestamp: object) -> None:
+            """Record how many scan batches were taken when row 3 is handed on."""
+            if timestamp == 3:
+                taken.extend(scan.batches_read for scan in fake_spiral_sdk.scan_log)
+
+        if read == "sync":
+            for tag, _ in source.iter_data():
+                note(tag.as_dict()["timestamp"])
+        else:
+
+            async def consume() -> None:
+                """Read every row."""
+                async for tag, _ in source.async_iter_data():
+                    note(tag.as_dict()["timestamp"])
+
+            asyncio.run(consume())
+
+        assert taken == [1]
 
     def test_small_scan_batches_are_joined(self, project):
         """Scan batches of 2 rows are handed on as one batch of all 5 (ITL-1799)."""
@@ -280,11 +316,11 @@ class TestNoRowIsReadUntilAsked:
         assert chunks == [2, 3]
         assert joined_bytes and max(joined_bytes) <= bound
 
-    def test_a_join_copies_only_the_rows_of_one_chunk(self, project, monkeypatch):
-        """A batch that completes a chunk gives it only the rows it lacks.
+    def test_only_whole_scan_batches_are_joined(self, project, monkeypatch):
+        """A batch that would take a chunk past ``batch_rows`` starts the next one.
 
-        Scan batches of 3 rows, ``batch_rows=4``: the first chunk joins 3 rows and 1,
-        never the whole second batch.
+        Scan batches of 3 and 2 rows, ``batch_rows=4``: the batches are handed on
+        whole, never split to fill a chunk (ITL-1799).
         """
         monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 3)
         joined = spiraldb_table_source._joined  # pyright: ignore[reportPrivateUsage]
@@ -303,8 +339,8 @@ class TestNoRowIsReadUntilAsked:
         # About the non-public batching: no public method shows the batch sizes.
         chunks = [s.as_table().num_rows for s in source._batch_streams()]  # pyright: ignore[reportPrivateUsage]
 
-        assert chunks == [4, 1]
-        assert joins == [[3, 1], [1]]
+        assert chunks == [3, 2]
+        assert joins == [[3], [2]]
 
     def test_a_byte_bound_hands_on_wide_rows_before_batch_rows(
         self, project, monkeypatch
@@ -596,6 +632,30 @@ class TestRowCap:
 
         with pytest.raises(SourceTooLargeError, match="max_rows=3"):
             list(source.iter_data())
+
+    @pytest.mark.parametrize("route", ["as_table", "iter_data"])
+    def test_a_filtered_read_over_the_cap_takes_no_further_scan_batch(
+        self, project, route
+    ):
+        """The cap is checked on each scan batch as it is taken (ITL-1799).
+
+        ``max_rows=1`` and 2-row scan batches: the first batch is over the cap, so no
+        second batch is taken, however many rows a chunk could still join.
+        """
+        source = SpiralDBTableSource(
+            _PROJECT,
+            "event",
+            max_rows=1,
+            where={"subject_id": "m1"},
+            tag_only_columns=True,
+        )
+
+        with pytest.raises(SourceTooLargeError, match="max_rows=1"):
+            if route == "as_table":
+                source.as_table()
+            else:
+                list(source.iter_data())
+        assert [scan.batches_read for scan in fake_spiral_sdk.scan_log] == [1]
 
     def test_a_filtered_read_within_the_cap_is_read(self, project):
         """A ``where`` read matching no more than ``max_rows`` rows is read."""
