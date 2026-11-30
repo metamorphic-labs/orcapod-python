@@ -15,7 +15,7 @@ from datetime import datetime, timezone, tzinfo
 from itertools import count, product
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 from uuid import UUID
 from zipfile import ZipFile
@@ -40,7 +40,6 @@ from orcapod.pipeline.serialization import OPERATOR_REGISTRY, register_operator
 from orcapod.protocols.core_protocols import (
     ArgumentGroup,
     DataProtocol,
-    FunctionPodProtocol,
     StreamProtocol,
     TagProtocol,
 )
@@ -462,9 +461,7 @@ def test_r84_import_refuses_a_foreign_invocation_output(
     assert set(receiver.from_invocations(exported).nodes) == {"a", "first", "second"}
     invocations = (
         exported.invocations[0],
-        FunctionInvocation(
-            cast("FunctionPodProtocol", increment.pod), (foreign.foreign,), "second"
-        ),
+        FunctionInvocation(exported.invocations[1].pod, (foreign.foreign,), "second"),
     )
     outputs = (foreign.foreign, exported.outputs[1])
     malformed = (
