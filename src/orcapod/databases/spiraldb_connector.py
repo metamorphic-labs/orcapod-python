@@ -28,7 +28,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
 from threading import local
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -65,6 +65,8 @@ from orcapod.utils import arrow_utils
 from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     import spiral as sp
 else:
     from orcapod.utils.lazy_module import LazyModule
@@ -437,6 +439,140 @@ def _scan_terms(where: Condition | None) -> list[Term]:
     return terms
 
 
+class KeyRangePlan(NamedTuple):
+    """The key range a scan's condition fixes (``key_range_plan``).
+
+    Attributes:
+        prefix: The equalities of the leading key columns, in key order.
+        lower: The ``>`` or ``>=`` term of the next key column, if any.
+        upper: The ``<`` or ``<=`` term of the next key column, if any.
+    """
+
+    prefix: tuple[Term, ...]
+    lower: Term | None
+    upper: Term | None
+
+
+def _is_key_equality_type(arrow_type: pa.DataType) -> bool:
+    """Return whether an equality of a key column of ``arrow_type`` may enter a key bound.
+
+    Strings, integers, timestamps and dates: the types whose key encoding a live
+    comparison of key-range and filter reads has confirmed. Other types (binary,
+    booleans, floats) leave the scan to the filter alone.
+    """
+    return (
+        pa.types.is_string(arrow_type)
+        or pa.types.is_large_string(arrow_type)
+        or is_range_type(arrow_type)
+    )
+
+
+def _bound_order_value(term: Term, arrow_type: pa.DataType) -> Any:
+    """Return a range bound as a value ordered as the column orders it."""
+    if isinstance(arrow_type, pa.TimestampType):
+        return timestamp_count(cast("datetime", term.value), arrow_type)
+    return term.value
+
+
+def key_range_plan(
+    terms: list[Term], key_columns: list[str], column_types: Mapping[str, pa.DataType]
+) -> KeyRangePlan | None:
+    """Decide the key range a scan may send beside its filter, or ``None`` for none.
+
+    A key range is planned only when the terms on the key columns are exactly, in key
+    order, equalities of a prefix of the key columns (one per column), optionally
+    followed by a range on the next key column (at most one lower and one upper bound,
+    not empty), and no term names a later key column. Every column of the prefix holds a
+    string, an integer, a timestamp or a date; the range column an integer, a timestamp
+    or a date. Any other shape (a gap in the prefix, a key column with an equality and a
+    range, two bounds on one side, an empty range, a term on a key column after the
+    range, another type) plans none. Terms on other columns do not matter: the filter
+    still applies every term, so the key range only narrows what is read.
+
+    Args:
+        terms: The scan's terms (``_scan_terms``), each a plain column equal to, or
+            ordered against, a value.
+        key_columns: The table's key columns in key order.
+        column_types: The type of each column as SpiralDB stores it.
+
+    Returns:
+        The plan, or ``None`` when the scan sends the filter alone.
+    """
+    by_column: dict[str, list[Term]] = {}
+    for term in terms:
+        by_column.setdefault(term.path.column, []).append(term)
+    prefix: list[Term] = []
+    lower: Term | None = None
+    upper: Term | None = None
+    covered = 0  # the key columns the plan accounts for
+    for column in key_columns:
+        on_column = by_column.get(column, [])
+        if not on_column:
+            break
+        arrow_type = column_types[column]
+        equalities = [t for t in on_column if t.operator == EQUALS]
+        if equalities:
+            if len(on_column) > 1 or not _is_key_equality_type(arrow_type):
+                return None
+            prefix.append(equalities[0])
+            covered += 1
+            continue
+        if not is_range_type(arrow_type):
+            return None
+        lowers = [t for t in on_column if t.operator in (">", ">=")]
+        uppers = [t for t in on_column if t.operator in ("<", "<=")]
+        if len(lowers) > 1 or len(uppers) > 1:
+            return None
+        lower = lowers[0] if lowers else None
+        upper = uppers[0] if uppers else None
+        if lower is not None and upper is not None:
+            low = _bound_order_value(lower, arrow_type)
+            high = _bound_order_value(upper, arrow_type)
+            if low > high or (
+                low == high and (lower.operator == ">" or upper.operator == "<")
+            ):
+                return None
+        covered += 1
+        break
+    if any(column in by_column for column in key_columns[covered:]):
+        return None
+    if not prefix and lower is None and upper is None:
+        return None
+    return KeyRangePlan(tuple(prefix), lower, upper)
+
+
+def _key_range(
+    plan: KeyRangePlan, column_types: Mapping[str, pa.DataType]
+) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK key range, untyped
+    """Return the SDK's key range of ``plan``.
+
+    A bound of SpiralDB compares a key by as many leading columns as the bound holds,
+    so the prefix alone, inclusive, takes every key that starts with it, and a bound of
+    the prefix and a range value takes or leaves every key that starts with both.
+
+    Args:
+        plan: A plan of ``key_range_plan``.
+        column_types: The type of each column as SpiralDB stores it.
+    """
+
+    def literal(term: Term) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK expression
+        return _literal(term.value, column_types[term.path.column])
+
+    prefix = tuple(literal(term) for term in plan.prefix)
+    whole = sp.KeyBound(prefix, inclusive=True) if prefix else None
+    start = whole
+    if plan.lower is not None:
+        start = sp.KeyBound(
+            (*prefix, literal(plan.lower)), inclusive=plan.lower.operator == ">="
+        )
+    end = whole
+    if plan.upper is not None:
+        end = sp.KeyBound(
+            (*prefix, literal(plan.upper)), inclusive=plan.upper.operator == "<="
+        )
+    return sp.KeyRange(start, end)
+
+
 def _equals(array: Any, value: Any) -> Any:
     """Return where ``array`` equals ``value``, as SpiralDB compares: floats as 64-bit
     numbers, ``0.0`` not equal to ``-0.0`` and NaN equal to NaN; a null is no match.
@@ -548,7 +684,8 @@ class SpiralDBTable:
         predicate = None
         # Every equality compared here, in the order given: two of one column both hold.
         local: list[tuple[str, object]] = []
-        for term in _scan_terms(where):
+        terms = _scan_terms(where)
+        for term in terms:
             column, value = term.path.column, term.value
             column_type = reading.found.field(column).type
             if term.operator != EQUALS:
@@ -565,9 +702,13 @@ class SpiralDBTable:
                 continue
             equals = sp.eq(sp.column(column), literal)
             predicate = equals if predicate is None else sp.and_(predicate, equals)
+        column_types = {field.name: field.type for field in reading.found}
+        plan = key_range_plan(terms, list(table.key_columns), column_types)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
                 filter=predicate,
+                # Only narrows what is read: the filter still applies every term.
+                key_ranges=None if plan is None else [_key_range(plan, column_types)],
                 # The limit counts rows that match every condition.
                 limit=None if local else limit,
                 batch_rows=_SCAN_BATCH_ROWS,

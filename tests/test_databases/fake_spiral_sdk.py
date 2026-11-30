@@ -23,7 +23,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -104,6 +104,7 @@ class ScanRecord:
     columns: list[str] | None
     filter: Any
     limit: int | None
+    key_ranges: list[KeyRange] | None = None
     batches_read: int = 0
     closed: bool = False
 
@@ -594,6 +595,69 @@ def and_(left: FakePredicate, right: FakePredicate) -> FakePredicate:
     return FakePredicate(left.terms + right.terms)
 
 
+class KeyBound(NamedTuple):
+    """Stands in for ``spiral.KeyBound``: a key or a key prefix, in key order."""
+
+    values: tuple[_Literal, ...]
+    inclusive: bool = True
+
+
+class KeyRange(NamedTuple):
+    """Stands in for ``spiral.KeyRange``; an absent bound leaves that end open."""
+
+    start: KeyBound | None = None
+    end: KeyBound | None = None
+
+
+def _in_key_range(rows: pa.Table, keys: list[str], key_range: KeyRange) -> list[bool]:
+    """Return which rows lie in ``key_range`` (``key-range``).
+
+    A bound compares a key by as many leading key columns as it holds values, as
+    SpiralDB does: the prefix ``("a",)``, inclusive, takes every key that starts with
+    ``"a"`` at either end.
+    """
+    width = max(
+        (len(b.values) for b in key_range if b is not None), default=0
+    )
+    columns: list[list[Any]] = []
+    for name, position in zip(keys, range(width)):
+        stored: Any = rows.column(name)
+        for bound in key_range:
+            if bound is not None and position < len(bound.values):
+                if stored.type != bound.values[position].type:
+                    raise SpiralError(
+                        "key range is unsupported: requires the key column's dtype, got "
+                        f"{bound.values[position].type} for {stored.type}"
+                    )
+        if pa.types.is_temporal(stored.type):
+            stored = stored.cast(
+                pa.int32() if pa.types.is_date32(stored.type) else pa.int64()
+            )
+        columns.append(stored.to_pylist())
+    wanted: list[bool] = []
+    for row in range(rows.num_rows):
+        key = tuple(column[row] for column in columns)
+        inside = True
+        if key_range.start is not None:
+            bound = tuple(_bound_value(v) for v in key_range.start.values)
+            head = key[: len(bound)]
+            inside = head >= bound if key_range.start.inclusive else head > bound
+        if inside and key_range.end is not None:
+            bound = tuple(_bound_value(v) for v in key_range.end.values)
+            head = key[: len(bound)]
+            inside = head <= bound if key_range.end.inclusive else head < bound
+        wanted.append(inside)
+    return wanted
+
+
+def _bound_value(value: _Literal) -> Any:
+    """Return a bound's value as ``_in_key_range`` compares it: temporal as a count."""
+    if pa.types.is_temporal(value.type) and not isinstance(value.value, int):
+        width = pa.int32() if pa.types.is_date32(value.type) else pa.int64()
+        return pa.scalar(value.value, value.type).cast(width).as_py()
+    return value.value
+
+
 # -------------------------------------------------------------------------------- the client
 
 
@@ -686,9 +750,18 @@ class FakeKeyedTable:
         filter: FakePredicate | None = None,
         limit: int | None = None,
         batch_rows: int | None = None,
+        key_ranges: list[KeyRange] | None = None,
     ) -> FakeScan:
-        """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``)."""
+        """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
+        ``key-range``)."""
         rows = self._store.read(self.resource_id, self._version)
+        if key_ranges is not None:
+            # One range is all Orcapod sends; several would be replayed in turn.
+            parts = [
+                rows.filter(pa.array(_in_key_range(rows, self._table["keys"], r)))
+                for r in key_ranges
+            ]
+            rows = pa.concat_tables(parts) if parts else rows.slice(0, 0)
         for name, wanted, op in filter.terms if filter else ():
             if rows.schema.field(name).type != wanted.type:
                 raise SpiralError(
@@ -727,6 +800,7 @@ class FakeKeyedTable:
             columns,
             filter,
             limit,
+            None if key_ranges is None else list(key_ranges),
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
@@ -933,6 +1007,8 @@ fake_module = types.SimpleNamespace(
     gt=gt,
     gte=gte,
     and_=and_,
+    KeyBound=KeyBound,
+    KeyRange=KeyRange,
     drop_column=drop_column,
 )
 
