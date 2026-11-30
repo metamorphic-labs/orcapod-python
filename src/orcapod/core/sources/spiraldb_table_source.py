@@ -156,7 +156,8 @@ def _joined(tables: list["pa.Table"]) -> "pa.Table":
     """Return ``tables`` (one schema) as one table of one chunk per column, in order.
 
     One chunk, so that the rows handed on one by one are sliced from a single array
-    (ITL-1799). The copy is of one chunk of a read, at most ``batch_rows`` rows.
+    (ITL-1799). The copy is of one joined chunk of a read (``_chunks``): at most
+    ``batch_rows`` rows and ``_CHUNK_BYTES`` bytes.
     """
     return tables[0] if len(tables) == 1 else pa.concat_tables(tables).combine_chunks()
 
@@ -1151,11 +1152,15 @@ class SpiralDBTableSource(RootSource):
 
         SpiralDB may send a scan in batches much smaller than asked for (about 1,000
         rows), and provenance has a fixed cost per chunk, so small reader batches are
-        joined (ITL-1799) and large ones sliced. A chunk is handed on once it holds
-        ``batch_rows`` rows or ``_CHUNK_BYTES`` bytes, or the scan ends, so a streamed
-        read holds at most one chunk and the reader batch being taken. Rows and values
-        are the reader's, in its order; no row is read that the scan would not read.
-        Each reader batch is checked when it is taken, before it joins a chunk.
+        joined (ITL-1799) and large ones sliced. A joined chunk holds at most
+        ``batch_rows`` rows and ``_CHUNK_BYTES`` bytes: rows held are handed on before
+        a reader batch that would take them over the byte bound, and a reader batch
+        gives a joined chunk only the rows that fill it. The rest of a reader batch is
+        handed on in slices of it, never copied, so a reader batch larger than the byte
+        bound is handed on as it was before. A streamed read holds at most one joined
+        chunk and the reader batch being taken. Rows and values are the reader's, in
+        its order; no row is read that the scan would not read. Each reader batch is
+        checked when it is taken, before any of its rows is handed on.
 
         Raises:
             ValueError: If a batch's columns differ from the source's schema.
@@ -1168,25 +1173,32 @@ class SpiralDBTableSource(RootSource):
             rows = self._checked_rows(batch)
             if not rows.num_rows:
                 continue
-            held.append(rows)
-            held_rows += rows.num_rows
-            held_bytes += rows.nbytes
-            if held_rows < size and held_bytes < _CHUNK_BYTES:
-                continue
-            joined = _joined(held)
+            if held and held_bytes + rows.nbytes > _CHUNK_BYTES:
+                yield _joined(held)
+                held, held_rows, held_bytes = [], 0, 0
             start = 0
-            # Full chunks of ``size`` rows; a part below ``size`` is kept for the next
-            # chunk, unless the bytes bound was reached.
-            while joined.num_rows - start >= size:
-                yield joined.slice(start, size)
+            if held:
+                # Only the rows that fill the held chunk; the batch is within the
+                # byte bound with them (above).
+                part = rows.slice(0, min(size - held_rows, rows.num_rows))
+                held.append(part)
+                held_rows += part.num_rows
+                held_bytes += part.nbytes
+                start = part.num_rows
+                if held_rows == size:
+                    yield _joined(held)
+                    held, held_rows, held_bytes = [], 0, 0
+            # Whatever is left of the batch: full chunks as slices of it, the rest held
+            # (nothing is held here unless the whole batch went into the held chunk).
+            while rows.num_rows - start >= size:
+                yield rows.slice(start, size)
                 start += size
-            rest = joined.slice(start)
-            if rest.num_rows and held_bytes >= _CHUNK_BYTES:
-                yield rest
-                rest = rest.slice(rest.num_rows)
-            held = [rest] if rest.num_rows else []
-            held_rows = rest.num_rows
-            held_bytes = rest.nbytes if rest.num_rows else 0
+            if start < rows.num_rows:
+                rest = rows.slice(start)
+                if rest.nbytes >= _CHUNK_BYTES:
+                    yield rest
+                else:
+                    held, held_rows, held_bytes = [rest], rest.num_rows, rest.nbytes
         if held:
             yield _joined(held)
 

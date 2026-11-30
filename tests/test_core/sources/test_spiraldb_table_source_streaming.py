@@ -170,6 +170,69 @@ class TestNoRowIsReadUntilAsked:
         assert source.as_table(all_info=True).equals(expected, check_metadata=True)
         assert _streamed(source) == expected_rows
 
+    def test_two_batches_are_not_joined_past_the_byte_bound(self, project, monkeypatch):
+        """Held rows are handed on before a batch that would take them past the bound.
+
+        The bound is one and a half 2-row scan batches: the first two are not joined,
+        the last (1 row) joins the second, and no joined chunk exceeds the bound.
+        """
+        source = SpiralDBTableSource(_PROJECT, "event", tag_only_columns=True)
+        checked = source._checked_rows  # pyright: ignore[reportPrivateUsage]
+        sizes: list[int] = []
+
+        def record(batch: pa.RecordBatch) -> pa.Table:
+            """Check ``batch`` as the source does, recording its size in bytes."""
+            rows = checked(batch)
+            sizes.append(rows.nbytes)
+            return rows
+
+        monkeypatch.setattr(source, "_checked_rows", record)
+        list(source._batch_streams())  # pyright: ignore[reportPrivateUsage]
+        bound = max(sizes) * 3 // 2
+        monkeypatch.setattr(spiraldb_table_source, "_CHUNK_BYTES", bound)
+        joined = spiraldb_table_source._joined  # pyright: ignore[reportPrivateUsage]
+        joined_bytes: list[int] = []
+
+        def join(tables: list[pa.Table]) -> pa.Table:
+            """Join ``tables`` as the source does, recording the joined size."""
+            result = joined(tables)
+            joined_bytes.append(result.nbytes)
+            return result
+
+        monkeypatch.setattr(spiraldb_table_source, "_joined", join)
+
+        # About the non-public batching: no public method shows the batch sizes.
+        chunks = [s.as_table().num_rows for s in source._batch_streams()]  # pyright: ignore[reportPrivateUsage]
+
+        assert chunks == [2, 3]
+        assert joined_bytes and max(joined_bytes) <= bound
+
+    def test_a_join_copies_only_the_rows_of_one_chunk(self, project, monkeypatch):
+        """A batch that completes a chunk gives it only the rows it lacks.
+
+        Scan batches of 3 rows, ``batch_rows=4``: the first chunk joins 3 rows and 1,
+        never the whole second batch.
+        """
+        monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 3)
+        joined = spiraldb_table_source._joined  # pyright: ignore[reportPrivateUsage]
+        joins: list[list[int]] = []
+
+        def record(tables: list[pa.Table]) -> pa.Table:
+            """Join ``tables`` as the source does, recording their row counts."""
+            joins.append([t.num_rows for t in tables])
+            return joined(tables)
+
+        monkeypatch.setattr(spiraldb_table_source, "_joined", record)
+        source = SpiralDBTableSource(
+            _PROJECT, "event", batch_rows=4, tag_only_columns=True
+        )
+
+        # About the non-public batching: no public method shows the batch sizes.
+        chunks = [s.as_table().num_rows for s in source._batch_streams()]  # pyright: ignore[reportPrivateUsage]
+
+        assert chunks == [4, 1]
+        assert joins == [[3, 1], [1]]
+
     def test_a_byte_bound_hands_on_wide_rows_before_batch_rows(
         self, project, monkeypatch
     ):
