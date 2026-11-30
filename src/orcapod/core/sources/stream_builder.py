@@ -340,9 +340,11 @@ def key_row_identifier(key: Sequence[tuple[str, object]]) -> str:
 
     The canonical JSON object of the key columns in the declared key order, with no
     spaces: ``{"unit":"u1","time":1700000000}``. It handles composite keys and keeps
-    value types apart (``17`` and ``"17"`` differ). This is the one definition of the
-    form (ITL-1154): ``row_identifiers`` writes the same text over whole columns
-    (ITL-1790), and a test checks the two agree byte for byte.
+    value types apart (``17`` and ``"17"`` differ). This function defines the canonical
+    key text (ITL-1154). ``row_identifiers`` writes the same text for whole columns
+    (ITL-1790). The ``TestByteIdentity`` property tests in
+    ``test_record_ids_in_arrow.py`` check byte-for-byte agreement over generated keys
+    in CI.
 
     Args:
         key: ``(column, value)`` pairs in the declared key order; each value a
