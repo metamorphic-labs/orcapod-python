@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
+from weakref import ref
 
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
@@ -122,10 +123,13 @@ def _leaf_object(stream: cp.StreamProtocol) -> cp.StreamProtocol:
     return stream
 
 
-def _call_id(
-    pod: object, inputs: Iterable[StreamProtocol]
-) -> tuple[int, tuple[int, ...]]:
-    return id(pod), tuple(id(stream) for stream in inputs)
+def _capture_object_ref(value: object) -> Callable[[], object | None]:
+    """Track object identity without retaining coalesced calls where possible."""
+    try:
+        return ref(value)
+    except TypeError:
+        # A user implementation of a pod or stream protocol may use slots.
+        return lambda: value
 
 
 def _has_execution_binding(stream: StreamProtocol) -> bool:
@@ -338,7 +342,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._leaf_names_by_object: dict[tuple[bool, int], dict[str, None]] = {}
         self._capture_owner = object()
         self._capture_nodes: dict[str, StreamProtocol] = {}
-        self._captured_calls: dict[tuple[int, tuple[int, ...]], str] = {}
+        self._captured_calls: dict[
+            tuple[int, ...], tuple[str, tuple[Callable[[], object | None], ...]]
+        ] = {}
         # Topology graph — vertices and edges are node-key strings.
         # Additive: persists and grows across multiple with-blocks.
         self._capture_graph: "nx.DiGraph[str]" = nx.DiGraph()
@@ -549,6 +555,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     ) -> tuple[str, Callable[[], None]]:
         """Check the entire capture and return its publication callback."""
         key, input_keys, node, leaves = self._validate_invocation(invocation, imported)
+        call = (invocation.pod, *invocation.input_streams)
+        call_id = tuple(map(id, call))
+        previous_key = self._captured_call_key(call, call_id)
+        if previous_key is not None and previous_key != key:
+            raise InconsistentSourceError(
+                "Capturing the same pod and input objects under a different graph key "
+                "is not supported yet (ITL-1559). Create a new descriptor for the "
+                "rewired inputs."
+            )
         unbound_leaves = {
             leaf_key
             for leaf_key, stream, _ in leaves.values()
@@ -595,9 +610,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     stream._capture_owner = self._capture_owner
             for name, (leaf_key, stream, slot) in leaves.items():
                 self._remember_leaf(name, leaf_key, stream, slot)
-            self._captured_calls[_call_id(invocation.pod, invocation.input_streams)] = (
-                key
-            )
+            if previous_key is None:
+                self._captured_calls[call_id] = (
+                    key,
+                    tuple(map(_capture_object_ref, call)),
+                )
             self._remember_invocation(key, invocation, input_keys)
             previous_node = self._capture_nodes.get(key)
             if self._invocation_lut[key] is invocation and (
@@ -613,11 +630,26 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         return key, publish
 
+    def _captured_call_key(
+        self, call: tuple[object, ...], call_id: tuple[int, ...]
+    ) -> str | None:
+        """Look up the capture only while the original call objects match."""
+        entry = self._captured_calls.get(call_id)
+        if entry is None:
+            return None
+        key, objects = entry
+        if all(
+            reference() is value for reference, value in zip(objects, call, strict=True)
+        ):
+            return key
+        return None
+
     def _held_key(self, stream: StreamProtocol) -> str | None:
         if self._node_graph is not None and self._node_graph._contains_node(stream):  # pyright: ignore[reportPrivateUsage]  # capture checks the receiving graph's objects
             return str(node_key_in(self._node_graph, stream))  # pyright: ignore[reportArgumentType]  # membership proved above
         if isinstance(stream, StreamBase) and stream._was_recorded_by(self):
-            return self._captured_calls.get(_call_id(stream.producer, stream.upstreams))
+            call = (stream.producer, *stream.upstreams)
+            return self._captured_call_key(call, tuple(map(id, call)))
         return None
 
     def _prepare_wire_keys(
@@ -680,6 +712,16 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                         f"{receiver} from its slot, or pass the source itself."
                     )
                 if current is stream:
+                    if (
+                        self.source_node_class is SourceNode
+                        and isinstance(current, StreamBase)
+                        and current._compiled_graph_key is not None
+                    ):
+                        raise InconsistentSourceError(
+                            f"Capturing compiled blueprint step {current.label!r} "
+                            "is not supported yet (ITL-1559). Pass the original "
+                            "invocation stream to add a downstream step."
+                        )
                     resolved = held
             elif (
                 held is not None

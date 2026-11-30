@@ -206,15 +206,17 @@ key, the same edge set, the same execution grouping, and `main`'s label choice (
 Row 83 records main's erroneous commutative hashes for declared ordered
 operators. Rebuilding those captures uses ordered hashes. Existing saved jobs
 retain their recorded hashes and can still read their prior rows. Row 85
-records a pending choice between the held-node rule and main's saved blueprint
-projection.
+refuses capture from a held compiled blueprint step pending a decision on
+main's saved blueprint projection. Row 87 refuses a second call on the same
+pod and input objects when their graph key has changed.
 
 **R4. What this document does not decide is refused.** Where `main` refuses, step 3 keeps
 `main`'s error. The classifier resolves each input before deriving a name or computing a
 key. The kinds are:
 
-- This graph's own recorded invocation stream, compiled node or slot. A step built inside
-  the receiving graph links to it. An outside-built stream over it follows row 15.
+- This graph's own recorded invocation stream, compiled job node or slot. A step built
+  inside the receiving graph links to it. An outside-built stream over it follows row 15.
+  A later blueprint capture from its own compiled step is refused under row 85.
 - A foreign node, slot or invocation stream. This includes standalone job slots,
   bound and unbound job objects, blueprint objects, and nodes and slots restored from
   either file format. The same refusal applies through a prebuilt stream or a live wrapper.
@@ -256,6 +258,8 @@ Every new refusal raises `InconsistentSourceError` before anything is recorded o
 | A slot and a step share a legacy execution identity at capture or bind | 67 | `Slot 'x' and an in-graph step share a legacy execution identity. Capture the step inside the graph and reuse its output (ITL-1559).` |
 | Two slots share a legacy execution identity at capture or bind | 67, 74 | `Slots 'x' and 'y' share a legacy execution identity. Bind distinct sources to the slots, or read through one slot and branch from it (ITL-1559).` |
 | A declaration and a direct capture read the exact same source under one name | 53–54 | `The same source object is already declared under slot 'x'. Use the slot declaration or capture the source directly (ITL-1559).` |
+| Later capture from a compiled blueprint step | 85 | `Capturing compiled blueprint step 'first' is not supported yet (ITL-1559). Pass the original invocation stream to add a downstream step.` |
+| Same pod and input objects resolve to a different graph key | 87 | `Capturing the same pod and input objects under a different graph key is not supported yet (ITL-1559). Create a new descriptor for the rewired inputs.` |
 
 The unknown-input error is `Capturing an input of type '<type>' is not supported yet
 (ITL-1559). Pass a source or a supported stream.` The loaded graph error is `Capturing into
@@ -366,8 +370,9 @@ each snippet with its raw result. In the "Decision" column, **Refuse (change)** 
 | 82 | Capture a user-defined commutative join on `(a, b)` as `first` and on `(b, a)` as `second`. Capture `adjusted` over the second call. | One join, two downstream rows | Before the fix, two join vertices and no visible downstream rows despite two successful computations | `a`, `b` | Declared symmetry groups both calls under `first` | Main's bytes | **Accept** both calls using one graph vertex. Apply the declared argument grouping to built-in and user-defined operators. |
 | 83 | Capture a custom operator declaring a tuple and selecting its first argument, then reverse the arguments. | Silently keeps only the first branch. | Both branches run. | `a`, `b` | Same tuple of upstream keys | Rebuilt jobs write ordered hashes. Each revision reads the other's saved job and rows. | **Accept** both ordered branches. |
 | 84 | Reconstruct a two-step invocation graph with a foreign node substituted for the first output and used as the second input. | Invocation graphs carry no positional outputs. | Refuses the foreign object with the direct-capture diagnostic. | None (foreign) | — | Nothing | **Refuse** the substitution. An intact export reconstructs normally. |
-| 85 | In a later blueprint capture, feed a held compiled node into a new step. | Adds an implicit slot and the new step exposes no rows when only the original source is bound. | Links to the held node and exposes the downstream rows. | No new leaf under R4 | The held node's key under R4 | Differs from main under R3 | **Decision pending**. Preserve main's separate slot, edge, bytes and binding behavior, or approve the direct link and corresponding saved topology and results. Using the original invocation stream already gives matching bytes and rows. |
+| 85 | In a later blueprint capture, feed a held compiled step into a new step. | Adds an implicit slot and the new step exposes no rows when only the original source is bound. | Refuses the capture. The original invocation stream works. | None | Held compiled blueprint step | Nothing from the refused capture | **Refuse** pending the developer's decision in §10. Use the original invocation stream. |
 | 86 | Capture a downstream step from a standalone operator descriptor in a blueprint. | Accepts it as an implicit input and runs with a compatible concrete binding. | = main | `<label>:<content digest>` | One leaf | = main | **Accept** the independent schema descriptor. |
+| 87 | Capture a projection over a standalone descriptor, rewire the descriptor and call the same projection again while holding its first output. | Can misroute downstream captures or fail to instantiate the resulting blueprint. | Refuses the second projection call. Earlier and later uses of the first output read the first slot. | Original slot only | The same call objects would resolve to a different key | Nothing from the refused capture | **Refuse** before publishing a second call. Create a new descriptor for the rewired inputs. |
 
 Section 7.2 records the public membership decision and adjacency results.
 
@@ -388,6 +393,8 @@ Section 7.2 records the public membership decision and adjacency results.
 | 67, 74 | Binding or capture would give two slots, or a slot and a step, one legacy execution identity | Use distinct bindings, or capture the step inside the graph and reuse its output | Step 6 of ITL-1559 |
 | 69 | Binding another graph’s live output | Pass the source itself or use `node.as_source()` for stored results | — |
 | 70–72 | Additive capture into a job-derived blueprint, reuse of a foreign declaration, or taking a held name | Rebuild from live code, create a declaration for each receiver, or choose a distinct name | — |
+| 85 | Late capture using a compiled blueprint step | Pass the original invocation stream | Developer decision in section 10 |
+| 87 | Recapture using the same pod and descriptor after a rewire changes the graph key | Create a new descriptor for the rewired inputs | — |
 
 Tests and documentation samples on `main` that use one of these routes, found by running
 `main` at `813c5110` with a probe that records each refused route (every test file that
@@ -541,8 +548,9 @@ The follow-up examples use the same notation:
 | 82 | Subclass `Join` and capture it over `(a, b)` then `(b, a)` using the same roots. Read `adjusted` from the second call. | The run computes two rows, `adjusted` exposes `[206, 307]` in either mode, and a load-only run exposes the same rows. Main and step 3 save identical bytes. |
 | 83 | Override `argument_symmetry` with a tuple and select its first operand. Reverse the two inputs with distinct values. | Both graph kinds expose `first=[6,8]` and `second=[16,18]` in either mode. Main exposes only `first`. |
 | 84 | Submit the mismapped outputs via a new invocation graph or a replacement of a valid export. | Both receivers reject the foreign output as in row 55. The unmodified export reconstructs all three vertices. |
-| 85 | In a second blueprint capture, compare the held compiled node and the original invocation stream. | The original stream saves main's bytes and both revisions expose `[7,9]`. The held node saves a direct edge and exposes `[7,9]`; main saves an implicit slot and exposes `[]`. |
+| 85 | In a second blueprint capture, compare the held compiled step and the original invocation stream. | The compiled step is refused and the saved blueprint is byte-identical before and after that capture. The original invocation stream saves main's bytes and both revisions expose `[7, 9]`. |
 | 86 | Capture from a standalone join descriptor and bind its implicit slot to a concrete source. | Blueprint topology and saved bytes equal main's. Both modes expose `[8,9]`. |
+| 87 | Hold a projection over a standalone join, attach an early consumer, change the join from `(a, b)` to `(a, b, b)`, and call the same projection again. | Capture refuses the second call. An early and a late consumer of the first projection both read from its original slot in sync and async. |
 
 ## 9. Which rule would have prevented each review's finding
 
@@ -604,6 +612,14 @@ records. The saved job changed from 6,857 to 6,841 bytes with version and run ID
 pinned. The run URI changed from `job@af03287e39c266ad` to `job@3dd6f83f7f5c657e`.
 CSV/Delta reads in both directions reproduced the writer’s stored rows. Approving
 the alternative would accept the saved-byte, run-URI and stored-row changes.
+
+**Row 85.** Step 3 refuses late capture from a compiled blueprint step. Enabling the
+direct link would save three vertices with an edge from `first` to `second`.
+Main saves four vertices with a separate implicit slot feeding `second`. In the sync and async review fixture,
+with the writer version pinned, the saved blueprint would change from 6,317 to
+5,114 bytes. With only the original source bound, `second` would return `[7, 9]`
+instead of `[]`. The original invocation stream already saves identical
+5,123-byte blueprints and returns `[7, 9]` on both revisions.
 
 ## 11. Questions and the developer's answers (2026-11-29)
 
@@ -746,7 +762,9 @@ sync and async where the graph runs.
 | 82 | `test_r82_reversed_custom_join_keeps_downstream_rows`, `test_custom_operator_execution_matrix` | Both run modes keep the second call's downstream rows, and job files match main. |
 | 83 | `test_r83_ordered_custom_operator_keeps_both_branches`, `test_custom_operator_execution_matrix`, `test_saved_jobs_read_each_others_stores` | Reversal of a declared tuple produces a separate branch. Both revisions read the results in either revision's saved job. |
 | 84 | `test_r84_import_refuses_a_foreign_invocation_output` | A foreign output cannot claim a prior output position in either receiver. |
-| 85–86 | `test_blueprint_capture_boundary_against_main` | Both run modes compare capture topology, exposed rows and saved bytes against main, including the pending held-node decision. |
+| 85 | `test_r85_refuses_late_capture_of_compiled_blueprint_step`, `test_blueprint_capture_boundary_against_main` | Both modes verify the atomic refusal and compare the original invocation stream's topology, rows and bytes against main. |
+| 86 | `test_blueprint_capture_boundary_against_main` | A standalone descriptor's topology, rows and saved bytes match main in both modes. |
+| 87 | `test_r87_refuses_recapturing_projection_over_rewired_descriptor` | Both modes refuse the ambiguous capture and use the original projection for early and late consumers. |
 
 Property tests:
 

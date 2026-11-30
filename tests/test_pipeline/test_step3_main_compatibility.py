@@ -28,7 +28,7 @@ from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
 from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.core.nodes.operator_node import OperatorNode
 from orcapod.core.nodes.source_node import slot_name_for
-from orcapod.core.operators import Join, SelectDataColumns
+from orcapod.core.operators import Join, SelectDataColumns, SelectTagColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import InconsistentSourceError, UnboundSourceError
 from orcapod.pipeline import StatusObserver
@@ -487,19 +487,19 @@ def increment(out: int) -> int:
     return out + 1
 
 
+def tagged(name: str, value: int) -> DictSource:
+    return DictSource(
+        [{"id": 1, "x": value}, {"id": 2, "x": value + 1}],
+        source_id=name,
+        tag_columns=["id", "x"],
+        tag_only_columns=["id"],
+    )
+
+
 def blueprint_boundary_case(directory: Path, case: str, mode: str) -> dict[str, Any]:
     graph = Pipeline("boundary")
     bindings: dict[str, StreamProtocol]
     if case == "standalone":
-
-        def tagged(name: str, value: int) -> DictSource:
-            return DictSource(
-                [{"id": 1, "x": value}, {"id": 2, "x": value + 1}],
-                source_id=name,
-                tag_columns=["id", "x"],
-                tag_only_columns=["id"],
-            )
-
         external = OperatorNode(
             Join(), (tagged("a", 3), tagged("b", 3)), label="external"
         )
@@ -533,7 +533,7 @@ def blueprint_boundary_case(directory: Path, case: str, mode: str) -> dict[str, 
     }
 
 
-@pytest.mark.parametrize("case", ["held", "invocation", "standalone"])
+@pytest.mark.parametrize("case", ["invocation", "standalone"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 def test_blueprint_capture_boundary_against_main(
     tmp_path: Path, baseline: Path | None, case: str, mode: str
@@ -541,17 +541,84 @@ def test_blueprint_capture_boundary_against_main(
     args = ("blueprint", str(tmp_path), case, mode)
     actual = probe(ROOT / "src", *args)
     assert actual["rows"] == ([8, 9] if case == "standalone" else [7, 9])
-    if baseline is None:
-        return
-    main = probe(baseline, *args)
-    if case == "held":
-        # R3 and R4 give different answers for the held compiled node.
-        assert main["rows"] == []
-        assert actual["predecessors"] == ["first"]
-        assert main["predecessors"] != actual["predecessors"]
-        assert main["saved"] != actual["saved"]
-    else:
-        assert actual == main
+    if baseline is not None:
+        assert actual == probe(baseline, *args)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_r85_refuses_late_capture_of_compiled_blueprint_step(
+    tmp_path: Path, baseline: Path | None, mode: str
+) -> None:
+    a = source("a", 3)
+    with Pipeline("boundary") as graph:
+        first = double.pod(a, label="first")
+
+    path = tmp_path / "preserved.json"
+    with patch("orcapod.__version__", "0.4.0"):
+        graph.save(path)
+        recorded = path.read_bytes()
+        with graph:
+            with pytest.raises(
+                InconsistentSourceError,
+                match="compiled blueprint step 'first'.*original invocation stream",
+            ):
+                _ = increment.pod(graph.first, label="second")
+        graph.save(path)
+    assert path.read_bytes() == recorded
+    assert set(graph.nodes) == {"a", "first"}
+
+    with graph:
+        _ = increment.pod(first, label="second")
+    job = PipelineJob.from_pipeline(
+        graph, sources={"a": a}, database=InMemoryArrowDatabase()
+    )
+    assert run_job(job, mode).ok
+    assert sorted(job.second.as_table()["result"].to_pylist()) == [7, 9]
+    if baseline is not None:
+        legacy = probe(baseline, "blueprint", str(tmp_path), "held", mode)
+        invocation = probe(baseline, "blueprint", str(tmp_path), "invocation", mode)
+        assert legacy["rows"] == []
+        assert legacy["predecessors"] != invocation["predecessors"] == ["first"]
+        assert legacy["saved"] != invocation["saved"]
+        assert len(legacy["nodes"]) == 4
+
+
+@function_pod(output_keys="out")
+def triple(x: int) -> int:
+    return x * 3
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_r87_refuses_recapturing_projection_over_rewired_descriptor(mode: str) -> None:
+    a, b = tagged("a", 3), tagged("b", 3)
+    descriptor = OperatorNode(Join(), (a, b), label="external")
+    slot = slot_name_for(descriptor)
+    projection = SelectTagColumns(["id"])
+    with Pipeline("rewired") as graph:
+        first = projection(descriptor, label="original")
+        _ = double.pod(first, label="early")
+        descriptor.upstreams = (a, b, b)
+        assert slot_name_for(descriptor) != slot
+        with pytest.raises(
+            InconsistentSourceError,
+            match="different graph key.*new descriptor",
+        ):
+            _ = projection(descriptor, label="rewired")
+        _ = triple.pod(first, label="late")
+
+    assert set(graph.nodes) == {slot, "original", "early", "late"}
+    for label in ("early", "late"):
+        assert {node.label for node in graph.dag.predecessors(graph.nodes[label])} == {
+            "original"
+        }
+    job = PipelineJob.from_pipeline(
+        graph,
+        sources={slot: tagged("replacement", 30)},
+        database=InMemoryArrowDatabase(),
+    )
+    assert run_job(job, mode).ok
+    assert sorted(job.early.as_table()["out"].to_pylist()) == [60, 62]
+    assert sorted(job.late.as_table()["out"].to_pylist()) == [90, 93]
 
 
 def cross_store_case(

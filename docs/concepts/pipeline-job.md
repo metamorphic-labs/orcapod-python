@@ -460,6 +460,10 @@ use `pipeline.nodes[label]`. The DAG and its vertex listing contain their own
 compiled nodes. Using `in` with a foreign stream, node or invocation raises
 `UndefinedGraphMembershipError`. Change the topology through the pipeline API.
 
+To add a downstream step in a later blueprint capture, keep and pass the stream
+returned by the original pod call. Using the compiled blueprint step as an
+input raises `InconsistentSourceError`.
+
 Every job also carries its blueprint as `job.pipeline`.
 
 ## Seeing the graph
