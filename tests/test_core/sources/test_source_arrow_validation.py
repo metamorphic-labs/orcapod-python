@@ -1448,12 +1448,11 @@ def test_spiral_validates_reserved_null_in_an_empty_scan_batch(
         external.write(table)
         external.record(schema)
         source = SpiralDBTableSource("project", "rows", tag_only_columns=True)
-        handle = source._lookup_table()  # pyright: ignore[reportPrivateUsage]  # intercept the scan boundary
+        handle = source._pinned_table()  # pyright: ignore[reportPrivateUsage]  # intercept the scan boundary
         invalid = schema.append(pa.field("__unused", pa.null()))
         batch = pa.RecordBatch.from_arrays(
             [pa.array([], f.type) for f in invalid], schema=invalid
         )
-        monkeypatch.setattr(source, "_lookup_table", lambda: handle)
         monkeypatch.setattr(handle, "scan_batches", lambda **kwargs: iter([batch]))
         with pytest.raises(
             InputValidationError, match=r"'__unused'.*declare a supported nullable type"

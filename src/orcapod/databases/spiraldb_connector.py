@@ -470,6 +470,10 @@ class SpiralDBTable:
     each (ITL-1350). The handle is a snapshot: the id, key columns and version come with
     the lookup, and the schema and rows are those of that version. Look the table up
     again to see a newer version, or a table dropped and created again since.
+
+    spiral-sdk's keyed table handle is an exact, immutable snapshot, so what is worked
+    out for one version (the SDK's handle of it, its schema and its recorded schema) is
+    kept and reused by every later read of that version (ITL-1774).
     """
 
     def __init__(
@@ -480,6 +484,20 @@ class SpiralDBTable:
         self._table = table
         self._table_name = table_name
         self._readings: dict[str, _Reading] = {}
+        # The SDK's handle of each other version opened (``_at``), by version.
+        self._versions: dict[str, Any] = {}
+
+    def with_connector(self, connector: SpiralDBConnector) -> SpiralDBTable:
+        """Return this table read through ``connector``, which shares its SDK client.
+
+        What was worked out per version is shared: a snapshot never changes.
+
+        Args:
+            connector: A connector on the same SDK client (``share_client``).
+        """
+        duplicate = copy(self)
+        duplicate._connector = connector
+        return duplicate
 
     def _reading(self, table: Any) -> _Reading:
         """Return how a snapshot of this table is read, worked out once per version."""
@@ -518,10 +536,14 @@ class SpiralDBTable:
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
         if asof is None or str(asof) == str(self._table.version_id):
             return self._table
-        with self._connector._service_call("open a version of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-            return self._connector._client.keyed_table_by_id(  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                self.table_id, asof=asof
-            )
+        opened = self._versions.get(str(asof))
+        if opened is None:
+            with self._connector._service_call("open a version of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                opened = self._connector._client.keyed_table_by_id(  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    self.table_id, asof=asof
+                )
+            self._versions[str(asof)] = opened
+        return opened
 
     def scan_batches(
         self,

@@ -212,8 +212,12 @@ class SpiralDBTableSource(RootSource):
     sends it in batches whose sizes follow its stored fragments (they cannot be
     chosen); the source hands each on in slices of at most ``batch_rows`` rows, so
     iterating holds one SpiralDB batch, and the slice being processed, at a time.
-    ``as_table`` and the dataframe methods hold every row they return. Nothing is
-    cached: every read scans again.
+    ``as_table`` and the dataframe methods hold every row they return. No row is
+    cached: every read scans again. The table handle of the pinned version, its schema
+    and its recorded schema are kept from the build and reused by every read (ITL-1774):
+    a read makes no metadata round trip, and reads the pinned version only. A table
+    dropped and created again under the same name is found by ``check_for_new_data``,
+    which every run calls first, not by a plain read.
 
     Display. ``head(n)`` and the notebook display (its ``head()``) read only the first
     ``n`` rows (``PREVIEW_ROWS``, 10, by default), in one scan to which ``max_rows`` does
@@ -403,6 +407,13 @@ class SpiralDBTableSource(RootSource):
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.
             self._asof = asof if asof is not None else (table.version() or None)
+            # Every read scans this handle at the pinned version: a snapshot, so it
+            # serves exactly that version. A check that pins a newer one replaces it.
+            self._handle = table
+            # What the latest check refused the table for (replaced, other columns,
+            # a schema record that cannot be read): every read refuses with it, before
+            # scanning, until a check accepts the table again.
+            self._refusal: ValueError | None = None
 
             # The default tags are the primary key, whatever identifies the rows.
             resolved_tags = (
@@ -646,6 +657,7 @@ class SpiralDBTableSource(RootSource):
                 raise RuntimeError("SpiralDBTableSource is closed")
             duplicate = copy.copy(self)
             duplicate._connection = connection.share_client()
+            duplicate._handle = self._handle.with_connector(duplicate._connection)
         duplicate._tags_as_data = dict(self._tags_as_data)
         duplicate._overrides = (
             None if self._overrides is None else dict(self._overrides)
@@ -767,8 +779,34 @@ class SpiralDBTableSource(RootSource):
         """The table as error messages name it."""
         return f"{self._project_id}/{self._dataset}.{self._table_name}"
 
+    def _pinned_table(self) -> SpiralDBTable:
+        """Return the table handle every read scans, kept from the build (ITL-1774).
+
+        spiral-sdk's handle is an immutable snapshot, and a read scans the pinned
+        version only, so no read looks the table up again; ``check_for_new_data``
+        replaces the handle when it pins a newer version.
+
+        Raises:
+            RuntimeError: If the source is closed, or this is another process than
+                the one that built it.
+            ValueError: If the latest check refused the table: dropped and created
+                again, other columns (build the source again to read it), or a schema
+                record that cannot be read (``TableSchemaError``).
+        """
+        self._connector()  # the source is open, and in the process that made it
+        refusal = self._refusal
+        if refusal is not None:
+            raise refusal.with_traceback(None)
+        return self._handle
+
     def _lookup_table(self) -> SpiralDBTable:
-        """Resolve the name and check that it still identifies this source's table."""
+        """Look the table up by name (a round trip) and check that it is still this
+        source's table: for a check, never for a read.
+
+        Raises:
+            ValueError: If the name now identifies another table (dropped and created
+                again), or none.
+        """
         table = self._connector().lookup_table(self._table_name)
         table_id = table.table_id
         if table_id != self._table_id:
@@ -789,7 +827,41 @@ class SpiralDBTableSource(RootSource):
         cost grows with the table.
         """
         asof = self._asof
-        return self._lookup_table().row_count_estimate(asof=asof)
+        return self._pinned_table().row_count_estimate(asof=asof)
+
+    @property
+    def pinned_version(self) -> int | None:
+        """The table version every read of this source scans (no round trip).
+
+        The version the table had when the source was built, or the ``asof`` given;
+        ``check_for_new_data`` (which every run calls first) moves it to a newer one.
+        ``None`` for a table that was never written. Compare it with the table's latest
+        version with ``has_newer_version``.
+        """
+        return self._asof
+
+    def has_newer_version(self) -> bool:
+        """Return whether the table has a version newer than ``pinned_version``.
+
+        Tells, outside a run, whether this source's reads are behind the table: one
+        metadata lookup, no row read, and nothing moves (the pin, the modified time and
+        what a read returns stay as they are). ``check_for_new_data`` moves the pin, and
+        every run calls it first. ``head()``, the notebook preview and the reads never
+        call this.
+
+        Returns:
+            ``True`` if the table's latest version is newer than the pinned one (also
+            for a source built with ``asof``, whose pin never moves).
+
+        Raises:
+            ValueError: If the table was dropped and created again under the same name
+                (another table id), or is gone: build the source again to read it.
+        """
+        table = self._lookup_table()
+        latest = table.version() or None
+        if latest is None:
+            return False
+        return self._asof is None or latest > self._asof
 
     @override
     def check_for_new_data(self) -> bool:
@@ -805,15 +877,41 @@ class SpiralDBTableSource(RootSource):
         moved without changing the rows (if SpiralDB moves it on compaction) makes the
         nodes below run again and reuse every stored result.
 
+        A read makes no metadata call of its own (ITL-1774), and a run checks its
+        sources first: a table this check refuses (dropped and created again, other
+        columns, a schema record that cannot be read) is refused by every read of this
+        source too, before it scans, until a later check accepts the table.
+        ``has_newer_version`` tells whether a newer version exists without moving
+        anything.
+
         Returns:
             ``True`` if the pinned version moved.
 
         Raises:
             ValueError: If the table was dropped and created again (another table id)
                 or its columns changed: build the source again to read it.
+            TableSchemaError: If the table's row in the dataset's schema table cannot
+                be read, or disagrees with the table.
         """
         if self._given_asof is not None:
             return False
+        try:
+            moved = self._check_table()
+        except ValueError as exc:  # TableSchemaError is one
+            if not isinstance(exc, SpiralDBTableNotFoundError):
+                self._refusal = exc
+            raise
+        self._refusal = None
+        return moved
+
+    def _check_table(self) -> bool:
+        """Look the table up and pin its newer version: ``check_for_new_data``'s work.
+
+        Raises:
+            ValueError: If the table was dropped and created again, or its columns
+                changed.
+            TableSchemaError: If its schema record cannot be read.
+        """
         # One lookup per check (ITL-1350): a table dropped and created again since
         # is found by this lookup, and its schema and version come from it.
         table = self._lookup_table()
@@ -829,7 +927,8 @@ class SpiralDBTableSource(RootSource):
         version = table.version() or None
         if version is None or (self._asof is not None and version <= self._asof):
             return False
-        self._asof = version
+        # The handle and the version move together: a read scans this snapshot.
+        self._handle, self._asof = table, version
         self._update_modified_time()
         return True
 
@@ -885,7 +984,7 @@ class SpiralDBTableSource(RootSource):
                 key column holds a null.
         """
         asof = self._asof
-        table = self._lookup_table()
+        table = self._pinned_table()
         yield from self._read_batches(
             table,
             asof=asof,
@@ -1079,7 +1178,7 @@ class SpiralDBTableSource(RootSource):
         limit = self._limit
         head_limit = n if limit is None else min(n, limit)
         asof = self._asof
-        table = self._lookup_table()
+        table = self._pinned_table()
         rows = self._whole_table(
             self._read_batches(table, asof=asof, limit=head_limit, max_rows=None),
             columns=columns,
@@ -1104,13 +1203,13 @@ class SpiralDBTableSource(RootSource):
 
         Args:
             shown: The rows the preview shows.
-            table: The handle resolved for this read; looked up when not given.
+            table: The handle of this read; the pinned table's when not given.
         """
         if shown > DEFAULT_MAX_ROWS:
             return shown, None
         allowed = min(self._max_rows or DEFAULT_MAX_ROWS, DEFAULT_MAX_ROWS)
         bound = max(allowed, shown)
-        handle = self._lookup_table() if table is None else table
+        handle = self._pinned_table() if table is None else table
         total = handle.count_rows(asof=self._asof, at_most=bound + 1)
         return bound, (None if total > bound else total)
 
