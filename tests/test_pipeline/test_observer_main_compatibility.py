@@ -522,5 +522,220 @@ def test_run_behavior_matches_reviewed_main(tmp_path: Path, path: str) -> None:
         assert actual == expected, case
 
 
+# The origin/main reviewed for ITL-1800: an async job over a SpiralDB source reports
+# what main's row route reported.
+SPIRALDB_BASE = "26efe35aa0079aed07a29249b6a3d6ac071f805b"
+SPIRALDB_OUTCOMES = ("success", "failure", "cancellation")
+
+
+@function_pod(output_keys=("y",))
+def _double(x: int) -> int:
+    """Double a value read from the SpiralDB source."""
+    return 2 * x
+
+
+def _spiraldb_case(outcome: str, root: Path) -> dict[str, object]:
+    """Run SpiralDB source -> operator -> function node with ``run_async``.
+
+    ``failure``: the service fails the first batch read. ``cancellation``: the run is
+    cancelled while the first batch is read; the read goes on after the run returned.
+    """
+    import threading
+
+    import pyarrow as pa
+
+    from orcapod.operators import SelectColumns
+    from orcapod.sources import SpiralDBTableSource
+    from tests.test_databases import fake_spiral_sdk
+
+    calls: list[list[object]] = []
+    observer = cast(
+        "ExecutionObserverProtocol", cast("object", _Recorder(calls, "first"))
+    )
+    schema = pa.schema(
+        [
+            pa.field("k", pa.int64(), nullable=False),
+            pa.field("x", pa.int64(), nullable=False),
+        ]
+    )
+    with fake_spiral_sdk.install(root):
+        table = fake_spiral_sdk.ExternalProject("observed").create_table(
+            "default.rows", key_schema=pa.schema([schema.field("k")])
+        )
+        table.write(pa.table({"k": [0, 1, 2], "x": [5, 6, 7]}, schema=schema))
+        table.record(schema)
+        source = SpiralDBTableSource(
+            project_id="observed", table_name="rows", tag_only_columns=True
+        )
+        job = PipelineJob(name="spiraldb-observer", database=InMemoryArrowDatabase())
+        with job:
+            selected = SelectColumns(["k", "x"])(source, label="selected")
+            _ = _double.pod(selected, label="doubled")
+
+        original = fake_spiral_sdk.FakeReader.read_next_batch
+        gate = threading.Event()
+        reading = threading.Event()
+
+        def read_next_batch(reader: fake_spiral_sdk.FakeReader) -> pa.RecordBatch:
+            """Fail or hold the first read of the user table."""
+            record = reader._record  # pyright: ignore[reportPrivateUsage]  # the fake's
+            if record.identifier.endswith(".rows") and record.columns is None:
+                if outcome == "failure":
+                    raise RuntimeError("the service failed the read")
+                if outcome == "cancellation" and record.batches_read == 0:
+                    reading.set()
+                    _ = gate.wait(10)
+            return original(reader)
+
+        async def run() -> list[object]:
+            """Run the job, cancelling it when asked, and wait for the read to end."""
+            task = asyncio.ensure_future(job.run_async(observer=observer))
+            try:
+                if outcome == "cancellation":
+                    while not reading.is_set():
+                        await asyncio.sleep(0.005)
+                    _ = task.cancel()
+                try:
+                    _ = await task
+                except asyncio.CancelledError:
+                    result: list[object] = ["cancelled"]
+                except Exception as error:
+                    result = ["raised", _record_value(error)]
+                else:
+                    result = ["returned"]
+            finally:
+                gate.set()
+            (record,) = [
+                r for r in fake_spiral_sdk.scan_log if r.identifier.endswith(".rows")
+            ]
+            while not record.closed:
+                await asyncio.sleep(0.005)
+            # A late hook from the reader thread would arrive by now.
+            await asyncio.sleep(0.1)
+            return [*result, record.batches_read]
+
+        with patch.object(
+            fake_spiral_sdk.FakeReader, "read_next_batch", read_next_batch
+        ):
+            fake_spiral_sdk.scan_log.clear()
+            result = asyncio.run(run())
+    return {"outcome": result, "calls": calls}
+
+
+def _probe_spiraldb() -> None:
+    """Run the SpiralDB observer cases in the interpreter selected by the test."""
+    import tempfile
+
+    assert PACKAGE.parent == Path(sys.argv[1]).resolve()
+    records: dict[str, dict[str, object]] = {}
+    for outcome in SPIRALDB_OUTCOMES:
+        with tempfile.TemporaryDirectory() as root:
+            records[outcome] = _spiraldb_case(outcome, Path(root))
+    print(json.dumps(records, default=str))
+
+
+def _normalize_spiraldb_calls(calls: list[list[object]]) -> None:
+    """Replace the run id, the fake table id and the content hashes by placeholders.
+
+    Each distinct value gets its own placeholder, numbered by first appearance, so the
+    comparison still sees which hook names which node.
+    """
+    names: dict[str, str] = {}
+
+    def placeholder(match: re.Match[str]) -> str:
+        return names.setdefault(match.group(0), f"<value {len(names)}>")
+
+    pattern = re.compile(
+        r"[a-z_0-9]+:[0-9a-f]{64}|table_[0-9a-f]+|^[0-9a-f-]{16,36}$|(?<=@)[0-9a-f]{16}$"
+    )
+
+    def normalize(value: object) -> object:
+        if isinstance(value, str):
+            return pattern.sub(placeholder, value)
+        if isinstance(value, list):
+            return [normalize(item) for item in cast("list[object]", value)]
+        if isinstance(value, dict):
+            return {
+                key: normalize(item)
+                for key, item in cast("dict[str, object]", value).items()
+            }
+        return value
+
+    calls[:] = cast("list[list[object]]", normalize(calls))
+
+
+_ROW_HOOKS = ("on_data_start", "on_data_end", "on_data_crash", "create_data_logger")
+
+
+def _split_row_hooks(
+    calls: list[list[object]],
+) -> tuple[list[list[object]], dict[str, list[list[object]]]]:
+    """Split a run's calls into its lifecycle sequence and each row's own hooks.
+
+    The function node's row hooks are checked to come between its start and its end.
+    Rows are keyed by their tag.
+    """
+    lifecycle: list[list[object]] = []
+    rows: dict[str, list[list[object]]] = {}
+    started = ended = False
+    for call in calls:
+        hook = call[2]
+        if hook in _ROW_HOOKS:
+            assert started and not ended, call
+            args = call[3]
+            assert isinstance(args, list)
+            tag = args[0] if hook == "create_data_logger" else args[1]
+            rows.setdefault(json.dumps(tag, sort_keys=True), []).append(call)
+            continue
+        payload = call[3] if len(call) > 3 else None
+        if isinstance(payload, list) and payload and payload[0] == "doubled":
+            started = started or hook == "on_node_start"
+            ended = ended or hook == "on_node_end"
+        lifecycle.append(call)
+    return lifecycle, rows
+
+
+def test_async_spiraldb_observer_events_match_main(tmp_path: Path) -> None:
+    """A SpiralDB source, an operator and a function node report main's events.
+
+    On success, on a failed read and on a cancelled run, the whole observer sequence of
+    ``run_async`` (scopes, node starts and ends, row hooks, run end) equals main's, and
+    the service is asked for the same batches. Main itself fixes no order between the
+    function node's row hooks and the other nodes' hooks, nor among the rows (when a
+    row arrives depends on the reader thread): the lifecycle hooks (scopes, every
+    node's start and end, the run's) are compared in order, each row's own hooks in
+    order, and every row hook comes between the function node's start and end.
+    """
+    baseline = subprocess.run(
+        ["git", "archive", "--format=zip", SPIRALDB_BASE, "src"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if baseline.returncode != 0:
+        pytest.skip(f"origin/main commit {SPIRALDB_BASE} is unavailable")
+    with ZipFile(io.BytesIO(baseline.stdout)) as archive:
+        archive.extractall(tmp_path)
+
+    main = cast(
+        "dict[str, dict[str, object]]", _run_probe(tmp_path / "src", "spiraldb")
+    )
+    branch = cast("dict[str, dict[str, object]]", _run_probe(ROOT / "src", "spiraldb"))
+    assert list(branch) == list(main) == list(SPIRALDB_OUTCOMES)
+    for outcome in SPIRALDB_OUTCOMES:
+        expected, actual = main[outcome], branch[outcome]
+        assert actual["outcome"] == expected["outcome"], outcome
+        expected_calls = cast("list[list[object]]", expected["calls"])
+        actual_calls = cast("list[list[object]]", actual["calls"])
+        _normalize_spiraldb_calls(expected_calls)
+        _normalize_spiraldb_calls(actual_calls)
+        assert _split_row_hooks(actual_calls) == _split_row_hooks(expected_calls), (
+            outcome
+        )
+
+
 if __name__ == "__main__":
-    _probe()
+    if sys.argv[2] == "spiraldb":
+        _probe_spiraldb()
+    else:
+        _probe()

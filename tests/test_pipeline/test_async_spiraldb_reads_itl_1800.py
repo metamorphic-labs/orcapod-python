@@ -230,3 +230,41 @@ def test_a_cancelled_scan_reports_no_source_completion(
     kinds = [e[0] for e in observer.events]
     assert kinds[-1] == "run_end"
     assert "node_end" not in kinds
+
+
+def test_a_run_cancelled_while_a_batch_is_processed_asks_for_no_other(
+    project: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelled after the first batch arrived, before the next is asked for.
+
+    Twelve rows in batches of two. The first batch is held while it is processed
+    (its keys are read); the run is cancelled and returns; then the processing goes
+    on. The read stops before it asks the service for the second batch.
+    """
+    gate = threading.Event()
+    processing = threading.Event()
+    original = SpiralDBTableSource._key_tokens  # pyright: ignore[reportPrivateUsage]  # the step held
+
+    def held(source: SpiralDBTableSource, table: pa.Table) -> list[str]:
+        if not processing.is_set():
+            processing.set()
+            assert gate.wait(10)
+        return original(source, table)
+
+    monkeypatch.setattr(SpiralDBTableSource, "_key_tokens", held)
+    fake_spiral_sdk.scan_log.clear()
+
+    async def scenario() -> None:
+        run = asyncio.ensure_future(_job("b").run_async())
+        try:
+            await _until(processing.is_set)
+            assert _record("b").batches_read == 1
+            _ = run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(run, 5)
+        finally:
+            gate.set()
+        await _until(lambda: _record("b").closed)
+
+    asyncio.run(scenario())
+    assert _record("b").batches_read == 1

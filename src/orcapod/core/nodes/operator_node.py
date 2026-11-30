@@ -130,7 +130,77 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
 
 
 if TYPE_CHECKING:
-    from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
+    from orcapod.protocols.observability_protocols import (
+        DataExecutionLoggerProtocol,
+        ExecutionObserverProtocol,
+    )
+    from orcapod.types import SchemaLike
+
+
+class _StartReported:
+    """A node's contextualized observer whose start was already reported.
+
+    ``OperatorJobNode.report_start`` reports the start, where ``async_execute``
+    reports it, and hands this to ``execute``: its ``contextualize`` is the node's
+    observer again, its ``on_node_start`` reports nothing, and every other hook goes
+    to the node's observer.
+    """
+
+    def __init__(self, node_observer: ExecutionObserverProtocol) -> None:
+        self._node_observer = node_observer
+
+    def contextualize(self, *identity_path: str) -> ExecutionObserverProtocol:
+        """The node's observer, already bound to the node's identity path."""
+        del identity_path
+        return self
+
+    def on_run_start(self, run_id: str, pipeline_uri: str = "") -> None:
+        """Forward to the node's observer."""
+        self._node_observer.on_run_start(run_id, pipeline_uri=pipeline_uri)
+
+    def on_run_end(self, run_id: str) -> None:
+        """Forward to the node's observer."""
+        self._node_observer.on_run_end(run_id)
+
+    def on_node_start(
+        self, node_label: str, node_hash: str, tag_schema: SchemaLike | None = None
+    ) -> None:
+        """Report nothing: the start was reported."""
+
+    def on_node_end(self, node_label: str, node_hash: str) -> None:
+        """Forward to the node's observer."""
+        self._node_observer.on_node_end(node_label, node_hash)
+
+    def on_data_start(
+        self, node_label: str, tag: TagProtocol, data: DataProtocol
+    ) -> None:
+        """Forward to the node's observer."""
+        self._node_observer.on_data_start(node_label, tag, data)
+
+    def on_data_end(
+        self,
+        node_label: str,
+        tag: TagProtocol,
+        input_data: DataProtocol,
+        output_data: DataProtocol | None,
+        cached: bool,
+    ) -> None:
+        """Forward to the node's observer."""
+        self._node_observer.on_data_end(
+            node_label, tag, input_data, output_data, cached
+        )
+
+    def on_data_crash(
+        self, node_label: str, tag: TagProtocol, data: DataProtocol, error: Exception
+    ) -> None:
+        """Forward to the node's observer."""
+        self._node_observer.on_data_crash(node_label, tag, data, error)
+
+    def create_data_logger(
+        self, tag: TagProtocol, data: DataProtocol
+    ) -> DataExecutionLoggerProtocol:
+        """Forward to the node's observer."""
+        return self._node_observer.create_data_logger(tag, data)
 
 
 async def _discard(channel: ReadableChannel[Any]) -> None:
@@ -1828,6 +1898,49 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             return None
         self._replay_from_cache()
         return self._cached_output_stream
+
+    def report_start(
+        self,
+        observer: ExecutionObserverProtocol,
+        *,
+        load_only: bool = False,
+    ) -> ExecutionObserverProtocol:
+        """Report this node's start before its inputs are ready, as ``async_execute`` does.
+
+        The async orchestrator's table route (ITL-1800) runs the node's ``execute``
+        once its inputs' streams are ready, and reports its start first, when the
+        node's task starts, where the row route's ``async_execute`` reported it: after
+        the same checks, with the same scope and hook. A node that started and then
+        does not run (its input failed, or the run was cancelled) defines no rows; the
+        caller clears it, as ``async_execute`` clears itself.
+
+        Args:
+            observer: The run's observer.
+            load_only: As for ``execute``.
+
+        Returns:
+            The observer to give ``execute``: it reports no second start.
+
+        Raises:
+            RuntimeError: If the node was loaded and cannot compute in this run.
+            ValueError: If the node caches (``LOG`` or ``REPLAY``) and a source
+                feeding it is restricted (ITL-1218).
+        """
+        from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
+
+        if self._loaded and (not load_only or self._operator is None):
+            raise self._cannot_compute_error()
+        refuse_restricted_operator_cache(self, self._cache_mode)
+        try:
+            require_current_outputs(self)
+            node_label = self.label
+            node_hash = self.content_hash().to_string()
+            ctx_obs = observer.contextualize(*self.node_identity_path)
+            ctx_obs.on_node_start(node_label, node_hash)
+        except BaseException:
+            self.clear_cache()
+            raise
+        return _StartReported(ctx_obs)
 
     def execute(
         self,

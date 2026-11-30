@@ -1073,9 +1073,14 @@ class SpiralDBTableSource(RootSource):
         )
         # Closed as soon as the read stops: no batch is asked for after it.
         with contextlib.closing(scan):
-            for batch in scan:
-                # A run cancelled while this batch was read asks for no other
-                # (``read_cancellation``, ITL-1800).
+            while True:
+                # A run cancelled while the last batch was read or processed asks
+                # for no other (``read_cancellation``, ITL-1800): checked before
+                # each request and after it.
+                raise_if_read_cancelled()
+                batch = next(scan, None)
+                if batch is None:
+                    break
                 raise_if_read_cancelled()
                 for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                     raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])

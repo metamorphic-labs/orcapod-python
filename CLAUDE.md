@@ -1645,8 +1645,13 @@ data. The rules:
   scan must not stop the loop or delay a cancellation. The node's observer hooks run on
   the loop around the read, so a cancelled read reports no completion. A cancelled run
   marks the read cancelled (`utils/read_cancellation.py`): a read pulling batches calls
-  `raise_if_read_cancelled` between them (SpiralDB's `_read_batches`), so it asks for no
-  batch after the one in flight; its result is dropped. The build of a `RowsOnRead`
+  `raise_if_read_cancelled` before and after each batch request (SpiralDB's
+  `_read_batches`), so it asks for no batch after the one in flight, also when the run is
+  cancelled while a batch is processed; its result is dropped. A table-route operator node
+  reports its start when its task starts (`OperatorJobNode.report_start`), before its
+  inputs are ready, as the row route's `async_execute` did; one that started and never
+  ran is cleared. The observer sequence over a SpiralDB source is pinned against main for
+  success, failure and cancellation (`test_observer_main_compatibility.py`). The build of a `RowsOnRead`
   output runs on the run's one reader thread (`_off_loop`). A source on the `StreamBase`
   default is read on the loop, as on the row route, so the order of observer events
   stays the row route's.

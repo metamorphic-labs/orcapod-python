@@ -905,9 +905,14 @@ async def _run_table_node(
     to its table-route successors through ``output``, and as rows (the rows the sync
     path's successor reads) to the successors that read rows through ``writer``.
 
+    An operator node reports its start when its task starts, before its inputs are
+    ready, as the row route's ``async_execute`` did (``report_start``), so the run's
+    observer events keep the row route's order.
+
     A node whose input did not complete (its producer failed or was cancelled) is not
     run: it hands on nothing and closes its row output, as a node whose input
-    channel closes early; the run fails with the producer's error.
+    channel closes early; the run fails with the producer's error. An operator node
+    that reported its start is cleared: it defines no rows.
 
     Args:
         node: A source node or an operator node.
@@ -919,20 +924,33 @@ async def _run_table_node(
         observer: The run's observer.
         load_only: As for ``SyncPipelineOrchestrator.run``.
     """
+    started: ExecutionObserverProtocol | None = None
+    # The operator node that reported its start, cleared if it never runs.
+    started_node: Any = None
+    executed = False
+    is_source = is_source_node(node)
     try:
+        if not is_source:
+            # Reported when its task starts, before its inputs are ready, where the
+            # row route's ``async_execute`` reported it: the run's observer events
+            # keep the row route's order, also when an input fails or the run is
+            # cancelled (ITL-1800).
+            started = node.report_start(observer, load_only=load_only)
+            started_node = node
         streams: list[StreamProtocol] = []
         for upstream in inputs:
             stream = await upstream
             if stream is None:
                 return
             streams.append(await _at_edge(reader, stream))
-        if is_source_node(node):
+        executed = True
+        if is_source:
             if _reads_off_the_loop(node):
                 result = await _read_off_the_loop(node, observer)
             else:
                 result = node.execute(observer=observer)
         else:
-            result = node.execute(*streams, observer=observer, load_only=load_only)
+            result = node.execute(*streams, observer=started, load_only=load_only)
         if collector is not None:
             collector.keep(result)
         output.set_result(result)
@@ -940,6 +958,10 @@ async def _run_table_node(
             for row in (await _at_edge(reader, result)).iter_data():
                 await writer.send(row)
     finally:
+        if started_node is not None and not executed:
+            # Started, never run: it defines no rows, as ``async_execute`` cleared
+            # itself when its input failed or the run was cancelled.
+            started_node.clear_cache()
         if not output.done():
             output.set_result(None)
         if writer is not None:
