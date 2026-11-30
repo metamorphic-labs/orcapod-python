@@ -16,7 +16,7 @@ import asyncio
 import re
 import warnings
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 import pytest
@@ -51,7 +51,7 @@ ALL_COLUMNS = {
     "content_hash": True,
 }
 
-LABELS = (
+LABELS: tuple[str, ...] = (
     "joined",
     "mapped",
     "no_nulls",
@@ -115,7 +115,9 @@ _RESULT_ID = re.compile(r"::[0-9a-f]{32}::")
 
 # The nodes that run on the table route in ``build_job``: sources' successors that
 # are operators over operators and sources only.
-TABLE_ROUTE = frozenset(LABELS) - {"doubled", "noted"}
+TABLE_ROUTE: frozenset[str] = frozenset(
+    label for label in LABELS if label not in ("doubled", "noted")
+)
 
 
 def _masked(table: pa.Table) -> pa.Table:
@@ -175,7 +177,10 @@ def _without_meta(tables: dict[str, pa.Table]) -> dict[str, pa.Table]:
 
 
 def _run_three_ways(
-    arrangement: Arrangement, monkeypatch: pytest.MonkeyPatch, *, policy: str
+    arrangement: Arrangement,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    policy: Literal["continue", "fail_fast"],
 ) -> list[tuple[dict[str, pa.Table], dict[str, pa.Table], list[int]]]:
     """Sync, async (table route) and async (row route) runs of one job."""
     runs = []
@@ -199,7 +204,9 @@ def _run_three_ways(
 @pytest.mark.parametrize("policy", ["continue", "fail_fast"])
 @pytest.mark.parametrize("arrangement", arrangements(MAIN)[::3], ids=lambda a: a.id)
 def test_async_job_equals_sync_and_the_row_route(
-    arrangement: Arrangement, policy: str, monkeypatch: pytest.MonkeyPatch
+    arrangement: Arrangement,
+    policy: Literal["continue", "fail_fast"],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every node's rows, every stored table and every delivery agree three ways.
 
@@ -208,7 +215,7 @@ def test_async_job_equals_sync_and_the_row_route(
     meta columns included: the row route's order follows arrival, and the rows a node
     reading rows gets keep their meta columns on both async routes, as before (the sync
     path's side-effect node shows none of its input's ``__computed`` meta column, a
-    difference that predates this change).
+    difference that predates this change, ITL-1807).
     """
     (sync, sync_stored, sync_delivered), table, row = _run_three_ways(
         arrangement, monkeypatch, policy=policy

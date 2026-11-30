@@ -512,14 +512,10 @@ def test_job_reuses_client_but_refreshes_table_each_run(
     calls.clear()
     job.run(orchestrator=runner)
     assert job.nodes["read"].as_table().num_rows == 3
-    # The run's check looks the table up once; its read reuses the pinned handle. The
-    # sync run reads the whole table at once and counts as it reads (ITL-1457).
-    assert calls == {
-        "lookup": 1,
-        "open_schemas": 1,
-        "schema": 1,
-        "scan": 1,
-    } | ({"count": 1} if orchestrator is not None else {})
+    # The run's check looks the table up once; its read reuses the pinned handle. Both
+    # orchestrators read the whole table at once and count as they read (ITL-1457):
+    # the async job reads a source node as the sync job does (ITL-1800).
+    assert calls == {"lookup": 1, "open_schemas": 1, "schema": 1, "scan": 1}
 
     calls.clear()
     job.run(orchestrator=runner)
