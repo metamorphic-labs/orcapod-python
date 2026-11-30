@@ -36,6 +36,7 @@ from orcapod.errors import ProvisionalHashWarning
 
 # The test hook that forgets which types have warned; not a public entry point.
 from orcapod.logical_types.provisional import reset_provisional_warnings
+from orcapod.logical_types.spiraldb_entry_type import SpiralDBEntry
 from orcapod.sources import DictSource
 
 REGISTRATION = Path(contexts_package.__file__).parent / "logical_types.json"
@@ -53,6 +54,8 @@ def _value(name: str) -> Any:
         return pd.Series([1, 2], name="a")
     if name == "orcapod.polars.dataframe":
         return pl.DataFrame({"a": [1, 2]})
+    if name == "orcapod.spiraldb.entry":
+        return SpiralDBEntry("table_x", 1, '{"k":1}', "v")
     assert name == "orcapod.polars.series"
     return pl.Series("a", [1, 2])
 
@@ -64,6 +67,7 @@ PYTHON_TYPES: dict[str, type] = {
     "orcapod.pandas.series": pd.Series,
     "orcapod.polars.dataframe": pl.DataFrame,
     "orcapod.polars.series": pl.Series,
+    "orcapod.spiraldb.entry": SpiralDBEntry,
 }
 NAMES = sorted(PYTHON_TYPES)
 
@@ -127,7 +131,9 @@ def test_the_warning_is_a_public_user_warning() -> None:
     assert ProvisionalHashWarning.__module__ == "orcapod.errors"
 
 
-def test_the_six_library_value_types_are_declared_provisional() -> None:
+def test_the_library_value_types_and_spiraldb_entries_are_declared_provisional() -> (
+    None
+):
     assert sorted(_registration()["provisional"]) == NAMES
 
 

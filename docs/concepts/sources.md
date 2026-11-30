@@ -987,7 +987,8 @@ whose schema is known without a scan.
 #### The schema of a Spiral table
 
 SpiralDB reports every column as nullable, key columns included, and every field of a struct
-column too, whatever nullability the data was written with; and it keeps no Arrow metadata.
+column too, whatever nullability the data was written with; and it keeps no Arrow metadata
+(except a Vortex encoding's, see [below](#columns-stored-in-a-vortex-encoding)).
 Orcapod therefore reads each table with a schema that is recorded in one more table of its
 dataset, `__orcapod_schemas__`: a row per table, with its column names, types, nullability at
 every depth and metadata. The name is reserved, and listings leave it out.
@@ -1024,6 +1025,66 @@ which spiral-sdk does not read. Until their dataset is migrated they read as not
 `scripts/migrate_spiral_schemas.py` migrates a dataset once: it records for every table the
 schema that release read it with, so schemas, hashes and source ids stay the same
 ([the steps](https://github.com/metamorphic-labs/orcapod-python/blob/main/RELEASING.md#migrating-a-spiraldb-dataset-from-pyspiral)).
+
+#### Columns stored in a Vortex encoding
+
+SpiralDB can store a column in an encoding of its own, such as `vortex.turboquant`, a lossy
+quantized form of a float vector. SpiralDB reports such a column with its encoding's Arrow
+extension name and parameters on the field, at the top level or on a field of a struct
+column. Orcapod does not decode such a value, and does not copy it. It presents the column
+as **references** to its entries, one per row:
+
+- The column keeps its name and position, and its type is `orcapod.SpiralDBEntry` (Arrow
+  extension `orcapod.spiraldb.entry`), never null. A struct column with an encoded field
+  becomes one reference column: the reference names the whole struct column, because
+  Orcapod puts no logical type inside a struct field.
+- A reference names exactly one entry: the table's id (`table_id`), the version the source
+  read (`version`, the source's `pinned_version`), the row's primary-key values (`key`, the
+  canonical JSON of the key columns in key order, the form of a record ID) and the column
+  (`column`). The entry it names may itself hold a null.
+- The scan does not read the encoded columns. Every other column, and every record ID, is
+  read exactly as from the same table without them.
+- `entry.read()` reads the entry through spiral-sdk: a `pyarrow.Table` of one row and one
+  column, the value as SpiralDB stores it, with its encoding's extension name and
+  parameters on the field. `entry.scan()` returns spiral-sdk's own scan of that one key and
+  that one column, to use the SDK's functions on it. Both open the table by its id at the
+  reference's version, so they read the same value whenever they are called. Both take an
+  optional `client` (a `spiral.Client`); without one they sign in as spiral-sdk does (the
+  `SPIRAL_*` environment variables, or a saved `spiral login`), and never ask a person to
+  sign in. A key that the version does not hold raises `LookupError`.
+- A function pod over the source receives `SpiralDBEntry` objects, and can return one: it is
+  stored as the reference. An encoded column cannot be a tag or key column, and `where`
+  cannot name it.
+
+<!-- docs-test: skip -->
+```python
+import orcapod as op
+from orcapod import function_pod
+from orcapod.sources import SpiralDBTableSource
+
+items = SpiralDBTableSource("my-project-123456", "items")  # "vector" is encoded
+
+
+@function_pod(output_keys="first_norm")
+def first_norm(vector: op.SpiralDBEntry) -> float:
+    value = vector.read().column("vector")[0].as_py()
+    return value["block_0"]["norms"]
+
+
+norms = first_norm.pod(items.select_data_columns(["vector"]))
+```
+
+**A reference holds the version.** A reference is exact: it reads the value of the version
+the source read, also after the table has changed. The price: when a run's check
+(`check_for_new_data()`) pins a newer version of the table, every reference names the new
+version, so every reference value changes, and function pods that take the column compute
+again for every row, also for entries that did not change. A source built with `asof=`
+never moves its pin.
+
+References are [provisional](arrays.md#provisional-value-hashes): their value hash and stored
+identity may change in a later release, and using them issues `ProvisionalHashWarning`. Any
+other stored extension type that is not a Vortex encoding is still refused when the source
+is built (`InputValidationError`).
 
 ### `DerivedSource`
 

@@ -61,6 +61,10 @@ from orcapod.logical_types.polars_type import (
     POLARS_SERIES_EXTENSION_NAME,
     POLARS_SERIES_HASH_LABEL,
 )
+from orcapod.logical_types.spiraldb_entry_type import (
+    SPIRALDB_ENTRY_EXTENSION_NAME,
+    SpiralDBEntry,
+)
 from orcapod.types import ContentHash, Schema
 from orcapod.utils.canonical_type_names import canonical_type_name
 
@@ -102,6 +106,43 @@ class UUIDHandler:
         if isinstance(obj, UUID):
             return Encoded("uuid", {"hex": obj.hex})
         raise TypeError(f"UUIDHandler: expected uuid.UUID, got {type(obj)!r}")
+
+
+class SpiralDBEntryHandler:
+    """Hasher for a bare ``SpiralDBEntry``: the tagged reference, never the value it names.
+
+    ``{"__type__": "spiraldb_entry", "table_id": ..., "version": ..., "key": ...,
+    "column": ...}`` (ITL-1789). The logical type declares stored for its columns.
+    """
+
+    EXTENSION_NAME = SPIRALDB_ENTRY_EXTENSION_NAME
+
+    def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> Encoded:
+        """Encode ``obj`` as its four fields under the tag ``spiraldb_entry``.
+
+        Args:
+            obj: A ``SpiralDBEntry``.
+            hasher: The semantic hasher (unused).
+
+        Returns:
+            ``Encoded("spiraldb_entry", {...})``.
+
+        Raises:
+            TypeError: If ``obj`` is not a ``SpiralDBEntry``.
+        """
+        if isinstance(obj, SpiralDBEntry):
+            return Encoded(
+                "spiraldb_entry",
+                {
+                    "table_id": obj.table_id,
+                    "version": obj.version,
+                    "key": obj.key,
+                    "column": obj.column,
+                },
+            )
+        raise TypeError(
+            f"SpiralDBEntryHandler: expected SpiralDBEntry, got {type(obj)!r}"
+        )
 
 
 class BytesHandler:

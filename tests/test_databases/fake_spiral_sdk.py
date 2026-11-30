@@ -23,7 +23,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -73,6 +73,11 @@ RULES = {
     "negative NaN below -inf, -0.0 below 0.0, positive NaNs above inf (seen November 26, "
     "2026, ITL-998); a null meets no comparison",
     "rows": "rows come in key order; filter before limit",
+    "vortex": "a column stored in a Vortex encoding (vortex.turboquant), at the top level "
+    "or as a struct field, reads with its ARROW:extension:name and metadata on its field "
+    "(seen November 29, 2026, ITL-1789)",
+    "key-range": "a scan's key range of one full key (both bounds that key, inclusive) "
+    "reads at most that row",
     "list": "the documented listing filters a dataset and pages; a page can be empty "
     "(documented, not seen)",
 }
@@ -104,6 +109,7 @@ class ScanRecord:
     columns: list[str] | None
     filter: Any
     limit: int | None
+    count: bool = False
     batches_read: int = 0
     closed: bool = False
 
@@ -540,6 +546,20 @@ class FakePredicate:
         return " & ".join(f"{name} {op} {w.value!r}" for name, w, op in self.terms)
 
 
+class KeyBound(NamedTuple):
+    """Stands in for ``spiral.KeyBound``."""
+
+    values: tuple[_Literal, ...]
+    inclusive: bool = True
+
+
+class KeyRange(NamedTuple):
+    """Stands in for ``spiral.KeyRange``."""
+
+    start: KeyBound | None = None
+    end: KeyBound | None = None
+
+
 def column(name: str) -> _Column:
     """Stand in for ``spiral.column``."""
     return _Column(name)
@@ -642,7 +662,7 @@ class FakeScan:
         log = (
             schema_scan_log
             if self._record.identifier.endswith(f".{SCHEMA_TABLE}")
-            else (count_log if self._record.columns else scan_log)
+            else (count_log if self._record.count else scan_log)
         )
         log.append(self._record)
         return FakeReader(self._rows, self._record, self._batch_rows)
@@ -686,9 +706,13 @@ class FakeKeyedTable:
         filter: FakePredicate | None = None,
         limit: int | None = None,
         batch_rows: int | None = None,
+        key_ranges: list[KeyRange] | None = None,
     ) -> FakeScan:
-        """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``)."""
+        """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
+        ``key-range``)."""
         rows = self._store.read(self.resource_id, self._version)
+        for key_range in key_ranges or ():
+            rows = rows.filter(pa.array(self._one_key(rows, key_range), pa.bool_()))
         for name, wanted, op in filter.terms if filter else ():
             if rows.schema.field(name).type != wanted.type:
                 raise SpiralError(
@@ -727,11 +751,37 @@ class FakeKeyedTable:
             columns,
             filter,
             limit,
+            count=columns == [self._table["keys"][0]],
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
         )
         return FakeScan(rows, record, size)
+
+    def _one_key(self, rows: pa.Table, key_range: KeyRange) -> list[bool]:
+        """Return which rows have the one key both bounds of ``key_range`` name."""
+        start, end = key_range
+        if (
+            start is None
+            or end is None
+            or start != end
+            or not start.inclusive
+            or len(start.values) != len(self._table["keys"])
+        ):
+            raise NotImplementedError("the fake reads the key range of one full key")
+        keep = [True] * rows.num_rows
+        for name, wanted in zip(self._table["keys"], start.values):
+            stored: Any = rows.column(name)
+            if stored.type != wanted.type:
+                raise SpiralError(
+                    f"key range: column {name!r} is {stored.type}, got {wanted.type}"
+                )
+            if pa.types.is_temporal(wanted.type):
+                width = pa.int32() if pa.types.is_date32(wanted.type) else pa.int64()
+                stored = stored.cast(width)
+            values: list[Any] = stored.to_pylist()
+            keep = [k and v == wanted.value for k, v in zip(keep, values)]
+        return keep
 
     def append(self, data: pa.Table) -> FakeKeyedTable:
         """Upsert rows and return the new snapshot."""
@@ -934,6 +984,8 @@ fake_module = types.SimpleNamespace(
     gte=gte,
     and_=and_,
     drop_column=drop_column,
+    KeyBound=KeyBound,
+    KeyRange=KeyRange,
 )
 
 
@@ -959,6 +1011,27 @@ class ExternalTable:
     def write(self, rows: pa.Table) -> None:
         """Upsert rows."""
         _open(self._store, self._table, None).append(rows)
+
+    def write_encoded(
+        self, name: str, array: pa.Array[Any], field: pa.Field[Any]
+    ) -> None:
+        """Add column ``name`` stored in a Vortex encoding to the latest version
+        (``vortex``): ``field`` is the column's field as SpiralDB reports it, with the
+        encoding's extension name and metadata on it or on a struct field inside it.
+        The rows stay in their order; ``array`` holds one value per row."""
+        rows = self._store.read(
+            self._table["id"], max([0, *self._store.versions(self._table["id"])])
+        )
+        rows = rows.append_column(field.with_name(name), array)
+        # Columns in the order SpiralDB gives them (``order``), as a write would.
+        keys = self._table["keys"]
+        values = [f for f in rows.schema if f.name not in keys]
+        order = [
+            *keys,
+            *sorted(f.name for f in values if not pa.types.is_struct(f.type)),
+            *sorted(f.name for f in values if pa.types.is_struct(f.type)),
+        ]
+        self._store.write(self._table["id"], rows.select(order))
 
     def record(self, schema: pa.Schema) -> None:
         """Migrate the dataset, with ``schema`` as what this table was written with."""

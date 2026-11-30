@@ -94,6 +94,7 @@ EXPECTED_CLASSIFICATION: dict[str, bool] = {
     "orcapod.path": False,
     "orcapod.polars.dataframe": True,
     "orcapod.polars.series": True,
+    "orcapod.spiraldb.entry": False,
     "orcapod.torch.tensor": True,
     "orcapod.upath": False,
     "orcapod.uuid": False,

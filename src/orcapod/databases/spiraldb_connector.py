@@ -24,7 +24,7 @@ import re
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from threading import local
@@ -285,6 +285,55 @@ def _new_client(overrides: Mapping[str, str] | None) -> Any:
         ) from exc
     require_sign_in()
     return client_class(api_url=api_url)
+
+
+def new_client() -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
+    """Return a spiral-sdk client with spiral-sdk's own sign-in and service address.
+
+    Raises:
+        SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
+        ImportError: If spiral-sdk is not installed.
+    """
+    return _new_client(None)
+
+
+def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
+    """Return spiral-sdk's keyed table ``table_id`` at ``version`` (ITL-1789).
+
+    Args:
+        client: A ``spiral.Client``; ``None`` makes one (``new_client``).
+        table_id: SpiralDB's id of the table.
+        version: The version.
+    """
+    if client is None:
+        client = new_client()
+    with _service_call(f"open table {table_id} at version {version}"):
+        return client.keyed_table_by_id(table_id, asof=version)  # pyright: ignore[reportAny]
+
+
+def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
+    """Return spiral-sdk's scan of ``column`` over the key range of the one key ``key``.
+
+    Args:
+        table: A keyed table (``open_table_version``).
+        column: The column read.
+        key: One single-element array per primary-key column, in key order, each of
+            its column's type as SpiralDB stores it.
+    """
+    literals: list[Any] = []
+    for array in key:
+        arrow_type = array.type
+        if pa.types.is_large_string(arrow_type):
+            literals.append(sp.literal(array[0].as_py(), pa.string()))
+        elif pa.types.is_large_binary(arrow_type):
+            literals.append(sp.literal(array[0].as_py(), pa.binary()))
+        elif pa.types.is_timestamp(arrow_type):
+            # As a count of the unit: the SDK takes no datetime between two of them.
+            literals.append(sp.literal(array.cast(pa.int64())[0].as_py(), arrow_type))
+        else:
+            literals.append(sp.literal(array[0].as_py(), arrow_type))
+    bound = sp.KeyBound(tuple(literals), True)
+    return table.scan([column], key_ranges=[sp.KeyRange(bound, bound)])  # pyright: ignore[reportAny]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -554,6 +603,7 @@ class SpiralDBTable:
         where: Condition | None = None,
         limit: int | None = None,
         asof: int | None = None,
+        columns: Sequence[str] | None = None,
     ) -> Iterator[pa.RecordBatch]:
         """Yield prepared Arrow batches from this resolved table in key order.
 
@@ -562,6 +612,8 @@ class SpiralDBTable:
                 (``SpiralDBConnector.scan_batches``).
             limit: Read at most this many matching rows.
             asof: Read this version.
+            columns: Read only these columns, in this order; ``None`` for every
+                column. ``where`` may name a column that is not read.
 
         Raises:
             ValueError: If ``where`` holds anything else, or a range of a column whose
@@ -590,8 +642,10 @@ class SpiralDBTable:
                 continue
             equals = sp.eq(sp.column(column), literal)
             predicate = equals if predicate is None else sp.and_(predicate, equals)
+        read = reading if columns is None else reading.project(columns)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
+                None if columns is None else list(columns),
                 filter=predicate,
                 # The limit counts rows that match every condition.
                 limit=None if local else limit,
@@ -604,7 +658,7 @@ class SpiralDBTable:
                     batch = next(reader, None)
                 if batch is None:
                     return
-                batch = reading.prepare(batch)
+                batch = read.prepare(batch)
                 for column, value in local:
                     batch = batch.filter(_equals(batch.column(column), value))
                 if local and left is not None:
@@ -687,9 +741,41 @@ class _Reading:
         else:
             self.schema = recorded
             self._paths = schema_paths(recorded)
+        self._recorded = recorded
         self._table = table
         # The batch schema last found to have the snapshot's columns.
         self._accepted = found
+        # The reading of each projection of the snapshot's columns (``project``).
+        self._projections: dict[tuple[str, ...], _Reading] = {}
+
+    def project(self, columns: Sequence[str]) -> _Reading:
+        """Return how a scan of only ``columns`` (in this order) of the snapshot is read.
+
+        Args:
+            columns: Columns of the snapshot.
+        """
+        names = tuple(columns)
+        projected = self._projections.get(names)
+        if projected is None:
+            found = pa.schema(
+                [self.found.field(c) for c in names],
+                metadata=cast(
+                    "dict[bytes | str, bytes | str] | None", self.found.metadata
+                ),
+            )
+            recorded = (
+                None
+                if self._recorded is None
+                else pa.schema(
+                    [self._recorded.field(c) for c in names],
+                    metadata=cast(
+                        "dict[bytes | str, bytes | str] | None", self._recorded.metadata
+                    ),
+                )
+            )
+            projected = _Reading(found, recorded, self._table)
+            self._projections[names] = projected
+        return projected
 
     def prepare(self, batch: pa.RecordBatch) -> pa.RecordBatch:
         """Return a scanned batch under ``schema``, its non-null columns checked.
