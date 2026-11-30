@@ -198,6 +198,7 @@ execution roles. It publishes the index changes together with the graph (row 77)
 A job validates the proposed execution roles when a live descriptor is rewired, when
 bindings change, and when the graph is recompiled. A later capture uses those roles,
 including a prebuilt slot's current digest under its original slot name (rows 67 and 74).
+Capture also refreshes roles when a stored-result source follows a changed upstream job.
 
 **R3. Keys are fixed at capture, and only this graph's keys are used.** A graph key published
 by another graph (a compiled key, another job's node hash) is never used as this graph's

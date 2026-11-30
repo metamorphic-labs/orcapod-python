@@ -16,13 +16,23 @@ from typing import TYPE_CHECKING, Any, cast
 import orcapod
 from orcapod.core.base import live_content_hashes
 from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
-from orcapod.core.identity_chains import assign_graph_key, graph_key
+from orcapod.core.identity_chains import (
+    IdentityChainsMixin,
+    assign_graph_key,
+    graph_key,
+)
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode, FunctionNodeBase
 from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNodeBase
 from orcapod.core.nodes.source_node import SourceJobNode, SourceNodeBase
 from orcapod.core.nodes.staleness import RunHoldingNode
-from orcapod.core.output_bindings import identity_transaction
+from orcapod.core.output_bindings import (
+    OutputBindings,
+    bindings_changed,
+    capture_output_bindings,
+    identity_transaction,
+    output_lineage_version,
+)
 from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
@@ -335,6 +345,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         self._sources_as_captured: dict[str, cp.StreamProtocol | None] = {}
         self._pending_source_slots: dict[str, SourceJobNode] = {}
         self._execution_graph: _ExecutionGraph | None = None
+        self._stored_execution_bindings: dict[int, OutputBindings] = {}
+        self._execution_lineage_version = output_lineage_version()
         self._has_run: bool = False
         # True only while the last run started has finished and committed its writes:
         # what the database then holds for each node is what that run left (ITL-1043).
@@ -460,6 +472,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             seen.add(id(stream))
             if isinstance(stream, (FunctionNodeBase, OperatorNodeBase)):
                 stream._watch_rewire(self._prepare_rewired_roles)  # pyright: ignore[reportPrivateUsage]  # the descriptor validates its dependent jobs
+            elif (
+                isinstance(stream, DerivedSource)
+                and (origin := stream.stored_result_origin) is not None
+            ):
+                self._stored_execution_bindings[id(stream)] = capture_output_bindings(
+                    origin
+                )
             pending.extend(streams_beneath(stream))
 
     def _prepare_rewired_roles(self) -> Callable[[], None]:
@@ -471,6 +490,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _publish_execution_graph(self, graph: _ExecutionGraph) -> None:
         self._execution_graph = graph
         self._execution_roles = graph.roles
+        self._stored_execution_bindings.clear()
+        self._execution_lineage_version = output_lineage_version()
         self._watch_execution_inputs(graph.nodes.values())
 
     def _prepare_compiled_roles(
@@ -494,6 +515,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         graph = _ExecutionGraph(
             dict(nodes), set(unbound.values()), execution_roles_for(slots, steps)
         )
+        # These are new descriptors. Role validation can pool their hashes,
+        # then the compiled graph starts with the usual lazy source-chain cache.
+        for node in nodes.values():
+            if isinstance(node, IdentityChainsMixin) and not node.upstreams:
+                node._invalidate_identity_chains()  # pyright: ignore[reportPrivateUsage]  # discard the proposal's identity memo before publication
         return lambda: self._publish_execution_graph(graph)
 
     def _prepare_capture_roles(
@@ -505,6 +531,20 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         retained: bool,
     ) -> Callable[[], None]:
         graph = self._execution_graph
+        # A stored-result source can follow a binding in another job. Refresh
+        # the receiving index before testing a new role against that source.
+        refresh = bool(self._stored_execution_bindings) and (
+            self._execution_lineage_version != output_lineage_version()
+            or any(
+                bindings_changed(inputs)
+                for inputs in self._stored_execution_bindings.values()
+            )
+        )
+        if refresh:
+            with live_content_hashes():
+                graph = self._prospective_binding_nodes(
+                    (), self._binding_slots().values()
+                )
         added: dict[str, cp.StreamProtocol] = {}
         unbound: set[str] = set()
         if graph is None:
@@ -548,7 +588,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 graph.nodes.update(added)
                 graph.unbound.difference_update(added)
                 graph.unbound.update(unbound)
+                if refresh:
+                    self._publish_execution_graph(graph)
+                    return
             self._watch_execution_inputs(stream for _, stream, _ in leaves.values())
+            self._execution_lineage_version = output_lineage_version()
 
         return publish
 

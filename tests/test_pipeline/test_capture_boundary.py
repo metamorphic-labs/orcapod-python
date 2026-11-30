@@ -1320,6 +1320,32 @@ def test_rewire_refuses_an_existing_execution_alias(incoming_role: str) -> None:
     assert outside.content_hash() == identity
 
 
+@pytest.mark.parametrize("incoming_role", ["step", "slot"])
+def test_stored_result_rebind_cannot_alias_later_capture(incoming_role: str) -> None:
+    with new_job() as upstream:
+        echo.pod(src("origin"), label="result")
+    assert upstream.run().ok
+    stored = upstream.result.as_source(source_id="stored")
+    project = SelectDataColumns(["x"])
+    outside = project(stored, label="outside")
+    slot_name = slot_name_for(outside)
+    with new_job() as job:
+        double.pod(outside, label="held")
+
+    upstream.bind(sources={"origin": src("replacement", 9)})
+    incoming = project(stored, label="incoming") if incoming_role == "slot" else None
+    before = snapshot(job)
+    with pytest.raises(
+        InconsistentSourceError, match="share a legacy execution identity"
+    ) as caught:
+        if incoming is None:
+            job.record_operator_pod_invocation(project, (stored,), label="incoming")
+        else:
+            job.record_function_pod_invocation(double.pod, incoming, label="incoming")
+    assert slot_name in str(caught.value)
+    assert snapshot(job) == before
+
+
 def test_r74_invocation_import_validates_its_slots(
     receiver: tuple[Pipeline | PipelineJob, str],
 ) -> None:
