@@ -372,6 +372,8 @@ class SpiralDBTableSource(RootSource):
         self._overrides = None if overrides is None else dict(overrides)
         self._connection: SpiralDBConnector | None = None
         self._connection_lock = Lock()
+        # Checks of one source run one at a time: the refusal is the latest's verdict.
+        self._check_lock = Lock()
         self._pid = os.getpid()
         self._closed = False
         self._condition = Condition()
@@ -663,6 +665,7 @@ class SpiralDBTableSource(RootSource):
             None if self._overrides is None else dict(self._overrides)
         )
         duplicate._connection_lock = Lock()
+        duplicate._check_lock = Lock()
         duplicate._content_hash_cache = {}
         duplicate._pipeline_hash_cache = {}
         return duplicate
@@ -881,8 +884,10 @@ class SpiralDBTableSource(RootSource):
         sources first: a table this check refuses (dropped and created again, other
         columns, a schema record that cannot be read) is refused by every read of this
         source too, before it scans, until a later check accepts the table.
-        ``has_newer_version`` tells whether a newer version exists without moving
-        anything.
+        A source built with ``asof`` is checked too (the table id, and its own
+        version's schema record), and its pin never moves. A missing table is refused
+        the same way. ``has_newer_version`` tells whether a newer version exists
+        without moving anything.
 
         Returns:
             ``True`` if the pinned version moved.
@@ -893,16 +898,15 @@ class SpiralDBTableSource(RootSource):
             TableSchemaError: If the table's row in the dataset's schema table cannot
                 be read, or disagrees with the table.
         """
-        if self._given_asof is not None:
-            return False
-        try:
-            moved = self._check_table()
-        except ValueError as exc:  # TableSchemaError is one
-            if not isinstance(exc, SpiralDBTableNotFoundError):
+        require_same_process(self._pid)  # before a lock inherited by a fork
+        with self._check_lock:
+            try:
+                moved = self._check_table()
+            except ValueError as exc:  # TableSchemaError and a missing table are ones
                 self._refusal = exc
-            raise
-        self._refusal = None
-        return moved
+                raise
+            self._refusal = None
+            return moved
 
     def _check_table(self) -> bool:
         """Look the table up and pin its newer version: ``check_for_new_data``'s work.
@@ -915,8 +919,11 @@ class SpiralDBTableSource(RootSource):
         # One lookup per check (ITL-1350): a table dropped and created again since
         # is found by this lookup, and its schema and version come from it.
         table = self._lookup_table()
+        # A given asof never moves: its own version's record is read again (a new
+        # handle reads it afresh) and compared, as reads used to do before ITL-1774.
+        given = self._given_asof
         schema = arrow_utils.drop_system_columns(
-            table.arrow_schema().empty_table()
+            table.arrow_schema(asof=given).empty_table()
         ).schema
         if not schema.equals(self._table_schema, check_metadata=True):
             raise ValueError(
@@ -924,6 +931,8 @@ class SpiralDBTableSource(RootSource):
                 f"{_schema_difference(schema, self._table_schema)}. Build the "
                 "source again to read it as it is now."
             )
+        if given is not None:
+            return False
         version = table.version() or None
         if version is None or (self._asof is not None and version <= self._asof):
             return False

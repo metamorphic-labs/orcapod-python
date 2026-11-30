@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import collections
 import gc
+import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -662,3 +664,97 @@ def test_head_and_the_preview_never_ask_for_a_newer_version(
     source.head(1)
     source._repr_html_()  # pyright: ignore[reportPrivateUsage]  # the notebook preview
     assert "lookup" not in calls
+
+
+def test_a_check_of_a_given_version_reads_its_record_again_without_moving(
+    calls: collections.Counter[str],
+) -> None:
+    """CodeRabbit on #675: a source built with ``asof`` reads its own version's schema
+    record again at each check (reads reuse the build's), refuses on a record that
+    cannot be read, and never moves its pin."""
+    source = _source("plain", asof=1)
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table.write(_rows(_ARRANGED["layout"], [3]))
+    calls.clear()
+    assert source.check_for_new_data() is False
+    assert source.pinned_version == 1
+    assert calls["lookup"] == 1 and calls["read_schemas"] == 0
+    assert sorted(cast("list[int]", source.as_table()["k"].to_pylist())) == [0, 1, 2]
+
+    changed = pa.schema(
+        [
+            _FIELDS[n].with_nullable(True) if n == "x" else _FIELDS[n]
+            for n in _ARRANGED["layout"]
+        ]
+    )
+    table.record(changed)
+    with pytest.raises(ValueError, match="the table has column .x."):
+        source.check_for_new_data()
+    calls.clear()
+    for read in _bare_reads(source).values():
+        with pytest.raises(ValueError, match="the table has column .x."):
+            read()
+    assert calls == {}
+    assert source.pinned_version == 1
+
+
+def test_a_check_of_a_given_version_refuses_a_replaced_table(
+    calls: collections.Counter[str],
+) -> None:
+    source = _source("plain", asof=1)
+    _replace_the_table()
+    with pytest.raises(ValueError, match="dropped and created again"):
+        source.check_for_new_data()
+    calls.clear()
+    with pytest.raises(ValueError, match="dropped and created again"):
+        source.as_table()
+    assert calls == {}
+
+
+@pytest.mark.parametrize("asof", [None, 1])
+def test_a_missing_table_found_by_a_check_is_refused_by_every_read(
+    calls: collections.Counter[str], asof: int | None
+) -> None:
+    """CodeRabbit on #675: a table dropped (and not created again) is refused by the
+    check and then by every read, before scanning."""
+    source = _source("plain", asof=asof)
+    fake_spiral_sdk.ExternalProject(_PROJECT).drop_table("default.t")
+    with pytest.raises(ValueError, match="not found"):
+        source.check_for_new_data()
+    calls.clear()
+    for read in _bare_reads(source).values():
+        with pytest.raises(ValueError, match="not found"):
+            read()
+    assert calls == {}
+
+
+def test_checks_of_one_source_run_one_at_a_time(
+    calls: collections.Counter[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CodeRabbit on #675: overlapping checks of one source are serialized, so the
+    refusal reads always hold the verdict of the check that finished last."""
+    source = _source("plain")
+    inside = 0
+    most = 0
+    guard = threading.Lock()
+    original = SpiralDBTableSource._check_table  # pyright: ignore[reportPrivateUsage]  # the serialized step
+
+    def slow(self: SpiralDBTableSource) -> bool:
+        nonlocal inside, most
+        with guard:
+            inside += 1
+            most = max(most, inside)
+        time.sleep(0.05)
+        try:
+            return original(self)
+        finally:
+            with guard:
+                inside -= 1
+
+    monkeypatch.setattr(SpiralDBTableSource, "_check_table", slow)
+    threads = [threading.Thread(target=source.check_for_new_data) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert most == 1

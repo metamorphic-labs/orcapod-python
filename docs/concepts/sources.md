@@ -1216,7 +1216,9 @@ A table or file whose columns changed (a CSV file's types are inferred again on 
 so a null in a column that had none is a change of type), a table that is gone or empty, or a
 SpiralDB table dropped and created again, fails the check: the source's schema and table are
 part of its identity, so build a new source to read it. A SpiralDB source whose check failed
-this way refuses every read after it too, before scanning. A SpiralDB read outside a run
+this way (or because the table is gone) refuses every read after it too, before scanning; a
+source built with `asof` is checked the same way, and its pin never moves. A SpiralDB read
+outside a run
 (`as_table()`, `iter_data()`, `head()`) makes no lookup of its own: it reads the pinned
 version of the table the source was built on, and finds a replaced table only at the next
 check. A column that loses its nulls keeps
