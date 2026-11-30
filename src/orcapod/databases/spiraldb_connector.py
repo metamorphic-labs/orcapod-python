@@ -65,8 +65,6 @@ from orcapod.utils import arrow_utils
 from orcapod.utils.warning_utils import outside_orcapod_stacklevel
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     import spiral as sp
 else:
     from orcapod.utils.lazy_module import LazyModule
@@ -454,16 +452,8 @@ class KeyRangePlan(NamedTuple):
 
 
 def _is_key_bound_type(arrow_type: pa.DataType) -> bool:
-    """Return whether a key column of ``arrow_type`` may take a value in a key bound.
-
-    Integers of every width and sign, and timestamps without a zone: the types whose
-    key order a live comparison of key-range and filter reads has confirmed. Dates,
-    zoned timestamps (spiral-sdk creates no table keyed by either, so none could be
-    compared), binary, booleans and floats leave the scan to the filter alone.
-    """
-    return pa.types.is_integer(arrow_type) or (
-        isinstance(arrow_type, pa.TimestampType) and arrow_type.tz is None
-    )
+    """Return whether an integer key column may supply an ordered bound."""
+    return pa.types.is_integer(arrow_type)
 
 
 def _is_key_equality_type(arrow_type: pa.DataType) -> bool:
@@ -476,14 +466,6 @@ def _is_key_equality_type(arrow_type: pa.DataType) -> bool:
     )
 
 
-def _bound_order_value(term: Term, arrow_type: pa.DataType) -> int:
-    """Return a range bound of an integer or timestamp key column as the integer the
-    column orders it by (``_is_key_bound_type``)."""
-    if pa.types.is_timestamp(arrow_type):
-        return timestamp_count(cast("datetime", term.value), arrow_type)
-    return cast("int", term.value)
-
-
 def key_range_plan(
     terms: list[Term], key_columns: list[str], column_types: Mapping[str, pa.DataType]
 ) -> KeyRangePlan | None:
@@ -493,8 +475,9 @@ def key_range_plan(
     order, equalities of a prefix of the key columns (one per column), optionally
     followed by a range on the next key column (at most one lower and one upper bound,
     not empty), and no term names a later key column. Every column of the prefix holds a
-    string, an integer or a timestamp without a zone; the range column an integer or a
-    timestamp without a zone. Any other shape (a gap in the prefix, a key column with an equality and a
+    string or an integer, and the range column holds an integer. Timestamps, dates and
+    other key types use the filter alone until their key order can be verified.
+    Any other shape (a gap in the prefix, a key column with an equality and a
     range, two bounds on one side, an empty range, a term on a key column after the
     range, another type) plans none. Terms on other columns do not matter: the filter
     still applies every term, so the key range only narrows what is read.
@@ -536,8 +519,8 @@ def key_range_plan(
         lower = lowers[0] if lowers else None
         upper = uppers[0] if uppers else None
         if lower is not None and upper is not None:
-            low = _bound_order_value(lower, arrow_type)
-            high = _bound_order_value(upper, arrow_type)
+            low = cast("int", lower.value)
+            high = cast("int", upper.value)
             if low > high or (
                 low == high and (lower.operator == ">" or upper.operator == "<")
             ):

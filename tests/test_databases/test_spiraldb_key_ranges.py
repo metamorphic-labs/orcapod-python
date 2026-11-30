@@ -74,8 +74,8 @@ def test_equalities_of_a_prefix_in_any_order_given() -> None:
 
 
 def test_the_whole_key_by_equality() -> None:
-    assert _shape(_plan(a="x", b=1, t=_T0)) == (
-        (("a", "x"), ("b", 1), ("t", _T0)),
+    assert _shape(_plan(a="x", b=1, keys=["a", "b"])) == (
+        (("a", "x"), ("b", 1)),
         None,
         None,
     )
@@ -83,10 +83,10 @@ def test_the_whole_key_by_equality() -> None:
 
 @pytest.mark.parametrize("operator", [">", ">="])
 def test_a_prefix_and_a_lower_bound(operator: str) -> None:
-    condition = col("t") > _T0 if operator == ">" else col("t") >= _T0
-    assert _shape(_plan(condition, a="x", b=1)) == (
-        (("a", "x"), ("b", 1)),
-        ("t", operator, _T0),
+    condition = col("b") > 5 if operator == ">" else col("b") >= 5
+    assert _shape(_plan(condition, a="x")) == (
+        (("a", "x"),),
+        ("b", operator, 5),
         None,
     )
 
@@ -102,12 +102,11 @@ def test_a_prefix_and_an_upper_bound(operator: str) -> None:
 
 
 def test_a_prefix_and_both_bounds() -> None:
-    later = _T0 + dt.timedelta(hours=1)
-    plan = _plan(col("t") >= _T0, col("t") < later, a="x", b=1)
+    plan = _plan(col("b") >= 1, col("b") < 5, a="x")
     assert _shape(plan) == (
-        (("a", "x"), ("b", 1)),
-        ("t", ">=", _T0),
-        ("t", "<", later),
+        (("a", "x"),),
+        ("b", ">=", 1),
+        ("b", "<", 5),
     )
 
 
@@ -213,8 +212,8 @@ def test_a_key_equality_of_an_unconfirmed_type(
 
 @pytest.mark.parametrize(
     ("column", "low"),
-    [("d", dt.date(2026, 1, 2)), ("tz", dt.datetime(2026, 1, 1, tzinfo=_UTC))],
-    ids=["date", "zoned timestamp"],
+    [("d", dt.date(2026, 1, 2)), ("t", _T0), ("tz", _T0.replace(tzinfo=_UTC))],
+    ids=["date", "unzoned timestamp", "zoned timestamp"],
 )
 def test_a_key_column_spiral_sdk_cannot_create(column: str, low: Any) -> None:
     # No live table could confirm their key order: the filter alone.
@@ -293,9 +292,6 @@ def _bounds(key_range: Any) -> Any:
     return bound(key_range.start), bound(key_range.end)
 
 
-_US = 1_767_225_600_000_000  # _T0 as microseconds since the epoch
-
-
 @pytest.mark.parametrize(
     ("where", "bounds"),
     [
@@ -318,25 +314,6 @@ _US = 1_767_225_600_000_000  # _T0 as microseconds since the epoch
             ((("x\x00",), True), (("x\x00", 1), True)),
         ),
         (
-            Condition.of(
-                col("t") >= _T0 + dt.timedelta(seconds=1),
-                col("t") < _T0 + dt.timedelta(seconds=2),
-                a="x",
-                b=2,
-            ),
-            (
-                (("x", 2, _US + 1_000_000), True),
-                (("x", 2, _US + 2_000_000), False),
-            ),
-        ),
-        (
-            Condition.of(a="xa", b=-1, t=_T0 + dt.timedelta(seconds=2)),
-            (
-                (("xa", -1, _US + 2_000_000), True),
-                (("xa", -1, _US + 2_000_000), True),
-            ),
-        ),
-        (
             Condition.of(col("v") > 10, a="y"),
             ((("y",), True), (("y",), True)),
         ),
@@ -348,8 +325,6 @@ _US = 1_767_225_600_000_000  # _T0 as microseconds since the epoch
         "lower excluded",
         "upper excluded",
         "upper included",
-        "timestamp window",
-        "whole key",
         "with a non-key term",
     ],
 )
@@ -370,6 +345,13 @@ def test_the_scan_is_sent_the_key_range_and_reads_the_same_rows(
         Condition.of(col("b") > 0, a="x", b=1),
         Condition.of(v=3),
         Condition.of(Condition.of(a="x"), Condition.of(a="y")),
+        Condition.of(
+            col("t") >= _T0 + dt.timedelta(seconds=1),
+            col("t") < _T0 + dt.timedelta(seconds=2),
+            a="x",
+            b=2,
+        ),
+        Condition.of(a="xa", b=-1, t=_T0 + dt.timedelta(seconds=2)),
     ],
     ids=[
         "no first column",
@@ -378,6 +360,8 @@ def test_the_scan_is_sent_the_key_range_and_reads_the_same_rows(
         "equality and range",
         "no key column",
         "two equalities",
+        "timestamp window",
+        "timestamp equality",
     ],
 )
 def test_the_scan_is_sent_no_key_range(project: Any, where: Condition) -> None:
@@ -393,11 +377,7 @@ def test_a_source_reads_the_same_rows_sync_and_async(project: Any) -> None:
     )
     fake.scan_log.clear()
     table = source.as_table()
-    sent = fake.scan_log[-1].key_ranges
-    assert sent is not None
-    assert [_bounds(r) for r in sent] == [
-        ((("x", 1, _US), True), (("x", 1, _US + 2_000_000), False))
-    ]
+    assert fake.scan_log[-1].key_ranges is None
     assert table.column("v").to_pylist() == _expected(source.condition)
 
     async def rows() -> list[Any]:
