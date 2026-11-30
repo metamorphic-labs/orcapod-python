@@ -922,14 +922,15 @@ class SpiralDBTableSource(RootSource):
         # One lookup per check (ITL-1350): a table dropped and created again since
         # is found by this lookup, and its schema and version come from it.
         table = self._lookup_table()
-        # The versions the pinned handle opened, and their schemas as SpiralDB reports
-        # them, are snapshots: an unchanged version costs no further round trip
-        # (ITL-1791). Each version's recorded schema is still read again, so a schema
-        # recorded again since is refused here.
-        table.reuse_snapshots_of(self._handle)
         # A given asof never moves: its own version's record is read again (a new
         # handle reads it afresh) and compared, as reads used to do before ITL-1774.
         given = self._given_asof
+        # The snapshot this check reads, when the pinned handle opened it, costs no
+        # further round trip for its schema as SpiralDB reports it (ITL-1791). Only
+        # that exact version is taken over, so a moving source keeps one snapshot.
+        # Its recorded schema is still read again, so a schema recorded again since
+        # is refused here.
+        table.reuse_snapshot_of(self._handle, given)
         raw_schema = table.arrow_schema(asof=given)
         require_source_column_names(raw_schema.names)
         schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema

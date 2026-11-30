@@ -259,6 +259,47 @@ def test_a_check_of_a_given_version_reuses_its_snapshot(
     assert sorted(sync) == sorted(async_) == _expected_rows([0, 1, 2])
 
 
+def test_a_moving_source_retains_only_its_pinned_snapshot(
+    calls: collections.Counter[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ITL-1791: reuse is bounded to the snapshot a check reads. Across many version
+    advances a source keeps the SDK handle of its pinned version only, as before
+    ITL-1791, and an unchanged check still reads no schema of the table."""
+    handles: list[weakref.ReferenceType[fake_spiral_sdk.FakeKeyedTable]] = []
+    original = fake_spiral_sdk.FakeKeyedTable.__init__
+
+    def track(
+        handle: fake_spiral_sdk.FakeKeyedTable, *args: Any, **kwargs: Any
+    ) -> None:  # pyright: ignore[reportExplicitAny]  # passed through
+        original(handle, *args, **kwargs)
+        handles.append(weakref.ref(handle))
+
+    monkeypatch.setattr(fake_spiral_sdk.FakeKeyedTable, "__init__", track)
+    source = _source("plain")
+    external = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.t")
+    table_id = external.table_id
+
+    def retained() -> list[str]:
+        gc.collect()
+        alive = (ref() for ref in handles)
+        return sorted(
+            {h.version_id for h in alive if h is not None and h.resource_id == table_id}
+        )
+
+    first = source.pinned_version
+    for advance in range(12):
+        external.write(_rows(_ARRANGED["layout"], [3 + advance]))
+        assert source.check_for_new_data() is True
+        calls.clear()
+        assert source.check_for_new_data() is False
+        assert calls == {"lookup": 1, "open_schemas": 1}
+        assert retained() == [str(source.pinned_version)]
+    assert source.pinned_version is not None and first is not None
+    assert source.pinned_version == first + 12
+    sync, async_ = _sync_and_async_rows(source)
+    assert sorted(sync) == sorted(async_) == _expected_rows(list(range(15)))
+
+
 def test_a_refusal_of_a_recorded_schema_is_held_until_a_check_accepts_it(
     calls: collections.Counter[str],
 ) -> None:

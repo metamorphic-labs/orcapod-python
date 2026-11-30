@@ -502,28 +502,36 @@ class SpiralDBTable:
         duplicate._connector = connector
         return duplicate
 
-    def reuse_snapshots_of(self, earlier: SpiralDBTable) -> None:
-        """Take over what ``earlier``, a lookup of this same table, opened (ITL-1791).
+    def reuse_snapshot_of(self, earlier: SpiralDBTable, asof: int | None) -> None:
+        """Take over ``earlier``'s handle and schema of the snapshot read (ITL-1791).
 
-        A snapshot never changes, so the SDK's handle of each other version and each
-        version's schema as SpiralDB reports it are reused, with no round trip. The
-        schema each version's row in the schema table records is not taken over: it
-        is read again (the schema table is checked for a change), so a schema recorded
-        again since is still found.
+        The snapshot read is version ``asof``, or this lookup's own version. A
+        snapshot never changes, so when ``earlier``, a lookup of this same table, has
+        opened that exact version, the SDK's handle of it and its schema as SpiralDB
+        reports it are reused, with no round trip. Nothing of any other version is
+        taken over: once the version moves, the earlier versions' handles go with
+        ``earlier``. The schema the version's row in the schema table records is not
+        taken over: it is read again, so a schema recorded again since is still found.
 
         Args:
             earlier: An earlier lookup of the table. Of another table (another id), it
                 is ignored.
+            asof: The version read, or ``None`` for this lookup's own version.
         """
         if earlier.table_id != self.table_id:
             return
-        # The earlier lookup's own snapshot is one of the versions it opened.
-        earlier_version = str(earlier._table.version_id)
-        if earlier_version != str(self._table.version_id):
-            self._versions.setdefault(earlier_version, earlier._table)
-        for version, opened in earlier._versions.items():
+        own = str(self._table.version_id)
+        version = own if asof is None else str(asof)
+        if str(earlier._table.version_id) == version:
+            opened = earlier._table
+        else:
+            opened = earlier._versions.get(version)
+        if opened is None:
+            return
+        if version != own:
             self._versions.setdefault(version, opened)
-        for version, found in earlier._found.items():
+        found = earlier._found.get(version)
+        if found is not None:
             self._found.setdefault(version, found)
 
     def _reading(self, table: Any) -> _Reading:
