@@ -9,7 +9,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime, timezone, tzinfo
 from itertools import count, product
@@ -155,6 +155,65 @@ def probe(package: Path, *args: str) -> dict[str, Any]:
         timeout=60,
     )
     return json.loads(output)
+
+
+def public_edge_iteration(receiver: str) -> dict[str, Any]:
+    root = source("root", 3)
+
+    def build() -> Pipeline | PipelineJob:
+        graph = (
+            PipelineJob("edges", database=InMemoryArrowDatabase())
+            if receiver == "job"
+            else Pipeline("edges")
+        )
+        with graph:
+            double.pod(root, label="result")
+        return graph
+
+    graph, other = build(), build()
+    own = graph.nodes["root"], graph.nodes["result"]
+    foreign = other.nodes["root"], other.nodes["result"]
+    assert own == foreign
+    assert own[0] is not foreign[0] and own[1] is not foreign[1]
+
+    edges = graph.dag.edges()
+    first = next(edges) if isinstance(edges, Iterator) else None
+    searched = graph.dag.edges()
+    matched = foreign in searched
+    return {
+        "type": type(edges).__name__,
+        "self_iterating": iter(edges) is edges,
+        "first_is_held": first is not None
+        and first[0] is own[0]
+        and first[1] is own[1],
+        "listed": [[up.label, down.label] for up, down in graph.dag.edges()],
+        "remaining_after_next": [[up.label, down.label] for up, down in edges],
+        "foreign_member": matched,
+        "mixed_members": [
+            (own[0], foreign[1]) in graph.dag.edges(),
+            (foreign[0], own[1]) in graph.dag.edges(),
+        ],
+        "reversed_member": (own[1], own[0]) in graph.dag.edges(),
+        "remaining_after_membership": [[up.label, down.label] for up, down in searched],
+    }
+
+
+@pytest.mark.parametrize("receiver", ["pipeline", "job"])
+def test_public_edges_match_main(baseline: Path | None, receiver: str) -> None:
+    actual = public_edge_iteration(receiver)
+    if baseline is not None:
+        assert actual == probe(baseline, "edges", receiver)
+    assert actual == {
+        "type": "generator",
+        "self_iterating": True,
+        "first_is_held": True,
+        "listed": [["root", "result"]],
+        "remaining_after_next": [],
+        "foreign_member": True,
+        "mixed_members": [True, True],
+        "reversed_member": False,
+        "remaining_after_membership": [],
+    }
 
 
 class CustomSelect(SelectDataColumns):
@@ -1073,7 +1132,9 @@ def test_r65_duplicate_explicit_labels_and_public_lifecycle_match_main(
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args[0] == "public":
+    if args[0] == "edges":
+        print(json.dumps(public_edge_iteration(args[1])))
+    elif args[0] == "public":
         print(json.dumps(public_lifecycle(Path(args[1]), args[2]), default=str))
     elif args[0] == "operators":
         print(json.dumps(custom_operator_matrix(Path(args[1]), args[2])))

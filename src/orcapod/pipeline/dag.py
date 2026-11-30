@@ -370,37 +370,6 @@ class PublicNodeView(Set[NodeT]):
         return self._node_attrs().keys().isdisjoint(other)
 
 
-class EdgeView(Collection[tuple[NodeT, NodeT]]):
-    """Directed edges with membership determined by both endpoint keys."""
-
-    def __init__(
-        self,
-        nodes: Mapping[Hashable, NodeT],
-        successors: Mapping[Hashable, Mapping[Hashable, Any]],
-        key: Callable[[NodeT], Hashable],
-    ) -> None:
-        self._nodes = nodes
-        self._successors = successors
-        self._key = key
-
-    def __contains__(self, edge: object) -> bool:
-        if not isinstance(edge, tuple) or len(edge) != 2:
-            return False
-        try:
-            up, down = edge
-            return self._key(down) in self._successors[self._key(up)]
-        except (KeyError, TypeError):
-            return False
-
-    def __iter__(self) -> Iterator[tuple[NodeT, NodeT]]:
-        for up, successors in self._successors.items():
-            for down in successors:
-                yield self._nodes[up], self._nodes[down]
-
-    def __len__(self) -> int:
-        return sum(map(len, self._successors.values()))
-
-
 class OrcaDAG(Generic[NodeT]):
     """Minimal directed acyclic graph for Orcapod pipeline topology.
 
@@ -555,16 +524,15 @@ class OrcaDAG(Generic[NodeT]):
     def _snapshot(self, keys: Iterable[Hashable]) -> frozenset[NodeT]:
         return frozenset(self._nodes[key] for key in keys)
 
-    def edges(self) -> Iterable[tuple[NodeT, NodeT]]:
-        """Return an iterable over all (source, target) edge pairs.
+    def edges(self) -> Iterator[tuple[NodeT, NodeT]]:
+        """Iterate over all (source, target) edge pairs.
 
-        Returns:
-            Iterable of (u, v) tuples for every directed edge in the graph.
+        Yields:
+            The held endpoint objects for each directed edge.
         """
-        view = EdgeView(self._nodes, self._successors, self._key_for)
-        if self._key is None:
-            return iter(view)
-        return view
+        for up, successors in self._successors.items():
+            for down in successors:
+                yield self._nodes[up], self._nodes[down]
 
     def successors(self, node: NodeT) -> frozenset[NodeT]:
         """Return the immediate successors (outgoing neighbours) of *node*.
