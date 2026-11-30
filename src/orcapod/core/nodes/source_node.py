@@ -1615,7 +1615,7 @@ class SourceNode(SourceNodeBase):
         tag_schema, data_schema = stream.output_schema()
         slot_name = name if name is not None else slot_name_for(stream)
         if isinstance(stream, SourceNodeBase):
-            arrow_schemas = stream._given_arrow_schemas  # pyright: ignore[reportPrivateUsage]  # one slot copied into another
+            arrow_schemas = stream._given_arrow_schemas
         else:
             _require_stream_arrow_types(stream, slot_name)
             arrow_schemas = typed_arrow_schemas(stream)
@@ -1629,12 +1629,11 @@ class SourceNode(SourceNodeBase):
                 )
                 tag_schema = tag_schema.drop(*source_ids, *record_ids)
                 tags, data = arrow_schemas
-                arrow_schemas = (
-                    pa.schema(
-                        [tags.field(key) for key in tag_schema], metadata=tags.metadata
-                    ),
-                    data,
-                )
+                for system_tag in (*source_ids, *record_ids):
+                    index = tags.get_field_index(system_tag)
+                    if index >= 0:
+                        tags = tags.remove(index)
+                arrow_schemas = (tags, data)
         node = cls(
             name=slot_name,
             tag_schema=tag_schema,
