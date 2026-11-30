@@ -647,6 +647,15 @@ print(first.row_count_estimate)  # rows in the whole table; reads every key to c
   metadata lookup; it reads no row and moves nothing). `check_for_new_data()`, which every
   run calls first, moves the pin. `head()` and the preview never ask.
 
+**Reading only the columns a selection keeps.** A column selection placed directly on the
+source (`select_data_columns`, `drop_data_columns`, `select_columns`, `drop_columns`, or the
+selection a function pod adds before itself for columns it does not take) asks SpiralDB for
+the columns it keeps, so a wide column it drops (images, long arrays) is never transferred.
+Every tag column, every key column and the columns of a `where` condition are still read.
+This is only how the rows are read: the result, its hashes, schema and record ids are those
+of the whole read followed by the selection. For now it applies to a stream read outside a
+job; a pipeline job reads each SpiralDB source whole.
+
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:
 `limit=`, `where=`, or a larger `max_rows` (`max_rows=None` removes the cap). When nothing

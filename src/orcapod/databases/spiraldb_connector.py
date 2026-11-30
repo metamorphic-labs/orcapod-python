@@ -25,7 +25,7 @@ import re
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from threading import Lock, local
@@ -670,6 +670,7 @@ class SpiralDBTable:
         where: Condition | None = None,
         limit: int | None = None,
         asof: int | None = None,
+        columns: Sequence[str] | None = None,
     ) -> Generator[pa.RecordBatch, None, None]:
         """Yield prepared Arrow batches from this resolved table in key order.
 
@@ -678,6 +679,9 @@ class SpiralDBTable:
                 (``SpiralDBConnector.scan_batches``).
             limit: Read at most this many matching rows.
             asof: Read this version.
+            columns: The columns to read; ``None`` reads every column. Each batch
+                holds them in the snapshot's order. The columns of ``where`` are
+                scanned too, and removed after any comparison made here (ITL-1776).
 
         Raises:
             ValueError: If ``where`` holds anything else, or a range of a column whose
@@ -686,6 +690,13 @@ class SpiralDBTable:
         connector = self._connector
         table = self._at(asof)
         reading = self._reading(table)
+        wanted: list[str] | None = None
+        scanned: list[str] | None = None
+        if columns is not None:
+            needed = set(columns) | {t.path.column for t in _scan_terms(where)}
+            wanted = [n for n in reading.found.names if n in set(columns)]
+            scanned = [n for n in reading.found.names if n in needed]
+            reading = reading.projected(scanned)
         predicate = None
         # Every equality compared here, in the order given: two of one column both hold.
         local: list[tuple[str, object]] = []
@@ -708,6 +719,7 @@ class SpiralDBTable:
             predicate = equals if predicate is None else sp.and_(predicate, equals)
         with connector._service_call("read", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
             reader = table.scan(
+                scanned,
                 filter=predicate,
                 # The limit counts rows that match every condition.
                 limit=None if local else limit,
@@ -726,6 +738,8 @@ class SpiralDBTable:
                 if local and left is not None:
                     batch = batch.slice(0, left)
                     left -= batch.num_rows
+                if wanted is not None and wanted != scanned:
+                    batch = batch.select(wanted)
                 if batch.num_rows or not local:
                     yield batch
         finally:
@@ -806,6 +820,28 @@ class _Reading:
         self._table = table
         # The batch schema last found to have the snapshot's columns.
         self._accepted = found
+
+    def projected(self, names: Sequence[str]) -> _Reading:
+        """Return this reading restricted to the columns ``names`` (ITL-1776).
+
+        The schemas keep the snapshot's column order and metadata; the non-null
+        checks keep only the paths under a kept column.
+        """
+        duplicate = copy(self)
+        kept = set(names)
+        duplicate.found = pa.schema(
+            [f for f in self.found if f.name in kept],
+            metadata=cast("dict[bytes | str, bytes | str] | None", self.found.metadata),
+        )
+        duplicate.schema = pa.schema(
+            [f for f in self.schema if f.name in kept],
+            metadata=cast(
+                "dict[bytes | str, bytes | str] | None", self.schema.metadata
+            ),
+        )
+        duplicate._paths = frozenset(p for p in self._paths if p[0] in kept)
+        duplicate._accepted = duplicate.found
+        return duplicate
 
     def prepare(self, batch: pa.RecordBatch) -> pa.RecordBatch:
         """Return a scanned batch under ``schema``, its non-null columns checked.
