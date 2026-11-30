@@ -32,7 +32,6 @@ from orcapod.errors import (
     OrcapodDatabaseError,
     OrcapodDatabaseReadError,
     OrcapodDatabaseWriteError,
-    ReservedColumnNameError,
     UnboundSourceError,
 )
 from orcapod.pipeline.base import AbstractPipelineBase
@@ -72,6 +71,7 @@ from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
 )
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

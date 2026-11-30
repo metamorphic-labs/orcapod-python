@@ -11,7 +11,6 @@ from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
-from orcapod.errors import ReservedColumnNameError
 from orcapod.types import Schema
 from orcapod.logical_types.canonical_form import (
     declaration_form_field,
@@ -26,7 +25,7 @@ from orcapod.logical_types.identifier import (
 )
 
 from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
-from orcapod.utils.schema_utils import require_names_not_system
+from orcapod.utils.schema_utils import ReservedColumnNameError, require_names_not_system
 
 if TYPE_CHECKING:
     import pyarrow as pa

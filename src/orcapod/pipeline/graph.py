@@ -16,11 +16,11 @@ from orcapod.core.nodes import (
 )
 from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.errors import ReservedColumnNameError
 from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.protocols import core_protocols as cp
 from orcapod.utils.lazy_module import LazyModule
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
     import networkx as nx

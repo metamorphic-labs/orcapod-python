@@ -27,7 +27,6 @@ from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import (
     InputValidationError,
     RepeatedDictKeyError,
-    ReservedColumnNameError,
     RowIdentifierError,
 )
 from orcapod.logical_types.canonical_form import (
@@ -38,7 +37,7 @@ from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash
 from orcapod.utils import arrow_utils, schema_utils
-from orcapod.utils.schema_utils import compute_schema_hash
+from orcapod.utils.schema_utils import ReservedColumnNameError, compute_schema_hash
 
 if TYPE_CHECKING:
     from polars._typing import (

@@ -9,10 +9,6 @@ class InputValidationError(Exception):
     """
 
 
-class ReservedColumnNameError(InputValidationError):
-    """A user column is named in Orcapod's reserved namespace."""
-
-
 class RowIdentifierError(InputValidationError, ValueError):
     """A source's rows cannot be identified by the given key columns (ITL-1154).
 

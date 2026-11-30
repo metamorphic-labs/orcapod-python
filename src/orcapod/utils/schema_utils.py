@@ -9,7 +9,7 @@ from typing import Any, Union, get_args, get_origin, get_type_hints
 
 import pyarrow as pa
 
-from orcapod.errors import InputValidationError, ReservedColumnNameError
+from orcapod.errors import InputValidationError
 from orcapod.types import ContentHash, Schema, SchemaLike
 from orcapod.utils.output_containers import EXCLUDED_OUTPUT_CONTAINERS
 
@@ -1188,6 +1188,10 @@ def schema_hash_rejected_columns_error(
         "(pyarrow.compute.run_end_decode); a union has no Orcapod type: split it into "
         "one column per member type, or drop it, before building the source or stream."
     )
+
+
+class ReservedColumnNameError(InputValidationError):
+    """A user column is named in Orcapod's reserved namespace."""
 
 
 def reserved_system_names(names: Iterable[str]) -> set[str]:
