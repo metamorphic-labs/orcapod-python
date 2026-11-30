@@ -385,26 +385,32 @@ class SpiralDBTableSource(RootSource):
         location = f"SpiralDB project {project_id!r}, dataset {dataset!r}"
 
         try:
-            try:
-                table = self._connector().lookup_table(table_name)
-            except SpiralDBTableNotFoundError as exc:
-                raise ValueError(
-                    f"{location}: Table {table_name!r} not found in database."
-                ) from exc
-            primary_key = tuple(table.key_columns)
-            self._key_columns: tuple[str, ...] = (
-                given_key if given_key is not None else primary_key
-            )
-            if not self._key_columns:
-                raise ValueError(
-                    f"{location}: Table {table_name!r} has no primary key columns, so "
-                    "its rows cannot be identified: name key columns with "
-                    "record_id_columns=[...]."
+            connector = self._connector()
+            # The dataset's schema table is read while the table is opened (ITL-1801):
+            # the two round trips are independent. Its errors are raised where the
+            # sequential read raised them (``arrow_schema``), so an error before it
+            # is still the one raised; the thread is joined at the end of the block.
+            with connector.schema_rows_meanwhile(table_name) as schema_rows:
+                try:
+                    table = connector.lookup_table(table_name)
+                except SpiralDBTableNotFoundError as exc:
+                    raise ValueError(
+                        f"{location}: Table {table_name!r} not found in database."
+                    ) from exc
+                primary_key = tuple(table.key_columns)
+                self._key_columns: tuple[str, ...] = (
+                    given_key if given_key is not None else primary_key
                 )
-            self._table_id = table.table_id
-            # The version every read scans is prepared now (its schema and schema
-            # record), also a given older one, so a read makes no metadata call.
-            schema = table.arrow_schema(asof=asof)
+                if not self._key_columns:
+                    raise ValueError(
+                        f"{location}: Table {table_name!r} has no primary key columns, "
+                        "so its rows cannot be identified: name key columns with "
+                        "record_id_columns=[...]."
+                    )
+                self._table_id = table.table_id
+                # The version every read scans is prepared now (its schema and schema
+                # record), also a given older one, so a read makes no metadata call.
+                schema = table.arrow_schema(asof=asof, schema_rows=schema_rows)
             require_source_column_names(schema.names)
             require_supported_nullable_types(schema)
             # One version for every read of this source object. A given version is

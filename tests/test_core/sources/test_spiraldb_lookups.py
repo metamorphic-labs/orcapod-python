@@ -240,7 +240,9 @@ def test_missing_table_matches_source_diagnostic(
         f"SpiralDB project {_PROJECT!r}, dataset 'default': "
         "Table 'missing' not found in database."
     )
-    assert calls == {"lookup": 1, "client": 1}
+    # The schema table is read while the table is opened (ITL-1801), so it is read
+    # although the missing table's error is the one raised.
+    assert calls == {"lookup": 1, "client": 1, "open_schemas": 1, "read_schemas": 1}
 
 
 def test_lookup_preserves_unrelated_sdk_errors(
