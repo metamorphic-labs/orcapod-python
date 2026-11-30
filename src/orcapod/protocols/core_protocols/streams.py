@@ -17,7 +17,7 @@ from orcapod.protocols.hashing_protocols import (
     IdentityChainProtocol,
     PipelineElementProtocol,
 )
-from orcapod.types import ColumnConfig, Condition, Schema
+from orcapod.types import ColumnConfig, ColumnRef, Condition, Schema
 
 if TYPE_CHECKING:
     from orcapod.types.explanation import Explanation
@@ -496,7 +496,7 @@ class StreamWithOperationsProtocol(StreamProtocol, Protocol):
 
     def filter(
         self,
-        *conditions: Condition | Mapping[str, object],
+        *conditions: Condition | ColumnRef | Mapping[str, object],
         label: str | None = None,
         **columns: object,
     ) -> "StreamProtocol":
