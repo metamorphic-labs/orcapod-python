@@ -63,6 +63,16 @@ class SourceProtocol(StreamProtocol, Protocol):
         """
         ...
 
+    def pinned_snapshot(self) -> SourceProtocol | None:
+        """A source that reads this source's current version, whatever a later check
+        pins, or ``None`` when this kind cannot keep a version.
+
+        A job reads a source node's source with fewer columns (``projected_table``)
+        only from such a snapshot, and reads its whole rows, when asked, from the same
+        snapshot: both are of the version the run used (ITL-1798).
+        """
+        ...
+
     def to_config(
         self, db_registry: DatabaseRegistryProtocol | None = None
     ) -> dict[str, Any]:

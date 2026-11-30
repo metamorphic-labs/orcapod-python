@@ -1581,6 +1581,9 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
         ) -> pa.Table | None:
             return None
 
+        def pinned_snapshot(self) -> SourceProtocol | None:
+            return None
+
         def to_config(
             self, db_registry: DatabaseRegistryProtocol | None = None
         ) -> dict[str, Any]:

@@ -661,9 +661,9 @@ table is read. The job's rows, stored rows, hashes and stored paths are the same
 The source node's own output, as an orchestrator collects it (`node_outputs`), still stands
 for every column: reading it whole (its `as_table()`, its rows, or any read that needs the
 columns the selections left out) reads the source again, whole, the first time, and so
-transfers those columns after all. That read is of the version the narrowed columns were
-read at; once a check has pinned a newer version, it is refused (`StaleOutputError`): read
-the node again.
+transfers those columns after all. That read is of the version the run used, also after
+a later check or run has pinned a newer version, so it gives the rows a whole read gave
+when the run made the output.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:

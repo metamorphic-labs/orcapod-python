@@ -1190,6 +1190,17 @@ class SpiralDBTableSource(RootSource):
     PROJECTS_COLUMNS: ClassVar[bool] = True
 
     @override
+    def pinned_snapshot(self) -> "SpiralDBTableSource":
+        """A copy of this source that reads its pinned version (``_copy``).
+
+        Every read scans the pinned table handle, an immutable snapshot of one
+        version; a later ``check_for_new_data`` on this source replaces this source's
+        handle and pin, never the copy's. The copy has this source's identity, keys,
+        restriction and modified time.
+        """
+        return self._copy()
+
+    @override
     def projected_table(
         self,
         data_columns: Collection[str],

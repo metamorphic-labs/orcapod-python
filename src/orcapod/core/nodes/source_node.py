@@ -60,11 +60,7 @@ from orcapod.core.streams.view import (
 from orcapod.core.streams.base import (
     check_head_size,
 )
-from orcapod.errors import (
-    SourceSpecMismatchError,
-    StaleOutputError,
-    UnboundSourceError,
-)
+from orcapod.errors import SourceSpecMismatchError, UnboundSourceError
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.logical_types.user_class_identity import equivalent_hints
 from orcapod.system_constants import constants
@@ -83,7 +79,7 @@ if TYPE_CHECKING:
     from orcapod.channels import WritableChannel
     from orcapod.core.output_bindings import OutputBindings
     from orcapod.pipeline.job import PipelineJob
-    from orcapod.protocols.core_protocols import StreamProtocol
+    from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
     from orcapod.protocols.core_protocols.streams import (
         RecordBatchInput,
     )
@@ -2175,6 +2171,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         node's identity), offering only the narrowed table to a column selection.
         With no row, it is the node's zero-row output, as for the whole read.
 
+        Only over a snapshot of the source at its pinned version
+        (``SourceProtocol.pinned_snapshot``): the narrowed rows are read from it now
+        and the whole rows, when read, from the same snapshot, so they are always of
+        the version the run used, as the whole output held when produced is, also
+        after a later check or run pins a newer version on the source. A kind that
+        keeps no version is read whole.
+
         Args:
             read_columns: The data columns the node's successors read.
             bindings: The bindings at production.
@@ -2204,10 +2207,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         zero_rows = typed_zero_row_table(source)
         if zero_rows is None:
             return None
-        # The source's version the narrowed rows are read at: a check that pins a newer
-        # one moves the modified time (``check_for_new_data``).
-        read_at = source.last_modified
-        table = source.projected_table(read_columns, columns=ZERO_ROW_INPUT_COLUMNS)
+        # Both reads, the narrowed one now and the whole one when asked, are of the
+        # version the run uses, whatever a later check pins on the source: a kind
+        # that cannot keep a version is read whole now, as on main.
+        snapshot = source.pinned_snapshot()
+        if snapshot is None:
+            return None
+        table = snapshot.projected_table(read_columns, columns=ZERO_ROW_INPUT_COLUMNS)
         if table is None:
             return None
         if not system_tags_as_rows_give(table):
@@ -2229,12 +2235,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             return narrow
 
         def whole() -> StreamProtocol:
-            # The whole read is of the version the narrowed rows were read at, or
-            # refused: never whole rows of a newer version than the narrowed ones.
-            _require_same_version(source, read_at)
-            output = self._whole_output(bindings)
-            _require_same_version(source, read_at)
-            return output
+            # The whole read, of the snapshot the narrowed rows were read from.
+            return self._whole_output_of(snapshot, bindings)
 
         return projected_output(
             narrow,
@@ -2243,6 +2245,37 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             node=self,
             bindings=bindings,
         )
+
+    def _whole_output_of(
+        self, snapshot: SourceProtocol, bindings: OutputBindings
+    ) -> StreamProtocol:
+        """This node's whole output read from ``snapshot`` (a projected output's).
+
+        ``_whole_output`` over the snapshot in place of the bound source: the same
+        table route, and the same rows when the row-built form decides, read at the
+        snapshot's version. ``_projected_output`` has checked what ``_rows_table``
+        checks of the source (class, declared form, kind, data context).
+
+        Args:
+            snapshot: The source at the version the narrowed rows were read at.
+            bindings: The bindings at production.
+        """
+        from orcapod.core.operators.static_output_pod import (
+            RowBuiltFormUnavailable,
+            StaticOutputOperatorPod,
+            rows_on_read,
+        )
+
+        table = snapshot.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+        if system_tags_as_rows_give(table):
+            try:
+                return StaticOutputOperatorPod._output_stream(  # pyright: ignore[reportPrivateUsage]  # F and the identity, as the whole read
+                    table, keys_of_rows(table, snapshot.keys()), self, bindings=bindings
+                )
+            except RowBuiltFormUnavailable:
+                pass
+        # The rows decide, as on main.
+        return rows_on_read(snapshot.iter_data(), self, bindings=bindings)
 
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """Delegate to concrete source, or raise if unbound.
@@ -2570,21 +2603,3 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         )
         node._take_saved_state_of(self)
         return node
-
-
-def _require_same_version(source: StreamProtocol, read_at: object) -> None:
-    """Refuse a whole read of ``source`` once it has moved past ``read_at``.
-
-    A projected output's narrowed rows were read at ``read_at`` (the source's modified
-    time then); a check that pins a newer version moves it, and the source can no longer
-    read the version those rows came from (review of PR 687).
-
-    Raises:
-        StaleOutputError: If the source's modified time is no longer ``read_at``.
-    """
-    if source.last_modified != read_at:
-        raise StaleOutputError(
-            "This output's columns were read at an earlier version of its source, "
-            "which has since moved to a newer one: its other columns cannot be read "
-            "at that version. Please read the node again."
-        )

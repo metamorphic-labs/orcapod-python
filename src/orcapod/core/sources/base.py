@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.protocols.core_protocols import SourceProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
 
@@ -425,6 +426,21 @@ class RootSource(StreamBase):
         Returns:
             ``None``: the source is read whole. ``SpiralDBTableSource`` scans fewer
             columns.
+        """
+        return None
+
+    def pinned_snapshot(self) -> "SourceProtocol | None":
+        """A source that reads this source's current version, or ``None``.
+
+        A kind whose reads scan a pinned version returns a copy that keeps reading
+        that version after a check pins a newer one on this source. A job projects a
+        source node's read (ITL-1798) only over such a snapshot, so a run's output
+        always reads the version the run used, as a whole read held when produced
+        does.
+
+        Returns:
+            ``None``: this kind keeps no version. ``SpiralDBTableSource`` returns a
+            copy at its pinned version.
         """
         return None
 

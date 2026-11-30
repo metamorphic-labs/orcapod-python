@@ -30,7 +30,6 @@ from orcapod.pipeline import (
 )
 from orcapod.core.streams.base import schema_requires_io, typed_zero_row_table
 from orcapod.core.streams.view import display_name
-from orcapod.errors import StaleOutputError
 from orcapod.pipeline.dag import OrcaDAG
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.sources import SpiralDBTableSource
@@ -569,23 +568,94 @@ def test_a_select_only_job_makes_no_whole_read(
     assert _row_scans() == [["t", "unit", "x"]]
 
 
-def test_a_whole_read_after_the_pin_moved_is_refused(project: Any) -> None:
-    """The whole rows of a projected output are of the version its narrowed rows were
-    read at: once a check pins a newer version, reading them whole is refused (review
-    of PR 687, thread 2)."""
-    output, _, source = _projected(project)
-    narrowed = output.projected_table(["x"])
-    assert narrowed is not None
+def _write_newer_version(project: Any) -> None:
+    """Write a newer version of the wide table: two rows with other ``x`` values."""
     newer = _rows().slice(0, 2)
     project.table("default.wide").write(
         newer.set_column(2, "x", pa.array([9.0, 9.0], pa.float64()))
     )
+
+
+@pytest.mark.parametrize("move", ["check", "job_run"])
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_kept_run_output_reads_the_version_its_run_used(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: str, move: str
+) -> None:
+    """A run's source output read whole after the source moved to a newer version
+    gives the rows of the version the run used, as without the projection (on main a
+    source node's output is materialized when produced; review of PR 687, thread 2).
+    """
+
+    def first_run(*, whole: bool) -> tuple[Callable[[], None], Callable[[], Any]]:
+        """Run a select-only job; return how to move its source and how to read the
+        run's kept outputs."""
+        with monkeypatch.context() as m:
+            if whole:
+                _read_whole(m)
+            job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+            with job:
+                source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+                source.select_data_columns(["x"], label="sx")
+            node = next(n for n in job.nodes.values() if n.node_type == "source")
+            dag: OrcaDAG[Any] = OrcaDAG()
+            dag.add_edge(node, job.nodes["sx"])
+            orchestrator = (
+                SyncPipelineOrchestrator()
+                if route == "sync"
+                else AsyncPipelineOrchestrator()
+            )
+            outputs = orchestrator.run(dag).node_outputs
+
+        def move_source() -> None:
+            if move == "check":
+                assert source.check_for_new_data() is True
+            else:
+                job.run()
+            assert (
+                source.pinned_version
+                == project.table("default.wide").last_modified_at()
+            )
+
+        def read() -> tuple[Any, ...]:
+            source_output = outputs[node]
+            return (
+                source_output.as_table(all_info=True),
+                [
+                    (tag.as_dict(), data.as_dict(), data.content_hash())
+                    for tag, data in source_output.iter_data()
+                ],
+                outputs[job.nodes["sx"]].as_table(all_info=True),
+            )
+
+        return move_source, read
+
+    move_expected, read_expected = first_run(whole=True)
+    move_got, read_got = first_run(whole=False)
+    _write_newer_version(project)
+    move_expected()
+    move_got()
+    expected = read_expected()
+    got = read_got()
+    _same(got[0], expected[0])
+    assert got[1] == expected[1]
+    _same(got[2], expected[2])
+    # The version the run used: six rows, none with the newer values.
+    assert got[0].num_rows == 6
+    assert 9.0 not in got[0].column("x").to_pylist()
+
+
+def test_a_whole_read_after_the_pin_moved_reads_the_pinned_version(
+    project: Any,
+) -> None:
+    """The whole rows of a projected output are of the version its narrowed rows
+    were read at, also after a check pinned a newer one (review of PR 687, thread 2)."""
+    output, whole, source = _projected(project)
+    narrowed = output.projected_table(["x"])
+    assert narrowed is not None
+    expected = whole.as_table(all_info=True)
+    _write_newer_version(project)
     assert source.check_for_new_data() is True
-    fake.scan_log.clear()
-    fake.count_log.clear()
-    with pytest.raises(StaleOutputError, match="earlier version of its source"):
-        output.as_table()
-    assert _row_scans() == []
+    _same(output.as_table(all_info=True), expected)
     # The narrowed rows are still those read at production.
     again = output.projected_table(["x"])
     assert again is not None
@@ -597,3 +667,22 @@ def test_a_whole_read_at_the_pin_of_production_is_allowed(project: Any) -> None:
     output, whole, source = _projected(project)
     assert source.check_for_new_data() is False
     _same(output.as_table(all_info=True), whole.as_table(all_info=True))
+
+
+@pytest.mark.parametrize("route", ["sync", "async"])
+def test_a_source_without_a_snapshot_is_read_whole(
+    project: Any, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """A source that cannot keep a version (``pinned_snapshot`` is ``None``) is read
+    whole, as on main, never projected and never refused (review of PR 687)."""
+    monkeypatch.setattr(
+        source_module.SpiralDBTableSource, "pinned_snapshot", lambda self: None
+    )
+    _, expected = _compare(
+        monkeypatch,
+        _job(lambda s: s.select_data_columns(["x"], label="sx")),
+        route,
+        ["sx"],
+    )
+    got = _run(_job(lambda s: s.select_data_columns(["x"], label="sx")), route, ["sx"])
+    assert got["scans"] == expected["scans"] == [_ALL]

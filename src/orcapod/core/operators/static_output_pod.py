@@ -1702,7 +1702,9 @@ class ProjectedOutput(MaterializedOutput):
     3.11 read nothing), and the private members a library helper asks for (the zero-row
     table, whether the schema needs a read, the display name) are answered without
     reading. The whole read is of the source version the narrowed rows were read at:
-    ``whole`` refuses once the source has moved on (``StaleOutputError``). The
+    ``whole`` reads the snapshot of the source pinned at production
+    (``SourceProtocol.pinned_snapshot``), so the whole rows are those a whole read
+    at production gave, also after a later check pins a newer version. The
     projection is an execution detail: no hash, stored path, schema, record id or
     stored row depends on it.
     """
@@ -1726,7 +1728,7 @@ class ProjectedOutput(MaterializedOutput):
                 (``_output_stream`` of the narrowed table).
             keys: The tag and data keys of the whole output.
             whole: Returns the whole output, reading the source whole at the version
-                the narrowed rows were read at, or raises ``StaleOutputError``.
+                the narrowed rows were read at (its snapshot pinned at production).
             node: The node whose output this is: it types the zero-row table.
             bindings: The bindings at production.
         """
@@ -1931,7 +1933,7 @@ def projected_output(
         narrow: The node's output over the narrowed read.
         keys: The whole output's tag and data keys.
         whole: Returns the whole output, reading the source whole at the version the
-            narrowed rows were read at, or raises ``StaleOutputError``.
+            narrowed rows were read at (its snapshot pinned at production).
         node: The node whose output this is.
         bindings: The bindings at production.
 
