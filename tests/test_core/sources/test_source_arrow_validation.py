@@ -2000,6 +2000,7 @@ def test_spiral_validates_reserved_null_in_an_empty_scan_batch(
         batch = pa.RecordBatch.from_arrays(
             [pa.array([], f.type) for f in invalid], schema=invalid
         )
+
         def one_batch(**kwargs: object) -> Iterator[pa.RecordBatch]:
             yield batch
 
