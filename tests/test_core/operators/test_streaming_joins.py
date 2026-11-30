@@ -900,8 +900,8 @@ def test_join_keeps_nullable_tied_raw_system_tag_fields() -> None:
     schema = pa.schema(
         [
             pa.field("k", pa.int64(), False),
-            pa.field("_tag_source_id::seed", pa.large_string(), False),
-            pa.field("_tag_record_id::seed", pa.large_string(), True),
+            pa.field(f"_tag_source_id::{'a' * 64}", pa.large_string(), False),
+            pa.field(f"_tag_record_id::{'a' * 64}", pa.large_string(), True),
         ]
     )
     inputs = tuple(

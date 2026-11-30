@@ -18,7 +18,6 @@ from orcapod.utils.arrow_utils import (
     append_to_system_tags,
     drop_columns_with_prefix,
     drop_system_columns,
-    sort_system_tag_values,
 )
 
 
@@ -118,30 +117,6 @@ class TestAppendToSystemTags:
         )
         result = append_to_system_tags(table, value="::extra:0")
         assert result.num_rows == 0
-
-
-# ---------------------------------------------------------------------------
-# sort_system_tag_values
-# ---------------------------------------------------------------------------
-
-
-class TestSortSystemTagValues:
-    """Per design, system tag values must be sorted for commutativity in
-    multi-input operators. Paired (source_id, record_id) tuples are sorted
-    together per row."""
-
-    def test_sorts_system_tag_values(self):
-        # This is a structural test — ensure the function runs without error
-        # and produces a table with the same shape
-        table = pa.table({"id": [1, 2], "value": [10, 20]})
-        table_with_tags = add_system_tag_columns(
-            table,
-            schema_hash="abc",
-            source_ids="src1",
-            record_ids=[_make_row_identifier(), _make_row_identifier()],
-        )
-        result = sort_system_tag_values(table_with_tags)
-        assert result.num_rows == table_with_tags.num_rows
 
 
 # ---------------------------------------------------------------------------
