@@ -105,6 +105,7 @@ from orcapod.utils.database_errors import (
     commit_best_effort,
     database_write_path,
 )
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -2714,7 +2715,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         deepcopy(src_config)
                     )
                 source = sources_by_config[config_key]
-            except Warning:
+            except (ReservedColumnNameError, Warning):
                 # A warning treated as an error propagates (ITL-1331).
                 raise
             except Exception as exc:

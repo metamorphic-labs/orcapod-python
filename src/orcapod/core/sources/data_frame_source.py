@@ -13,14 +13,12 @@ from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
     read_arrow_frame_input,
+    require_source_column_names,
     require_live_logical_types,
     require_supported_nullable_types,
 )
-from orcapod.utils import arrow_utils, polars_data_utils
-from orcapod.utils.schema_utils import (
-    _normalize_column_list,
-    require_names_not_system_tags,
-)
+from orcapod.utils import arrow_utils
+from orcapod.utils.schema_utils import _normalize_column_list
 
 from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
@@ -31,10 +29,12 @@ logger = logging.getLogger(__name__)
 
 
 class DataFrameSource(RootSource):
-    """A source backed by a Polars DataFrame (or any Polars-compatible data).
+    """A source backed by a Polars DataFrame or other Polars-compatible data.
 
     The DataFrame is converted to an Arrow table and enriched by
     ``SourceStreamBuilder`` (source-info, schema-hash, system tags).
+    Column names beginning with an underscore are reserved. For Python row
+    inputs, the check applies to the columns inferred by Polars.
 
     Data-tags (ITL-1023): every declared tag column is a data-tag by default,
     also a data column of the same name. ``tag_only_columns`` (keyword-only) names the
@@ -70,6 +70,8 @@ class DataFrameSource(RootSource):
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
 
+        if schema is not None:
+            require_source_column_names(schema.names)
         input_schema = arrow_input_schema = None
         if (arrow_frame := read_arrow_frame_input(data)) is not None:
             arrow_input, input_schema = arrow_frame
@@ -81,8 +83,7 @@ class DataFrameSource(RootSource):
             )
         else:
             df = pl.DataFrame(data)
-
-        require_names_not_system_tags(df.columns)
+        require_source_column_names(df.columns)
 
         # Convert any Object-dtype columns to Arrow-compatible types.
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
@@ -97,11 +98,7 @@ class DataFrameSource(RootSource):
 
         tag_columns = _normalize_column_list(tag_columns)
 
-        system_schema = polars_data_utils.get_system_columns(df).to_arrow().schema
-        require_supported_nullable_types(system_schema)
-        if input_schema is None:
-            require_live_logical_types(system_schema)
-        df = polars_data_utils.drop_system_columns(df)
+        require_source_column_names(tag_columns)
 
         missing = set(tag_columns) - set(df.columns)
         if missing:
@@ -112,7 +109,6 @@ class DataFrameSource(RootSource):
             require_live_logical_types(arrow_table.schema)
         if schema is not None:
             require_supported_nullable_types(schema)
-            require_names_not_system_tags(schema.names)
             require_live_logical_types(schema)
             arrow_table = arrow_table.cast(schema)
         elif arrow_input_schema is not None:

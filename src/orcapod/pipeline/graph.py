@@ -42,6 +42,7 @@ from orcapod.pipeline.restrictions import streams_beneath
 from orcapod.protocols import core_protocols as cp
 from orcapod.side_effects import SideEffectNode
 from orcapod.utils.lazy_module import LazyModule
+from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -707,7 +708,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                         )
 
                         operator = resolve_operator_from_config(op_config)
-                    except Warning:
+                    except (ReservedColumnNameError, Warning):
                         # A warning turned into an error (a ProvisionalHashWarning
                         # under an error filter) propagates (ITL-1331).
                         raise

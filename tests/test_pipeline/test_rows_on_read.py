@@ -852,7 +852,9 @@ def test_a_result_in_another_data_context_hands_on_its_own_rows(
                 constants.CONTEXT_KEY: pa.array([OTHER_CONTEXT] * 2, pa.large_string()),
             }
         )
-        return ArrowTableStream(table, tag_columns=["k"], data_context=other)
+        return ArrowTableStream._from_derived_table(
+            table, tag_columns=["k"], data_context=other
+        )
 
     node = OperatorJobNode(SelectDataColumns(["x"]), [stream()])
     output: Any = node.execute(stream())

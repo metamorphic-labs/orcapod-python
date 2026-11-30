@@ -193,7 +193,7 @@ def test_index_s_sync_call_guards_against_a_null_element(layout: str) -> None:
             for tag, data in super().iter_data():
                 yield tag, data.with_source_info(x=pa.scalar(HOLED, type=NESTED))
 
-    stream = Handing(table, tag_columns=["g", "k"])
+    stream = Handing._from_derived_table(table, tag_columns=["g", "k"])
     with pytest.raises(InputValidationError) as refused:
         _ = Index("x", 0)(stream).as_table()
     message = str(refused.value)

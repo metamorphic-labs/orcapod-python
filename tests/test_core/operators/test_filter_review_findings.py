@@ -71,7 +71,7 @@ class TestFinding1ContextPassesThrough:
                 ),
             }
         )
-        stream = ArrowTableStream(table, tag_columns=["k"])
+        stream = ArrowTableStream._from_derived_table(table, tag_columns=["k"])
         out = Filter(condition)(stream).as_table(columns={"context": True})
         assert out["_context_key"].to_pylist() == kept
         # As every operator that passes rows through keeps it.

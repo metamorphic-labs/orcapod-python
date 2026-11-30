@@ -465,7 +465,7 @@ def test_a_barrier_operator_sees_its_input_as_a_job_gives_it(label: str) -> None
 
 def test_batch_takes_nullable_token_fields_across_arrivals() -> None:
     """``AddTags`` sends nullable token fields in batches with and without nulls."""
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2, 3, 4], pa.int64()),
@@ -556,7 +556,7 @@ def test_a_meta_column_does_not_travel() -> None:
     """A raw stream with a meta column: neither it nor a source-info column of it is
     in the record batches or in the stream rebuilt from them, as in the table built
     from the stream's rows."""
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
@@ -649,7 +649,7 @@ def test_empty_source_info_lists_keep_their_columns_type(layout: str) -> None:
     lists: the channel's result equals the job's sync path, and both keep the column's
     two list levels. The pipeline determines a token column's type; it is never taken
     from the tokens, which here show one level only (ITL-1491)."""
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),

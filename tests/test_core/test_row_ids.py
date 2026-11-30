@@ -522,7 +522,9 @@ class TestTokensAreReadAsTheRowCarriesThem:
                 ]
             ),
         )
-        return ArrowTableStream(table, tag_columns=["subject", "session"])
+        return ArrowTableStream._from_derived_table(
+            table, tag_columns=["subject", "session"]
+        )
 
     def test_an_ordinary_rows_columns_are_those_its_own_table_gives(self) -> None:
         rows = list(self._stream(nested=False).iter_data())

@@ -486,7 +486,7 @@ def test_operator_storage_keeps_one_declared_token_schema(
                     "_source_x": [] if nested else None,
                 }
             )
-        return ArrowTableStream(
+        return ArrowTableStream._from_derived_table(
             pa.Table.from_pylist(rows, schema=schema),
             tag_columns=["k"],
             producer=op_filter,
@@ -504,7 +504,7 @@ def test_operator_storage_keeps_one_declared_token_schema(
         def iter_data(self):
             return self.current.iter_data()
 
-    stream_value = Snapshots(
+    stream_value = Snapshots._from_derived_table(
         schema.empty_table(), tag_columns=["k"], producer=op_filter, upstreams=(origin,)
     )
     store = make_store(tmp_path)

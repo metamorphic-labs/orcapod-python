@@ -28,6 +28,7 @@ from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_source_column_names,
     read_arrow_frame_input,
     require_live_logical_types,
     require_supported_nullable_types,
@@ -51,7 +52,7 @@ from orcapod.errors import (
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Cursor, PollingConfig, Schema
-from orcapod.utils import arrow_utils, schema_utils
+from orcapod.utils import arrow_utils
 from orcapod.utils.arrow_utils import system_tag_column_names
 from orcapod.semantic_types.narrow_float_keys import (
     require_python_schema_without_narrow_float_keys,
@@ -345,7 +346,7 @@ class PollingSource(RootSource, Generic[T]):
                 if isinstance(unified_schema, pa.Schema)
                 else tuple(unified_schema.keys())
             )
-            schema_utils.require_names_not_system_tags(names)
+            require_source_column_names(names)
         if isinstance(unified_schema, pa.Schema):
             require_supported_nullable_types(unified_schema)
             require_live_logical_types(unified_schema)
@@ -942,6 +943,8 @@ class PollingSource(RootSource, Generic[T]):
         skipped so that a spurious all-non-nullable schema is never recorded.
         """
 
+        require_source_column_names(df.columns)
+
         # Handle Object-dtype columns (same pattern as DataFrameSource)
         object_columns = [c for c in df.columns if df[c].dtype == pl.Object]
         if object_columns:
@@ -950,15 +953,13 @@ class PollingSource(RootSource, Generic[T]):
             )
             df = df.with_columns([pl.from_arrow(c) for c in sub_table])
 
-        schema_utils.require_names_not_system_tags(df.columns)
-        raw = df.to_arrow()
-        require_supported_nullable_types(raw.schema)
+        arrow_table = df.to_arrow()
+        require_supported_nullable_types(arrow_table.schema)
         # An Arrow input has already been checked against its authoritative schema.
         # Polars conversion can export a live, unregistered extension as storage.
         if input_schema is None:
-            input_schema = raw.schema
+            input_schema = arrow_table.schema
             require_live_logical_types(input_schema)
-        arrow_table = arrow_utils.drop_system_columns(raw)
 
         # Establish canonical schema on first call; apply it on every call.
         if self._canonical_arrow_schema is None:

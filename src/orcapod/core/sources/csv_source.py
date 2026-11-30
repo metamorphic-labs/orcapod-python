@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import io
 import math
 import os
 import re
@@ -17,6 +18,7 @@ from orcapod.core.sources.source_ids import location_source_name
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     SourceStreamResult,
+    require_source_column_names,
     normalize_record_id_columns,
     require_live_logical_types,
     require_supported_nullable_types,
@@ -24,12 +26,60 @@ from orcapod.core.sources.stream_builder import (
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
-    require_names_not_system_tags,
 )
 
 _INFINITY = re.compile(r"\s*[+-]?inf(inity)?\s*", re.IGNORECASE)
 """The texts pyarrow's CSV reader reads as an infinity: ``inf`` or ``infinity``, any
 case, with an optional sign and surrounding spaces."""
+
+_CSV_UNQUOTED = re.compile(r"[^,\r\n]*")
+_CSV_QUOTED = re.compile(r'(?:[^"]++|"")*+')
+
+
+def _csv_header_names(text: io.TextIOBase) -> list[str]:
+    """Read the first nonempty CSV record without a field size limit."""
+    line = next((line for line in text if line not in ("\n", "\r", "\r\n")), "")
+    if not line:
+        return []
+
+    names: list[str] = []
+    pos = 0
+    while True:
+        quoted: list[str] = []
+        if line[pos : pos + 1] == '"':
+            pos += 1
+            while True:
+                field = _CSV_QUOTED.match(line, pos)
+                assert field is not None
+                quoted.append(field[0])
+                pos = field.end()
+                if pos < len(line):
+                    pos += 1  # Closing quote. Doubled quotes belong to the field.
+                    break
+                line = text.readline()
+                if not line:
+                    return names  # Leave the unfinished field for Arrow to diagnose.
+                pos = 0
+
+        field = _CSV_UNQUOTED.match(line, pos)
+        assert field is not None
+        names.append("".join(quoted).replace('""', '"') + field[0])
+        pos = field.end()
+        if line[pos : pos + 1] != ",":
+            return names
+        pos += 1
+
+
+def _require_csv_header_names(stream: pa.NativeFile) -> None:
+    """Check the first nonempty CSV record before Arrow parses any values."""
+    with io.TextIOWrapper(
+        stream,  # pyright: ignore[reportArgumentType]  # NativeFile implements the buffer methods TextIOWrapper uses.
+        encoding="utf-8-sig",
+        errors="surrogateescape",
+        newline="",
+    ) as text:
+        names = _csv_header_names(text)
+    require_source_column_names(names)
 
 
 def _storage_type(declared: pa.DataType) -> pa.DataType:
@@ -159,6 +209,10 @@ def _read_declared(path: str, schema: pa.Schema) -> pa.Table:
     import pyarrow.compute as pc
     import pyarrow.csv as pa_csv
 
+    # Check the same snapshot the typed parser will receive.
+    with pa.input_stream(path) as stream:
+        data = stream.read()
+    _require_csv_header_names(pa.BufferReader(data))
     reader_types: dict[str, pa.DataType] = {}
     for field in schema:
         try:
@@ -168,8 +222,6 @@ def _read_declared(path: str, schema: pa.Schema) -> pa.Table:
             raise
     text_like = [f.name for f in schema if _is_text_like(f.type)]
     # One snapshot of the file, and one set of read and parse options, for every parse.
-    with pa.input_stream(path) as stream:
-        data = stream.read()
     read_options = pa_csv.ReadOptions()
     parse_options = pa_csv.ParseOptions()
     # pyarrow's default null markers, which the reader applies to other columns.
@@ -199,7 +251,7 @@ def _read_declared(path: str, schema: pa.Schema) -> pa.Table:
         table = parse(as_text(text_like, []))  # text-like columns only: one parse
     else:
         table = parse(pa_csv.ConvertOptions(column_types=reader_types))
-    require_names_not_system_tags(table.column_names)
+    require_source_column_names(table.column_names)
     if table.column_names != schema.names:
         raise ValueError(
             f"the file's columns {table.column_names} are not the schema's fields "
@@ -345,11 +397,12 @@ class CSVSource(RootSource):
         import pyarrow.csv as pa_csv
 
         if self._schema is None:
+            _require_csv_header_names(pa.input_stream(self._access_path))
             table: pa.Table = pa_csv.read_csv(self._access_path)
-            require_names_not_system_tags(table.column_names)
+            require_source_column_names(table.column_names)
             require_supported_nullable_types(table.schema)
             return table.cast(arrow_utils.infer_schema_nullable(table))
-        require_names_not_system_tags(self._schema.names)
+        require_source_column_names(self._schema.names)
         require_supported_nullable_types(self._schema)
         require_live_logical_types(self._schema)
         try:
@@ -480,7 +533,9 @@ class CSVSource(RootSource):
         from orcapod.pipeline.serialization import deserialize_arrow_schema
 
         try:
-            return deserialize_arrow_schema(config["schema"])
+            schema = deserialize_arrow_schema(config["schema"])
+            require_source_column_names(schema.names)
+            return schema
         except ValueError as exc:
             exc.add_note(f"saved CSVSource config over {config.get('file_path')!r}")
             raise

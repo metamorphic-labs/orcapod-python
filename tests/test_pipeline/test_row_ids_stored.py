@@ -1039,7 +1039,7 @@ def _typed_token_stream(tokens: str, arrangement: str) -> ArrowTableStream:
         pa.field(name, array.type, nullable=nullable)
         for name, (array, nullable) in columns.items()
     )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.Table.from_arrays([array for array, _ in columns.values()], schema=schema),
         tag_columns=list(tags),
     )

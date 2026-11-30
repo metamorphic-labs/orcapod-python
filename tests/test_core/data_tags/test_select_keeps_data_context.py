@@ -54,7 +54,7 @@ def _stream(context: contexts.DataContext) -> ArrowTableStream:
             constants.CONTEXT_KEY: pa.array([OTHER, OTHER], pa.large_string()),
         }
     )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table, tag_columns=["k", "u"], data_tags=["k"], data_context=context
     )
 

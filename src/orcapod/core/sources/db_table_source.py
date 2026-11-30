@@ -26,6 +26,7 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.reload import keep_nullable_columns, same_rows
 from orcapod.core.sources.source_ids import location_source_name
 from orcapod.core.sources.stream_builder import (
+    require_source_column_names,
     SourceStreamBuilder,
     SourceStreamResult,
     normalize_record_id_columns,
@@ -35,7 +36,6 @@ from orcapod.core.sources.stream_builder import (
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
-    require_names_not_system_tags,
 )
 
 if TYPE_CHECKING:
@@ -223,15 +223,16 @@ class DBTableSource(RootSource):
         """
         if self._table_name not in connector.get_table_names():
             raise ValueError(f"Table {self._table_name!r} not found in database.")
-        batches = list(connector.iter_batches(self._query))
+        col_infos = connector.get_column_info(self._table_name)
+        require_source_column_names([info.name for info in col_infos])
+        batches: list[pa.RecordBatch] = []
+        for batch in connector.iter_batches(self._query):
+            require_source_column_names(batch.schema.names)
+            batches.append(batch)
         if not batches:
             raise ValueError(f"Table {self._table_name!r} is empty.")
         table: pa.Table = pa.Table.from_batches(batches)
-        require_names_not_system_tags(table.column_names)
         require_live_logical_types(table.schema)
-        # Apply database-defined nullability: the connector's get_column_info
-        # returns the authoritative nullable flag per column from the DB schema.
-        col_infos = connector.get_column_info(self._table_name)
         if col_infos:
             db_nullable = {ci.name: ci.nullable for ci in col_infos}
             db_schema = pa.schema(

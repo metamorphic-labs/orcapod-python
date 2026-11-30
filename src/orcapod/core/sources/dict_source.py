@@ -14,6 +14,7 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
     normalize_record_id_columns,
+    require_source_column_names,
     require_live_logical_types,
     require_supported_nullable_types,
 )
@@ -21,7 +22,6 @@ from orcapod.types import DataValue, SchemaLike
 from orcapod.utils import arrow_utils
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
-    require_names_not_system_tags,
 )
 from orcapod.utils.tensor_conversions import warn_source_tensor_conversions
 
@@ -71,37 +71,32 @@ class DictSource(RootSource):
         **kwargs: Any,
     ) -> None:
         super().__init__(source_id=source_id, **kwargs)
+        tag_columns = _normalize_column_list(tag_columns)
+
+        if data_schema is not None:
+            names = (
+                data_schema.names
+                if isinstance(data_schema, pa.Schema)
+                else data_schema.keys()
+            )
+            require_source_column_names(names)
         if not isinstance(data_schema, pa.Schema) and data_schema is not None:
             require_python_schema_without_narrow_float_keys(
                 data_schema, self.data_context.type_converter
             )
-        tag_columns = _normalize_column_list(tag_columns)
-
-        # Read the first input row before its origin is erased by dict(row).
-        float32_columns = (
-            ()
-            if isinstance(data_schema, pa.Schema)
-            else float32_column_names(data_schema)
-        )
-        if float32_columns:
-            rows = []
-            remaining = iter(data)
-            for first in remaining:
-                rows.append(dict(first))
-                rows.extend(map(dict, remaining))
-                warn_first_python_float(rows[0], float32_columns, first)
-                break
-        else:
+        # Retain the first mapping's origin if dict(row) would erase it.
+        first_row = None
+        if type(data) in (list, tuple) and all(type(row) is dict for row in data):
+            # All keys are already available without advancing a user iterator.
+            require_source_column_names({name for row in data for name in row})
             rows = [dict(row) for row in data]
-
-        for row in rows:
-            require_names_not_system_tags(row.keys())
-        if data_schema is not None:
-            require_names_not_system_tags(
-                data_schema.names
-                if isinstance(data_schema, pa.Schema)
-                else tuple(data_schema)
-            )
+        else:
+            rows = []
+            for row in data:
+                require_source_column_names(row.keys())
+                if not rows:
+                    first_row = row
+                rows.append(dict(row))
 
         # Accept either a Python SchemaLike (Mapping[str, type]) or a
         # pa.Schema directly via data_schema; route to the converter accordingly.
@@ -114,6 +109,9 @@ class DictSource(RootSource):
                 arrow_schema=data_schema,
             )
         else:
+            float32_columns = float32_column_names(data_schema)
+            if float32_columns and rows:
+                warn_first_python_float(rows[0], float32_columns, first_row)
             arrow_table = arrow_table_for_rows(
                 self.data_context.type_converter,
                 rows,

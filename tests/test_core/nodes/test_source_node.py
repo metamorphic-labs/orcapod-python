@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
 
 from orcapod.core.nodes.source_node import SourceJobNode
-from orcapod.errors import SourceSpecMismatchError, UnboundSourceError
+from orcapod.errors import (
+    InputValidationError,
+    SourceSpecMismatchError,
+    UnboundSourceError,
+)
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.types import ColumnConfig, Schema
 
@@ -20,6 +25,18 @@ def tag_schema():
 @pytest.fixture
 def data_schema():
     return Schema({"value": float})
+
+
+@pytest.mark.parametrize("arrow", [False, True], ids=["python", "arrow"])
+def test_declared_source_node_refuses_reserved_columns(arrow: bool) -> None:
+    from orcapod.core.nodes.source_node import SourceNode
+
+    tag = pa.schema([("_id", pa.int64())]) if arrow else Schema({"_id": int})
+    data = pa.schema([("_value", pa.int64())]) if arrow else Schema({"_value": int})
+    with pytest.raises(
+        InputValidationError, match="'_id'.*'_value'.*reserved for Orcapod"
+    ):
+        SourceNode("input", tag_schema=tag, data_schema=data)
 
 
 class TestSourceNodeHashStability:

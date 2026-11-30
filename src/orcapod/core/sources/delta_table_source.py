@@ -13,6 +13,7 @@ from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.sources.reload import same_rows
 from orcapod.core.sources.source_ids import location_source_name
 from orcapod.core.sources.stream_builder import (
+    require_source_column_names,
     SourceStreamBuilder,
     SourceStreamResult,
     normalize_record_id_columns,
@@ -23,7 +24,6 @@ from orcapod.types import PathLike
 from orcapod.utils.lazy_module import LazyModule
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
-    require_names_not_system_tags,
 )
 
 if TYPE_CHECKING:
@@ -106,12 +106,15 @@ class DeltaTableSource(RootSource):
 
     def _read_table(self) -> "pa.Table":
         """Read the table at the Delta version ``self._delta_table`` is loaded at."""
+        require_source_column_names(
+            [field.name for field in self._delta_table.schema().fields],
+        )
         # The Delta log stores field-level nullable flags; to_pyarrow_dataset()
         # preserves them exactly — no inference needed.
         table = delta_to_pyarrow_dataset(
             self._delta_table, as_large_types=True
         ).to_table()
-        require_names_not_system_tags(table.column_names)
+        require_source_column_names(table.column_names)
         return table
 
     def _build(self, table: "pa.Table") -> SourceStreamResult:

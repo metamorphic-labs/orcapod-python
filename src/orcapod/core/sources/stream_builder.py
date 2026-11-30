@@ -1,7 +1,7 @@
 """Compositional builder for enriching raw Arrow tables into source streams.
 
 Extracts the enrichment pipeline that was previously embedded in
-``ArrowTableSource.__init__``: dropping system columns, validating tags,
+``ArrowTableSource.__init__``: validating input columns and tags,
 computing schema/table hashes, adding source-info provenance, adding system
 tag columns, and wrapping the result in an ``ArrowTableStream``.
 """
@@ -37,7 +37,7 @@ from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash
 from orcapod.utils import arrow_utils, schema_utils
-from orcapod.utils.schema_utils import compute_schema_hash
+from orcapod.utils.schema_utils import ReservedColumnNameError, compute_schema_hash
 
 if TYPE_CHECKING:
     from polars._typing import (
@@ -95,7 +95,7 @@ def read_arrow_frame_input(data: FrameInitTypes) -> tuple[pa.Table, pa.Schema] |
     import polars as pl
 
     if isinstance(data, pd.DataFrame):
-        schema_utils.require_names_not_system_tags([str(name) for name in data.columns])
+        require_source_column_names([str(name) for name in data.columns])
         # Arrow-backed dtypes retain nested field metadata. Check them before
         # Polars reads the frame, while keeping its normal conversion for pandas.
         require_live_logical_types(
@@ -119,7 +119,7 @@ def read_arrow_frame_input(data: FrameInitTypes) -> tuple[pa.Table, pa.Schema] |
         # Passing the StructType directly to pa.schema would also use C import.
         input_schema = pa.schema(list(data.type))
     if input_schema is not None:
-        schema_utils.require_names_not_system_tags(input_schema.names)
+        require_source_column_names(input_schema.names)
         require_live_logical_types(input_schema)
     # Like Polars, prefer the array export when both are available.
     if hasattr(data, "__arrow_c_array__"):
@@ -129,11 +129,11 @@ def read_arrow_frame_input(data: FrameInitTypes) -> tuple[pa.Table, pa.Schema] |
         table = pa.table(cast("ArrowStreamExportable", data))
     else:
         return None
+    require_source_column_names(table.column_names)
     if input_schema is None:
         # C exporters describe live and stored extensions the same way. Validate
         # the imported field types and any annotations that remain on storage.
         input_schema = table.schema
-        schema_utils.require_names_not_system_tags(input_schema.names)
         require_live_logical_types(input_schema)
     return table, input_schema
 
@@ -151,6 +151,16 @@ def require_supported_nullable_types(schema: pa.Schema) -> None:
             f"Source column(s) {names} contain Arrow type null. "
             "Please declare a supported nullable type."
         )
+
+
+def require_source_column_names(names: Collection[str]) -> None:
+    """Refuse raw source columns in Orcapod's reserved namespace."""
+    try:
+        schema_utils.require_names_not_system(names)
+    except ReservedColumnNameError as exc:
+        raise ReservedColumnNameError(
+            f"{exc} To build the source, rename the reserved columns or drop them first."
+        ) from exc
 
 
 def require_system_tag_without_field_metadata(
@@ -610,9 +620,9 @@ class SourceStreamBuilder:
                 ``kind_part`` is not given or is not ``<kind>_v<N>``, or if the
                 source id it builds is not valid, or if ``hash_in_key_order`` is given with
                 a ``source_name`` or without key columns.
-            InputValidationError: If an external column carries a stored logical
-                type, or if a column's type is or contains a dictionary
-                (ITL-1264, ITL-1277).
+            InputValidationError: If a raw column has a reserved name, carries
+                a stored logical type, or has a type that is or contains a
+                dictionary (ITL-1264, ITL-1277).
         """
         # Whole-argument checks first, before the table is read.
         key_columns = normalize_record_id_columns(record_id_columns) or ()
@@ -622,7 +632,11 @@ class SourceStreamBuilder:
             hash_in_key_order, source_name=source_name, key_columns=key_columns
         )
         tag_columns_tuple = tuple(tag_columns)
-        schema_utils.require_names_not_system_tags(table.column_names)
+        require_source_column_names(
+            (*table.column_names, *tag_columns_tuple, *data_tags)
+        )
+        if input_schema is not None:
+            require_source_column_names(input_schema.names)
         require_supported_nullable_types(table.schema)
         data_tags_tuple = tuple(c for c in tag_columns_tuple if c in data_tags)
         if unknown := set(data_tags) - set(tag_columns_tuple):
@@ -633,10 +647,6 @@ class SourceStreamBuilder:
         # Tag-only columns: the tags that are not also data.
         tag_only_tuple = tuple(c for c in tag_columns_tuple if c not in data_tags_tuple)
 
-        # A tag never has a meta column's name; the meta columns are dropped next,
-        # so say so here rather than report the tag as missing (ITL-1080).
-        schema_utils.require_names_not_meta(tag_columns_tuple)
-
         if not from_origin:
             require_live_logical_types(
                 table.schema if input_schema is None else input_schema,
@@ -644,9 +654,7 @@ class SourceStreamBuilder:
 
         # Dictionary-encoded columns are not currently supported (ITL-1264,
         # ITL-1277). The stream refuses them too; checking first reports the
-        # dictionary, not a key column error, and before anything is hashed. It runs
-        # before dropping reserved meta and source-info columns so an unsupported
-        # column type is reported even in those columns.
+        # dictionary, not a key column error, and before anything is hashed.
         if found := schema_utils.dictionary_columns(table.schema):
             raise schema_utils.dictionary_columns_error(
                 found, tag_columns_tuple, data_tags_tuple
@@ -658,9 +666,6 @@ class SourceStreamBuilder:
             raise schema_utils.schema_hash_rejected_columns_error(
                 found, tag_columns_tuple, data_tags_tuple
             )
-
-        # 1. Drop system columns from raw input.
-        table = arrow_utils.drop_system_columns(table)
 
         # 2. Validate tag_columns. A table with no columns at all (e.g. a
         # DictSource built from no rows and no schema) gets its own error, since
@@ -685,9 +690,8 @@ class SourceStreamBuilder:
         # 4. Compute schema hash from the tag/data Arrow schemas (ITL-640).
         # Nullable flags in the incoming table are trusted as-is — callers must
         # set them correctly before calling build().
-        non_sys = arrow_utils.drop_system_columns(table)
-        tag_schema = non_sys.select(list(tag_columns_tuple)).schema
-        data_schema = non_sys.drop(list(tag_only_tuple)).schema
+        tag_schema = table.select(list(tag_columns_tuple)).schema
+        data_schema = table.drop(list(tag_only_tuple)).schema
         try:
             schema_hash = compute_schema_hash(
                 tag_schema,

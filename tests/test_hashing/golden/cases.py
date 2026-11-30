@@ -980,6 +980,8 @@ def _builder_table() -> pa.Table:
 
 @case("schema", "source_stream_builder")
 def schema_source_stream_builder() -> dict[str, Any]:
+    from orcapod.system_constants import constants
+
     # SourceStreamBuilder is not public API; the issue names it as a pinned call site.
     from orcapod.core.sources.stream_builder import SourceStreamBuilder
 
@@ -1003,6 +1005,13 @@ def schema_source_stream_builder() -> dict[str, Any]:
         out[f"{variant}.schema_hash"] = result.schema_hash
         out[f"{variant}.table_hash"] = result.table_hash.to_string()
         out[f"{variant}.source_id"] = result.source_id
+        out[f"{variant}.system_tag_columns"] = [
+            name
+            for name in result.stream.as_table(
+                columns={"system_tags": True}
+            ).column_names
+            if name.startswith(constants.SYSTEM_TAG_PREFIX)
+        ]
         out.update(_prefixed(variant, stream_summary(result.stream)))
     return out
 

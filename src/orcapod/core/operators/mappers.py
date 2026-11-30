@@ -105,7 +105,6 @@ class MapData(UnaryOperator):
     ):
         # A data column never gets a meta column's name (ITL-1080): refused here,
         # so no path (sync, async or the prediction) can produce one.
-        schema_utils.require_names_not_meta(name_map.values())
         schema_utils.require_names_not_system(name_map.values())
         schema_utils.require_names_without_separator(name_map.values())
         self.name_map = dict(name_map)
@@ -383,7 +382,6 @@ class MapTags(UnaryOperator):
     ):
         # A tag never gets a meta column's name (ITL-1080): refused here, so no
         # path (sync, async or the prediction) can produce one.
-        schema_utils.require_names_not_meta(name_map.values())
         schema_utils.require_names_not_system(name_map.values())
         schema_utils.require_names_without_separator(name_map.values())
         self.name_map = dict(name_map)
@@ -678,7 +676,6 @@ class MapColumns(UnaryOperator):
     ):
         # No column gets a meta column's name (ITL-1080): refused here, so no
         # path (sync, async or the prediction) can produce one.
-        schema_utils.require_names_not_meta(name_map.values())
         schema_utils.require_names_not_system(name_map.values())
         schema_utils.require_names_without_separator(name_map.values())
         self.name_map = dict(name_map)
