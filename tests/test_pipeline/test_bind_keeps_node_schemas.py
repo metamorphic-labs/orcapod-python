@@ -75,7 +75,7 @@ def _record_id_first(source: ArrowTableSource) -> ArrowTableStream:
     assert len(pair) == 2 and constants.SYSTEM_TAG_SOURCE_ID_PREFIX in pair[0]
     swap = {pair[0]: pair[1], pair[1]: pair[0]}
     reordered = table.select([swap.get(name, name) for name in names])
-    return ArrowTableStream(reordered, tag_columns=["id"])
+    return ArrowTableStream._from_derived_table(reordered, tag_columns=["id"])
 
 
 NODES = ("src", "renamed", "inc")

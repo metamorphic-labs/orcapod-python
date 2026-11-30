@@ -22,7 +22,7 @@ from orcapod.core.operators.static_output_pod import (
     finish_operator,
 )
 from orcapod.core.data_tags import stream_data_tags
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash
@@ -202,7 +202,7 @@ class Batch(UnaryOperator):
         )
 
         # A data-tag stays a data-tag: the same list in both roles.
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             batched_table,
             tag_columns=tag_columns,
             data_context=stream.data_context,

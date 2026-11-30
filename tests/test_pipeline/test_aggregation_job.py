@@ -241,7 +241,7 @@ class _LegacyGroupBy(GroupBy):
                 pa.field(column, list_type, nullable=False),
                 pa.array(values, type=list_type),
             )
-        return ArrowTableStream(
+        return ArrowTableStream._from_derived_table(
             table,
             tag_columns=self.by,
             data_context=grouped.data_context,  # pyright: ignore[reportAttributeAccessIssue]  # not on StreamProtocol, as in GroupBy itself (ITL-844)

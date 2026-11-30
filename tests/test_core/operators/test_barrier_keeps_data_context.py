@@ -50,17 +50,14 @@ def _stream(context: contexts.DataContext, data: tuple[str, str]) -> ArrowTableS
             "g": pa.array([3, 1, 2], pa.int64()),
             data[0]: pa.array([0.5, 0.25, 0.125], pa.float64()),
             data[1]: pa.array([1, 2, 3], pa.int64()),
-            "origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
+            "_tag_origin": pa.array(["r1", "r2", "r3"], pa.large_string()),
             constants.CONTEXT_KEY: pa.array(
                 [context.context_key] * 3, pa.large_string()
             ),
         }
     )
-    return ArrowTableStream(
-        table,
-        tag_columns=["h", "g"],
-        system_tag_columns=["origin"],
-        data_context=context,
+    return ArrowTableStream._from_derived_table(
+        table, tag_columns=["h", "g"], data_context=context
     )
 
 

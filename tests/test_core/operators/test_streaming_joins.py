@@ -905,7 +905,7 @@ def test_join_keeps_nullable_tied_raw_system_tag_fields() -> None:
         ]
     )
     inputs = tuple(
-        ArrowTableStream(
+        ArrowTableStream._from_derived_table(
             pa.Table.from_arrays(
                 [
                     pa.array([1]),
@@ -963,7 +963,7 @@ def _data_tag_stream(data: str, tokens: list[list[str]]) -> ArrowTableStream:
     """
     token_list = pa.large_list(pa.large_string())
     values = pa.large_list(pa.int64())
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([[1], [2]], values),
@@ -1100,7 +1100,7 @@ def test_join_still_refuses_merged_source_info_when_a_later_input_ends_empty() -
 
 def _empty_data_tag_stream(data: str) -> ArrowTableStream:
     """``_data_tag_stream``'s columns, with no row."""
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         _data_tag_stream(data, [["x"], ["y"]])
         .as_table(columns=TRANSPORT_COLUMNS)
         .slice(0, 0),
@@ -1300,7 +1300,7 @@ def _with_meta(spec: Spec, arrangement: Arrangement) -> ArrowTableStream:
     table = table.append_column(
         "__note", pa.array([f"n{i}" for i in range(table.num_rows)], pa.large_string())
     )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table,
         tag_columns=list(arrangement.tag_order),
         data_tags=stream_data_tags(source),
@@ -1530,7 +1530,7 @@ def test_merge_join_preserves_system_tag_declarations(matched: list[int]) -> Non
         pa.field("_tag_nullable", pa.large_string(), metadata={b"owner": b"raw"}),
         pa.field("_tag_required", pa.large_string(), nullable=False),
     ]
-    left = ArrowTableStream(
+    left = ArrowTableStream._from_derived_table(
         pa.Table.from_arrays(
             [
                 pa.array([1, 2]),
@@ -1620,7 +1620,7 @@ def test_filtering_join_kernels_preserve_system_tag_fields(
         name, pa.large_string(), nullable=nullable, metadata={b"owner": b"raw"}
     )
     values = pa.array(["selected", "another"], field.type)
-    left = ArrowTableStream(
+    left = ArrowTableStream._from_derived_table(
         pa.Table.from_arrays(
             [pa.array([1, 2]), pa.array([10, 20]), values],
             schema=pa.schema(
@@ -1631,7 +1631,7 @@ def test_filtering_join_kernels_preserve_system_tag_fields(
     )
     right_table = pa.table({"k": [1, 2], "y": [30, 40]})
     if kind == "rejoin":
-        right = ArrowTableStream(
+        right = ArrowTableStream._from_derived_table(
             right_table.append_column(field, values), tag_columns=["k"]
         )
         operator = Rejoin()

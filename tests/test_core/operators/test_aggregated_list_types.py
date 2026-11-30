@@ -196,7 +196,9 @@ def _in_list_layout(stream: StreamProtocol) -> ArrowTableStream:
     The stream presents ``large_list`` again (ITL-1122).
     """
     tag_columns, _ = stream.keys()
-    return ArrowTableStream(_list_layout_table(stream), tag_columns=tag_columns)
+    return ArrowTableStream._from_derived_table(
+        _list_layout_table(stream), tag_columns=tag_columns
+    )
 
 
 class TestAggregatedContentHashes:
@@ -228,7 +230,7 @@ class TestAggregatedContentHashes:
         """The whole output stream's content hash is layout-independent too."""
         _, _, result = aggregated
         assert (
-            ArrowTableStream(
+            ArrowTableStream._from_derived_table(
                 result.as_table(columns={"source": True, "system_tags": True}),
                 tag_columns=result.keys()[0],
             ).content_hash()

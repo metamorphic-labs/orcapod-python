@@ -1,28 +1,30 @@
 from __future__ import annotations
 
 import os
-
 from collections.abc import Collection
 from pathlib import Path
-from typing import Any, ClassVar, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pyarrow as pa
 from typing_extensions import override
 
-from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.source_ids import location_source_name
+from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.sources.reload import same_rows
+from orcapod.core.sources.source_ids import location_source_name
 from orcapod.core.sources.stream_builder import (
-    normalize_record_id_columns,
     SourceStreamBuilder,
-    require_live_logical_types,
     SourceStreamResult,
+    normalize_record_id_columns,
+    require_live_logical_types,
 )
 from orcapod.databases.storage_utils import delta_to_pyarrow_dataset
 from orcapod.types import PathLike
 from orcapod.utils.lazy_module import LazyModule
-from orcapod.utils.schema_utils import _normalize_column_list
+from orcapod.utils.schema_utils import (
+    _normalize_column_list,
+    require_names_not_system_tags,
+)
 
 if TYPE_CHECKING:
     import deltalake
@@ -60,7 +62,6 @@ class DeltaTableSource(RootSource):
         self,
         delta_table_path: PathLike,
         tag_columns: str | Collection[str] = (),
-        system_tag_columns: Collection[str] = (),
         record_id_columns: str | Collection[str] | None = None,
         source_id: str | None = None,
         *,
@@ -84,7 +85,6 @@ class DeltaTableSource(RootSource):
             raise ValueError(f"Delta table not found at {self._delta_table_path}")
 
         self._tag_columns: Collection[str] = _normalize_column_list(tag_columns)
-        self._system_tag_columns: Collection[str] = system_tag_columns
         self._record_id_columns = normalize_record_id_columns(record_id_columns)
         self._key_columns = self._record_id_columns or ()
         self._version: int = self._delta_table.version()
@@ -101,7 +101,6 @@ class DeltaTableSource(RootSource):
         result = self._build(table)
         self._stream = result.stream
         self._tag_columns = result.tag_columns
-        self._system_tag_columns = result.system_tag_columns
         if self._source_name is None:
             self._source_name = result.source_name
 
@@ -109,9 +108,11 @@ class DeltaTableSource(RootSource):
         """Read the table at the Delta version ``self._delta_table`` is loaded at."""
         # The Delta log stores field-level nullable flags; to_pyarrow_dataset()
         # preserves them exactly — no inference needed.
-        return delta_to_pyarrow_dataset(
+        table = delta_to_pyarrow_dataset(
             self._delta_table, as_large_types=True
         ).to_table()
+        require_names_not_system_tags(table.column_names)
+        return table
 
     def _build(self, table: "pa.Table") -> SourceStreamResult:
         """Enrich ``table`` as this source's stream (source info, system tags)."""
@@ -123,7 +124,6 @@ class DeltaTableSource(RootSource):
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._record_id_columns or (),
-            system_tag_columns=self._system_tag_columns,
         )
 
     @override
@@ -133,7 +133,7 @@ class DeltaTableSource(RootSource):
         Only the Delta log is read when the version did not move. A version that moved
         without changing the rows (``OPTIMIZE``, a metadata change) leaves the held rows
         and the modified time as they are. The rows are compared as read from the
-        table, every column included (a ``system_tag_columns`` column too), in any
+        table, every column included, in any
         order (``same_rows``).
 
         Returns:
@@ -174,7 +174,6 @@ class DeltaTableSource(RootSource):
             "delta_table_path": str(self._delta_table_path),
             "tag_columns": list(self._tag_columns),
             **self._tag_only_config(),
-            "system_tag_columns": list(self._system_tag_columns),
             "record_id_columns": None
             if self._record_id_columns is None
             else list(self._record_id_columns),
@@ -193,7 +192,6 @@ class DeltaTableSource(RootSource):
                 delta_table_path=config["delta_table_path"],
                 tag_columns=config.get("tag_columns", ()),
                 tag_only_columns=saved_tag_only_columns(config),
-                system_tag_columns=config.get("system_tag_columns", ()),
                 record_id_columns=config.get("record_id_columns"),
                 source_id=name,
             ),

@@ -23,7 +23,7 @@ from orcapod.core.sources.source_ids import (
     parse_kind_part,
     require_source_name,
 )
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import (
     InputValidationError,
     RepeatedDictKeyError,
@@ -74,18 +74,11 @@ def _stored_logical_fields(field: pa.Field[Any]) -> Iterator[tuple[str, str]]:
             yield f"{field.name!r}.{path}", identifier
 
 
-def require_live_logical_types(
-    schema: pa.Schema, *, exclude: Collection[str] = ()
-) -> None:
-    """Refuse stored logical fields in external Arrow inputs, at any depth.
-
-    Early checks before a lossy conversion may exclude custom system tags,
-    which already have their own metadata validation.
-    """
+def require_live_logical_types(schema: pa.Schema) -> None:
+    """Refuse stored logical fields in external Arrow inputs, at any depth."""
     columns = sorted(
         f"{path} ({identifier})"
         for field in schema
-        if field.name not in exclude
         for path, identifier in _stored_logical_fields(field)
     )
     if columns:
@@ -96,14 +89,13 @@ def require_live_logical_types(
         )
 
 
-def read_arrow_frame_input(
-    data: FrameInitTypes, *, system_tag_columns: Collection[str] = ()
-) -> tuple[pa.Table, pa.Schema] | None:
+def read_arrow_frame_input(data: FrameInitTypes) -> tuple[pa.Table, pa.Schema] | None:
     """Read Arrow frame inputs and validate annotations before Polars can drop them."""
     import pandas as pd
     import polars as pl
 
     if isinstance(data, pd.DataFrame):
+        schema_utils.require_names_not_system_tags([str(name) for name in data.columns])
         # Arrow-backed dtypes retain nested field metadata. Check them before
         # Polars reads the frame, while keeping its normal conversion for pandas.
         require_live_logical_types(
@@ -127,7 +119,8 @@ def read_arrow_frame_input(
         # Passing the StructType directly to pa.schema would also use C import.
         input_schema = pa.schema(list(data.type))
     if input_schema is not None:
-        require_live_logical_types(input_schema, exclude=system_tag_columns)
+        schema_utils.require_names_not_system_tags(input_schema.names)
+        require_live_logical_types(input_schema)
     # Like Polars, prefer the array export when both are available.
     if hasattr(data, "__arrow_c_array__"):
         batch = pa.record_batch(cast("ArrowArrayExportable", data))
@@ -140,7 +133,8 @@ def read_arrow_frame_input(
         # C exporters describe live and stored extensions the same way. Validate
         # the imported field types and any annotations that remain on storage.
         input_schema = table.schema
-        require_live_logical_types(input_schema, exclude=system_tag_columns)
+        schema_utils.require_names_not_system_tags(input_schema.names)
+        require_live_logical_types(input_schema)
     return table, input_schema
 
 
@@ -173,7 +167,7 @@ def require_system_tag_without_field_metadata(
             "Arrow field metadata on a system tag. Rebuild the cache."
         )
     raise InputValidationError(
-        f"Custom system-tag column {field.name!r} has Arrow field metadata. "
+        f"System-tag column {field.name!r} has Arrow field metadata. "
         "Remove the field metadata before building the source."
     )
 
@@ -189,58 +183,13 @@ def validate_source_table(table: pa.Table, *, stored_cache: bool = False) -> pa.
         The same table, with fields and values unchanged.
     """
     require_supported_nullable_types(table.schema)
-    require_custom_system_tags(
-        table,
-        [
-            name
-            for name in table.column_names
-            if name.startswith(constants.SYSTEM_TAG_PREFIX)
-        ],
-        stored_cache=stored_cache,
-    )
-    return table
-
-
-def require_custom_system_tags(
-    table: pa.Table,
-    names: Collection[str],
-    *,
-    schema: pa.Schema | None = None,
-    stored_cache: bool = False,
-) -> None:
-    """Validate custom system-tag declarations and values.
-
-    Args:
-        table: The source's Arrow columns.
-        names: The columns nominated as system tags.
-        schema: The declared fields if the reader has yet to apply them.
-        stored_cache: Report the rebuild remedy for a persisted source cache.
-
-    Raises:
-        ValueError: If a nominated column is missing from the source table.
-        InputValidationError: If a nominated column has field metadata, can
-            hold nulls or is not text.
-    """
-    if not names:
-        return
-    fields = table.schema if schema is None else schema
-    available = set(fields.names).intersection(table.column_names)
-    if missing := sorted(set(names) - available):
-        raise ValueError(
-            f"system_tag_columns not found in table: {missing}. "
-            f"Available columns: {sorted(available)}"
-        )
-    for name in names:
-        field = fields.field(name)
+    for index, field in enumerate(table.schema):
+        if not field.name.startswith(constants.SYSTEM_TAG_PREFIX):
+            continue
         require_system_tag_without_field_metadata(field, stored_cache=stored_cache)
-        if schema is not None:
-            require_system_tag_without_field_metadata(
-                table.schema.field(name), stored_cache=stored_cache
-            )
-        has_nulls = table.column(name).null_count > 0
         if (
             field.nullable
-            or has_nulls
+            or table.column(index).null_count
             or not (
                 pa.types.is_string(field.type)
                 or pa.types.is_large_string(field.type)
@@ -248,80 +197,10 @@ def require_custom_system_tags(
             )
         ):
             raise InputValidationError(
-                f"Custom system-tag column {name!r} has type {field.type} "
-                f"({'nullable' if field.nullable else 'non-nullable'}"
-                f"{', contains null values' if has_nulls else ''}). "
-                "Declare a non-nullable string column with no null values "
-                "and convert its values to text first."
+                f"System-tag column {field.name!r} must be a non-nullable string "
+                "column with no null values."
             )
-
-
-def declare_native_custom_system_tags(
-    table: pa.Table, names: Collection[str]
-) -> pa.Table:
-    """Declare native custom system tags as required large strings.
-
-    Args:
-        table: A table inferred from native Python values.
-        names: The columns nominated as custom system tags.
-
-    Returns:
-        The table with nominated fields declared as non-nullable large strings.
-
-    Raises:
-        InputValidationError: If a nominated column is not text or contains nulls.
-    """
-    if not names:
-        return table
-    require_custom_system_tags_values(table, names)
-    schema = pa.schema(
-        [
-            pa.field(
-                field.name,
-                pa.large_string(),
-                nullable=False,
-                metadata=field.metadata,
-            )
-            if field.name in names
-            else field
-            for field in table.schema
-        ],
-        metadata=cast(dict[bytes | str, bytes | str] | None, table.schema.metadata),
-    )
-    return table.cast(schema)
-
-
-def require_custom_system_tags_values(table: pa.Table, names: Collection[str]) -> None:
-    """Validate values and types before declaring native custom system tags.
-
-    Args:
-        table: A table inferred from native Python values.
-        names: The columns nominated as custom system tags.
-
-    Raises:
-        ValueError: If a nominated column is missing.
-        InputValidationError: If a nominated column is not text or contains nulls.
-    """
-    if missing := sorted(set(names) - set(table.column_names)):
-        raise ValueError(
-            f"system_tag_columns not found in table: {missing}. "
-            f"Available columns: {sorted(table.column_names)}"
-        )
-    for name in names:
-        field = table.schema.field(name)
-        require_system_tag_without_field_metadata(field)
-        has_nulls = table.column(name).null_count > 0
-        if has_nulls or not (
-            pa.types.is_string(field.type)
-            or pa.types.is_large_string(field.type)
-            or pa.types.is_string_view(field.type)
-        ):
-            raise InputValidationError(
-                f"Custom system-tag column {name!r} has type {field.type} "
-                f"({'contains null values' if has_nulls else 'non-text values'}). "
-                "Declare a non-nullable string column with no null values "
-                "and convert its values to text first."
-            )
+    return table
 
 
 def normalize_record_id_columns(
@@ -654,7 +533,6 @@ class SourceStreamResult:
     source_id: str
     source_name: str
     tag_columns: tuple[str, ...]
-    system_tag_columns: tuple[str, ...]
     data_tags: tuple[str, ...] = ()
 
 
@@ -674,7 +552,6 @@ class SourceStreamBuilder:
         tag_columns: Collection[str],
         source_name: str | None = None,
         record_id_columns: str | Collection[str] | None = (),
-        system_tag_columns: Collection[str] = (),
         kind_part: str | None = None,
         data_tags: Collection[str] = (),
         *,
@@ -705,7 +582,6 @@ class SourceStreamBuilder:
                 (``key_row_identifier``), which follows the row regardless of its
                 position (given a stable ``source_id``). Empty: the row's position,
                 ``row_<n>``, stable only while row order is.
-            system_tag_columns: Additional system-level tag columns.
             kind_part: The kind part of the source id, ``<kind>_v<N>``, for example
                 ``dict_v1`` (``source_ids.kind_part``). Required: the source id is
                 ``<kind part>:<name>`` (``source_ids.build_source_id``).
@@ -746,7 +622,7 @@ class SourceStreamBuilder:
             hash_in_key_order, source_name=source_name, key_columns=key_columns
         )
         tag_columns_tuple = tuple(tag_columns)
-        system_tag_columns_tuple = tuple(system_tag_columns)
+        schema_utils.require_names_not_system_tags(table.column_names)
         require_supported_nullable_types(table.schema)
         data_tags_tuple = tuple(c for c in tag_columns_tuple if c in data_tags)
         if unknown := set(data_tags) - set(tag_columns_tuple):
@@ -764,29 +640,27 @@ class SourceStreamBuilder:
         if not from_origin:
             require_live_logical_types(
                 table.schema if input_schema is None else input_schema,
-                exclude=system_tag_columns_tuple,
             )
 
         # Dictionary-encoded columns are not currently supported (ITL-1264,
         # ITL-1277). The stream refuses them too; checking first reports the
         # dictionary, not a key column error, and before anything is hashed. It runs
-        # before the system columns are dropped: a hand-built meta, source-info or
-        # system-tag column holding a dictionary is refused, not dropped silently.
+        # before dropping reserved meta and source-info columns so an unsupported
+        # column type is reported even in those columns.
         if found := schema_utils.dictionary_columns(table.schema):
             raise schema_utils.dictionary_columns_error(
-                found, tag_columns_tuple, data_tags_tuple, system_tag_columns_tuple
+                found, tag_columns_tuple, data_tags_tuple
             )
         # Nor are columns of a type the schema hash rejects (a union, a list view, a
         # run-end-encoded type; ITL-640): refused here first, as the stream refuses
         # them, with the same message.
         if found := schema_utils.schema_hash_rejected_columns(table.schema):
             raise schema_utils.schema_hash_rejected_columns_error(
-                found, tag_columns_tuple, data_tags_tuple, system_tag_columns_tuple
+                found, tag_columns_tuple, data_tags_tuple
             )
 
         # 1. Drop system columns from raw input.
         table = arrow_utils.drop_system_columns(table)
-        require_custom_system_tags(table, system_tag_columns_tuple)
 
         # 2. Validate tag_columns. A table with no columns at all (e.g. a
         # DictSource built from no rows and no schema) gets its own error, since
@@ -858,10 +732,9 @@ class SourceStreamBuilder:
         source_id = build_source_id(kind, version, source_name)
 
         # 7. Attach the source-info tokens and the system tags.
-        stream = self.attach_provenance(
+        stream = self._attach_provenance(
             table,
             tag_columns=tag_columns_tuple,
-            system_tag_columns=system_tag_columns_tuple,
             schema_hash=schema_hash,
             source_id=source_id,
             row_identifiers=identifiers,
@@ -875,16 +748,14 @@ class SourceStreamBuilder:
             source_id=source_id,
             source_name=source_name,
             tag_columns=tag_columns_tuple,
-            system_tag_columns=system_tag_columns_tuple,
             data_tags=data_tags_tuple,
         )
 
-    def attach_provenance(
+    def _attach_provenance(
         self,
         table: pa.Table,
         *,
         tag_columns: Sequence[str],
-        system_tag_columns: Sequence[str],
         schema_hash: str,
         source_id: str,
         row_identifiers: Sequence[str],
@@ -904,7 +775,6 @@ class SourceStreamBuilder:
         Args:
             table: The rows, with nullable flags already set correctly.
             tag_columns: Column names forming the tag for each row.
-            system_tag_columns: Additional system-level tag columns.
             schema_hash: The source's schema hash, which names its system-tag columns.
             source_id: The canonical source name.
             row_identifiers: One identifier per row, identifying the row within the
@@ -937,22 +807,20 @@ class SourceStreamBuilder:
             row_identifiers,
         )
         # Nullable flags are already correct — the caller set them.
-        return source_stream(
+        return _source_stream(
             table,
             self._data_context.type_converter,
             tag_columns=tag_columns,
-            system_tag_columns=system_tag_columns,
             data_tags=data_tags,
             data_context=self._data_context,
         )
 
 
-def source_stream(
+def _source_stream(
     table: pa.Table,
     converter: TypeConverterProtocol,
     *,
     tag_columns: Collection[str],
-    system_tag_columns: Collection[str] = (),
     data_tags: Collection[str] = (),
     data_context: DataContext | None = None,
 ) -> ArrowTableStream:
@@ -971,10 +839,9 @@ def source_stream(
                     dict_keys.refuse_repeated_dict_keys(table.column(index), converter)
                 except RepeatedDictKeyError as exc:
                     raise exc.in_column(field.name) from exc
-    return stream_from_derived_table(
+    return ArrowTableStream._from_derived_table(
         table,
         tag_columns=tag_columns,
-        system_tag_columns=system_tag_columns,
         data_tags=data_tags,
         data_context=data_context,
     )

@@ -24,6 +24,8 @@ from orcapod.logical_types.identifier import (
     require_readable,
 )
 
+from orcapod.semantic_types._schema_conversion import arrow_schema_for_types
+
 if TYPE_CHECKING:
     import pyarrow as pa
 
@@ -1115,9 +1117,7 @@ def nullable_column_names(schema: Any, type_converter: Any) -> list[str]:
     names: list[str] = []
     for name, python_type in schema.items():
         try:
-            arrow_schema = type_converter.python_schema_to_arrow_schema(
-                {name: python_type}
-            )
+            arrow_schema = arrow_schema_for_types(type_converter, {name: python_type})
         except Exception:
             continue
         if arrow_schema.field(name).nullable:

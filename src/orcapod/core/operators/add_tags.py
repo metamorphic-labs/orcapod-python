@@ -15,12 +15,14 @@ from orcapod.core.datagrams import Tag
 from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.operators.column_selection import is_meta_column
 from orcapod.core.operators.meta_columns import WithoutMetaWriter
-from orcapod.core.streams.arrow_table_stream import stream_from_derived_table
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import DataProtocol, StreamProtocol, TagProtocol
 from orcapod.system_constants import constants
 from orcapod.types import ColumnConfig, ContentHash, Schema
 from orcapod.utils import schema_utils
+
+from orcapod.semantic_types._schema_conversion import arrow_table_for_rows
 
 if TYPE_CHECKING:
     from orcapod.protocols.semantic_types_protocols import TypeConverterProtocol
@@ -224,7 +226,8 @@ class AddTags(UnaryOperator):
         """
         cached = self._one_row.get(id(converter))
         if cached is None or cached[0] is not converter:
-            one_row = converter.python_dicts_to_arrow_table(
+            one_row = arrow_table_for_rows(
+                converter,
                 [dict(self._tags)],
                 python_schema={name: type(value) for name, value in self._tags.items()},
             )
@@ -330,7 +333,7 @@ class AddTags(UnaryOperator):
                 "sort_by_tags": False,
             }
         )
-        return stream_from_derived_table(
+        return ArrowTableStream._from_derived_table(
             self._with_constants(table, tag_keys, data_context.type_converter),
             tag_columns=[*tag_keys, *self._tags],
             data_tags=stream_data_tags(stream),

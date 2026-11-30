@@ -51,31 +51,29 @@ from collections.abc import AsyncIterator, Collection, Generator, Iterator, Mapp
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from types import TracebackType
-from typing import Any, ClassVar, NamedTuple, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import pyarrow as pa
 from typing_extensions import override
 
-from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.source_ids import joined_location, location_source_name
+from orcapod.core.sources.base import RootSource, saved_tag_only_columns
 from orcapod.core.sources.derived_source import validate_tags_as_data
 from orcapod.core.sources.provisional import warn_provisional_tags_as_data
+from orcapod.core.sources.source_ids import joined_location, location_source_name
 from orcapod.core.sources.stream_builder import (
-    require_custom_system_tags,
-    require_supported_nullable_types,
-    require_live_logical_types,
     SourceStreamBuilder,
     key_column_type_allowed,
     normalize_record_id_columns,
+    require_live_logical_types,
+    require_supported_nullable_types,
     row_identifiers,
 )
 from orcapod.core.streams.arrow_table_stream import (
     ArrowTableStream,
-    stream_from_derived_table,
 )
 from orcapod.core.streams.base import check_head_size
-from orcapod.core.streams.view import ViewStatus, StreamView
+from orcapod.core.streams.view import StreamView, ViewStatus
 from orcapod.databases.spiraldb_connector import (
     SpiralDBConnector,
     SpiralDBTable,
@@ -83,10 +81,13 @@ from orcapod.databases.spiraldb_connector import (
     require_same_process,
 )
 from orcapod.errors import InputValidationError, RowIdentifierError, SourceTooLargeError
-from orcapod.types import ColumnConfig, Condition
+from orcapod.types import ColumnConfig, ColumnRef, Condition
 from orcapod.types.condition import check_float_equalities, check_restriction
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import _normalize_column_list
+from orcapod.utils.schema_utils import (
+    _normalize_column_list,
+    require_names_not_system_tags,
+)
 
 if TYPE_CHECKING:
     from orcapod import contexts
@@ -255,7 +256,6 @@ class SpiralDBTableSource(RootSource):
         tag_columns: Columns to use as tag columns. A bare string is accepted as a
             single column name. If ``None`` (default), the table's primary-key
             (key-schema) columns are used.
-        system_tag_columns: Additional system-level tag columns.
         where: Column name to value, or a ``Condition`` (``orcapod.types``) of
             equalities and ranges. Only the rows that meet it are read; SpiralDB
             applies it before any row is transferred. Values follow the same type
@@ -325,7 +325,6 @@ class SpiralDBTableSource(RootSource):
         table_name: str,
         dataset: str = "default",
         tag_columns: str | Collection[str] | None = None,
-        system_tag_columns: Collection[str] = (),
         where: "Mapping[str, object] | Condition | None" = None,
         limit: int | None = None,
         asof: int | None = None,
@@ -405,6 +404,7 @@ class SpiralDBTableSource(RootSource):
                 )
             self._table_id = table.table_id
             schema = table.arrow_schema()
+            require_names_not_system_tags(schema.names)
             require_supported_nullable_types(schema)
             # One version for every read of this source object. A given version is
             # used as it is; a table that was never written has no version to pin.
@@ -455,11 +455,6 @@ class SpiralDBTableSource(RootSource):
                     tag_columns=resolved_tags,
                     source_name=self._source_name,
                     kind_part=self.kind_part(),
-                    system_tag_columns=tuple(
-                        name
-                        for name in system_tag_columns
-                        if name not in self._tags_as_data.values()
-                    ),
                     data_tags=self._data_tags,
                 )
             except ValueError as exc:
@@ -485,7 +480,6 @@ class SpiralDBTableSource(RootSource):
                     tag_columns=template.tag_columns,
                     source_name=self._source_name,
                     kind_part=self.kind_part(),
-                    system_tag_columns=system_tag_columns,
                     data_tags=self._data_tags,
                 )
             self._stream = template.stream
@@ -494,7 +488,6 @@ class SpiralDBTableSource(RootSource):
             self._tag_only_columns = tuple(
                 c for c in self._tag_columns if c not in self._data_tags
             )
-            self._system_tag_columns = template.system_tag_columns
         except BaseException:
             self.close()
             raise
@@ -554,7 +547,7 @@ class SpiralDBTableSource(RootSource):
     def where(
         self,
         /,
-        *conditions: "Mapping[str, object] | Condition | None",
+        *conditions: "Mapping[str, object] | Condition | ColumnRef | None",
         **columns: object,
     ) -> "SpiralDBTableSource":
         """Return a new source on the same table that reads only the matching rows.
@@ -572,7 +565,10 @@ class SpiralDBTableSource(RootSource):
         ``limit``, the new source reads the first ``limit`` rows that match.
 
         Two kinds of condition are taken, all of which must hold: a column equal to a
-        value (a keyword, a mapping, ``col(c) == v``), and a range of an integer,
+        value (a keyword, a mapping, ``col(c) == v``; a bare ``col(c)`` of a boolean
+        column is ``col(c) == True`` and ``~col(c)`` is ``col(c) == False``, sent to
+        SpiralDB as those equalities, so a null row is read by neither), and a range
+        of an integer,
         timestamp or date column (``col("t") >= start``, ``col("t") < stop``,
         ``col("t").between(a, b)``, which includes both ends). Write a window half-open,
         ``>= start`` and ``< stop``: adjacent windows then neither overlap nor leave a
@@ -922,9 +918,9 @@ class SpiralDBTableSource(RootSource):
         # A given asof never moves: its own version's record is read again (a new
         # handle reads it afresh) and compared, as reads used to do before ITL-1774.
         given = self._given_asof
-        schema = arrow_utils.drop_system_columns(
-            table.arrow_schema(asof=given).empty_table()
-        ).schema
+        raw_schema = table.arrow_schema(asof=given)
+        require_names_not_system_tags(raw_schema.names)
+        schema = arrow_utils.drop_system_columns(raw_schema.empty_table()).schema
         if not schema.equals(self._table_schema, check_metadata=True):
             raise ValueError(
                 f"SpiralDB table {self._qualified!r}: "
@@ -1054,6 +1050,7 @@ class SpiralDBTableSource(RootSource):
         ):
             for start in range(0, max(batch.num_rows, 1), self._batch_rows):
                 raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
+                require_names_not_system_tags(raw.column_names)
                 require_supported_nullable_types(raw.schema)
                 require_live_logical_types(raw.schema)
                 rows = arrow_utils.drop_system_columns(raw)
@@ -1080,14 +1077,12 @@ class SpiralDBTableSource(RootSource):
                         "must be unique, so each row has its own identifier"
                     )
                 rows = self._with_tag_copies(rows)
-                require_custom_system_tags(rows, self._system_tag_columns)
                 if not rows.num_rows:
                     continue
                 identifiers.update(tokens)
-                yield self._builder.attach_provenance(
+                yield self._builder._attach_provenance(
                     rows,
                     tag_columns=self._tag_columns,
-                    system_tag_columns=self._system_tag_columns,
                     schema_hash=self._schema_hash,
                     source_id=self.source_id,
                     row_identifiers=tokens,
@@ -1152,10 +1147,9 @@ class SpiralDBTableSource(RootSource):
         tables = [stream.as_table(columns=enriched) for stream in streams]
         if not tables:
             return self._stream.as_table(columns=columns, all_info=all_info)
-        whole = stream_from_derived_table(
+        whole = ArrowTableStream._from_derived_table(
             table=pa.concat_tables(tables),
             tag_columns=self._tag_columns,
-            system_tag_columns=self._system_tag_columns,
             data_tags=self._data_tags,
         )
         return whole.as_table(columns=columns, all_info=all_info)
@@ -1333,7 +1327,6 @@ class SpiralDBTableSource(RootSource):
             "table_id": self._table_id,
             "tag_columns": list(self._tag_columns),
             **self._tag_only_config(),
-            "system_tag_columns": list(self._system_tag_columns),
             "where": self._condition.to_config(),
             "limit": self._limit,
             "asof": self._given_asof,
@@ -1372,7 +1365,6 @@ class SpiralDBTableSource(RootSource):
                 dataset=config.get("dataset", "default"),
                 tag_columns=config.get("tag_columns"),
                 tag_only_columns=saved_tag_only_columns(config),
-                system_tag_columns=config.get("system_tag_columns", ()),
                 where=Condition.from_config(config.get("where") or {}),
                 limit=config.get("limit"),
                 asof=config.get("asof"),

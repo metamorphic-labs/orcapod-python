@@ -530,7 +530,7 @@ def test_the_provenance_columns_have_the_row_built_schema() -> None:
             ),
         ]
     )
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             [
                 pa.array([1, 2], pa.int64()),
@@ -676,7 +676,7 @@ def test_empty_source_info_lists_keep_their_columns_type(layout: str) -> None:
 
 def test_a_raw_nullable_system_tag_keeps_its_field_in_a_job_and_channel() -> None:
     """The stream keeps its nullable string field when both rows have a value."""
-    raw = ArrowTableStream(
+    raw = ArrowTableStream._from_derived_table(
         pa.table(
             {
                 "k": pa.array([1, 2], pa.int64()),
@@ -802,8 +802,8 @@ def test_rejoin_over_job_nodes_with_rows_of_two_data_contexts(
             "k": pa.array([1, 2], pa.int64()),
             "x": pa.array([1.0, 2.0], pa.float64()),
             "y": pa.array([3, 4], pa.int64()),
-            "source_id::a": pa.array(["s", "s"], pa.large_string()),
-            "record_id::a": pa.array(["r0", "r1"], pa.large_string()),
+            "_tag_source_id::a": pa.array(["s", "s"], pa.large_string()),
+            "_tag_record_id::a": pa.array(["r0", "r1"], pa.large_string()),
             constants.CONTEXT_KEY: pa.array(
                 [contexts.get_default_context().context_key, other_context.context_key],
                 pa.large_string(),
@@ -818,9 +818,7 @@ def test_rejoin_over_job_nodes_with_rows_of_two_data_contexts(
             ]
         )
     )
-    raw = ArrowTableStream(
-        table, tag_columns=["k"], system_tag_columns=["source_id::a", "record_id::a"]
-    )
+    raw = ArrowTableStream._from_derived_table(table, tag_columns=["k"])
     job = PipelineJob(name="rejoin-contexts", database=InMemoryArrowDatabase())
     with job:
         branch = operators.MapData({"x": "u", "y": "v"})(raw, label="branch")

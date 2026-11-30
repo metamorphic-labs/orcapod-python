@@ -57,7 +57,7 @@ def _raw(spec: Spec, arrangement: Arrangement, *, meta: bool) -> ArrowTableStrea
             "__note",
             pa.array([f"n{i}" for i in range(table.num_rows)], pa.large_string()),
         )
-    return ArrowTableStream(
+    return ArrowTableStream._from_derived_table(
         table,
         tag_columns=list(arrangement.tag_order),
         data_tags=stream_data_tags(source),
