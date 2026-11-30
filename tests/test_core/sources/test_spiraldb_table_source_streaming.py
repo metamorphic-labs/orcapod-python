@@ -20,6 +20,7 @@ from orcapod.databases import DeltaTableDatabase
 from orcapod.errors import RowIdentifierError, SourceTooLargeError
 from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 from orcapod.pipeline.serialization import resolve_source_from_config
+from orcapod.core.sources import spiraldb_table_source
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk
 
@@ -72,6 +73,14 @@ def _record_ids(source: SpiralDBTableSource) -> dict[int, bytes]:
     return dict(zip(timestamps, record_ids, strict=True))
 
 
+def _streamed(source: SpiralDBTableSource) -> list[tuple[pa.Table, pa.Table]]:
+    """Return every ``(tag, data)`` pair ``iter_data`` yields, all columns as tables."""
+    return [
+        (tag.as_table(all_info=True), data.as_table(all_info=True))
+        for tag, data in source.iter_data()
+    ]
+
+
 class TestNoRowIsReadUntilAsked:
     """A source reads no rows until they are asked for, then reads in batches."""
 
@@ -89,7 +98,9 @@ class TestNoRowIsReadUntilAsked:
 
     def test_iter_data_reads_batches_only_as_rows_are_consumed(self, project):
         """``iter_data`` takes a batch from the scan only as its rows are consumed."""
-        source = SpiralDBTableSource(_PROJECT, "event", tag_only_columns=True)
+        source = SpiralDBTableSource(
+            _PROJECT, "event", batch_rows=2, tag_only_columns=True
+        )
         rows = iter(source.iter_data())
 
         next(rows)
@@ -98,8 +109,28 @@ class TestNoRowIsReadUntilAsked:
         assert sum(1 for _ in rows) == _ROWS - 1
         assert [scan.batches_read for scan in fake_spiral_sdk.scan_log] == [3]
 
+    def test_iter_data_reads_ahead_at_most_batch_rows(self, project):
+        """Small scan batches are joined up to ``batch_rows`` rows, read no further.
+
+        The 5 rows come 2 per scan batch: with ``batch_rows=3`` the first row is
+        handed on once 2 batches (4 rows) are read, never the third (ITL-1799).
+        """
+        source = SpiralDBTableSource(
+            _PROJECT, "event", batch_rows=3, tag_only_columns=True
+        )
+        rows = iter(source.iter_data())
+
+        next(rows)
+        assert [scan.batches_read for scan in fake_spiral_sdk.scan_log] == [2]
+
+        assert sum(1 for _ in rows) == _ROWS - 1
+        assert [scan.batches_read for scan in fake_spiral_sdk.scan_log] == [3]
+
     def test_batches_handed_on_hold_at_most_batch_rows(self, project, monkeypatch):
-        """Batches handed on hold at most ``batch_rows`` rows, whatever is scanned."""
+        """Batches handed on hold at most ``batch_rows`` rows, whatever is scanned.
+
+        A scan batch of 4 rows is sliced; what is left is joined with the next.
+        """
         monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 4)
         source = SpiralDBTableSource(
             _PROJECT, "event", batch_rows=3, tag_only_columns=True
@@ -108,7 +139,48 @@ class TestNoRowIsReadUntilAsked:
         # About the non-public batching: no public method shows the batch sizes.
         sizes = [s.as_table().num_rows for s in source._batch_streams()]  # pyright: ignore[reportPrivateUsage]
 
-        assert sizes == [3, 1, 1]
+        assert sizes == [3, 2]
+
+    def test_small_scan_batches_are_joined(self, project):
+        """Scan batches of 2 rows are handed on as one batch of all 5 (ITL-1799)."""
+        source = SpiralDBTableSource(_PROJECT, "event", tag_only_columns=True)
+
+        # About the non-public batching: no public method shows the batch sizes.
+        sizes = [s.as_table().num_rows for s in source._batch_streams()]  # pyright: ignore[reportPrivateUsage]
+
+        assert sizes == [5]
+        assert [scan.batches_read for scan in fake_spiral_sdk.scan_log] == [3]
+
+    @pytest.mark.parametrize("batch_rows", [1, 2, 3, 4, 5, 8_192])
+    @pytest.mark.parametrize("scan_batch_rows", [1, 2, 3, 5])
+    def test_rows_and_provenance_do_not_depend_on_the_batching(
+        self, project, monkeypatch, batch_rows, scan_batch_rows
+    ):
+        """Every scan and hand-on batch size gives one table, provenance included."""
+        reference = SpiralDBTableSource(
+            _PROJECT, "event", batch_rows=1, tag_only_columns=True
+        )
+        expected = reference.as_table(all_info=True)
+        expected_rows = _streamed(reference)
+        monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", scan_batch_rows)
+        source = SpiralDBTableSource(
+            _PROJECT, "event", batch_rows=batch_rows, tag_only_columns=True
+        )
+
+        assert source.as_table(all_info=True).equals(expected, check_metadata=True)
+        assert _streamed(source) == expected_rows
+
+    def test_a_byte_bound_hands_on_wide_rows_before_batch_rows(
+        self, project, monkeypatch
+    ):
+        """Joining stops at the byte bound too, so wide rows are not held by thousands."""
+        monkeypatch.setattr(spiraldb_table_source, "_CHUNK_BYTES", 1)
+        source = SpiralDBTableSource(_PROJECT, "event", tag_only_columns=True)
+
+        # About the non-public batching: no public method shows the batch sizes.
+        sizes = [s.as_table().num_rows for s in source._batch_streams()]  # pyright: ignore[reportPrivateUsage]
+
+        assert sizes == [2, 2, 1]
 
     def test_a_read_that_matches_nothing_has_the_schema_of_one_that_does(self, project):
         """A read matching no row yields nothing, with the schema of a full read."""
@@ -874,6 +946,14 @@ class TestNamedKeyColumns:
             _PROJECT, "event", batch_rows=1, record_id_columns="subject_id"
         )
         with pytest.raises(RowIdentifierError, match="appears in two rows"):
+            list(source.iter_data())
+
+    def test_a_key_repeated_in_another_scan_batch_of_one_chunk_is_refused(
+        self, project
+    ):
+        """Scan batches joined into one chunk still refuse a repeated key (ITL-1799)."""
+        source = SpiralDBTableSource(_PROJECT, "event", record_id_columns="subject_id")
+        with pytest.raises(RowIdentifierError, match="SpiralDB table .* appears in"):
             list(source.iter_data())
 
     def test_named_keys_leave_the_primary_key_as_the_tags(self, project):

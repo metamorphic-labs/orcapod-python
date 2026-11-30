@@ -48,7 +48,14 @@ import asyncio
 import copy
 import dataclasses
 import os
-from collections.abc import AsyncIterator, Collection, Generator, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Collection,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+)
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from types import TracebackType
@@ -95,6 +102,9 @@ if TYPE_CHECKING:
 
 DEFAULT_MAX_ROWS = 100_000
 DEFAULT_BATCH_ROWS = 8_192
+# The most bytes of small reader batches joined into one chunk before ``batch_rows``
+# rows are reached (ITL-1799): bounds what a read of wide rows holds.
+_CHUNK_BYTES = 64 * 1024 * 1024
 # The most rows a notebook display of the source reads.
 PREVIEW_ROWS = 10
 
@@ -210,8 +220,10 @@ class SpiralDBTableSource(RootSource):
     Rows are read when asked for (``iter_data``, ``async_iter_data``, ``as_table`` and
     the dataframe methods). Each read is one scan of the table in key order. SpiralDB
     sends it in batches whose sizes follow its stored fragments (they cannot be
-    chosen); the source hands each on in slices of at most ``batch_rows`` rows, so
-    iterating holds one SpiralDB batch, and the slice being processed, at a time.
+    chosen); the source hands the rows on, in order, in chunks of at most
+    ``batch_rows`` rows: it slices a larger batch and joins smaller ones (up to a
+    bound in bytes too, ITL-1799), so iterating holds one chunk, and the SpiralDB
+    batch being taken, at a time.
     ``as_table`` and the dataframe methods hold every row they return. No row is
     cached: every read scans again. The table handle of the pinned version, its schema
     and its recorded schema are kept from the build and reused by every read (ITL-1774):
@@ -268,7 +280,8 @@ class SpiralDBTableSource(RootSource):
             ``SourceTooLargeError``. A pipeline job keeps every row it processes in
             memory, about 5 KB per row and node.
         batch_rows: The most rows handed on at once while iterating (default 8,192).
-            A SpiralDB batch larger than this is held while its slices are handed on.
+            A SpiralDB batch larger than this is held while its slices are handed on;
+            smaller ones are joined until this many rows (or a bound in bytes).
         source_id: The source's name; its id is ``spiraldb_table_v1:<name>``
             (ITL-1425). The name defaults to
             ``<project_id>.<dataset>.<table_name>@<table id>``.
@@ -985,7 +998,8 @@ class SpiralDBTableSource(RootSource):
     ) -> Generator["ArrowTableStream", None, None]:
         """Scan the table once and yield its rows as streams of at most ``batch_rows`` rows.
 
-        Each SpiralDB batch is held while its slices are yielded.
+        The rows of SpiralDB's batches are joined or sliced into these streams
+        (``_chunks``).
 
         Args:
             with_source_info: As for ``_read_batches``.
@@ -1061,58 +1075,111 @@ class SpiralDBTableSource(RootSource):
             # The rows are held until the read ends: read one past the cap and count.
             scan_limit = cap + 1
         seen = 0
-        # Keys must be unique across the whole read, not only within a slice.
+        # Keys must be unique across the whole read, not only within a chunk.
         identifiers: set[str] = set()
-        for batch in table.scan_batches(
-            where=None if self._condition.is_empty else self._condition,
-            limit=scan_limit,
-            asof=asof,
+        for rows in self._chunks(
+            table.scan_batches(
+                where=None if self._condition.is_empty else self._condition,
+                limit=scan_limit,
+                asof=asof,
+            )
         ):
-            for start in range(0, max(batch.num_rows, 1), self._batch_rows):
-                raw = pa.Table.from_batches([batch.slice(start, self._batch_rows)])
-                require_source_column_names(raw.column_names)
-                require_supported_nullable_types(raw.schema)
-                require_live_logical_types(raw.schema)
-                rows = arrow_utils.drop_system_columns(raw)
-                # Metadata too: field metadata is how a column's logical type is
-                # recorded, and the schema hash was computed at construction.
-                if not rows.schema.equals(self._table_schema, check_metadata=True):
-                    raise ValueError(
-                        f"SpiralDB table {self._qualified!r}: "
-                        f"{_schema_difference(rows.schema, self._table_schema)}. "
-                        "The table changed after the source was built; build the "
-                        "source again to read it as it is now."
-                    )
-                seen += rows.num_rows
-                if max_rows is not None and seen > max_rows:
-                    raise self._too_large(
-                        too_many
-                        if cap is not None and not count_first
-                        else "the read returned more rows"
-                    )
-                # Tokens first: they refuse a null key before it is copied into
-                # a non-nullable column.
-                tokens = self._key_tokens(rows)
-                repeated = identifiers.intersection(tokens)
-                if repeated:
-                    raise RowIdentifierError(
-                        f"SpiralDB table {self._qualified!r}: key "
-                        f"{sorted(repeated)[0]} appears in two rows; key values "
-                        "must be unique, so each row has its own identifier"
-                    )
-                rows = self._with_tag_copies(rows)
-                if not rows.num_rows:
-                    continue
-                identifiers.update(tokens)
-                yield self._builder._attach_provenance(
-                    rows,
-                    tag_columns=self._tag_columns,
-                    schema_hash=self._schema_hash,
-                    source_id=self.source_id,
-                    row_identifiers=tokens,
-                    data_tags=self._data_tags,
-                    with_source_info=with_source_info,
+            seen += rows.num_rows
+            if max_rows is not None and seen > max_rows:
+                raise self._too_large(
+                    too_many
+                    if cap is not None and not count_first
+                    else "the read returned more rows"
                 )
+            # Tokens first: they refuse a null key before it is copied into
+            # a non-nullable column.
+            tokens = self._key_tokens(rows)
+            repeated = identifiers.intersection(tokens)
+            if repeated:
+                raise RowIdentifierError(
+                    f"SpiralDB table {self._qualified!r}: key "
+                    f"{sorted(repeated)[0]} appears in two rows; key values "
+                    "must be unique, so each row has its own identifier"
+                )
+            rows = self._with_tag_copies(rows)
+            identifiers.update(tokens)
+            yield self._builder._attach_provenance(
+                rows,
+                tag_columns=self._tag_columns,
+                schema_hash=self._schema_hash,
+                source_id=self.source_id,
+                row_identifiers=tokens,
+                data_tags=self._data_tags,
+                with_source_info=with_source_info,
+            )
+
+    def _checked_rows(self, batch: "pa.RecordBatch") -> "pa.Table":
+        """Return the source's columns of one reader batch, checked against its schema.
+
+        Raises:
+            ValueError: If the batch's columns differ from the source's schema.
+        """
+        raw = pa.Table.from_batches([batch])
+        require_source_column_names(raw.column_names)
+        require_supported_nullable_types(raw.schema)
+        require_live_logical_types(raw.schema)
+        rows = arrow_utils.drop_system_columns(raw)
+        # Metadata too: field metadata is how a column's logical type is recorded,
+        # and the schema hash was computed at construction.
+        if not rows.schema.equals(self._table_schema, check_metadata=True):
+            raise ValueError(
+                f"SpiralDB table {self._qualified!r}: "
+                f"{_schema_difference(rows.schema, self._table_schema)}. "
+                "The table changed after the source was built; build the "
+                "source again to read it as it is now."
+            )
+        return rows
+
+    def _chunks(
+        self, batches: Iterable["pa.RecordBatch"]
+    ) -> Generator["pa.Table", None, None]:
+        """Yield the rows of ``batches`` in order, in chunks of at most ``batch_rows`` rows.
+
+        SpiralDB may send a scan in batches much smaller than asked for (about 1,000
+        rows), and provenance has a fixed cost per chunk, so small reader batches are
+        joined (ITL-1799) and large ones sliced. A chunk is handed on once it holds
+        ``batch_rows`` rows or ``_CHUNK_BYTES`` bytes, or the scan ends, so a streamed
+        read holds at most one chunk and the reader batch being taken. Rows and values
+        are the reader's, in its order; no row is read that the scan would not read.
+        Each reader batch is checked when it is taken, before it joins a chunk.
+
+        Raises:
+            ValueError: If a batch's columns differ from the source's schema.
+        """
+        size = self._batch_rows
+        held: list[pa.Table] = []
+        held_rows = 0
+        held_bytes = 0
+        for batch in batches:
+            rows = self._checked_rows(batch)
+            if not rows.num_rows:
+                continue
+            held.append(rows)
+            held_rows += rows.num_rows
+            held_bytes += rows.nbytes
+            if held_rows < size and held_bytes < _CHUNK_BYTES:
+                continue
+            joined = pa.concat_tables(held) if len(held) > 1 else held[0]
+            start = 0
+            # Full chunks of ``size`` rows; a part below ``size`` is kept for the next
+            # chunk, unless the bytes bound was reached.
+            while joined.num_rows - start >= size:
+                yield joined.slice(start, size)
+                start += size
+            rest = joined.slice(start)
+            if rest.num_rows and held_bytes >= _CHUNK_BYTES:
+                yield rest
+                rest = rest.slice(rest.num_rows)
+            held = [rest] if rest.num_rows else []
+            held_rows = rest.num_rows
+            held_bytes = rest.nbytes if rest.num_rows else 0
+        if held:
+            yield pa.concat_tables(held) if len(held) > 1 else held[0]
 
     def iter_data(self) -> Iterator["tuple[TagProtocol, DataProtocol]"]:
         """Scan the table and yield its ``(tag, data)`` pairs, one batch held at a time."""
