@@ -81,6 +81,19 @@ def _streamed(source: SpiralDBTableSource) -> list[tuple[pa.Table, pa.Table]]:
     ]
 
 
+def _async_streamed(source: SpiralDBTableSource) -> list[tuple[pa.Table, pa.Table]]:
+    """Return every ``(tag, data)`` pair ``async_iter_data`` yields, as ``_streamed``."""
+
+    async def collect() -> list[tuple[pa.Table, pa.Table]]:
+        """The pairs, all columns as tables."""
+        return [
+            (tag.as_table(all_info=True), data.as_table(all_info=True))
+            async for tag, data in source.async_iter_data()
+        ]
+
+    return asyncio.run(collect())
+
+
 class TestNoRowIsReadUntilAsked:
     """A source reads no rows until they are asked for, then reads in batches."""
 
@@ -169,6 +182,66 @@ class TestNoRowIsReadUntilAsked:
 
         assert source.as_table(all_info=True).equals(expected, check_metadata=True)
         assert _streamed(source) == expected_rows
+        assert _async_streamed(source) == expected_rows
+
+    @pytest.mark.parametrize(
+        "key_order", [("subject_id", "timestamp"), ("timestamp", "subject_id")]
+    )
+    @pytest.mark.parametrize(
+        "data_order", [("amplitude", "label"), ("label", "amplitude")]
+    )
+    @pytest.mark.parametrize("tag_only_columns", [True, False])
+    @pytest.mark.parametrize(
+        ("batch_rows", "scan_batch_rows"), [(3, 2), (4, 3), (8_192, 2)]
+    )
+    def test_rows_of_several_tags_and_data_do_not_depend_on_the_batching(
+        self,
+        project,
+        monkeypatch,
+        key_order,
+        data_order,
+        tag_only_columns,
+        batch_rows,
+        scan_batch_rows,
+    ):
+        """Two key tags and two data columns, in several arrangements and roles.
+
+        Each arrangement is its own table: sync and async rows and the whole table,
+        provenance included, are those of one row per batch (ITL-1799).
+        """
+        fields = {
+            "subject_id": pa.field("subject_id", pa.string()),
+            "timestamp": pa.field("timestamp", pa.uint64()),
+        }
+        rows = pa.table(
+            {
+                "subject_id": ["m1", "m2", "m1", "m2", "m1"],
+                "timestamp": pa.array([1, 1, 2, 2, 3], pa.uint64()),
+                "amplitude": pa.array([0.5, 1.5, 2.5, 3.5, 4.5], pa.float32()),
+                "label": ["a", "b", "c", "d", "e"],
+            }
+        ).select([*key_order, *data_order])
+        rows = rows.cast(
+            pa.schema([pa.field(f.name, f.type, True) for f in rows.schema])
+        )
+        project.create_table(
+            "default.wide", key_schema=pa.schema([fields[k] for k in key_order])
+        ).write(rows)
+        reference = SpiralDBTableSource(
+            _PROJECT, "wide", batch_rows=1, tag_only_columns=tag_only_columns
+        )
+        expected = reference.as_table(all_info=True)
+        expected_rows = _streamed(reference)
+        assert len(reference.keys()[0]) == 2
+        assert len(reference.keys()[1]) >= 2
+        monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", scan_batch_rows)
+        source = SpiralDBTableSource(
+            _PROJECT, "wide", batch_rows=batch_rows, tag_only_columns=tag_only_columns
+        )
+
+        assert source.as_table(all_info=True).equals(expected, check_metadata=True)
+        assert _streamed(source) == expected_rows
+        assert _async_streamed(source) == expected_rows
 
     def test_two_batches_are_not_joined_past_the_byte_bound(self, project, monkeypatch):
         """Held rows are handed on before a batch that would take them past the bound.

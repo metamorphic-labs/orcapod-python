@@ -1185,6 +1185,8 @@ class SpiralDBTableSource(RootSource):
                 held_rows += part.num_rows
                 held_bytes += part.nbytes
                 start = part.num_rows
+                # Held in ``held`` only: a flush below then releases the batch.
+                del part
                 if held_rows == size:
                     yield _joined(held)
                     held, held_rows, held_bytes = [], 0, 0
@@ -1199,6 +1201,7 @@ class SpiralDBTableSource(RootSource):
                     yield rest
                 else:
                     held, held_rows, held_bytes = [rest], rest.num_rows, rest.nbytes
+                del rest
         if held:
             yield _joined(held)
 
