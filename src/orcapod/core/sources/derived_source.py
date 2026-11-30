@@ -6,14 +6,13 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pyarrow as pa
+from typing_extensions import override
 
 from orcapod.core.data_tags import (
     stored_data_tags,
     stream_data_tags,
     without_tag_kind_marks,
 )
-from typing_extensions import override
-
 from orcapod.core.identity_chains import require_bound_identity_origin
 from orcapod.core.output_bindings import (
     binding_checked_rows,
@@ -33,20 +32,20 @@ from orcapod.core.sources.reload import same_rows
 from orcapod.core.sources.source_ids import hash_source_name
 from orcapod.core.sources.stream_builder import (
     SourceStreamBuilder,
+    _source_stream,
     normalize_record_id_columns,
     require_supported_nullable_types,
-    source_stream,
     validate_source_table,
-)
-from orcapod.core.streams.view import (
-    ViewStatus,
-    StreamView,
 )
 from orcapod.core.streams.base import (
     check_head_size,
     schema_requires_io,
     typed_arrow_schemas,
     typed_zero_row_table,
+)
+from orcapod.core.streams.view import (
+    StreamView,
+    ViewStatus,
 )
 from orcapod.errors import InputValidationError
 from orcapod.system_constants import constants
@@ -55,9 +54,9 @@ from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.provisional import provisional_class_name
 
 if TYPE_CHECKING:
-    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
     from orcapod.protocols.core_protocols import StreamProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
     from orcapod.types import ContentHash
@@ -469,6 +468,7 @@ class DerivedSource(RootSource):
         """
         from orcapod.pipeline.serialization import resolve_source_from_config
 
+        cls._require_no_saved_system_tags(config)
         # Reading a saved DerivedSource is a use of a provisional source, also when its
         # origin (a job node) cannot be rebuilt and the constructor is never reached: a
         # loaded job warns for it as for a rebuilt one (ITL-1331).
@@ -772,6 +772,10 @@ class DerivedSource(RootSource):
             table: Rows of the origin.
             tags_as_data: Maps a tag column of the origin to the name of its copy.
         """
+        require_supported_nullable_types(table.schema)
+        table = arrow_utils.drop_columns_with_prefix(
+            table, (constants.SYSTEM_TAG_PREFIX,)
+        )
         for tag, name in tags_as_data.items():
             # The copy is the tag's own Arrow column under a renamed field, so its
             # type, nullability and field metadata are the tag's exactly.
@@ -988,7 +992,7 @@ class DerivedSource(RootSource):
         """Return this source's stream over the origin rows ``table``."""
         if self._tags_as_data is not None:
             return self._derive_from(table, self._tags_as_data)
-        return source_stream(
+        return _source_stream(
             validate_source_table(table),
             self.data_context.type_converter,
             tag_columns=self._origin.keys()[0],

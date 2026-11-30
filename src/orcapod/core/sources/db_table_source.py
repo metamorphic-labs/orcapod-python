@@ -16,25 +16,27 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
-from typing import Any, ClassVar, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pyarrow as pa
 from typing_extensions import override
 
-from orcapod.core.sources.base import RootSource
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.source_ids import location_source_name
+from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.reload import keep_nullable_columns, same_rows
+from orcapod.core.sources.source_ids import location_source_name
 from orcapod.core.sources.stream_builder import (
-    require_custom_system_tags,
-    require_supported_nullable_types,
-    require_live_logical_types,
-    normalize_record_id_columns,
     SourceStreamBuilder,
     SourceStreamResult,
+    normalize_record_id_columns,
+    require_live_logical_types,
+    require_supported_nullable_types,
 )
 from orcapod.utils import arrow_utils
-from orcapod.utils.schema_utils import _normalize_column_list
+from orcapod.utils.schema_utils import (
+    _normalize_column_list,
+    require_names_not_system_tags,
+)
 
 if TYPE_CHECKING:
     from orcapod import contexts
@@ -58,8 +60,6 @@ class DBTableSource(RootSource):
             accepted as a single column name.  If ``None`` (default),
             the table's primary-key columns are used.  Raises ``ValueError``
             if the table has no primary key and no explicit columns are given.
-        system_tag_columns: Additional system-level tag columns (passed through
-            to ``SourceStreamBuilder``; mirrors ``DeltaTableSource`` API).
         record_id_columns: The key columns whose values identify a row (the record
             id), in key order. ``None`` (default): the table's primary key; a table
             without one is refused. ``()``: the row's position, ``row_<n>``.
@@ -94,7 +94,6 @@ class DBTableSource(RootSource):
         connector: DBConnectorProtocol,
         table_name: str,
         tag_columns: str | Collection[str] | None = None,
-        system_tag_columns: Collection[str] = (),
         record_id_columns: str | Collection[str] | None = None,
         source_id: str | None = None,
         label: str | None = None,
@@ -168,7 +167,6 @@ class DBTableSource(RootSource):
         # _query allows subclasses (e.g. SQLiteTableSource) to inject a custom
         # SELECT (e.g. SELECT rowid, * FROM "t") without duplicating the rest of init.
         self._query = _query if _query is not None else f'SELECT * FROM "{table_name}"'
-        self._system_tag_columns: Collection[str] = system_tag_columns
         table = self._read_table(connector)
         # The rows as read, columns and types included: a check compares a new read
         # with them, and refuses a table whose columns changed.
@@ -185,7 +183,6 @@ class DBTableSource(RootSource):
         result = self._build(table)
         self._stream = result.stream
         self._tag_columns = result.tag_columns
-        self._system_tag_columns = result.system_tag_columns
         if self._source_name is None:
             self._source_name = result.source_name
 
@@ -230,7 +227,8 @@ class DBTableSource(RootSource):
         if not batches:
             raise ValueError(f"Table {self._table_name!r} is empty.")
         table: pa.Table = pa.Table.from_batches(batches)
-        require_live_logical_types(table.schema, exclude=self._system_tag_columns)
+        require_names_not_system_tags(table.column_names)
+        require_live_logical_types(table.schema)
         # Apply database-defined nullability: the connector's get_column_info
         # returns the authoritative nullable flag per column from the DB schema.
         col_infos = connector.get_column_info(self._table_name)
@@ -244,9 +242,6 @@ class DBTableSource(RootSource):
                         f.name,
                         f.type,
                         nullable=db_nullable.get(f.name, True),
-                        metadata=f.metadata or None
-                        if f.name in self._system_tag_columns
-                        else None,
                     )
                     for f in table.schema
                 ]
@@ -255,8 +250,6 @@ class DBTableSource(RootSource):
                 [table.column(i) for i in range(table.num_columns)],
                 schema=db_schema,
             )
-        # Validate nominated fields before fallback inference for ordinary columns.
-        require_custom_system_tags(table, self._system_tag_columns)
         require_supported_nullable_types(table.schema)
         inferred = table.cast(arrow_utils.infer_schema_nullable(table))
         return inferred if held is None else keep_nullable_columns(inferred, held)
@@ -271,7 +264,6 @@ class DBTableSource(RootSource):
             source_name=self._source_name,
             kind_part=self.kind_part(),
             record_id_columns=self._key_columns,
-            system_tag_columns=self._system_tag_columns,
         )
 
     @contextmanager
@@ -291,7 +283,7 @@ class DBTableSource(RootSource):
         in any order when a ``record_id_columns`` gives the record ids: a table that
         returns the same rows in another order (an
         unordered ``SELECT``) is unchanged. The rows are compared as read, every column
-        included (a ``system_tag_columns`` column too; ``same_rows``).
+        included (``same_rows``).
 
         Returns:
             ``True`` if the source now holds new rows.
@@ -325,7 +317,6 @@ class DBTableSource(RootSource):
             "table_name": self._table_name,
             "tag_columns": list(self._tag_columns),
             **self._tag_only_config(),
-            "system_tag_columns": list(self._system_tag_columns),
             "record_id_columns": None
             if self._record_id_columns is None
             else list(self._record_id_columns),
@@ -349,6 +340,7 @@ class DBTableSource(RootSource):
                 a registry helper (``build_db_connector_from_config``) in
                 PLT-1074/1075/1076.
         """
+        cls._require_no_saved_system_tags(config)
         raise NotImplementedError(
             "DBTableSource.from_config requires a registered connector factory. "
             "Implement build_db_connector_from_config in PLT-1074/1075/1076."

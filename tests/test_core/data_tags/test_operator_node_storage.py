@@ -564,7 +564,7 @@ def test_merge_join_cache_keeps_declared_system_tag_fields(
     from orcapod.operators import MergeJoin
     from orcapod.streams import ArrowTableStream
 
-    left = ArrowTableStream(
+    left = ArrowTableStream._from_derived_table(
         pa.table({"k": [1, 2], "x": [3, 4], "_tag_custom": ["one", "two"]}),
         tag_columns=["k"],
     )

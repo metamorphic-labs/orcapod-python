@@ -74,10 +74,14 @@ def _stream(
     table = pa.table([COLUMNS[name] for name in names], names=names)
     if rows is not None:
         table = table.take(pa.array(rows, pa.int64()))
-    return ArrowTableStream(
-        table,
+    return ArrowTableStream._from_derived_table(
+        table.rename_columns(
+            [
+                "_tag_" + name if name in system_order else name
+                for name in table.column_names
+            ]
+        ),
         tag_columns=list(tag_order),
-        system_tag_columns=list(system_order),
         data_tags=data_tags,
     )
 
@@ -242,36 +246,31 @@ K = pa.field("k", pa.int64())
 
 
 @pytest.mark.parametrize(
-    ("left", "right", "kwargs"),
+    ("left", "right"),
     [
-        ([K, pa.field("x", pa.int64())], [K, pa.field("y", pa.int64())], {}),
-        ([K, pa.field("x", pa.int64())], [K, pa.field("x", pa.large_string())], {}),
+        ([K, pa.field("x", pa.int64())], [K, pa.field("y", pa.int64())]),
+        ([K, pa.field("x", pa.int64())], [K, pa.field("x", pa.large_string())]),
         (
             [K, pa.field("x", pa.int64(), nullable=True)],
             [K, pa.field("x", pa.int64(), nullable=False)],
-            {},
         ),
         (
             [K, pa.field("x", pa.int64())],
             [K, pa.field("x", pa.int64()), pa.field("z", pa.float64())],
-            {},
         ),
         (
             [K, pa.field("x", pa.int64())],
-            [K, pa.field("x", pa.int64()), pa.field("s1", pa.large_string())],
-            {"system_tag_columns": ["s1"]},
+            [K, pa.field("x", pa.int64()), pa.field("_tag_s1", pa.large_string())],
         ),
     ],
     ids=["data-name", "data-type", "nullability", "extra-data-column", "system-tag"],
 )
 def test_streams_with_no_rows_and_different_columns_differ(
-    left: list[pa.Field[Any]], right: list[pa.Field[Any]], kwargs: dict[str, Any]
+    left: list[pa.Field[Any]], right: list[pa.Field[Any]]
 ) -> None:
     """The identity table is hashed whole, so its schema counts even with no rows."""
-    other = (
-        ArrowTableStream(pa.schema(right).empty_table(), tag_columns=["k"], **kwargs)
-        if kwargs
-        else _empty(right)
+    other = ArrowTableStream._from_derived_table(
+        pa.schema(right).empty_table(), tag_columns=["k"]
     )
     assert _empty(left).content_hash() != other.content_hash()
 

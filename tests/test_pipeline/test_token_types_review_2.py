@@ -237,7 +237,7 @@ def test_a_join_job_with_an_empty_input_refuses_two_declarations_on_both_routes(
             columns={"source": True, "system_tags": True}
         )
         if name == empty:
-            return ArrowTableStream(
+            return ArrowTableStream._from_derived_table(
                 table.slice(0, 0), tag_columns=list(order), data_tags=list(order)
             )
         table = table.set_column(
@@ -245,7 +245,9 @@ def test_a_join_job_with_an_empty_input_refuses_two_declarations_on_both_routes(
             pa.field("_source_k", TOKENS),
             pa.array([["p"], ["q"]], TOKENS),
         )
-        return ArrowTableStream(table, tag_columns=list(order), data_tags=list(order))
+        return ArrowTableStream._from_derived_table(
+            table, tag_columns=list(order), data_tags=list(order)
+        )
 
     for orchestrator in ORCHESTRATORS.values():
         job = PipelineJob(name="empty_input", database=InMemoryArrowDatabase())

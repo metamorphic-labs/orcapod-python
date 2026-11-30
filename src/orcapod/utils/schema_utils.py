@@ -806,6 +806,19 @@ def require_names_not_meta(names: Collection[str]) -> None:
             )
 
 
+def require_names_not_system_tags(names: Collection[str]) -> None:
+    """Refuse public input fields in Orcapod's system-tag namespace."""
+    from orcapod.system_constants import constants
+
+    prefixes = (constants.SYSTEM_TAG_PREFIX, "_tag::")
+    for name in sorted(names):
+        if name.startswith(prefixes):
+            raise InputValidationError(
+                f"column name {name!r} is reserved for Orcapod system tags; "
+                "give the column another name."
+            )
+
+
 DICTIONARY_COLUMNS_NOT_SUPPORTED = (
     "dictionary-encoded columns are not currently supported in Orcapod"
 )
@@ -1023,7 +1036,6 @@ def dictionary_columns_error(
     found: "Sequence[tuple[str, pa.DataType, pa.DataType]]",
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str] = (),
 ) -> InputValidationError:
     """Return the error refusing the dictionary-encoded columns ``found``.
 
@@ -1036,8 +1048,6 @@ def dictionary_columns_error(
         found: The columns, as ``dictionary_columns`` returns them.
         tag_columns: The stream's tag columns, in tag order.
         data_tags: The tags that are data-tags.
-        system_tag_columns: Names the stream will read as system tags beside those with
-            the system-tag prefix.
 
     Returns:
         An ``InputValidationError`` naming each column (tags first, in tag order, then
@@ -1050,7 +1060,7 @@ def dictionary_columns_error(
         key=lambda item: (0, tags.index(item[0])) if item[0] in tags else (1, 0),
     )
     lines = [
-        f"  - {_column_role(name, tag_columns, data_tags, system_tag_columns)} column "
+        f"  - {_column_role(name, tag_columns, data_tags)} column "
         f"{name!r} has type {arrow_type} (decoded: {decoded})"
         for name, arrow_type, decoded in ordered
     ]
@@ -1075,7 +1085,6 @@ def _column_role(
     name: str,
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str],
 ) -> str:
     """The role a stream gives the column ``name``, for an error that names it."""
     from orcapod.system_constants import constants
@@ -1084,7 +1093,7 @@ def _column_role(
         return "data-tag"
     if name in tag_columns:
         return "tag"
-    if name in system_tag_columns or name.startswith(constants.SYSTEM_TAG_PREFIX):
+    if name.startswith(constants.SYSTEM_TAG_PREFIX):
         return "system-tag"
     if name.startswith(constants.INPUT_SOURCE_PREFIX):
         return "input source-info"
@@ -1185,7 +1194,6 @@ def schema_hash_rejected_columns_error(
     found: "Sequence[tuple[str, pa.DataType]]",
     tag_columns: Collection[str],
     data_tags: Collection[str],
-    system_tag_columns: Collection[str] = (),
 ) -> InputValidationError:
     """Return the error refusing the columns ``found`` whose types the schema hash rejects.
 
@@ -1195,8 +1203,6 @@ def schema_hash_rejected_columns_error(
         found: The columns, as ``schema_hash_rejected_columns`` returns them.
         tag_columns: The stream's tag columns, in tag order.
         data_tags: The tags that are data-tags.
-        system_tag_columns: Names the stream will read as system tags beside those with
-            the system-tag prefix.
 
     Returns:
         An ``InputValidationError`` naming each column (tags first, in tag order, then
@@ -1208,7 +1214,7 @@ def schema_hash_rejected_columns_error(
         key=lambda item: (0, tags.index(item[0])) if item[0] in tags else (1, 0),
     )
     lines = [
-        f"  - {_column_role(name, tag_columns, data_tags, system_tag_columns)} column "
+        f"  - {_column_role(name, tag_columns, data_tags)} column "
         f"{name!r} has type {arrow_type}"
         for name, arrow_type in ordered
     ]
@@ -1245,6 +1251,7 @@ def require_names_not_system(names: Collection[str]) -> None:
 
     reserved_prefixes = {
         constants.SYSTEM_TAG_PREFIX: "system tags",
+        "_tag::": "system tags",
         constants.SOURCE_PREFIX: "source info",
         constants.INPUT_SOURCE_PREFIX: "input source info",
     }

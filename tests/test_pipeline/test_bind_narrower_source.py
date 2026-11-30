@@ -1041,7 +1041,7 @@ def _stream_with_system_tags(columns: dict[str, pa.Array[Any]]) -> ArrowTableStr
             ]
         ),
     )
-    return ArrowTableStream(table, tag_columns=["id"])
+    return ArrowTableStream._from_derived_table(table, tag_columns=["id"])
 
 
 SOURCE_ID = "_tag_source_id::abc"

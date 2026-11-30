@@ -350,8 +350,8 @@ def test_a_tagless_stream_with_system_tags_keeps_its_canonical_identity_order() 
     """
     from orcapod.core.streams import ArrowTableStream
 
-    table = pa.table({"record_id": ["b", "c", "a"], "x": [1, 2, 3]})
-    stream = ArrowTableStream(table, tag_columns=[], system_tag_columns=["record_id"])
+    table = pa.table({"_tag_record_id": ["b", "c", "a"], "x": [1, 2, 3]})
+    stream = ArrowTableStream._from_derived_table(table, tag_columns=[])
     ordered = stream.as_table(columns={"system_tags": True, "sort_by_tags": True})
     shown = next(c for c in ordered.column_names if c.endswith("record_id"))
     assert ordered.column(shown).to_pylist() == ["a", "b", "c"]
