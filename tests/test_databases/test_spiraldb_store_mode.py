@@ -1389,7 +1389,9 @@ def test_the_table_schema_keeps_field_and_schema_metadata_across_a_flush() -> No
     db = ConnectorArrowDatabase(store())
     data = rows(["r0"])
     field = data.schema.field("a.b").with_metadata({b"unit": b"m"})
-    data = data.set_column(data.schema.get_field_index("a.b"), field, data["a.b"])
+    data = data.set_column(
+        data.schema.get_field_index("a.b"), field, data["a.b"]
+    ).replace_schema_metadata({b"source": b"test", b"opaque": b"\xff"})
     _add(db, data)
     queued = db.get_table_schema(RESULT)
     db.flush()
@@ -1398,6 +1400,9 @@ def test_the_table_schema_keeps_field_and_schema_metadata_across_a_flush() -> No
         assert stored is not None and queued is not None
         assert stored.equals(queued, check_metadata=True)
         assert stored.field("a.b").metadata == {b"unit": b"m"}
+        assert stored.metadata == {b"source": b"test", b"opaque": b"\xff"}
+        rows_read = reader.get_all_records(RESULT)
+        assert rows_read is not None and rows_read.schema.metadata == stored.metadata
 
 
 @pytest.mark.usefixtures("root", "_cleared")
@@ -1526,21 +1531,21 @@ def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
 
 
 @pytest.mark.usefixtures("root")
-def test_one_operation_opens_the_name_once_and_a_flush_reads_no_checked_keys(
+def test_one_operation_opens_the_name_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round 2, P2: an add opens the table's name once and reads its keys once; the
-    flush that follows opens it once and reads no keys the add already found absent.
-    A skipping add checks nothing, so its flush reads the keys."""
+    flush that follows opens it once and reads the keys again (another writer may
+    have stored one since: an append would replace its row)."""
     db = ConnectorArrowDatabase(store())
     _add(db, rows(["r0", "r1"]), flush=True)
     counts = _counted(monkeypatch)
     _add(db, rows(["r2", "r3"], offset=2))
     assert counts == {"opens": 1, "key_reads": 1}
     db.flush()
-    assert counts == {"opens": 2, "key_reads": 1}
+    assert counts == {"opens": 2, "key_reads": 2}
     _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
-    assert counts == {"opens": 3, "key_reads": 2}
+    assert counts == {"opens": 3, "key_reads": 3}
     got = _get(db)
     assert got is not None
     assert sorted(_record_ids(got)) == [
@@ -1558,7 +1563,8 @@ def test_ids_checked_by_two_handles_are_written_once(
 ) -> None:
     """Round 2, P2: two databases on one connector both find an id absent; the first
     flush writes it, and the second reads the keys again and keeps the first row,
-    never replacing it (a write drops what it wrote from the ids found absent)."""
+    never replacing it (the handle reused within an operation is never an earlier
+    operation's)."""
     connector = store()
     first, second = ConnectorArrowDatabase(connector), ConnectorArrowDatabase(connector)
     _add(first, rows(["r0"]), flush=True)
@@ -1575,7 +1581,7 @@ def test_ids_checked_by_two_handles_are_written_once(
 
 
 @pytest.mark.usefixtures("root")
-def test_a_failed_append_forgets_the_ids_found_absent(
+def test_a_retry_after_a_failed_append_reads_the_keys_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round 2, P2: after an append that stored its rows and then raised, a retry on

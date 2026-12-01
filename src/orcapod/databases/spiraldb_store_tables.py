@@ -182,11 +182,6 @@ class StoreTables:
         # name opened once and its handle reused. Empty outside an operation.
         # Kept per thread: an operation is one thread's call.
         self._now: threading.local = threading.local()
-        # Ids ``existing_record_ids`` found absent from a table holding rows, by table
-        # id: a write of them reads no keys again (``write``). Every write to a table
-        # through this store goes through ``_append``, which drops what it wrote, and
-        # drops the table's entry when it fails (the service may hold the rows).
-        self._absent_by_id: dict[str, set[bytes]] = {}
 
     key_column: str = codec.KEY_COLUMN
     """The key column of every store table."""
@@ -584,10 +579,7 @@ class StoreTables:
         if opened is None:
             return set()
         with self._about(table_name):
-            held = self._held_ids(opened.table, ids)
-        absent = self._absent_by_id.setdefault(opened.found.table_id, set())
-        absent.update(set(ids) - held)
-        return held
+            return self._held_ids(opened.table, ids)
 
     def _held_ids(self, table: _KeyedTable, ids: Collection[bytes]) -> set[bytes]:
         """The ids among ``ids`` a snapshot holds (``existing_record_ids``).
@@ -746,13 +738,10 @@ class StoreTables:
                     f"the rows are not of the table's schema ({difference}): "
                     + "schema evolution is not supported"
                 )
-            # Only ids not already found absent are read again: one writer at a time
-            # (until the lease, ITL-1452, makes it the only possibility), and every
-            # write of this store to the table drops the ids it wrote (``_append``).
-            unchecked = set(_ids(records)) - self._absent_by_id.get(
-                found.table_id, set()
-            )
-            held = self._held_ids(opened.table, unchecked) if unchecked else set()
+            # The keys are read again at every write, also for ids the add found
+            # absent: until the one-writer lease (ITL-1452), another writer may have
+            # stored one since, and an append would replace its row.
+            held = self._held_ids(opened.table, _ids(records))
             encoded = _encoded(_without_ids(records, held))
             if encoded.num_rows == 0:
                 return  # a write of no rows is never sent
@@ -816,15 +805,10 @@ class StoreTables:
             with self._service_call("write a store table"):
                 _ = table.append(encoded)
         except BaseException:
-            # The service may hold the rows, some, or none: judged again next call,
-            # and its keys read again.
+            # The service may hold the rows, some, or none: judged again next call.
             _ = self._found_by_id.pop(found.table_id, None)
-            _ = self._absent_by_id.pop(found.table_id, None)
             raise
         self._found_by_id[found.table_id] = found
-        absent = self._absent_by_id.get(found.table_id)
-        if absent:
-            absent.difference_update(_ids(encoded))
 
 
 def _require_key(

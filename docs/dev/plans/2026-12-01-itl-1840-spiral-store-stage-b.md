@@ -69,14 +69,11 @@ plain `SpiralDBConnector` included, the code paths are `main`'s.
   ranges and nothing here ran against a live SpiralDB: binary key literals, correctness
   (every stored id found, under the service's own order) and the work on the service are
   to be validated live before it replaces the key-column read.
-- Ids `existing_record_ids` found absent are remembered by table id, and a flush reads
-  again only the keys of ids not found absent (review round 2): a strict add followed by
-  its flush reads the keys once. Every write through the store drops the ids it wrote,
-  and a failed append forgets the table's ids (the service may hold the rows), so a write
-  by this process is always seen. A write by another writer between the add and the
-  flush is not: one writer at a time is already the rule, and the lease of stage C
-  (ITL-1452) makes it the only possibility. A skipping add checks no ids, so its flush
-  reads the keys.
+- A flush reads the keys again, also for ids its add found absent (review round 2
+  considered skipping it): until the one-writer lease (stage C, ITL-1452), another writer,
+  in this process or another, may store one of those ids between the add and the flush,
+  and an append would then replace its row. Once the lease makes this writer the only
+  one, the flush can rely on the add's check (ITL-1841).
 - A flush never overwrites a stored row. A SpiralDB append replaces a row of the same key,
   so the store writes only the keys the table does not hold (the same key-column read): a
   key another writer stored after this one's add keeps its first commit, as with every
@@ -128,7 +125,7 @@ plain `SpiralDBConnector` included, the code paths are `main`'s.
 The one-writer lease (ITL-1452), the public switch-on with save and load, the live run,
 and fewer service calls per run (keyed reads, one existence answer per run).
 
-Known limit (stage E, ITL-1841): each strict existence check, and each flush of ids not
-checked, reads the table's whole key column, so its cost grows with the table's history;
+Known limit (stage E, ITL-1841): each strict existence check, and each flush, reads the
+table's whole key column, so its cost grows with the table's history;
 successive batches into a growing table cost quadratically many keys in all. Reads of
 stored rows read the whole table the same way.
