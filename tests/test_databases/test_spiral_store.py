@@ -53,6 +53,14 @@ duration: Any = pa.duration
 
 
 def ids(n: int) -> Any:
+    """Return ``n`` distinct record ids, ``r0000`` onward, as a key column.
+
+    Args:
+        n: The number of ids.
+
+    Returns:
+        A ``large_binary`` array.
+    """
     return pa.array([f"r{i:04d}".encode() for i in range(n)], pa.large_binary())
 
 
@@ -273,6 +281,15 @@ def _assert_physical(schema: pa.Schema) -> None:
 
 
 def refused(rows: pa.Table, *words: str) -> store.UnstorableInSpiralError:
+    """Check that ``encode_rows`` refuses ``rows`` with a message holding every word.
+
+    Args:
+        rows: The rows to encode.
+        *words: Fragments the message must hold, each of them.
+
+    Returns:
+        The error, for assertions on what it says (``error.path``).
+    """
     with pytest.raises(store.UnstorableInSpiralError) as info:
         _ = store.encode_rows(rows)
     for word in words:
@@ -517,6 +534,12 @@ def test_every_row_of_the_type_matrix_is_kept_or_refused(
 
 
 def scalar_cases() -> list[tuple[str, pa.DataType, list[Any]]]:
+    """Return one case per scalar Arrow type: its label, the type and three values.
+
+    Returns:
+        ``(label, type, values)`` tuples, the values at the type's edges where it has
+        them.
+    """
     D = decimal.Decimal
     return [
         ("int8", pa.int8(), [-128, 127, 0]),
@@ -1484,6 +1507,15 @@ def test_chunks_of_an_earlier_longer_manifest_are_not_read() -> None:
 
 
 def _header_changed(entries_: dict[str, bytes], **changes: Any) -> dict[str, bytes]:
+    """Return manifest entries whose header has ``changes`` applied, chunks unchanged.
+
+    Args:
+        entries_: A manifest's metadata entries.
+        **changes: Header fields to set.
+
+    Returns:
+        The entries with the header rewritten.
+    """
     header = {**json.loads(entries_[store.MANIFEST_KEY]), **changes}
     return {**entries_, store.MANIFEST_KEY: json.dumps(header).encode()}
 
@@ -1669,3 +1701,62 @@ def test_the_manifest_is_cut_every_8000_bytes(target: int) -> None:
     for broken in (missing, modified):
         with pytest.raises(store.ManifestError):
             _ = store.read_manifest(broken, PATH)
+
+
+# ------------------------------------- CodeRabbit review of PR 691 (216f1982d)
+
+
+def _decimal128(coefficients: list[int], precision: int) -> Any:
+    """A ``decimal128(precision, 2)`` array holding ``coefficients`` as they are, beyond
+    the precision too, as rows read back from a table could hold them."""
+    data = b"".join(c.to_bytes(16, "little", signed=True) for c in coefficients)
+    from_buffers: Any = pa.Array.from_buffers  # the stubs take no missing validity
+    return from_buffers(
+        pa.decimal128(precision, 2), len(coefficients), [None, pa.py_buffer(data)]
+    )
+
+
+@pytest.mark.parametrize(
+    ("logical", "precision"), [(pa.decimal32(9, 2), 9), (pa.decimal64(18, 2), 18)]
+)
+@pytest.mark.parametrize("over", [0, 3, 12])
+def test_a_stored_decimal_over_its_precision_is_refused(
+    logical: Any, precision: int, over: int
+) -> None:
+    """Thread on spiral_store.py:789: a stored coefficient with more digits than the
+    logical decimal's precision is a ``StoredRowsError`` naming the column, never a raw
+    Arrow error, and never a wrapped value (pyarrow's narrowing cast lets 10**12 into a
+    decimal32 as -7273799.68)."""
+    D = decimal.Decimal
+    table = keyed({"d": pa.array([D("1.25"), D("-3.50")], logical)})
+    good = _stored(table)
+    assert_same(decode(good, table.schema), large_table(table))
+    wide = 10 ** (precision + over)
+    rows = good.set_column(
+        good.column_names.index("d"), "d", _decimal128([125, wide], precision)
+    )
+    with pytest.raises(store.StoredRowsError, match="'d'"):
+        _ = decode(rows, table.schema)
+
+
+def test_a_small_list_over_its_offset_range_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Thread on spiral_store.py:748: a decoded large list of maps rebuilt as a small
+    list whose items do not fit 32-bit offsets is a ``StoredRowsError``, never wrapped
+    offsets. Reaching it for real takes more than 2**31 map items in one chunk (some
+    16 GB), so the large list's offsets are made to say so."""
+    entry = pa.map_(pa.large_string(), pa.int8())
+    given: Any = pa.array([[[("a", 1)]]], pa.large_list(entry))
+    target = pa.list_(pa.map_(pa.string(), pa.int8()))
+    real = store._offsets  # pyright: ignore[reportPrivateUsage]
+
+    def offsets(array: Any) -> Any:
+        if pa.types.is_large_list(array.type):
+            return np.array([0, 2**31], np.int64)
+        return real(array)
+
+    assert store._retyped(given, target).to_pylist() == given.to_pylist()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(store, "_offsets", offsets)
+    with pytest.raises(store.StoredRowsError, match="2147483648 items"):
+        _ = store._retyped(given, target)  # pyright: ignore[reportPrivateUsage]

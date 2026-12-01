@@ -744,7 +744,12 @@ def _retyped(array: Any, target: Any) -> Any:
     if t.is_fixed_size_list(target):
         return _fixed_size_list(array, items, target)
     if t.is_list(target):
-        small_offsets = pa.array(_offsets(array).astype(np.int32), pa.int32())
+        offsets = _offsets(array)
+        if offsets[-1] > np.iinfo(np.int32).max:
+            raise StoredRowsError(
+                f"{offsets[-1]} items in one chunk, more than a {target} can index"
+            )
+        small_offsets = pa.array(offsets.astype(np.int32), pa.int32())
         return pa.ListArray.from_arrays(small_offsets, items, type=target, mask=mask)
     return _large_list(array, items, target)
 
@@ -786,7 +791,13 @@ def _decode(array: Any, field: pa.Field[Any], physical: pa.Field[Any]) -> Any:
         if t.is_time(logical):
             restored = restored.view(logical)  # the same integers
         elif restored.type != logical:
-            restored = restored.cast(logical)  # a decimal32 or decimal64
+            # A decimal32 or decimal64. A coefficient over the precision is refused
+            # before the cast: pyarrow's narrowing cast lets some through, wrapped.
+            try:
+                restored.validate(full=True)
+                restored = restored.cast(logical)
+            except pa.ArrowInvalid as exc:
+                raise StoredRowsError(f"not a {logical} value: {exc}") from exc
     if not field.nullable and restored.null_count:
         raise StoredRowsError("a null in a non-nullable field")
     return restored
@@ -935,6 +946,12 @@ def read_manifest_bytes(recorded: bytes, record_path: tuple[str, ...]) -> StoreM
         raise ManifestError("the record path is not a list of strings")
     if not isinstance(kind, str):
         raise ManifestError("the kind is not text")
+    try:
+        _require_utf8(
+            kind
+        )  # what a writer refuses (``new_manifest``), a reader refuses
+    except UnstorableInSpiralError as exc:
+        raise ManifestError(f"the kind is not UTF-8 text: {exc}") from exc
     try:
         _ = require_store_path_domain(cast("list[str]", path))
     except ValueError as exc:
