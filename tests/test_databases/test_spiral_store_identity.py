@@ -11,8 +11,10 @@ import json
 import random
 import re
 
+import pyarrow as pa
 import pytest
 
+from orcapod.databases import spiral_store
 from orcapod.databases import spiral_store_identity as names
 from orcapod.databases import store_table_names
 
@@ -225,15 +227,15 @@ def test_a_recorded_path_that_writers_refuse_is_refused_on_read() -> None:
 
 
 def test_the_collision_message_keeps_components_apart() -> None:
-    # Review of PR 589, finding 4: ("a/b", ...) and ("a", "b", ...) must read differently.
+    # Review of PR 589, finding 4: ("a b", ...) and ("a", "b", ...) must read differently.
     """The collision message shows component lists, so different paths read differently."""
     found = names.read_store_table_metadata(
-        names.store_table_metadata(("a/b", "rdb_v1"), "std:v1:default")
+        names.store_table_metadata(("a b", "rdb_v1"), "std:v1:default")
     )
     assert found is not None
     with pytest.raises(names.SpiralStoreTableCollisionError) as raised:
         names.require_store_table_path(found, ("a", "b", "rdb_v1"))
-    assert "['a/b', 'rdb_v1']" in str(raised.value)
+    assert "['a b', 'rdb_v1']" in str(raised.value)
     assert "['a', 'b', 'rdb_v1']" in str(raised.value)
 
 
@@ -279,3 +281,79 @@ def test_the_collision_error_names_the_table_its_caller_gives() -> None:
     placed = names.SpiralStoreTableCollisionError("x", table="p/d/o1_t")
     assert str(placed) == "table p/d/o1_t: not this store's table: x"
     assert (placed.reason, placed.table) == ("x", "p/d/o1_t")
+
+
+# ------------------------------- independent review of PR 691 (10ac3d07d), round 1
+
+_OUTSIDE = [
+    (),
+    ("",),
+    ("base", "", "rdb_v1"),
+    ("base/part", "rdb_v1"),
+    ("base", "a\0b", "rdb_v1"),
+    ("\udc00", "rdb_v1"),
+    ("base", 1, "rdb_v1"),
+]
+_INSIDE = [
+    ("rdb_v1",),
+    ("base", "part", "rdb_v1"),
+    ("run", " ", "é", '"', "\u2028", "a.b:c", "pdb_v2"),
+]
+
+
+def _schema() -> pa.Schema:
+    return pa.schema(
+        [
+            pa.field(spiral_store.KEY_COLUMN, pa.large_binary(), False),
+            pa.field("x", pa.int64()),
+        ]
+    )
+
+
+def _manifest_payload(path: object) -> bytes:
+    """A manifest payload recording ``path``, as a writer outside the domain would."""
+    body = json.loads(
+        spiral_store.manifest_bytes(
+            spiral_store.new_manifest(("ok", "rdb_v1"), "k", _schema())
+        )
+    )
+    body["record_path"] = path
+    return json.dumps(body).encode()
+
+
+@pytest.mark.parametrize("path", _OUTSIDE)
+def test_the_record_and_the_manifest_refuse_the_same_paths(
+    path: tuple[object, ...],
+) -> None:
+    """Finding 2: the identity record and the manifest refuse one path domain
+    (``store_table_names.require_store_path_domain``), on write and on read."""
+    with pytest.raises(ValueError, match="path"):
+        _ = store_table_names.require_store_path_domain(path)  # pyright: ignore[reportArgumentType]  # refused on purpose
+    with pytest.raises(ValueError, match="path"):
+        _ = names.store_table_metadata(path, "std:v1:default")  # pyright: ignore[reportArgumentType]  # refused on purpose
+    with pytest.raises(spiral_store.UnstorableInSpiralError):
+        _ = spiral_store.new_manifest(path, "k", _schema())  # pyright: ignore[reportArgumentType]  # refused on purpose
+    record = {
+        **names.store_table_metadata(RESULT, "std:v1:default"),
+        "orcapod.path": json.dumps(list(path)).encode(),
+        "orcapod.layout": (str(path[-1]) if path else "").encode("utf-8", "replace"),
+    }
+    with pytest.raises(names.SpiralStoreTableCollisionError):
+        _ = names.read_store_table_metadata(record)
+    with pytest.raises(spiral_store.ManifestError):
+        _ = spiral_store.read_manifest_bytes(_manifest_payload(list(path)), path)  # pyright: ignore[reportArgumentType]  # refused on purpose
+
+
+@pytest.mark.parametrize("path", _INSIDE)
+def test_the_record_and_the_manifest_accept_the_same_paths(
+    path: tuple[str, ...],
+) -> None:
+    """Finding 2: a path inside the domain is written and read back by both."""
+    assert store_table_names.require_store_path_domain(path) == path
+    found = names.read_store_table_metadata(
+        names.store_table_metadata(path, "std:v1:default")
+    )
+    assert found is not None and found.path == path
+    manifest = spiral_store.new_manifest(path, "k", _schema())
+    entries = spiral_store.manifest_entries(manifest)
+    assert spiral_store.read_manifest(entries, path) == manifest

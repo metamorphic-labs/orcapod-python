@@ -25,6 +25,7 @@ from typing import cast
 
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
+    require_store_path_domain,
     store_table_name,
     store_table_path_json,
     table_name_hint,
@@ -132,10 +133,12 @@ def store_table_metadata(
         data_context_key: The data context of the writer creating the table.
 
     Raises:
-        ValueError: If the path cannot be named, the data context key is empty, or an
-            entry is over SpiralDB's entry limit (``MAX_METADATA_ENTRY_BYTES``).
+        ValueError: If the path is outside the store path domain
+            (``store_table_names.require_store_path_domain``), the data context key is
+            empty, or an entry is over SpiralDB's entry limit
+            (``MAX_METADATA_ENTRY_BYTES``).
     """
-    path_json = store_table_path_json(path)
+    path_json = store_table_path_json(require_store_path_domain(path))
     if not data_context_key:
         raise ValueError("a store table records the data context that created it")
     record = {
@@ -192,7 +195,8 @@ def read_store_table_metadata(metadata: Mapping[str, bytes]) -> StoreTableRecord
         )
     components = tuple(cast("list[str]", items))
     try:
-        _ = store_table_path_json(components)  # what a writer refuses, a reader refuses
+        # What a writer refuses, a reader refuses.
+        _ = require_store_path_domain(components)
     except ValueError as exc:
         raise SpiralStoreTableCollisionError(
             f"its path cannot be named: {exc}"

@@ -19,10 +19,15 @@ and what to do with draft tables is decided then. No golden value pins any of it
 
 ## 1. spiral-sdk 0.16.78
 
-Table metadata (`KeyedTable.get_metadata` / `set_metadata`) exists from 0.16.78. Compared
-with `main`'s 0.16.74, the Python layer of 0.16.78 changes only those two methods (and the
-generated service schemas); the snapshot pinning (`keyed_table_by_id(..., asof=)`),
-projection (`scan(columns=)`) and key ranges `main` uses are untouched there.
+Table metadata arrives in two steps: `KeyedTable.get_metadata` first appears in 0.16.76,
+and `set_metadata` in 0.16.77 (neither is in 0.16.74 or 0.16.75). The Python files of
+0.16.77 and 0.16.78 are identical; only their native libraries differ. 0.16.78 is kept
+because it is the release the table metadata, the type rules and the entry limits were
+measured with (live, 2026-11-26), and it is the last release before the keyed-table
+deprecation of 0.16.79. Compared with `main`'s 0.16.74, the Python layer of 0.16.78 changes
+only those two methods (and the generated service schemas); the snapshot pinning
+(`keyed_table_by_id(..., asof=)`), projection (`scan(columns=)`) and key ranges `main` uses
+are untouched there.
 
 0.16.79 (2026-11-27) is newer but not chosen: it marks keyed tables deprecated, and
 `Client.keyed_table`, `keyed_table_by_id` and `Project.create_keyed_table` each issue a
