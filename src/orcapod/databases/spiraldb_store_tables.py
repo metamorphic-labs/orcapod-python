@@ -39,6 +39,7 @@ import pyarrow.compute as pc
 import orcapod.databases.spiral_store as codec
 import orcapod.databases.spiral_store_identity as identity
 from orcapod.databases.spiral_store_identity import SpiralStoreTableCollisionError
+from orcapod.databases.store_table_names import require_store_path_domain
 from orcapod.errors import InputValidationError
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.system_constants import constants
@@ -189,10 +190,13 @@ class StoreTables:
         """Return the table name of a full record path, and remember the path.
 
         Raises:
-            ValueError: If the path cannot be named.
+            ValueError: If the path is outside the store path domain
+                (``store_table_names.require_store_path_domain``), which the table's
+                identity record and manifest apply too.
         """
-        name = identity.spiral_store_table_name(path)
-        self._paths[name] = tuple(path)
+        components = require_store_path_domain(path)
+        name = identity.spiral_store_table_name(components)
+        self._paths[name] = components
         return name
 
     def _path_of(self, table_name: str) -> tuple[str, ...]:

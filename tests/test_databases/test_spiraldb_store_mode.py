@@ -1054,3 +1054,32 @@ def test_a_new_input_adds_rows_to_every_table_and_keeps_the_others() -> None:
         for row in earlier.to_pylist():
             assert kept[row["__rid"]] == row, path
         assert now.num_rows > earlier.num_rows, path
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(
+    "component",
+    ["", "a/b", "a\0b", "\ud800"],
+    ids=["empty", "slash", "nul", "not utf-8"],
+)
+@pytest.mark.parametrize("where", ["record path", "base path"])
+def test_a_path_outside_the_store_path_domain_is_refused_before_anything(
+    component: str, where: str
+) -> None:
+    """The store applies the one path domain its identity record and manifest apply
+    (``require_store_path_domain``), in the record path and in the base path alike."""
+    db = ConnectorArrowDatabase(store())
+    with pytest.raises(ValueError, match="component"):
+        if where == "record path":
+            db.add_records(
+                ("ok", component, "rdb_v1"),
+                rows(["r0"]),
+                record_id_column="__record_id",
+            )
+        else:
+            db.at("base", component).add_records(
+                RESULT, rows(["r0"]), record_id_column="__record_id"
+            )
+    db.flush()
+    assert _tables() == []
+    assert db.list_table_paths() == []

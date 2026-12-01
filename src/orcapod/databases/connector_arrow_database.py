@@ -46,6 +46,7 @@ from orcapod.databases.spiraldb_connector import SpiralDBConnector
 from orcapod.databases.spiraldb_store_tables import StoreTables
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
+    require_store_path_domain,
     store_table_name,
     store_table_path_json,
     table_name_hint,
@@ -316,7 +317,9 @@ class ConnectorArrowDatabase:
         full_path = self._plain_path(self._path_prefix + record_path)
         if self._sql_store is None:
             if self._spiral_connector is not None:
-                self._validate_path_components(full_path)
+                # The one path domain of a SpiralDB store (its identity record and
+                # manifest apply it too).
+                _ = require_store_path_domain(full_path)
             return "/".join(full_path)
         self._validate_path_components(full_path)
         return f"{self._sql_store.get_current_store_schema()}\0{'/'.join(full_path)}"

@@ -1,0 +1,92 @@
+# ITL-1840: SpiralDB store, stage B (store mode under ConnectorArrowDatabase)
+
+Stage B of using SpiralDB as a job's pipeline and result database (ITL-1446), on top of
+stage A (ITL-1837: the spiral-sdk pin, the identity record, the codec). It carries PR 595's
+store mode (ITL-1498) onto current `main`. PR 595 is not merged: its refactor of the
+connector protocol (`table_name`, `has_table`, `table_paths`, `validate_records(table_name=)`)
+collides with `main`'s SQL store catalog (`_sql_store.py`, ITL-1552) and is not carried.
+Its `spiraldb_store_tables.py` and its tests are.
+
+Nothing is public. The store mode is a private constructor argument,
+`SpiralDBConnector(project, dataset, _store=True)`, read and written only through
+`ConnectorArrowDatabase`. A plain `SpiralDBConnector` behaves as on `main`: it reads and
+refuses every write (`SpiralDBWriteNotSupportedError`).
+
+## Structure
+
+- `databases/spiraldb_store_tables.py` (`StoreTables`): the tables of one dataset in store
+  mode. Names come from the full path (`spiral_store_identity.spiral_store_table_name`, after
+  `store_table_names.require_store_path_domain`, the one path domain the identity record and
+  the manifest apply). Each table's metadata holds its identity record and manifest, written
+  in one upsert before its first rows. Rows go through the codec (`spiral_store`).
+- `SpiralDBConnector` builds a `StoreTables` when `_store=True`, hands it out through the
+  private `_store_tables()`, and in store mode refuses raw access (`lookup_table`,
+  `iter_batches`, `get_table_names` and every read built on them) with a `ValueError`. Its
+  protocol write methods still raise `SpiralDBWriteNotSupportedError`. `to_config` refuses
+  a store-mode connector, so a job on one is not saved. `close` releases the store's tables.
+- `ConnectorArrowDatabase` gets an internal store branch beside `_sql_store`: naming,
+  finding, reading, the stored-id check, listing, column info, the stored schema, the
+  storable-column check, validation and the write go to `StoreTables` when the connector
+  is a store-mode `SpiralDBConnector`. `DBConnectorProtocol` is unchanged.
+
+The branch is taken only for a store-mode connector. For every other connector, the
+plain `SpiralDBConnector` included, the code paths are `main`'s.
+
+## Rules carried over
+
+- A table under the computed name that is not this path's store table is refused
+  (`SpiralStoreTableCollisionError`): another path or format in its record, a key other
+  than `__record_id` binary, or rows without a manifest. A table with no rows is new to any
+  first writer (a creation that stopped before its first rows).
+- A first write re-reads the table just before recording it and never records over what
+  that read shows: an equivalent manifest (compared by name and decoded, never by bytes or
+  order) is appended beside; anything else is refused. Without a compare-and-set and a lease
+  (ITL-1452) two writers can still race in between.
+- Rows hold one `__data_context`, a key this Orcapod resolves, and the one the table records.
+  Checked when rows are added (before they are buffered) and again at flush (the table may
+  have been made since).
+- A logical type given in storage form is made live before it is compared and buffered
+  (store mode only), so one column has one form in the manifest.
+- Listing (`list_table_paths`, hence the stale-layout check of ITL-954): one listing of the
+  dataset narrowed by the name prefix, then each candidate's recorded path, cached by table
+  id; a listed table whose record is of a path with another name is refused.
+
+## The write rules of ITL-1386
+
+- A stored or pending id raises unless `skip_duplicates`, as for every connector
+  (`ConnectorArrowDatabase.add_records`).
+- `existing_record_ids` is answered by key: one scan of the key column, filtered by SpiralDB
+  to the range from the smallest to the largest id asked, intersected here. No other column
+  is read.
+- A flush never overwrites a stored row. A SpiralDB append replaces a row of the same key,
+  so the store writes only the keys the table does not hold (the same key-range read): a
+  key another writer stored after this one's add keeps its first commit, as with every
+  other connector.
+- Storage metadata must match on append: the stored schema (the manifest's, logical types
+  live) is held as for any connector that keeps field metadata (`_refuse_changed_columns`),
+  and the store compares the rows with the manifest again when it writes.
+
+## Open question
+
+The key-range read assumes SpiralDB orders a binary key column by its bytes, as the fake
+does. The service's equality on binary literals is measured; its order on them is not.
+A live check needs throwaway tables, and how to drop them is a pending developer decision.
+Until it is measured, a wrong order would let a stored key go unseen: the add check would
+miss a duplicate, and a flush could overwrite that row.
+
+## Tests
+
+`tests/test_databases/test_spiraldb_store_mode.py`, on the fake only:
+
+- each table kind (`pdb_v2`, `rdb_v1`, `odb_v3`, `sdb_v2`, `tdb_v2`) written by a job (a
+  function node, a logged operator node, a sink) and a `CachedSource`, listed and read back
+  by a fresh connector, and a second run that calls and delivers nothing; sync and async;
+- a new input adds rows to every table and leaves the stored rows unchanged;
+- the ITL-1386 rules, the key-range read (several ids, in both orders), refusals of
+  foreign tables, the data-context checks, the path domain, listing, concurrent first
+  writers, and that a plain connector still writes nothing.
+
+## What is left (later stages of ITL-1446)
+
+The one-writer lease (ITL-1452), the public switch-on with save and load, the live run,
+and fewer service calls per run (keyed reads, one existence answer per run).
