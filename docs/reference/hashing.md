@@ -21,7 +21,7 @@ appended, because it is a variant of the same system tag mechanism.)
 | 2 | `pipeline_hash()` | `SemanticAwarePythonHasher` → JSON + SHA-256 | `ContentHash` | Unique per pipeline topology + schema; data-exclusive |
 | 3 | Schema hash (system tag column naming) | `SemanticAwarePythonHasher.hash_object((hash_schema(tag), hash_schema(data))).to_hex()` over the Arrow schemas | Full hex digest (`str`) | Unique per Arrow `(tag, data)` schema pair; embedded in system tag column names |
 | 4 | Default `source_id` of an in-memory source | `"<kind part>:" + StarfixArrowHasher.hash_table(table).to_string()` | `str`, `<kind>_v<N>:<algorithm label>:<hex>` | Unique per kind, implementation version and raw table content; the hash is the source's name when none is given |
-| 5 | Per-row `record_id` (system tag value) | the row identifier itself: `row_<n>`, or the canonical JSON of the key columns (`key_row_identifier`) | `str` (`large_string`) | Names the row within its source; stable as long as its position or its key is |
+| 5 | Per-row `record_id` (system tag value) | `stream_builder.row_identifiers` writes `row_<n>` or the canonical JSON of the key columns | `str` (`large_string`) | Names the row within its source; stable as long as its position or its key is |
 | 6 | Join system tag suffix | `stream.pipeline_hash().to_hex()` + `:{idx}` appended to column name | Column name suffix | Unique per `(input topology, canonical join position)`; encodes full join lineage in column name |
 | 6b | Aggregating operator system tag fold | SHA-256 of the canonical JSON list of member values, after the operation's label, for both system tags | `"<fold label>:<hex>"` `str`, plus a column name suffix | Deterministic per ordered member set; keeps system tags scalar through a many-to-one reduction |
 | 7 | Entry id (`row_ids.entry_id`) | `StarfixArrowHasher.hash_table(tags + system_tags + INPUT_DATA_HASH_COL)` | `ContentHash`; stored as `bytes` (`b"method:digest"`) | Unique per `(tag lineage, input_data content)`: an entry of the pipeline table |
@@ -1211,10 +1211,15 @@ topology suffix, encoding the full join lineage into each column name.
 | Field | Value |
 |---|---|
 | **Inputs** | The row's position, or the values of the key columns (`record_id_columns`, or a database table's primary key) |
-| **Algorithm** | `row_<n>`, or the canonical JSON object of the key columns in key order with no spaces (`stream_builder.key_row_identifier`) |
+| **Algorithm** | `row_<n>`, or the canonical JSON object of the key columns in key order with no spaces |
 | **Output format** | `str`, stored in a `large_string` Arrow column; the column keeps that type through tags, operators and stored tables. Not a hash; it holds no source id |
 | **Uniqueness guarantee** | Unique within the source: a key repeated in two rows, and a null key value, are refused when the source is built |
 | **Known exclusions** | A positional identifier changes when rows are inserted before the row or reordered; a key-based one follows the row |
+
+Only `stream_builder` builds these row identifiers. `key_row_identifier` defines the
+canonical key text row by row. `row_identifiers` writes the same text for whole columns, and
+a property test in CI checks that the two agree byte for byte over generated keys. Never
+format a record id by hand.
 
 The record id names the row, and the source-info token names the row and its column. A key
 value may contain `::`, so the record id may too; a source id and a column name cannot, so the

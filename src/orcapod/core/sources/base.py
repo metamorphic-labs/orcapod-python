@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from orcapod import contexts
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.protocols.core_protocols import SourceProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
 
@@ -400,6 +401,11 @@ class RootSource(StreamBase):
         its kind can be limited (``SpiralDBTableSource(limit=...)``)."""
         return None
 
+    PROJECTS_COLUMNS: ClassVar[bool] = False
+    """Whether ``projected_table`` can read fewer columns (ITL-1798). A job asks a
+    source node's source for a narrower read only when its class says so, so a
+    source that cannot changes nothing in how a job runs."""
+
     def projected_table(
         self,
         data_columns: Collection[str],
@@ -420,6 +426,38 @@ class RootSource(StreamBase):
         Returns:
             ``None``: the source is read whole. ``SpiralDBTableSource`` scans fewer
             columns.
+        """
+        return None
+
+    def projected_batch_streams(
+        self, data_columns: Collection[str]
+    ) -> "Iterator[StreamProtocol] | None":
+        """This source's rows in batches, read with only ``data_columns``, or ``None``.
+
+        A kind that can scan fewer columns hands on, as its ``async_iter_data`` reads
+        them, streams of the rows it gives without the data columns not in
+        ``data_columns`` (and their source-info columns). A job's async route sends a
+        source node's rows from them (ITL-1798), one batch held at a time, as it
+        sends a whole read's.
+
+        Returns:
+            ``None``: this kind reads every column. ``SpiralDBTableSource`` returns its
+            batches.
+        """
+        return None
+
+    def pinned_snapshot(self) -> "SourceProtocol | None":
+        """A source that reads this source's current version, or ``None``.
+
+        A kind whose reads scan a pinned version returns a copy that keeps reading
+        that version after a check pins a newer one on this source. A job projects a
+        source node's read (ITL-1798) only over such a snapshot, so a run's output
+        always reads the version the run used, as a whole read held when produced
+        does.
+
+        Returns:
+            ``None``: this kind keeps no version. ``SpiralDBTableSource`` returns a
+            copy at its pinned version.
         """
         return None
 

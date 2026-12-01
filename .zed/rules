@@ -659,9 +659,12 @@ algorithm produced it.**
   alike).
 - Record ids (developer, November 16, 2026, ITL-1154): the record-id system tag holds the row
   identifier itself, as text (`large_string`): `row_<n>`, or the canonical JSON of the key
-  columns in key order (`{"unit":"u1","time":1700000000}`, built only by
-  `stream_builder.key_row_identifier`). It is not a hash, holds no source id and carries no
-  label; never build it with `uuid5`. A source-info token is `<source id>::<record id>::<column>`.
+  columns in key order (`{"unit":"u1","time":1700000000}`). Build these identifiers only in
+  `stream_builder`. `key_row_identifier` defines the canonical key text row by row.
+  `row_identifiers` writes the same text for whole columns, and a property test in CI checks
+  that the two agree byte for byte over generated keys. Never format a record id by hand
+  or build it with `uuid5`. It is not a hash, holds no source id and carries no label.
+  A source-info token is `<source id>::<record id>::<column>`.
 - A hash stored as a value in its own column or field carries its label: `to_string()` as
   text, `to_prefixed_digest()` in a binary column.
 - A random identifier (`uuid7`, `uuid4`) is not a hash and carries no label.

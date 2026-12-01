@@ -9,7 +9,10 @@ from orcapod.channels import ReadableChannel, WritableChannel
 from orcapod.core.data_tags import stream_data_tags, warn_materialized
 from orcapod.core.operators.base import UnaryOperator
 from orcapod.core.operators.meta_columns import WithoutMetaWriter
-from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+from orcapod.core.streams.arrow_table_stream import (
+    ArrowTableStream,
+    pending_whole_read,
+)
 from orcapod.errors import InputValidationError
 from orcapod.protocols.core_protocols import (
     DataProtocol,
@@ -43,13 +46,19 @@ def _input_table(
     """Return the input's table for a column selection that keeps ``kept_data``.
 
     A source that can scan fewer columns (``SourceProtocol.projected_table``)
-    reads only those the selection keeps (ITL-1776); any other input is read
-    whole. The selection keeps its own rule: it decides what to keep from the
-    whole input's keys and drops the removed columns that are present, so its
+    reads only those the selection keeps (ITL-1776), and so does a source node's
+    output in a job read with fewer columns, until its rows are read
+    (``pending_whole_read``, ITL-1798); any other input is read whole. The
+    selection keeps its own rule: it decides what to keep from the whole input's keys and drops the removed columns that are present, so its
     result, identity and route are those of the whole read (a narrowed input
     stream would instead meet the "nothing to drop" shortcut).
     """
-    if isinstance(stream, SourceProtocol):
+    whole_read = pending_whole_read(stream)
+    if whole_read is not None:
+        projected = whole_read.projected_table(kept_data, columns=columns)
+        if projected is not None:
+            return projected
+    elif isinstance(stream, SourceProtocol):
         projected = stream.projected_table(kept_data, columns=columns)
         if projected is not None:
             return projected

@@ -490,12 +490,17 @@ def test_two_async_job_readers_use_the_restricted_sources_endpoint(
         with job:
             SelectColumns(["subject", "x"])(restricted, label="left")
             SelectColumns(["k", "x"])(restricted, label="right")
-        start = len(fake_spiral_sdk.scan_log)
+        start = len(fake_spiral_sdk.scan_log) + len(fake_spiral_sdk.count_log)
         job.run(orchestrator=AsyncPipelineOrchestrator())
         assert job.nodes["left"].as_table()["x"].to_pylist() == [14]
         assert job.nodes["right"].as_table()["x"].to_pylist() == [14]
-        # The async job fans one scan out to both readers of this source.
-        assert len(fake_spiral_sdk.scan_log) - start == 1
+        # The async job fans one scan out to both readers of this source. Both read
+        # only selected columns, so it is a scan of some columns (ITL-1798), which
+        # the fake logs beside its counts.
+        scans = len(fake_spiral_sdk.scan_log) + len(fake_spiral_sdk.count_log)
+        assert scans - start == 1
+        assert fake_spiral_sdk.count_log[-1].columns is not None
+        assert "y" not in fake_spiral_sdk.count_log[-1].columns
 
 
 @pytest.mark.parametrize("orchestrator", [None, AsyncPipelineOrchestrator])
