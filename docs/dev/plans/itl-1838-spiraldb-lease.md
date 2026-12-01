@@ -27,10 +27,13 @@ basedpyright, then open a PR against main and address CodeRabbit findings.
 Use `spiraldb_lease.acquire(client, project_id, dataset, owner=...)` before
 issuing any store writes. Pass the returned lease to `check(client, lease)`
 before writes and to `release(client, lease)` after all writes have finished.
-Canonical numbered generation names are separate from record table names. The
-connector skips generations as it reads listing pages and reserves those names
-at direct lookup. The listing endpoint still returns generation entries in its
-pages, so the service listing cost grows with the number of acquisitions.
+Canonical numbered generation names are separate from record table names. If
+an older table occupies a generation name without the lease key, acquisition
+reports its table ID and leaves the table untouched. Listing and direct lookup
+use the key signature to hide lease tables and preserve those older tables.
+The listing endpoint still returns generations in its pages. The connector
+opens each numbered candidate to verify its key and drops confirmed leases
+from the page results.
 
 A refusal identifies the blocking table ID. To clear a stale lease, first stop
 the previous writer and ensure all outstanding writes have settled. Then call

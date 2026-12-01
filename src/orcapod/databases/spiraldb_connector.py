@@ -49,7 +49,10 @@ from orcapod.databases.spiraldb_schema_table import (
     describe_difference,
 )
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
-from orcapod.databases.store_table_names import is_spiral_lease_table_name
+from orcapod.databases.store_table_names import (
+    is_spiral_lease_table_name,
+    spiral_lease_key_column,
+)
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBWriteNotSupportedError,
@@ -458,11 +461,17 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
             f"{base}?{urllib.parse.urlencode(query)}", native.access_token()
         )
         # A page can be empty before the last one.
-        names.update(
-            (t["id"], t["table"])
-            for t in page["items"]
-            if t["dataset"] == dataset and not is_spiral_lease_table_name(t["table"])
-        )
+        entries = cast("list[dict[str, str]]", page["items"])
+        for entry in entries:
+            if entry["dataset"] != dataset:
+                continue
+            name = entry["table"]
+            table_id = entry["id"]
+            if is_spiral_lease_table_name(name):
+                keys: Sequence[str] = client.keyed_table_by_id(table_id).key_columns
+                if spiral_lease_key_column(keys) is not None:
+                    continue
+            names[table_id] = name
         following = page.get("nextPageToken")
         if following is None:
             return names
@@ -935,14 +944,12 @@ class SpiralDBConnector:
         return _service_call(f"{doing} {self._qualified(table_name)}", self._health)
 
     def _require_user_table(self, table_name: str) -> None:
-        """Refuse names reserved for the dataset's internal tables."""
+        """Refuse the reserved name of the dataset's schema table."""
         if table_name == SCHEMA_TABLE:
             raise ValueError(
                 f"{SCHEMA_TABLE!r} is reserved: it is where Orcapod keeps the schemas of "
                 f"the tables of dataset {self._dataset!r}"
             )
-        if is_spiral_lease_table_name(table_name):
-            raise ValueError(f"{table_name!r} is reserved for SpiralDB writer leases")
 
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
@@ -966,7 +973,11 @@ class SpiralDBConnector:
         gone = sorted(
             row.table_name
             for i, row in recorded.items()
-            if i not in listed and not is_spiral_lease_table_name(row.table_name)
+            if i not in listed
+            and not (
+                is_spiral_lease_table_name(row.table_name)
+                and spiral_lease_key_column(row.key_columns) is not None
+            )
         )
         if gone:
             _warn_once(
@@ -987,7 +998,7 @@ class SpiralDBConnector:
 
         Raises:
             SpiralDBTableNotFoundError: If there is no such table.
-            ValueError: If the name is reserved for an internal table.
+            ValueError: If the table is an internal schema or lease table.
         """
         self._require_open()
         self._require_user_table(table_name)
@@ -1004,6 +1015,11 @@ class SpiralDBConnector:
         )
         if table is None:
             raise SpiralDBTableNotFoundError(missing)
+        if (
+            is_spiral_lease_table_name(table_name)
+            and spiral_lease_key_column(table.key_columns) is not None
+        ):
+            raise ValueError(f"{table_name!r} is reserved for SpiralDB writer leases")
         return SpiralDBTable(self, table, table_name)
 
     def _recorded_schema(

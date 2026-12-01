@@ -11,8 +11,10 @@ SPIRAL_TABLE_NAME_LABEL = "spiral_table_name_v1"
 """The digest algorithm shared with SpiralDB. The name's grammar carries its version."""
 
 STORE_TABLE_NAME_PREFIX = "o1_"
+SPIRAL_LEASE_KEY_PREFIX = "orcapod_lease_v1_"
 _SPIRAL_LEASE_TABLE_PREFIX = "orcapod_lease_v1_g"
 _SPIRAL_LEASE_TABLE_PATTERN = re.compile(rf"{_SPIRAL_LEASE_TABLE_PREFIX}[1-9][0-9]*")
+_SPIRAL_LEASE_KEY_PATTERN = re.compile(rf"{SPIRAL_LEASE_KEY_PREFIX}[0-9a-f]{{32}}")
 
 
 def spiral_lease_table_name(generation: int) -> str:
@@ -23,6 +25,13 @@ def spiral_lease_table_name(generation: int) -> str:
 def is_spiral_lease_table_name(name: str) -> bool:
     """Return whether the name is reserved for a numbered lease generation."""
     return _SPIRAL_LEASE_TABLE_PATTERN.fullmatch(name) is not None
+
+
+def spiral_lease_key_column(keys: Sequence[str]) -> str | None:
+    """Return the key bearing the lease signature, when present."""
+    if len(keys) == 1 and _SPIRAL_LEASE_KEY_PATTERN.fullmatch(keys[0]) is not None:
+        return keys[0]
+    return None
 
 
 def store_table_path_json(path: Sequence[str]) -> bytes:

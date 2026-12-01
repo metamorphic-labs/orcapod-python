@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol, cast
@@ -12,11 +11,13 @@ from uuid import uuid4
 import pyarrow as pa
 
 from orcapod.databases import spiraldb_connector as sdk
-from orcapod.databases.store_table_names import spiral_lease_table_name
+from orcapod.databases.store_table_names import (
+    SPIRAL_LEASE_KEY_PREFIX,
+    spiral_lease_key_column,
+    spiral_lease_table_name,
+)
 from orcapod.errors import OrcapodDatabaseError
 
-_KEY_PREFIX = "orcapod_lease_v1_"
-_KEY_PATTERN = re.compile(rf"{_KEY_PREFIX}[0-9a-f]{{32}}")
 _CLAIM = "claim"
 _RELEASED = "released"
 _CONFLICT = "remote service returned an unknown error (status 409)"
@@ -151,12 +152,12 @@ def _newest(
 
 def _key(table: _KeyedTable) -> str:
     """Validate the reserved primary key before reading or mutating a lease."""
-    keys = table.key_columns
-    if len(keys) != 1 or _KEY_PATTERN.fullmatch(keys[0]) is None:
+    key = spiral_lease_key_column(table.key_columns)
+    if key is None:
         raise LeaseError(
-            f"SpiralDB table ID {table.resource_id!r} is not a lease table"
+            f"SpiralDB table ID {table.resource_id!r} lacks the expected lease key"
         )
-    return keys[0]
+    return key
 
 
 def _state(table: _KeyedTable, key: str) -> _State:
@@ -233,7 +234,7 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
         if not state.released:
             raise LeaseBusyError(dataset, latest.resource_id, state.owner)
 
-    key = f"{_KEY_PREFIX}{uuid4().hex}"
+    key = f"{SPIRAL_LEASE_KEY_PREFIX}{uuid4().hex}"
     row = _row(key, _CLAIM, owner, datetime.now(timezone.utc).isoformat())
     claimed = _claim_generation(client, project_id, dataset, generation + 1, key)
     if _key(claimed) != key:

@@ -235,6 +235,23 @@ def test_release_and_clear_keep_the_generation_sequence_contiguous(
         _ = acquire(client, _PROJECT, _DATASET, owner="fourth")
 
 
+def test_preexisting_table_with_generation_name_remains_accessible(
+    client: fake.FakeClient,
+) -> None:
+    name = spiral_lease_table_name(1)
+    table = client.project(_PROJECT).create_keyed_table(
+        _DATASET, name, pa.schema([pa.field("id", pa.int64())])
+    )
+    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+        assert connector.get_table_names() == [name]
+        assert connector.lookup_table(name).key_columns == ["id"]
+    with pytest.raises(LeaseError, match=table.resource_id):
+        _ = acquire(client, _PROJECT, _DATASET, owner="writer")
+    with pytest.raises(LeaseError, match=table.resource_id):
+        clear(client, table.resource_id, confirm_writer_stopped=True)
+    assert client.keyed_table_by_id(table.resource_id).version_id == table.version_id
+
+
 def test_other_datasets_have_independent_leases(client: fake.FakeClient) -> None:
     first = acquire(client, _PROJECT, _DATASET, owner="first")
     second = acquire(client, _PROJECT, "other", owner="second")
