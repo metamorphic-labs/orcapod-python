@@ -683,7 +683,6 @@ def test_the_store_codec_round_trips(place: _Place) -> None:
         pa.table({"t": pa.array([86_400], pa.int32()).view(pa.time32("s"))}),
         pa.table({"t": pa.array([-1], pa.int64()).view(pa.time64("ns"))}),
         pa.table({"b": pa.array([b"ab"], pa.binary(2))}),
-        pa.table({"d": pa.array([1], pa.duration("s"))}),
         pa.table({"s": pa.array([{"a": 1}, None], pa.struct([("a", pa.int8())]))}),
         pa.table({"s": pa.array([{}], pa.struct([]))}),
     ],
@@ -706,6 +705,16 @@ def test_what_the_store_codec_avoids_is_refused(
         _ = table.append(rows)
     again = client.keyed_table_by_id(table.resource_id)
     assert again.version_id == table.version_id
+
+
+def test_a_duration_is_stored_and_read_back_as_given(place: _Place) -> None:
+    """A duration column is accepted from spiral-sdk 0.16.80 and read back with its unit
+    and value (the fake's ``unsupported``; 0.16.78 refused it). Written to the table of
+    the refusals above, which already holds this column and row: no new table."""
+    column = pa.table({"d": pa.array([1], pa.duration("s"))})
+    got = _written_and_read(place, "store_codec_refusals", column)
+    assert got.schema.field("d").type == pa.duration("s")
+    assert got.column("d").to_pylist() == [dt.timedelta(seconds=1)]
 
 
 def _written_and_read(place: _Place, name: str, column: pa.Table) -> pa.Table:

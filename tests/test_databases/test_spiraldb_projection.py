@@ -319,10 +319,11 @@ def test_head_reads_what_it_read_before(
 
 
 @pytest.mark.parametrize("route", ["sync", "async"])
-def test_a_job_reads_the_whole_table_and_gives_the_same_rows(
+def test_a_job_scans_only_the_selected_columns_and_gives_the_same_rows(
     project: Any, route: str
 ) -> None:
-    # The job route is unchanged by ITL-1776: the source node reads every column.
+    # In a job the orchestrators give the source node its successors' columns
+    # (ITL-1798; tests/test_databases/test_spiraldb_job_projection.py).
     def config() -> dict[str, bool]:
         return {"source": True, "system_tags": True, "sort_by_tags": True}
 
@@ -341,7 +342,7 @@ def test_a_job_reads_the_whole_table_and_gives_the_same_rows(
         job.run()
     else:
         asyncio.run(job.run_async())
-    assert _row_scans() == [_ALL]
+    assert _row_scans() == [["t", "unit", "x"]]
     # A job node lays out its columns in row order (presentation only).
     in_job = job.nodes["selected"].as_table(columns=config())
     _assert_same_table(in_job.select(standalone.column_names), standalone)

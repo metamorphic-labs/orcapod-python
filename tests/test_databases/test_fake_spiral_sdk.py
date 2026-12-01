@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
@@ -40,3 +41,28 @@ def test_a_zero_width_fixed_size_list_of_dictionaries_keeps_its_rows(
     assert len(got) == len(given)
     assert got.to_pylist() == given.to_pylist()
     assert got.type == pa.list_(pa.string(), 0)
+
+
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        pa.dictionary(pa.int8(), pa.string()),
+        pa.run_end_encoded(pa.int32(), pa.string()),
+    ],
+)
+def test_an_encoded_column_with_no_chunk_is_written_as_no_rows(
+    tmp_path: Path, encoded: Any
+) -> None:
+    """CodeRabbit on PR 691 (fake_spiral_sdk.py:610): a dictionary or run-end encoded
+    column with no chunk at all (``Table.from_batches([], schema)``) is decoded to its
+    values' type, as one with rows is, and the write stores no rows."""
+    with fake.install(tmp_path):
+        key = pa.schema([pa.field("k", pa.large_string(), False)])
+        table = fake.FakeClient().project("p").create_keyed_table("d", "t", key)
+        schema = pa.schema(
+            [pa.field("k", pa.large_string(), False), pa.field("v", encoded)]
+        )
+        rows = pa.Table.from_batches([], schema=schema)
+        assert rows.column("v").num_chunks == 0
+        written = table.append(rows)
+        assert written.scan().to_table().num_rows == 0
