@@ -49,6 +49,7 @@ from orcapod.databases.spiraldb_schema_table import (
     describe_difference,
 )
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
+from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBWriteNotSupportedError,
@@ -942,8 +943,8 @@ class SpiralDBConnector:
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
 
-        The dataset's schema table is not one of them. A table it records that the
-        dataset no longer holds is warned about.
+        The listing excludes internal schema and lease tables. A table recorded in
+        the schema table that the dataset no longer holds is warned about.
 
         Raises:
             TableSchemaError: If the dataset's schema table is not complete.
@@ -965,7 +966,11 @@ class SpiralDBConnector:
                 f"the {SCHEMA_TABLE} of SpiralDB dataset {self._project_id}/"
                 f"{self._dataset} records tables that the dataset no longer holds: {gone}",
             )
-        return sorted(name for name in listed.values() if name != SCHEMA_TABLE)
+        return sorted(
+            name
+            for name in listed.values()
+            if name != SCHEMA_TABLE and not is_spiral_lease_table_name(name)
+        )
 
     def lookup_table(self, table_name: str) -> SpiralDBTable:
         """Look the table up once, for several items of its metadata (ITL-1350).

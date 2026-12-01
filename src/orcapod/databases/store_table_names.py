@@ -10,6 +10,17 @@ SPIRAL_TABLE_NAME_LABEL = "spiral_table_name_v1"
 """The digest algorithm shared with SpiralDB. The name's grammar carries its version."""
 
 STORE_TABLE_NAME_PREFIX = "o1_"
+_SPIRAL_LEASE_TABLE_PREFIX = "orcapod_lease_v1_g"
+
+
+def spiral_lease_table_name(generation: int) -> str:
+    """Return the reserved SpiralDB name for a writer lease generation."""
+    return f"{_SPIRAL_LEASE_TABLE_PREFIX}{generation}"
+
+
+def is_spiral_lease_table_name(name: str) -> bool:
+    """Return whether the name belongs to the reserved lease namespace."""
+    return name.startswith(_SPIRAL_LEASE_TABLE_PREFIX)
 
 
 def store_table_path_json(path: Sequence[str]) -> bytes:
