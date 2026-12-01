@@ -1385,7 +1385,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # The writer leases of the SpiralDB stores the run writes are held from the
         # source check to the end of the run (ITL-1844).
         with contextlib.ExitStack() as leases:
-            return self._run_holding(
+            summary = self._run_holding(
                 leases,
                 orchestrator,
                 observer,
@@ -1393,6 +1393,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 commit_every_rows,
                 load_only=load_only,
             )
+        # Warned from here: the warnings point at the caller's line.
+        if not summary.ok or summary.lost_observer_events:
+            _warn_run_completion(summary)
+        return summary
 
     def _run_holding(
         self,
@@ -1451,8 +1455,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             asynchronous=not is_sync,
             lost_observer_events=losses.by_kind(),
         )
-        if not summary.ok or summary.lost_observer_events:
-            _warn_run_completion(summary)
         return summary
 
     async def run_async(
@@ -1506,7 +1508,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             )
         # The writer leases of the SpiralDB stores the run writes (ITL-1844).
         with contextlib.ExitStack() as leases:
-            return await self._run_async_holding(
+            summary = await self._run_async_holding(
                 leases,
                 orchestrator,
                 observer,
@@ -1514,6 +1516,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 commit_every_rows,
                 load_only=load_only,
             )
+        # Warned from here: the warnings point at the caller's line.
+        if not summary.ok or summary.lost_observer_events:
+            _warn_run_completion(summary)
+        return summary
 
     async def _run_async_holding(
         self,
@@ -1553,8 +1559,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             asynchronous=True,
             lost_observer_events=losses.by_kind(),
         )
-        if not summary.ok or summary.lost_observer_events:
-            _warn_run_completion(summary)
         return summary
 
     def _prepare_run(
