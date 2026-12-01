@@ -34,8 +34,7 @@ _DATASET = "dataset"
 
 def _fake_client() -> Client:
     """Treat the fake's SDK subset as a client for the lease module."""
-    client: object = fake.FakeClient()
-    return cast("Client", client)
+    return cast("Client", cast("object", fake.FakeClient()))
 
 
 @pytest.fixture
