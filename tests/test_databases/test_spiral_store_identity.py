@@ -160,6 +160,20 @@ def test_every_entry_fits_the_service_s_entry_limit() -> None:
         _ = names.store_table_metadata((longest[0] + "x",), "std:v1:default")
 
 
+def test_a_valid_component_can_still_be_too_long_for_the_identity_record() -> None:
+    """A component inside the path syntax is refused by the identity record's entry
+    limit, not by the syntax: the manifest, which is chunked, still keeps it."""
+    path = ("x" * 8192, "rdb_v1")
+    assert store_table_names.require_store_path_domain(path) == path
+    manifest = spiral_store.new_manifest(path, "k", _schema())
+    entries = spiral_store.manifest_entries(manifest)
+    assert spiral_store.read_manifest(entries, path) == manifest
+    with pytest.raises(
+        ValueError, match="'orcapod.path' is 8217 bytes, over SpiralDB's 8192"
+    ):
+        _ = names.store_table_metadata(path, "std:v1:default")
+
+
 def test_a_table_without_orcapod_metadata_is_unmarked() -> None:
     """A table with none of the record's entries is unmarked."""
     assert names.read_store_table_metadata({}) is None
