@@ -309,10 +309,11 @@ class StoreTables:
     @contextmanager
     def operation(self) -> Iterator[None]:
         """One public operation of ``ConnectorArrowDatabase`` (an add, a flush, a read):
-        each name is opened and judged once inside it, and that handle reused, until
-        this store writes to the table under it. Operations nest; the handles are
+        each name is opened and judged once inside it, and that handle reused for
+        reads; a write always opens its name afresh. Operations nest; the handles are
         forgotten when the outermost ends, so the next operation opens each name again
-        (a table can be renamed, and another made under its name, between them).
+        (a table can be renamed, and another made under its name, between them). Code
+        the store does not control runs ``outside_operation``.
         """
         depth = cast(int, getattr(self._now, "depth", 0))
         if depth == 0:
@@ -324,6 +325,23 @@ class StoreTables:
             self._now.depth = depth
             if depth == 0:
                 self._now.judged = None
+
+    @contextmanager
+    def outside_operation(self) -> Iterator[None]:
+        """Run code this store does not control (a caller's callback) outside the
+        current operation: a public call it makes opens every name afresh in an
+        operation of its own, and the enclosing operation forgets every handle it held
+        once the code returns, since that code may have renamed or replaced a table.
+        """
+        depth = cast(int, getattr(self._now, "depth", 0))
+        judged = self._judged_now()
+        self._now.depth = 0
+        self._now.judged = None
+        try:
+            yield
+        finally:
+            self._now.depth = depth
+            self._now.judged = None if judged is None else {}
 
     def _judged_now(self) -> dict[str, _Opened | None] | None:
         """What each name was judged in this thread's operation; ``None`` outside one."""
@@ -725,6 +743,11 @@ class StoreTables:
         """
         path = self._path_of(table_name)
         context = _one_data_context(records)
+        # Opened by name afresh at the write, never through a handle opened earlier in
+        # the operation: a caller's check may have run since (``outside_operation``),
+        # and another writer may have stored a key, or the table may have been renamed
+        # away and another made under its name. The keys are read from this snapshot.
+        self._forget_opened(table_name)
         opened = self._judge(table_name)
         with self._about(table_name):
             if opened is None:

@@ -1534,18 +1534,20 @@ def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
 def test_one_operation_opens_the_name_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 2, P2: an add opens the table's name once and reads its keys once; the
-    flush that follows opens it once and reads the keys again (another writer may
-    have stored one since: an append would replace its row)."""
+    """Round 2, P2: an add opens the table's name once and reads its keys once. The
+    flush that follows opens it once to check the rows and once more at the write,
+    after the caller's schema check, and reads the keys again from that last
+    snapshot (another writer may have stored one since: an append would replace its
+    row)."""
     db = ConnectorArrowDatabase(store())
     _add(db, rows(["r0", "r1"]), flush=True)
     counts = _counted(monkeypatch)
     _add(db, rows(["r2", "r3"], offset=2))
     assert counts == {"opens": 1, "key_reads": 1}
     db.flush()
-    assert counts == {"opens": 2, "key_reads": 2}
+    assert counts == {"opens": 3, "key_reads": 2}
     _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
-    assert counts == {"opens": 3, "key_reads": 3}
+    assert counts == {"opens": 5, "key_reads": 3}
     got = _get(db)
     assert got is not None
     assert sorted(_record_ids(got)) == [
@@ -1603,3 +1605,80 @@ def test_a_retry_after_a_failed_append_reads_the_keys_again(
         b"retry": 10,
         b"new": 100,
     }
+
+
+def _replace_with_a_foreign_table() -> None:
+    """Rename the store table away and make a table of another key under its name."""
+    name = identity.spiral_store_table_name(RESULT)
+    _rename(name, "renamed_away")
+    _ = (
+        fake.FakeClient()
+        .project("p")
+        .create_keyed_table(
+            "d", name, pa.schema([pa.field("foreign", pa.int64(), nullable=False)])
+        )
+    )
+
+
+@pytest.mark.usefixtures("root")
+def test_a_key_committed_during_the_schema_check_is_kept() -> None:
+    """Round 3, finding 1: another writer stores a key while the caller's schema check
+    runs; the flush reads the keys again after the check and keeps that writer's
+    row, never replacing it."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0"]), flush=True)
+    peer = ConnectorArrowDatabase(store())
+    _add(db, rows(["r1"], offset=90))
+
+    def commit_first(_schema: pa.Schema) -> None:
+        _add(peer, rows(["r1"], offset=10), flush=True)
+
+    with db.guard_table_schema(RESULT, commit_first):
+        db.flush()
+    got = _get(peer)
+    assert got is not None
+    assert {r["__record_id"]: r["a.b"] for r in got.to_pylist()} == {
+        b"r0": 0,
+        b"r1": 10,
+    }
+
+
+@pytest.mark.usefixtures("root")
+def test_a_table_replaced_during_the_schema_check_is_refused() -> None:
+    """Round 3, finding 2: the table is renamed away and a foreign table made under
+    its name while the caller's schema check runs; the flush refuses the replacement
+    and never appends to the table renamed away."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0"]), flush=True)
+    _add(db, rows(["r1"], offset=1))
+
+    def replace_table(_schema: pa.Schema) -> None:
+        _replace_with_a_foreign_table()
+
+    with db.guard_table_schema(RESULT, replace_table):
+        with pytest.raises(SpiralStoreTableCollisionError):
+            db.flush()
+    old = fake.FakeClient().keyed_table("p", "d", "renamed_away")
+    assert old.scan().to_table().num_rows == 1
+
+
+@pytest.mark.usefixtures("root")
+def test_a_read_inside_the_schema_check_looks_the_name_up_again() -> None:
+    """Round 3, finding 3: a public read made by the caller's schema check never
+    reuses the enclosing flush's handle: after the table is replaced it refuses the
+    replacement, as a read after the flush does."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0"]), flush=True)
+    _add(db, rows(["r1"], offset=1))
+
+    def read_after_replacing(_schema: pa.Schema) -> None:
+        _replace_with_a_foreign_table()
+        with pytest.raises(SpiralStoreTableCollisionError):
+            _ = _get(db)
+        raise RuntimeError("stop before the write")
+
+    with db.guard_table_schema(RESULT, read_after_replacing):
+        with pytest.raises(RuntimeError, match="stop before the write"):
+            db.flush()
+    with pytest.raises(SpiralStoreTableCollisionError):
+        _ = _get(db)

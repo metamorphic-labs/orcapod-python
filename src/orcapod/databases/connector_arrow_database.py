@@ -1258,7 +1258,14 @@ class ConnectorArrowDatabase:
         existing = self._stored_columns(table_name, schema) if table_exists else None
         check = self._pending_commits.schema_check(record_key)
         if check is not None:
-            check(pending.schema if existing is None else pa.schema(existing))
+            schema_now = pending.schema if existing is None else pa.schema(existing)
+            if store is None:
+                check(schema_now)
+            else:
+                # The caller's check runs outside this operation: a public call it
+                # makes looks every name up again, and the write opens its table again.
+                with store.outside_operation():
+                    check(schema_now)
         if existing is not None:
             if self.keeps_field_metadata and store is None:
                 # A different handle may have created the table after this batch
