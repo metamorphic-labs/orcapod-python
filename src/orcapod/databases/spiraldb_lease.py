@@ -225,11 +225,6 @@ def _claim_generation(
         claimed = client.project(project_id).create_keyed_table(
             dataset, name, key_schema, exist_ok=False
         )
-        if _key(claimed) != key:
-            raise LeaseError(
-                f"Unexpected claim token in table ID {claimed.resource_id!r}"
-            )
-        return claimed
     except Exception as exc:
         location = f"dataset {dataset!r} at generation {generation}"
         recovery = "Inspect that generation before clearing it by ID."
@@ -250,6 +245,21 @@ def _claim_generation(
         raise LeaseBusyError(
             dataset, found.resource_id, state.owner, released=state.released
         ) from exc
+    except BaseException as exc:
+        try:
+            found = _open(client, project_id, dataset, generation)
+            if found is not None and spiral_lease_key_column(found.key_columns) == key:
+                _write_release(client, found, key)
+        except BaseException as cleanup_error:
+            exc.add_note(
+                f"Reconciling interrupted writer lease creation at generation "
+                f"{generation} also failed: {cleanup_error}"
+            )
+        raise
+
+    if _key(claimed) != key:
+        raise LeaseError(f"Unexpected claim token in table ID {claimed.resource_id!r}")
+    return claimed
 
 
 def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Lease:
@@ -267,6 +277,9 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
     Raises:
         LeaseBusyError: If another claim prevents acquisition.
         LeaseError: If the claim or its state cannot be verified.
+        TimeoutError: If an SDK operation times out and the error propagates.
+            Other SDK transport errors can also propagate unchanged. After claiming,
+            acquisition attempts release before re-raising.
     """
     generation, latest = _newest(client, project_id, dataset)
     if latest is not None:

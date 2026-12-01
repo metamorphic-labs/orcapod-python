@@ -27,6 +27,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import sys
 import warnings
 from datetime import datetime, timezone
@@ -34,6 +35,8 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_TABLE = "__orcapod_schemas__"
+# The legacy dry-run environment predates the lease name helper.
+LEASE_TABLE_PATTERN = re.compile(r"orcapod_lease_v1_g[1-9][0-9]*")
 PLAN_FORMAT = "orcapod.spiral_migration"
 PLAN_VERSION = 1
 ROW_FORMAT = "orcapod.table_schema"
@@ -237,7 +240,7 @@ def dry_run(args: argparse.Namespace) -> None:
     for found in project.list_tables():
         if found.table == SCHEMA_TABLE:
             schema_tables[found.dataset] = found.id
-        else:
+        elif not LEASE_TABLE_PATTERN.fullmatch(found.table):
             tables.setdefault(found.dataset, []).append(found.table)
     if missing := [d for d in args.dataset if d not in tables]:
         raise MigrationError(

@@ -1,8 +1,4 @@
-"""The migration tool's write and verify steps, on the fake (ITL-1186).
-
-The dry run needs pyspiral, so its plan is made here from the same functions; all three
-steps were run on throwaway tables of the service.
-"""
+"""Exercise the migration tool with synthetic tables and fake clients."""
 
 from __future__ import annotations
 
@@ -11,7 +7,7 @@ import importlib.util
 import json
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 import pyarrow as pa
@@ -19,6 +15,7 @@ import pytest
 
 from orcapod.databases import SpiralDBConnector
 from orcapod.databases import spiraldb_schema_table as st
+from orcapod.databases.store_table_names import spiral_lease_table_name
 from orcapod.errors import TableSchemaError
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk as fake
@@ -148,6 +145,50 @@ def test_write_then_verify(tool: ModuleType, args: argparse.Namespace) -> None:
             assert schema.metadata == {b"who": b"test"}
             assert not schema.field("v").nullable
             assert schema.field("v").metadata == {b"unit": b"mV"}
+
+
+def test_dry_run_and_write_skip_lease_generations(
+    tool: ModuleType, args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = tool.read_plan(args.plan)
+    descriptions = {
+        (dataset, table["row"]["table_name"]): table
+        for dataset, planned in plan["datasets"].items()
+        for table in planned["tables"]
+    }
+    listed = [
+        SimpleNamespace(dataset=dataset, table=name, id=table["row"]["table_id"])
+        for (dataset, name), table in descriptions.items()
+    ]
+    project = fake.FakeClient().project(args.project)
+    for generation in (1, 2):
+        name = spiral_lease_table_name(generation)
+        dataset = args.dataset[0]
+        lease = project.create_keyed_table(
+            dataset, name, pa.schema([pa.field("k", pa.large_string(), False)])
+        )
+        listed.append(
+            SimpleNamespace(dataset=dataset, table=name, id=lease.resource_id)
+        )
+
+    legacy = SimpleNamespace(
+        authn=SimpleNamespace(token=lambda: None),
+        project=lambda _project: SimpleNamespace(list_tables=lambda: listed),
+    )
+    monkeypatch.setattr(
+        tool, "spiral_module", lambda: SimpleNamespace(Spiral=lambda: legacy)
+    )
+    monkeypatch.setattr(
+        tool,
+        "describe_table",
+        lambda _connector, _project, dataset, name: descriptions[dataset, name],
+    )
+
+    tool.dry_run(args)
+    recorded = tool.read_plan(args.plan)
+    assert recorded == plan
+    tool.write(args)
+    tool.verify(args)
 
 
 @pytest.mark.parametrize("stop_after", [1, 2, 3, 4])

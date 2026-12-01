@@ -170,6 +170,64 @@ def test_create_reply_reconciles_the_callers_token(
     check(client, holder)
 
 
+def test_create_reply_reports_an_unexpected_claim_token(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create = fake.FakeProject.create_keyed_table
+    other_key = f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}"
+
+    def return_another_claim(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        _key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        schema = pa.schema([pa.field(other_key, pa.large_string(), nullable=False)])
+        return create(project, dataset, name, schema, exist_ok=exist_ok)
+
+    monkeypatch.setattr(fake.FakeProject, "create_keyed_table", return_another_claim)
+    with pytest.raises(LeaseError, match="Unexpected claim token"):
+        _ = acquire(client, _PROJECT, _DATASET, owner="first")
+
+
+@pytest.mark.parametrize("own_claim", [True, False])
+def test_create_interruption_releases_only_the_callers_claim(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, own_claim: bool
+) -> None:
+    create = fake.FakeProject.create_keyed_table
+    interrupted = KeyboardInterrupt("create reply interrupted")
+
+    def interrupt_create(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        if not own_claim:
+            other_key = f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}"
+            key_schema = pa.schema(
+                [pa.field(other_key, pa.large_string(), nullable=False)]
+            )
+        _ = create(project, dataset, name, key_schema, exist_ok=exist_ok)
+        raise interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeProject, "create_keyed_table", interrupt_create)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+        assert caught.value is interrupted
+
+    if own_claim:
+        check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+    else:
+        with pytest.raises(LeaseBusyError, match="owner unknown"):
+            _ = acquire(client, _PROJECT, _DATASET, owner="next")
+
+
 @pytest.mark.parametrize("owner_reply", ["lost", "failed", "interrupted"])
 def test_acquire_recovers_or_releases_after_owner_write_error(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, owner_reply: str
@@ -203,20 +261,34 @@ def test_acquire_recovers_or_releases_after_owner_write_error(
     check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
 
 
-@pytest.mark.parametrize("failed_call", ["open", "scan"])
+@pytest.mark.parametrize("failed_call", ["open", "scan", "scan_after_write_error"])
 def test_acquire_releases_after_verification_error(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, failed_call: str
 ) -> None:
+    append = fake.FakeKeyedTable.append
+    unavailable_error = TimeoutError("verification unavailable")
+
     def unavailable(*_args: object, **_kwargs: object) -> None:
-        raise TimeoutError("verification unavailable")
+        raise unavailable_error
+
+    def lose_owner_reply(
+        table: fake.FakeKeyedTable, rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        result = append(table, rows)
+        if rows.column("owner").null_count == 0:
+            raise TimeoutError("owner write reply unavailable")
+        return result
 
     with monkeypatch.context() as patch:
         if failed_call == "open":
             patch.setattr(fake.FakeClient, "keyed_table_by_id", unavailable)
         else:
             patch.setattr(fake.FakeKeyedTable, "scan", unavailable)
-        with pytest.raises(TimeoutError, match="verification unavailable"):
+        if failed_call == "scan_after_write_error":
+            patch.setattr(fake.FakeKeyedTable, "append", lose_owner_reply)
+        with pytest.raises(TimeoutError, match="verification unavailable") as caught:
             _ = acquire(client, _PROJECT, _DATASET, owner="first")
+        assert caught.value is unavailable_error
     check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
 
 
