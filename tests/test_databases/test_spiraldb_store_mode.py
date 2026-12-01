@@ -1843,3 +1843,47 @@ def test_a_first_writer_compares_the_table_with_its_own_observation(
     kept = codec.read_manifest(_table(name).get_metadata(), RESULT)
     assert kept is not None and kept.schema.equals(peers_manifest.schema)
     assert _table(name).scan().to_table().num_rows == 0
+
+
+@pytest.mark.usefixtures("root")
+def test_a_store_mode_add_flush_and_listing_raise_no_keyed_table_deprecation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """spiral-sdk 0.16.79 and later warn on every keyed-table open and creation,
+    attributed to the module that calls the SDK; Orcapod ignores that warning for its
+    connector's own calls only. The fake warns the same way here, so the store's
+    creation, opens by name and opens by id must all be the connector's: with every
+    warning an error, an add, a flush and a listing raise none (the store used to create
+    a table and open one by id itself, and raised). A direct call from elsewhere still
+    warns."""
+    import warnings
+
+    called: dict[str, int] = {}
+
+    def deprecated(name: str, original: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            called[name] = called.get(name, 0) + 1
+            warnings.warn(
+                "Keyed tables are deprecated.", DeprecationWarning, stacklevel=2
+            )
+            return original(*args, **kwargs)
+
+        return call
+
+    for owner, name in [
+        (fake.FakeClient, "keyed_table"),
+        (fake.FakeClient, "keyed_table_by_id"),
+        (fake.FakeProject, "create_keyed_table"),
+    ]:
+        monkeypatch.setattr(owner, name, deprecated(name, getattr(owner, name)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        db = ConnectorArrowDatabase(store())
+        _add(db, rows(["r0", "r1"]), flush=True)
+        _add(db, rows(["r2"], offset=2), flush=True)
+        assert ConnectorArrowDatabase(store()).list_table_paths() == [RESULT]
+        got = _get(db)
+        assert got is not None and sorted(_record_ids(got)) == [b"r0", b"r1", b"r2"]
+        with pytest.raises(DeprecationWarning, match="Keyed tables are deprecated"):
+            _ = _table(identity.spiral_store_table_name(RESULT))
+    assert {"keyed_table", "keyed_table_by_id", "create_keyed_table"} <= called.keys()

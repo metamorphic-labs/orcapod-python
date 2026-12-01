@@ -92,22 +92,6 @@ class _KeyedTable(Protocol):
     def append(self, data: pa.Table) -> _KeyedTable: ...
 
 
-class _Project(Protocol):
-    """The part of spiral-sdk's ``Project`` the store uses."""
-
-    def create_keyed_table(
-        self, dataset: str, name: str, key_schema: pa.Schema
-    ) -> _KeyedTable: ...
-
-
-class _Client(Protocol):
-    """The part of spiral-sdk's ``Client`` the store uses."""
-
-    def project(self, id: str) -> _Project: ...
-
-    def keyed_table_by_id(self, table_id: str) -> _KeyedTable: ...
-
-
 @dataclass(frozen=True)
 class _Found:
     """A store table that holds rows, with what its metadata records.
@@ -162,31 +146,38 @@ _Judgment = _Opened | _New | None
 class StoreTables:
     """The store tables of one SpiralDB dataset.
 
+    Every keyed table is opened or created through the connector's callables, never
+    through the SDK client here: the connector owns every call that opens a keyed table
+    (spiral-sdk's keyed-table deprecation is ignored for its own calls only).
+
     Args:
-        client: A spiral-sdk client.
         sdk: The spiral-sdk module (its error class).
         project_id: The project.
         dataset: The dataset.
         open_table: Opens a keyed table by name; ``None`` when there is none.
+        open_table_by_id: Opens a keyed table by its id.
+        create_table: Creates a keyed table in the dataset, by name and key schema.
         list_tables: Lists the dataset's keyed tables: names by table id.
         service_call: A context that notes on a failing SDK call what it was doing.
     """
 
     def __init__(
         self,
-        client: _Client,
         sdk: Any,  # pyright: ignore[reportExplicitAny]  # the optional spiral-sdk module
         project_id: str,
         dataset: str,
         open_table: Callable[[str], _KeyedTable | None],
+        open_table_by_id: Callable[[str], _KeyedTable],
+        create_table: Callable[[str, pa.Schema], object],
         list_tables: Callable[[], dict[str, str]],
         service_call: Callable[[str], AbstractContextManager[None]],
     ) -> None:
-        self._client: _Client = client
         self._sdk: Any = sdk  # pyright: ignore[reportExplicitAny]
         self._project_id: str = project_id
         self._dataset: str = dataset
         self._open_table: Callable[[str], _KeyedTable | None] = open_table
+        self._open_table_by_id: Callable[[str], _KeyedTable] = open_table_by_id
+        self._create_table: Callable[[str, pa.Schema], object] = create_table
         self._list_tables: Callable[[], dict[str, str]] = list_tables
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
         self._paths: dict[str, tuple[str, ...]] = {}
@@ -510,7 +501,7 @@ class StoreTables:
         record = self._records_by_id.get(table_id)
         if record is None:
             with self._service_call("read the metadata of a store table"):
-                metadata = self._client.keyed_table_by_id(table_id).get_metadata()
+                metadata = self._open_table_by_id(table_id).get_metadata()
             record = identity.read_store_table_metadata(metadata)
             if record is None:
                 return None  # never kept: its record may be written later
@@ -659,10 +650,9 @@ class StoreTables:
         if table is not None:
             return table
         key = pa.schema([pa.field(codec.KEY_COLUMN, pa.large_binary(), nullable=False)])
-        project = self._client.project(self._project_id)
         try:
             with self._service_call(f"create {table_name}"):
-                _ = project.create_keyed_table(self._dataset, table_name, key)
+                _ = self._create_table(table_name, key)
         except self._sdk.SpiralError as exc:  # pyright: ignore[reportAny]
             if "status 409" not in str(exc):  # pyright: ignore[reportAny]
                 raise

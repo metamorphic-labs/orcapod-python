@@ -226,6 +226,28 @@ def _open_keyed_table(
             return None
 
 
+def _open_keyed_table_by_id(client: Any, table_id: str) -> Any:
+    """Return the latest snapshot of the keyed table with id ``table_id``.
+
+    Opened here, so spiral-sdk's keyed-table deprecation is ignored for it as for every
+    other open Orcapod makes (``_ignore_keyed_table_deprecation``).
+    """
+    _ignore_keyed_table_deprecation()
+    return client.keyed_table_by_id(table_id)
+
+
+def _create_keyed_table(
+    client: Any, project_id: str, dataset: str, name: str, key_schema: pa.Schema
+) -> Any:
+    """Create a keyed table in a dataset, by name and key schema.
+
+    Created here, so spiral-sdk's keyed-table deprecation is ignored for it as for every
+    open Orcapod makes (``_ignore_keyed_table_deprecation``).
+    """
+    _ignore_keyed_table_deprecation()
+    return client.project(project_id).create_keyed_table(dataset, name, key_schema)
+
+
 def _warn_unrecorded(table: str, table_id: str) -> None:
     """Warn once per table and process that its schema is not recorded.
 
@@ -962,12 +984,15 @@ class SpiralDBConnector:
         self._store: StoreTables | None = None
         if _store:
             self._store = StoreTables(
-                client,
                 sp,
                 project_id,
                 dataset,
                 lambda name: _open_keyed_table(
                     client, project_id, dataset, name, health
+                ),
+                lambda table_id: _open_keyed_table_by_id(client, table_id),
+                lambda name, key: _create_keyed_table(
+                    client, project_id, dataset, name, key
                 ),
                 lambda: _list_keyed_tables(client, project_id, dataset),
                 lambda doing: _service_call(
