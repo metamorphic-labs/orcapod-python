@@ -431,7 +431,7 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
 
 
 def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, str]:
-    """Return a dataset's keyed tables: their names by table id.
+    """Return keyed table names by ID, omitting writer lease generations.
 
     spiral-sdk offers no listing of keyed tables, so this is the documented endpoint
     (docs.spiraldb.com, "List Keyed tables"), called with the client's address and
@@ -459,7 +459,9 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
         )
         # A page can be empty before the last one.
         names.update(
-            (t["id"], t["table"]) for t in page["items"] if t["dataset"] == dataset
+            (t["id"], t["table"])
+            for t in page["items"]
+            if t["dataset"] == dataset and not is_spiral_lease_table_name(t["table"])
         )
         following = page.get("nextPageToken")
         if following is None:
@@ -933,12 +935,14 @@ class SpiralDBConnector:
         return _service_call(f"{doing} {self._qualified(table_name)}", self._health)
 
     def _require_user_table(self, table_name: str) -> None:
-        """Refuse the reserved name of the dataset's schema table."""
+        """Refuse names reserved for the dataset's internal tables."""
         if table_name == SCHEMA_TABLE:
             raise ValueError(
                 f"{SCHEMA_TABLE!r} is reserved: it is where Orcapod keeps the schemas of "
                 f"the tables of dataset {self._dataset!r}"
             )
+        if is_spiral_lease_table_name(table_name):
+            raise ValueError(f"{table_name!r} is reserved for SpiralDB writer leases")
 
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
@@ -959,18 +963,18 @@ class SpiralDBConnector:
             recorded = (
                 (self._schemas.rows() or {}) if SCHEMA_TABLE in listed.values() else {}
             )
-        gone = sorted(row.table_name for i, row in recorded.items() if i not in listed)
+        gone = sorted(
+            row.table_name
+            for i, row in recorded.items()
+            if i not in listed and not is_spiral_lease_table_name(row.table_name)
+        )
         if gone:
             _warn_once(
                 (f"{self._project_id}/{self._dataset}", str(gone)),
                 f"the {SCHEMA_TABLE} of SpiralDB dataset {self._project_id}/"
                 f"{self._dataset} records tables that the dataset no longer holds: {gone}",
             )
-        return sorted(
-            name
-            for name in listed.values()
-            if name != SCHEMA_TABLE and not is_spiral_lease_table_name(name)
-        )
+        return sorted(name for name in listed.values() if name != SCHEMA_TABLE)
 
     def lookup_table(self, table_name: str) -> SpiralDBTable:
         """Look the table up once, for several items of its metadata (ITL-1350).
@@ -983,7 +987,7 @@ class SpiralDBConnector:
 
         Raises:
             SpiralDBTableNotFoundError: If there is no such table.
-            ValueError: If the name is the schema table's.
+            ValueError: If the name is reserved for an internal table.
         """
         self._require_open()
         self._require_user_table(table_name)

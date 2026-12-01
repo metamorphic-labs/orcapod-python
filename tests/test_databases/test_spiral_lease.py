@@ -186,22 +186,53 @@ def test_release_reply_lost(
             _ = acquire(client, _PROJECT, _DATASET, owner="next")
 
 
-def test_manual_clear_refuses_store_data_and_listing_keeps_store_data(
-    client: fake.FakeClient,
+@pytest.mark.parametrize("reverse", [False, True])
+def test_numbered_lease_tables_are_hidden_but_store_tables_are_visible(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, reverse: bool
 ) -> None:
     holder = acquire(client, _PROJECT, _DATASET, owner="holder")
     lease_name = spiral_lease_table_name(1)
-    data_name = store_table_name([lease_name], hint_length=96, digest_length=64)
+    full_path = [lease_name, "records"]
+    names = [
+        store_table_name(path, hint_length=96, digest_length=64)
+        for path in (full_path, full_path[::-1])
+    ]
+    assert names[0] != names[1]
+    lookalike = f"{lease_name}report"
     assert is_spiral_lease_table_name(lease_name)
-    assert not is_spiral_lease_table_name(data_name)
-    data = client.project(_PROJECT).create_keyed_table(
-        _DATASET, data_name, pa.schema([pa.field("id", pa.int64())])
-    )
-    with pytest.raises(LeaseError, match=data.resource_id):
-        clear(client, data.resource_id, confirm_writer_stopped=True)
+    assert not is_spiral_lease_table_name(lookalike)
+    key_schema = pa.schema([pa.field("id", pa.int64())])
+    for name in reversed(names) if reverse else names:
+        assert not is_spiral_lease_table_name(name)
+        data = client.project(_PROJECT).create_keyed_table(_DATASET, name, key_schema)
+        with pytest.raises(LeaseError, match=data.resource_id):
+            clear(client, data.resource_id, confirm_writer_stopped=True)
+    _ = client.project(_PROJECT).create_keyed_table(_DATASET, lookalike, key_schema)
+
+    monkeypatch.setattr(fake, "list_page_size", 1)
     with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
-        assert connector.get_table_names() == [data_name]
+        assert connector.get_table_names() == sorted([*names, lookalike])
+        for name in [*names, lookalike]:
+            assert connector.lookup_table(name).key_columns == ["id"]
+        with pytest.raises(ValueError, match="reserved"):
+            _ = connector.lookup_table(lease_name)
     check(client, holder)
+
+
+def test_release_and_clear_keep_the_generation_sequence_contiguous(
+    client: fake.FakeClient,
+) -> None:
+    first = acquire(client, _PROJECT, _DATASET, owner="first")
+    release(client, first)
+    second = acquire(client, _PROJECT, _DATASET, owner="second")
+    clear(client, second.table_id, confirm_writer_stopped=True)
+    third = acquire(client, _PROJECT, _DATASET, owner="third")
+    assert [
+        client.keyed_table(_PROJECT, _DATASET, spiral_lease_table_name(i)).resource_id
+        for i in range(1, 4)
+    ] == [first.table_id, second.table_id, third.table_id]
+    with pytest.raises(LeaseBusyError, match=third.table_id):
+        _ = acquire(client, _PROJECT, _DATASET, owner="fourth")
 
 
 def test_other_datasets_have_independent_leases(client: fake.FakeClient) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 
 SPIRAL_TABLE_NAME_LABEL = "spiral_table_name_v1"
@@ -11,6 +12,7 @@ SPIRAL_TABLE_NAME_LABEL = "spiral_table_name_v1"
 
 STORE_TABLE_NAME_PREFIX = "o1_"
 _SPIRAL_LEASE_TABLE_PREFIX = "orcapod_lease_v1_g"
+_SPIRAL_LEASE_TABLE_PATTERN = re.compile(rf"{_SPIRAL_LEASE_TABLE_PREFIX}[1-9][0-9]*")
 
 
 def spiral_lease_table_name(generation: int) -> str:
@@ -19,8 +21,8 @@ def spiral_lease_table_name(generation: int) -> str:
 
 
 def is_spiral_lease_table_name(name: str) -> bool:
-    """Return whether the name belongs to the reserved lease namespace."""
-    return name.startswith(_SPIRAL_LEASE_TABLE_PREFIX)
+    """Return whether the name is reserved for a numbered lease generation."""
+    return _SPIRAL_LEASE_TABLE_PATTERN.fullmatch(name) is not None
 
 
 def store_table_path_json(path: Sequence[str]) -> bytes:
