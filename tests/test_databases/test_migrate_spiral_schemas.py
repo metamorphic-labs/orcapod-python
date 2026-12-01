@@ -15,7 +15,11 @@ import pytest
 
 from orcapod.databases import SpiralDBConnector
 from orcapod.databases import spiraldb_schema_table as st
-from orcapod.databases.store_table_names import spiral_lease_table_name
+from orcapod.databases.store_table_names import (
+    is_spiral_lease_table_name,
+    spiral_lease_table_name,
+    store_table_name,
+)
 from orcapod.errors import TableSchemaError
 from orcapod.sources import SpiralDBTableSource
 from tests.test_databases import fake_spiral_sdk as fake
@@ -145,6 +149,31 @@ def test_write_then_verify(tool: ModuleType, args: argparse.Namespace) -> None:
             assert schema.metadata == {b"who": b"test"}
             assert not schema.field("v").nullable
             assert schema.field("v").metadata == {b"unit": b"mV"}
+
+
+def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
+    cases = [
+        ("orcapod_lease_v1_g1", True),
+        ("orcapod_lease_v1_g10", True),
+        ("orcapod_lease_v1_g12345", True),
+        ("orcapod_lease_v1_g0", False),
+        ("orcapod_lease_v1_g01", False),
+        ("orcapod_lease_v1_g", False),
+        ("orcapod_lease_v1_g1x", False),
+        ("orcapod_lease_v1_g1\n", False),
+        ("orcapod_lease_v1_g１２", False),
+        ("orcapod_lease_v1_g1２", False),
+        ("ORCAPOD_LEASE_V1_G1", False),
+        (" orcapod_lease_v1_g1", False),
+        ("orcapod_lease_v2_g1", False),
+        ("orcapod_lease_v1_", False),
+        (store_table_name(("example",), hint_length=96, digest_length=64), False),
+    ]
+    for name, expected in cases:
+        assert (tool.LEASE_TABLE_PATTERN.fullmatch(name) is not None) == expected, repr(
+            name
+        )
+        assert is_spiral_lease_table_name(name) == expected, repr(name)
 
 
 def test_dry_run_and_write_skip_lease_generations(
