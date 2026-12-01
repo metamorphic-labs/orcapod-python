@@ -137,6 +137,28 @@ class _Opened:
     table: _KeyedTable
 
 
+_Seen = tuple[str, object]
+"""What a table recorded when judged: ``("none", None)``, ``("manifest", manifest)``, or
+``("unreadable", header bytes)`` for a manifest that cannot be decoded (never equal to
+anything: ``_same_seen``)."""
+
+
+@dataclass(frozen=True)
+class _New:
+    """A store table found under its name with no rows yet: new to any first writer.
+
+    Attributes:
+        seen: What it recorded when it was judged (``_seen_manifest``): its first write
+            records it only as it was then.
+    """
+
+    seen: _Seen
+
+
+_Judgment = _Opened | _New | None
+"""What a name was judged: a table with rows, a table with none, or no table."""
+
+
 class StoreTables:
     """The store tables of one SpiralDB dataset.
 
@@ -173,14 +195,11 @@ class StoreTables:
         # on every call (a table can be renamed, and another made under its name).
         self._found_by_id: dict[str, _Found] = {}
         self._records_by_id: dict[str, identity.StoreTableRecord] = {}
-        # What each table recorded when it was last judged new (``_seen_manifest``): a
-        # first write may record a table only as it was then.
-        self._judged: dict[str, _Seen] = {}
-        # Tables last judged to exist with no rows: new to a writer, and read as no rows.
-        self._empty: set[str] = set()
         # Within one public operation (``operation``): what each name was judged, its
         # name opened once and its handle reused. Empty outside an operation.
-        # Kept per thread: an operation is one thread's call.
+        # Kept per thread: an operation is one thread's call, and no other operation
+        # can change what this one judged (a table with no rows stays one, and what it
+        # recorded stays what its first write compares with).
         self._now: threading.local = threading.local()
 
     key_column: str = codec.KEY_COLUMN
@@ -343,11 +362,9 @@ class StoreTables:
             self._now.depth = depth
             self._now.judged = None if judged is None else {}
 
-    def _judged_now(self) -> dict[str, _Opened | None] | None:
+    def _judged_now(self) -> dict[str, _Judgment] | None:
         """What each name was judged in this thread's operation; ``None`` outside one."""
-        return cast(
-            "dict[str, _Opened | None] | None", getattr(self._now, "judged", None)
-        )
+        return cast("dict[str, _Judgment] | None", getattr(self._now, "judged", None))
 
     def _forget_opened(self, table_name: str) -> None:
         """Forget a name's handle in the current operation: this store writes to it."""
@@ -360,7 +377,20 @@ class StoreTables:
     def _judge(self, table_name: str) -> _Opened | None:
         """Return the table under a name now if it holds rows of this path; ``None`` if
         it is absent or new: no rows yet, with or without a record (spec 2.5: any first
-        writer records it again).
+        writer records it again). ``_judgment`` tells the two apart.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+
+        Returns:
+            The table and what it records, or ``None``.
+        """
+        judgment = self._judgment(table_name)
+        return judgment if isinstance(judgment, _Opened) else None
+
+    def _judgment(self, table_name: str) -> _Judgment:
+        """What the name holds now: a table with rows of this path, a table with none
+        (``_New``, with what it recorded), or no table (``None``).
 
         The name is opened once per public operation (``operation``; on every call
         outside one), so a table renamed away, or replaced by another under the name, is
@@ -371,7 +401,7 @@ class StoreTables:
             table_name: A name ``table_name`` returned.
 
         Returns:
-            The table and what it records, or ``None``.
+            The judgment.
 
         Raises:
             SpiralStoreTableCollisionError: If the table's key is not the store's, it
@@ -381,29 +411,26 @@ class StoreTables:
         if judged is not None and table_name in judged:
             return judged[table_name]
         with self._about(table_name):
-            opened = self._judge_table(table_name, self._path_of(table_name))
+            judgment = self._judge_table(table_name, self._path_of(table_name))
         if judged is not None:
-            judged[table_name] = opened
-        return opened
+            judged[table_name] = judgment
+        return judgment
 
-    def _judge_table(self, table_name: str, path: tuple[str, ...]) -> _Opened | None:
-        """``_judge`` without naming the table on a refusal.
+    def _judge_table(self, table_name: str, path: tuple[str, ...]) -> _Judgment:
+        """``_judgment`` without naming the table on a refusal.
 
         Args:
             table_name: A name ``table_name`` returned.
             path: The full record path it was computed from.
 
         Returns:
-            The table and what it records, or ``None``.
+            The judgment.
         """
         table = self._open_table(table_name)
         if table is None:
-            self._judged[table_name] = ("none", None)
-            self._empty.discard(table_name)
             return None
         known = self._found_by_id.get(str(table.resource_id))
         if known is not None and known.record.path == path:
-            self._empty.discard(table_name)
             return _Opened(known, table)
         _require_key(table, self._service_call)
         with self._service_call("read the metadata of a store table"):
@@ -413,9 +440,7 @@ class StoreTables:
             identity.require_store_table_path(record, path)
         if not _holds_rows(table, self._service_call):
             # New: its first write records it, unless what it saw here changed.
-            self._judged[table_name] = _seen_manifest(metadata, path)
-            self._empty.add(table_name)
-            return None
+            return _New(_seen_manifest(metadata, path))
         try:
             manifest = None if record is None else codec.read_manifest(metadata, path)
         except codec.ManifestError as exc:
@@ -424,7 +449,6 @@ class StoreTables:
             raise SpiralStoreTableCollisionError("it holds rows but no store manifest")
         found = _Found(str(table.resource_id), record, manifest)
         self._found_by_id[found.table_id] = found
-        self._empty.discard(table_name)
         return _Opened(found, table)
 
     def has_table(self, table_name: str) -> bool:
@@ -558,11 +582,11 @@ class StoreTables:
         Raises:
             KeyError: If there is no table at the name.
         """
-        opened = self._judge(table_name)
+        opened = self._judgment(table_name)
         if opened is None:
-            if table_name in self._empty:
-                return  # it exists, with no rows
             raise KeyError(f"no store table {self._qualified(table_name)}")
+        if isinstance(opened, _New):
+            return  # it exists, with no rows
         found = opened.found
         schema = _live(found.manifest.schema, found.record.data_context_key)
         with self._about(table_name), self._service_call("read a store table"):
@@ -748,10 +772,13 @@ class StoreTables:
         # and another writer may have stored a key, or the table may have been renamed
         # away and another made under its name. The keys are read from this snapshot.
         self._forget_opened(table_name)
-        opened = self._judge(table_name)
+        opened = self._judgment(table_name)
         with self._about(table_name):
-            if opened is None:
-                self._write_first(table_name, path, context, records)
+            if not isinstance(opened, _Opened):
+                # Compared with what this write's own judgment saw, never with what
+                # another call judged since.
+                seen = opened.seen if isinstance(opened, _New) else ("none", None)
+                self._write_first(table_name, path, context, records, seen)
                 return
             found = opened.found
             _require_data_context(found, context)
@@ -760,6 +787,15 @@ class StoreTables:
                 raise ValueError(
                     f"the rows are not of the table's schema ({difference}): "
                     + "schema evolution is not supported"
+                )
+            difference = _stored_names_difference(found.manifest, records.schema)
+            if difference is not None:
+                # The codec writes the stored names its rule gives; the reader reads
+                # those the manifest records. Rows written under other names could not
+                # be read back, so they are never written.
+                raise ValueError(
+                    f"the table stores its columns under other names ({difference}): "
+                    + "an append would write columns its manifest does not record"
                 )
             # The keys are read again at every write, also for ids the add found
             # absent: until the one-writer lease (ITL-1452), another writer may have
@@ -777,6 +813,7 @@ class StoreTables:
         path: tuple[str, ...],
         context: str,
         records: pa.Table,
+        seen: _Seen,
     ) -> None:
         """The first write of a table judged absent or new (``write``).
 
@@ -785,6 +822,8 @@ class StoreTables:
             path: The full record path it was computed from.
             context: The rows' data context.
             records: The rows, record id column included.
+            seen: What the table recorded when this write judged it
+                (``_seen_manifest``; ``("none", None)`` when it was absent).
         """
         manifest = codec.new_manifest(path, path[-1], records.schema)
         metadata = {
@@ -794,7 +833,6 @@ class StoreTables:
         encoded = _encoded(records)
         if encoded.num_rows == 0:
             return  # nothing to write, so nothing is created
-        seen = self._judged.pop(table_name, ("none", None))
         self._forget_opened(table_name)
         table = self._create_or_open(table_name)
         _require_key(table, self._service_call)
@@ -812,7 +850,6 @@ class StoreTables:
             # Another writer may have written these keys meanwhile.
             held = self._held_ids(table, _ids(records))
             encoded = _encoded(_without_ids(records, held))
-        self._empty.discard(table_name)
         if encoded.num_rows > 0:
             self._append(table, recorded, encoded)
 
@@ -832,6 +869,40 @@ class StoreTables:
             _ = self._found_by_id.pop(found.table_id, None)
             raise
         self._found_by_id[found.table_id] = found
+
+
+def _stored_names_difference(
+    manifest: codec.StoreManifest, schema: pa.Schema
+) -> str | None:
+    """Where the stored names ``codec.encode_rows`` gives rows of ``schema`` differ from
+    those ``manifest`` records, at any depth; ``None`` when they are the same.
+
+    Columns are matched by logical name (their order never counts). A manifest records
+    the stored names it was written with, and the reader reads those; the codec always
+    applies its current rule.
+
+    Args:
+        manifest: The table's manifest.
+        schema: The schema of rows to append, of the manifest's logical schema.
+    """
+    written = dict(
+        zip(codec.logical_schema(schema).names, codec.physical_schema(schema))
+    )
+    for logical, recorded in zip(manifest.schema, manifest.physical):
+        field = written.get(logical.name)
+        if field is not None and _names_of(field) != _names_of(recorded):
+            return f"column {logical.name!r} is stored as {recorded}, not as {field}"
+    return None
+
+
+def _names_of(field: pa.Field[Any]) -> tuple[object, ...]:
+    """A field's name and the names of its child fields, at every depth."""
+    arrow_type = cast(Any, field.type)  # pyright: ignore[reportExplicitAny]
+    children = [
+        _names_of(cast("pa.Field[Any]", arrow_type.field(i)))
+        for i in range(cast(int, arrow_type.num_fields))
+    ]
+    return (field.name, tuple(children))
 
 
 def _require_key(
@@ -1060,12 +1131,6 @@ def _same_manifest(one: codec.StoreManifest, other: codec.StoreManifest) -> bool
 def _by_name(schema: pa.Schema) -> dict[str, pa.Field[Any]]:
     """A stored schema's fields by name: their order never counts."""
     return {field.name: field for field in schema}
-
-
-_Seen = tuple[str, object]
-"""What a table recorded when judged: ``("none", None)``, ``("manifest", manifest)``, or
-``("unreadable", header bytes)`` for a manifest that cannot be decoded (never equal to
-anything: ``_same_seen``)."""
 
 
 def _seen_manifest(metadata: Mapping[str, bytes], path: tuple[str, ...]) -> _Seen:

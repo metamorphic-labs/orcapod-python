@@ -278,7 +278,7 @@ def test_stored_ids_are_answered_by_one_key_column_read(asked: list[bytes]) -> N
     name = tables.table_name(RESULT)
     fake.scan_log.clear()
     fake.count_log.clear()
-    held = tables.existing_record_ids(name, set(asked))
+    held = tables.existing_record_ids(name, asked)
     scans = [*fake.scan_log, *fake.count_log]
     assert held == set(asked) & {b"r0", b"r1", b"r2", b"r3"}
     keyed = [s for s in scans if s.limit is None]
@@ -1682,3 +1682,164 @@ def test_a_read_inside_the_schema_check_looks_the_name_up_again() -> None:
             db.flush()
     with pytest.raises(SpiralStoreTableCollisionError):
         _ = _get(db)
+
+
+# ------------------------------------------------- review of 6fb1b6e16
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("first_alternate", [False, True])
+def test_rows_of_another_data_context_than_the_pending_ones_are_refused_at_add(
+    monkeypatch: pytest.MonkeyPatch, first_alternate: bool
+) -> None:
+    """Two data contexts this Orcapod resolves: rows of one buffered for a table, rows
+    of the other are refused when they are added, never buffered, and the flush
+    writes the first rows only (it used to fail at the flush, keeping both)."""
+    from dataclasses import replace
+
+    from orcapod import contexts
+
+    alternate_key = "std:v9:alternate"
+    alternate = replace(contexts.get_default_context(), context_key=alternate_key)
+    resolve = contexts.resolve_context
+    monkeypatch.setattr(
+        contexts,
+        "resolve_context",
+        lambda key=None: alternate if key == alternate_key else resolve(key),  # pyright: ignore[reportUnknownLambdaType]
+    )
+    first, second = CONTEXT, alternate_key
+    if first_alternate:
+        first, second = second, first
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0", "r1"], context=first))
+    with pytest.raises(InputValidationError) as raised:
+        _add(db, rows(["r2"], context=second, offset=2))
+    assert first in str(raised.value) and second in str(raised.value)
+    db.flush()
+    got = _get(ConnectorArrowDatabase(store()))
+    assert got is not None
+    assert sorted(_record_ids(got)) == [b"r0", b"r1"]
+    assert set(got.column("__data_context").to_pylist()) == {first}
+
+
+@pytest.mark.usefixtures("root")
+def test_an_append_to_a_table_recording_other_stored_names_is_refused() -> None:
+    """A manifest records the stored names a table was written with, and the reader
+    reads those; the codec writes the names its rule gives. An append to a table
+    whose manifest records other names (another writer, or another rule) is refused
+    before anything is written: it used to write columns the manifest does not
+    record, and the next read failed."""
+    written = rows(["r0"])
+    ConnectorArrowDatabase(store()).add_records(
+        RESULT, written, record_id_column="__record_id", flush=True
+    )
+    current = codec.new_manifest(RESULT, "rdb_v1", written.schema)
+    renamed = pa.schema(
+        [
+            f.with_name(f"{f.name}_v0") if logical.name == "s" else f
+            for logical, f in zip(current.schema, current.physical)
+        ]
+    )
+    other = codec.StoreManifest(RESULT, current.kind, current.schema, renamed)
+    name = identity.spiral_store_table_name(RESULT)
+    _table(name).set_metadata(
+        {
+            **identity.store_table_metadata(RESULT, CONTEXT),
+            **codec.manifest_entries(other),
+        }
+    )
+    db = ConnectorArrowDatabase(store())
+    with pytest.raises(ValueError, match="other names") as raised:
+        _add(db, rows(["r1", "r2"], offset=1), flush=True)
+    assert "'s'" in str(raised.value)
+    stored = _table(name).scan().to_table()
+    assert stored.column("__record_id").to_pylist() == [b"r0"]
+    assert "s_v0" not in stored.column_names
+
+
+@pytest.mark.usefixtures("root")
+def test_an_empty_table_judged_in_an_operation_stays_empty_after_another_writes() -> (
+    None
+):
+    """What a table was judged is kept by the operation that judged it: a table
+    judged empty is read as no rows in that operation even after another thread's
+    first write fills it (it used to raise ``KeyError``, as for no table)."""
+    import threading
+
+    connector = store()
+    tables = tables_of(connector)
+    name = tables.table_name(RESULT)
+    _make_table(name, identity.store_table_metadata(RESULT, CONTEXT), with_rows=False)
+    failures: list[BaseException] = []
+
+    def write_elsewhere() -> None:
+        try:
+            ConnectorArrowDatabase(connector).add_records(
+                RESULT, rows(["r0"]), record_id_column="__record_id", flush=True
+            )
+        except BaseException as exc:  # noqa: BLE001  # reported by the test
+            failures.append(exc)
+
+    with tables.operation():
+        assert not tables.has_table(name)
+        writer = threading.Thread(target=write_elsewhere)
+        writer.start()
+        writer.join()
+        assert failures == []
+        assert list(tables.scan(name)) == []
+    got = _get(ConnectorArrowDatabase(store()))
+    assert got is not None and _record_ids(got) == [b"r0"]
+
+
+@pytest.mark.usefixtures("root")
+def test_a_first_writer_compares_the_table_with_its_own_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A first write compares the table with what its own judgment saw, never with
+    what another call judged since: another writer records the empty table with
+    another manifest and a second thread then judges it; the first write refuses it
+    and keeps that manifest (it used to take the second thread's judgment as its own
+    and record over it)."""
+    import threading
+
+    first_seen = rows(["x"]).drop_columns(["s"])
+    _make_table(
+        identity.spiral_store_table_name(RESULT),
+        {
+            **identity.store_table_metadata(RESULT, CONTEXT),
+            **codec.manifest_entries(
+                codec.new_manifest(RESULT, "rdb_v1", first_seen.schema)
+            ),
+        },
+        with_rows=False,
+    )
+    peers = rows(["x"]).drop_columns(["a.b"])
+    peers_manifest = codec.new_manifest(RESULT, "rdb_v1", peers.schema)
+    connector = store()
+    tables = tables_of(connector)
+    name = tables.table_name(RESULT)
+    new_manifest = codec.new_manifest
+    interfered: list[bool] = []
+
+    def recorded_meanwhile(*args: Any, **kwargs: Any) -> codec.StoreManifest:
+        if not interfered:
+            interfered.append(True)
+            _table(name).set_metadata(
+                {
+                    **identity.store_table_metadata(RESULT, CONTEXT),
+                    **codec.manifest_entries(peers_manifest),
+                }
+            )
+            judge = threading.Thread(target=lambda: tables.has_table(name))
+            judge.start()
+            judge.join()
+        return new_manifest(*args, **kwargs)
+
+    monkeypatch.setattr(codec, "new_manifest", recorded_meanwhile)
+    with tables.operation():
+        with pytest.raises(SpiralStoreTableCollisionError):
+            tables.write(name, rows(["a0"]))
+    assert interfered == [True]
+    kept = codec.read_manifest(_table(name).get_metadata(), RESULT)
+    assert kept is not None and kept.schema.equals(peers_manifest.schema)
+    assert _table(name).scan().to_table().num_rows == 0

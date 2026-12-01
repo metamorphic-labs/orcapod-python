@@ -819,6 +819,16 @@ class ConnectorArrowDatabase:
             self._connector.validate_records(records)
 
         record_key = self._get_record_key(record_path)
+        if store is not None:
+            # One data context per store table, as its write requires: rows of another
+            # one than those pending for the table are refused here, never buffered.
+            pending = self._pending_batches.get(record_key)
+            if pending is not None:
+                from orcapod.contexts.stored import require_same_data_context
+
+                require_same_data_context(
+                    store.data_context(records), store.data_context(pending)
+                )
         committed_table = None
         pending_owner_key: tuple[str, str] | None = None
         if self._sql_store is not None:
