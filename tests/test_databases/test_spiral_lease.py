@@ -1,0 +1,535 @@
+"""Exercise generation leases against the local SDK fake."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pyarrow as pa
+import pytest
+
+from orcapod.databases.spiraldb_connector import SpiralDBConnector
+from orcapod.databases.spiraldb_lease import (
+    LeaseBusyError,
+    LeaseError,
+    acquire,
+    check,
+    clear,
+    release,
+)
+from orcapod.databases.store_table_names import (
+    SPIRAL_LEASE_KEY_PREFIX,
+    STORE_TABLE_NAME_PREFIX,
+    is_spiral_lease_table_name,
+    spiral_lease_table_name,
+    store_table_name,
+)
+from tests.test_databases import fake_spiral_sdk as fake
+
+_PROJECT = "project"
+_DATASET = "dataset"
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Iterator[fake.FakeClient]:
+    """Install the fake for one test and return its SDK-shaped client."""
+    with fake.install(tmp_path):
+        yield fake.FakeClient()
+
+
+def test_take_check_release_and_retake(client: fake.FakeClient) -> None:
+    first = acquire(client, _PROJECT, _DATASET, owner="first run")
+    check(client, first)
+    release(client, first)
+    release(client, first)
+    second = acquire(client, _PROJECT, _DATASET, owner="second run")
+    assert second.table_id != first.table_id
+    release(client, first)
+    check(client, second)
+    with pytest.raises(LeaseError, match="released"):
+        check(client, first)
+
+
+def test_crashed_holder_refuses_until_manually_cleared(client: fake.FakeClient) -> None:
+    first = acquire(client, _PROJECT, _DATASET, owner="same owner")
+    other = fake.FakeClient()
+    for _ in range(2):
+        with pytest.raises(LeaseBusyError) as refused:
+            _ = acquire(other, _PROJECT, _DATASET, owner="same owner")
+        message = str(refused.value)
+        assert _DATASET in message
+        assert first.table_id in message
+        assert "same owner" in message
+        assert "confirm_writer_stopped=True" in message
+    with pytest.raises(ValueError, match="stopped"):
+        clear(other, first.table_id, confirm_writer_stopped=False)
+    check(client, first)
+    clear(other, first.table_id, confirm_writer_stopped=True)
+    second = acquire(other, _PROJECT, _DATASET, owner="next run")
+    clear(other, first.table_id, confirm_writer_stopped=True)
+    check(other, second)
+    with pytest.raises(LeaseError, match="released"):
+        check(client, first)
+
+
+@pytest.mark.parametrize("winner_releases", [False, True])
+def test_two_writers_that_observed_the_same_generation(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, winner_releases: bool
+) -> None:
+    create = fake.FakeProject.create_keyed_table
+    attempted: list[str] = []
+
+    def racing_create(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        attempted.append(name)
+        if len(attempted) == 1:
+            other = fake.FakeClient()
+            winner = acquire(other, _PROJECT, _DATASET, owner="winner")
+            check(other, winner)
+            if winner_releases:
+                release(other, winner)
+        return create(project, dataset, name, key_schema, exist_ok=exist_ok)
+
+    monkeypatch.setattr(fake.FakeProject, "create_keyed_table", racing_create)
+    with pytest.raises(LeaseBusyError, match="winner") as refused:
+        _ = acquire(client, _PROJECT, _DATASET, owner="loser")
+    assert attempted == [spiral_lease_table_name(1)] * 2
+    if winner_releases:
+        assert "Retry acquisition" in str(refused.value)
+        assert "confirm_writer_stopped=True" not in str(refused.value)
+        check(client, acquire(client, _PROJECT, _DATASET, owner="loser retry"))
+    else:
+        assert "confirm_writer_stopped=True" in str(refused.value)
+
+
+def test_crash_between_create_and_owner_record(client: fake.FakeClient) -> None:
+    # A process that stops after exclusive creation leaves only its claim key.
+    key = f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}"
+    _ = client.project(_PROJECT).create_keyed_table(
+        _DATASET,
+        spiral_lease_table_name(1),
+        pa.schema([pa.field(key, pa.large_string(), nullable=False)]),
+    )
+    with pytest.raises(LeaseBusyError, match="owner unknown") as refused:
+        _ = acquire(client, _PROJECT, _DATASET, owner="second")
+    clear(client, refused.value.table_id, confirm_writer_stopped=True)
+    check(client, acquire(client, _PROJECT, _DATASET, owner="third"))
+
+
+def test_stale_clear_cannot_be_overwritten_by_late_owner_record(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    append = fake.FakeKeyedTable.append
+    ids: list[str] = []
+
+    def clear_before_append(
+        table: fake.FakeKeyedTable, rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        if not ids:
+            ids.append(table.resource_id)
+            clear(client, table.resource_id, confirm_writer_stopped=True)
+            next_lease = acquire(client, _PROJECT, _DATASET, owner="next")
+            ids.append(next_lease.table_id)
+        return append(table, rows)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", clear_before_append)
+    with pytest.raises(LeaseError, match="released"):
+        _ = acquire(client, _PROJECT, _DATASET, owner="old")
+    with pytest.raises(LeaseBusyError) as refused:
+        _ = acquire(client, _PROJECT, _DATASET, owner="third")
+    assert refused.value.table_id == ids[-1]
+
+
+@pytest.mark.parametrize("reply", ["timeout", "conflict"])
+def test_create_reply_reconciles_the_callers_token(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    create = fake.FakeProject.create_keyed_table
+
+    def lose_reply(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        _ = create(project, dataset, name, key_schema, exist_ok=exist_ok)
+        if reply == "conflict":
+            return create(project, dataset, name, key_schema, exist_ok=exist_ok)
+        raise TimeoutError("lost reply")
+
+    monkeypatch.setattr(fake.FakeProject, "create_keyed_table", lose_reply)
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    check(client, holder)
+
+
+def test_create_reply_reports_an_unexpected_claim_token(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create = fake.FakeProject.create_keyed_table
+    other_key = f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}"
+
+    def return_another_claim(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        _key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        schema = pa.schema([pa.field(other_key, pa.large_string(), nullable=False)])
+        return create(project, dataset, name, schema, exist_ok=exist_ok)
+
+    monkeypatch.setattr(fake.FakeProject, "create_keyed_table", return_another_claim)
+    with pytest.raises(LeaseError, match="Unexpected claim token"):
+        _ = acquire(client, _PROJECT, _DATASET, owner="first")
+
+
+@pytest.mark.parametrize("own_claim", [True, False])
+def test_create_interruption_releases_only_the_callers_claim(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, own_claim: bool
+) -> None:
+    create = fake.FakeProject.create_keyed_table
+    interrupted = KeyboardInterrupt("create reply interrupted")
+
+    def interrupt_create(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        if not own_claim:
+            other_key = f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}"
+            key_schema = pa.schema(
+                [pa.field(other_key, pa.large_string(), nullable=False)]
+            )
+        _ = create(project, dataset, name, key_schema, exist_ok=exist_ok)
+        raise interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeProject, "create_keyed_table", interrupt_create)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+        assert caught.value is interrupted
+
+    if own_claim:
+        check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+    else:
+        with pytest.raises(LeaseBusyError, match="owner unknown"):
+            _ = acquire(client, _PROJECT, _DATASET, owner="next")
+
+
+@pytest.mark.parametrize("owner_reply", ["lost", "failed", "interrupted"])
+def test_acquire_recovers_or_releases_after_owner_write_error(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, owner_reply: str
+) -> None:
+    append = fake.FakeKeyedTable.append
+
+    def fail_owner_write(
+        table: fake.FakeKeyedTable, rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        if rows.column("owner").null_count == rows.num_rows:
+            return append(table, rows)
+        if owner_reply == "lost":
+            _ = append(table, rows)
+        if owner_reply == "interrupted":
+            raise KeyboardInterrupt
+        raise TimeoutError("owner write reply unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "append", fail_owner_write)
+        if owner_reply == "lost":
+            holder = acquire(client, _PROJECT, _DATASET, owner="writer")
+            check(client, holder)
+            release(client, holder)
+        elif owner_reply == "interrupted":
+            with pytest.raises(KeyboardInterrupt):
+                _ = acquire(client, _PROJECT, _DATASET, owner="interrupted")
+        else:
+            with pytest.raises(LeaseError, match="no owner record"):
+                _ = acquire(client, _PROJECT, _DATASET, owner="failed")
+
+    check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+
+
+@pytest.mark.parametrize("failed_call", ["open", "scan", "scan_after_write_error"])
+def test_acquire_releases_after_verification_error(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, failed_call: str
+) -> None:
+    append = fake.FakeKeyedTable.append
+    unavailable_error = TimeoutError("verification unavailable")
+
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise unavailable_error
+
+    def lose_owner_reply(
+        table: fake.FakeKeyedTable, rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        result = append(table, rows)
+        if rows.column("owner").null_count == 0:
+            raise TimeoutError("owner write reply unavailable")
+        return result
+
+    with monkeypatch.context() as patch:
+        if failed_call == "open":
+            patch.setattr(fake.FakeClient, "keyed_table_by_id", unavailable)
+        else:
+            patch.setattr(fake.FakeKeyedTable, "scan", unavailable)
+        if failed_call == "scan_after_write_error":
+            patch.setattr(fake.FakeKeyedTable, "append", lose_owner_reply)
+        with pytest.raises(TimeoutError, match="verification unavailable") as caught:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+        assert caught.value is unavailable_error
+    check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+
+
+def test_acquire_reports_cleanup_failure_with_generation_id(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(*_args: object) -> None:
+        raise TimeoutError("writes unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "append", unavailable)
+        with pytest.raises(LeaseError, match="no owner record") as failed:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+
+    with pytest.raises(LeaseBusyError) as refused:
+        _ = acquire(client, _PROJECT, _DATASET, owner="next")
+    assert any(
+        "Releasing the failed acquisition also failed" in note
+        and refused.value.table_id in note
+        for note in failed.value.__notes__
+    )
+    clear(client, refused.value.table_id, confirm_writer_stopped=True)
+    check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_release_reply_lost(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, landed: bool
+) -> None:
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    append = fake.FakeKeyedTable.append
+
+    def lose_reply(table: fake.FakeKeyedTable, rows: pa.Table) -> fake.FakeKeyedTable:
+        if landed:
+            _ = append(table, rows)
+        raise TimeoutError("lost reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "append", lose_reply)
+        if landed:
+            release(client, holder)
+        else:
+            with pytest.raises(LeaseError, match=holder.table_id):
+                release(client, holder)
+    if landed:
+        check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+    else:
+        with pytest.raises(LeaseBusyError):
+            _ = acquire(client, _PROJECT, _DATASET, owner="next")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_numbered_lease_tables_are_hidden_but_store_tables_are_visible(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, reverse: bool
+) -> None:
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    lease_name = spiral_lease_table_name(1)
+    full_path = [lease_name, "records"]
+    names = [
+        store_table_name(path, hint_length=96, digest_length=64)
+        for path in (full_path, full_path[::-1])
+    ]
+    assert names[0] != names[1]
+    lookalike = f"{lease_name}report"
+    assert is_spiral_lease_table_name(lease_name)
+    assert not lease_name.startswith(STORE_TABLE_NAME_PREFIX)
+    assert not is_spiral_lease_table_name(lookalike)
+    key_schema = pa.schema([pa.field("id", pa.int64())])
+    for name in reversed(names) if reverse else names:
+        assert not is_spiral_lease_table_name(name)
+        data = client.project(_PROJECT).create_keyed_table(_DATASET, name, key_schema)
+        with pytest.raises(LeaseError, match=data.resource_id):
+            clear(client, data.resource_id, confirm_writer_stopped=True)
+    _ = client.project(_PROJECT).create_keyed_table(_DATASET, lookalike, key_schema)
+
+    monkeypatch.setattr(fake, "list_page_size", 1)
+    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+        assert connector.get_table_names() == sorted([*names, lookalike])
+        for name in [*names, lookalike]:
+            assert connector.lookup_table(name).key_columns == ["id"]
+        with pytest.raises(ValueError, match="reserved"):
+            _ = connector.lookup_table(lease_name)
+    check(client, holder)
+
+
+def test_release_and_clear_keep_the_generation_sequence_contiguous(
+    client: fake.FakeClient,
+) -> None:
+    first = acquire(client, _PROJECT, _DATASET, owner="first")
+    release(client, first)
+    second = acquire(client, _PROJECT, _DATASET, owner="second")
+    clear(client, second.table_id, confirm_writer_stopped=True)
+    third = acquire(client, _PROJECT, _DATASET, owner="third")
+    assert [
+        client.keyed_table(_PROJECT, _DATASET, spiral_lease_table_name(i)).resource_id
+        for i in range(1, 4)
+    ] == [first.table_id, second.table_id, third.table_id]
+    with pytest.raises(LeaseBusyError, match=third.table_id):
+        _ = acquire(client, _PROJECT, _DATASET, owner="fourth")
+
+
+def test_connector_reserves_generation_names_even_without_a_claim_key(
+    client: fake.FakeClient,
+) -> None:
+    name = spiral_lease_table_name(1)
+    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+        with pytest.raises(ValueError, match="reserved"):
+            connector.create_table_if_not_exists(name, [], "id")
+        with pytest.raises(ValueError, match="reserved"):
+            _ = connector.lookup_table(name)
+    table = client.project(_PROJECT).create_keyed_table(
+        _DATASET, name, pa.schema([pa.field("id", pa.int64())])
+    )
+    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+        assert connector.get_table_names() == []
+        with pytest.raises(ValueError, match="reserved"):
+            _ = connector.lookup_table(name)
+    with pytest.raises(LeaseError, match=table.resource_id):
+        _ = acquire(client, _PROJECT, _DATASET, owner="writer")
+    with pytest.raises(LeaseError, match=table.resource_id):
+        clear(client, table.resource_id, confirm_writer_stopped=True)
+    assert client.keyed_table_by_id(table.resource_id).version_id == table.version_id
+
+
+@pytest.mark.parametrize("past_generations", [0, 40])
+def test_listing_skips_generations_without_any_sdk_table_opens(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, past_generations: int
+) -> None:
+    for _ in range(past_generations):
+        release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
+    name = store_table_name(["records"], hint_length=96, digest_length=64)
+    _ = client.project(_PROJECT).create_keyed_table(
+        _DATASET, name, pa.schema([pa.field("id", pa.int64())])
+    )
+
+    def unexpected_open(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("listing opened a keyed table")
+
+    monkeypatch.setattr(fake.FakeClient, "keyed_table_by_id", unexpected_open)
+    monkeypatch.setattr(fake.FakeClient, "keyed_table", unexpected_open)
+    with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
+        assert connector.get_table_names() == [name]
+
+
+@pytest.mark.parametrize("dropped_generation", [1, 2])
+def test_manual_deletion_can_admit_a_second_holder(
+    client: fake.FakeClient, dropped_generation: int
+) -> None:
+    for _ in range(3):
+        release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
+    first = acquire(client, _PROJECT, _DATASET, owner="first")
+    name = spiral_lease_table_name(dropped_generation)
+    fake.ExternalProject(_PROJECT).drop_table(f"{_DATASET}.{name}")
+    second = acquire(client, _PROJECT, _DATASET, owner="second")
+    check(client, first)
+    check(client, second)
+    assert first.table_id != second.table_id
+
+
+def test_other_datasets_have_independent_leases(client: fake.FakeClient) -> None:
+    first = acquire(client, _PROJECT, _DATASET, owner="first")
+    second = acquire(client, _PROJECT, "other", owner="second")
+    assert first.table_id != second.table_id
+    check(client, first)
+    check(client, second)
+
+
+@pytest.mark.parametrize("late_create_wins", [False, True])
+def test_create_that_arrives_after_timeout_never_grants_a_second_lease(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, late_create_wins: bool
+) -> None:
+    create = fake.FakeProject.create_keyed_table
+    pending: list[tuple[fake.FakeProject, str, str, pa.Schema]] = []
+
+    def delay_create(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        assert not exist_ok
+        pending.append((project, dataset, name, key_schema))
+        raise TimeoutError("request still in flight")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeProject, "create_keyed_table", delay_create)
+        with pytest.raises(LeaseError, match="Could not confirm"):
+            _ = acquire(client, _PROJECT, _DATASET, owner="delayed")
+
+    other = fake.FakeClient()
+    if late_create_wins:
+        table = create(*pending[0])
+        with pytest.raises(LeaseBusyError, match=table.resource_id):
+            _ = acquire(other, _PROJECT, _DATASET, owner="second")
+    else:
+        holder = acquire(other, _PROJECT, _DATASET, owner="second")
+        with pytest.raises(fake.SpiralError, match="409"):
+            _ = create(*pending[0])
+        check(other, holder)
+
+
+def test_generation_search_uses_logarithmic_probes(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for _ in range(19):
+        release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
+    open_by_name = fake.FakeClient.keyed_table
+    probes: list[str] = []
+
+    def count_open(
+        instance: fake.FakeClient,
+        project: str,
+        dataset: str,
+        name: str,
+        *,
+        asof: int | None = None,
+    ) -> fake.FakeKeyedTable:
+        probes.append(name)
+        return open_by_name(instance, project, dataset, name, asof=asof)
+
+    monkeypatch.setattr(fake.FakeClient, "keyed_table", count_open)
+    current = acquire(client, _PROJECT, _DATASET, owner="current")
+    assert len(probes) <= 11
+    assert (
+        client.keyed_table(_PROJECT, _DATASET, spiral_lease_table_name(20)).resource_id
+        == current.table_id
+    )
+
+
+def test_lookup_error_never_licenses_creation(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(*_args: object) -> fake.FakeKeyedTable:
+        raise fake.SpiralError("remote service returned an unknown error (status 404)")
+
+    def never_create(*_args: object, **_kwargs: object) -> fake.FakeKeyedTable:
+        pytest.fail("acquire attempted creation without a confirmed missing generation")
+
+    monkeypatch.setattr(fake.FakeClient, "keyed_table", unavailable)
+    monkeypatch.setattr(fake.FakeProject, "create_keyed_table", never_create)
+    with pytest.raises(fake.SpiralError, match="404"):
+        _ = acquire(client, _PROJECT, _DATASET, owner="writer")
