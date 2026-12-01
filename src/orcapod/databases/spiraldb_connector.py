@@ -49,10 +49,7 @@ from orcapod.databases.spiraldb_schema_table import (
     describe_difference,
 )
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
-from orcapod.databases.store_table_names import (
-    is_spiral_lease_table_name,
-    spiral_lease_key_column,
-)
+from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import (
     NullInNonNullableColumnError,
     SpiralDBWriteNotSupportedError,
@@ -171,7 +168,7 @@ def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
         raise
 
 
-def _open_keyed_table(
+def open_keyed_table(
     client: Any,
     project_id: str,
     dataset: str,
@@ -183,6 +180,13 @@ def _open_keyed_table(
     SpiralDB has no error class for a missing table. Only its exact message for this
     name means "no such table"; a missing project, a refused sign-in or a transport
     failure has another and is raised.
+
+    Args:
+        client: The SDK client.
+        project_id: The project containing the table.
+        dataset: The dataset containing the table.
+        name: The plain table name.
+        health: Optional connector client health to update on failure.
     """
     with _service_call(f"open table {project_id}/{dataset}/{name}", health):
         try:
@@ -463,15 +467,10 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
         # A page can be empty before the last one.
         entries = cast("list[dict[str, str]]", page["items"])
         for entry in entries:
-            if entry["dataset"] != dataset:
-                continue
             name = entry["table"]
-            table_id = entry["id"]
-            if is_spiral_lease_table_name(name):
-                keys: Sequence[str] = client.keyed_table_by_id(table_id).key_columns
-                if spiral_lease_key_column(keys) is not None:
-                    continue
-            names[table_id] = name
+            if entry["dataset"] != dataset or is_spiral_lease_table_name(name):
+                continue
+            names[entry["id"]] = name
         following = page.get("nextPageToken")
         if following is None:
             return names
@@ -917,9 +916,7 @@ class SpiralDBConnector:
         self._schemas = SchemaTable(
             project_id,
             dataset,
-            lambda: _open_keyed_table(
-                client, project_id, dataset, SCHEMA_TABLE, health
-            ),
+            lambda: open_keyed_table(client, project_id, dataset, SCHEMA_TABLE, health),
             lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
             _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
@@ -944,12 +941,14 @@ class SpiralDBConnector:
         return _service_call(f"{doing} {self._qualified(table_name)}", self._health)
 
     def _require_user_table(self, table_name: str) -> None:
-        """Refuse the reserved name of the dataset's schema table."""
+        """Refuse names reserved for the dataset's internal tables."""
         if table_name == SCHEMA_TABLE:
             raise ValueError(
                 f"{SCHEMA_TABLE!r} is reserved: it is where Orcapod keeps the schemas of "
                 f"the tables of dataset {self._dataset!r}"
             )
+        if is_spiral_lease_table_name(table_name):
+            raise ValueError(f"{table_name!r} is reserved for SpiralDB writer leases")
 
     def get_table_names(self) -> list[str]:
         """Return all table names in this connector's dataset, sorted alphabetically.
@@ -973,11 +972,7 @@ class SpiralDBConnector:
         gone = sorted(
             row.table_name
             for i, row in recorded.items()
-            if i not in listed
-            and not (
-                is_spiral_lease_table_name(row.table_name)
-                and spiral_lease_key_column(row.key_columns) is not None
-            )
+            if i not in listed and not is_spiral_lease_table_name(row.table_name)
         )
         if gone:
             _warn_once(
@@ -1010,16 +1005,11 @@ class SpiralDBConnector:
             or "." in table_name
         ):
             raise SpiralDBTableNotFoundError(missing)
-        table = _open_keyed_table(
+        table = open_keyed_table(
             self._client, self._project_id, self._dataset, table_name, self._health
         )
         if table is None:
             raise SpiralDBTableNotFoundError(missing)
-        if (
-            is_spiral_lease_table_name(table_name)
-            and spiral_lease_key_column(table.key_columns) is not None
-        ):
-            raise ValueError(f"{table_name!r} is reserved for SpiralDB writer leases")
         return SpiralDBTable(self, table, table_name)
 
     def _recorded_schema(
@@ -1270,9 +1260,11 @@ class SpiralDBConnector:
         """Refuse to create a table: Orcapod does not write SpiralDB yet.
 
         Raises:
-            SpiralDBWriteNotSupportedError: Always (ITL-1186).
+            ValueError: If the name is reserved for an internal table.
+            SpiralDBWriteNotSupportedError: For user tables (ITL-1186).
         """
         self._require_open()
+        self._require_user_table(table_name)
         raise SpiralDBWriteNotSupportedError(_NO_WRITES)
 
     def existing_record_ids(

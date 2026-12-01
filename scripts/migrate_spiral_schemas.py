@@ -410,13 +410,13 @@ def require_own_schema_table(
 ) -> Any | None:
     """Return the dataset's schema table when this plan's write created it, ``None`` when
     there is none yet; refuse any other."""
-    from orcapod.databases.spiraldb_connector import _open_keyed_table
+    from orcapod.databases.spiraldb_connector import open_keyed_table
 
     if planned["schema_table"] is not None:
         raise MigrationError(
             f"{dataset}: {SCHEMA_TABLE} existed at the dry run ({planned['schema_table']})"
         )
-    table = _open_keyed_table(client, args.project, dataset, SCHEMA_TABLE)
+    table = open_keyed_table(client, args.project, dataset, SCHEMA_TABLE)
     noted = read_note(args).get(dataset)
     if (
         table is not None
@@ -445,10 +445,10 @@ def require_own_schema_table(
 
 def open_rows(client: Any, project: str, dataset: str) -> tuple[dict[str, Any], Any]:
     """Return the schema table's rows by table id and its marker, as stored now."""
-    from orcapod.databases.spiraldb_connector import _open_keyed_table
+    from orcapod.databases.spiraldb_connector import open_keyed_table
     from orcapod.databases.spiraldb_schema_table import read_rows, require_schema_table
 
-    table = _open_keyed_table(client, project, dataset, SCHEMA_TABLE)
+    table = open_keyed_table(client, project, dataset, SCHEMA_TABLE)
     if table is None or not require_schema_table(table):
         return {}, None
     return read_rows(table.scan().to_table().to_pylist())
