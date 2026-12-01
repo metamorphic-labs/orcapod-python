@@ -23,7 +23,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from threading import Lock
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import pyarrow as pa
@@ -42,6 +42,8 @@ from orcapod.databases._sql_store import (
     stored_path,
 )
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
+from orcapod.databases.spiraldb_connector import SpiralDBConnector
+from orcapod.databases.spiraldb_store_tables import StoreTables
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
     store_table_name,
@@ -68,6 +70,11 @@ from orcapod.utils.arrow_utils import (
     normalize_table_to_large_types,
     normalize_to_large_types,
 )
+
+if TYPE_CHECKING:
+    from orcapod.logical_types.protocols import (
+        TypeConverterProtocol as LogicalTypeConverterProtocol,
+    )
 
 #: The ``type`` of a connector database's saved configuration.
 CONNECTOR_DATABASE_TYPE = "connector_arrow_database"
@@ -107,6 +114,54 @@ def _arrow_schema_to_column_infos(schema: pa.Schema) -> list[ColumnInfo]:
     ]
 
 
+def _with_live_logical_types(records: pa.Table) -> pa.Table:
+    """Return ``records`` with every registered logical type given in storage form live.
+
+    For a SpiralDB store only (ITL-1840): its manifest records one form of each column.
+    A column in storage form carries its identifier as ``ARROW:extension:*`` field
+    metadata. When the default data context's type converter has the type registered,
+    the column is wrapped as that live type, the form the store reads back, so one
+    column is compared in one form. Any other column, an identifier no type is
+    registered for included, is kept exactly as given: nothing is registered here.
+    """
+    from orcapod.contexts import get_default_context
+
+    # The context's converter implements the logical-type side of
+    # ``logical_types.protocols.TypeConverterProtocol`` (as Delta's read uses it).
+    converter = cast(
+        "LogicalTypeConverterProtocol",
+        cast(object, get_default_context().type_converter),
+    )
+
+    def registered(name: bytes) -> bool:
+        try:
+            text = name.decode()
+        except UnicodeDecodeError:
+            return False  # no type is registered under bytes: kept as given
+        return converter.get_logical_type_by_arrow_extension_name(text) is not None
+
+    known = [
+        i
+        for i, field in enumerate(records.schema)
+        if (name := (field.metadata or {}).get(b"ARROW:extension:name")) is not None
+        and registered(name)
+    ]
+    if not known:
+        return records
+    wrapped = converter.apply_logical_types(records.select(known))
+    for i, position in enumerate(known):
+        field = wrapped.schema.field(i)
+        metadata = dict(field.metadata or {})
+        if isinstance(field.type, pa.BaseExtensionType):
+            # A wrapped column states its identifier in its type: not in metadata too.
+            _ = metadata.pop(b"ARROW:extension:name", None)
+            _ = metadata.pop(b"ARROW:extension:metadata", None)
+        records = records.set_column(
+            position, field.with_metadata(cast(Any, metadata)), wrapped.column(i)
+        )
+    return records
+
+
 def _alike(parts: list[pa.Table]) -> list[pa.Table]:
     """Stored and queued rows under one schema when they differ only in a column's
     nullability: a store may read a column back ``NOT NULL`` (PostgreSQL's primary
@@ -144,6 +199,11 @@ class ConnectorArrowDatabase:
     on ``flush()``. SQLite and PostgreSQL table names use a readable path hint
     and a digest of the full path. A catalog records the original path.
 
+    A ``SpiralDBConnector`` opened in store mode (private, ITL-1840) is read and
+    written through its store tables (``spiraldb_store_tables``): names computed from
+    the full path, identity and manifest in each table's metadata, rows through the
+    store codec. A plain ``SpiralDBConnector`` refuses every write, as before.
+
     Args:
         connector: A ``DBConnectorProtocol`` implementation providing the
             underlying DB access (connection, type mapping, queries, writes).
@@ -173,6 +233,13 @@ class ConnectorArrowDatabase:
         self._connector = connector
         self._sql_store: SQLStoreConnector | None = (
             connector if isinstance(connector, SQLStoreConnector) else None
+        )
+        # A SpiralDB connector in store mode; ``None`` for any other (ITL-1840).
+        self._spiral_connector: SpiralDBConnector | None = (
+            connector
+            if isinstance(connector, SpiralDBConnector)
+            and connector._store_tables() is not None  # pyright: ignore[reportPrivateUsage]  # the store's one reader and writer
+            else None
         )
         self.max_hierarchy_depth = max_hierarchy_depth
         self._path_prefix = _path_prefix
@@ -225,6 +292,17 @@ class ConnectorArrowDatabase:
                 connector, self._pending_commits
             )
 
+    @property
+    def _spiral(self) -> StoreTables | None:
+        """The SpiralDB store's tables, or ``None`` for any other connector.
+
+        Raises:
+            RuntimeError: If the store's connector has been closed.
+        """
+        if self._spiral_connector is None:
+            return None
+        return self._spiral_connector._store_tables()  # pyright: ignore[reportPrivateUsage]  # the store's one reader and writer
+
     def _discard_pending_state(self, key: str) -> None:
         """Forget indexes when an entire queued batch is discarded."""
         self._pending_skip_existing.pop(key, None)
@@ -237,6 +315,8 @@ class ConnectorArrowDatabase:
     def _get_record_key(self, record_path: tuple[str, ...]) -> str:
         full_path = self._plain_path(self._path_prefix + record_path)
         if self._sql_store is None:
+            if self._spiral_connector is not None:
+                self._validate_path_components(full_path)
             return "/".join(full_path)
         self._validate_path_components(full_path)
         return f"{self._sql_store.get_current_store_schema()}\0{'/'.join(full_path)}"
@@ -261,6 +341,8 @@ class ConnectorArrowDatabase:
 
     def _path_to_table_name(self, record_path: tuple[str, ...]) -> str:
         """Map a full record path to a name the connector can store."""
+        if (store := self._spiral) is not None:
+            return store.table_name(self._plain_path(record_path))
         if self._sql_store is not None and record_path:
             return store_table_name(
                 self._plain_path(record_path),
@@ -351,6 +433,8 @@ class ConnectorArrowDatabase:
         self, table_name: str, full_path: tuple[str, ...], *, schema: str | None
     ) -> tuple[str | None, str] | None:
         """Return the verified schema and name of a committed table."""
+        if (store := self._spiral) is not None:
+            return (None, table_name) if store.has_table(table_name) else None
         if self._sql_store is None:
             if table_name in self._connector.get_table_names():
                 return None, table_name
@@ -377,6 +461,9 @@ class ConnectorArrowDatabase:
         if table is None:
             return None
         schema, name = table
+        if (store := self._spiral) is not None:
+            batches = list(store.scan(name))
+            return pa.Table.from_batches(batches) if batches else None
         batches = list(
             self._connector.iter_batches(
                 f"SELECT * FROM {sql_table_identifier(name, schema)}"
@@ -392,6 +479,8 @@ class ConnectorArrowDatabase:
         """Return input IDs found in the committed table."""
         schema, name = table
         column = self.RECORD_ID_COLUMN
+        if (store := self._spiral) is not None:
+            return store.existing_record_ids(name, input_ids)
         if self._sql_store is not None:
             assert schema is not None
             return self._sql_store.existing_record_ids(
@@ -413,6 +502,15 @@ class ConnectorArrowDatabase:
             The table paths, relative to ``self.base_path``, sorted.
         """
         full_prefix = self._path_prefix + prefix
+        if (store := self._spiral) is not None:
+            full_prefix = self._plain_path(full_prefix)
+            pending = [self._record_path_from_key(key) for key in self._pending_batches]
+            return sorted(
+                {
+                    path[len(self._path_prefix) :]
+                    for path in store.table_paths(full_prefix, pending)
+                }
+            )
         if self._sql_store is not None:
             full_prefix = self._plain_path(full_prefix)
             stem = STORE_TABLE_NAME_PREFIX + table_name_hint(
@@ -531,12 +629,17 @@ class ConnectorArrowDatabase:
             UnstorableColumnError: For the first column the connector cannot
                 store, naming the connector, the column, its Arrow type and why.
         """
+        store = self._spiral
         for field in schema:
-            reason = self._connector.unstorable_column_reason(
-                field.name,
-                field.type,
-                primary_key=field.name == self.RECORD_ID_COLUMN,
-            )
+            primary_key = field.name == self.RECORD_ID_COLUMN
+            if store is not None:
+                reason = store.unstorable_column_reason(
+                    field.name, field.type, primary_key
+                )
+            else:
+                reason = self._connector.unstorable_column_reason(
+                    field.name, field.type, primary_key=primary_key
+                )
             if reason is not None:
                 raise UnstorableColumnError(
                     database_kind=type(self._connector).__name__,
@@ -601,6 +704,9 @@ class ConnectorArrowDatabase:
         Args:
             records: The rows (any number, none included) to check.
         """
+        if (store := self._spiral) is not None:
+            store.validate(records, None)
+            return
         self._connector.validate_records(records)
 
     def add_records(
@@ -652,7 +758,14 @@ class ConnectorArrowDatabase:
         table_name = self._path_to_table_name(full_path)
         self._require_table_name(table_name)
         records = normalize_table_to_large_types(records, keep_null=True)
-        self._connector.validate_records(records)
+        if (store := self._spiral) is not None:
+            # A logical type given in its storage form is the same column as one given
+            # live: compared, buffered and stored in one form. The rows' data context
+            # is checked against the one the table records, before they are buffered.
+            records = _with_live_logical_types(records)
+            store.validate(records, table_name)
+        else:
+            self._connector.validate_records(records)
 
         record_key = self._get_record_key(record_path)
         committed_table = None
@@ -770,6 +883,8 @@ class ConnectorArrowDatabase:
 
     def _column_info(self, table_name: str, schema: str | None) -> list[ColumnInfo]:
         """Inspect the relation selected by the catalog when a schema was verified."""
+        if (store := self._spiral) is not None:
+            return store.column_info(table_name)
         if self._sql_store is not None:
             return self._sql_store.get_column_info(table_name, schema=schema)
         return self._connector.get_column_info(table_name)
@@ -859,6 +974,8 @@ class ConnectorArrowDatabase:
         Read without rows from a connector that offers ``get_arrow_schema``
         (``SpiralDBConnector``); from any other, the schema of its first batch.
         """
+        if (store := self._spiral) is not None:
+            return store.arrow_schema(table_name)
         get_arrow_schema = getattr(self._connector, "get_arrow_schema", None)
         if callable(get_arrow_schema):
             return cast("pa.Schema", get_arrow_schema(table_name))
@@ -983,7 +1100,9 @@ class ConnectorArrowDatabase:
             record_path = self._record_path_from_key(record_key)
             table_name = self._path_to_table_name(record_path)
             self._require_table_name(table_name)
-            if self._sql_store is None:
+            if (store := self._spiral) is not None:
+                transaction = nullcontext((None, store.has_table(table_name)))
+            elif self._sql_store is None:
                 transaction = nullcontext(
                     (None, table_name in self._connector.get_table_names())
                 )
@@ -1033,6 +1152,11 @@ class ConnectorArrowDatabase:
         schema: str | None,
     ) -> None:
         """Check the current schema and write the ready rows."""
+        store = self._spiral
+        if store is not None:
+            # The rows against the table as it is now: it may have been made since
+            # they were buffered, recording another data context.
+            store.validate(pending, table_name)
         columns = _arrow_schema_to_column_infos(pending.schema)
         # Look up the held schema inside the write transaction (ITL-1367).
         existing = self._stored_columns(table_name, schema) if table_exists else None
@@ -1074,7 +1198,11 @@ class ConnectorArrowDatabase:
 
         # Another writer can commit an ID after it was checked at add time.
         # Use the connector's atomic insert-if-missing for both modes.
-        if self._sql_store is None:
+        if store is not None:
+            # Writes only the keys the table does not hold: a stored row is never
+            # overwritten (SpiralDB's append replaces a row of the same key).
+            store.write(table_name, pending)
+        elif self._sql_store is None:
             self._connector.create_table_if_not_exists(
                 table_name, columns, pk_column=self.RECORD_ID_COLUMN
             )
