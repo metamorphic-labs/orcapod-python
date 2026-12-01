@@ -1,0 +1,477 @@
+"""Job runs on a SpiralDB store: every table kind, the writer lease, save and load
+(ITL-1844).
+
+On the fake (``fake_spiral_sdk``); no live SpiralDB. Each job is run on a store
+(``SpiralDBConnector(..., store=True)``) and on Delta, and every stored table is
+compared: same paths, same rows, apart from the columns a run fills with its own time
+or a random id.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pytest
+
+from orcapod import PipelineJob, function_pod
+from orcapod.core.operators import SelectDataColumns
+from orcapod.core.sources.cached_source import CachedSource
+from orcapod.databases import (
+    ConnectorArrowDatabase,
+    DeltaTableDatabase,
+    SpiralDBConnector,
+)
+from orcapod.databases import spiraldb_lease
+from orcapod.databases.spiraldb_write_scope import take_lease
+from orcapod.databases.store_table_names import is_spiral_lease_table_name
+from orcapod.errors import SpiralDBStoreLeaseRequiredError
+from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.side_effects import SideEffectPod, sink_pod
+from orcapod.sources import ArrowTableSource
+from orcapod.types import CacheMode
+from tests.test_databases import fake_spiral_sdk as fake
+
+pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+
+JOB = "itl1844"
+LAYOUTS = ("odb_v3", "pdb_v2", "rdb_v1", "sdb_v2", "tdb_v2")
+# Filled by each run with its own time or a random id.
+VOLATILE = {
+    "__data_id",
+    "__pipeline_record_id",
+    "__pipeline_run_id",
+    "__pod_ts",
+    "__recorded_at",
+    "_source_total",
+    "_source_ratio",
+    "executed_at",
+    "pipeline_run_id",
+}
+
+calls: list[tuple[int, int]] = []
+delivered: list[int] = []
+
+
+@function_pod(output_keys=("total", "ratio"))
+def combine(x: int, y: int) -> tuple[int, float]:
+    calls.append((x, y))
+    return x + y, x / y
+
+
+def _deliver(total: int, ratio: float, ctx: Any) -> None:
+    delivered.append(total)
+
+
+def _rows(n: int = 3) -> pa.Table:
+    """Two tags and two data columns."""
+    schema = pa.schema(
+        [
+            pa.field("unit", pa.large_string(), nullable=False),
+            pa.field("trial", pa.int64(), nullable=False),
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("y", pa.int64(), nullable=False),
+        ]
+    )
+    return pa.table(
+        {
+            "unit": ["u1", "u2", "u1", "u2"][:n],
+            "trial": [1, 1, 2, 2][:n],
+            "x": [1, 2, 3, 4][:n],
+            "y": [5, 6, 7, 8][:n],
+        },
+        schema=schema,
+    )
+
+
+def _cached(cache: Any, table: pa.Table, *, order: str = "as given") -> CachedSource:
+    if order == "reversed":
+        table = table.select(list(reversed(table.column_names)))
+    return CachedSource(
+        ArrowTableSource(
+            table,
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+            source_id="trials",
+            record_id_columns=["unit", "trial"],
+        ),
+        cache_database=cache,
+    )
+
+
+def _job(
+    database: Any,
+    *,
+    result_database: Any = None,
+    table: pa.Table | None = None,
+    cache_mode: CacheMode = CacheMode.LOG,
+    order: str = "as given",
+) -> PipelineJob:
+    """Every table kind: a cached source (sdb), a function node (pdb, rdb), a logged
+    operator node (odb) and a sink (tdb)."""
+    job = PipelineJob(name=JOB, database=database, result_database=result_database)
+    with job:
+        source = _cached(database, _rows() if table is None else table, order=order)
+        out = combine.pod(source, label="combine")
+        SelectDataColumns(["total", "ratio"])(out, label="select")
+        sink = sink_pod(_deliver)
+        assert isinstance(sink, SideEffectPod)
+        sink.process(out, label="sink")
+    job.nodes["select"].attach_databases(
+        pipeline_database=database.at(JOB), cache_mode=cache_mode
+    )
+    return job
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Iterator[Path]:
+    calls.clear()
+    delivered.clear()
+    with fake.install(tmp_path):
+        yield tmp_path
+    calls.clear()
+    delivered.clear()
+
+
+def _store(dataset: str = "d") -> ConnectorArrowDatabase:
+    return ConnectorArrowDatabase(SpiralDBConnector("p", dataset, store=True))
+
+
+def _store_tables(dataset: str = "d") -> list[str]:
+    return sorted(
+        t["name"]
+        for t in fake.FakeClient()._store.tables()  # pyright: ignore[reportPrivateUsage]
+        if t["dataset"] == dataset and not is_spiral_lease_table_name(t["name"])
+    )
+
+
+def _lease_tables(dataset: str = "d") -> list[str]:
+    return sorted(
+        t["name"]
+        for t in fake.FakeClient()._store.tables()  # pyright: ignore[reportPrivateUsage]
+        if t["dataset"] == dataset and is_spiral_lease_table_name(t["name"])
+    )
+
+
+def _comparable(table: pa.Table) -> list[tuple[Any, ...]]:
+    kept = [c for c in sorted(table.column_names) if c not in VOLATILE]
+    return sorted(
+        (tuple(str(row[c]) for c in kept) for row in table.select(kept).to_pylist())
+    )
+
+
+def _same_tables(store: Any, delta: Any) -> None:
+    """Same paths, and in each the same rows, apart from the volatile columns."""
+    paths = sorted(store.list_table_paths())
+    assert paths == sorted(delta.list_table_paths())
+    for path in paths:
+        on_store = store.get_all_records(path)
+        on_delta = delta.get_all_records(path)
+        assert on_store is not None and on_delta is not None, path
+        assert on_store.schema.names == on_delta.schema.names, path
+        assert _comparable(on_store) == _comparable(on_delta), path
+
+
+def _run(job: PipelineJob, entry: str, **kwargs: Any) -> Any:
+    if entry == "sync":
+        return job.run(**kwargs)
+    if entry == "async orchestrator":
+        return job.run(orchestrator=AsyncPipelineOrchestrator(), **kwargs)
+    if entry == "run_async":
+        return asyncio.run(job.run_async(**kwargs))
+    assert entry == "node run"
+    for label in ("select", "sink"):
+        _ = job.nodes[label].run(**kwargs)
+    return None
+
+
+ENTRIES = ["sync", "async orchestrator", "run_async", "node run"]
+# Leases one run of an entry takes: a node run runs two nodes, each with its own.
+LEASES = {"sync": 1, "async orchestrator": 1, "run_async": 1, "node run": 2}
+
+
+# ------------------------------------------------------------ every table kind
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("order", ["as given", "reversed"])
+def test_every_table_kind_is_stored_as_on_delta(
+    root: Path, entry: str, order: str
+) -> None:
+    store = _store()
+    delta = DeltaTableDatabase(root / "delta")
+    for database in (store, delta):
+        _ = _run(_job(database, order=order), entry)
+    assert sorted(p[-1] for p in store.list_table_paths()) == sorted(LAYOUTS)
+    _same_tables(store, delta)
+    # Each run took the store's lease once and released it.
+    assert len(_lease_tables()) == LEASES[entry]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("dataset", ["other", "same"])
+def test_a_separate_result_database_is_stored_as_on_delta(
+    root: Path, entry: str, dataset: str
+) -> None:
+    """Results in a separate store, on another dataset (two leases) or on the same
+    dataset through another connector (one lease)."""
+    store, results = _store(), _store("r" if dataset == "other" else "d")
+    delta = DeltaTableDatabase(root / "delta")
+    delta_results = DeltaTableDatabase(root / "delta_results")
+    _ = _run(_job(store, result_database=results), entry)
+    _ = _run(_job(delta, result_database=delta_results), entry)
+    if dataset == "other":
+        _same_tables(store, delta)
+        _same_tables(results, delta_results)
+        assert len(_lease_tables("d")) == LEASES[entry]
+        assert len(_lease_tables("r")) == LEASES[entry]
+    else:
+        on_delta = sorted(
+            [*delta.list_table_paths(), *delta_results.list_table_paths()]
+        )
+        assert sorted(store.list_table_paths()) == on_delta
+        assert len(_lease_tables("d")) == LEASES[entry]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_new_input_and_a_replay_are_stored_as_on_delta(
+    root: Path, entry: str
+) -> None:
+    """A second run with one more row computes it alone; a REPLAY run of the operator
+    reads the operator cache back, on both databases alike."""
+    store = _store()
+    delta = DeltaTableDatabase(root / "delta")
+    for database in (store, delta):
+        _ = _run(_job(database, table=_rows(3)), entry)
+    calls.clear()
+    for database in (store, delta):
+        _ = _run(_job(database, table=_rows(4)), entry)
+    assert calls == [(4, 8), (4, 8)]
+    _same_tables(store, delta)
+    replayed = []
+    for database in (store, delta):
+        job = _job(database, table=_rows(4), cache_mode=CacheMode.REPLAY)
+        _ = _run(job, entry)
+        replayed.append(_comparable(job.nodes["select"].as_table()))
+    assert replayed[0] == replayed[1] and len(replayed[0]) == 4
+    _same_tables(store, delta)
+
+
+# ------------------------------------------------------------------ load only
+
+
+@pytest.mark.usefixtures("root")
+def test_a_loaded_job_reads_and_load_only_runs_take_no_lease(root: Path) -> None:
+    store = _store()
+    job = _job(store)
+    _ = job.run()
+    saved = root / "job.json"
+    job.save(saved)
+    text = saved.read_text()
+    assert '"store": true' in text
+    assert not any(word in text.lower() for word in ("secret", "token", "private"))
+    leases = _lease_tables()
+    loaded = PipelineJob.load(saved, database=_store())
+    for label in ("combine", "select"):
+        stored = loaded.nodes[label].as_source().as_table()
+        assert stored.num_rows == 3, label
+    # A load-only run of the loaded job writes nothing: it takes no lease. (Its cached
+    # source, over a connector database, is not rebuilt from the file.)
+    _ = loaded.run(load_only=True)
+    assert _lease_tables() == leases
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_load_only_run_over_a_cached_source_holds_its_lease(entry: str) -> None:
+    """A cached source writes its cache when checked or read, so a load-only run takes
+    the lease of the cache's store; it writes no node's table."""
+    store = _store()
+    _ = _job(store).run()
+    before = {p: store.get_all_records(p) for p in store.list_table_paths()}
+    job = _job(store, table=_rows(4))
+    _ = _run(job, entry, load_only=True)
+    assert len(_lease_tables()) == 1 + LEASES[entry]
+    for path, rows in before.items():
+        now = store.get_all_records(path)
+        assert now is not None and rows is not None
+        expected = 4 if path[-1] == "sdb_v2" else rows.num_rows
+        assert now.num_rows == expected, path
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(("saved_store", "given_store"), [(True, False), (False, True)])
+def test_load_refuses_a_spiraldb_connector_of_the_other_kind(
+    root: Path, saved_store: bool, given_store: bool
+) -> None:
+    saved = root / "job.json"
+    if saved_store:
+        _job(_store()).save(saved)
+    else:
+        delta = DeltaTableDatabase(root / "delta")
+        _job(delta).save(saved)
+        data = json.loads(saved.read_text())
+        data["bindings"]["database"] = ConnectorArrowDatabase(
+            SpiralDBConnector("p", "d")
+        ).to_config()
+        saved.write_text(json.dumps(data))
+    given = ConnectorArrowDatabase(SpiralDBConnector("p", "d", store=given_store))
+    with pytest.raises(ValueError, match="bindings.database.*store"):
+        _ = PipelineJob.load(saved, database=given)
+
+
+@pytest.mark.usefixtures("root")
+def test_the_store_flag_is_saved_without_credentials() -> None:
+    assert SpiralDBConnector("p", "d", store=True).to_config() == {
+        "connector_type": "spiraldb",
+        "project_id": "p",
+        "dataset": "d",
+        "overrides": None,
+        "store": True,
+    }
+    assert "store" not in SpiralDBConnector("p", "d").to_config()
+    rebuilt = SpiralDBConnector.from_config(
+        SpiralDBConnector("p", "d", store=True).to_config()
+    )
+    assert rebuilt._store_tables() is not None  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(TypeError, match="store must be True or False"):
+        _ = SpiralDBConnector("p", "d", store="yes")  # pyright: ignore[reportArgumentType]
+
+
+# ------------------------------------------------------------------ the lease
+
+
+def _held_by_another_writer(dataset: str = "d") -> Callable[[], None]:
+    """Hold the dataset's lease as another writer would; returns its release."""
+    _, release = take_lease(
+        SpiralDBConnector("p", dataset, store=True), "another writer"
+    )
+    return release
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("load_only", [False, True])
+def test_a_second_writer_is_refused_before_anything(
+    entry: str, load_only: bool
+) -> None:
+    release = _held_by_another_writer()
+    job = _job(_store())
+    with pytest.raises(spiraldb_lease.LeaseBusyError, match="another writer"):
+        _ = _run(job, entry, load_only=load_only)
+    assert _store_tables() == []
+    assert calls == [] and delivered == []
+    # Once the other writer releases, the run goes ahead.
+    release()
+    if not load_only:
+        _ = _run(job, entry)
+        assert len(calls) == 3
+
+
+@pytest.mark.usefixtures("root")
+def test_a_second_writer_on_the_result_database_is_refused() -> None:
+    release = _held_by_another_writer("r")
+    job = _job(_store(), result_database=_store("r"))
+    with pytest.raises(spiraldb_lease.LeaseBusyError):
+        _ = job.run()
+    assert _store_tables("d") == [] and _store_tables("r") == []
+    # The lease the run took on its own database was released.
+    _, own = take_lease(SpiralDBConnector("p", "d", store=True), "check")
+    own()
+    release()
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
+def test_the_lease_is_released_when_a_run_fails(entry: str) -> None:
+    @function_pod(output_keys="z")
+    def boom(x: int) -> int:
+        raise RuntimeError("boom")
+
+    store = _store()
+    job = PipelineJob(name=JOB, database=store)
+    with job:
+        source = _cached(store, _rows())
+        boom.pod(source.select_data_columns(["x"]), label="boom")
+    orchestrator = (
+        SyncPipelineOrchestrator(error_policy="fail_fast")
+        if entry == "sync"
+        else AsyncPipelineOrchestrator(error_policy="fail_fast")
+    )
+    with pytest.raises(Exception, match="boom"):
+        if entry == "run_async":
+            assert isinstance(orchestrator, AsyncPipelineOrchestrator)
+            _ = asyncio.run(job.run_async(orchestrator=orchestrator))
+        else:
+            _ = job.run(orchestrator=orchestrator)
+    # Released: another writer can take it.
+    _held_by_another_writer()()
+
+
+@pytest.mark.usefixtures("root")
+def test_a_failed_release_after_a_run_raises_and_the_tables_are_complete(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store()
+
+    def failing(client: Any, lease: Any) -> None:
+        raise spiraldb_lease.LeaseError("release lost")
+
+    monkeypatch.setattr(spiraldb_lease, "release", failing)
+    with pytest.raises(spiraldb_lease.LeaseError, match="release lost"):
+        _ = _job(store).run()
+    monkeypatch.undo()
+    delta = DeltaTableDatabase(root / "delta")
+    _ = _job(delta).run()
+    fresh = _store()
+    assert sorted(p[-1] for p in fresh.list_table_paths()) == sorted(LAYOUTS)
+    _same_tables(fresh, delta)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_failed_release_after_a_failed_run_is_noted_on_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @function_pod(output_keys="z")
+    def boom(x: int) -> int:
+        raise RuntimeError("boom")
+
+    def failing(client: Any, lease: Any) -> None:
+        raise spiraldb_lease.LeaseError("release lost")
+
+    store = _store()
+    job = PipelineJob(name=JOB, database=store)
+    with job:
+        boom.pod(_cached(store, _rows()).select_data_columns(["x"]), label="boom")
+    monkeypatch.setattr(spiraldb_lease, "release", failing)
+    with pytest.raises(RuntimeError, match="boom") as raised:
+        _ = job.run(orchestrator=SyncPipelineOrchestrator(error_policy="fail_fast"))
+    assert any("release lost" in note for note in raised.value.__notes__)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_store_write_outside_a_run_is_refused_before_anything() -> None:
+    store = _store()
+    with pytest.raises(SpiralDBStoreLeaseRequiredError, match="within a job run"):
+        _ = _cached(store, _rows()).as_table()
+    store.add_records(
+        ("t", "rdb_v1"),
+        pa.table(
+            {
+                "__record_id": pa.array([b"r0"], pa.large_binary()),
+                "v": [1],
+                "__data_context": ["std:v1:default"],
+            }
+        ),
+        record_id_column="__record_id",
+    )
+    with pytest.raises(SpiralDBStoreLeaseRequiredError):
+        store.flush()
+    assert _store_tables() == [] and _lease_tables() == []

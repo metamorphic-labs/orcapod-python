@@ -893,11 +893,13 @@ class SpiralDBConnector:
         dataset: Dataset within the project. Defaults to ``"default"``.
         overrides: Optional: ``{"server.url": "https://api.spiraldb.dev"}``, the address
             of the service. Any other key is refused.
-        _store: Open the dataset as a pipeline store (``spiraldb_store_tables``), for
+        store: Open the dataset as a job's pipeline store (ITL-1844), for
             ``ConnectorArrowDatabase``: tables named from their paths, rows through the
-            store codec. Private until the store is switched on (ITL-1446): such a
-            connector is not saved, and its tables are read and written only through
-            ``ConnectorArrowDatabase``.
+            store codec, one writer at a time (a job run takes the dataset's writer
+            lease, and a second writer is refused). Its tables are read and written only
+            through ``ConnectorArrowDatabase``, and only a job run writes them.
+            Provisional in 0.4.0: the store's table format and its lease may change in
+            a later version, which may not read tables written now.
     """
 
     def __init__(
@@ -906,8 +908,10 @@ class SpiralDBConnector:
         dataset: str = "default",
         overrides: dict[str, str] | None = None,
         *,
-        _store: bool = False,
+        store: bool = False,
     ) -> None:
+        if not isinstance(store, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # a saved or user value
+            raise TypeError(f"store must be True or False, got {store!r}")
         self._project_id = project_id
         self._dataset = dataset
         self._overrides = overrides
@@ -930,15 +934,15 @@ class SpiralDBConnector:
         )
         # Kept after ``close`` releases the store's tables, so a closed store connector
         # never acts as a plain one.
-        self._store_mode = _store
+        self._store_mode = store
         self._store: StoreTables | None = None
-        if _store:
+        if store:
             self._store = StoreTables(
                 client,
                 sp,
                 project_id,
                 dataset,
-                lambda name: _open_keyed_table(
+                lambda name: open_keyed_table(
                     client, project_id, dataset, name, health
                 ),
                 lambda: _list_keyed_tables(client, project_id, dataset),
@@ -965,6 +969,20 @@ class SpiralDBConnector:
             return None
         self._require_open()
         return self._store
+
+    def _writer_lease_key(self) -> tuple[str | None, str, str]:
+        """The dataset a writer lease is taken for: service address, project, dataset."""
+        return (_api_url(self._overrides), self._project_id, self._dataset)
+
+    def _writer_lease_target(self) -> tuple[Any, str, str]:
+        """What ``spiraldb_write_scope`` takes the writer lease with: the SDK client,
+        project and dataset.
+
+        Raises:
+            RuntimeError: If this connector has been closed.
+        """
+        self._require_open()
+        return (self._client, self._project_id, self._dataset)
 
     def _refuse_in_store_mode(self) -> None:
         """Refuse an operation on raw tables of a store-mode connector."""
@@ -1410,26 +1428,26 @@ class SpiralDBConnector:
     def to_config(self) -> dict[str, Any]:
         """Serialize connection configuration to a JSON-compatible dict.
 
+        No credential is saved: spiral-sdk signs in from its environment or saved
+        login.
+
         Returns:
             Dict with ``connector_type``, ``project_id``, ``dataset``, and
-            ``overrides`` keys.
+            ``overrides`` keys, and ``store: True`` for a store connector.
 
         Raises:
             RuntimeError: If this connector has been closed.
-            ValueError: If this connector is in store mode, which is not saved yet.
         """
-        if self._store_mode:
-            raise ValueError(
-                "a store-mode SpiralDB connector is not saved: the store is not "
-                "switched on yet (ITL-1446)"
-            )
         self._require_open()
-        return {
+        config: dict[str, Any] = {
             "connector_type": "spiraldb",
             "project_id": self._project_id,
             "dataset": self._dataset,
             "overrides": self._overrides,
         }
+        if self._store_mode:
+            config["store"] = True
+        return config
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> SpiralDBConnector:
@@ -1437,7 +1455,7 @@ class SpiralDBConnector:
 
         Args:
             config: Dict with ``connector_type``, ``project_id``, and optionally
-                ``dataset`` and ``overrides`` keys.
+                ``dataset``, ``overrides`` and ``store`` keys.
 
         Returns:
             A new, open SpiralDBConnector instance.
@@ -1454,4 +1472,5 @@ class SpiralDBConnector:
             project_id=config["project_id"],
             dataset=config.get("dataset", "default"),
             overrides=config.get("overrides"),
+            store=config.get("store", False),
         )

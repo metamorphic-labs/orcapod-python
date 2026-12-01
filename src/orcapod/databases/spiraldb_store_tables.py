@@ -25,9 +25,12 @@ from PR 595 onto ``main``'s database structure.
   metadata of each candidate (cached by table id): that is how stale layouts are found
   (ITL-954).
 
-One writer at a time, and no lease yet (ITL-1452): a first write re-reads the table just
-before recording it and never overwrites what that read shows, but without a
-compare-and-set two concurrent writers can still race in between.
+One writer at a time (ITL-1844): every write needs the dataset's writer lease
+(``spiraldb_lease``), handed in by the run that holds it (``spiraldb_write_scope``) and
+checked before each write; a write with none is refused
+(``SpiralDBStoreLeaseRequiredError``) before anything is created or written. A first write
+still re-reads the table just before recording it and never overwrites what that read
+shows.
 """
 
 from __future__ import annotations
@@ -45,7 +48,7 @@ import orcapod.databases.spiral_store as codec
 import orcapod.databases.spiral_store_identity as identity
 from orcapod.databases.spiral_store_identity import SpiralStoreTableCollisionError
 from orcapod.databases.store_table_names import require_store_path_domain
-from orcapod.errors import InputValidationError
+from orcapod.errors import InputValidationError, SpiralDBStoreLeaseRequiredError
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
@@ -182,6 +185,9 @@ class StoreTables:
         # name opened once and its handle reused. Empty outside an operation.
         # Kept per thread: an operation is one thread's call.
         self._now: threading.local = threading.local()
+        # The check of the writer lease a run holds for this dataset
+        # (``spiraldb_write_scope``); ``None`` when no run holds one.
+        self._lease_check: Callable[[], None] | None = None
 
     key_column: str = codec.KEY_COLUMN
     """The key column of every store table."""
@@ -619,6 +625,45 @@ class StoreTables:
 
     # ── writing ──────────────────────────────────────────────────────────────
 
+    def hold_lease(self, check: Callable[[], None]) -> None:
+        """Let this dataset be written under a lease a run holds (``spiraldb_write_scope``).
+
+        Args:
+            check: Verifies the lease is still held; raises if it is not.
+
+        Raises:
+            RuntimeError: If a lease is held for these tables already.
+        """
+        if self._lease_check is not None:
+            raise RuntimeError("these store tables are already written under a lease")
+        self._lease_check = check
+
+    def let_go_of_lease(self, check: Callable[[], None]) -> None:
+        """Stop writing under the lease ``hold_lease`` was given ``check`` for.
+
+        Args:
+            check: The check given to ``hold_lease``; any other leaves the lease held.
+        """
+        if self._lease_check is check:
+            self._lease_check = None
+
+    def _require_lease(self) -> None:
+        """Refuse a write unless a run holds the dataset's writer lease, and check it.
+
+        Raises:
+            SpiralDBStoreLeaseRequiredError: If no run holds the lease.
+            LeaseError: If the lease is no longer held (``spiraldb_lease.check``).
+        """
+        check = self._lease_check
+        if check is None:
+            raise SpiralDBStoreLeaseRequiredError(
+                f"no job run holds the writer lease of SpiralDB dataset "
+                f"{self._project_id}/{self._dataset}: a SpiralDB store is written only "
+                "within a job run (job.run(), job.run_async() or a job node's run()), "
+                "which takes the lease; nothing was written"
+            )
+        check()
+
     def _create_or_open(self, table_name: str) -> _KeyedTable:
         """The table at a computed name, created now if absent.
 
@@ -740,9 +785,14 @@ class StoreTables:
                 or not the one the table records (checked when they are buffered too).
             SpiralStoreTableCollisionError: If the table under the name is not this
                 path's store table.
+            SpiralDBStoreLeaseRequiredError: If no job run holds the dataset's writer
+                lease; nothing is written.
+            LeaseError: If the lease the run took is no longer held.
         """
         path = self._path_of(table_name)
         context = _one_data_context(records)
+        # Before anything is created or written: one writer per dataset (ITL-1844).
+        self._require_lease()
         # Opened by name afresh at the write, never through a handle opened earlier in
         # the operation: a caller's check may have run since (``outside_operation``),
         # and another writer may have stored a key, or the table may have been renamed
@@ -762,8 +812,8 @@ class StoreTables:
                     + "schema evolution is not supported"
                 )
             # The keys are read again at every write, also for ids the add found
-            # absent: until the one-writer lease (ITL-1452), another writer may have
-            # stored one since, and an append would replace its row.
+            # absent: the lease keeps other Orcapod writers out, but not a hand-made
+            # write, and an append would replace its row (fewer reads: ITL-1841).
             held = self._held_ids(opened.table, _ids(records))
             encoded = _encoded(_without_ids(records, held))
             if encoded.num_rows == 0:

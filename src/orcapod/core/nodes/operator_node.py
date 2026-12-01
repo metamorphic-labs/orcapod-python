@@ -2074,14 +2074,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
-        from orcapod.pipeline.node_run import (
-            check_sources,
-            depends_on_job_nodes,
-            refuse_unloadable_inputs,
-            run_with_dependencies,
-        )
+        from orcapod.pipeline.node_run import store_write_scope
         from orcapod.pipeline.restrictions import refuse_restriction_conflicts
-        from orcapod.pipeline.run_summary import warn_row_failures
         from orcapod.pipeline.source_consistency import (
             require_consistent_sources,
             require_live_source_bindings,
@@ -2095,6 +2089,29 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts([self])
+        # The writer leases of the SpiralDB stores the run may write are held from the
+        # source check to the end of the run; a second writer is refused (ITL-1844).
+        with store_write_scope([self], load_only=load_only):
+            return self._run_holding_leases(
+                load_only=load_only,
+                caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
+            )
+
+    def _run_holding_leases(self, *, load_only: bool, caller: Any) -> StreamView:
+        """``run`` from its source check on, the run's writer leases held.
+
+        Args:
+            load_only: As for ``run``.
+            caller: The frame of the ``run()`` caller, where a warning is shown.
+        """
+        from orcapod.pipeline.node_run import (
+            check_sources,
+            depends_on_job_nodes,
+            refuse_unloadable_inputs,
+            run_with_dependencies,
+        )
+        from orcapod.pipeline.run_summary import warn_row_failures
+
         # Every source feeding the run first takes in any new data (ITL-1102).
         unchecked = check_sources([self])
         if self.holds_current_run(load_only=load_only):
@@ -2105,7 +2122,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             )
             self._last_run = summary
             if not summary.ok:
-                warn_row_failures(summary, sys._getframe(1))  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown
+                warn_row_failures(summary, caller)
             return self._run_view(computed=False)
         if self._loaded:
             raise self._cannot_compute_error()

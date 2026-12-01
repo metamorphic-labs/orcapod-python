@@ -571,6 +571,46 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
+def spiraldb_store_mismatch(config: Any, given: Any) -> str | None:
+    """Why a database given at load cannot stand for a saved SpiralDB one, or ``None``.
+
+    A job saved on a SpiralDB store (``SpiralDBConnector(..., store=True)``, ITL-1844)
+    is loaded with a store connector, and one saved on a plain SpiralDB connector with
+    a plain one: the two read different tables. The project and dataset are not
+    compared (a job may be pointed at a copy).
+
+    Args:
+        config: The saved database configuration.
+        given: The database given to ``PipelineJob.load``.
+
+    Returns:
+        The reason, or ``None`` when they agree or either is not a SpiralDB database.
+    """
+    from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
+    from orcapod.databases.spiraldb_connector import SpiralDBConnector
+
+    if saved_connector_kind(config) != "spiraldb":
+        return None
+    if not isinstance(given, ConnectorArrowDatabase):
+        return None
+    connector = given._connector  # pyright: ignore[reportPrivateUsage]  # which connector the given database is over
+    if not isinstance(connector, SpiralDBConnector):
+        return None
+    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
+    saved_store = saved.get("store", False) is True
+    given_store = connector._store_mode  # pyright: ignore[reportPrivateUsage]  # whether it opens the dataset as a store
+    if saved_store == given_store:
+        return None
+    if saved_store:
+        return (
+            "the job was saved on a SpiralDB store: pass a store connector, "
+            "SpiralDBConnector(..., store=True)"
+        )
+    return (
+        "the job was saved on a plain SpiralDB connector: pass one without store=True"
+    )
+
+
 def _warn_unknown_resave_block(block: str) -> None:
     """Name the retained block without logging its type or values."""
     logger.warning("Saving unknown %s block unchanged. It may hold credentials.", block)

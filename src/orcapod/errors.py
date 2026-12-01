@@ -738,6 +738,16 @@ class SpiralDBWriteNotSupportedError(NotImplementedError):
     """
 
 
+class SpiralDBStoreLeaseRequiredError(RuntimeError):
+    """A SpiralDB store was written outside a job run (ITL-1844).
+
+    A store (``SpiralDBConnector(..., store=True)``) is written only while a job run
+    (``job.run()``, ``job.run_async()`` or a job node's ``run()``) holds the dataset's
+    writer lease. A write anywhere else (a ``CachedSource`` read outside a run, a
+    ``ConnectorArrowDatabase`` flushed directly) is refused before anything is written.
+    """
+
+
 class SpiralDBObserverNotSupportedError(SpiralDBWriteNotSupportedError):
     """A status or logging observer was given a SpiralDB store at setup (ITL-1540)."""
 

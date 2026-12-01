@@ -210,6 +210,92 @@ def run_sources(streams: Iterable[Any]) -> list[Any]:
     return found
 
 
+def _cache_databases(streams: Iterable[Any]) -> list[Any]:
+    """The databases of every ``CachedSource`` feeding ``streams`` (a cached source
+    writes its cache when it is checked or read), through wrapped sources and streams.
+    """
+    from orcapod.core.nodes.source_node import SourceJobNode
+    from orcapod.core.sources.cached_source import CachedSource
+
+    found: list[Any] = []
+    visited: list[Any] = []
+    pending = list(streams)
+    while pending:
+        stream = pending.pop(0)
+        if any(stream is seen for seen in visited):
+            continue
+        visited.append(stream)
+        if isinstance(stream, SourceJobNode):
+            if stream.bound_source is not None:
+                pending.append(stream.bound_source)
+            continue
+        if isinstance(stream, CachedSource):
+            found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the store a run must hold the lease of
+        inputs = getattr(stream, "live_source_inputs", None)
+        pending.extend(inputs or ())
+        pending.extend(getattr(stream, "upstreams", ()))
+    return found
+
+
+def _job_nodes_under(target: Any) -> list[Any]:
+    """``target`` and every job node it depends on."""
+    found: list[Any] = []
+    pending = [target]
+    while pending:
+        node = pending.pop()
+        if any(node is seen for seen in found) or not _is_job_node(node):
+            continue
+        found.append(node)
+        pending.extend(getattr(node, "upstreams", ()))
+    return found
+
+
+def store_write_scope(
+    streams: Sequence[Any],
+    *,
+    load_only: bool,
+    databases: Iterable[Any] = (),
+    owner: str | None = None,
+) -> Any:
+    """The writer leases a run holds on the SpiralDB stores it may write (ITL-1844).
+
+    A full run may write ``databases`` (a job's database and result database), the
+    databases of the job nodes in ``streams`` and of every job node they depend on, and
+    the cache of every ``CachedSource`` feeding them. A load-only run writes none of
+    the nodes' databases; it may still write a cached source's cache, which takes in
+    new rows when checked or read. Entered before the run checks its sources
+    (``spiraldb_write_scope.store_writes``).
+
+    Args:
+        streams: The nodes of the run, or the node whose ``run()`` it is.
+        load_only: Whether the run is load-only.
+        databases: The job's own databases, for a full run.
+        owner: Who holds the leases, shown to a refused second writer; by default
+            the job of the first of ``streams`` (``run_owner``).
+
+    Returns:
+        The context manager that holds the leases.
+    """
+    from orcapod.databases.spiraldb_write_scope import store_writes
+
+    written: list[Any] = []
+    if not load_only:
+        written.extend(databases)
+        nodes = [n for stream in streams for n in _job_nodes_under(stream)]
+        written.extend(_databases(nodes))
+    written.extend(_cache_databases(streams))
+    if owner is None:
+        owner = run_owner(_job_name(streams[0]) if streams else "")
+    return store_writes(written, owner=owner)
+
+
+def run_owner(name: str) -> str:
+    """The owner text of a run's writer leases: the job and the process."""
+    import os
+
+    return f"orcapod job {name or '(unnamed)'} run, process {os.getpid()}"
+
+
 def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:
     """Ask each source feeding ``streams`` once whether its data changed (ITL-1102).
 

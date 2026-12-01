@@ -1,7 +1,8 @@
 """A SpiralDB connector in store mode, under ``ConnectorArrowDatabase`` (ITL-1840).
 
-On the fake (``fake_spiral_sdk``); no live SpiralDB. Store mode is private: a
-``SpiralDBConnector`` built with ``_store=True``. The tests cover each table kind's
+On the fake (``fake_spiral_sdk``); no live SpiralDB. A ``SpiralDBConnector`` built
+with ``store=True``. Direct writes hold the dataset's writer lease for the whole test
+(``store(held=True)``), as a job run does for its own (ITL-1844). The tests cover each table kind's
 layout written and read back, the write rules of ITL-1386, refusals of tables that are
 not the store's, the data-context checks and the listing the stale-layout check uses.
 """
@@ -26,6 +27,8 @@ from orcapod.databases import spiral_store as codec
 from orcapod.databases import spiral_store_identity as identity
 from orcapod.databases.spiral_store_identity import SpiralStoreTableCollisionError
 from orcapod.databases.spiraldb_store_tables import StoreTables
+from orcapod.databases.spiraldb_write_scope import store_writes, take_lease
+from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import InputValidationError, SpiralDBWriteNotSupportedError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.side_effects import SideEffectPod, sink_pod
@@ -39,14 +42,34 @@ RESULT = ("my_fn", H, "v0", "python.function.v1", "rev1", "rdb_v1")
 utc = dt.timezone.utc
 
 
+# The writer lease each dataset written directly holds for the test: (check, release).
+_test_leases: dict[tuple[str, str], tuple[Any, Any]] = {}
+
+
 @pytest.fixture
 def root(tmp_path: Path) -> Iterator[Path]:
     with fake.install(tmp_path):
-        yield tmp_path
+        try:
+            yield tmp_path
+        finally:
+            for _, release in _test_leases.values():
+                release()
+            _test_leases.clear()
 
 
-def store(project: str = "p", dataset: str = "d") -> SpiralDBConnector:
-    return SpiralDBConnector(project, dataset, _store=True)
+def store(
+    project: str = "p", dataset: str = "d", *, held: bool = True
+) -> SpiralDBConnector:
+    """A store connector; ``held`` writes it directly under the dataset's writer lease,
+    taken once per test (a job run takes its own: pass ``held=False``)."""
+    connector = SpiralDBConnector(project, dataset, store=True)
+    if held:
+        lease = _test_leases.get((project, dataset))
+        if lease is None:
+            lease = take_lease(connector, "test")
+            _test_leases[(project, dataset)] = lease
+        tables_of(connector).hold_lease(lease[0])
+    return connector
 
 
 def tables_of(connector: SpiralDBConnector) -> StoreTables:
@@ -84,7 +107,12 @@ def _table(name: str) -> Any:
 
 
 def _tables() -> list[dict[str, Any]]:
-    return fake.FakeClient()._store.tables()  # pyright: ignore[reportPrivateUsage]
+    """The dataset tables, without the writer lease's generation tables."""
+    return [
+        t
+        for t in fake.FakeClient()._store.tables()  # pyright: ignore[reportPrivateUsage]
+        if not is_spiral_lease_table_name(t["name"])
+    ]
 
 
 # ------------------------------------------------------------------ write and read
@@ -862,15 +890,7 @@ def test_a_first_writer_keeps_the_rows_another_writer_stored_meanwhile(
     assert values == {b"r1": 0, b"r9": 101}
 
 
-# ------------------------------------------------------ private, plain, closed
-
-
-@pytest.mark.usefixtures("root")
-def test_a_store_mode_connector_is_not_saved() -> None:
-    with pytest.raises(ValueError, match="not saved"):
-        _ = store().to_config()
-    with pytest.raises(ValueError, match="not saved"):
-        _ = ConnectorArrowDatabase(store()).to_config()
+# ------------------------------------------------------ plain, closed
 
 
 @pytest.mark.usefixtures("root")
@@ -1004,12 +1024,14 @@ def _cleared() -> Iterator[None]:
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
 def test_every_table_kind_is_written_and_read_back(orchestrator: str) -> None:
     run = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
-    database = ConnectorArrowDatabase(store())
+    database = ConnectorArrowDatabase(store(held=False))
     _ = _job(database, SOURCE_ROWS).run(orchestrator=run[orchestrator]())
-    cached = _cached(database).as_table()
+    # A cached source read outside a job run writes under a lease held here.
+    with store_writes([database], owner="test"):
+        cached = _cached(database).as_table()
     assert sorted(calls) == [1, 2, 3] and sorted(delivered) == [2, 4, 6]
 
-    fresh = ConnectorArrowDatabase(store())
+    fresh = ConnectorArrowDatabase(store(held=False))
     paths = fresh.list_table_paths()
     assert sorted(p[-1] for p in paths) == sorted(LAYOUTS)
     for path in paths:
@@ -1025,7 +1047,8 @@ def test_every_table_kind_is_written_and_read_back(orchestrator: str) -> None:
     assert calls == [] and delivered == []
     assert sorted(again.nodes["dbl"].as_table()["double"].to_pylist()) == [2, 4, 6]
     assert sorted(again.nodes["sel"].as_table()["double"].to_pylist()) == [2, 4, 6]
-    assert _cached(fresh).as_table().equals(cached)
+    with store_writes([fresh], owner="test"):
+        assert _cached(fresh).as_table().equals(cached)
 
 
 @pytest.mark.usefixtures("root", "_cleared")
@@ -1034,7 +1057,7 @@ def test_a_new_input_adds_rows_to_every_table_and_keeps_the_others(
     orchestrator: str,
 ) -> None:
     run = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
-    database = ConnectorArrowDatabase(store())
+    database = ConnectorArrowDatabase(store(held=False))
     _ = _job(database, SOURCE_ROWS[:2]).run(orchestrator=run[orchestrator]())
     before = {
         p: database.get_all_records(p, record_id_column="__rid")
@@ -1042,7 +1065,7 @@ def test_a_new_input_adds_rows_to_every_table_and_keeps_the_others(
     }
     calls.clear()
     delivered.clear()
-    fresh = ConnectorArrowDatabase(store())
+    fresh = ConnectorArrowDatabase(store(held=False))
     _ = _job(fresh, SOURCE_ROWS).run(orchestrator=run[orchestrator]())
     assert calls == [3] and delivered == [6]
     for path, earlier in before.items():
@@ -1420,7 +1443,7 @@ def test_a_store_backed_job_holds_its_rows_and_reports_observer_losses(
         _database,  # pyright: ignore[reportPrivateUsage]
     )
 
-    database = ConnectorArrowDatabase(store())
+    database = ConnectorArrowDatabase(store(held=False))
     job = _job(database, SOURCE_ROWS)
 
     def run(**kwargs: Any) -> Any:
