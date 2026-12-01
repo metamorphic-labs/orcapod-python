@@ -7,7 +7,9 @@ code. See site/README.md.
 -->
 
 Database backends store pipeline results. The SQLite and PostgreSQL connectors support
-reads and writes through `ConnectorArrowDatabase`. The SpiralDB connector is read-only.
+reads and writes through `ConnectorArrowDatabase`. The SpiralDB connector reads, and writes
+only when opened as a job's store (`store=True`, provisional; see
+[SpiralDB as a Job's Database](../concepts/spiraldb-store.md)).
 
 **Provisional.** `ExtensionAwareDatabase` is expected to be integrated more closely with
 the underlying database classes (ITL-1539), so its public form may change.

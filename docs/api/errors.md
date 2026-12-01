@@ -132,6 +132,8 @@ These exceptions and warnings report storage, schema, and connector problems.
 
 ::: orcapod.errors.SpiralDBObserverNotSupportedError
 
+::: orcapod.errors.SpiralDBStoreLeaseRequiredError
+
 ::: orcapod.errors.SpiralDBSignInError
 
 ## Feature availability and stability

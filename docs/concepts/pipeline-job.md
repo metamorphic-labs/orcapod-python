@@ -277,8 +277,9 @@ refused. PostgreSQL also refuses column names and explicit table identifiers lon
 63 bytes, which it would truncate (`UnstorableTableNameError` for a table).
 SQLite and PostgreSQL stores generate table names within 63 bytes from the node's
 path, using a readable hint and a digest of the full path. A database on
-`SpiralDBConnector` refuses every write for now (`SpiralDBWriteNotSupportedError`): Orcapod
-reads SpiralDB only. The full list,
+`SpiralDBConnector` refuses every write (`SpiralDBWriteNotSupportedError`) unless it is opened
+as a store, `SpiralDBConnector(..., store=True)`: see
+[SpiralDB as a Job's Database](spiraldb-store.md). The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds
@@ -292,7 +293,8 @@ is attached to them, before anything runs:
 - every side-effect node, on SQLite;
 - every operator node with caching on (`CacheMode.LOG` or `REPLAY`), on SQLite: the SQLite
   connector has no column type for a timestamp (adding one is ITL-1482);
-- every node that stores anything, on SpiralDB.
+- every node that stores anything, on a plain SpiralDB connector (a SpiralDB store keeps
+  them all).
 
 An operator cache or cached source on a SQL connector is also refused when it is written, before
 anything is stored, if one of its own columns has a type or name the connector does not store. On

@@ -1,0 +1,125 @@
+# SpiralDB as a Job's Database
+
+A job can keep everything it stores in a SpiralDB dataset: function results, pipeline
+records, operator caches, cached sources and side-effect logs. Open the dataset as a
+**store** and give it to the job as any other database.
+
+!!! warning "Provisional in 0.4.0"
+    The SpiralDB store is provisional. The format of its tables (how a table is named,
+    what its metadata records, how values are encoded) and its writer lease may change in
+    a later version, and a later version may not read tables written now. Nothing of the
+    store enters a hash: a job's hashes, ids and stored paths are the same on SpiralDB as
+    on Delta.
+
+## Opening a store
+
+`SpiralDBConnector(project_id, dataset, store=True)` opens one dataset as a store. Wrap it
+in `ConnectorArrowDatabase` and use it as the job's database, its separate result
+database, or a cached source's database:
+
+<!-- docs-test: skip -->
+```python
+from orcapod import PipelineJob
+from orcapod.databases import ConnectorArrowDatabase, SpiralDBConnector
+
+store = ConnectorArrowDatabase(
+    SpiralDBConnector("my-project-123456", "pipeline_results", store=True)
+)
+job = PipelineJob(name="experiment", database=store)
+```
+
+Signing in is spiral-sdk's: the `SPIRAL_*` environment variables, or a saved
+`spiral login`. Without `store=True`, a `SpiralDBConnector` reads existing keyed tables
+(a `SpiralDBTableSource`) and writes nothing.
+
+Each stored table is one keyed table of the dataset, named from its path (a readable
+part of the path and a digest of all of it). Its metadata records the full path, the
+layout, the data context and the columns, so a table under that name that another
+writer made for something else is refused, never written over. The store reads and
+writes only the tables it made: it does not take over a table it did not write.
+
+## One writer at a time
+
+A store has one writer at a time. Every run of a job (`job.run()`, `job.run_async()`,
+a job node's `run()`, and a load-only run that reads a cached source) takes the
+dataset's **writer lease** before it checks a source, computes or writes anything, and
+releases it when it ends, also when it fails. A run whose database and result database
+are on one dataset takes one lease.
+
+While one run holds the lease, a second writer, in this process or another, is refused
+when its run starts, with `LeaseBusyError`. Nothing of its run has happened then: no
+source was checked, nothing computed, no table made. The error names the lease's table
+id and who holds it. The lease is refuse-only: the second writer does not wait and never
+takes the lease over, and a lease does not expire.
+
+<!-- docs-test: skip -->
+```python
+from orcapod.databases.spiraldb_lease import LeaseBusyError
+
+try:
+    job.run()
+except LeaseBusyError as refused:
+    print(refused)
+    # SpiralDB dataset 'pipeline_results' has a conflicting writer lease (owner ..., table ID ...). ...
+```
+
+Only a job run writes a store. A write anywhere else (a cached source read outside a
+run, a `ConnectorArrowDatabase` flushed directly) raises
+`SpiralDBStoreLeaseRequiredError` before anything is written. A load-only run of a job
+writes no node's table, so it takes a lease only for a cached source it reads.
+
+### A lease left behind
+
+A process that stops in the middle of a run (killed, or a lost connection) leaves its
+lease held, and every later run is refused. Once you are sure that writer has stopped,
+and every write it sent has settled, clear the lease by the table id the refusal named:
+
+<!-- docs-test: skip -->
+```python
+import spiral
+
+from orcapod.databases import spiraldb_lease
+
+spiraldb_lease.clear(
+    spiral.Client(), "<table id from the refusal>", confirm_writer_stopped=True
+)
+```
+
+Clearing the lease of a writer that is still running lets a second writer in while the
+first is still writing. Each lease is a small keyed table of the dataset; keep every
+one, also released ones: removing one by hand can let two writers in.
+
+## Saving and loading a job
+
+A job saved on a store records the connector (`connector_type`, project, dataset, the
+service address and `store: true`), never a credential. A connector is not rebuilt from
+a saved file: give it again when loading, as for every connector database:
+
+<!-- docs-test: skip -->
+```python
+loaded = PipelineJob.load(
+    "experiment.json",
+    database=ConnectorArrowDatabase(
+        SpiralDBConnector("my-project-123456", "pipeline_results", store=True)
+    ),
+)
+```
+
+A job saved on a store is loaded with a store connector, and one saved on a plain
+`SpiralDBConnector` with a plain one: the load refuses the other kind, since the two
+read different tables.
+
+## Limits
+
+- Each check of which rows a table holds reads the table's whole key column, and each
+  read of stored rows reads the whole table, so the cost of a run grows with the
+  table's history.
+- Only a job run writes a store: a cached source over a store is read within a run. A
+  way to hold the lease outside a run is planned (ITL-1849).
+- Status and logging observers do not write to SpiralDB: they raise
+  `SpiralDBObserverNotSupportedError` at setup; give them another database such as
+  Delta.
+- The store does not take over tables it did not write.
+- A column the store cannot keep (a null struct, a duration, a nested logical type) is
+  refused before anything of its table is written, naming the column. The other databases are compared type by type in
+  [Data types per database](../reference/database-types.md).
