@@ -46,6 +46,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from orcapod.databases.store_table_names import require_store_path_domain
 from orcapod.databases.utils import identity_node
 from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
@@ -219,11 +220,20 @@ and signed zeros; timestamps of every unit with their zone, ``datetime.max`` and
 # -------------------------------------------------------------- types, as declared
 
 
-def _without_identifier(field: pa.Field[Any]) -> dict[bytes, bytes]:
-    """The field's metadata without the two keys that hold a logical type identifier."""
+def _recorded_metadata(
+    field: pa.Field[Any], identifier: tuple[bytes, bytes] | None
+) -> dict[bytes, bytes]:
+    """The field's metadata as the manifest records it.
+
+    A logical type's identifier replaces the two keys that hold one. A plain field (no
+    identifier) keeps its metadata exactly, an ``ARROW:extension:metadata`` entry with
+    no extension name included: that entry names no type, so it is the user's.
+    """
     metadata = dict(field.metadata or {})
-    _ = metadata.pop(EXTENSION_NAME_KEY, None)
-    _ = metadata.pop(EXTENSION_METADATA_KEY, None)
+    if identifier is not None:
+        _ = metadata.pop(EXTENSION_NAME_KEY, None)
+        _ = metadata.pop(EXTENSION_METADATA_KEY, None)
+        metadata[EXTENSION_NAME_KEY], metadata[EXTENSION_METADATA_KEY] = identifier
     return metadata
 
 
@@ -249,9 +259,7 @@ def _logical_field(field: pa.Field[Any]) -> pa.Field[Any]:
         arrow_type, _types.is_binary_view
     ):
         raise VIEW.error()
-    metadata = _without_identifier(field)
-    if node.identifier is not None:
-        metadata[EXTENSION_NAME_KEY], metadata[EXTENSION_METADATA_KEY] = node.identifier
+    metadata = _recorded_metadata(field, node.identifier)
     return pa.field(
         field.name,
         arrow_utils.normalize_to_large_types(arrow_type, keep_null=True),
@@ -830,13 +838,14 @@ def new_manifest(
         The manifest.
 
     Raises:
-        UnstorableInSpiralError: If the schema cannot be stored, or a path component is
-            not UTF-8 or holds ``/`` or NUL.
+        UnstorableInSpiralError: If the schema cannot be stored, or the path is outside
+            the store path domain (``store_table_names.require_store_path_domain``,
+            which the table's identity record applies too).
     """
-    for part in record_path:
-        _require_utf8(part)
-        if "/" in part or "\0" in part:
-            raise UnstorableInSpiralError(f"the path component {part!r}")
+    try:
+        _ = require_store_path_domain(record_path)
+    except ValueError as exc:
+        raise UnstorableInSpiralError(str(exc)) from exc
     _require_utf8(kind)
     return StoreManifest(
         record_path, kind, logical_schema(schema), physical_schema(schema)
@@ -926,6 +935,10 @@ def read_manifest_bytes(recorded: bytes, record_path: tuple[str, ...]) -> StoreM
         raise ManifestError("the record path is not a list of strings")
     if not isinstance(kind, str):
         raise ManifestError("the kind is not text")
+    try:
+        _ = require_store_path_domain(cast("list[str]", path))
+    except ValueError as exc:
+        raise ManifestError(f"the recorded path is not a store path: {exc}") from exc
     if tuple(cast("list[str]", path)) != record_path:
         raise ManifestError(
             f"the table is recorded as {path}, not as {list(record_path)}"

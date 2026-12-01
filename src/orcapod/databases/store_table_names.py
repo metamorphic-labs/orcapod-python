@@ -12,6 +12,44 @@ SPIRAL_TABLE_NAME_LABEL = "spiral_table_name_v1"
 STORE_TABLE_NAME_PREFIX = "o1_"
 
 
+def require_store_path_domain(path: Sequence[str]) -> tuple[str, ...]:
+    """Refuse a full path that no store keeps; the one statement of the path domain.
+
+    A store table's full path is at least one component, and every component is a
+    non-empty string with a UTF-8 form that holds neither ``/`` nor NUL: the rule
+    every Orcapod database applies to a record path (the connector, in-memory and
+    Delta stores split a key at ``/``). Every writer and reader of a SpiralDB store
+    table's identity record and manifest applies it, so they accept and refuse the same
+    paths. Naming (``store_table_path_json``) encodes any path of strings.
+
+    Args:
+        path: The store's base path followed by its record path.
+
+    Returns:
+        The path, as a tuple.
+
+    Raises:
+        ValueError: If the path is outside the domain, naming the component.
+    """
+    components = tuple(path)
+    if not components:
+        raise ValueError("a store table path has at least one component")
+    for component in components:
+        if type(component) is not str or not component:
+            raise ValueError(f"a store table path component is {component!r}")
+        if "/" in component or "\0" in component:
+            raise ValueError(
+                f"a store table path component holds '/' or NUL: {component!r}"
+            )
+        try:
+            _ = component.encode()
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"a store table path component is not UTF-8 text: {component!r}"
+            ) from exc
+    return components
+
+
 def store_table_path_json(path: Sequence[str]) -> bytes:
     """Encode the full store path as a compact UTF-8 JSON array.
 

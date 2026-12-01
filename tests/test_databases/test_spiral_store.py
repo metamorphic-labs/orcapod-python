@@ -1157,7 +1157,7 @@ def wide_schema(columns: int = 200) -> pa.Schema:
 def test_a_manifest_of_200_columns_with_metadata() -> None:
     schema = wide_schema()
     assert len(schema) == 200
-    path = ("run", "a", "b", "", "é", '"', "\u2028")
+    path = ("run", "a", "b", " ", "é", '"', "\u2028")
     recorded = entries(schema, path)
     assert recorded.isascii()
     manifest = read(recorded, path)
@@ -1594,3 +1594,78 @@ def test_a_dictionary_of_a_logical_types_values_is_refused_as_unstorable(
     for call in (store.physical_schema, store.logical_schema, entries):
         with pytest.raises(store.UnstorableInSpiralError, match="'bad'"):
             _ = call(schema)
+
+
+# ------------------------------- independent review of PR 691 (10ac3d07d), round 1
+
+
+def test_extension_metadata_without_a_name_round_trips_through_chunks() -> None:
+    """Finding 1: ``ARROW:extension:metadata`` on a plain field (no extension name) names
+    no type; it is kept exactly, at the top of a column and nested, through the chunked
+    manifest and the rows."""
+    plain = {b"ARROW:extension:metadata": b"preserve"}
+    inner = pa.field("a", pa.int64(), True, {b"ARROW:extension:metadata": b"inner"})
+    schema = schema_of(
+        [
+            (KEY, pa.large_binary()),
+            pa.field("x", pa.int64(), True, plain),
+            pa.field("y", pa.large_string(), True, {**plain, b"note": b"n"}),
+            pa.field("s", pa.struct([inner]), True),
+        ]
+    )
+    rows = pa.Table.from_arrays(
+        [
+            pa.array([b"k", b"j"], pa.large_binary()),
+            pa.array([1, None]),
+            pa.array(["a", "b"], pa.large_string()),
+            pa.array([{"a": 1}, {"a": None}], schema.field("s").type),
+        ],
+        schema=schema,
+    )
+    loaded = store.read_manifest(store.manifest_entries(new(schema)), PATH)
+    assert loaded is not None
+    assert loaded.schema.equals(schema, check_metadata=True)
+    got = store.decode_rows(store.encode_rows(rows), loaded)
+    assert got.schema.equals(schema, check_metadata=True)
+    assert got.schema.field("x").metadata == plain
+    assert got.to_pylist() == rows.to_pylist()
+    # The entry counts in a comparison: a schema without it is another schema.
+    without = schema.set(1, pa.field("x", pa.int64()))
+    assert store.schema_difference(loaded.schema, without) is not None
+
+
+@pytest.mark.parametrize("target", [7_999, 8_000, 8_001, 15_999, 16_000, 16_001])
+def test_the_manifest_is_cut_every_8000_bytes(target: int) -> None:
+    """Finding 4: the chunk boundary is part of the format. A payload of exactly
+    ``target`` bytes (the free-text kind pads it) is cut into 8,000-byte chunks, the
+    header's digest is the SHA-256 of the whole payload, it reads back whatever order
+    the metadata comes in, and a missing or modified last chunk is refused."""
+    import hashlib
+
+    schema = schema_of(BASE)
+    base = len(store.manifest_bytes(store.new_manifest(PATH, "", schema)))
+    manifest = store.new_manifest(PATH, "k" * (target - base), schema)
+    payload = store.manifest_bytes(manifest)
+    assert len(payload) == target
+    entries_ = store.manifest_entries(manifest)
+    count = -(-target // 8_000)
+    chunks = [entries_[f"{store.MANIFEST_KEY}/{i}"] for i in range(count)]
+    assert [len(c) for c in chunks] == [8_000] * (count - 1) + [
+        target - 8_000 * (count - 1)
+    ]
+    assert set(entries_) == {
+        store.MANIFEST_KEY,
+        *(f"{store.MANIFEST_KEY}/{i}" for i in range(count)),
+    }
+    header = json.loads(entries_[store.MANIFEST_KEY])
+    assert header["chunks"] == count
+    assert header["payload_digest"] == hashlib.sha256(payload).hexdigest()
+    assert b"".join(chunks) == payload
+    backwards = dict(reversed(list(entries_.items())))
+    assert store.read_manifest(backwards, PATH) == manifest
+    last = f"{store.MANIFEST_KEY}/{count - 1}"
+    missing = {k: v for k, v in entries_.items() if k != last}
+    modified = {**entries_, last: entries_[last][:-1] + b"#"}
+    for broken in (missing, modified):
+        with pytest.raises(store.ManifestError):
+            _ = store.read_manifest(broken, PATH)
