@@ -10,6 +10,8 @@ import hashlib
 import json
 import random
 import re
+from collections.abc import Sequence
+from typing import overload
 
 import pyarrow as pa
 import pytest
@@ -371,3 +373,81 @@ def test_the_record_and_the_manifest_accept_the_same_paths(
     manifest = spiral_store.new_manifest(path, "k", _schema())
     entries = spiral_store.manifest_entries(manifest)
     assert spiral_store.read_manifest(entries, path) == manifest
+
+
+# ------------------------------------- CodeRabbit review of PR 691 (216f1982d)
+
+
+class _ShiftingPath(Sequence[str]):
+    """A path whose last component reads as another name after its first full read."""
+
+    def __init__(self) -> None:
+        """Start with ``("base", "rdb_v1")``, read once."""
+        self.reads = 0
+
+    def __len__(self) -> int:
+        """Two components."""
+        return 2
+
+    @overload
+    def __getitem__(self, index: int) -> str: ...
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[str]: ...
+    def __getitem__(self, index: int | slice) -> str | Sequence[str]:
+        """``rdb_v1`` as the last component on the first read, ``pdb_v2`` later."""
+        if isinstance(index, slice):
+            return [self[i] for i in range(2)][index]
+        if index < 0:
+            index += 2
+        if index not in (0, 1):
+            raise IndexError(index)
+        if index == 0:
+            return "base"
+        self.reads += 1
+        return "rdb_v1" if self.reads == 1 else "pdb_v2"
+
+
+def test_the_layout_is_the_last_component_of_the_path_recorded() -> None:
+    """Thread on spiral_store_identity.py:147: the layout is taken from the validated
+    snapshot of the path, so a path that reads differently later records one path."""
+    record = names.store_table_metadata(_ShiftingPath(), "std:v1:default")
+    found = names.read_store_table_metadata(record)
+    assert found is not None
+    assert (found.path, found.layout) == (("base", "rdb_v1"), "rdb_v1")
+
+
+def test_the_record_keeps_the_order_of_its_path_components() -> None:
+    """Thread on test_spiral_store_identity.py:315: the same components in two orders
+    are two recorded paths, each read back in the order given; the layout is fixed."""
+    first, second = ("base", "part", "rdb_v1"), ("part", "base", "rdb_v1")
+    one = names.store_table_metadata(first, "std:v1:default")
+    two = names.store_table_metadata(second, "std:v1:default")
+    assert one[names.PATH_KEY] != two[names.PATH_KEY]
+    assert one[names.LAYOUT_KEY] == two[names.LAYOUT_KEY] == b"rdb_v1"
+    for path, record in ((first, one), (second, two)):
+        found = names.read_store_table_metadata(record)
+        assert found is not None and found.path == path
+
+
+@pytest.mark.parametrize("kind", ["", "k", "é "])
+def test_a_manifest_kind_is_read_as_any_utf8_text(kind: str) -> None:
+    """Thread on spiral_store.py:937: an empty or non-ASCII kind still reads back."""
+    path = ("ok", "rdb_v1")
+    manifest = spiral_store.new_manifest(path, kind, _schema())
+    assert (
+        spiral_store.read_manifest_bytes(spiral_store.manifest_bytes(manifest), path)
+        == manifest
+    )
+
+
+def test_a_manifest_kind_with_no_utf8_form_is_refused_on_read() -> None:
+    """Thread on spiral_store.py:937: a JSON escape can give a kind with a lone
+    surrogate, which ``new_manifest`` refuses; the reader refuses it too."""
+    path = ("ok", "rdb_v1")
+    payload = spiral_store.manifest_bytes(
+        spiral_store.new_manifest(path, "k", _schema())
+    )
+    escaped = payload.replace(b'"kind":"k"', b'"kind":"\\udc00"')
+    assert escaped != payload
+    with pytest.raises(spiral_store.ManifestError, match="kind"):
+        _ = spiral_store.read_manifest_bytes(escaped, path)

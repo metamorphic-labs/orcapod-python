@@ -138,13 +138,14 @@ def store_table_metadata(
             empty, or an entry is over SpiralDB's entry limit
             (``MAX_METADATA_ENTRY_BYTES``).
     """
-    path_json = store_table_path_json(require_store_path_domain(path))
+    components = require_store_path_domain(path)  # one read of ``path``, kept
+    path_json = store_table_path_json(components)
     if not data_context_key:
         raise ValueError("a store table records the data context that created it")
     record = {
         STORE_KEY: STORE_FORMAT.encode(),
         PATH_KEY: path_json,
-        LAYOUT_KEY: path[-1].encode(),
+        LAYOUT_KEY: components[-1].encode(),
         DATA_CONTEXT_KEY: data_context_key.encode(),
     }
     for key, value in record.items():

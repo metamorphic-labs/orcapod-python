@@ -605,9 +605,8 @@ def _staged(rows: pa.Table, keys: list[str], stored: pa.Schema) -> pa.Table:
     for i, field in enumerate(rows.schema):  # nul, at every depth
         if _needs_decoding(field.type):
             # Stored as its values (``types``): decoded first, so its names are cut.
-            decoded = pa.chunked_array(
-                [_deep_decoded(c) for c in rows.column(i).chunks]
-            )
+            chunks = rows.column(i).chunks or [pa.array([], field.type)]  # no chunk
+            decoded = pa.chunked_array([_deep_decoded(c) for c in chunks])
             rows = rows.set_column(i, field.with_type(decoded.type), decoded)
             field = rows.schema.field(i)
         cut = _names_cut_at_nul(field.type)
