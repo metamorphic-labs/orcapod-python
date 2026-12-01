@@ -15,8 +15,12 @@ from PR 595 onto ``main``'s database structure.
   creation that stopped before its first rows) is new to any first writer.
 - Rows are encoded on write and decoded on read by the codec; a read gives the logical
   columns, logical types live.
-- Which of a set of record ids a table holds is answered by key: one read of the key
-  column over the range of the asked ids (``existing_record_ids``).
+- Which of a set of record ids a table holds is answered by one read of the key column
+  alone and a set intersection (``existing_record_ids``): never by a range of ids, which
+  would rely on how the service orders binary values.
+- A table's name is opened on every call (a table can be renamed and another made under
+  its name); what a table holding rows records is kept by its table id, and only once an
+  append to it succeeded or a read found its rows.
 - The store's tables are listed by one listing of the dataset, narrowed by name, and the
   metadata of each candidate (cached by table id): that is how stale layouts are found
   (ITL-954).
@@ -29,7 +33,7 @@ compare-and-set two concurrent writers can still race in between.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
@@ -99,11 +103,31 @@ class _Client(Protocol):
 
 @dataclass(frozen=True)
 class _Found:
-    """A store table that holds rows, with what its metadata records."""
+    """A store table that holds rows, with what its metadata records.
+
+    Attributes:
+        table_id: SpiralDB's id of the table.
+        record: Its identity record.
+        manifest: Its manifest.
+    """
 
     table_id: str
     record: identity.StoreTableRecord
     manifest: codec.StoreManifest
+
+
+@dataclass(frozen=True)
+class _Opened:
+    """A store table found under its name now: what it records, and the snapshot it
+    was opened as (every read and write of the call goes through that snapshot).
+
+    Attributes:
+        found: What the table records.
+        table: The snapshot opened under the name.
+    """
+
+    found: _Found
+    table: _KeyedTable
 
 
 class StoreTables:
@@ -111,7 +135,7 @@ class StoreTables:
 
     Args:
         client: A spiral-sdk client.
-        sdk: The spiral-sdk module (its error class and scan expressions).
+        sdk: The spiral-sdk module (its error class).
         project_id: The project.
         dataset: The dataset.
         open_table: Opens a keyed table by name; ``None`` when there is none.
@@ -137,7 +161,10 @@ class StoreTables:
         self._list_tables: Callable[[], dict[str, str]] = list_tables
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
         self._paths: dict[str, tuple[str, ...]] = {}
-        self._found: dict[str, _Found] = {}
+        # What a table that holds rows records, by its id: a table's key, record and
+        # manifest never change once it holds rows. Which table a name opens is asked
+        # on every call (a table can be renamed, and another made under its name).
+        self._found_by_id: dict[str, _Found] = {}
         self._records_by_id: dict[str, identity.StoreTableRecord] = {}
         # What each table recorded when it was last judged new (``_seen_manifest``): a
         # first write may record a table only as it was then.
@@ -151,7 +178,16 @@ class StoreTables:
     def unstorable_column_reason(
         self, name: str, arrow_type: pa.DataType, primary_key: bool
     ) -> str | None:
-        """Why the codec cannot keep a column, or ``None``."""
+        """Why the codec cannot keep a column.
+
+        Args:
+            name: The column's name.
+            arrow_type: Its Arrow type.
+            primary_key: Whether it is the record id column.
+
+        Returns:
+            The reason, or ``None`` when the codec keeps it.
+        """
         if primary_key:
             if name == codec.KEY_COLUMN and pa.types.is_large_binary(arrow_type):
                 return None
@@ -163,10 +199,31 @@ class StoreTables:
             return str(exc)
         return None
 
+    def data_context(self, records: pa.Table) -> str:
+        """Return the one data context of rows to store (``_one_data_context``).
+
+        Args:
+            records: The rows.
+
+        Returns:
+            Their data context key.
+
+        Raises:
+            ValueError: If the rows hold no data context column, a null or several
+                values in it.
+            InputValidationError: If the data context is not one this Orcapod has.
+        """
+        return _one_data_context(records)
+
     def validate(self, records: pa.Table, table_name: str | None) -> None:
         """Check rows to buffer: their one data context, the one the table at
-        ``table_name`` records when it holds rows (``None``: no table in particular),
-        and the codec on the last row of each key, as kept.
+        ``table_name`` records when it holds rows, and the codec on the last row of each
+        key, as kept.
+
+        Args:
+            records: The rows.
+            table_name: A name ``table_name`` returned, or ``None`` for no table in
+                particular.
 
         Raises:
             ValueError: If the rows hold no data context column, a null or several
@@ -174,20 +231,28 @@ class StoreTables:
             InputValidationError: If the data context is not one this Orcapod has,
                 or not the table's.
             UnstorableInSpiralError: If the codec refuses the rows.
+            SpiralStoreTableCollisionError: If the table under the name is not this
+                path's store table.
         """
         if records.num_rows == 0:
             return
         context = _one_data_context(records)
         if table_name is not None:
-            found = self._judge(table_name)
-            if found is not None:
-                _require_data_context(found, context)
+            opened = self._judge(table_name)
+            if opened is not None:
+                _require_data_context(opened.found, context)
         _ = codec.encode_rows(_last_of_each_key(records))
 
     # ── names ────────────────────────────────────────────────────────────────
 
     def table_name(self, path: tuple[str, ...]) -> str:
         """Return the table name of a full record path, and remember the path.
+
+        Args:
+            path: The full record path.
+
+        Returns:
+            The table's name.
 
         Raises:
             ValueError: If the path is outside the store path domain
@@ -208,38 +273,76 @@ class StoreTables:
             )
         return path
 
+    @contextmanager
+    def _about(self, table_name: str) -> Iterator[None]:
+        """Name the table on a refusal raised inside: a collision error is raised again
+        with the table, any other error gets a note naming it.
+
+        Args:
+            table_name: The table's name in the dataset.
+        """
+        try:
+            yield
+        except SpiralStoreTableCollisionError as exc:
+            if exc.table is not None:
+                raise
+            raise SpiralStoreTableCollisionError(
+                exc.reason, table=self._qualified(table_name)
+            ) from exc
+        except Exception as exc:
+            exc.add_note(f"SpiralDB store table {self._qualified(table_name)}")
+            raise
+
     # ── finding a table ──────────────────────────────────────────────────────
 
-    def _judge(self, table_name: str) -> _Found | None:
-        """Return the table at a name if it holds rows of this path; ``None`` if it is
-        absent or new: no rows yet, with or without a record (spec 2.5: any first
-        writer records it again). Only a found table is kept.
+    def _judge(self, table_name: str) -> _Opened | None:
+        """Return the table under a name now if it holds rows of this path; ``None`` if
+        it is absent or new: no rows yet, with or without a record (spec 2.5: any first
+        writer records it again).
+
+        The name is opened on every call, so a table renamed away, or replaced by
+        another under the name, is never read or written through an earlier answer;
+        what a table holding rows records is read once per table id.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+
+        Returns:
+            The table and what it records, or ``None``.
 
         Raises:
             SpiralStoreTableCollisionError: If the table's key is not the store's, it
                 records another path or format, or it holds rows without a manifest.
         """
-        found = self._found.get(table_name)
-        if found is not None:
-            return found
-        path = self._path_of(table_name)
+        with self._about(table_name):
+            return self._judge_table(table_name, self._path_of(table_name))
+
+    def _judge_table(self, table_name: str, path: tuple[str, ...]) -> _Opened | None:
+        """``_judge`` without naming the table on a refusal.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+            path: The full record path it was computed from.
+
+        Returns:
+            The table and what it records, or ``None``.
+        """
         table = self._open_table(table_name)
         if table is None:
             self._judged[table_name] = ("none", None)
             self._empty.discard(table_name)
             return None
-        self._require_key(table, table_name)
-        with self._service_call(f"read the metadata of {table_name}"):
+        known = self._found_by_id.get(str(table.resource_id))
+        if known is not None and known.record.path == path:
+            self._empty.discard(table_name)
+            return _Opened(known, table)
+        _require_key(table, self._service_call)
+        with self._service_call("read the metadata of a store table"):
             metadata = table.get_metadata()
-        try:
-            record = identity.read_store_table_metadata(metadata)
-            if record is not None:
-                identity.require_store_table_path(record, path)
-        except SpiralStoreTableCollisionError as exc:
-            raise SpiralStoreTableCollisionError(
-                exc.reason, table=self._qualified(table_name)
-            ) from exc
-        if not self._holds_rows(table):
+        record = identity.read_store_table_metadata(metadata)
+        if record is not None:
+            identity.require_store_table_path(record, path)
+        if not _holds_rows(table, self._service_call):
             # New: its first write records it, unless what it saw here changed.
             self._judged[table_name] = _seen_manifest(metadata, path)
             self._empty.add(table_name)
@@ -247,51 +350,24 @@ class StoreTables:
         try:
             manifest = None if record is None else codec.read_manifest(metadata, path)
         except codec.ManifestError as exc:
-            raise SpiralStoreTableCollisionError(
-                str(exc), table=self._qualified(table_name)
-            ) from exc
+            raise SpiralStoreTableCollisionError(str(exc)) from exc
         if record is None or manifest is None:
-            raise SpiralStoreTableCollisionError(
-                "it holds rows but no store manifest",
-                table=self._qualified(table_name),
-            )
+            raise SpiralStoreTableCollisionError("it holds rows but no store manifest")
         found = _Found(str(table.resource_id), record, manifest)
-        self._found[table_name] = found
+        self._found_by_id[found.table_id] = found
         self._empty.discard(table_name)
-        return found
+        return _Opened(found, table)
 
     def has_table(self, table_name: str) -> bool:
-        """Whether the store table at a computed name holds rows (and a manifest)."""
+        """Whether the store table at a computed name holds rows (and a manifest).
+
+        Args:
+            table_name: A name ``table_name`` returned.
+        """
         return self._judge(table_name) is not None
 
-    def _holds_rows(self, table: _KeyedTable) -> bool:
-        """Whether a keyed table has a row."""
-        with self._service_call("read a key of a store table"):
-            keys = table.scan([codec.KEY_COLUMN], limit=1).to_table()
-        return keys.num_rows > 0
-
-    def _require_key(self, table: _KeyedTable, table_name: str) -> None:
-        """Refuse a table whose key is not the store's: ``__record_id``, binary."""
-        key_type = None
-        if tuple(table.key_columns) == (codec.KEY_COLUMN,):
-            with self._service_call(f"read the schema of {table_name}"):
-                key_type = table.schema().field(codec.KEY_COLUMN).type
-        if key_type is not None and (
-            pa.types.is_binary(key_type) or pa.types.is_large_binary(key_type)
-        ):
-            return
-        if tuple(table.key_columns) == (codec.KEY_COLUMN,):
-            raise SpiralStoreTableCollisionError(
-                f"its key {codec.KEY_COLUMN!r} is {key_type}, not binary",
-                table=self._qualified(table_name),
-            )
-        raise SpiralStoreTableCollisionError(
-            f"its key columns are {list(table.key_columns)}, "
-            + f"not [{codec.KEY_COLUMN!r}]",
-            table=self._qualified(table_name),
-        )
-
     def _qualified(self, table_name: str) -> str:
+        """The table as ``"<project>/<dataset>/<table>"``."""
         return f"{self._project_id}/{self._dataset}/{table_name}"
 
     # ── listing ──────────────────────────────────────────────────────────────
@@ -305,6 +381,13 @@ class StoreTables:
         One listing of the dataset; the names that start as a table under ``prefix``
         must; then the record of each candidate, read once per table id. A listed table
         whose record is of a path with another name is refused.
+
+        Args:
+            prefix: The full path prefix.
+            pending: The full paths of tables with rows not written yet.
+
+        Returns:
+            The paths, sorted.
         """
         start = identity.spiral_store_table_name_prefix(prefix)
         found = {p for p in pending if p[: len(prefix)] == prefix}
@@ -313,7 +396,8 @@ class StoreTables:
         for table_id, table_name in listed.items():
             if not table_name.startswith(start):
                 continue
-            record = self._record_of(table_id, table_name)
+            with self._about(table_name):
+                record = self._record_of(table_id, table_name)
             if record is not None and record.path[: len(prefix)] == prefix:
                 found.add(record.path)
         return sorted(found)
@@ -324,42 +408,73 @@ class StoreTables:
         """The record of a listed table, read once per id; ``None`` without one.
 
         The name it is listed under now is checked against its record on every call,
-        the cached one included: a table renamed keeps its id."""
+        the cached one included: a table renamed keeps its id.
+
+        Args:
+            table_id: The listed table's id.
+            table_name: The name it is listed under.
+        """
         record = self._records_by_id.get(table_id)
         if record is None:
-            with self._service_call(f"read the metadata of {table_name}"):
+            with self._service_call("read the metadata of a store table"):
                 metadata = self._client.keyed_table_by_id(table_id).get_metadata()
-            try:
-                record = identity.read_store_table_metadata(metadata)
-            except SpiralStoreTableCollisionError as exc:
-                raise SpiralStoreTableCollisionError(
-                    exc.reason, table=self._qualified(table_name)
-                ) from exc
+            record = identity.read_store_table_metadata(metadata)
             if record is None:
                 return None  # never kept: its record may be written later
             self._records_by_id[table_id] = record
         if identity.spiral_store_table_name(record.path) != table_name:
             raise SpiralStoreTableCollisionError(
-                f"it records path {list(record.path)}, whose table has another name",
-                table=self._qualified(table_name),
+                f"it records path {list(record.path)}, whose table has another name"
             )
         return record
 
     # ── reading ──────────────────────────────────────────────────────────────
 
     def _require(self, table_name: str) -> _Found:
-        found = self._judge(table_name)
-        if found is None:
+        """What the table under a name records.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+
+        Raises:
+            KeyError: If no table under the name holds rows.
+        """
+        opened = self._judge(table_name)
+        if opened is None:
             raise KeyError(f"no store table {self._qualified(table_name)}")
-        return found
+        return opened.found
+
+    def recorded_schema(self, table_name: str) -> pa.Schema:
+        """The logical schema the table's manifest records, exactly as recorded: a
+        logical type in its storage form with the identifier bytes it was written with.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+
+        Raises:
+            KeyError: If the table holds no rows.
+        """
+        return self._require(table_name).manifest.schema
 
     def arrow_schema(self, table_name: str) -> pa.Schema:
-        """The schema rows of the table are read with: logical types live."""
+        """The schema rows of the table are read with: logical types live, field and
+        schema metadata as recorded.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+
+        Raises:
+            KeyError: If the table holds no rows.
+        """
         found = self._require(table_name)
         return _live(found.manifest.schema, found.record.data_context_key)
 
     def column_info(self, table_name: str) -> list[ColumnInfo]:
-        """The table's columns, as ``arrow_schema`` gives them."""
+        """The table's columns, as ``arrow_schema`` gives them.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+        """
         return [
             ColumnInfo(name=f.name, arrow_type=f.type, nullable=f.nullable)
             for f in self.arrow_schema(table_name)
@@ -368,17 +483,21 @@ class StoreTables:
     def scan(self, table_name: str) -> Iterator[pa.RecordBatch]:
         """Every row of the table, decoded; nothing for a table with no rows.
 
+        Args:
+            table_name: A name ``table_name`` returned.
+
         Raises:
             KeyError: If there is no table at the name.
         """
-        found = self._judge(table_name)
-        if found is None:
+        opened = self._judge(table_name)
+        if opened is None:
             if table_name in self._empty:
                 return  # it exists, with no rows
             raise KeyError(f"no store table {self._qualified(table_name)}")
+        found = opened.found
         schema = _live(found.manifest.schema, found.record.data_context_key)
-        with self._service_call(f"read {table_name}"):
-            stored = self._client.keyed_table_by_id(found.table_id).scan().to_table()
+        with self._about(table_name), self._service_call("read a store table"):
+            stored = opened.table.scan().to_table()
         if stored.num_rows == 0:
             return
         rows = codec.decode_rows(stored, found.manifest, schema)
@@ -389,39 +508,60 @@ class StoreTables:
     ) -> set[bytes]:
         """Return the ids among ``ids`` the table at ``table_name`` holds.
 
-        One read of the key column over the range from the smallest to the largest id
-        asked, filtered here; nothing else of the table is read. Nothing for a table
-        that is absent or holds no rows.
+        One read of the key column alone, and the intersection here. Never a range or
+        an ordering of the ids: how the service orders binary values is not measured,
+        and a range read in another order than the service's would miss stored ids (a
+        stored row would then be replaced). spiral-sdk 0.16.78 has no membership
+        expression, and an equality per id is one request per id or an expression as
+        long as the ids. Nothing for a table that is absent or holds no rows.
 
         Args:
             table_name: A name ``table_name`` returned.
             ids: Record ids.
+
+        Returns:
+            The ids the table holds.
         """
-        found = self._judge(table_name)
-        if found is None or not ids:
+        if not ids:
             return set()
-        asked = sorted(set(ids))
-        sdk = self._sdk
-        key = sdk.column(codec.KEY_COLUMN)
-        # The key is stored as ``binary`` (spiral-sdk reads it in its small variant).
-        low = sdk.gte(key, sdk.literal(asked[0], pa.binary()))
-        high = sdk.lte(key, sdk.literal(asked[-1], pa.binary()))
-        with self._service_call(f"read the keys of {table_name}"):
-            stored = (
-                self._client.keyed_table_by_id(found.table_id)
-                .scan([codec.KEY_COLUMN], filter=sdk.and_(low, high))
-                .to_table()
-            )
+        opened = self._judge(table_name)
+        if opened is None:
+            return set()
+        with self._about(table_name):
+            return self._held_ids(opened.table, ids)
+
+    def _held_ids(self, table: _KeyedTable, ids: Collection[bytes]) -> set[bytes]:
+        """The ids among ``ids`` a snapshot holds (``existing_record_ids``).
+
+        Args:
+            table: The snapshot opened under the table's name.
+            ids: Record ids.
+
+        Returns:
+            The ids it holds.
+        """
+        with self._service_call("read the keys of a store table"):
+            stored = table.scan([codec.KEY_COLUMN]).to_table()
         held = cast(
             "list[bytes]",
             stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
         )
-        return set(asked).intersection(held)
+        return set(ids).intersection(held)
 
     # ── writing ──────────────────────────────────────────────────────────────
 
     def _create_or_open(self, table_name: str) -> _KeyedTable:
-        """The table at a computed name, created now if absent."""
+        """The table at a computed name, created now if absent.
+
+        Args:
+            table_name: A name ``table_name`` returned.
+
+        Returns:
+            The table, as opened under the name after any creation.
+
+        Raises:
+            KeyError: If no table is under the name even after it was created.
+        """
         table = self._open_table(table_name)
         if table is not None:
             return table
@@ -440,7 +580,7 @@ class StoreTables:
         return table
 
     def _unchanged_since_judged(
-        self, table: _KeyedTable, table_name: str, path: tuple[str, ...], seen: _Seen
+        self, table: _KeyedTable, path: tuple[str, ...], seen: _Seen
     ) -> bool:
         """Whether a table opened to be recorded is still as it was judged new: an
         equivalent manifest (or none; compared by name, never by order or bytes) and no
@@ -452,33 +592,37 @@ class StoreTables:
         record the table between this read and the write. Concurrent writers are not
         supported until the lease (ITL-1452).
 
+        Args:
+            table: The table, opened under its name.
+            path: The full record path the name was computed from.
+            seen: What the table recorded when it was judged new.
+
+        Returns:
+            Whether it is unchanged.
+
         Raises:
             SpiralStoreTableCollisionError: If the table's identity record, read with
                 the manifest, is of another path or cannot be read: an identity is
                 never recorded over.
         """
-        with self._service_call(f"read the metadata of {table_name}"):
+        with self._service_call("read the metadata of a store table"):
             metadata = table.get_metadata()
-        try:
-            record = identity.read_store_table_metadata(metadata)
-            if record is not None:
-                identity.require_store_table_path(record, path)
-        except SpiralStoreTableCollisionError as exc:
-            raise SpiralStoreTableCollisionError(
-                exc.reason, table=self._qualified(table_name)
-            ) from exc
+        record = identity.read_store_table_metadata(metadata)
+        if record is not None:
+            identity.require_store_table_path(record, path)
         now = _seen_manifest(metadata, path)
-        return _same_seen(now, seen) and not self._holds_rows(table)
+        return _same_seen(now, seen) and not _holds_rows(table, self._service_call)
 
     def _require_same_manifest(
-        self,
-        table: _KeyedTable,
-        table_name: str,
-        path: tuple[str, ...],
-        manifest: codec.StoreManifest,
+        self, table: _KeyedTable, path: tuple[str, ...], manifest: codec.StoreManifest
     ) -> _Found:
         """Refuse a table another writer recorded since it was judged, unless it records
         the same manifest: another writer's record is never overwritten.
+
+        Args:
+            table: The table, opened under its name.
+            path: The full record path the name was computed from.
+            manifest: The manifest this writer would record.
 
         Returns:
             The table as it is recorded: its record and manifest stay, not this
@@ -488,24 +632,18 @@ class StoreTables:
             SpiralStoreTableCollisionError: If it records another path or manifest, or
                 holds rows without one.
         """
-        with self._service_call(f"read the metadata of {table_name}"):
+        with self._service_call("read the metadata of a store table"):
             metadata = table.get_metadata()
+        record = identity.read_store_table_metadata(metadata)
+        if record is not None:
+            identity.require_store_table_path(record, path)
         try:
-            record = identity.read_store_table_metadata(metadata)
-            if record is not None:
-                identity.require_store_table_path(record, path)
             current = None if record is None else codec.read_manifest(metadata, path)
-        except (SpiralStoreTableCollisionError, codec.ManifestError) as exc:
-            reason = (
-                exc.reason if isinstance(exc, SpiralStoreTableCollisionError) else exc
-            )
-            raise SpiralStoreTableCollisionError(
-                str(reason), table=self._qualified(table_name)
-            ) from exc
+        except codec.ManifestError as exc:
+            raise SpiralStoreTableCollisionError(str(exc)) from exc
         if record is None or current is None or not _same_manifest(current, manifest):
             raise SpiralStoreTableCollisionError(
-                "another writer recorded it since it was judged, with another manifest",
-                table=self._qualified(table_name),
+                "another writer recorded it since it was judged, with another manifest"
             )
         return _Found(str(table.resource_id), record, current)
 
@@ -515,6 +653,14 @@ class StoreTables:
         created or written. A stored row is never overwritten: ``ConnectorArrowDatabase``
         refuses a stored id when the rows are added (unless asked to skip it), and a key
         another writer stored since is left as that writer stored it.
+
+        What a table records is kept only once an append to it succeeded; a write that
+        fails forgets it, so the next call judges the table again as the service has it
+        (also when the service stored the rows before the error reached this client).
+
+        Args:
+            table_name: A name ``table_name`` returned.
+            records: The rows, record id column included.
 
         Raises:
             ValueError: If the rows hold no ``__data_context`` column, or several data
@@ -528,70 +674,148 @@ class StoreTables:
         """
         path = self._path_of(table_name)
         context = _one_data_context(records)
-        found = self._judge(table_name)
-        if found is None:
-            manifest = codec.new_manifest(path, path[-1], records.schema)
-            metadata = {
-                **identity.store_table_metadata(path, context),
-                **codec.manifest_entries(manifest),
-            }
-            encoded = _encoded(records)
-            if encoded.num_rows == 0:
-                return  # nothing to write, so nothing is created
-            seen = self._judged.pop(table_name, ("none", None))
-            table = self._create_or_open(table_name)
-            self._require_key(table, table_name)
-            if self._unchanged_since_judged(table, table_name, path, seen):
-                with self._service_call(f"record {table_name}"):
-                    table.set_metadata(metadata)
-                recorded = _Found(
-                    str(table.resource_id),
-                    identity.StoreTableRecord(path, path[-1], context),
-                    manifest,
+        opened = self._judge(table_name)
+        with self._about(table_name):
+            if opened is None:
+                self._write_first(table_name, path, context, records)
+                return
+            found = opened.found
+            _require_data_context(found, context)
+            difference = codec.schema_difference(found.manifest.schema, records.schema)
+            if difference is not None:
+                raise ValueError(
+                    f"the rows are not of the table's schema ({difference}): "
+                    + "schema evolution is not supported"
                 )
-                self._found[table_name] = recorded
-                self._empty.discard(table_name)
-            else:
-                recorded = self._require_same_manifest(
-                    table, table_name, path, manifest
-                )
-                _require_data_context(recorded, context)
-                self._found[table_name] = recorded
-                self._empty.discard(table_name)
-                # Another writer may have written these keys meanwhile.
-                encoded = _encoded(self._without_stored_keys(table_name, records))
-            if encoded.num_rows > 0:
-                with self._service_call(f"write {table_name}"):
-                    _ = table.append(encoded)
-            return
-        _require_data_context(found, context)
-        difference = codec.schema_difference(found.manifest.schema, records.schema)
-        if difference is not None:
-            raise ValueError(
-                f"the rows are not of the table's schema ({difference}): "
-                + "schema evolution is not supported"
+            encoded = _encoded(
+                _without_ids(records, self._held_ids(opened.table, _ids(records)))
             )
-        encoded = _encoded(self._without_stored_keys(table_name, records))
-        if encoded.num_rows == 0:
-            return  # a write of no rows is never sent
-        table = self._client.keyed_table_by_id(found.table_id)
-        with self._service_call(f"write {table_name}"):
-            _ = table.append(encoded)
+            if encoded.num_rows == 0:
+                return  # a write of no rows is never sent
+            self._append(opened.table, found, encoded)
 
-    def _without_stored_keys(self, table_name: str, records: pa.Table) -> pa.Table:
-        """The rows whose key the table does not hold yet (``existing_record_ids``)."""
-        ids = cast("list[bytes]", records.column(codec.KEY_COLUMN).to_pylist())
-        held = self.existing_record_ids(table_name, ids)
-        if not held:
-            return records
-        return records.filter(
-            pc.invert(
-                pc.is_in(
-                    records.column(codec.KEY_COLUMN),
-                    pa.array(sorted(held), pa.large_binary()),
-                )
+    def _write_first(
+        self,
+        table_name: str,
+        path: tuple[str, ...],
+        context: str,
+        records: pa.Table,
+    ) -> None:
+        """The first write of a table judged absent or new (``write``).
+
+        Args:
+            table_name: A name ``table_name`` returned.
+            path: The full record path it was computed from.
+            context: The rows' data context.
+            records: The rows, record id column included.
+        """
+        manifest = codec.new_manifest(path, path[-1], records.schema)
+        metadata = {
+            **identity.store_table_metadata(path, context),
+            **codec.manifest_entries(manifest),
+        }
+        encoded = _encoded(records)
+        if encoded.num_rows == 0:
+            return  # nothing to write, so nothing is created
+        seen = self._judged.pop(table_name, ("none", None))
+        table = self._create_or_open(table_name)
+        _require_key(table, self._service_call)
+        if self._unchanged_since_judged(table, path, seen):
+            with self._service_call("record a store table"):
+                table.set_metadata(metadata)
+            recorded = _Found(
+                str(table.resource_id),
+                identity.StoreTableRecord(path, path[-1], context),
+                manifest,
+            )
+        else:
+            recorded = self._require_same_manifest(table, path, manifest)
+            _require_data_context(recorded, context)
+            # Another writer may have written these keys meanwhile.
+            held = self._held_ids(table, _ids(records))
+            encoded = _encoded(_without_ids(records, held))
+        self._empty.discard(table_name)
+        if encoded.num_rows > 0:
+            self._append(table, recorded, encoded)
+
+    def _append(self, table: _KeyedTable, found: _Found, encoded: pa.Table) -> None:
+        """Append encoded rows; keep what the table records only once that succeeded.
+
+        Args:
+            table: The table, opened under its name.
+            found: What it records.
+            encoded: The rows, encoded.
+        """
+        try:
+            with self._service_call("write a store table"):
+                _ = table.append(encoded)
+        except BaseException:
+            # The service may hold the rows, some, or none: judged again next call.
+            _ = self._found_by_id.pop(found.table_id, None)
+            raise
+        self._found_by_id[found.table_id] = found
+
+
+def _require_key(
+    table: _KeyedTable, service_call: Callable[[str], AbstractContextManager[None]]
+) -> None:
+    """Refuse a table whose key is not the store's: ``__record_id``, binary.
+
+    Args:
+        table: The table.
+        service_call: The store's ``service_call``.
+
+    Raises:
+        SpiralStoreTableCollisionError: If its key is another.
+    """
+    key_type = None
+    if tuple(table.key_columns) == (codec.KEY_COLUMN,):
+        with service_call("read the schema of a store table"):
+            key_type = table.schema().field(codec.KEY_COLUMN).type
+    if key_type is not None and (
+        pa.types.is_binary(key_type) or pa.types.is_large_binary(key_type)
+    ):
+        return
+    if tuple(table.key_columns) == (codec.KEY_COLUMN,):
+        raise SpiralStoreTableCollisionError(
+            f"its key {codec.KEY_COLUMN!r} is {key_type}, not binary"
+        )
+    raise SpiralStoreTableCollisionError(
+        f"its key columns are {list(table.key_columns)}, not [{codec.KEY_COLUMN!r}]"
+    )
+
+
+def _holds_rows(
+    table: _KeyedTable, service_call: Callable[[str], AbstractContextManager[None]]
+) -> bool:
+    """Whether a keyed table has a row.
+
+    Args:
+        table: The table.
+        service_call: The store's ``service_call``.
+    """
+    with service_call("read a key of a store table"):
+        keys = table.scan([codec.KEY_COLUMN], limit=1).to_table()
+    return keys.num_rows > 0
+
+
+def _ids(records: pa.Table) -> list[bytes]:
+    """The record ids of rows, in row order."""
+    return cast("list[bytes]", records.column(codec.KEY_COLUMN).to_pylist())
+
+
+def _without_ids(records: pa.Table, held: set[bytes]) -> pa.Table:
+    """The rows whose id is not in ``held``."""
+    if not held:
+        return records
+    return records.filter(
+        pc.invert(
+            pc.is_in(
+                records.column(codec.KEY_COLUMN),
+                pa.array(list(held), pa.large_binary()),
             )
         )
+    )
 
 
 def _last_of_each_key(records: pa.Table) -> pa.Table:

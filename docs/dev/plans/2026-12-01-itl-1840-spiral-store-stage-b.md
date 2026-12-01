@@ -55,24 +55,36 @@ plain `SpiralDBConnector` included, the code paths are `main`'s.
 
 - A stored or pending id raises unless `skip_duplicates`, as for every connector
   (`ConnectorArrowDatabase.add_records`).
-- `existing_record_ids` is answered by key: one scan of the key column, filtered by SpiralDB
-  to the range from the smallest to the largest id asked, intersected here. No other column
-  is read.
+- `existing_record_ids` is answered by one scan of the key column alone, with no filter,
+  intersected here with the ids asked. No other column is read. It never reads a range of
+  ids: how the service orders binary values is not measured, and a range taken in another
+  order than the service's would hide a stored id (review round 1). spiral-sdk 0.16.78 has
+  no membership expression; one equality per id would be a request per id, or an `or_`
+  chain as long as the ids, whose cost on the service is not measured either. The key
+  column alone is the cheapest order-independent read available; a keyed lookup can
+  replace it when the SDK offers one.
 - A flush never overwrites a stored row. A SpiralDB append replaces a row of the same key,
-  so the store writes only the keys the table does not hold (the same key-range read): a
+  so the store writes only the keys the table does not hold (the same key-column read): a
   key another writer stored after this one's add keeps its first commit, as with every
   other connector.
 - Storage metadata must match on append: the stored schema (the manifest's, logical types
   live) is held as for any connector that keeps field metadata (`_refuse_changed_columns`),
   and the store compares the rows with the manifest again when it writes.
 
-## Open question
+## Finding a table, and what is kept
 
-The key-range read assumes SpiralDB orders a binary key column by its bytes, as the fake
-does. The service's equality on binary literals is measured; its order on them is not.
-A live check needs throwaway tables, and how to drop them is a pending developer decision.
-Until it is measured, a wrong order would let a stored key go unseen: the add check would
-miss a duplicate, and a flush could overwrite that row.
+- A table's name is opened on every call: a table can be renamed and another made under
+  its name, so nothing is read or written through an earlier answer. What a table that
+  holds rows records (key, identity record, manifest) is kept by its table id.
+- What a first write records is kept only once its append succeeded. A failed append
+  (also one the service stored before the error reached the client) forgets it, and the
+  next call judges the table again.
+- A logical type's identifier bytes are compared as given, before a storage-form column is
+  made live, against the pending batch and the manifest as recorded (ITL-1371). A column
+  is made live, under the rows' own data context, only when the live type states exactly
+  the bytes given.
+- `get_table_schema` of a stored table is the manifest's schema, field and schema metadata
+  included, as a read gives it.
 
 ## Tests
 
@@ -81,8 +93,11 @@ miss a duplicate, and a flush could overwrite that row.
 - each table kind (`pdb_v2`, `rdb_v1`, `odb_v3`, `sdb_v2`, `tdb_v2`) written by a job (a
   function node, a logged operator node, a sink) and a `CachedSource`, listed and read back
   by a fresh connector, and a second run that calls and delivers nothing; sync and async;
-- a new input adds rows to every table and leaves the stored rows unchanged;
-- the ITL-1386 rules, the key-range read (several ids, in both orders), refusals of
+- a new input adds rows to every table and leaves the stored rows unchanged, sync and
+  async; `job.run()` and `job.run_async()` with an observer, and a rerun that holds rows;
+- the ITL-1386 rules, the key-column read (several ids, in both orders, under a service
+  that orders binary values otherwise), failed appends, renamed and replaced tables,
+  identifier bytes on both sides, refusals of
   foreign tables, the data-context checks, the path domain, listing, concurrent first
   writers, and that a plain connector still writes nothing.
 

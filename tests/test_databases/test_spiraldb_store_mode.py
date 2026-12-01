@@ -264,9 +264,10 @@ def test_an_id_another_writer_stored_since_the_add_keeps_its_first_commit(
     [[b"r1", b"r3"], [b"r3", b"r1"], [b"a", b"r2", b"zz"], [b"q"], []],
     ids=["two", "two reversed", "around the stored", "none stored", "empty"],
 )
-def test_stored_ids_are_answered_by_one_key_range_read(asked: list[bytes]) -> None:
-    """``existing_record_ids``: one scan of the key column over the asked range, never
-    the whole table."""
+def test_stored_ids_are_answered_by_one_key_column_read(asked: list[bytes]) -> None:
+    """``existing_record_ids``: one scan of the key column alone, with no filter (no
+    range: how the service orders binary values is not relied on), and a set
+    intersection."""
     connector = store()
     db = ConnectorArrowDatabase(connector)
     db.add_records(
@@ -280,15 +281,9 @@ def test_stored_ids_are_answered_by_one_key_range_read(asked: list[bytes]) -> No
     held = tables.existing_record_ids(name, set(asked))
     scans = [*fake.scan_log, *fake.count_log]
     assert held == set(asked) & {b"r0", b"r1", b"r2", b"r3"}
-    keyed = [s for s in scans if s.columns == ["__record_id"] and s.filter is not None]
-    if asked:
-        assert len(keyed) == 1
-        (bounds,) = [s.filter.terms for s in keyed]
-        assert [(n, op) for n, _, op in bounds] == [
-            ("__record_id", ">="),
-            ("__record_id", "<="),
-        ]
-        assert [v.value for _, v, _ in bounds] == [min(asked), max(asked)]
+    keyed = [s for s in scans if s.limit is None]
+    assert len(keyed) == (1 if asked else 0)
+    assert all(s.filter is None for s in keyed), keyed
     assert all(s.columns == ["__record_id"] for s in scans), scans
 
 
@@ -1034,9 +1029,13 @@ def test_every_table_kind_is_written_and_read_back(orchestrator: str) -> None:
 
 
 @pytest.mark.usefixtures("root", "_cleared")
-def test_a_new_input_adds_rows_to_every_table_and_keeps_the_others() -> None:
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_a_new_input_adds_rows_to_every_table_and_keeps_the_others(
+    orchestrator: str,
+) -> None:
+    run = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
     database = ConnectorArrowDatabase(store())
-    _ = _job(database, SOURCE_ROWS[:2]).run()
+    _ = _job(database, SOURCE_ROWS[:2]).run(orchestrator=run[orchestrator]())
     before = {
         p: database.get_all_records(p, record_id_column="__rid")
         for p in database.list_table_paths()
@@ -1044,7 +1043,7 @@ def test_a_new_input_adds_rows_to_every_table_and_keeps_the_others() -> None:
     calls.clear()
     delivered.clear()
     fresh = ConnectorArrowDatabase(store())
-    _ = _job(fresh, SOURCE_ROWS).run()
+    _ = _job(fresh, SOURCE_ROWS).run(orchestrator=run[orchestrator]())
     assert calls == [3] and delivered == [6]
     for path, earlier in before.items():
         assert earlier is not None
@@ -1083,3 +1082,354 @@ def test_a_path_outside_the_store_path_domain_is_refused_before_anything(
     db.flush()
     assert _tables() == []
     assert db.list_table_paths() == []
+
+
+# ------------------------------------------- review round 1 (PR 692): regressions
+
+
+def _add(db: ConnectorArrowDatabase, data: pa.Table, **kwargs: Any) -> None:
+    db.add_records(RESULT, data, record_id_column="__record_id", **kwargs)
+
+
+def _get(db: ConnectorArrowDatabase) -> pa.Table | None:
+    return db.get_all_records(RESULT, record_id_column="__record_id")
+
+
+def _binary_ids(ids: list[bytes], *, offset: int = 0) -> pa.Table:
+    data = rows(["unused"] * len(ids), offset=offset)
+    return data.set_column(0, "__record_id", pa.array(ids, pa.large_binary()))
+
+
+def _signed_byte_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the fake compare binary values as signed bytes, not unsigned: a service
+    order the store must not rely on."""
+    unsigned = fake._ordered  # pyright: ignore[reportPrivateUsage]
+
+    def ordered(value: Any) -> Any:
+        if isinstance(value, bytes):
+            return tuple(b if b < 128 else b - 256 for b in value)
+        return unsigned(value)
+
+    monkeypatch.setattr(fake, "_ordered", ordered)
+
+
+def _failing_append(monkeypatch: pytest.MonkeyPatch, *, after_commit: bool) -> None:
+    """Make every append fail: before the service stores anything, or after it stored
+    the rows (the error reaching the client only then)."""
+    append = fake.FakeKeyedTable.append
+
+    def fail(self: Any, data: pa.Table) -> Any:
+        if after_commit:
+            _ = append(self, data)
+        raise fake.SpiralError("injected append failure")
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", fail)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("ids", [[b"\x00", b"\xff"], [b"\xff", b"\x00"]])
+@pytest.mark.parametrize("skip_duplicates", [False, True])
+def test_stored_ids_are_found_whatever_order_the_service_gives_binary_values(
+    monkeypatch: pytest.MonkeyPatch, ids: list[bytes], skip_duplicates: bool
+) -> None:
+    """Finding 1: the existence check reads no range of ids, so a service that orders
+    binary values in another order than Python's never hides a stored id; no stored row
+    is replaced, strict or skipping duplicates, in either input order."""
+    _signed_byte_order(monkeypatch)
+    db = ConnectorArrowDatabase(store())
+    original = _binary_ids(ids)
+    _add(db, original, flush=True)
+    again = _binary_ids(ids, offset=100)
+    if skip_duplicates:
+        _add(db, again, skip_duplicates=True, flush=True)
+    else:
+        with pytest.raises(ValueError, match="already exist"):
+            _add(db, again)
+    for reader in (db, ConnectorArrowDatabase(store())):
+        got = _get(reader)
+        assert got is not None and by_id(got).equals(by_id(original))
+
+
+@pytest.mark.usefixtures("root")
+def test_a_failed_first_append_leaves_no_table_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 2: a first write whose append fails keeps nothing: the writer judges the
+    table again, as a fresh one does (recorded, no rows: new)."""
+    db = ConnectorArrowDatabase(store())
+    with monkeypatch.context() as patch:
+        _failing_append(patch, after_commit=False)
+        with pytest.raises(fake.SpiralError, match="injected append failure"):
+            _add(db, rows(["r0"]), flush=True)
+    fresh = ConnectorArrowDatabase(store())
+    assert _get(db) is None and _get(fresh) is None
+    assert not db.table_exists(RESULT) and not fresh.table_exists(RESULT)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_failed_first_append_lets_another_writer_record_the_table_anew(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 2: after a failed first append, another writer records the empty table
+    with other columns; the first writer reads the table as that writer recorded it."""
+    first = ConnectorArrowDatabase(store())
+    with monkeypatch.context() as patch:
+        _failing_append(patch, after_commit=False)
+        with pytest.raises(fake.SpiralError, match="injected append failure"):
+            _add(first, rows(["r0"]), flush=True)
+    second = ConnectorArrowDatabase(store())
+    other = rows(["r1"]).rename_columns(
+        ["__record_id", "__data_context", "other", "__pod_ts", "s"]
+    )
+    _add(second, other, flush=True)
+    for reader in (second, first):
+        got = _get(reader)
+        assert got is not None
+        assert by_id(got).equals(by_id(other), check_metadata=True)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("first_write", [True, False])
+def test_an_append_stored_before_its_error_reached_the_client_is_judged_again(
+    monkeypatch: pytest.MonkeyPatch, first_write: bool
+) -> None:
+    """Finding 2: the service stored the rows, then the append raised. Nothing kept
+    from before the error is trusted: the rows are found, and are never stored
+    twice or replaced."""
+    db = ConnectorArrowDatabase(store())
+    if not first_write:
+        _add(db, rows(["r0"]), flush=True)
+    given = rows(["r1"], offset=10)
+    with monkeypatch.context() as patch:
+        _failing_append(patch, after_commit=True)
+        with pytest.raises(fake.SpiralError, match="injected append failure"):
+            _add(db, given, flush=True)
+    expected = given if first_write else pa.concat_tables([rows(["r0"]), given])
+    for reader in (db, ConnectorArrowDatabase(store())):
+        assert reader.table_exists(RESULT)
+        got = _get(reader)
+        assert got is not None and by_id(got).equals(by_id(expected))
+    with pytest.raises(ValueError, match="already exist"):
+        _add(ConnectorArrowDatabase(store()), rows(["r1"], offset=99))
+
+
+@pytest.mark.usefixtures("root")
+def test_a_failed_append_to_a_table_with_rows_keeps_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 2, a later write: the stored rows stay, and the table is read again."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0", "r1"]), flush=True)
+    with monkeypatch.context() as patch:
+        _failing_append(patch, after_commit=False)
+        with pytest.raises(fake.SpiralError, match="injected append failure"):
+            _add(db, rows(["r2"], offset=2), flush=True)
+    for reader in (db, ConnectorArrowDatabase(store())):
+        got = _get(reader)
+        assert got is not None and by_id(got).equals(by_id(rows(["r0", "r1"])))
+
+
+OLDER = b'{"value_hash":"stored","version":0}'
+"""Extension metadata of ``orcapod.path`` the tests make the type read too."""
+
+
+def _reads_an_older_identifier(
+    monkeypatch: pytest.MonkeyPatch, current: pa.Table, older: bytes
+) -> None:
+    """Make ``orcapod.path`` read ``older`` beside the metadata ``current`` has."""
+    from orcapod.contexts import get_default_context
+
+    converter: Any = get_default_context().type_converter
+    path_type = converter.get_logical_type_by_arrow_extension_name("orcapod.path")
+    assert path_type is not None
+    recorded = (current.schema.field("p").metadata or {})[b"ARROW:extension:metadata"]
+    monkeypatch.setattr(
+        type(path_type),
+        "readable_extension_metadata",
+        lambda self: (recorded, older),  # pyright: ignore[reportUnknownLambdaType]
+    )
+
+
+def _older_identifier(table: pa.Table, older: bytes) -> pa.Table:
+    """The table with its storage-form ``p`` column naming ``older`` metadata."""
+    field = table.schema.field("p")
+    metadata: dict[bytes | str, bytes | str] = {
+        key: value for key, value in (field.metadata or {}).items()
+    }
+    metadata[b"ARROW:extension:metadata"] = older
+    position = table.schema.get_field_index("p")
+    return table.set_column(position, field.with_metadata(metadata), table.column("p"))
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("first_live", [True, False])
+def test_an_identifier_the_reader_also_reads_is_still_another_identifier(
+    monkeypatch: pytest.MonkeyPatch, committed: bool, first_live: bool
+) -> None:
+    """Finding 3: a logical type's identifier bytes are compared as given, before a
+    storage-form column is made live, against the pending batch and the manifest as
+    recorded (ITL-1371): one the type also reads (an older identifier) is refused, and
+    nothing of it is written."""
+    first = _with_path_column(rows(["r0"]), live=first_live)
+    current = _with_path_column(rows(["r1"]), live=False)
+    _reads_an_older_identifier(monkeypatch, current, OLDER)
+    older = OLDER
+    db = ConnectorArrowDatabase(store())
+    _add(db, first, flush=committed)
+    with pytest.raises(InputValidationError, match="'p'"):
+        _add(db, _older_identifier(current, older))
+    db.flush()
+    got = _get(ConnectorArrowDatabase(store()))
+    assert got is not None and got.column("__record_id").to_pylist() == [b"r0"]
+
+
+@pytest.mark.usefixtures("root")
+def test_an_older_identifier_found_only_at_flush_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 3, the flush side: rows buffered before another handle recorded the
+    table with other identifier bytes are compared with the manifest as recorded."""
+    current = _with_path_column(rows(["r0"]), live=False)
+    _reads_an_older_identifier(monkeypatch, current, OLDER)
+    older = _older_identifier(_with_path_column(rows(["r1"]), live=False), OLDER)
+    buffered = ConnectorArrowDatabase(store())
+    _add(buffered, older)
+    _add(ConnectorArrowDatabase(store()), current, flush=True)
+    with pytest.raises(InputValidationError, match="'p'"):
+        buffered.flush()
+    got = _get(ConnectorArrowDatabase(store()))
+    assert got is not None and got.column("__record_id").to_pylist() == [b"r0"]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("through", ["read", "write"])
+def test_a_table_renamed_away_is_never_used_through_its_earlier_name(
+    through: str,
+) -> None:
+    """Finding 4: after the table is renamed and a foreign table made under its name,
+    the handle that knew it refuses the foreign table on read and on write, as a fresh
+    handle does: the name is resolved on every call."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0"]), flush=True)
+    name = identity.spiral_store_table_name(RESULT)
+    _rename(name, "renamed_away")
+    fake.FakeClient().project("p").create_keyed_table(
+        "d", name, pa.schema([pa.field("foreign", pa.int64(), nullable=False)])
+    )
+    with pytest.raises(SpiralStoreTableCollisionError):
+        _get(ConnectorArrowDatabase(store()))
+    db.refresh_table(RESULT)
+    with pytest.raises(SpiralStoreTableCollisionError):
+        if through == "read":
+            _get(db)
+        else:
+            _add(db, rows(["r1"]), flush=True)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_table_replaced_under_its_name_is_read_as_the_replacement() -> None:
+    """Finding 4: what a table records is kept by its id, never by its name: another
+    store table of the same path made under the name is read as itself."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0"]), flush=True)
+    name = identity.spiral_store_table_name(RESULT)
+    _rename(name, "renamed_away")
+    _add(ConnectorArrowDatabase(store()), rows(["r5"], offset=5), flush=True)
+    got = _get(db)
+    assert got is not None and got.column("__record_id").to_pylist() == [b"r5"]
+
+
+@pytest.mark.usefixtures("root")
+def test_a_storage_form_column_is_resolved_under_the_rows_data_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Should fix: a write resolves a storage-form logical type under the rows' own
+    data context, as a read does, not the default one."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from orcapod import contexts
+
+    alternate_key = "std:v2:review"
+    default = contexts.get_default_context()
+    alternate = replace(default, context_key=alternate_key)
+    unaware = replace(
+        default,
+        type_converter=SimpleNamespace(
+            get_logical_type_by_arrow_extension_name=lambda name: None,  # pyright: ignore[reportUnknownLambdaType]
+            register_logical_type_from_arrow_metadata=_raise_value_error,
+        ),
+    )
+    resolve = contexts.resolve_context
+    first = _with_path_column(rows(["r0"], context=alternate_key), live=True)
+    second = _with_path_column(rows(["r1"], context=alternate_key), live=False)
+    monkeypatch.setattr(contexts, "get_default_context", lambda: unaware)
+    monkeypatch.setattr(
+        contexts,
+        "resolve_context",
+        lambda key=None: alternate if key == alternate_key else resolve(key),  # pyright: ignore[reportUnknownLambdaType]
+    )
+    db = ConnectorArrowDatabase(store())
+    _add(db, first, flush=True)
+    _add(db, second, flush=True)
+    got = _get(db)
+    assert got is not None and got.num_rows == 2
+    assert isinstance(got.schema.field("p").type, pa.BaseExtensionType)
+
+
+def _raise_value_error(*args: Any) -> Any:
+    raise ValueError("no type registered")
+
+
+@pytest.mark.usefixtures("root")
+def test_the_table_schema_keeps_field_and_schema_metadata_across_a_flush() -> None:
+    """Should fix: ``get_table_schema`` of a stored table is the manifest's, field
+    metadata included, equal to the schema while the rows are queued."""
+    db = ConnectorArrowDatabase(store())
+    data = rows(["r0"])
+    field = data.schema.field("a.b").with_metadata({b"unit": b"m"})
+    data = data.set_column(data.schema.get_field_index("a.b"), field, data["a.b"])
+    _add(db, data)
+    queued = db.get_table_schema(RESULT)
+    db.flush()
+    for reader in (db, ConnectorArrowDatabase(store())):
+        stored = reader.get_table_schema(RESULT)
+        assert stored is not None and queued is not None
+        assert stored.equals(queued, check_metadata=True)
+        assert stored.field("a.b").metadata == {b"unit": b"m"}
+
+
+@pytest.mark.usefixtures("root", "_cleared")
+@pytest.mark.parametrize("entry", ["run", "run_async"])
+def test_a_store_backed_job_holds_its_rows_and_reports_observer_losses(
+    entry: str,
+) -> None:
+    """Should fix: a job on the store through both public entry points; a rerun holds
+    the rows it ran, and an observer's lost events are reported."""
+    import asyncio
+    import warnings
+
+    from tests.test_pipeline.test_observer_event_losses import (
+        StatusObserver,
+        _database,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    database = ConnectorArrowDatabase(store())
+    job = _job(database, SOURCE_ROWS)
+
+    def run(**kwargs: Any) -> Any:
+        if entry == "run_async":
+            return asyncio.run(job.run_async(**kwargs))
+        return job.run(**kwargs)
+
+    with warnings.catch_warnings(record=True):
+        summary = run(observer=StatusObserver(_database()))
+    assert summary.ok and summary.lost_observer_events["status"].count > 0
+    assert sorted(job.nodes["dbl"].as_table()["double"].to_pylist()) == [2, 4, 6]
+    calls.clear()
+    delivered.clear()
+    held = run()
+    assert held.nodes["dbl"].held == 3
+    assert held.lost_observer_events == {}
+    assert calls == [] and delivered == []

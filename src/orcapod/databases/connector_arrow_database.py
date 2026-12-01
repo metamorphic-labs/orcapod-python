@@ -44,6 +44,12 @@ from orcapod.databases._sql_store import (
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
 from orcapod.databases.spiraldb_connector import SpiralDBConnector
 from orcapod.databases.spiraldb_store_tables import StoreTables
+from orcapod.logical_types.canonical_form import (
+    EXTENSION_METADATA_KEY,
+    EXTENSION_NAME_KEY,
+    declaration_form_field,
+    storage_form_schema,
+)
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
     require_store_path_domain,
@@ -115,51 +121,49 @@ def _arrow_schema_to_column_infos(schema: pa.Schema) -> list[ColumnInfo]:
     ]
 
 
-def _with_live_logical_types(records: pa.Table) -> pa.Table:
-    """Return ``records`` with every registered logical type given in storage form live.
+def _with_live_logical_types(
+    records: pa.Table, converter: "LogicalTypeConverterProtocol"
+) -> pa.Table:
+    """Return ``records`` with each column given in a logical type's storage form live,
+    when that changes nothing about its identifier.
 
-    For a SpiralDB store only (ITL-1840): its manifest records one form of each column.
-    A column in storage form carries its identifier as ``ARROW:extension:*`` field
-    metadata. When the default data context's type converter has the type registered,
-    the column is wrapped as that live type, the form the store reads back, so one
-    column is compared in one form. Any other column, an identifier no type is
-    registered for included, is kept exactly as given: nothing is registered here.
+    For a SpiralDB store only (ITL-1840): rows are buffered and recorded in one form, so
+    a column given in storage form (its identifier as ``ARROW:extension:*`` field
+    metadata) is wrapped as the live type the rows' data context resolves for it, the
+    rule a read applies (``declaration_form_field``: a registered type, or one a factory
+    rebuilds from the identifier). A column is wrapped only when the live type states
+    exactly the identifier bytes given: one the reader also reads under other bytes (an
+    older identifier) is kept as given, so the bytes are never replaced
+    (ITL-1371). Any other column, an identifier nothing resolves included, is kept
+    exactly as given.
+
+    Args:
+        records: The rows, in their large variants.
+        converter: The type converter of the rows' data context.
+
+    Returns:
+        The rows, with the columns wrapped.
+
+    Raises:
+        LogicalTypeIdentifierError: If a column names a known logical type with
+            metadata or storage that type does not read, naming the column.
     """
-    from orcapod.contexts import get_default_context
-
-    # The context's converter implements the logical-type side of
-    # ``logical_types.protocols.TypeConverterProtocol`` (as Delta's read uses it).
-    converter = cast(
-        "LogicalTypeConverterProtocol",
-        cast(object, get_default_context().type_converter),
-    )
-
-    def registered(name: bytes) -> bool:
-        try:
-            text = name.decode()
-        except UnicodeDecodeError:
-            return False  # no type is registered under bytes: kept as given
-        return converter.get_logical_type_by_arrow_extension_name(text) is not None
-
-    known = [
-        i
-        for i, field in enumerate(records.schema)
-        if (name := (field.metadata or {}).get(b"ARROW:extension:name")) is not None
-        and registered(name)
-    ]
-    if not known:
-        return records
-    wrapped = converter.apply_logical_types(records.select(known))
-    for i, position in enumerate(known):
-        field = wrapped.schema.field(i)
-        metadata = dict(field.metadata or {})
+    for position, field in enumerate(records.schema):
         if isinstance(field.type, pa.BaseExtensionType):
-            # A wrapped column states its identifier in its type: not in metadata too.
-            _ = metadata.pop(b"ARROW:extension:name", None)
-            _ = metadata.pop(b"ARROW:extension:metadata", None)
-        records = records.set_column(
-            position, field.with_metadata(cast(Any, metadata)), wrapped.column(i)
-        )
+            continue
+        metadata = field.metadata or {}
+        name = metadata.get(EXTENSION_NAME_KEY)
+        if name is None:
+            continue
+        declared = declaration_form_field(field, converter)
+        live = declared.type
+        if not isinstance(live, pa.ExtensionType) or live.storage_type != field.type:
+            continue
+        given = (name, metadata.get(EXTENSION_METADATA_KEY, b""))
+        if (live.extension_name.encode(), live.__arrow_ext_serialize__()) != given:
+            continue  # another identifier the reader reads: kept as given
+        column = live.wrap_array(records.column(position))
+        records = records.set_column(position, declared, column)
     return records
 
 
@@ -606,6 +610,9 @@ class ConnectorArrowDatabase:
                 pending = self._pending_batches.get(record_key)
                 return None if pending is None else pending.schema
             schema, name = table
+            if (store := self._spiral) is not None:
+                # As recorded: field and schema metadata included, as a read gives.
+                return store.arrow_schema(name)
             return pa.schema(
                 pa.field(column.name, column.arrow_type, nullable=column.nullable)
                 for column in self._column_info(name, schema)
@@ -761,11 +768,29 @@ class ConnectorArrowDatabase:
         table_name = self._path_to_table_name(full_path)
         self._require_table_name(table_name)
         records = normalize_table_to_large_types(records, keep_null=True)
+        # The schemas a SpiralDB store holds for the table, as recorded.
+        recorded: list[pa.Schema] = []
         if (store := self._spiral) is not None:
+            from orcapod.contexts import resolve_context
+
+            # The identifier bytes as given, against those held as recorded, before
+            # any form is converted (ITL-1371).
+            recorded = self._recorded_schemas(record_path)
+            self._refuse_changed_columns(
+                record_path,
+                storage_form_schema(records.schema),
+                recorded,
+                identity_only=True,
+            )
             # A logical type given in its storage form is the same column as one given
-            # live: compared, buffered and stored in one form. The rows' data context
-            # is checked against the one the table records, before they are buffered.
-            records = _with_live_logical_types(records)
+            # live: buffered and stored in one form, resolved under the rows' own data
+            # context. That context is checked against the one the table records,
+            # before the rows are buffered.
+            converter = resolve_context(store.data_context(records)).type_converter
+            records = _with_live_logical_types(
+                records,
+                cast("LogicalTypeConverterProtocol", cast(object, converter)),
+            )
             store.validate(records, table_name)
         else:
             self._connector.validate_records(records)
@@ -791,10 +816,21 @@ class ConnectorArrowDatabase:
         # A column of another logical type is refused first, on the raw identifier
         # bytes, before the reorder compares types (ITL-1371).
         # The held schemas are gathered once for both checks (one table listing).
-        held = self._held_schemas(record_path)
-        self._refuse_changed_columns(record_path, records, held, identity_only=True)
-        records = in_held_column_order(records, self._held_column_order(record_path))
-        self._refuse_changed_columns(record_path, records, held)
+        if store is not None:
+            # Compared as recorded: every logical type in its storage form.
+            records = in_held_column_order(
+                records, self._held_column_order(record_path)
+            )
+            self._refuse_changed_columns(
+                record_path, storage_form_schema(records.schema), recorded
+            )
+        else:
+            held = self._held_schemas(record_path)
+            self._refuse_changed_columns(record_path, records, held, identity_only=True)
+            records = in_held_column_order(
+                records, self._held_column_order(record_path)
+            )
+            self._refuse_changed_columns(record_path, records, held)
 
         records = self._deduplicate_within_table(records)
         input_ids = set(cast(list[bytes], records[self.RECORD_ID_COLUMN].to_pylist()))
@@ -933,10 +969,34 @@ class ConnectorArrowDatabase:
             held.append(stored)
         return held
 
+    def _recorded_schemas(self, record_path: tuple[str, ...]) -> list[pa.Schema]:
+        """The schemas a SpiralDB store holds for a table, as recorded: the pending
+        batch's and the stored manifest's, every logical type in its storage form with
+        the identifier bytes it was given with (``_with_live_logical_types`` never
+        replaces them). For the identifier check, before any form is converted.
+
+        Args:
+            record_path: The table's path, relative to ``base_path``.
+
+        Returns:
+            The schemas, pending first.
+        """
+        store = self._spiral
+        assert store is not None
+        held: list[pa.Schema] = []
+        record_key = self._get_record_key(record_path)
+        pending = self._pending_batches.get(record_key)
+        if pending is not None:
+            held.append(storage_form_schema(pending.schema))
+        table_name = self._path_to_table_name(self._path_prefix + record_path)
+        if store.has_table(table_name):
+            held.append(store.recorded_schema(table_name))
+        return held
+
     def _refuse_changed_columns(
         self,
         record_path: tuple[str, ...],
-        records: pa.Table,
+        records: pa.Table | pa.Schema,
         held: list[pa.Schema] | None,
         *,
         identity_only: bool = False,
@@ -962,7 +1022,8 @@ class ConnectorArrowDatabase:
         # A column of another logical type would read back as the held one (ITL-1371).
         changed = first_logical_identity_change(held, records)
         if changed is None and not identity_only:
-            changed = first_changed_column(held, records.schema)
+            schema = records if isinstance(records, pa.Schema) else records.schema
+            changed = first_changed_column(held, schema)
         if changed is not None:
             raise InputValidationError(
                 f"Cannot append to the table at {record_path!r}: column "
@@ -1158,8 +1219,15 @@ class ConnectorArrowDatabase:
         store = self._spiral
         if store is not None:
             # The rows against the table as it is now: it may have been made since
-            # they were buffered, recording another data context.
+            # they were buffered, recording another data context or other identifiers
+            # (compared as recorded, before any form is converted: ITL-1371).
             store.validate(pending, table_name)
+            if table_exists:
+                self._refuse_changed_columns(
+                    self._record_path_from_key(record_key),
+                    storage_form_schema(pending.schema),
+                    [store.recorded_schema(table_name)],
+                )
         columns = _arrow_schema_to_column_infos(pending.schema)
         # Look up the held schema inside the write transaction (ITL-1367).
         existing = self._stored_columns(table_name, schema) if table_exists else None
@@ -1167,7 +1235,7 @@ class ConnectorArrowDatabase:
         if check is not None:
             check(pending.schema if existing is None else pa.schema(existing))
         if existing is not None:
-            if self.keeps_field_metadata:
+            if self.keeps_field_metadata and store is None:
                 # A different handle may have created the table after this batch
                 # was queued. The connector's ColumnInfo omits field metadata.
                 held = self._read_stored_schema(table_name, schema)
