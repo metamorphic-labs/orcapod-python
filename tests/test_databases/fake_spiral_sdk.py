@@ -69,8 +69,9 @@ RULES = {
     "nul": "a column name is cut at a NUL character; so is a struct field name, at every "
     "depth (spiral-sdk 0.16.78, November 26, 2026)",
     "type-conflict": "a column of another type than stored is refused",
-    "unsupported": "duration, interval, fixed-size binary, union, an empty struct and a "
-    "null struct outside a list are refused",
+    "unsupported": "interval, fixed-size binary, union, an empty struct and a null "
+    "struct outside a list are refused; a duration is accepted and read back as given "
+    "(spiral-sdk 0.16.80, December 1, 2026: a duration[s] column, which 0.16.78 refused)",
     "non-null": "a null in a column, struct field or list item declared or stored "
     "non-null is refused",
     "literal": "a literal must have the column's exact type (large_string is none)",
@@ -193,8 +194,7 @@ def _refused_type(t: pa.DataType) -> str | None:
     if isinstance(t, pa.BaseExtensionType):
         return _refused_type(t.storage_type)
     if (
-        pa.types.is_duration(t)
-        or pa.types.is_interval(t)
+        pa.types.is_interval(t)
         or pa.types.is_fixed_size_binary(t)
         or pa.types.is_union(t)
     ):
