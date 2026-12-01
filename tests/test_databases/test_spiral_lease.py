@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
 
 import pyarrow as pa
 import pytest
@@ -25,26 +24,18 @@ from orcapod.databases.store_table_names import (
 )
 from tests.test_databases import fake_spiral_sdk as fake
 
-if TYPE_CHECKING:
-    from spiral import Client
-
 _PROJECT = "project"
 _DATASET = "dataset"
 
 
-def _fake_client() -> Client:
-    """Treat the fake's SDK subset as a client for the lease module."""
-    return cast("Client", cast("object", fake.FakeClient()))
-
-
 @pytest.fixture
-def client(tmp_path: Path) -> Iterator[Client]:
+def client(tmp_path: Path) -> Iterator[fake.FakeClient]:
     """Install the fake for one test and return its SDK-shaped client."""
     with fake.install(tmp_path):
-        yield _fake_client()
+        yield fake.FakeClient()
 
 
-def test_take_check_release_and_retake(client: Client) -> None:
+def test_take_check_release_and_retake(client: fake.FakeClient) -> None:
     first = acquire(client, _PROJECT, _DATASET, owner="first run")
     check(client, first)
     release(client, first)
@@ -57,9 +48,9 @@ def test_take_check_release_and_retake(client: Client) -> None:
         check(client, first)
 
 
-def test_crashed_holder_refuses_until_manually_cleared(client: Client) -> None:
+def test_crashed_holder_refuses_until_manually_cleared(client: fake.FakeClient) -> None:
     first = acquire(client, _PROJECT, _DATASET, owner="same owner")
-    other = _fake_client()
+    other = fake.FakeClient()
     for _ in range(2):
         with pytest.raises(LeaseBusyError) as refused:
             _ = acquire(other, _PROJECT, _DATASET, owner="same owner")
@@ -81,7 +72,7 @@ def test_crashed_holder_refuses_until_manually_cleared(client: Client) -> None:
 
 @pytest.mark.parametrize("winner_releases", [False, True])
 def test_two_writers_that_observed_the_same_generation(
-    client: Client, monkeypatch: pytest.MonkeyPatch, winner_releases: bool
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, winner_releases: bool
 ) -> None:
     create = fake.FakeProject.create_keyed_table
     attempted: list[str] = []
@@ -96,7 +87,7 @@ def test_two_writers_that_observed_the_same_generation(
     ) -> fake.FakeKeyedTable:
         attempted.append(name)
         if len(attempted) == 1:
-            other = _fake_client()
+            other = fake.FakeClient()
             winner = acquire(other, _PROJECT, _DATASET, owner="winner")
             check(other, winner)
             if winner_releases:
@@ -109,7 +100,7 @@ def test_two_writers_that_observed_the_same_generation(
     assert attempted == [spiral_lease_table_name(1)] * 2
 
 
-def test_crash_between_create_and_owner_record(client: Client) -> None:
+def test_crash_between_create_and_owner_record(client: fake.FakeClient) -> None:
     with pytest.MonkeyPatch.context() as patch:
 
         def crash(_table: fake.FakeKeyedTable, _rows: pa.Table) -> fake.FakeKeyedTable:
@@ -125,7 +116,7 @@ def test_crash_between_create_and_owner_record(client: Client) -> None:
 
 
 def test_stale_clear_cannot_be_overwritten_by_late_owner_record(
-    client: Client, monkeypatch: pytest.MonkeyPatch
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     append = fake.FakeKeyedTable.append
     ids: list[str] = []
@@ -149,7 +140,7 @@ def test_stale_clear_cannot_be_overwritten_by_late_owner_record(
 
 
 def test_create_reply_lost_after_exclusive_creation(
-    client: Client, monkeypatch: pytest.MonkeyPatch
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     create = fake.FakeProject.create_keyed_table
 
@@ -171,7 +162,7 @@ def test_create_reply_lost_after_exclusive_creation(
 
 @pytest.mark.parametrize("landed", [True, False])
 def test_release_reply_lost(
-    client: Client, monkeypatch: pytest.MonkeyPatch, landed: bool
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, landed: bool
 ) -> None:
     holder = acquire(client, _PROJECT, _DATASET, owner="holder")
     append = fake.FakeKeyedTable.append
@@ -196,7 +187,7 @@ def test_release_reply_lost(
 
 
 def test_manual_clear_refuses_store_data_and_listing_keeps_store_data(
-    client: Client,
+    client: fake.FakeClient,
 ) -> None:
     holder = acquire(client, _PROJECT, _DATASET, owner="holder")
     lease_name = spiral_lease_table_name(1)
@@ -213,7 +204,7 @@ def test_manual_clear_refuses_store_data_and_listing_keeps_store_data(
     check(client, holder)
 
 
-def test_other_datasets_have_independent_leases(client: Client) -> None:
+def test_other_datasets_have_independent_leases(client: fake.FakeClient) -> None:
     first = acquire(client, _PROJECT, _DATASET, owner="first")
     second = acquire(client, _PROJECT, "other", owner="second")
     assert first.table_id != second.table_id
@@ -223,7 +214,7 @@ def test_other_datasets_have_independent_leases(client: Client) -> None:
 
 @pytest.mark.parametrize("late_create_wins", [False, True])
 def test_create_that_arrives_after_timeout_never_grants_a_second_lease(
-    client: Client, monkeypatch: pytest.MonkeyPatch, late_create_wins: bool
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, late_create_wins: bool
 ) -> None:
     create = fake.FakeProject.create_keyed_table
     pending: list[tuple[fake.FakeProject, str, str, pa.Schema]] = []
@@ -245,7 +236,7 @@ def test_create_that_arrives_after_timeout_never_grants_a_second_lease(
         with pytest.raises(LeaseError, match="Could not confirm"):
             _ = acquire(client, _PROJECT, _DATASET, owner="delayed")
 
-    other = _fake_client()
+    other = fake.FakeClient()
     if late_create_wins:
         table = create(*pending[0])
         with pytest.raises(LeaseBusyError, match=table.resource_id):
@@ -258,7 +249,7 @@ def test_create_that_arrives_after_timeout_never_grants_a_second_lease(
 
 
 def test_generation_search_uses_logarithmic_probes(
-    client: Client, monkeypatch: pytest.MonkeyPatch
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for _ in range(19):
         release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
@@ -286,7 +277,7 @@ def test_generation_search_uses_logarithmic_probes(
 
 
 def test_lookup_error_never_licenses_creation(
-    client: Client, monkeypatch: pytest.MonkeyPatch
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def unavailable(*_args: object) -> fake.FakeKeyedTable:
         raise fake.SpiralError("remote service returned an unknown error (status 404)")

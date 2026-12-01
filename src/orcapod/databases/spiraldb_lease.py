@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, cast
+from typing import Protocol, cast
 from uuid import uuid4
 
 import pyarrow as pa
@@ -15,15 +15,67 @@ from orcapod.databases import spiraldb_connector as sdk
 from orcapod.databases.store_table_names import spiral_lease_table_name
 from orcapod.errors import OrcapodDatabaseError
 
-if TYPE_CHECKING:
-    from spiral import Client
-    from spiral.keyed_tables import KeyedTable
-
 _KEY_PREFIX = "orcapod_lease_v1_"
 _KEY_PATTERN = re.compile(rf"{_KEY_PREFIX}[0-9a-f]{{32}}")
 _CLAIM = "claim"
 _RELEASED = "released"
 _CONFLICT = "remote service returned an unknown error (status 409)"
+
+
+class _Scan(Protocol):
+    """The SDK scan interface used to read lease rows."""
+
+    def to_table(self) -> pa.Table:
+        """Read the scan as Arrow."""
+        ...
+
+
+class _KeyedTable(Protocol):
+    """The SDK snapshot operations used by the lease."""
+
+    @property
+    def resource_id(self) -> str:
+        """Return the immutable table ID."""
+        ...
+
+    @property
+    def key_columns(self) -> tuple[str, ...]:
+        """Return the ordered primary-key names."""
+        ...
+
+    def scan(self, *, limit: int) -> _Scan:
+        """Plan a scan of the lease rows."""
+        ...
+
+    def append(self, data: pa.Table, /) -> _KeyedTable:
+        """Publish a keyed row and return a new snapshot."""
+        ...
+
+
+class _Project(Protocol):
+    """The SDK project operation used to claim a generation."""
+
+    def create_keyed_table(
+        self, dataset: str, name: str, key_schema: pa.Schema, /, *, exist_ok: bool
+    ) -> _KeyedTable:
+        """Create a keyed table."""
+        ...
+
+
+class _Client(Protocol):
+    """The SDK client operations used by the lease."""
+
+    def project(self, id: str, /) -> _Project:
+        """Select a project."""
+        ...
+
+    def keyed_table(self, project: str, dataset: str, name: str, /) -> _KeyedTable:
+        """Open the latest table snapshot by name."""
+        ...
+
+    def keyed_table_by_id(self, table_id: str, /) -> _KeyedTable:
+        """Open the latest table snapshot by immutable ID."""
+        ...
 
 
 class LeaseError(OrcapodDatabaseError):
@@ -67,11 +119,11 @@ class _State:
 
 
 def _open(
-    client: Client, project_id: str, dataset: str, generation: int
-) -> KeyedTable | None:
+    client: _Client, project_id: str, dataset: str, generation: int
+) -> _KeyedTable | None:
     """Open the latest snapshot of a generation by name."""
     return cast(
-        "KeyedTable | None",
+        "_KeyedTable | None",
         sdk._open_keyed_table(  # pyright: ignore[reportPrivateUsage]
             client, project_id, dataset, spiral_lease_table_name(generation)
         ),
@@ -79,8 +131,8 @@ def _open(
 
 
 def _newest(
-    client: Client, project_id: str, dataset: str
-) -> tuple[int, KeyedTable | None]:
+    client: _Client, project_id: str, dataset: str
+) -> tuple[int, _KeyedTable | None]:
     """Bracket the end of the contiguous generation sequence, then bisect."""
     low, high = 0, 1
     newest = None
@@ -97,7 +149,7 @@ def _newest(
     return low, newest
 
 
-def _key(table: KeyedTable) -> str:
+def _key(table: _KeyedTable) -> str:
     """Validate the reserved primary key before reading or mutating a lease."""
     keys = table.key_columns
     if len(keys) != 1 or _KEY_PATTERN.fullmatch(keys[0]) is None:
@@ -107,7 +159,7 @@ def _key(table: KeyedTable) -> str:
     return keys[0]
 
 
-def _state(table: KeyedTable, key: str) -> _State:
+def _state(table: _KeyedTable, key: str) -> _State:
     """Read the two possible states from a snapshot, including a bare claim."""
     owner = None
     released = False
@@ -142,8 +194,8 @@ def _row(
 
 
 def _claim_generation(
-    client: Client, project_id: str, dataset: str, generation: int, key: str
-) -> KeyedTable:
+    client: _Client, project_id: str, dataset: str, generation: int, key: str
+) -> _KeyedTable:
     """Make one exclusive create attempt and reconcile a lost reply by token."""
     name = spiral_lease_table_name(generation)
     key_schema = pa.schema([pa.field(key, pa.large_string(), nullable=False)])
@@ -173,7 +225,7 @@ def _claim_generation(
         ) from exc
 
 
-def acquire(client: Client, project_id: str, dataset: str, *, owner: str) -> Lease:
+def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Lease:
     """Claim a dataset for one writer or raise before any store data can be written."""
     generation, latest = _newest(client, project_id, dataset)
     if latest is not None:
@@ -204,7 +256,7 @@ def acquire(client: Client, project_id: str, dataset: str, *, owner: str) -> Lea
     return lease
 
 
-def _held_table(client: Client, lease: Lease) -> KeyedTable:
+def _held_table(client: _Client, lease: Lease) -> _KeyedTable:
     """Reopen the lease by ID and verify that it belongs to this process and token."""
     sdk.require_same_process(lease.pid)
     table = client.keyed_table_by_id(lease.table_id)
@@ -213,7 +265,7 @@ def _held_table(client: Client, lease: Lease) -> KeyedTable:
     return table
 
 
-def check(client: Client, lease: Lease) -> None:
+def check(client: _Client, lease: Lease) -> None:
     """Raise if a claim cannot be verified immediately before use."""
     table = _held_table(client, lease)
     state = _state(table, lease.key)
@@ -225,7 +277,7 @@ def check(client: Client, lease: Lease) -> None:
         )
 
 
-def _mark_released(client: Client, table: KeyedTable, key: str) -> None:
+def _mark_released(client: _Client, table: _KeyedTable, key: str) -> None:
     """Write the release marker once, settling ambiguous replies by the exact ID."""
     if _state(table, key).released:
         return
@@ -248,12 +300,12 @@ def _mark_released(client: Client, table: KeyedTable, key: str) -> None:
         ) from exc
 
 
-def release(client: Client, lease: Lease) -> None:
+def release(client: _Client, lease: Lease) -> None:
     """Release exactly this claim after the writer and all pending writes have stopped."""
     _mark_released(client, _held_table(client, lease), lease.key)
 
 
-def clear(client: Client, table_id: str, *, confirm_writer_stopped: bool) -> None:
+def clear(client: _Client, table_id: str, *, confirm_writer_stopped: bool) -> None:
     """Manually release a stale generation by immutable table ID."""
     if confirm_writer_stopped is not True:
         raise ValueError(
