@@ -22,8 +22,9 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractContextManager, nullcontext
+from functools import wraps
 from threading import Lock
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import pyarrow as pa
@@ -43,13 +44,11 @@ from orcapod.databases._sql_store import (
 )
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
 from orcapod.databases.spiraldb_connector import SpiralDBConnector
-from orcapod.databases.spiraldb_store_tables import StoreTables
-from orcapod.logical_types.canonical_form import (
-    EXTENSION_METADATA_KEY,
-    EXTENSION_NAME_KEY,
-    declaration_form_field,
-    storage_form_schema,
+from orcapod.databases.spiraldb_store_tables import (
+    StoreTables,
+    declared_keeping_identifier,
 )
+from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.databases.store_table_names import (
     STORE_TABLE_NAME_PREFIX,
     require_store_path_domain,
@@ -130,8 +129,9 @@ def _with_live_logical_types(
     For a SpiralDB store only (ITL-1840): rows are buffered and recorded in one form, so
     a column given in storage form (its identifier as ``ARROW:extension:*`` field
     metadata) is wrapped as the live type the rows' data context resolves for it, the
-    rule a read applies (``declaration_form_field``: a registered type, or one a factory
-    rebuilds from the identifier). A column is wrapped only when the live type states
+    one rule a read and a table's schema apply too (``declared_keeping_identifier``: a
+    registered type, or one a factory rebuilds from the identifier). A column is
+    wrapped only when the live type states
     exactly the identifier bytes given: one the reader also reads under other bytes (an
     older identifier) is kept as given, so the bytes are never replaced
     (ITL-1371). Any other column, an identifier nothing resolves included, is kept
@@ -151,20 +151,39 @@ def _with_live_logical_types(
     for position, field in enumerate(records.schema):
         if isinstance(field.type, pa.BaseExtensionType):
             continue
-        metadata = field.metadata or {}
-        name = metadata.get(EXTENSION_NAME_KEY)
-        if name is None:
-            continue
-        declared = declaration_form_field(field, converter)
+        declared = declared_keeping_identifier(field, converter)
         live = declared.type
         if not isinstance(live, pa.ExtensionType) or live.storage_type != field.type:
-            continue
-        given = (name, metadata.get(EXTENSION_METADATA_KEY, b""))
-        if (live.extension_name.encode(), live.__arrow_ext_serialize__()) != given:
-            continue  # another identifier the reader reads: kept as given
+            continue  # kept as given: no logical type, or another identifier's bytes
         column = live.wrap_array(records.column(position))
         records = records.set_column(position, declared, column)
     return records
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _one_store_operation(
+    method: "Callable[Concatenate[ConnectorArrowDatabase, _P], _R]",
+) -> "Callable[Concatenate[ConnectorArrowDatabase, _P], _R]":
+    """Run a public method as one operation of a SpiralDB store (``StoreTables.operation``):
+    each table name is opened once inside it and its handle reused. Any other
+    connector calls the method as it is.
+    """
+
+    @wraps(method)
+    def wrapped(
+        self: ConnectorArrowDatabase, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _R:
+        if self._spiral_connector is None:  # pyright: ignore[reportPrivateUsage]
+            return method(self, *args, **kwargs)
+        store = self._spiral  # pyright: ignore[reportPrivateUsage]
+        assert store is not None
+        with store.operation():
+            return method(self, *args, **kwargs)
+
+    return wrapped
 
 
 def _alike(parts: list[pa.Table]) -> list[pa.Table]:
@@ -495,6 +514,7 @@ class ConnectorArrowDatabase:
             )
         return self._connector.existing_record_ids(name, column, input_ids)
 
+    @_one_store_operation
     def list_table_paths(self, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
         """List the paths of the tables stored under ``prefix``.
 
@@ -561,6 +581,7 @@ class ConnectorArrowDatabase:
                 found.add(prefix + tuple(name[len(stem) + 2 :].split("__")))
         return sorted(found)
 
+    @_one_store_operation
     def table_exists(self, record_path: tuple[str, ...]) -> bool:
         """Return ``True`` if a table exists at ``record_path``.
 
@@ -587,6 +608,7 @@ class ConnectorArrowDatabase:
 
     # ── Storable columns ──────────────────────────────────────────────────────
 
+    @_one_store_operation
     def get_table_schema(self, record_path: tuple[str, ...]) -> pa.Schema | None:
         """Read the committed or queued schema without fetching rows.
 
@@ -719,6 +741,7 @@ class ConnectorArrowDatabase:
             return
         self._connector.validate_records(records)
 
+    @_one_store_operation
     def add_records(
         self,
         record_path: tuple[str, ...],
@@ -1126,6 +1149,7 @@ class ConnectorArrowDatabase:
             self._get_record_key(record_path), check
         )
 
+    @_one_store_operation
     def flush(self) -> None:
         """Insert all ready batches into the connector."""
         for record_key in list(self._pending_batches):
@@ -1140,6 +1164,7 @@ class ConnectorArrowDatabase:
         """Commit a durable result table even if no pipeline records are stored."""
         self.flush_batch(record_path)
 
+    @_one_store_operation
     def flush_batch(self, record_path: tuple[str, ...]) -> None:
         """Commit one table's ready records."""
         self._flush_by_key(self._get_record_key(record_path))
@@ -1308,6 +1333,7 @@ class ConnectorArrowDatabase:
 
     # ── Read methods ──────────────────────────────────────────────────────────
 
+    @_one_store_operation
     def get_record_by_id(
         self,
         record_path: tuple[str, ...],
@@ -1357,6 +1383,7 @@ class ConnectorArrowDatabase:
         report_records(record_key, added=set(), durable={record_id})
         return self._handle_record_id_column(filtered, record_id_column)
 
+    @_one_store_operation
     def get_all_records(
         self,
         record_path: tuple[str, ...],
@@ -1388,6 +1415,7 @@ class ConnectorArrowDatabase:
         table = parts[0] if len(parts) == 1 else pa.concat_tables(_alike(parts))
         return self._handle_record_id_column(table, record_id_column)
 
+    @_one_store_operation
     def get_records_by_ids(
         self,
         record_path: tuple[str, ...],
@@ -1412,6 +1440,7 @@ class ConnectorArrowDatabase:
             return None
         return self._handle_record_id_column(filtered, record_id_column)
 
+    @_one_store_operation
     def get_records_with_column_value(
         self,
         record_path: tuple[str, ...],

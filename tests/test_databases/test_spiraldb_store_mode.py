@@ -12,7 +12,7 @@ import datetime as dt
 import json
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -1433,3 +1433,167 @@ def test_a_store_backed_job_holds_its_rows_and_reports_observer_losses(
     assert held.nodes["dbl"].held == 3
     assert held.lost_observer_events == {}
     assert calls == [] and delivered == []
+
+
+# ------------------------------------------- review round 2 (PR 692): regressions
+
+
+def _record_ids(table: pa.Table) -> list[bytes]:
+    return cast("list[bytes]", table.column("__record_id").to_pylist())
+
+
+def _older_rows(ids: list[str]) -> pa.Table:
+    """Rows whose storage-form ``p`` column names the older identifier ``OLDER``."""
+    return _older_identifier(_with_path_column(rows(ids), live=False), OLDER)
+
+
+@pytest.fixture
+def older_first(root: Path, monkeypatch: pytest.MonkeyPatch) -> ConnectorArrowDatabase:
+    """A table first written with an identifier ``orcapod.path`` also reads (older)."""
+    _reads_an_older_identifier(
+        monkeypatch, _with_path_column(rows(["r0"]), live=False), OLDER
+    )
+    db = ConnectorArrowDatabase(store())
+    _add(db, _older_rows(["r0"]), flush=True)
+    return db
+
+
+def _p_identifier(schema: pa.Schema) -> bytes:
+    from orcapod.logical_types.canonical_form import storage_form_schema
+
+    metadata = storage_form_schema(schema).field("p").metadata or {}
+    return metadata[b"ARROW:extension:metadata"]
+
+
+def test_a_first_write_with_an_older_identifier_reads_back_with_it(
+    older_first: ConnectorArrowDatabase,
+) -> None:
+    """Round 2, P1: a table first written with an older identifier the type reads is
+    read back, by the writer and a fresh handle, with the identifier bytes it was
+    written with (one declaration rule for the read and the write)."""
+    for reader in (older_first, ConnectorArrowDatabase(store())):
+        got = _get(reader)
+        assert got is not None and got.column("__record_id").to_pylist() == [b"r0"]
+        assert _p_identifier(got.schema) == OLDER
+
+
+def test_the_schema_of_a_table_written_with_an_older_identifier_keeps_it(
+    older_first: ConnectorArrowDatabase,
+) -> None:
+    """Round 2, P1: ``get_table_schema`` reports the identifier bytes as recorded,
+    never the current ones the type would state live."""
+    for reader in (older_first, ConnectorArrowDatabase(store())):
+        schema = reader.get_table_schema(RESULT)
+        assert schema is not None and _p_identifier(schema) == OLDER
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_rows_with_the_same_older_identifier_append(
+    older_first: ConnectorArrowDatabase, fresh: bool
+) -> None:
+    """Round 2, P1: a later batch with the same older bytes is accepted at add and at
+    flush (the stored layout and the pending rows in one form), by the first writer
+    and by a fresh handle; the current identifier is still refused beside it."""
+    db = ConnectorArrowDatabase(store()) if fresh else older_first
+    _add(db, _older_rows(["r1"]), flush=True)
+    with pytest.raises(InputValidationError, match="'p'"):
+        _add(db, _with_path_column(rows(["r2"]), live=False))
+    for reader in (db, ConnectorArrowDatabase(store())):
+        got = _get(reader)
+        assert got is not None
+        assert sorted(_record_ids(got)) == [b"r0", b"r1"]
+        assert _p_identifier(got.schema) == OLDER
+
+
+def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Count the fake's name opens and full key reads."""
+    counts = {"opens": 0, "key_reads": 0}
+    keyed_table = fake.FakeClient.keyed_table
+    scan = fake.FakeKeyedTable.scan
+
+    def open_by_name(self: Any, *args: Any, **kwargs: Any) -> Any:
+        counts["opens"] += 1
+        return keyed_table(self, *args, **kwargs)
+
+    def counted_scan(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if args and kwargs.get("limit") is None:
+            counts["key_reads"] += 1
+        return scan(self, *args, **kwargs)
+
+    monkeypatch.setattr(fake.FakeClient, "keyed_table", open_by_name)
+    monkeypatch.setattr(fake.FakeKeyedTable, "scan", counted_scan)
+    return counts
+
+
+@pytest.mark.usefixtures("root")
+def test_one_operation_opens_the_name_once_and_a_flush_reads_no_checked_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 2, P2: an add opens the table's name once and reads its keys once; the
+    flush that follows opens it once and reads no keys the add already found absent.
+    A skipping add checks nothing, so its flush reads the keys."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0", "r1"]), flush=True)
+    counts = _counted(monkeypatch)
+    _add(db, rows(["r2", "r3"], offset=2))
+    assert counts == {"opens": 1, "key_reads": 1}
+    db.flush()
+    assert counts == {"opens": 2, "key_reads": 1}
+    _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
+    assert counts == {"opens": 3, "key_reads": 2}
+    got = _get(db)
+    assert got is not None
+    assert sorted(_record_ids(got)) == [
+        b"r0",
+        b"r1",
+        b"r2",
+        b"r3",
+        b"r4",
+    ]
+
+
+@pytest.mark.usefixtures("root")
+def test_ids_checked_by_two_handles_are_written_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 2, P2: two databases on one connector both find an id absent; the first
+    flush writes it, and the second reads the keys again and keeps the first row,
+    never replacing it (a write drops what it wrote from the ids found absent)."""
+    connector = store()
+    first, second = ConnectorArrowDatabase(connector), ConnectorArrowDatabase(connector)
+    _add(first, rows(["r0"]), flush=True)
+    _add(first, rows(["r1"], offset=1))
+    _add(second, rows(["r1"], offset=50))
+    first.flush()
+    second.flush()
+    got = _get(ConnectorArrowDatabase(store()))
+    assert got is not None
+    assert {r["__record_id"]: r["a.b"] for r in got.to_pylist()} == {
+        b"r0": 0,
+        b"r1": 1,
+    }
+
+
+@pytest.mark.usefixtures("root")
+def test_a_failed_append_forgets_the_ids_found_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 2, P2: after an append that stored its rows and then raised, a retry on
+    the same handle reads the keys again: the stored id is refused, or kept when
+    skipped."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0"]), flush=True)
+    with monkeypatch.context() as patch:
+        _failing_append(patch, after_commit=True)
+        with pytest.raises(fake.SpiralError, match="injected append failure"):
+            _add(db, rows(["retry"], offset=10), flush=True)
+    with pytest.raises(ValueError, match="already exist"):
+        _add(db, rows(["retry"], offset=99))
+    _add(db, rows(["retry", "new"], offset=99), skip_duplicates=True, flush=True)
+    got = _get(db)
+    assert got is not None
+    assert {r["__record_id"]: r["a.b"] for r in got.to_pylist()} == {
+        b"r0": 0,
+        b"retry": 10,
+        b"new": 100,
+    }

@@ -32,6 +32,7 @@ compare-and-set two concurrent writers can still race in between.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -45,7 +46,13 @@ import orcapod.databases.spiral_store_identity as identity
 from orcapod.databases.spiral_store_identity import SpiralStoreTableCollisionError
 from orcapod.databases.store_table_names import require_store_path_domain
 from orcapod.errors import InputValidationError
-from orcapod.logical_types.canonical_form import declaration_form_schema
+from orcapod.logical_types.canonical_form import (
+    EXTENSION_METADATA_KEY,
+    EXTENSION_NAME_KEY,
+    declaration_form_field,
+    storage_form_field,
+)
+from orcapod.logical_types.identifier import arrow_type_identifier
 from orcapod.system_constants import constants
 from orcapod.types import ColumnInfo
 
@@ -171,6 +178,15 @@ class StoreTables:
         self._judged: dict[str, _Seen] = {}
         # Tables last judged to exist with no rows: new to a writer, and read as no rows.
         self._empty: set[str] = set()
+        # Within one public operation (``operation``): what each name was judged, its
+        # name opened once and its handle reused. Empty outside an operation.
+        # Kept per thread: an operation is one thread's call.
+        self._now: threading.local = threading.local()
+        # Ids ``existing_record_ids`` found absent from a table holding rows, by table
+        # id: a write of them reads no keys again (``write``). Every write to a table
+        # through this store goes through ``_append``, which drops what it wrote, and
+        # drops the table's entry when it fails (the service may hold the rows).
+        self._absent_by_id: dict[str, set[bytes]] = {}
 
     key_column: str = codec.KEY_COLUMN
     """The key column of every store table."""
@@ -293,6 +309,39 @@ class StoreTables:
             exc.add_note(f"SpiralDB store table {self._qualified(table_name)}")
             raise
 
+    # ── operations ───────────────────────────────────────────────────────────
+
+    @contextmanager
+    def operation(self) -> Iterator[None]:
+        """One public operation of ``ConnectorArrowDatabase`` (an add, a flush, a read):
+        each name is opened and judged once inside it, and that handle reused, until
+        this store writes to the table under it. Operations nest; the handles are
+        forgotten when the outermost ends, so the next operation opens each name again
+        (a table can be renamed, and another made under its name, between them).
+        """
+        depth = cast(int, getattr(self._now, "depth", 0))
+        if depth == 0:
+            self._now.judged = {}
+        self._now.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._now.depth = depth
+            if depth == 0:
+                self._now.judged = None
+
+    def _judged_now(self) -> dict[str, _Opened | None] | None:
+        """What each name was judged in this thread's operation; ``None`` outside one."""
+        return cast(
+            "dict[str, _Opened | None] | None", getattr(self._now, "judged", None)
+        )
+
+    def _forget_opened(self, table_name: str) -> None:
+        """Forget a name's handle in the current operation: this store writes to it."""
+        judged = self._judged_now()
+        if judged is not None:
+            _ = judged.pop(table_name, None)
+
     # ── finding a table ──────────────────────────────────────────────────────
 
     def _judge(self, table_name: str) -> _Opened | None:
@@ -300,9 +349,10 @@ class StoreTables:
         it is absent or new: no rows yet, with or without a record (spec 2.5: any first
         writer records it again).
 
-        The name is opened on every call, so a table renamed away, or replaced by
-        another under the name, is never read or written through an earlier answer;
-        what a table holding rows records is read once per table id.
+        The name is opened once per public operation (``operation``; on every call
+        outside one), so a table renamed away, or replaced by another under the name, is
+        never read or written through an earlier operation's answer; what a table
+        holding rows records is read once per table id.
 
         Args:
             table_name: A name ``table_name`` returned.
@@ -314,8 +364,14 @@ class StoreTables:
             SpiralStoreTableCollisionError: If the table's key is not the store's, it
                 records another path or format, or it holds rows without a manifest.
         """
+        judged = self._judged_now()
+        if judged is not None and table_name in judged:
+            return judged[table_name]
         with self._about(table_name):
-            return self._judge_table(table_name, self._path_of(table_name))
+            opened = self._judge_table(table_name, self._path_of(table_name))
+        if judged is not None:
+            judged[table_name] = opened
+        return opened
 
     def _judge_table(self, table_name: str, path: tuple[str, ...]) -> _Opened | None:
         """``_judge`` without naming the table on a refusal.
@@ -528,7 +584,10 @@ class StoreTables:
         if opened is None:
             return set()
         with self._about(table_name):
-            return self._held_ids(opened.table, ids)
+            held = self._held_ids(opened.table, ids)
+        absent = self._absent_by_id.setdefault(opened.found.table_id, set())
+        absent.update(set(ids) - held)
+        return held
 
     def _held_ids(self, table: _KeyedTable, ids: Collection[bytes]) -> set[bytes]:
         """The ids among ``ids`` a snapshot holds (``existing_record_ids``).
@@ -687,11 +746,17 @@ class StoreTables:
                     f"the rows are not of the table's schema ({difference}): "
                     + "schema evolution is not supported"
                 )
-            encoded = _encoded(
-                _without_ids(records, self._held_ids(opened.table, _ids(records)))
+            # Only ids not already found absent are read again: one writer at a time
+            # (until the lease, ITL-1452, makes it the only possibility), and every
+            # write of this store to the table drops the ids it wrote (``_append``).
+            unchecked = set(_ids(records)) - self._absent_by_id.get(
+                found.table_id, set()
             )
+            held = self._held_ids(opened.table, unchecked) if unchecked else set()
+            encoded = _encoded(_without_ids(records, held))
             if encoded.num_rows == 0:
                 return  # a write of no rows is never sent
+            self._forget_opened(table_name)
             self._append(opened.table, found, encoded)
 
     def _write_first(
@@ -718,6 +783,7 @@ class StoreTables:
         if encoded.num_rows == 0:
             return  # nothing to write, so nothing is created
         seen = self._judged.pop(table_name, ("none", None))
+        self._forget_opened(table_name)
         table = self._create_or_open(table_name)
         _require_key(table, self._service_call)
         if self._unchanged_since_judged(table, path, seen):
@@ -750,10 +816,15 @@ class StoreTables:
             with self._service_call("write a store table"):
                 _ = table.append(encoded)
         except BaseException:
-            # The service may hold the rows, some, or none: judged again next call.
+            # The service may hold the rows, some, or none: judged again next call,
+            # and its keys read again.
             _ = self._found_by_id.pop(found.table_id, None)
+            _ = self._absent_by_id.pop(found.table_id, None)
             raise
         self._found_by_id[found.table_id] = found
+        absent = self._absent_by_id.get(found.table_id)
+        if absent:
+            absent.difference_update(_ids(encoded))
 
 
 def _require_key(
@@ -894,12 +965,77 @@ def _require_data_context(found: _Found, context: str) -> None:
     require_same_data_context(context, found.record.data_context_key)
 
 
+def declared_keeping_identifier(
+    field: pa.Field[Any],
+    type_converter: Any,  # pyright: ignore[reportExplicitAny]  # a data context's converter
+) -> pa.Field[Any]:
+    """The one declaration rule of a SpiralDB store: a field in the declaration form
+    (``declaration_form_field``) only when that keeps its identifier's bytes.
+
+    A logical type in its storage form is made live when the live type the converter
+    resolves states exactly the identifier bytes recorded. A type the converter also
+    reads under other bytes (an older identifier) resolves to a live type stating the
+    current bytes: such a field stays in its storage form, so the bytes it was written
+    with are never replaced (ITL-1371). The same rule gives the rows to buffer and
+    flush, the schema a table reports and the schema its rows are decoded under, so a
+    table first written with an older identifier reads back and appends with it.
+
+    Args:
+        field: A field, live or in its storage form.
+        type_converter: The type converter of the rows' data context.
+
+    Returns:
+        The field, live or in its storage form.
+
+    Raises:
+        LogicalTypeIdentifierError: If the field names a known logical type with
+            metadata or storage that type does not read, naming the column.
+    """
+    declared = declaration_form_field(field, type_converter)
+    live = declared.type
+    if declared is field or not isinstance(live, pa.ExtensionType):
+        return declared
+    stored = storage_form_field(field)
+    metadata = stored.metadata or {}
+    given = (
+        metadata.get(EXTENSION_NAME_KEY),
+        metadata.get(EXTENSION_METADATA_KEY, b""),
+    )
+    identifier = arrow_type_identifier(live)
+    if (identifier.name.encode("utf-8"), identifier.metadata) != given:
+        return stored  # another identifier the converter reads: kept as recorded
+    return declared
+
+
+def declared_schema_keeping_identifier(
+    schema: pa.Schema,
+    type_converter: Any,  # pyright: ignore[reportExplicitAny]  # a data context's converter
+) -> pa.Schema:
+    """``declared_keeping_identifier`` on every field; schema metadata kept.
+
+    Args:
+        schema: A schema.
+        type_converter: The type converter of the rows' data context.
+
+    Returns:
+        The schema; ``schema`` itself when nothing changes.
+    """
+    fields = [declared_keeping_identifier(field, type_converter) for field in schema]
+    if all(new is old for new, old in zip(fields, schema)):
+        return schema
+    metadata = cast("dict[bytes | str, bytes | str] | None", schema.metadata)
+    return pa.schema(fields, metadata=metadata)
+
+
 def _live(schema: pa.Schema, data_context: str) -> pa.Schema:
-    """A manifest's schema with its logical types live, as the rows were given: by the
-    type converter of the data context the table records."""
+    """A manifest's schema as its rows are read: logical types live where that keeps
+    the recorded identifier (``declared_keeping_identifier``), by the type converter of
+    the data context the table records."""
     from orcapod.contexts import resolve_context
 
-    return declaration_form_schema(schema, resolve_context(data_context).type_converter)
+    return declared_schema_keeping_identifier(
+        schema, resolve_context(data_context).type_converter
+    )
 
 
 def _same_manifest(one: codec.StoreManifest, other: codec.StoreManifest) -> bool:

@@ -61,8 +61,22 @@ plain `SpiralDBConnector` included, the code paths are `main`'s.
   order than the service's would hide a stored id (review round 1). spiral-sdk 0.16.78 has
   no membership expression; one equality per id would be a request per id, or an `or_`
   chain as long as the ids, whose cost on the service is not measured either. The key
-  column alone is the cheapest order-independent read available; a keyed lookup can
-  replace it when the SDK offers one.
+  column alone is the cheapest order-independent read available.
+- The stage E candidate for a keyed lookup (review round 2, not adopted here): spiral-sdk
+  0.16.78's `KeyedTable.scan(key_ranges=...)` takes several `KeyRange`s with inclusive
+  `KeyBound`s, so a range whose start and end are both the same key, one per id, would be
+  a batched point lookup with no ordering assumed in Python. The fake does not model key
+  ranges and nothing here ran against a live SpiralDB: binary key literals, correctness
+  (every stored id found, under the service's own order) and the work on the service are
+  to be validated live before it replaces the key-column read.
+- Ids `existing_record_ids` found absent are remembered by table id, and a flush reads
+  again only the keys of ids not found absent (review round 2): a strict add followed by
+  its flush reads the keys once. Every write through the store drops the ids it wrote,
+  and a failed append forgets the table's ids (the service may hold the rows), so a write
+  by this process is always seen. A write by another writer between the add and the
+  flush is not: one writer at a time is already the rule, and the lease of stage C
+  (ITL-1452) makes it the only possibility. A skipping add checks no ids, so its flush
+  reads the keys.
 - A flush never overwrites a stored row. A SpiralDB append replaces a row of the same key,
   so the store writes only the keys the table does not hold (the same key-column read): a
   key another writer stored after this one's add keeps its first commit, as with every
@@ -73,16 +87,24 @@ plain `SpiralDBConnector` included, the code paths are `main`'s.
 
 ## Finding a table, and what is kept
 
-- A table's name is opened on every call: a table can be renamed and another made under
-  its name, so nothing is read or written through an earlier answer. What a table that
+- A table's name is opened once per public operation of `ConnectorArrowDatabase` (an add,
+  a flush, a read, a schema or listing call; `StoreTables.operation`), and that handle
+  reused within it until the store writes to the table (review round 2). The next
+  operation opens it again: a table can be renamed and another made under its name, so
+  nothing is read or written through an earlier operation's answer. What a table that
   holds rows records (key, identity record, manifest) is kept by its table id.
 - What a first write records is kept only once its append succeeded. A failed append
   (also one the service stored before the error reached the client) forgets it, and the
   next call judges the table again.
 - A logical type's identifier bytes are compared as given, before a storage-form column is
-  made live, against the pending batch and the manifest as recorded (ITL-1371). A column
-  is made live, under the rows' own data context, only when the live type states exactly
-  the bytes given.
+  made live, against the pending batch and the manifest as recorded (ITL-1371).
+- One declaration rule, `spiraldb_store_tables.declared_keeping_identifier`, gives the
+  rows buffered and flushed, the schema a table reports and the schema its rows are
+  decoded under: a column is made live, under the data context of the rows or of the
+  table, only when the live type states exactly the identifier bytes recorded; one the
+  type reads under other bytes (an older identifier) stays in its storage form (review
+  round 2). A table first written with an older identifier reads back, reports its
+  schema and appends with those bytes.
 - `get_table_schema` of a stored table is the manifest's schema, field and schema metadata
   included, as a read gives it.
 
@@ -105,3 +127,8 @@ plain `SpiralDBConnector` included, the code paths are `main`'s.
 
 The one-writer lease (ITL-1452), the public switch-on with save and load, the live run,
 and fewer service calls per run (keyed reads, one existence answer per run).
+
+Known limit (stage E, ITL-1841): each strict existence check, and each flush of ids not
+checked, reads the table's whole key column, so its cost grows with the table's history;
+successive batches into a growing table cost quadratically many keys in all. Reads of
+stored rows read the whole table the same way.
