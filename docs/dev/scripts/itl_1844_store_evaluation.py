@@ -70,6 +70,8 @@ VOLATILE = {
     "executed_at",
     "pipeline_run_id",
 }
+# The job names are ``itl1844_eval_<stamp>_<suffix>``.
+JOB_SUFFIXES = ("sync", "run_async", "node_run", "results", "refused")
 CALLS: list[tuple[int, int]] = []
 SENT: list[int] = []
 
@@ -175,12 +177,15 @@ def timed(report: dict[str, Any], label: str, run: Any) -> Any:
     return result
 
 
-def evaluate(project: str, dataset: str, stamp: str, work: Path) -> dict[str, Any]:
+def evaluate(
+    project: str, dataset: str, stamp: str, work: Path, report: dict[str, Any]
+) -> None:
+    """Run every scenario, filling ``report`` as each one ends."""
+
     def store() -> ConnectorArrowDatabase:
         return ConnectorArrowDatabase(SpiralDBConnector(project, dataset, store=True))
 
     delta = DeltaTableDatabase(work / "delta")
-    report: dict[str, Any] = {"stamp": stamp, "scenarios": {}}
     s = report["scenarios"]
 
     # 1. first run, sync.
@@ -270,15 +275,25 @@ def evaluate(project: str, dataset: str, stamp: str, work: Path) -> dict[str, An
         "nothing_written": store().list_table_paths((fresh,)) == [],
     }
 
-    # Every store table this evaluation wrote, by name and layout.
-    every = sorted(store().list_table_paths())
-    report["store_tables"] = [
+    report["ok"] = all(v.get("ok", True) for v in s.values()) and refused
+
+
+def store_tables(project: str, dataset: str, stamp: str) -> list[dict[str, str]]:
+    """Every store table of this evaluation's jobs, by name and layout.
+
+    Listed under each job name only: a listing of the whole dataset is refused when the
+    dataset holds a table of another store format under a store table name.
+    """
+    store = ConnectorArrowDatabase(SpiralDBConnector(project, dataset, store=True))
+    every = sorted(
+        path
+        for job_name in sorted({f"itl1844_eval_{stamp}_{x}" for x in JOB_SUFFIXES})
+        for path in store.list_table_paths((job_name,))
+    )
+    return [
         {"name": spiral_store_table_name(p), "layout": p[-1], "path": "/".join(p)}
         for p in every
-        if p[0].startswith(f"itl1844_eval_{stamp}")
     ]
-    report["ok"] = all(v.get("ok", True) for v in s.values()) and refused
-    return report
 
 
 def lease_tables(project: str, dataset: str) -> list[dict[str, str]]:
@@ -316,7 +331,15 @@ def main() -> int:
         if args.mode == "fake":
             stack.enter_context(fake_service(work))
         before = {t["name"] for t in lease_tables(args.project, args.dataset)}
-        report = evaluate(args.project, args.dataset, stamp, work)
+        report: dict[str, Any] = {"stamp": stamp, "scenarios": {}, "ok": False}
+        print(f"stamp {stamp}", file=sys.stderr)
+        try:
+            evaluate(args.project, args.dataset, stamp, work, report)
+        except Exception as exc:  # reported with every table made so far
+            report["error"] = f"{type(exc).__name__}: {exc}"
+            report["ok"] = False
+        # Every table this run made, also after a failed scenario.
+        report["store_tables"] = store_tables(args.project, args.dataset, stamp)
         report["lease_tables_created"] = [
             t
             for t in lease_tables(args.project, args.dataset)
