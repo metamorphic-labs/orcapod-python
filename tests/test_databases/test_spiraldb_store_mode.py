@@ -1893,8 +1893,8 @@ def test_a_store_mode_add_flush_and_listing_raise_no_keyed_table_deprecation(
 
         monkeypatch.setattr(spiraldb_connector, name, call)
 
-    spy("open_keyed_table_by_id")
-    spy("create_keyed_table")
+    spy("_open_keyed_table_by_id")
+    spy("_create_keyed_table")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         db = ConnectorArrowDatabase(store())
@@ -1905,4 +1905,4 @@ def test_a_store_mode_add_flush_and_listing_raise_no_keyed_table_deprecation(
         assert got is not None and sorted(_record_ids(got)) == [b"r0", b"r1", b"r2"]
         with pytest.raises(DeprecationWarning, match="Keyed tables are deprecated"):
             _ = _table(identity.spiral_store_table_name(RESULT))
-    assert called.keys() == {"open_keyed_table_by_id", "create_keyed_table"}
+    assert called.keys() == {"_open_keyed_table_by_id", "_create_keyed_table"}

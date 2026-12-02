@@ -207,7 +207,7 @@ def _ignore_keyed_table_deprecation() -> None:
         )
 
 
-def open_keyed_table(
+def _open_keyed_table(
     client: Any,
     project_id: str,
     dataset: str,
@@ -237,17 +237,24 @@ def open_keyed_table(
             return None
 
 
-def open_keyed_table_by_id(client: Any, table_id: str) -> Any:
-    """Return the latest snapshot of the keyed table with id ``table_id``.
+def _open_keyed_table_by_id(client: Any, table_id: str, asof: int | None = None) -> Any:
+    """Open a keyed table by its id, at version ``asof`` or the latest.
 
-    Opened here, so spiral-sdk's keyed-table deprecation is ignored for it as for every
-    other open Orcapod makes (``_ignore_keyed_table_deprecation``).
+    The one place Orcapod opens a keyed table by id, covered by the same filter as its
+    opens by name; the SDK's errors are raised as they are.
+
+    Args:
+        client: The spiral-sdk client.
+        table_id: The table's immutable id.
+        asof: The version to open, or ``None`` for the latest.
     """
     _ignore_keyed_table_deprecation()
-    return client.keyed_table_by_id(table_id)
+    if asof is None:
+        return client.keyed_table_by_id(table_id)
+    return client.keyed_table_by_id(table_id, asof=asof)
 
 
-def create_keyed_table(
+def _create_keyed_table(
     client: Any,
     project_id: str,
     dataset: str,
@@ -747,9 +754,10 @@ class SpiralDBTable:
         opened = self._versions.get(str(asof))
         if opened is None:
             with self._connector._service_call("open a version of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                _ignore_keyed_table_deprecation()
-                opened = self._connector._client.keyed_table_by_id(  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                    self.table_id, asof=asof
+                opened = _open_keyed_table_by_id(
+                    self._connector._client,  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    self.table_id,
+                    asof,
                 )
             self._versions[str(asof)] = opened
         return opened
@@ -1006,7 +1014,9 @@ class SpiralDBConnector:
         self._schemas = SchemaTable(
             project_id,
             dataset,
-            lambda: open_keyed_table(client, project_id, dataset, SCHEMA_TABLE, health),
+            lambda: _open_keyed_table(
+                client, project_id, dataset, SCHEMA_TABLE, health
+            ),
             lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
             _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
@@ -1019,11 +1029,11 @@ class SpiralDBConnector:
                 sp,
                 project_id,
                 dataset,
-                lambda name: open_keyed_table(
+                lambda name: _open_keyed_table(
                     client, project_id, dataset, name, health
                 ),
-                lambda table_id: open_keyed_table_by_id(client, table_id),
-                lambda name, key: create_keyed_table(
+                lambda table_id: _open_keyed_table_by_id(client, table_id),
+                lambda name, key: _create_keyed_table(
                     client, project_id, dataset, name, key, exist_ok=False
                 ),
                 lambda: _list_keyed_tables(client, project_id, dataset),
@@ -1154,7 +1164,7 @@ class SpiralDBConnector:
             or "." in table_name
         ):
             raise SpiralDBTableNotFoundError(missing)
-        table = open_keyed_table(
+        table = _open_keyed_table(
             self._client, self._project_id, self._dataset, table_name, self._health
         )
         if table is None:

@@ -50,7 +50,7 @@ from orcapod.databases import (  # noqa: E402
 )
 from orcapod.databases import spiraldb_lease  # noqa: E402
 from orcapod.databases.spiral_store_identity import spiral_store_table_name  # noqa: E402
-from orcapod.databases.spiraldb_connector import open_keyed_table  # noqa: E402
+from orcapod.databases.spiraldb_connector import _open_keyed_table  # noqa: E402
 from orcapod.databases.spiraldb_write_scope import take_lease  # noqa: E402
 from orcapod.databases.store_table_names import spiral_lease_table_name  # noqa: E402
 from orcapod.side_effects import SideEffectPod, sink_pod  # noqa: E402
@@ -304,7 +304,7 @@ def lease_tables(project: str, dataset: str) -> list[dict[str, str]]:
     generation = 1
     while True:
         name = spiral_lease_table_name(generation)
-        table = open_keyed_table(client, project, dataset, name)
+        table = _open_keyed_table(client, project, dataset, name)
         if table is None:
             return found
         found.append({"name": name, "id": str(table.resource_id)})
