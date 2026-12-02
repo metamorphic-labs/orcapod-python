@@ -17,6 +17,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from typing_extensions import override
+
 import pyarrow as pa
 import pytest
 
@@ -45,7 +47,8 @@ from orcapod.pipeline import node_run
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
-from orcapod.types import CacheMode
+from orcapod.protocols.core_protocols import StreamProtocol
+from orcapod.types import CacheMode, ColumnConfig
 from tests.test_databases import fake_spiral_sdk as fake
 
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
@@ -390,15 +393,17 @@ def test_load_refuses_a_saved_spiraldb_connector_with_a_store_key(
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("given_writable", [True, False, None])
 @pytest.mark.parametrize("saved_value", ["true", 1, None])
+@pytest.mark.parametrize("binding", ["database", "result_database"])
 def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
-    root: Path, given_writable: bool, saved_value: object
+    root: Path, given_writable: bool | None, saved_value: object, binding: str
 ) -> None:
     """A saved ``writable`` of another type is not read as plain (review of
-    de39bbc4c)."""
+    de39bbc4c): the refusal says it must be true or false and names
+    ``writable=True`` (delta review of 637fc8551)."""
     saved = root / "job.json"
-    _job(_database()).save(saved)
+    _job(_database(), result_database=_database("r")).save(saved)
     data = json.loads(saved.read_text())
-    data["bindings"]["database"]["connector"]["writable"] = saved_value
+    data["bindings"][binding]["connector"]["writable"] = saved_value
     saved.write_text(json.dumps(data))
     # None: no override given; the refusal still names the saved value, never only
     # the missing connector (delta review of 047dbe290).
@@ -409,8 +414,12 @@ def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
             SpiralDBConnector("p", "d", writable=given_writable)
         )
     )
-    with pytest.raises(ValueError, match="'writable' is .*not true or false"):
-        _ = PipelineJob.load(saved, database=given)
+    with pytest.raises(
+        ValueError,
+        match=r"'writable' is .*must be true or false.*writable=True makes a writable "
+        r"SpiralDB database",
+    ):
+        _ = PipelineJob.load(saved, database=given, result_database=given)
 
 
 @pytest.mark.usefixtures("root")
@@ -1223,7 +1232,7 @@ class _LiveReader(ArrowTableSource):
     """A source that reads another stream live when read (``live_source_inputs``, the
     extension point of a source over another stream)."""
 
-    def __init__(self, live: Any, table: pa.Table) -> None:
+    def __init__(self, live: StreamProtocol, table: pa.Table) -> None:
         super().__init__(
             table,
             tag_columns=["unit", "trial"],
@@ -1231,15 +1240,22 @@ class _LiveReader(ArrowTableSource):
             source_id="live_reader",
             record_id_columns=["unit", "trial"],
         )
-        self._live = live
+        self._live: StreamProtocol = live
 
     @property
-    def live_source_inputs(self) -> tuple[Any, ...]:  # pyright: ignore[reportIncompatibleVariableOverride]  # a narrower return than the base declares
+    @override
+    def live_source_inputs(self) -> tuple[StreamProtocol, ...]:
         return (self._live,)
 
-    def as_table(self, *args: Any, **kwargs: Any) -> pa.Table:  # pyright: ignore[reportIncompatibleMethodOverride]  # passes everything through
+    @override
+    def as_table(
+        self,
+        *,
+        columns: ColumnConfig | dict[str, object] | None = None,
+        all_info: bool = False,
+    ) -> pa.Table:
         _ = self._live.as_table()
-        return super().as_table(*args, **kwargs)
+        return super().as_table(columns=columns, all_info=all_info)
 
 
 @pytest.mark.usefixtures("root")

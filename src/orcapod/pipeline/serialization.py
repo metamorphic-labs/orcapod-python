@@ -607,8 +607,9 @@ def spiraldb_saved_config_refusal(config: Any) -> str | None:
     writable = saved.get("writable", False)
     if not isinstance(writable, bool):
         return (
-            f"the saved SpiralDB connector's 'writable' is {writable!r}, not true or "
-            "false"
+            f"the saved SpiralDB connector's 'writable' is {writable!r}; it must be "
+            "true or false (writable=True makes a writable SpiralDB database: "
+            "SpiralDBConnector(..., writable=True), saved as 'writable': true)"
         )
     return None
 
