@@ -27,7 +27,7 @@ import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
-from threading import local
+from threading import Lock, local
 from typing import TYPE_CHECKING, Any, cast
 
 import pyarrow as pa
@@ -297,6 +297,49 @@ def new_client() -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK client,
     return _new_client(None)
 
 
+def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
+    """Return a spiral-sdk client of the service at ``service``, one per address and process.
+
+    Signed in as spiral-sdk signs in (``SPIRAL_*`` environment variables, or a saved
+    ``spiral login``); it never asks a person to sign in.
+
+    Args:
+        service: The service's address (its API URL).
+
+    Raises:
+        SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
+        ImportError: If spiral-sdk is not installed.
+    """
+    with _SERVICE_CLIENTS_LOCK:
+        held = _SERVICE_CLIENTS.get(service)
+        if held is not None and held[0] == os.getpid():
+            return held[1]  # pyright: ignore[reportAny]
+        client = _new_client({"server.url": service})  # pyright: ignore[reportAny]
+        _SERVICE_CLIENTS[service] = (os.getpid(), client)
+        return client  # pyright: ignore[reportAny]
+
+
+_SERVICE_CLIENTS: dict[str, tuple[int, Any]] = {}  # pyright: ignore[reportExplicitAny]
+"""The clients ``client_for_service`` made, by address, with the process that made them."""
+
+_SERVICE_CLIENTS_LOCK = Lock()
+
+
+def clear_service_clients() -> None:
+    """Forget the clients ``client_for_service`` made; the next call makes new ones."""
+    with _SERVICE_CLIENTS_LOCK:
+        _SERVICE_CLIENTS.clear()
+
+
+def service_address(client: Any) -> str:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
+    """Return the address of the service ``client`` talks to (its API URL).
+
+    spiral-sdk has no public accessor of it; the pinned version holds it on the
+    client's native handle, as ``_list_keyed_tables`` reads it.
+    """
+    return str(client._native.api_url)  # pyright: ignore[reportAny]  # no public accessor
+
+
 def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
     """Return spiral-sdk's keyed table ``table_id`` at ``version`` (ITL-1789).
 
@@ -311,15 +354,8 @@ def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyri
         return client.keyed_table_by_id(table_id, asof=version)  # pyright: ignore[reportAny]
 
 
-def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
-    """Return spiral-sdk's scan of ``column`` over the key range of the one key ``key``.
-
-    Args:
-        table: A keyed table (``open_table_version``).
-        column: The column read.
-        key: One single-element array per primary-key column, in key order, each of
-            its column's type as SpiralDB stores it.
-    """
+def _key_range(key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK object, untyped
+    """Return the key range of the one full key ``key``: both bounds that key, inclusive."""
     literals: list[Any] = []
     for array in key:
         arrow_type = array.type
@@ -333,7 +369,43 @@ def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any: 
         else:
             literals.append(sp.literal(array[0].as_py(), arrow_type))
     bound = sp.KeyBound(tuple(literals), True)
-    return table.scan([column], key_ranges=[sp.KeyRange(bound, bound)])  # pyright: ignore[reportAny]
+    return sp.KeyRange(bound, bound)  # pyright: ignore[reportAny]
+
+
+def scan_one_key(table: Any, column: str, key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
+    """Return spiral-sdk's scan of ``column`` over the key range of the one key ``key``.
+
+    Args:
+        table: A keyed table (``open_table_version``).
+        column: The column read.
+        key: One single-element array per primary-key column, in key order, each of
+            its column's type as SpiralDB stores it.
+    """
+    return table.scan([column], key_ranges=[_key_range(key)])  # pyright: ignore[reportAny]
+
+
+def scan_keys(
+    table: Any,  # pyright: ignore[reportExplicitAny]  # an SDK table, untyped
+    columns: Sequence[str],
+    keys: Sequence[Sequence[pa.Array[Any]]],
+) -> pa.Table:
+    """Read ``columns`` of the rows with the full keys ``keys``: ONE scan, many ranges.
+
+    spiral-sdk reads several key ranges range after range ("replays ranges in supplied
+    order and retains overlaps", ``KeyedTable.scan`` in spiral-sdk 0.16.74), so the
+    keys must be distinct. A key the table does not hold reads no row.
+
+    Args:
+        table: A keyed table (``open_table_version``).
+        columns: The columns read; the caller includes the key columns to tell the
+            rows apart.
+        keys: The distinct keys, each as in ``scan_one_key``.
+    """
+    with _service_call(f"read {len(keys)} keys of table {table.resource_id}"):  # pyright: ignore[reportAny]
+        scan = table.scan(  # pyright: ignore[reportAny]
+            list(columns), key_ranges=[_key_range(key) for key in keys]
+        )
+        return scan.to_table()  # pyright: ignore[reportAny]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -852,6 +924,11 @@ class SpiralDBConnector:
         if self._closed:
             raise RuntimeError("SpiralDBConnector is closed")
         require_same_process(self._pid)
+
+    def service_address(self) -> str:
+        """Return the address (API URL) of the SpiralDB service this connector reads."""
+        self._require_open()
+        return service_address(self._client)
 
     def share_client(self) -> SpiralDBConnector:
         """Return an independently closable connector in the same SDK client scope."""

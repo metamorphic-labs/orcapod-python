@@ -33,6 +33,7 @@ from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
 )
+from orcapod.hashing.prefetch import fetching_columns
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash
@@ -539,7 +540,8 @@ class SourceStreamResult:
 
     stream: ArrowTableStream
     schema_hash: str
-    table_hash: ContentHash
+    # ``None`` for a table whose hash would fetch values (ITL-1789): it is not hashed.
+    table_hash: ContentHash | None
     source_id: str
     source_name: str
     tag_columns: tuple[str, ...]
@@ -708,20 +710,37 @@ class SourceStreamBuilder:
 
         # 5. Compute table hash for data identity: the rows in the order given, or,
         # with ``hash_in_key_order``, in key order (ITL-1272). The stream keeps the
-        # rows in the order given either way.
+        # rows in the order given either way. A table whose hash would fetch values
+        # from elsewhere (SpiralDB entry references, ITL-1789) is not hashed: building
+        # a source fetches nothing, so such a table needs a given name.
         hasher = self._data_context.arrow_hasher
-        hashed = (
-            arrow_utils.key_row_order(table, key_columns)
-            if hash_in_key_order
-            else table
+        fetching = fetching_columns(
+            table.schema,
+            self._data_context.type_converter,
+            self._data_context.semantic_hasher,
         )
-        try:
-            table_hash = hasher.hash_table(hashed)
-        except ValueError as exc:
-            error = _unhashable_table_error(hasher, table, exc)
-            if error is None:
-                raise
-            raise error from exc
+        table_hash: ContentHash | None = None
+        if fetching:
+            if source_name is None:
+                raise ValueError(
+                    f"column(s) {fetching} hold SpiralDB entry references, whose hash "
+                    "is their entries' content, read from SpiralDB: a source over them "
+                    "has no default source id, so building it fetches nothing. Give "
+                    "the source a source_id."
+                )
+        else:
+            hashed = (
+                arrow_utils.key_row_order(table, key_columns)
+                if hash_in_key_order
+                else table
+            )
+            try:
+                table_hash = hasher.hash_table(hashed)
+            except ValueError as exc:
+                error = _unhashable_table_error(hasher, table, exc)
+                if error is None:
+                    raise
+                raise error from exc
 
         # 6. Default name: the labelled table hash, at full length, after the kind
         # part (ITL-1425). A default built from a hash says which algorithm made it.
@@ -732,6 +751,7 @@ class SourceStreamBuilder:
             )
         kind, version = parse_kind_part(kind_part)
         if source_name is None:
+            assert table_hash is not None  # a table without fetching columns
             source_name = hash_source_name(table_hash)
         source_id = build_source_id(kind, version, source_name)
 

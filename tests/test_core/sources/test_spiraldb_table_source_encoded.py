@@ -25,7 +25,11 @@ import pytest
 
 from orcapod import function_pod
 from orcapod.core.sources import SpiralDBTableSource
-from orcapod.errors import InputValidationError, ProvisionalHashWarning
+from orcapod.errors import (
+    InputValidationError,
+    ProvisionalHashWarning,
+    SpiralDBEntryMissingError,
+)
 from orcapod.logical_types.provisional import reset_provisional_warnings
 from orcapod.logical_types.spiraldb_entry_type import (
     LogicalSpiralDBEntry,
@@ -368,7 +372,8 @@ def test_references_are_provisional(stored: dict[str, Any]):
 
 
 def test_read_of_a_missing_key_raises_lookup_error(stored: dict[str, Any]):
-    """A reference whose key the version does not hold reads no row: ``LookupError``."""
+    """A reference whose key the version does not hold reads no row:
+    ``SpiralDBEntryMissingError``, a ``LookupError``."""
     source = _source()
     entry = _entries(_table(source), "vector")[0]
     missing = SpiralDBEntry(
@@ -376,10 +381,13 @@ def test_read_of_a_missing_key_raises_lookup_error(stored: dict[str, Any]):
         entry.version,
         '{"unit":"u1","time":"2026-01-01T12:00:00.123456Z"}',
         "vector",
+        entry.service,
     )
 
-    with pytest.raises(LookupError, match="0 rows"):
+    with pytest.raises(SpiralDBEntryMissingError, match="holds no row") as raised:
         missing.read()
+    assert isinstance(raised.value, LookupError)
+    assert raised.value.entry == missing
 
 
 @pytest.mark.parametrize(
@@ -401,7 +409,9 @@ def test_read_refuses_a_key_that_does_not_fit_the_primary_key(
     fake_spiral_sdk.scan_log.clear()
 
     with pytest.raises(ValueError, match="SpiralDB entry"):
-        SpiralDBEntry(entry.table_id, entry.version, key, "vector").read()
+        SpiralDBEntry(
+            entry.table_id, entry.version, key, "vector", entry.service
+        ).read()
     assert fake_spiral_sdk.scan_log == []
 
 
@@ -544,3 +554,414 @@ def test_a_projected_scan_filters_on_a_column_it_does_not_return(limit: int | No
     found = pa.Table.from_batches(batches)
     assert found.column_names == ["k", "s"]
     assert found.column("k").to_pylist() == [1, 3, 5][:limit]
+
+
+# --------------------------------------------------------------------------------------
+# The value hash is the entry's content, fetched together (ITL-1789, developer's D54).
+# --------------------------------------------------------------------------------------
+
+
+def _entry_scans() -> list[fake_spiral_sdk.ScanRecord]:
+    """The scans that read entries: those with key ranges."""
+    return [record for record in fake_spiral_sdk.scan_log if record.key_ranges]
+
+
+def _write_row(unit: str, time: datetime.datetime) -> None:
+    """Upsert one more row into ``encoded``, giving the table a new version."""
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        project.table("default.encoded").write(
+            pa.table(
+                {
+                    "unit": pa.array([unit], pa.large_string()),
+                    "time": pa.array([time], pa.timestamp("us", tz="UTC")),
+                    "rate": pa.array([9.0], pa.float64()),
+                    "label": pa.array(["z"], pa.large_string()),
+                }
+            )
+        )
+
+
+def _rewrite_vector(keep: list[bool], values: pa.Array[Any]) -> None:
+    """Write a new version of ``encoded``: the rows ``keep`` names, with ``vector``
+    replaced by ``values``."""
+    fake_spiral_sdk.ExternalProject(_PROJECT).table("default.encoded").rewrite_rows(
+        pa.array(keep), "vector", values
+    )
+
+
+def _run(job: Any, orchestrator: str, error_policy: str = "continue") -> Any:
+    from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
+    from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if orchestrator == "async":
+            return job.run(
+                orchestrator=AsyncPipelineOrchestrator(error_policy=error_policy)  # pyright: ignore[reportArgumentType]
+            )
+        return job.run(
+            orchestrator=SyncPipelineOrchestrator(error_policy=error_policy)  # pyright: ignore[reportArgumentType]
+        )
+
+
+def test_equal_content_at_two_versions_hashes_alike(stored: dict[str, Any]):
+    """An entry unchanged by a new version keeps its hash; an entry rewritten under
+    its key gets another; the reference's fields are in no hash."""
+    source = _source()
+    before = _entries(_table(source), "vector")
+    _write_row("u9", _TIMES[2])
+    assert source.check_for_new_data()
+    after = _entries(_table(source), "vector")
+    by_key = {e.key: e for e in after}
+
+    for entry in before:
+        assert by_key[entry.key] != entry
+        assert by_key[entry.key].content_hash() == entry.content_hash()
+    assert len({e.content_hash() for e in after}) == len(after)
+
+    _rewrite_vector([True] * 4, _encoded_values(5).take([0, 1, 2, 0]))
+    assert source.check_for_new_data()
+    rewritten = {e.key: e for e in _entries(_table(source), "vector")}
+    for entry in before:
+        assert rewritten[entry.key].content_hash() != entry.content_hash()
+    assert all(
+        h.method == "spiraldb_entry_v1" for h in (e.content_hash() for e in after)
+    )
+
+
+def test_reading_and_building_fetch_no_entry(stored: dict[str, Any]):
+    """Building the source, reading its rows (sync and async, with source info and
+    system tags), ``head`` and the schema make no entry scan: an entry is fetched only
+    where a data row is hashed. Asking for the rows' content hashes hashes them: one
+    scan for every row."""
+    fake_spiral_sdk.scan_log.clear()
+    source = _source()
+
+    async def collect() -> list[Any]:
+        return [pair async for pair in source.async_iter_data()]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ = source.as_table(columns={"source": True, "system_tags": True})
+        _ = list(source.iter_data())
+        _ = asyncio.run(collect())
+        _ = source.head()
+        _ = source.output_schema()
+        _ = source.content_hash()
+        _ = source.pipeline_hash()
+
+    assert _entry_scans() == []
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        hashed = source.as_table(columns={"content_hash": True})
+    (scan,) = _entry_scans()
+    assert scan.key_ranges == 3
+    assert hashed.num_rows == 3
+
+
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_a_job_fetches_its_entries_with_one_scan_per_version(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    orchestrator: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A function node over two reference columns fetches every entry of its rows with
+    ONE scan (both columns, one key range per row), never one per row; a second run
+    fetches nothing; after the pin moves, one more scan, and only the new row is
+    computed (the unchanged entries keep their hashes). The source hands its rows on in
+    one read batch here (see the next test for several)."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+
+    monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 100)
+
+    calls: list[str] = []
+
+    @function_pod(output_keys=("norm", "count"))
+    def both(vector: SpiralDBEntry, embeddings: SpiralDBEntry) -> tuple[float, int]:
+        calls.append(vector.key)
+        norm = vector.read().column("vector")[0].as_py()["block_0"]["norms"]
+        count = embeddings.read().column("embeddings")[0].as_py()["count"]
+        return norm, count
+
+    source = _source()
+    job = PipelineJob(name="refs", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        both.pod(source.select_data_columns(["vector", "embeddings"]), label="both")
+
+    fake_spiral_sdk.scan_log.clear()
+    _run(job, orchestrator)
+    scans = _entry_scans()
+    assert len(calls) == 3
+    assert len(scans) == 1
+    assert scans[0].key_ranges == 3
+    assert set(scans[0].columns or ()) == {"unit", "time", "vector", "embeddings"}
+    assert scans[0].version == source.pinned_version
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = job.nodes["both"].as_table()
+    assert sorted(result.column("count").to_pylist()) == [10, 20, 30]
+
+    calls.clear()
+    fake_spiral_sdk.scan_log.clear()
+    _run(job, orchestrator)
+    assert calls == []
+    assert _entry_scans() == []
+
+    _write_row("u9", _TIMES[2])
+    _rewrite_vector([True] * 4, _encoded_values(0).take([0, 1, 2, 0]))
+    fake_spiral_sdk.scan_log.clear()
+    _run(job, orchestrator)
+    scans = _entry_scans()
+    assert len(scans) == 1
+    assert scans[0].key_ranges == 4
+    assert calls == ['{"unit":"u9","time":"2026-01-01T12:00:00.123456Z"}']
+
+
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_async_batches_follow_the_sources_read_batches(
+    stored: dict[str, Any], tmp_path: Path, orchestrator: str
+):
+    """The sync node fetches all its rows' entries with one scan. The async node takes
+    together the rows that have arrived: at most one fetch per read batch its source
+    hands on (the fake's batches hold two rows: here two batches for three rows), so
+    never one per row."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+
+    @function_pod(output_keys=("norm",))
+    def norm(vector: SpiralDBEntry) -> float:
+        return vector.read().column("vector")[0].as_py()["block_0"]["norms"]
+
+    job = PipelineJob(name="batches", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        norm.pod(_source().select_data_columns(["vector"]), label="norm")
+
+    assert fake_spiral_sdk.scan_batch_rows == 2
+    fake_spiral_sdk.scan_log.clear()
+    _run(job, orchestrator)
+
+    ranges = [s.key_ranges for s in _entry_scans()]
+    assert sum(ranges) == 3
+    if orchestrator == "sync":
+        assert ranges == [3]
+    else:
+        assert len(ranges) <= 2
+
+
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_rows_of_two_versions_take_one_scan_per_version(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    orchestrator: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """References of two table versions in one input (a source given them, with a
+    source id) are fetched with one scan per version: two scans for seven rows."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+
+    monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 100)
+
+    first = _entries(_table(_source()), "vector")
+    _write_row("u9", _TIMES[2])
+    _rewrite_vector([True] * 4, _encoded_values(0).take([0, 1, 2, 0]))
+    second = _entries(_table(_source()), "vector")
+    assert {e.version for e in first} != {e.version for e in second}
+    rows: Any = [{"id": i, "vector": e} for i, e in enumerate([*first, *second])]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        refs = DictSource(
+            rows, tag_columns=["id"], tag_only_columns=True, source_id="refs"
+        )
+
+    @function_pod(output_keys=("norm",))
+    def norm(vector: SpiralDBEntry) -> float:
+        return vector.read().column("vector")[0].as_py()["block_0"]["norms"]
+
+    job = PipelineJob(name="two", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        norm.pod(refs, label="norm")
+
+    fake_spiral_sdk.scan_log.clear()
+    _run(job, orchestrator)
+
+    scans = _entry_scans()
+    assert sorted(s.version for s in scans) == sorted(
+        {first[0].version, second[0].version}
+    )
+    assert sorted(s.key_ranges for s in scans) == [3, 4]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert job.nodes["norm"].as_table().num_rows == 7
+
+
+def _source_with_a_missing_entry() -> Any:
+    """A source of three references, the second naming a key its version lacks."""
+    from orcapod.sources import DictSource
+
+    entries = _entries(_table(_source()), "vector")
+    missing = SpiralDBEntry(
+        entries[0].table_id,
+        entries[0].version,
+        '{"unit":"u7","time":"2026-01-01T12:00:00.123456Z"}',
+        "vector",
+        entries[0].service,
+    )
+    rows: Any = [
+        {"id": 0, "vector": entries[0]},
+        {"id": 1, "vector": missing},
+        {"id": 2, "vector": entries[2]},
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return DictSource(
+            rows, tag_columns=["id"], tag_only_columns=True, source_id="refs"
+        )
+
+
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_a_missing_entry_fails_its_row_only(
+    stored: dict[str, Any], tmp_path: Path, orchestrator: str
+):
+    """Under ``continue``, a reference whose entry is missing is one failed row; the
+    other rows are computed, still with one scan."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+
+    calls: list[str] = []
+
+    @function_pod(output_keys=("norm",))
+    def norm(vector: SpiralDBEntry) -> float:
+        calls.append(vector.key)
+        return vector.read().column("vector")[0].as_py()["block_0"]["norms"]
+
+    job = PipelineJob(name="miss", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        norm.pod(_source_with_a_missing_entry(), label="norm")
+
+    fake_spiral_sdk.scan_log.clear()
+    summary = _run(job, orchestrator)
+
+    assert len(calls) == 2
+    assert len(_entry_scans()) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert job.nodes["norm"].as_table().num_rows == 2
+    node = summary.nodes["norm"]
+    assert (node.computed, node.failed) == (2, 1)
+    assert isinstance(node.first_error, SpiralDBEntryMissingError)
+
+
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_a_missing_entry_stops_a_fail_fast_run(
+    stored: dict[str, Any], tmp_path: Path, orchestrator: str
+):
+    """Under ``fail_fast``, the missing entry raises ``SpiralDBEntryMissingError``."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+
+    @function_pod(output_keys=("norm",))
+    def norm(vector: SpiralDBEntry) -> float:
+        return vector.read().column("vector")[0].as_py()["block_0"]["norms"]
+
+    job = PipelineJob(name="miss", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        norm.pod(_source_with_a_missing_entry(), label="norm")
+
+    with pytest.raises(BaseException) as raised:
+        _run(job, orchestrator, error_policy="fail_fast")
+
+    def chain(exc: BaseException) -> list[BaseException]:
+        found = [exc]
+        for inner in getattr(exc, "exceptions", ()):
+            found.extend(chain(inner))
+        if exc.__cause__ is not None:
+            found.extend(chain(exc.__cause__))
+        return found
+
+    assert any(isinstance(e, SpiralDBEntryMissingError) for e in chain(raised.value))
+
+
+def test_read_after_hashing_fetches_nothing_more(stored: dict[str, Any]):
+    """``read`` returns the bytes that were hashed, from the process cache: no scan."""
+    entries = _entries(_table(_source()), "vector")
+    SpiralDBEntry.prefetch(entries)
+    fake_spiral_sdk.scan_log.clear()
+
+    values = [e.read() for e in entries]
+    hashes = [e.content_hash() for e in entries]
+
+    assert _entry_scans() == []
+    assert [v.column("vector")[0] for v in values] == [
+        stored["vector"][i] for i in range(3)
+    ]
+    assert len(set(hashes)) == 3
+
+
+def test_read_never_reads_another_version(stored: dict[str, Any]):
+    """A reference reads its own version, also after the table changed: a deleted row
+    is still read at the version that held it, and a key its version never held is
+    missing although a later version holds it."""
+    source = _source()
+    entries = _entries(_table(source), "vector")
+    _rewrite_vector([False, True, True], _encoded_values(9).take([1, 2]))
+    _write_row("u7", _TIMES[0])
+
+    assert entries[0].read().column("vector")[0] == stored["vector"][0]
+    later = SpiralDBEntry(
+        entries[0].table_id,
+        entries[0].version,
+        '{"unit":"u7","time":"2026-01-01T12:00:01.000000Z"}',
+        "vector",
+        entries[0].service,
+    )
+    with pytest.raises(SpiralDBEntryMissingError):
+        later.read()
+    with pytest.raises(SpiralDBEntryMissingError):
+        later.content_hash()
+
+
+def test_references_record_the_service_and_read_through_it(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """A reference records the address of the service its source read (the source's
+    ``server.url``), and ``read`` opens a client of that address unless given one."""
+    from orcapod.databases import spiraldb_connector
+
+    address = "https://spiral.example.invalid"
+    entries = _entries(_table(_source(overrides={"server.url": address})), "vector")
+    assert {e.service for e in entries} == {address}
+
+    asked: list[str] = []
+    real = spiraldb_connector.client_for_service
+
+    def recording(service: str) -> Any:
+        asked.append(service)
+        return real(service)
+
+    monkeypatch.setattr(spiraldb_connector, "client_for_service", recording)
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    monkeypatch.setattr(spiraldb_entries, "client_for_service", recording)
+    _ = entries[0].read()
+    assert asked == [address]
+
+    given = fake_spiral_sdk.fake_module.Client()
+    opened: list[str] = []
+    original = given.keyed_table_by_id
+
+    def counting(table_id: str, **kwargs: Any) -> Any:
+        opened.append(table_id)
+        return original(table_id, **kwargs)
+
+    given.keyed_table_by_id = counting  # pyright: ignore[reportAttributeAccessIssue]
+    asked.clear()
+    _ = entries[1].read(client=given)
+    assert asked == []
+    assert opened == [entries[1].table_id]

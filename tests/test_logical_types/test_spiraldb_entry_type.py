@@ -1,9 +1,11 @@
 """``orcapod.SpiralDBEntry`` and its logical type ``orcapod.spiraldb.entry`` (ITL-1789).
 
 The reference itself: its fields, equality, immutability, the logical type's identifier
-and storage, the round trip through a source and a function pod, and its value hash
-(the reference's, never the value it names). Reading a reference is tested with the
-SpiralDB source (``tests/test_core/sources/test_spiraldb_table_source_encoded.py``).
+and storage, the digest of an entry's content (``entry_content_hash``), and sources over
+references, which need a given source id. Fetching and hashing entries, and reading
+them, are tested with the SpiralDB source
+(``tests/test_core/sources/test_spiraldb_table_source_encoded.py``). No test here
+reaches SpiralDB: none installs a fake, so a fetch would fail.
 """
 
 from __future__ import annotations
@@ -16,29 +18,48 @@ import pytest
 
 import orcapod as op
 from orcapod import function_pod
-from orcapod.contexts import get_default_context
 from orcapod.logical_types.identifier import logical_type_identifier
 from orcapod.logical_types.spiraldb_entry_type import (
+    SPIRALDB_ENTRY_HASH_LABEL,
     SPIRALDB_ENTRY_STORAGE,
     LogicalSpiralDBEntry,
     SpiralDBEntry,
+    entry_content_hash,
 )
-from orcapod.sources import DictSource
+from orcapod.sources import ArrowTableSource, DictSource, ListSource
 
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
+
+_SERVICE = "https://spiral.example.invalid"
+"""A synthetic service address."""
 
 _FIELDS: dict[str, Any] = {
     "table_id": "table_a",
     "version": 7,
     "key": '{"unit":"u1","time":"2026-01-01T00:00:00Z"}',
     "column": "vector",
+    "service": _SERVICE,
 }
 
 
 def _entry(**changes: Any) -> SpiralDBEntry:
     fields = {**_FIELDS, **changes}
     return SpiralDBEntry(
-        fields["table_id"], fields["version"], fields["key"], fields["column"]
+        fields["table_id"],
+        fields["version"],
+        fields["key"],
+        fields["column"],
+        fields["service"],
+    )
+
+
+def _reference_array(*entries: SpiralDBEntry) -> pa.ExtensionArray[Any]:
+    storage = pa.array(
+        [LogicalSpiralDBEntry().python_to_storage(e) for e in entries],
+        SPIRALDB_ENTRY_STORAGE,
+    )
+    return pa.ExtensionArray.from_storage(
+        LogicalSpiralDBEntry().get_arrow_extension_type(), storage
     )
 
 
@@ -57,14 +78,17 @@ def test_fields_equality_and_hash():
         ("version", 8),
         ("key", '{"unit":"u2","time":"2026-01-01T00:00:00Z"}'),
         ("column", "embeddings"),
+        ("service", "https://other.example.invalid"),
     ):
         assert _entry(**{name: other}) != _entry(), name
-    assert (_entry().table_id, _entry().version, _entry().key, _entry().column) == (
-        _FIELDS["table_id"],
-        _FIELDS["version"],
-        _FIELDS["key"],
-        _FIELDS["column"],
-    )
+    entry = _entry()
+    assert (
+        entry.table_id,
+        entry.version,
+        entry.key,
+        entry.column,
+        entry.service,
+    ) == tuple(_FIELDS.values())
 
 
 def test_fields_are_read_only_and_it_pickles():
@@ -72,6 +96,8 @@ def test_fields_are_read_only_and_it_pickles():
     entry = _entry()
     with pytest.raises(AttributeError):
         entry.version = 9  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(AttributeError):
+        entry.service = "x"  # pyright: ignore[reportAttributeAccessIssue]
     assert pickle.loads(pickle.dumps(entry)) == entry
 
 
@@ -83,6 +109,7 @@ def test_fields_are_read_only_and_it_pickles():
         ("version", True),
         ("key", None),
         ("column", b"v"),
+        ("service", None),
     ],
 )
 def test_refuses_a_field_of_another_type(name: str, value: Any):
@@ -92,32 +119,137 @@ def test_refuses_a_field_of_another_type(name: str, value: Any):
 
 
 def test_identifier_and_storage():
-    """Extension ``orcapod.spiraldb.entry``, metadata version 1 hashed as stored, over a
-    struct of four non-null fields."""
+    """Extension ``orcapod.spiraldb.entry``, metadata version 1 hashed by the entry's
+    content (``spiraldb_entry_v1``), over a struct of five non-null fields."""
     extension = LogicalSpiralDBEntry().get_arrow_extension_type()
     identifier = logical_type_identifier(LogicalSpiralDBEntry())
 
+    assert SPIRALDB_ENTRY_HASH_LABEL == "spiraldb_entry_v1"
     assert identifier.name == "orcapod.spiraldb.entry"
-    assert identifier.metadata == b'{"value_hash":"stored","version":1}'
+    assert identifier.metadata == b'{"value_hash":"spiraldb_entry_v1","version":1}'
     assert extension.storage_type == SPIRALDB_ENTRY_STORAGE
     assert [f.name for f in SPIRALDB_ENTRY_STORAGE] == [
         "table_id",
         "version",
         "key",
         "column",
+        "service",
     ]
     assert not any(f.nullable for f in SPIRALDB_ENTRY_STORAGE)
 
 
-def test_round_trip_through_a_source_and_a_function_pod():
-    """References given to a source, taken by a function pod and returned by it come
-    back equal, as ``SpiralDBEntry`` objects, in a column of the logical type."""
-    first, second = _entry(), _entry(key='{"unit":"u2","time":"2026-01-01T00:00:00Z"}')
-    rows: Any = [
-        {"id": 1, "label": "a", "ref": first},
-        {"id": 2, "label": "b", "ref": second},
+def test_storage_round_trip():
+    """A reference's stored struct gives the same reference back."""
+    logical = LogicalSpiralDBEntry()
+    for entry in (_entry(), _entry(version=8, service="https://b.example.invalid")):
+        assert logical.storage_to_python(logical.python_to_storage(entry)) == entry
+
+
+_ENCODING = {
+    b"ARROW:extension:name": b"vortex.turboquant",
+    b"ARROW:extension:metadata": b"CAkQBBgIICooAzIBQA==",
+}
+
+
+def _entry_table(
+    name: str = "vector",
+    norm: float = 1.5,
+    codes: tuple[int, ...] = (1, 2, 3, 4),
+    metadata: dict[bytes, bytes] | None = None,
+) -> pa.Table:
+    """One synthetic entry: a struct of a norm and codes, with an encoding's metadata."""
+    storage = pa.struct(
+        [
+            pa.field("norms", pa.float32()),
+            pa.field("codes", pa.list_(pa.field("item", pa.uint8(), False), 4)),
+        ]
+    )
+    value = pa.array([{"norms": norm, "codes": list(codes)}], storage)
+    field = pa.field(
+        name, storage, metadata=_ENCODING if metadata is None else metadata
+    )
+    return pa.Table.from_arrays([value], schema=pa.schema([field]))
+
+
+def test_entry_content_hash_is_the_content():
+    """The entry's hash is labelled ``spiraldb_entry_v1``; equal content hashes alike
+    under any column name; a value, a bit (``-0.0`` against ``0.0``) or the encoding's
+    metadata moves it."""
+    base = entry_content_hash(_entry_table())
+
+    assert base.method == SPIRALDB_ENTRY_HASH_LABEL
+    assert entry_content_hash(_entry_table()) == base
+    assert entry_content_hash(_entry_table(name="embeddings")) == base
+    for changed in (
+        _entry_table(norm=2.5),
+        _entry_table(codes=(1, 2, 3, 5)),
+        _entry_table(metadata={b"ARROW:extension:name": b"vortex.other"}),
+        _entry_table(metadata={}),
+    ):
+        assert entry_content_hash(changed) != base
+    assert entry_content_hash(_entry_table(norm=-0.0)) != entry_content_hash(
+        _entry_table(norm=0.0)
+    )
+
+
+@pytest.mark.parametrize("rows", [0, 2])
+def test_entry_content_hash_refuses_other_than_one_row(rows: int):
+    """An entry is one row and one column."""
+    table = _entry_table()
+    table = pa.concat_tables([table] * rows) if rows else table.slice(0, 0)
+    with pytest.raises(ValueError, match="one row and one column"):
+        entry_content_hash(table)
+
+
+def _rows() -> list[dict[str, Any]]:
+    return [
+        {"id": 1, "label": "a", "ref": _entry(), "other": _entry(column="embeddings")},
+        {
+            "id": 2,
+            "label": "b",
+            "ref": _entry(key='{"unit":"u2","time":"2026-01-01T00:00:00Z"}'),
+            "other": _entry(
+                key='{"unit":"u2","time":"2026-01-01T00:00:00Z"}', column="embeddings"
+            ),
+        },
     ]
-    source = DictSource(rows, tag_columns=["id"], tag_only_columns=True)
+
+
+def test_a_dict_source_over_references_needs_a_source_id():
+    """A source over references has no default source id: hashing its table would
+    fetch every entry. The error names the columns, in name order."""
+    rows: Any = _rows()
+    with pytest.raises(ValueError, match=r"\['other', 'ref'\].*source_id"):
+        DictSource(rows, tag_columns=["id"], tag_only_columns=True)
+
+
+def test_an_arrow_table_source_over_references_needs_a_source_id():
+    """The same refusal for an Arrow table source, with the columns in another order."""
+    table = pa.table(
+        {
+            "ref": _reference_array(_entry(), _entry(version=8)),
+            "id": pa.array([1, 2], pa.int64()),
+            "other": _reference_array(_entry(column="x"), _entry(column="y")),
+        }
+    )
+    with pytest.raises(ValueError, match=r"\['other', 'ref'\].*source_id"):
+        ArrowTableSource(table, tag_columns=["id"], tag_only_columns=True)
+
+
+def test_a_list_source_over_references_needs_a_source_id():
+    """And for a list source."""
+    with pytest.raises(ValueError, match=r"\['ref'\].*source_id"):
+        ListSource("ref", [_entry(), _entry(version=8)])
+
+
+def test_a_source_over_references_with_a_source_id_builds_and_passes_them_on():
+    """Given a source id, the source builds without fetching anything (no SpiralDB is
+    reachable here), and a function pod outside a job takes and returns the references
+    unchanged, in a column of the logical type."""
+    rows: Any = _rows()
+    source = DictSource(
+        rows, tag_columns=["id"], tag_only_columns=True, source_id="refs"
+    )
     seen: list[SpiralDBEntry] = []
 
     @function_pod(output_keys=("same", "column"))
@@ -127,6 +259,7 @@ def test_round_trip_through_a_source_and_a_function_pod():
 
     table = keep.pod(source.select_data_columns(["ref"])).as_table()
 
+    first, second = rows[0]["ref"], rows[1]["ref"]
     assert sorted(seen, key=lambda e: e.key) == [first, second]
     assert table.schema.field("same").type.extension_name == "orcapod.spiraldb.entry"
     stored: list[Any] = table.column("same").to_pylist()
@@ -135,41 +268,3 @@ def test_round_trip_through_a_source_and_a_function_pod():
         second,
     ]
     assert table.column("column").to_pylist() == ["vector", "vector"]
-
-
-def test_the_value_hash_is_the_references():
-    """A bare reference hashes by its four fields: equal references hash alike, and any
-    field moves the hash."""
-    hasher = get_default_context().semantic_hasher
-    base = hasher.hash_object(_entry())
-
-    assert hasher.hash_object(_entry()) == base
-    for name, other in (
-        ("table_id", "table_b"),
-        ("version", 8),
-        ("key", '{"unit":"u2","time":"2026-01-01T00:00:00Z"}'),
-        ("column", "embeddings"),
-    ):
-        assert hasher.hash_object(_entry(**{name: other})) != base, name
-
-
-def test_a_column_hashes_as_stored():
-    """A column of references hashes from its stored struct: rows with equal references
-    give one table hash, and another reference moves it."""
-    extension = LogicalSpiralDBEntry().get_arrow_extension_type()
-    hasher = get_default_context().arrow_hasher
-
-    def table(*entries: SpiralDBEntry) -> pa.Table:
-        storage = pa.array(
-            [LogicalSpiralDBEntry().python_to_storage(e) for e in entries],
-            SPIRALDB_ENTRY_STORAGE,
-        )
-        return pa.table(
-            {"ref": pa.ExtensionArray.from_storage(extension, storage)},
-            schema=pa.schema([pa.field("ref", extension, nullable=False)]),
-        )
-
-    assert hasher.hash_table(table(_entry())) == hasher.hash_table(table(_entry()))
-    assert hasher.hash_table(table(_entry())) != hasher.hash_table(
-        table(_entry(version=8))
-    )

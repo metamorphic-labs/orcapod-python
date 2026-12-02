@@ -54,7 +54,12 @@ from orcapod.core.data_tags import (
     stored_data_tags,
     without_tag_kind_marks,
 )
-from orcapod.channels import Channel, ReadableChannel, WritableChannel
+from orcapod.channels import (
+    Channel,
+    ChannelClosed,
+    ReadableChannel,
+    WritableChannel,
+)
 from orcapod.config import OrcapodConfig
 from orcapod.core.cached_function_pod import CachedFunctionPod
 from orcapod.core.data_function import PYTHON_FUNCTION, declaration_for
@@ -89,11 +94,13 @@ from orcapod.errors import (
     InputValidationError,
     PipelineJobRequiredError,
     OrcapodDatabaseError,
+    SpiralDBEntryMissingError,
     TypeIdentityError,
     OrcapodDatabaseWriteError,
     StoredTableSchemaError,
     UnstorableColumnError,
 )
+from orcapod.hashing.prefetch import prefetch_rows
 from orcapod.contexts.stored import (
     StaleTables,
     keep_rows_of_data_context,
@@ -150,6 +157,40 @@ _PIPELINE_RECORDING_FIELDS = (
     pa.field(PIPELINE_RUN_ID_COL, pa.large_string()),
     pa.field(PIPELINE_RECORDED_AT_COL, pa.timestamp("us", tz="UTC"), nullable=False),
 )
+
+
+_PREFETCH_ROWS = 256
+"""At most how many waiting input rows an async function node takes together, so
+that what hashing them needs is fetched together (ITL-1789)."""
+
+
+async def _with_waiting_rows(
+    channel: ReadableChannel[tuple[TagProtocol, DataProtocol]],
+    first: tuple[TagProtocol, DataProtocol],
+) -> list[tuple[TagProtocol, DataProtocol]]:
+    """Return ``first`` and the rows that are waiting or that upstream sends at once.
+
+    Rows already buffered are taken; then the event loop is given a turn while that
+    brings more, so an upstream that can send at once (a source, a chain of
+    operators) sends its rows into one batch. Nothing waits on a row that is not
+    ready. At most ``_PREFETCH_ROWS`` rows, in the order they were sent.
+    """
+    batch = [first]
+    idle_turns = 0
+    while len(batch) < _PREFETCH_ROWS and idle_turns < _IDLE_TURNS:
+        more = channel.take_ready(_PREFETCH_ROWS - len(batch))
+        if more:
+            batch.extend(more)
+            idle_turns = 0
+        else:
+            await asyncio.sleep(0)
+            idle_turns += 1
+    return batch
+
+
+_IDLE_TURNS = 4
+"""How many event-loop turns in a row that bring no row end a batch (each upstream hop
+needs a turn to pass a row on)."""
 
 
 def _pipeline_record_order(
@@ -2161,12 +2202,19 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
             tag_schema = input_stream.output_schema(columns={"system_tags": True})[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
+            pairs = list(input_stream.iter_data())
             inputs = [
-                (tag, data, self.compute_instance_id(tag, data))
-                for tag, data in input_stream.iter_data()
+                (tag, data, eid)
+                for (tag, data), eid in zip(pairs, self._instance_ids_of(pairs))
             ]
-            _ = self.get_cached_results(instance_ids=[eid for _, _, eid in inputs])
+            _ = self.get_cached_results(
+                instance_ids=[eid for _, _, eid in inputs if isinstance(eid, bytes)]
+            )
             for tag, data, entry_id in inputs:
+                if isinstance(entry_id, SpiralDBEntryMissingError):
+                    # No input hash, so nothing stored can be its result.
+                    not_stored += 1
+                    continue
                 entry = self._stored_entry(entry_id)
                 if entry is None:
                     not_stored += 1
@@ -2216,14 +2264,21 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 columns={"system_tags": True}
             )[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
+            pairs = [(tag, data) async for tag, data in input_channel]
             inputs = [
-                (tag, data, self.compute_instance_id(tag, data))
-                async for tag, data in input_channel
+                (tag, data, eid)
+                for (tag, data), eid in zip(pairs, self._instance_ids_of(pairs))
             ]
-            _ = self.get_cached_results(instance_ids=[eid for _, _, eid in inputs])
+            _ = self.get_cached_results(
+                instance_ids=[eid for _, _, eid in inputs if isinstance(eid, bytes)]
+            )
             loaded_ids: list[bytes] = []
             not_stored = 0
             for tag, data, entry_id in inputs:
+                if isinstance(entry_id, SpiralDBEntryMissingError):
+                    # No input hash, so nothing stored can be its result.
+                    not_stored += 1
+                    continue
                 entry = self._stored_entry(entry_id)
                 if entry is None:
                     not_stored += 1
@@ -2726,11 +2781,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         output: list[tuple[TagProtocol, DataProtocol]] = []
         try:
             # Collect upstream entries and resolve their instance ids.
-            upstream_entries: list[tuple[TagProtocol, DataProtocol, bytes]] = [
-                (tag, data, self.compute_instance_id(tag, data))
-                for tag, data in input_stream.iter_data()
+            pairs = list(input_stream.iter_data())
+            upstream_entries: list[
+                tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
+            ] = [
+                (tag, data, eid)
+                for (tag, data), eid in zip(pairs, self._instance_ids_of(pairs))
             ]
-            instance_ids = [eid for _, _, eid in upstream_entries]
+            instance_ids = [
+                eid for _, _, eid in upstream_entries if isinstance(eid, bytes)
+            ]
 
             # Hot-load any already-computed results from DB into _cached_output_datas.
             # get_cached_results() is called for its side effect (populating the
@@ -2746,6 +2806,21 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             failed_rows = 0
             for tag, data, instance_id in upstream_entries:
                 ctx_obs.on_data_start(node_label, tag, data)
+
+                if isinstance(instance_id, SpiralDBEntryMissingError):
+                    # The row has no input hash: a failed row, as one whose function
+                    # raised (ITL-1789).
+                    logger.debug(
+                        "Data execution failed in %s, skipping: %s",
+                        node_label,
+                        instance_id,
+                    )
+                    ctx_obs.on_data_crash(node_label, tag, data, instance_id)
+                    if error_policy == "fail_fast":
+                        ctx_obs.on_node_end(node_label, node_hash)
+                        raise instance_id
+                    failed_rows += 1
+                    continue
 
                 if instance_id in self._cached_output_datas and not isinstance(
                     self._cached_output_datas[instance_id][1], EmptyData
@@ -3195,6 +3270,37 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._cached_content_hash_column = None
 
         return tag_out, output_data
+
+    def _prefetch_inputs(self, rows: Sequence[DataProtocol]) -> None:
+        """Fetch together what hashing ``rows`` needs (ITL-1789).
+
+        A value whose hash is the content of something stored elsewhere (a SpiralDB
+        entry) is fetched for all the rows at once, one SpiralDB scan per table
+        version, before the rows are hashed one by one. Placeholders hold nothing.
+        """
+        prefetch_rows(
+            [row for row in rows if not isinstance(row, EmptyData)],
+            self.data_context.type_converter,
+            self.data_context.semantic_hasher,
+        )
+
+    def _instance_ids_of(
+        self, pairs: Sequence[tuple[TagProtocol, DataProtocol]]
+    ) -> list[bytes | SpiralDBEntryMissingError]:
+        """Return each row's instance id, its entries fetched together first.
+
+        A row that names a SpiralDB entry its table version does not hold has no input
+        hash: its place holds the ``SpiralDBEntryMissingError``, which the caller treats
+        as that row's failure. Any other error raises, as from ``compute_instance_id``.
+        """
+        self._prefetch_inputs([data for _, data in pairs])
+        ids: list[bytes | SpiralDBEntryMissingError] = []
+        for tag, data in pairs:
+            try:
+                ids.append(self.compute_instance_id(tag, data))
+            except SpiralDBEntryMissingError as exc:
+                ids.append(exc)
+        return ids
 
     def compute_instance_id(
         self,
@@ -4770,114 +4876,131 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 async def route_inputs() -> None:
                     """Stage 1: send cache hits to output; stamp misses for computation."""
                     try:
-                        async for tag, data in input_channel:
-                            instance_id = self.compute_instance_id(tag, data)
-                            # A cached EmptyData is a result that is gone (an
-                            # ephemeral result from an earlier run): compute the row
-                            # again, as the sync path does (ITL-923).
-                            if instance_id in cached_by_instance_id and not (
-                                isinstance(
-                                    cached_by_instance_id[instance_id][1],
-                                    EmptyData,
-                                )
-                            ):
-                                cached_tag, cached_data = cached_by_instance_id[
-                                    instance_id
-                                ]
-                                ctx_obs.on_data_start(node_label, tag, data)
-                                ctx_obs.on_data_end(
-                                    node_label, tag, data, cached_data, cached=True
-                                )
-                                await output.send((cached_tag, cached_data))
-                                # Recorded once the output took the row, so the held
-                                # order is the order downstream received (a parked
-                                # send can resume after a later one).
-                                run_entry_ids.append(instance_id)
-                            elif isinstance(data, EmptyData):
-                                # A placeholder whose instance is not stored: the
-                                # result store answers by its input hash, nothing
-                                # is computed and no pipeline row is written
-                                # (``_empty_data_cache_hit``). A placeholder with
-                                # no stored result is a failed row under the row
-                                # failure policy, with the events of the sync path:
-                                # the row starts before the lookup.
-                                ctx_obs.on_data_start(node_label, tag, data)
+                        while True:
+                            # The rows already waiting are taken together, so what
+                            # hashing them needs is fetched together (ITL-1789); each
+                            # is then handled on its own, in arrival order.
+                            try:
+                                first = await input_channel.receive()
+                            except ChannelClosed:
+                                break
+                            batch = await _with_waiting_rows(input_channel, first)
+                            self._prefetch_inputs([data for _, data in batch])
+                            for tag, data in batch:
                                 try:
-                                    found_tag, found = self._empty_data_cache_hit(
-                                        tag, data, instance_id
-                                    )
-                                except Exception as exc:
+                                    instance_id = self.compute_instance_id(tag, data)
+                                except SpiralDBEntryMissingError as exc:
+                                    # No input hash: a failed row (ITL-1789).
+                                    ctx_obs.on_data_start(node_label, tag, data)
                                     if not lookup_crashed(tag, data, exc):
                                         raise
                                     continue
-                                ctx_obs.on_data_end(
-                                    node_label, tag, data, found, cached=False
-                                )
-                                await output.send((found_tag, found))
-                                run_entry_ids.append(instance_id)
-                            else:
-                                self._preflight_pipeline_write_schema()
-                                found = None
-                                if is_ephemeral:
-                                    if instance_id not in persistent_lookups:
-                                        try:
-                                            persistent_lookups[instance_id] = (
-                                                self._persistent_result_in_ephemeral_mode(
-                                                    data
-                                                )
-                                            )
-                                        except Exception as exc:
-                                            # The sync path makes this lookup
-                                            # inside the row, after its start:
-                                            # the same events here.
-                                            with keep_database_error(
-                                                exc
-                                                if isinstance(
-                                                    exc,
-                                                    (
-                                                        OrcapodDatabaseError,
-                                                        TypeIdentityError,
-                                                    ),
-                                                )
-                                                else None,
-                                                "Observer on_data_start",
-                                            ):
-                                                ctx_obs.on_data_start(
-                                                    node_label, tag, data
-                                                )
-                                            if not lookup_crashed(tag, data, exc):
-                                                raise
-                                            continue
-                                    found = persistent_lookups[instance_id]
-                                correlation_key = uuid.uuid4().bytes
-                                input_store[correlation_key] = (
-                                    tag,
-                                    data,
-                                    instance_id,
-                                )
-                                stamped_tag = tag.with_meta_columns(
-                                    **{_TAG_NODE_INPUT_REF: correlation_key}
-                                )
-                                if found is not None:
-                                    # Not computed, stored in neither result store
-                                    # again: straight to the record stage.
+                                # A cached EmptyData is a result that is gone (an
+                                # ephemeral result from an earlier run): compute the row
+                                # again, as the sync path does (ITL-923).
+                                if instance_id in cached_by_instance_id and not (
+                                    isinstance(
+                                        cached_by_instance_id[instance_id][1],
+                                        EmptyData,
+                                    )
+                                ):
+                                    cached_tag, cached_data = cached_by_instance_id[
+                                        instance_id
+                                    ]
                                     ctx_obs.on_data_start(node_label, tag, data)
+                                    ctx_obs.on_data_end(
+                                        node_label, tag, data, cached_data, cached=True
+                                    )
+                                    await output.send((cached_tag, cached_data))
+                                    # Recorded once the output took the row, so the held
+                                    # order is the order downstream received (a parked
+                                    # send can resume after a later one).
+                                    run_entry_ids.append(instance_id)
+                                elif isinstance(data, EmptyData):
+                                    # A placeholder whose instance is not stored: the
+                                    # result store answers by its input hash, nothing
+                                    # is computed and no pipeline row is written
+                                    # (``_empty_data_cache_hit``). A placeholder with
+                                    # no stored result is a failed row under the row
+                                    # failure policy, with the events of the sync path:
+                                    # the row starts before the lookup.
+                                    ctx_obs.on_data_start(node_label, tag, data)
+                                    try:
+                                        found_tag, found = self._empty_data_cache_hit(
+                                            tag, data, instance_id
+                                        )
+                                    except Exception as exc:
+                                        if not lookup_crashed(tag, data, exc):
+                                            raise
+                                        continue
                                     ctx_obs.on_data_end(
                                         node_label, tag, data, found, cached=False
                                     )
-                                    persistent_hits.add(correlation_key)
-                                    await result_channel.writer.send(
-                                        (stamped_tag, found)
+                                    await output.send((found_tag, found))
+                                    run_entry_ids.append(instance_id)
+                                else:
+                                    self._preflight_pipeline_write_schema()
+                                    found = None
+                                    if is_ephemeral:
+                                        if instance_id not in persistent_lookups:
+                                            try:
+                                                persistent_lookups[instance_id] = (
+                                                    self._persistent_result_in_ephemeral_mode(
+                                                        data
+                                                    )
+                                                )
+                                            except Exception as exc:
+                                                # The sync path makes this lookup
+                                                # inside the row, after its start:
+                                                # the same events here.
+                                                with keep_database_error(
+                                                    exc
+                                                    if isinstance(
+                                                        exc,
+                                                        (
+                                                            OrcapodDatabaseError,
+                                                            TypeIdentityError,
+                                                        ),
+                                                    )
+                                                    else None,
+                                                    "Observer on_data_start",
+                                                ):
+                                                    ctx_obs.on_data_start(
+                                                        node_label, tag, data
+                                                    )
+                                                if not lookup_crashed(tag, data, exc):
+                                                    raise
+                                                continue
+                                        found = persistent_lookups[instance_id]
+                                    correlation_key = uuid.uuid4().bytes
+                                    input_store[correlation_key] = (
+                                        tag,
+                                        data,
+                                        instance_id,
                                     )
-                                    continue
-                                # The function takes the row without its
-                                # fall-through columns (ITL-1023).
-                                await compute_channel.writer.send(
-                                    (
-                                        stamped_tag,
-                                        function_input(self._function_pod, data),
+                                    stamped_tag = tag.with_meta_columns(
+                                        **{_TAG_NODE_INPUT_REF: correlation_key}
                                     )
-                                )
+                                    if found is not None:
+                                        # Not computed, stored in neither result store
+                                        # again: straight to the record stage.
+                                        ctx_obs.on_data_start(node_label, tag, data)
+                                        ctx_obs.on_data_end(
+                                            node_label, tag, data, found, cached=False
+                                        )
+                                        persistent_hits.add(correlation_key)
+                                        await result_channel.writer.send(
+                                            (stamped_tag, found)
+                                        )
+                                        continue
+                                    # The function takes the row without its
+                                    # fall-through columns (ITL-1023).
+                                    await compute_channel.writer.send(
+                                        (
+                                            stamped_tag,
+                                            function_input(self._function_pod, data),
+                                        )
+                                    )
                     finally:
                         await compute_channel.writer.close()
 

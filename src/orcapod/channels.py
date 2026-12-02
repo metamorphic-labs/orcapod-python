@@ -50,6 +50,14 @@ class ReadableChannel(Protocol[T_co]):
         """Receive next item. Raises ``ChannelClosed`` when done."""
         ...
 
+    def take_ready(self, max_items: int) -> list[T_co]:
+        """Take the items already waiting, up to ``max_items``, without waiting.
+
+        Items come in the order they were sent, after any ``receive`` before. An
+        empty list says only that nothing is waiting now: ``receive`` tells the end.
+        """
+        ...
+
     def __aiter__(self) -> AsyncIterator[T_co]: ...
 
     async def __anext__(self) -> T_co: ...
@@ -117,6 +125,11 @@ class _ChannelReader(Generic[T]):
             raise ChannelClosed()
         return item  # type: ignore[return-value]
 
+    def take_ready(self, max_items: int) -> list[T]:
+        if self._channel._drained:
+            return []
+        return _take_waiting(self._channel._queue, max_items)
+
     def __aiter__(self) -> AsyncIterator[T]:
         return self
 
@@ -131,6 +144,22 @@ class _ChannelReader(Generic[T]):
         async for item in self:
             items.append(item)
         return items
+
+
+def _take_waiting(queue: asyncio.Queue[T | _Sentinel], at_most: int) -> list[T]:
+    """Take up to ``at_most`` items already in ``queue``, without waiting.
+
+    The end-of-stream marker is put back where it was, so the next ``receive`` ends.
+    """
+    items: list[T] = []
+    while len(items) < at_most and not queue.empty():
+        item = queue.get_nowait()
+        if isinstance(item, _Sentinel):
+            # Nothing follows the marker, and the queue has just made room for it.
+            queue.put_nowait(item)
+            break
+        items.append(item)
+    return items
 
 
 class _ChannelWriter(Generic[T]):
@@ -227,6 +256,9 @@ class _BroadcastReader(Generic[T]):
             self._closed = True
             raise ChannelClosed()
         return item  # type: ignore[return-value]
+
+    def take_ready(self, max_items: int) -> list[T]:
+        return _take_waiting(self._queue, max_items)
 
     def __aiter__(self) -> AsyncIterator[T]:
         return self

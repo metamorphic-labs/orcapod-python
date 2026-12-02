@@ -24,7 +24,7 @@ with all of the above handlers.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -63,6 +63,7 @@ from orcapod.logical_types.polars_type import (
 )
 from orcapod.logical_types.spiraldb_entry_type import (
     SPIRALDB_ENTRY_EXTENSION_NAME,
+    SPIRALDB_ENTRY_HASH_LABEL,
     SpiralDBEntry,
 )
 from orcapod.types import ContentHash, Schema
@@ -109,40 +110,44 @@ class UUIDHandler:
 
 
 class SpiralDBEntryHandler:
-    """Hasher for a bare ``SpiralDBEntry``: the tagged reference, never the value it names.
+    """Hasher for a ``SpiralDBEntry``: the content of the entry it names (ITL-1789).
 
-    ``{"__type__": "spiraldb_entry", "table_id": ..., "version": ..., "key": ...,
-    "column": ...}`` (ITL-1789). The logical type declares stored for its columns.
+    The hash is ``entry_content_hash`` of the entry's value as SpiralDB holds it, labelled
+    ``SPIRALDB_ENTRY_HASH_LABEL``; the reference's own fields (table, version, key,
+    column, service) are not part of it. The value is fetched once per process; a node
+    fetches the entries of many rows together through ``prefetch`` first.
     """
 
     EXTENSION_NAME = SPIRALDB_ENTRY_EXTENSION_NAME
+    HASH_LABEL = SPIRALDB_ENTRY_HASH_LABEL
 
-    def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> Encoded:
-        """Encode ``obj`` as its four fields under the tag ``spiraldb_entry``.
+    def handle(self, obj: Any, hasher: "SemanticHasherProtocol") -> ContentHash:
+        """Return the content hash of the entry ``obj`` names.
 
         Args:
             obj: A ``SpiralDBEntry``.
             hasher: The semantic hasher (unused).
 
         Returns:
-            ``Encoded("spiraldb_entry", {...})``.
+            The entry's content hash.
 
         Raises:
             TypeError: If ``obj`` is not a ``SpiralDBEntry``.
+            SpiralDBEntryMissingError: If the entry's version holds no row with its key.
         """
         if isinstance(obj, SpiralDBEntry):
-            return Encoded(
-                "spiraldb_entry",
-                {
-                    "table_id": obj.table_id,
-                    "version": obj.version,
-                    "key": obj.key,
-                    "column": obj.column,
-                },
-            )
+            return obj.content_hash()
         raise TypeError(
             f"SpiralDBEntryHandler: expected SpiralDBEntry, got {type(obj)!r}"
         )
+
+    def prefetch(self, values: Sequence[object]) -> None:
+        """Fetch the entries of ``values`` together, before they are hashed one by one.
+
+        Args:
+            values: ``SpiralDBEntry`` references; anything else is left to ``handle``.
+        """
+        SpiralDBEntry.prefetch(v for v in values if isinstance(v, SpiralDBEntry))
 
 
 class BytesHandler:

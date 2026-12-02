@@ -749,6 +749,23 @@ class SpiralDBSignInError(RuntimeError):
     """
 
 
+class SpiralDBEntryMissingError(LookupError):
+    """A SpiralDB entry reference names an entry its table version does not hold.
+
+    The table at the reference's version has no row with its key, or that version cannot
+    be read any more (ITL-1789). Raised when the entry is hashed or read; a function
+    node counts it as a failed row under its error policy, as a row whose function
+    raised.
+
+    Attributes:
+        entry: The reference (a ``SpiralDBEntry``).
+    """
+
+    def __init__(self, entry: object, reason: str) -> None:
+        self.entry = entry
+        super().__init__(f"SpiralDB entry {entry!r}: {reason}")
+
+
 class UnrecordedTableSchemaWarning(UserWarning):
     """A SpiralDB table that holds rows has no row in its dataset's schema table.
 

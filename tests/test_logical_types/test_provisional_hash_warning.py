@@ -55,7 +55,8 @@ def _value(name: str) -> Any:
     if name == "orcapod.polars.dataframe":
         return pl.DataFrame({"a": [1, 2]})
     if name == "orcapod.spiraldb.entry":
-        return SpiralDBEntry("table_x", 1, '{"k":1}', "v")
+        # Its hash is its entry's content: an entry the fake SpiralDB holds.
+        return SpiralDBEntry(*_ENTRY)
     assert name == "orcapod.polars.series"
     return pl.Series("a", [1, 2])
 
@@ -70,6 +71,35 @@ PYTHON_TYPES: dict[str, type] = {
     "orcapod.spiraldb.entry": SpiralDBEntry,
 }
 NAMES = sorted(PYTHON_TYPES)
+
+
+_ENTRY: list[Any] = []
+"""The fields of a ``SpiralDBEntry`` naming an entry of the fake SpiralDB
+(``_fake_spiral``)."""
+
+
+@pytest.fixture(autouse=True)
+def _fake_spiral(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """A fake SpiralDB holding one entry, which ``_value`` names (ITL-1789)."""
+    from tests.test_databases import fake_spiral_sdk
+
+    with fake_spiral_sdk.install(tmp_path_factory.mktemp("spiral")):
+        project = fake_spiral_sdk.ExternalProject("test-project-123456")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            table = project.create_table(
+                "default.entries", key_schema=[("k", pa.int64())]
+            )
+            table.write(pa.table({"k": [1], "v": pa.array([b"\x01\x02"], pa.binary())}))
+        _ENTRY[:] = [
+            table.table_id,
+            table.last_modified_at(),
+            '{"k":1}',
+            "v",
+            "https://api.fake.invalid",
+        ]
+        yield
+        _ENTRY.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -14,8 +14,9 @@ from orcapod.hashing.schema_cleaner import (
     has_extension_metadata,
     has_extension_type,
 )
-from orcapod.errors import MissingOptionalDependencyError
+from orcapod.errors import MissingOptionalDependencyError, SpiralDBEntryMissingError
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
+from orcapod.hashing.prefetch import prefetch_table
 from orcapod.hashing.visitors import SemanticHashingVisitor
 from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.utils.arrow_utils import normalize_extension_columns
@@ -140,6 +141,11 @@ class StarfixArrowHasher:
         new_columns: list[pa.Array | pa.ChunkedArray] = []
         new_fields: list[pa.Field] = []
 
+        if table.num_rows > 1:
+            # Values whose hash needs a fetch are fetched together, not one per cell
+            # (ITL-1789); a one-row table's cell is fetched by its own hash.
+            prefetch_table(table, self._type_converter, self._semantic_hasher)
+
         for i, field in enumerate(table.schema):
             # Short-circuit: columns that cannot contain semantic types skip
             # the costly Python round-trip. Extension types must pass through
@@ -183,6 +189,11 @@ class StarfixArrowHasher:
                     new_columns.append(column)
                 new_fields.append(new_field)
 
+            except SpiralDBEntryMissingError as exc:
+                # A value whose content is gone: raised as itself, so a node fails
+                # that row under its error policy (ITL-1789).
+                exc.add_note(f"in column {field.name!r}")
+                raise
             except MissingOptionalDependencyError:
                 # A logical type whose library is not installed: raised as itself,
                 # naming the type and the package (the schema hash looks nothing up

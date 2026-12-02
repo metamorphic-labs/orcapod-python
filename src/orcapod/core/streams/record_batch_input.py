@@ -285,6 +285,18 @@ class InputChannel:
         self._received += 1
         return batch
 
+    def take_ready(self, max_items: int) -> list[pa.RecordBatch]:
+        """Take the record batches already waiting, without waiting: always none.
+
+        The channel holds no batch of its own: each ``receive`` pulls the next one
+        from its feed. So nothing is waiting, and the channel's state is unchanged.
+
+        Args:
+            max_items: The most batches to take.
+        """
+        del max_items
+        return []
+
     def __aiter__(self) -> AsyncIterator[pa.RecordBatch]:
         """Iterate over the remaining record batches, in arrival order."""
         return self

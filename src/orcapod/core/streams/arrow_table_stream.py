@@ -21,6 +21,7 @@ from orcapod.core.streams.base import (
 from orcapod.core.streams.view import StreamView
 from orcapod.errors import InputValidationError
 from orcapod.hashing.orcapod_table import OrcapodTable
+from orcapod.hashing.prefetch import prefetch_rows
 from orcapod.protocols.core_protocols import PodProtocol, StreamProtocol, TagProtocol
 from orcapod.protocols.hashing_protocols import (
     IdentityChains,
@@ -517,8 +518,15 @@ class ArrowTableStream(MaterializedOutput, StreamBase):
             rows = self.iter_data()
             if limit is not None:
                 rows = itertools.islice(rows, limit)
+            datas = [data for _, data in rows]
+            # What hashing the rows needs is fetched together (ITL-1789).
+            prefetch_rows(
+                datas,
+                self.data_context.type_converter,
+                self.data_context.semantic_hasher,
+            )
             return pa.array(
-                [str(data.content_hash()) for _, data in rows], type=pa.large_string()
+                [str(data.content_hash()) for data in datas], type=pa.large_string()
             )
 
         def shape(carried: "pa.Table") -> "pa.Table":

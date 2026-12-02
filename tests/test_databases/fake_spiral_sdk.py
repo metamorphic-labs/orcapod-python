@@ -77,7 +77,8 @@ RULES = {
     "or as a struct field, reads with its ARROW:extension:name and metadata on its field "
     "(seen November 29, 2026, ITL-1789)",
     "key-range": "a scan's key range of one full key (both bounds that key, inclusive) "
-    "reads at most that row",
+    "reads at most that row; several ranges read their rows range after range "
+    "(spiral-sdk 0.16.74 KeyedTable.scan docstring, read December 2, 2026)",
     "list": "the documented listing filters a dataset and pages; a page can be empty "
     "(documented, not seen)",
 }
@@ -110,6 +111,7 @@ class ScanRecord:
     filter: Any
     limit: int | None
     count: bool = False
+    key_ranges: int = 0
     batches_read: int = 0
     closed: bool = False
 
@@ -711,8 +713,16 @@ class FakeKeyedTable:
         """Plan a scan (``rows``, ``literal``, ``float-eq``, ``float-order``,
         ``key-range``)."""
         rows = self._store.read(self.resource_id, self._version)
-        for key_range in key_ranges or ():
-            rows = rows.filter(pa.array(self._one_key(rows, key_range), pa.bool_()))
+        if key_ranges:
+            # Several ranges are a union, read range after range (spiral-sdk 0.16.74,
+            # ``KeyedTable.scan``: "replays ranges in supplied order and retains
+            # overlaps").
+            rows = pa.concat_tables(
+                [
+                    rows.filter(pa.array(self._one_key(rows, r), pa.bool_()))
+                    for r in key_ranges
+                ]
+            )
         for name, wanted, op in filter.terms if filter else ():
             if rows.schema.field(name).type != wanted.type:
                 raise SpiralError(
@@ -752,6 +762,7 @@ class FakeKeyedTable:
             filter,
             limit,
             count=columns == [self._table["keys"][0]],
+            key_ranges=len(key_ranges or ()),
         )
         size = (
             scan_batch_rows if batch_rows is None else min(batch_rows, scan_batch_rows)
@@ -1036,6 +1047,19 @@ class ExternalTable:
         ]
         self._store.write(self._table["id"], rows.select(order))
 
+    def rewrite_rows(
+        self, keep: pa.Array[Any], column: str, array: pa.Array[Any]
+    ) -> None:
+        """Write a new version: the latest rows where ``keep`` is true, with ``column``
+        replaced by ``array`` (one value per kept row, its field unchanged). Rewrites
+        an encoded entry under its key, or deletes rows, as another program would."""
+        rows = self._store.read(
+            self._table["id"], max([0, *self._store.versions(self._table["id"])])
+        ).filter(keep)
+        index = rows.schema.get_field_index(column)
+        rows = rows.set_column(index, rows.schema.field(index), array)
+        self._store.write(self._table["id"], rows)
+
     def record(self, schema: pa.Schema) -> None:
         """Migrate the dataset, with ``schema`` as what this table was written with."""
         migrate(
@@ -1077,16 +1101,30 @@ class ExternalProject:
 
 @contextmanager
 def install(root: Path | str):
-    """Route Orcapod's SpiralDB calls to the fake, with tables stored under ``root``."""
-    with (
-        patch.dict(os.environ, {_ROOT_ENV: str(root)}),
-        patch("orcapod.databases.spiraldb_connector.sp", fake_module),
-        patch("orcapod.databases.spiraldb_connector.require_sign_in", lambda: None),
-        patch(
-            "orcapod.databases.spiraldb_connector._http_get_json", fake_http_get_json
-        ),
-    ):
-        yield
+    """Route Orcapod's SpiralDB calls to the fake, with tables stored under ``root``.
+
+    The process's SpiralDB entry cache and its clients by service address start empty
+    and are emptied again at the end, so no test sees another's entries or store.
+    """
+    from orcapod.core.sources.spiraldb_entries import clear_entry_cache
+    from orcapod.databases.spiraldb_connector import clear_service_clients
+
+    clear_entry_cache()
+    clear_service_clients()
+    try:
+        with (
+            patch.dict(os.environ, {_ROOT_ENV: str(root)}),
+            patch("orcapod.databases.spiraldb_connector.sp", fake_module),
+            patch("orcapod.databases.spiraldb_connector.require_sign_in", lambda: None),
+            patch(
+                "orcapod.databases.spiraldb_connector._http_get_json",
+                fake_http_get_json,
+            ),
+        ):
+            yield
+    finally:
+        clear_entry_cache()
+        clear_service_clients()
 
 
 def migrate(

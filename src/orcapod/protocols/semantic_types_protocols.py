@@ -57,6 +57,10 @@ class TypeConverterProtocol(Protocol):
 
     def get_logical_type(self, python_type: type) -> "LogicalTypeProtocol | None": ...
 
+    def get_logical_type_by_arrow_extension_name(
+        self, arrow_extension_name: str
+    ) -> "LogicalTypeProtocol | None": ...
+
     def get_logical_type_for_python_type(
         self, annotation: Any
     ) -> "LogicalTypeProtocol | None": ...

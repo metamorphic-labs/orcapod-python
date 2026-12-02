@@ -407,6 +407,8 @@ class SpiralDBTableSource(RootSource):
                     "record_id_columns=[...]."
                 )
             self._table_id = table.table_id
+            # The service's address, which an entry reference records (ITL-1789).
+            self._service: str = self._connector().service_address()
             # The version every read scans is prepared now (its schema and schema
             # record), also a given older one, so a read makes no metadata call.
             schema = table.arrow_schema(asof=asof)
@@ -581,6 +583,7 @@ class SpiralDBTableSource(RootSource):
                         table_id=self._table_id,
                         version=asof or 0,
                         column=field.name,
+                        service=self._service,
                     ),
                 )
         return rows

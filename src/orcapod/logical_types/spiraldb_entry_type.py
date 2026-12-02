@@ -6,15 +6,20 @@ a value: ``SpiralDBTableSource`` presents the column as references, one per row,
 value is read through spiral-sdk when it is needed (``SpiralDBEntry.read``).
 
 A reference names exactly one entry of one version of the table: the table's id, the
-version the source read, the row's primary-key values and the column. It is stored as
-itself (``LogicalSpiralDBEntry``, extension name ``orcapod.spiraldb.entry``), and its
-value hash is the hash of the reference, never of the encoded value.
+version the source read, the row's primary-key values, the column and the address of the
+SpiralDB service that holds it. It is stored as itself (``LogicalSpiralDBEntry``,
+extension name ``orcapod.spiraldb.entry``). Those fields are provenance only: its value
+hash is the hash of the entry's CONTENT (``entry_content_hash``, label
+``SPIRALDB_ENTRY_HASH_LABEL``), fetched from SpiralDB when Orcapod hashes a data row that
+holds it, never on a plain read.
 
-This module imports no spiral-sdk; ``read`` and ``scan`` load it when called.
+This module imports no spiral-sdk; ``read``, ``scan``, ``content_hash`` and ``prefetch``
+load the fetching code when called.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -26,6 +31,8 @@ from orcapod.logical_types.registry import (
     make_arrow_extension_type,
     make_polars_extension_type,
 )
+from orcapod.hashing.starfix_digest import digest_library_value
+from orcapod.types import ContentHash
 
 if TYPE_CHECKING:
     from orcapod.logical_types.protocols import TypeConverterProtocol
@@ -34,8 +41,46 @@ if TYPE_CHECKING:
 SPIRALDB_ENTRY_EXTENSION_NAME = "orcapod.spiraldb.entry"
 """The Arrow extension name of a SpiralDB entry reference."""
 
-_IDENTIFIER_METADATA = version_metadata(1, "stored")
-"""Version 1 of the stored layout; the value hash is that of the stored reference."""
+SPIRALDB_ENTRY_HASH_LABEL = "spiraldb_entry_v1"
+"""``ContentHash.method`` of ``entry_content_hash``: the single definition."""
+
+_ENTRY_COLUMN = "entry"
+"""The fixed name an entry's column is hashed under, so its column name does not count."""
+
+
+def entry_content_hash(entry_table: pa.Table) -> ContentHash:
+    """Return the value hash of an entry: the digest of its content (ITL-1789).
+
+    The content is the one value spiral-sdk returns for the entry, with its Arrow field
+    (type, nullability and metadata, so a Vortex encoding's name and parameters count)
+    under a fixed column name: the column's own name, the table, the version, the key
+    and the service are not part of it. The digest is starfix's strict digest (every bit
+    counts), as for a library value.
+
+    Args:
+        entry_table: The entry as read: one row, one column.
+
+    Returns:
+        The hash, labelled ``SPIRALDB_ENTRY_HASH_LABEL``.
+
+    Raises:
+        ValueError: If ``entry_table`` is not one row and one column.
+    """
+    if entry_table.num_rows != 1 or entry_table.num_columns != 1:
+        raise ValueError(
+            "a SpiralDB entry is one row and one column, got "
+            f"{entry_table.num_rows} rows and {entry_table.num_columns} columns"
+        )
+    field = entry_table.schema.field(0).with_name(_ENTRY_COLUMN)
+    content = pa.Table.from_arrays([entry_table.column(0)], schema=pa.schema([field]))
+    digest = digest_library_value(
+        content, include_metadata=True, ordered_columns=True, ordered_struct_fields=True
+    )
+    return ContentHash(method=SPIRALDB_ENTRY_HASH_LABEL, digest=digest)
+
+
+_IDENTIFIER_METADATA = version_metadata(1, SPIRALDB_ENTRY_HASH_LABEL)
+"""Version 1 of the stored layout; the value hash is the entry's content hash."""
 
 SPIRALDB_ENTRY_STORAGE = pa.struct(
     [
@@ -43,20 +88,25 @@ SPIRALDB_ENTRY_STORAGE = pa.struct(
         pa.field("version", pa.int64(), nullable=False),
         pa.field("key", pa.large_string(), nullable=False),
         pa.field("column", pa.large_string(), nullable=False),
+        pa.field("service", pa.large_string(), nullable=False),
     ]
 )
-"""The stored layout: the four fields of ``SpiralDBEntry``, none of them nullable."""
+"""The stored layout: the five fields of ``SpiralDBEntry``, none of them nullable."""
 
 
 class SpiralDBEntry:
     """A reference to one entry of a SpiralDB table, at one version of the table.
 
     ``SpiralDBTableSource`` gives one for each row of a column stored in an encoding
-    Orcapod does not read (a Vortex encoding). The reference is exact: it names the
-    version the source read, so it reads the same value whenever it is read, also
-    after the table has changed. Its value hash is the hash of the reference, never of
-    the value it points to. Its fields are read-only; two references are equal when
-    their four fields are.
+    Orcapod does not read (a Vortex encoding). The reference names the version the source
+    read and the service that holds the table. Its fields are provenance only: its value
+    hash is the hash of the entry's content (``content_hash``), so two references to the
+    same bytes (at two versions of the table, say) hash alike, and an entry rewritten
+    under its key hashes apart. The content is fetched only when Orcapod hashes a data
+    row that holds the reference (a function node's input, a cached operator), never on
+    a plain read, ``head`` or preview; a node fetches the entries of its rows together
+    (``prefetch``), one SpiralDB scan per table version. Its fields are read-only; two
+    references are equal when their five fields are.
 
     It is a class of its own, not a dataclass, so that it is only ever the logical type
     ``orcapod.spiraldb.entry``, never a user class.
@@ -70,19 +120,25 @@ class SpiralDBEntry:
             date as ISO-8601 text).
         column: The name of the top-level column. For a struct column with an encoded
             field, the whole struct column.
+        service: The address of the SpiralDB service the source read (its API URL). It
+            is an address only, never a credential.
 
     Raises:
-        TypeError: If a field is not of its type (``str``, ``int``, ``str``, ``str``).
+        TypeError: If a field is not of its type (``str``, ``int``, ``str``, ``str``,
+            ``str``).
     """
 
-    __slots__ = ("_table_id", "_version", "_key", "_column")
+    __slots__ = ("_table_id", "_version", "_key", "_column", "_service")
 
-    def __init__(self, table_id: str, version: int, key: str, column: str) -> None:
+    def __init__(
+        self, table_id: str, version: int, key: str, column: str, service: str
+    ) -> None:
         for name, value, kind in (
             ("table_id", table_id, str),
             ("version", version, int),
             ("key", key, str),
             ("column", column, str),
+            ("service", service, str),
         ):
             if type(value) is not kind:
                 raise TypeError(
@@ -92,6 +148,7 @@ class SpiralDBEntry:
         self._version: int = version
         self._key: str = key
         self._column: str = column
+        self._service: str = service
 
     @property
     def table_id(self) -> str:
@@ -113,8 +170,13 @@ class SpiralDBEntry:
         """The top-level column."""
         return self._column
 
-    def _fields(self) -> tuple[str, int, str, str]:
-        return (self._table_id, self._version, self._key, self._column)
+    @property
+    def service(self) -> str:
+        """The address of the SpiralDB service that holds the table."""
+        return self._service
+
+    def _fields(self) -> tuple[str, int, str, str, str]:
+        return (self._table_id, self._version, self._key, self._column, self._service)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SpiralDBEntry):
@@ -127,10 +189,10 @@ class SpiralDBEntry:
     def __repr__(self) -> str:
         return (
             f"SpiralDBEntry(table_id={self._table_id!r}, version={self._version!r}, "
-            f"key={self._key!r}, column={self._column!r})"
+            f"key={self._key!r}, column={self._column!r}, service={self._service!r})"
         )
 
-    def __reduce__(self) -> tuple[type[SpiralDBEntry], tuple[str, int, str, str]]:
+    def __reduce__(self) -> tuple[type[SpiralDBEntry], tuple[str, int, str, str, str]]:
         return (SpiralDBEntry, self._fields())
 
     def scan(self, client: Any = None) -> Any:  # pyright: ignore[reportExplicitAny, reportAny]  # an SDK object, untyped
@@ -140,9 +202,9 @@ class SpiralDBEntry:
         primary key, so it holds at most one row.
 
         Args:
-            client: A ``spiral.Client``. ``None`` (default) makes one with spiral-sdk's
-                own sign-in (``SPIRAL_*`` environment variables, or a saved
-                ``spiral login``); it never asks a person to sign in.
+            client: A ``spiral.Client``. ``None`` (default) makes one for ``service``
+                with spiral-sdk's own sign-in (``SPIRAL_*`` environment variables, or a
+                saved ``spiral login``); it never asks a person to sign in.
 
         Returns:
             A ``spiral.tables.Scan``.
@@ -157,7 +219,11 @@ class SpiralDBEntry:
         return scan_entry(self, client)  # pyright: ignore[reportAny]  # an SDK object
 
     def read(self, client: Any = None) -> pa.Table:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
-        """Read this entry through spiral-sdk, as SpiralDB stores it.
+        """Read this entry, exactly the value its content hash was computed from.
+
+        The value comes from this process's entry cache when the entry was fetched
+        before (to hash it, for example), else from SpiralDB at ``version``. It is never
+        read at another version.
 
         Args:
             client: As for ``scan``.
@@ -169,19 +235,48 @@ class SpiralDBEntry:
 
         Raises:
             ImportError: If spiral-sdk is not installed (``orcapod[spiraldb]``).
-            LookupError: If the table at ``version`` has no row with this key.
+            SpiralDBEntryMissingError: If the table at ``version`` has no row with this
+                key, or the version cannot be read any more.
         """
         from orcapod.core.sources.spiraldb_entries import read_entry
 
         return read_entry(self, client)
 
+    def content_hash(self) -> ContentHash:
+        """Return the hash of the entry's content (``entry_content_hash``).
+
+        Fetched once per process (``prefetch`` fetches many entries together).
+
+        Raises:
+            SpiralDBEntryMissingError: If the table at ``version`` has no row with this
+                key, or the version cannot be read any more.
+        """
+        from orcapod.core.sources.spiraldb_entries import cached_content_hash
+
+        return cached_content_hash(self)
+
+    @staticmethod
+    def prefetch(entries: Iterable[SpiralDBEntry]) -> None:
+        """Fetch the entries this process has not fetched yet, together.
+
+        One SpiralDB scan per (service, table, version), with one key range per entry,
+        never one per entry. An entry the version does not hold is remembered as
+        missing: hashing it raises ``SpiralDBEntryMissingError``, for that row only.
+
+        Args:
+            entries: The references.
+        """
+        from orcapod.core.sources.spiraldb_entries import prefetch_entries
+
+        prefetch_entries(entries)
+
 
 class LogicalSpiralDBEntry(BaseLogicalType):
     """Logical type for ``SpiralDBEntry``: extension ``orcapod.spiraldb.entry``.
 
-    Stored as a struct of the reference's four fields (``SPIRALDB_ENTRY_STORAGE``),
-    with metadata ``{"value_hash":"stored","version":1}``: a reference is hashed as
-    stored. Provisional (``provisional`` of ``contexts/logical_types.json``).
+    Stored as a struct of the reference's five fields (``SPIRALDB_ENTRY_STORAGE``),
+    with metadata ``{"value_hash":"spiraldb_entry_v1","version":1}``: a reference is
+    hashed by its entry's content (``entry_content_hash``). Provisional (``provisional`` of ``contexts/logical_types.json``).
     """
 
     _arrow_ext_class = make_arrow_extension_type(
@@ -228,13 +323,15 @@ class LogicalSpiralDBEntry(BaseLogicalType):
             converter: Ignored. Present for protocol conformance.
 
         Returns:
-            ``{"table_id": ..., "version": ..., "key": ..., "column": ...}``.
+            ``{"table_id": ..., "version": ..., "key": ..., "column": ...,
+            "service": ...}``.
         """
         return {
             "table_id": value.table_id,
             "version": value.version,
             "key": value.key,
             "column": value.column,
+            "service": value.service,
         }
 
     def storage_to_python(
@@ -243,7 +340,7 @@ class LogicalSpiralDBEntry(BaseLogicalType):
         """Rebuild a reference from its stored struct value.
 
         Args:
-            storage_value: A mapping with the four fields.
+            storage_value: A mapping with the five fields.
             converter: Ignored. Present for protocol conformance.
 
         Returns:
@@ -254,4 +351,5 @@ class LogicalSpiralDBEntry(BaseLogicalType):
             version=storage_value["version"],
             key=storage_value["key"],
             column=storage_value["column"],
+            service=storage_value["service"],
         )
