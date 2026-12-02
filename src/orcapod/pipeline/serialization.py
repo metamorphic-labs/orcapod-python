@@ -12,6 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from orcapod.types import Schema
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.logical_types.canonical_form import (
     declaration_form_field,
     declaration_form_schema,
@@ -78,8 +79,8 @@ def require_positively_commutative(
     Its argument order cannot be known, so an operator node with two or more
     different inputs is accepted only when it is positively known to be fully
     commutative: the operator is available, and ``argument_symmetry``, called as its
-    contract requires (on the rebuilt input streams), returns a flat ``frozenset`` of
-    exactly those inputs. A binary operator with other than two edges (one stream
+    contract requires (on the rebuilt input streams), returns a flat ``SymmetricGroup``
+    or ``frozenset`` of exactly those inputs. A binary operator with other than two edges (one stream
     given twice) cannot have its inputs restored and is refused too. Anything else (the call raises, a tuple, a nested group, an
     operator that is not available, an input not restored) is refused: when in doubt,
     refuse.
@@ -120,9 +121,12 @@ def require_positively_commutative(
         symmetry = operator.argument_symmetry(input_streams)
     except Exception as exc:
         raise refusal from exc
-    if not isinstance(symmetry, frozenset):
+    if isinstance(symmetry, SymmetricGroup):
+        members = symmetry.members
+    elif isinstance(symmetry, frozenset):
+        members = cast("frozenset[Any]", symmetry)
+    else:
         raise refusal
-    members = cast("frozenset[Any]", symmetry)
     if {id(member) for member in members} != {id(stream) for stream in input_streams}:
         raise refusal
 
