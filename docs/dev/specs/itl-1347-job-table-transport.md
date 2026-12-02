@@ -1252,6 +1252,10 @@ the corrections are listed below). Scope, as landed:
   `LOG`, `REPLAY` (the stored table's batches, inputs drained), the zero-row keep,
   `clear_cache` on failure and `_update_modified_time`; the kept output is
   `output.result()`.
+- **Token shapes per sent batch (ITL-1526, in part).** `OutputChannel` checks the
+  token-shape rule on every batch sent, after its token types are settled, with the
+  stream's `token_shape_violations` / `token_shape_error`. A held node's rows on async
+  stay unchecked (ITL-1534).
 - **Differences.** e7 (documented, no observable difference), e9 and e10 (awaiting
   approval). Row order: a region node keeps arrival order, which for one snapshot source
   is the sync order.

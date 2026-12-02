@@ -34,7 +34,7 @@ from orcapod.core.streams.base import row_built_names
 from orcapod.core.streams.record_batch_input import InputChannel
 from orcapod.errors import UpstreamFailedError
 from orcapod.system_constants import constants
-from orcapod.utils import arrow_utils
+from orcapod.utils import arrow_utils, schema_utils
 
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import StreamProtocol
@@ -243,6 +243,14 @@ class OutputChannel:
         token_types = settle_token_types(
             batch, self._token_types, check_empty=self._has_declared_tokens
         )
+        # The token-shape rule (ITL-1491), as a stream built from a table checks it
+        # (ITL-1526): each batch on its own, the first and an empty one included, after
+        # the token types are settled, from
+        # the columns' types and the token columns' null counts; no value is read.
+        sent = pa.Table.from_batches([batch])
+        data_columns = [n for n in self._data_keys if n in sent.column_names]
+        if found := schema_utils.token_shape_violations(sent, sent, data_columns):
+            raise schema_utils.token_shape_error(found)
         self._schema = schema
         self._token_types = token_types
         fields = []

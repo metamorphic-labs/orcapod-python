@@ -2518,3 +2518,53 @@ def test_unbound_slot_settles_only_its_provisional_token_type() -> None:
             )
 
     run(write)
+
+
+# --- The token-shape rule on every batch sent (ITL-1845, in part ITL-1526) -----------
+
+
+@pytest.mark.parametrize(
+    ("column", "tokens", "kind", "found"),
+    [
+        # One list layer over scalar data.
+        ("amplitude", ["a::row_0::amplitude"], TOKENS, "_source_amplitude"),
+        # A null token list over list data.
+        ("trace", None, TOKENS, "_source_trace"),
+    ],
+    ids=["list_over_scalar", "null_list"],
+)
+def test_a_sent_batch_whose_tokens_break_the_shape_rule_is_refused(
+    column: str, tokens: list[str] | None, kind: pa.DataType, found: str
+) -> None:
+    """A batch sent into an output channel is held to the token-shape rule, as a
+    stream built from a table is: the first batch of a stream that declares no token
+    type, carrying list tokens over a scalar column or a null token list, is refused at
+    send, naming the column, and a valid batch is still taken after it."""
+    from orcapod.errors import InputValidationError
+
+    stream = _UntypedStream._from_derived_table(
+        source().as_table(columns=ALL),
+        tag_columns=["subject", "trial"],
+        data_tags=["trial"],
+    )
+    (batch,) = batches_of(stream)
+    token_column = f"_source_{column}"
+    index = batch.schema.get_field_index(token_column)
+    shaped = pa.RecordBatch.from_arrays(
+        [
+            *batch.columns[:index],
+            pa.array([tokens] * batch.num_rows, type=kind),
+            *batch.columns[index + 1 :],
+        ],
+        schema=batch.schema.set(index, pa.field(token_column, kind)),
+    )
+
+    async def write() -> int:
+        output = OutputChannel(stream)
+        with pytest.raises(InputValidationError, match=found):
+            await output.send(shaped)
+        await output.send(batch)
+        await output.close()
+        return output.result().as_table(columns=ALL).num_rows
+
+    assert run(write) == batch.num_rows
