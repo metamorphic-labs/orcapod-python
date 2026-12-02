@@ -91,7 +91,7 @@ def test_crashed_holder_refuses_until_manually_cleared(client: fake.FakeClient) 
             f"{first.table_id!r}, confirm_writer_stopped=True)"
         ) in message
         assert "all its pending writes have settled" in message
-    with pytest.raises(ValueError, match="stopped"):
+    with pytest.raises(ValueError, match="stopped and all its pending writes have"):
         clear(other, _PROJECT, _DATASET, first.table_id, confirm_writer_stopped=False)
     check(client, first)
     clear(other, _PROJECT, _DATASET, first.table_id, confirm_writer_stopped=True)
