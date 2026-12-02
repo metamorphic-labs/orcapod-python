@@ -1332,3 +1332,51 @@ def test_a_later_groups_error_keeps_the_earlier_groups(
     fake_spiral_sdk.scan_log.clear()
     assert len({e.content_hash() for e in first}) == 3
     assert _entry_scans() == []
+
+
+# --------------------------------------------------------------------------------------
+# Review of ea10790 (CodeRabbit on PR 680).
+# --------------------------------------------------------------------------------------
+
+
+def test_each_held_value_is_charged_its_overhead(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit (spiraldb_entries.py:406): a held value is charged its buffers plus
+    ``ENTRY_VALUE_OVERHEAD``, so a budget of two small values holds two, not all."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    size = entries[0].read().nbytes
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(
+        spiraldb_entries,
+        "ENTRY_CACHE_BYTES",
+        2 * (size + spiraldb_entries.ENTRY_VALUE_OVERHEAD),
+    )
+    SpiralDBEntry.prefetch(entries)
+    cache = spiraldb_entries._CACHE  # pyright: ignore[reportPrivateUsage]
+    assert len(cache.values) == 2
+    assert cache.value_bytes == 2 * (size + spiraldb_entries.ENTRY_VALUE_OVERHEAD)
+
+
+def test_a_prefetch_keeps_no_value_the_cache_does_not_hold(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit (spiraldb_entries.py:533): a prefetch only fills the cache; it does
+    not hold every fetched value until all groups are read."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    real = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
+    returned: list[int] = []
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        found = real(*args, **kwargs)
+        returned.append(len(found))
+        return found
+
+    monkeypatch.setattr(spiraldb_entries, "_fetch", recording)
+    SpiralDBEntry.prefetch(entries)
+    assert returned == [0]
+    assert len({e.content_hash() for e in entries}) == 3

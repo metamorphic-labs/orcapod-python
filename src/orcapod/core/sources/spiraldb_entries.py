@@ -310,6 +310,10 @@ def scan_entry(entry: SpiralDBEntry, client: Any = None) -> Any:  # pyright: ign
 ENTRY_CACHE_BYTES = 512 * 1024 * 1024
 """How many bytes of fetched entry values the process keeps for ``read`` (512 MiB)."""
 
+ENTRY_VALUE_OVERHEAD = 1024
+"""What each held value is charged beyond its Arrow buffers (its table, schema and
+column objects), so that many small values do not exceed the budget unseen."""
+
 ENTRY_CACHE_HASHES = 1_000_000
 """How many entries' content hashes (or that they are missing) the process keeps.
 
@@ -373,6 +377,11 @@ def _publisher(sign_in: object) -> Callable[[SpiralDBEntry, _Fetched], object]:
     return publish
 
 
+def _charge(value: pa.Table) -> int:
+    """The bytes a held value is charged: its buffers and ``ENTRY_VALUE_OVERHEAD``."""
+    return value.nbytes + ENTRY_VALUE_OVERHEAD
+
+
 class _EntryCache:
     """The process-wide cache of fetched entries (``_CACHE``).
 
@@ -401,14 +410,14 @@ class _EntryCache:
                 _ = self.hashes.popitem(last=False)
             if value is None or key in self.values:
                 return known
-            size = value.nbytes
+            size = _charge(value)
             if size > ENTRY_CACHE_BYTES:
                 return known
             self.values[key] = value
             self.value_bytes += size
             while self.value_bytes > ENTRY_CACHE_BYTES:
                 _, dropped = self.values.popitem(last=False)
-                self.value_bytes -= dropped.nbytes
+                self.value_bytes -= _charge(dropped)
         return known
 
     def known(self, key: _EntryKey) -> ContentHash | str | None:
@@ -462,6 +471,7 @@ def _fetch(
     *,
     skip_malformed: bool,
     publish: Callable[[SpiralDBEntry, _Fetched], object] | None = None,
+    collect: bool = True,
 ) -> dict[SpiralDBEntry, _Fetched]:
     """Fetch ``entries`` with one scan per (service, table, version).
 
@@ -477,6 +487,8 @@ def _fetch(
             key (hashing it raises later) instead of raising.
         publish: Called with each entry and what was found, as soon as its group is
             fetched, so a later group's error does not lose an earlier group's.
+        collect: Whether to return what was found. A caller that only fills the cache
+            passes ``False``, so no value outlives its group unless the cache holds it.
 
     Returns:
         What was fetched for each entry: its value, or why it is missing.
@@ -495,9 +507,11 @@ def _fetch(
             table = _table_of(group[0], client)  # pyright: ignore[reportAny]
         except TableVersionNotFoundError as exc:
             for entry in group:
-                fetched[entry] = _Fetched(None, str(exc))
+                missing = _Fetched(None, str(exc))
+                if collect:
+                    fetched[entry] = missing
                 if publish is not None:
-                    _ = publish(entry, fetched[entry])
+                    _ = publish(entry, missing)
             continue
         key_columns = [str(c) for c in table.key_columns]  # pyright: ignore[reportAny]
         schema: pa.Schema = table.schema()  # pyright: ignore[reportAny]
@@ -524,13 +538,15 @@ def _fetch(
         }
         for entry in wanted:
             index = row_of.get(entry.key)
-            fetched[entry] = (
+            found = (
                 _Fetched(None, _NO_ROW.format(version=entry.version))
                 if index is None
                 else _found(_one_row(rows, entry.column, index))
             )
+            if collect:
+                fetched[entry] = found
             if publish is not None:
-                _ = publish(entry, fetched[entry])
+                _ = publish(entry, found)
     return fetched
 
 
@@ -554,7 +570,13 @@ def prefetch_entries(entries: Iterable[SpiralDBEntry]) -> None:
         if _CACHE.known(key := _entry_key(entry, sign_in)) is None
     }
     if todo:
-        _ = _fetch(list(todo), None, skip_malformed=True, publish=_publisher(sign_in))
+        _ = _fetch(
+            list(todo),
+            None,
+            skip_malformed=True,
+            publish=_publisher(sign_in),
+            collect=False,
+        )
 
 
 def _missing(entry: SpiralDBEntry, reason: str) -> SpiralDBEntryMissingError:

@@ -1121,13 +1121,23 @@ the entry it names (its value, bit for bit, and its encoding's extension name an
 parameters), not of the reference's fields. So when a run's check (`check_for_new_data()`)
 pins a newer version of the table, a function pod computes again only for the entries whose
 content changed: an entry that is the same in both versions has the same hash, and its
-stored result is used. Hashing needs the content, so a job reads the entries it is about to
-use first, together: one SpiralDB scan per table version for the rows a node takes at once
-(all its input rows on the synchronous path, the rows that have arrived on the asynchronous
-one), never one per row. The entries read stay in a cache for the process, per sign-in
-(up to a million hashes and 512 MiB of values, least recently used first; an entry no
-longer held is read again at its version). Reading the source, `head()`, the preview and
-building the source read no entry.
+stored result is used. Hashing needs the content, so a job first reads the entries it is
+about to hash, together: one SpiralDB scan per table version for the rows a node takes at
+once (all its input rows on the synchronous path, the rows that have arrived on the
+asynchronous one). The entries read stay in a cache for the process, per sign-in (up to a
+million hashes and 512 MiB of values, least recently used first). An entry that is no
+longer held when it is hashed or read is read again on its own, at its version; so is
+every entry when the process's sign-in cannot be told apart (then nothing is read ahead
+or kept). Building the source, a plain read (`as_table()`, `iter_data()`), `head()` and
+the preview read no entry; a read that asks for row hashes
+(`as_table(columns={"content_hash": True})`) hashes the references, and so reads their
+entries.
+
+Entries are kept per sign-in as Orcapod sees it when a read starts and ends: the
+environment and the saved login. Changing the sign-in while reads run in other threads of
+the same process is not supported: spiral-sdk does not say which sign-in a client used, so
+a read that saw the sign-in change and change back could keep what it read under the
+earlier one.
 
 In a job, an entry that cannot be read (`SpiralDBEntryMissingError`) fails its own input
 row, under the node's error policy (`continue` records it and goes on; `fail_fast` stops
