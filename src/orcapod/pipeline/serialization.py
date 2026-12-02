@@ -582,6 +582,37 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
+def spiraldb_saved_config_refusal(config: Any) -> str | None:
+    """Why a saved SpiralDB connector configuration is not read, or ``None``.
+
+    A saved SpiralDB connector with a ``store`` key (not an option of this version:
+    ``writable`` is), or a ``writable`` that is not a boolean, is refused whatever
+    database is given, also when none is: ``PipelineJob.load`` checks it before it
+    asks for a missing connector, so an old file is told about ``writable=True``.
+
+    Args:
+        config: The saved database configuration.
+
+    Returns:
+        The reason, or ``None`` when the configuration is not a SpiralDB connector's or
+        is one this version reads.
+    """
+    from orcapod.databases.spiraldb_connector import STORE_KEY_REFUSAL
+
+    if saved_connector_kind(config) != "spiraldb":
+        return None
+    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
+    if "store" in saved:
+        return STORE_KEY_REFUSAL
+    writable = saved.get("writable", False)
+    if not isinstance(writable, bool):
+        return (
+            f"the saved SpiralDB connector's 'writable' is {writable!r}, not true or "
+            "false"
+        )
+    return None
+
+
 def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     """Why a database given at load cannot stand for a saved SpiralDB one, or ``None``.
 
@@ -589,8 +620,8 @@ def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     writable=True)``, ITL-1844) is loaded with a writable connector, and one saved on a
     plain SpiralDB connector with a plain one: the two read different tables. The
     project and dataset are not compared (a job may be pointed at a copy). A saved
-    SpiralDB connector with a ``store`` key, or a ``writable`` that is not a boolean, is
-    refused whatever is given: ``store`` is not an option of this version.
+    configuration this version does not read (``spiraldb_saved_config_refusal``) is
+    refused whatever is given.
 
     Args:
         config: The saved database configuration.
@@ -602,28 +633,20 @@ def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     """
     from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
     from orcapod.databases.extension_aware_database import unwrap_database_views
-    from orcapod.databases.spiraldb_connector import (
-        STORE_KEY_REFUSAL,
-        SpiralDBConnector,
-    )
+    from orcapod.databases.spiraldb_connector import SpiralDBConnector
 
+    if (refusal := spiraldb_saved_config_refusal(config)) is not None:
+        return refusal
     if saved_connector_kind(config) != "spiraldb":
         return None
     saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
-    if "store" in saved:
-        return STORE_KEY_REFUSAL
-    saved_writable = saved.get("writable", False)
-    if not isinstance(saved_writable, bool):
-        return (
-            "the saved SpiralDB connector's 'writable' is "
-            f"{saved_writable!r}, not true or false"
-        )
     given = unwrap_database_views(given)  # a library view over the connector database
     if not isinstance(given, ConnectorArrowDatabase):
         return None
     connector = given._connector  # pyright: ignore[reportPrivateUsage]  # which connector the given database is over
     if not isinstance(connector, SpiralDBConnector):
         return None
+    saved_writable = saved.get("writable", False) is True
     given_writable = connector._writable  # pyright: ignore[reportPrivateUsage]  # whether it opens the dataset as a writable database
     if saved_writable == given_writable:
         return None

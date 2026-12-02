@@ -163,10 +163,10 @@ def test_rows_round_trip() -> None:
 
 @pytest.mark.usefixtures("root")
 def test_the_table_is_named_from_its_full_path_and_records_it() -> None:
-    db = ConnectorArrowDatabase(writable_connector()).at("team", "store")
+    db = ConnectorArrowDatabase(writable_connector()).at("team", "results")
     db.add_records(RESULT, rows(["r0"]), record_id_column="__record_id")
     db.flush()
-    full = ("team", "store", *RESULT)
+    full = ("team", "results", *RESULT)
     table = _table(identity.spiral_table_name(full))
     metadata = table.get_metadata()
     record = identity.read_table_identity_metadata(metadata)
@@ -901,6 +901,58 @@ def test_a_table_of_an_earlier_draft_is_another_format_never_read_or_written(
         _ = db.get_all_records(listed)
     assert _table(name).get_metadata() == metadata
     assert _table(name).scan(["__record_id", "v"]).to_table().equals(before)
+
+
+def _current_table_with_the_earlier_key(*, both_keys: bool) -> str:
+    """A current table (manifest, one encoded row) given the earlier draft's key.
+
+    Written by a writable database on another dataset, then copied to this one with its
+    metadata changed: the earlier key holding the current value in place of the current
+    key, or (``both_keys``) the earlier key holding the earlier value beside the current
+    key holding the current value. Returns the table's name.
+    """
+    ConnectorArrowDatabase(writable_connector(dataset="src")).add_records(
+        OTHER, rows(["r0"]), record_id_column="__record_id", flush=True
+    )
+    name = identity.spiral_table_name(OTHER)
+    written = _client().keyed_table("p", "src", name)
+    metadata = dict(written.get_metadata())
+    data = written.scan().to_table()
+    if both_keys:
+        metadata[identity.EARLIER_DRAFT_FORMAT_KEY] = EARLIER_DRAFT_FORMAT.encode()
+    else:
+        metadata[identity.EARLIER_DRAFT_FORMAT_KEY] = metadata.pop(identity.FORMAT_KEY)
+    key = pa.schema([data.schema.field(codec.KEY_COLUMN)])
+    copy = _client().project("p").create_keyed_table("d", name, key)
+    copy.set_metadata(metadata)
+    _ = copy.append(data)
+    return name
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(
+    "both_keys", [False, True], ids=["old key, new value", "both keys"]
+)
+def test_a_current_table_with_the_earlier_key_is_another_format_and_never_grows(
+    both_keys: bool,
+) -> None:
+    """The earlier draft's key, with any value and beside the current key or not,
+    makes a table of the earlier draft's format: listed as such, never listed as
+    current, read or appended to (delta review of 047dbe290)."""
+    name = _current_table_with_the_earlier_key(both_keys=both_keys)
+    assert _table(name).scan().to_table().num_rows == 1
+    db = ConnectorArrowDatabase(writable_connector())
+    listed = (*OTHER[:-1], f"rdb_v1/{EARLIER_DRAFT_FORMAT}")
+    assert db.list_table_paths(("my_fn",)) == [listed]
+    assert db.list_table_paths() == [listed]
+    refusal = f"its format is b'{EARLIER_DRAFT_FORMAT}'"
+    with pytest.raises(SpiralTableCollisionError, match=refusal):
+        _ = db.table_exists(OTHER)
+    with pytest.raises(SpiralTableCollisionError, match=refusal):
+        _ = db.get_all_records(OTHER)
+    with pytest.raises(SpiralTableCollisionError, match=refusal):
+        db.add_records(OTHER, rows(["r1"]), record_id_column="__record_id", flush=True)
+    assert _table(name).scan().to_table().num_rows == 1
 
 
 @pytest.mark.usefixtures("root")

@@ -495,7 +495,7 @@ class ConnectorArrowDatabase:
 
         Raises:
             OrcapodDatabaseReadError: If the table cannot be found or read, on
-                every connector (finding it reads the store too): a lookup that
+                every connector (finding it reads the database too): a lookup that
                 cannot read the stored table fails the run rather than one row
                 (``job.run``'s contract for an unreadable stored table), as
                 ``get_table_schema`` does.
@@ -508,7 +508,7 @@ class ConnectorArrowDatabase:
         # not be reported as a stored table that could not be read.
         self._require_table_name(table_name)
         try:
-            # Finding the table reads the store too (a SpiralDB table's metadata, a
+            # Finding the table reads the database too (a SpiralDB table's metadata, a
             # SQL catalog): a failure there is a read error, as in ``get_table_schema``.
             table = self._find_committed_table(table_name, full_path, schema=schema)
             if table is None:

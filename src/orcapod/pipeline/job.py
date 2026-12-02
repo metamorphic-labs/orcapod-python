@@ -2352,7 +2352,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 (ITL-1844). Only a SpiralDB database of the other kind is refused:
                 a database that is not a SpiralDB one may stand for a saved
                 SpiralDB database. A saved SpiralDB connector with a ``store`` key
-                is refused whatever database is given.
+                or a ``writable`` that is not a boolean is refused whatever
+                database is given, also when none is (checked first).
         """
         import json as _json
         import os
@@ -2371,6 +2372,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_connector_kind,
             saved_database_kind,
             saved_source_kind,
+            spiraldb_saved_config_refusal,
             spiraldb_writable_mismatch,
             warn_saved_tags_as_data,
         )
@@ -2388,6 +2390,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             exc.add_note(f"Loading the job file {path}")
             raise
 
+        # A saved SpiralDB connector configuration this version does not read (a
+        # ``store`` key, a ``writable`` that is not a boolean) is refused first, given
+        # a connector or not, so an old file is told about writable=True (ITL-1844).
+        unreadable = [
+            f"bindings.{slot_name}: {reason}"
+            for slot_name in ("database", "result_database")
+            if (
+                reason := spiraldb_saved_config_refusal(
+                    data.get("bindings", {}).get(slot_name)
+                )
+            )
+            is not None
+        ]
+        if unreadable:
+            raise ValueError(f"{path}: " + "; ".join(unreadable) + ".")
         # A connector is supplied by the user, never rebuilt from the file (ITL-1391):
         # refused before anything is rebuilt. Nothing of the saved configuration is
         # shown.

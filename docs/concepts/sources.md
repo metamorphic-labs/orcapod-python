@@ -553,9 +553,10 @@ again only when the version moved. A changed environment or saved login, or a cl
 whose calls failed, gives the next new source a new client. Closing a source affects no other;
 the client goes with the last source that uses it, and a forked process starts with none.
 
-Orcapod only reads SpiralDB for now. Writing a SpiralDB table (`SpiralDBConnector`, or a job
-whose database is on one) raises `SpiralDBWriteNotSupportedError`; store a job's results in
-another database, such as `DeltaTableDatabase`.
+A plain `SpiralDBConnector` only reads: a write through it (or a job whose database is on
+one) raises `SpiralDBWriteNotSupportedError`. A job can keep its tables in SpiralDB through
+a writable SpiralDB database, `SpiralDBConnector(..., writable=True)`: see
+[SpiralDB as a Job's Database](spiraldb-database.md).
 
 To find the tables of a project and their key columns:
 

@@ -83,9 +83,9 @@ logger = logging.getLogger(__name__)
 _SCAN_BATCH_ROWS = 8_192
 _LIST_TIMEOUT_S = 60
 _NO_WRITES = (
-    "Orcapod does not write SpiralDB tables through spiral-sdk yet; it reads them. Writing "
-    "is a follow-up of ITL-1186. Nothing was written. Store a job's results in another "
-    "database, for example DeltaTableDatabase."
+    "a plain SpiralDBConnector only reads SpiralDB tables; nothing was written. A job "
+    "keeps its tables in SpiralDB through a writable SpiralDB database: "
+    "ConnectorArrowDatabase(SpiralDBConnector(..., writable=True))"
 )
 # Tables a warning was issued for in this process (``UnrecordedTableSchemaWarning``).
 _warned_unrecorded: set[tuple[str, str]] = set()
@@ -1463,7 +1463,7 @@ class SpiralDBConnector:
         return self.lookup_table(table_name).row_count_estimate(asof=asof)
 
     def delete_table(self, table_name: str) -> None:
-        """Refuse to drop a table: Orcapod does not write SpiralDB yet.
+        """Refuse to drop a table: this connector writes nothing directly.
 
         Raises:
             SpiralDBWriteNotSupportedError: Always (ITL-1186).
@@ -1477,7 +1477,7 @@ class SpiralDBConnector:
         columns: list[ColumnInfo],
         pk_column: str,
     ) -> None:
-        """Refuse to create a table: Orcapod does not write SpiralDB yet.
+        """Refuse to create a table: this connector writes nothing directly.
 
         Raises:
             ValueError: If the name is reserved for an internal table.
@@ -1501,7 +1501,7 @@ class SpiralDBConnector:
         id_column: str,
         skip_existing: bool = False,
     ) -> None:
-        """Refuse to write rows: Orcapod does not write SpiralDB yet.
+        """Refuse to write rows: this connector writes nothing directly.
 
         Raises:
             SpiralDBWriteNotSupportedError: Always (ITL-1186).
@@ -1519,8 +1519,9 @@ class SpiralDBConnector:
     def unstorable_column_reason(
         self, name: str, arrow_type: pa.DataType, *, primary_key: bool
     ) -> str | None:
-        """Refuse every column: Orcapod does not write SpiralDB yet. A job whose database
-        is on this connector is refused when the database is attached, before it runs.
+        """Refuse every column: a plain connector writes nothing. A job whose database is
+        on a plain connector is refused when the database is attached, before it runs (a
+        writable SpiralDB database checks its columns itself).
 
         Args:
             name: The column's name.
@@ -1546,8 +1547,8 @@ class SpiralDBConnector:
         return None
 
     def validate_records(self, records: pa.Table) -> None:
-        """Refuse the rows: Orcapod does not write SpiralDB yet. Called before a database
-        on this connector buffers them.
+        """Refuse the rows: a plain connector writes nothing. Called before a database on
+        a plain connector buffers them.
 
         Args:
             records: The rows.

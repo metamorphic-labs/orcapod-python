@@ -76,17 +76,25 @@ LAYOUT_KEY = "orcapod.layout"
 DATA_CONTEXT_KEY = "orcapod.data_context"
 _RECORD_KEYS = (FORMAT_KEY, PATH_KEY, LAYOUT_KEY, DATA_CONTEXT_KEY)
 EARLIER_DRAFT_FORMAT_KEY = "orcapod.store"
-"""The key an earlier draft of the format recorded its format under (before 0.4.0).
+"""The key an earlier draft of the format recorded its format under (before 0.4.0)."""
 
-A table that records its format there is of another table format: a listing reports it
-as one, and it is never read or written."""
+EARLIER_DRAFT_FORMAT = "orcapod.spiral_store.draft"
+"""The format value an earlier draft recorded (before 0.4.0)."""
 
 
 def _with_format_entry(metadata: Mapping[str, bytes]) -> Mapping[str, bytes]:
-    """The metadata, with an earlier draft's format entry under ``FORMAT_KEY``."""
-    if FORMAT_KEY in metadata or EARLIER_DRAFT_FORMAT_KEY not in metadata:
+    """The metadata, with the format of an earlier draft's table under ``FORMAT_KEY``.
+
+    A table whose metadata holds ``EARLIER_DRAFT_FORMAT_KEY`` (with any value, beside
+    ``FORMAT_KEY`` or not), or ``EARLIER_DRAFT_FORMAT`` under ``FORMAT_KEY``, is of the
+    earlier draft's format, whatever else it records: a listing reports it as that
+    format, and it is never read or written. No value of the old key is taken as this
+    format.
+    """
+    earlier = EARLIER_DRAFT_FORMAT.encode()
+    if EARLIER_DRAFT_FORMAT_KEY not in metadata and metadata.get(FORMAT_KEY) != earlier:
         return metadata
-    return {**metadata, FORMAT_KEY: metadata[EARLIER_DRAFT_FORMAT_KEY]}
+    return {**metadata, FORMAT_KEY: earlier}
 
 
 def spiral_table_name(path: Sequence[str]) -> str:

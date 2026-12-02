@@ -61,20 +61,28 @@ def _streams_read_by(node: Any) -> Iterator[Any]:
     """Yield the streams outside a job that a run of ``node`` reads.
 
     The node's inputs, the stream bound to a source slot among them, and, through every
-    stream outside a job, that stream's own inputs. A job node other than a source slot
-    is not entered: the run reads the rows the node holds (none if it has not run in
-    this process). Nor is an ``ArrowTableStream``: reading it reads only the table it
-    holds, whatever its ``upstreams`` name (ITL-1121).
+    stream outside a job, that stream's own inputs and the inputs a source reads live
+    (``live_source_inputs``, a wrapper's such as a ``CachedSource``'s). A job node
+    other than a source slot is not entered: the run reads the rows the node holds
+    (none if it has not run in this process). Nor are the ``upstreams`` of an
+    ``ArrowTableStream``: reading it reads only the table it holds, whatever they name
+    (ITL-1121).
 
     Args:
         node: A job node; for a source slot, its bound stream is what it reads.
     """
     from orcapod.core.nodes.source_node import SourceJobNode
+
+    start = [node.bound_source] if isinstance(node, SourceJobNode) else node.upstreams
+    yield from _streams_reached(start)
+
+
+def _streams_reached(start: Iterable[Any]) -> Iterator[Any]:
+    """Yield the streams outside a job read through ``start`` (``_streams_read_by``)."""
+    from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 
-    pending: list[Any] = (
-        [node.bound_source] if isinstance(node, SourceJobNode) else list(node.upstreams)
-    )
+    pending: list[Any] = list(start)
     seen: list[Any] = []
     while pending:
         stream = pending.pop()
@@ -87,8 +95,58 @@ def _streams_read_by(node: Any) -> Iterator[Any]:
         if _is_job_node(stream):
             continue
         yield stream
+        pending.extend(getattr(stream, "live_source_inputs", None) or ())
         if not isinstance(stream, ArrowTableStream):
             pending.extend(getattr(stream, "upstreams", ()))
+
+
+def _unloadable(stream: Any) -> str | None:
+    """What a stream outside a job does when read that a load-only run cannot, or
+    ``None`` when a load-only run can read it."""
+    from orcapod.core.function_pod import FunctionPodStream
+    from orcapod.side_effects import SideEffectNode, SideEffectPodStream
+
+    # A SideEffectJobNode is a job node: the walks never yield one.
+    if isinstance(stream, (SideEffectPodStream, SideEffectNode)):
+        return (
+            "a side-effect pod's stream outside a job, which delivers its side "
+            "effects when it is read, and a load-only run delivers nothing"
+        )
+    if isinstance(stream, FunctionPodStream):
+        return (
+            "a function pod's stream outside a job, which computes when it is "
+            "read, and a load-only run computes nothing"
+        )
+    return None
+
+
+def refuse_unloadable_source_checks(streams: Iterable[Any]) -> None:
+    """Refuse a load-only run whose source check would read an input which computes or
+    delivers when it is read.
+
+    A run checks every source feeding it (``check_sources``) before it plans, and a
+    source that reads another stream live (``live_source_inputs``: a ``CachedSource``
+    over a source that reads a function pod's stream) reads that input when checked.
+    So a load-only run is refused, as ``refuse_unloadable_inputs`` refuses a node,
+    before any lease is taken, any source checked or anything written.
+
+    Args:
+        streams: The nodes of the run, or the node whose ``run()`` it is.
+
+    Raises:
+        ValueError: If a source the run checks would read such a stream.
+    """
+    for source in run_sources(streams):
+        for upstream in _streams_reached(
+            getattr(source, "live_source_inputs", None) or ()
+        ):
+            what = _unloadable(upstream)
+            if what is not None:
+                raise ValueError(
+                    f"A load-only run cannot check source {source_name(source)!r}: "
+                    f"its input {upstream.label!r} is {what}. Build the pod inside "
+                    "the job, or run without load_only."
+                )
 
 
 def refuse_unloadable_inputs(node: Any) -> None:
@@ -103,7 +161,7 @@ def refuse_unloadable_inputs(node: Any) -> None:
     (``SideEffectNode``, the blueprint a ``Pipeline`` records) delivers its side
     effects. Such a stream is refused before anything is read, whether it is an input of
     ``node``, bound to a source slot, or read through another stream outside a job (an
-    operator's stream over it).
+    operator's stream over it, a source reading it live).
 
     Args:
         node: A job node a load-only run would run or read.
@@ -111,22 +169,9 @@ def refuse_unloadable_inputs(node: Any) -> None:
     Raises:
         ValueError: If a run of ``node`` would read such a stream.
     """
-    from orcapod.core.function_pod import FunctionPodStream
-    from orcapod.side_effects import SideEffectNode, SideEffectPodStream
-
     for upstream in _streams_read_by(node):
-        # A SideEffectJobNode is a job node: _streams_read_by never yields one.
-        if isinstance(upstream, (SideEffectPodStream, SideEffectNode)):
-            what = (
-                "a side-effect pod's stream outside a job, which delivers its side "
-                "effects when it is read, and a load-only run delivers nothing"
-            )
-        elif isinstance(upstream, FunctionPodStream):
-            what = (
-                "a function pod's stream outside a job, which computes when it is "
-                "read, and a load-only run computes nothing"
-            )
-        else:
+        what = _unloadable(upstream)
+        if what is None:
             continue
         raise ValueError(
             f"A load-only run cannot run node {node.label!r}: its input "
@@ -354,7 +399,9 @@ def database_write_scope(
     (ITL-1844).
 
     The run may write the databases ``write_scope_databases`` lists. Entered before the
-    run checks its sources (``spiraldb_write_scope.database_writes``). When no writable
+    run checks its sources (``spiraldb_write_scope.database_writes``). A load-only run
+    whose source check would read an input that computes or delivers is refused first
+    (``refuse_unloadable_source_checks``). When no writable
     SpiralDB connector exists in the process, no run can write one: nothing is walked
     and the scope holds nothing.
 
@@ -367,9 +414,16 @@ def database_write_scope(
 
     Returns:
         The context manager that holds the leases.
+
+    Raises:
+        ValueError: As ``refuse_unloadable_source_checks``, for a load-only run.
     """
     from orcapod.databases.spiraldb_writable_registry import any_writable_connector
 
+    if load_only:
+        # Before any lease is taken or source checked: a load-only run never reads an
+        # input that computes or delivers, also through a source's live inputs.
+        refuse_unloadable_source_checks(streams)
     if not any_writable_connector():
         return contextlib.nullcontext()
     from orcapod.databases.spiraldb_write_scope import database_writes

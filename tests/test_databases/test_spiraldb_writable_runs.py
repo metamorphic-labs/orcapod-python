@@ -1,10 +1,10 @@
-"""Job runs on a writable SpiralDB database: every table kind, the writer lease, save and load
-(ITL-1844).
+"""Job runs on a writable SpiralDB database: every table kind, the writer lease, save
+and load (ITL-1844).
 
-On the fake (``fake_spiral_sdk``); no live SpiralDB. Each job is run on a store
-(``SpiralDBConnector(..., writable=True)``) and on Delta, and every stored table is
-compared: same paths, same rows, apart from the columns a run fills with its own time
-or a random id.
+On the fake (``fake_spiral_sdk``); no live SpiralDB. Each job is run on a writable
+SpiralDB database (``SpiralDBConnector(..., writable=True)``) and on Delta, and every
+stored table is compared: same paths, same rows, apart from the columns a run fills
+with its own time or a random id.
 """
 
 from __future__ import annotations
@@ -362,9 +362,9 @@ def test_load_refuses_a_spiraldb_connector_of_the_other_kind(
 
 
 @pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("given_writable", [True, False])
+@pytest.mark.parametrize("given_writable", [True, False, None])
 def test_load_refuses_a_saved_spiraldb_connector_with_a_store_key(
-    root: Path, given_writable: bool
+    root: Path, given_writable: bool | None
 ) -> None:
     """``store`` is not an option of this version: ``writable`` is."""
     saved = root / "job.json"
@@ -374,13 +374,21 @@ def test_load_refuses_a_saved_spiraldb_connector_with_a_store_key(
     del connector["writable"]
     connector["store"] = True
     saved.write_text(json.dumps(data))
-    given = ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=given_writable))
+    # None: no override given; the refusal still names the saved value, never only
+    # the missing connector (delta review of 047dbe290).
+    given = (
+        None
+        if given_writable is None
+        else ConnectorArrowDatabase(
+            SpiralDBConnector("p", "d", writable=given_writable)
+        )
+    )
     with pytest.raises(ValueError, match=r"'store' key.*writable=True"):
         _ = PipelineJob.load(saved, database=given)
 
 
 @pytest.mark.usefixtures("root")
-@pytest.mark.parametrize("given_writable", [True, False])
+@pytest.mark.parametrize("given_writable", [True, False, None])
 @pytest.mark.parametrize("saved_value", ["true", 1, None])
 def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
     root: Path, given_writable: bool, saved_value: object
@@ -392,7 +400,15 @@ def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
     data = json.loads(saved.read_text())
     data["bindings"]["database"]["connector"]["writable"] = saved_value
     saved.write_text(json.dumps(data))
-    given = ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=given_writable))
+    # None: no override given; the refusal still names the saved value, never only
+    # the missing connector (delta review of 047dbe290).
+    given = (
+        None
+        if given_writable is None
+        else ConnectorArrowDatabase(
+            SpiralDBConnector("p", "d", writable=given_writable)
+        )
+    )
     with pytest.raises(ValueError, match="'writable' is .*not true or false"):
         _ = PipelineJob.load(saved, database=given)
 
@@ -764,7 +780,7 @@ def test_the_lease_key_keeps_the_service_address_of_construction() -> None:
 def test_connectors_reaching_one_service_share_one_lease(given: str) -> None:
     """A writable connector with no address and one given the default address (also with
     a final slash) reach one service: a run over both takes one lease, held by both
-    stores; another service keeps its own lease."""
+    databases; another service keeps its own lease."""
     plain = SpiralDBConnector("p", "d", writable=True)
     addressed = SpiralDBConnector("p", "d", {"server.url": given}, writable=True)
     other = SpiralDBConnector(
@@ -1201,6 +1217,76 @@ def test_a_load_only_run_over_an_outside_function_pod_stream_is_refused_not_busy
     finally:
         release()
     assert on_spiral.list_table_paths(("outside",)) == []
+
+
+class _LiveReader(ArrowTableSource):
+    """A source that reads another stream live when read (``live_source_inputs``, the
+    extension point of a source over another stream)."""
+
+    def __init__(self, live: Any, table: pa.Table) -> None:
+        super().__init__(
+            table,
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+            source_id="live_reader",
+            record_id_columns=["unit", "trial"],
+        )
+        self._live = live
+
+    @property
+    def live_source_inputs(self) -> tuple[Any, ...]:  # pyright: ignore[reportIncompatibleVariableOverride]  # a narrower return than the base declares
+        return (self._live,)
+
+    def as_table(self, *args: Any, **kwargs: Any) -> pa.Table:  # pyright: ignore[reportIncompatibleMethodOverride]  # passes everything through
+        _ = self._live.as_table()
+        return super().as_table(*args, **kwargs)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(
+    "entry", ["sync", "async orchestrator", "run_async", "node run"]
+)
+def test_a_load_only_run_reading_an_outside_pod_through_a_live_wrapper_is_refused(
+    entry: str,
+) -> None:
+    """A load-only run whose cached source reads an outside function pod's stream live
+    (through a source's ``live_source_inputs``) is refused, as for a direct input,
+    before any lease is taken, any source checked or anything written (delta review of
+    047dbe290: it reached an unleased write of the pod's results)."""
+    on_pod = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
+    cache = ConnectorArrowDatabase(SpiralDBConnector("p", "c", writable=True))
+
+    computed: list[int] = []
+
+    def add(x: int, y: int) -> int:
+        computed.append(x)
+        return x + y
+
+    pod = function_pod(output_keys=("total",), result_database=on_pod.at("outside"))(
+        add
+    )
+    outside = pod.pod(
+        ArrowTableSource(
+            _rows(),
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+            source_id="trials",
+            record_id_columns=["unit", "trial"],
+        )
+    )
+    source = CachedSource(_LiveReader(outside, _rows()), cache_database=cache)
+    job = PipelineJob(name=JOB, database=_database())
+    with job:
+        SelectDataColumns(["x"])(source, label="select")
+    with pytest.raises(ValueError, match="load-only run cannot check source"):
+        if entry == "node run":
+            _ = job.nodes["select"].run(load_only=True)
+        else:
+            _ = _run(job, entry, load_only=True)
+    assert computed == []
+    for dataset in ("d", "f", "c"):
+        assert _database_tables(dataset) == [], dataset
+        assert _lease_tables(dataset) == [], dataset
 
 
 @pytest.mark.usefixtures("root")
