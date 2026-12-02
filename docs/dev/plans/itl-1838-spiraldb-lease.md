@@ -40,8 +40,11 @@ returns generations in its pages, and the connector skips them by name.
 
 A refusal identifies the blocking table ID. To clear a stale lease, first stop
 the previous writer and ensure all outstanding writes have settled. Then call
-`spiraldb_lease.clear(client, table_id, confirm_writer_stopped=True)` on the same
-service. Clearing a live writer can admit another writer while an earlier
+`spiraldb_lease.clear(client, project_id, dataset, table_id,
+confirm_writer_stopped=True)` on the same service. Only the dataset's newest
+generation can block acquisition, and only it can be cleared: `clear` finds it by
+its reserved name (a table opened by ID has no name) and refuses, writing nothing,
+any other table ID. Clearing a live writer can admit another writer while an earlier
 write is still in flight. The lease has no time limit. Keep every generation
 table, including released ones. Deleting a numbered generation by hand breaks
 the contiguous sequence and can admit a second holder while a newer generation
