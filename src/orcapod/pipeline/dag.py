@@ -18,6 +18,7 @@ Example:
 from __future__ import annotations
 
 import heapq
+from contextlib import contextmanager
 from collections.abc import Hashable, KeysView
 from graphlib import CycleError, TopologicalSorter
 from inspect import getattr_static
@@ -489,10 +490,40 @@ class CompiledDAG(OrcaDAG[NodeT]):
     string, a number) answer as on ``OrcaDAG``.
     """
 
+    @classmethod
+    def of_checked(
+        cls, nodes: Iterable[NodeT], edges: Iterable[tuple[NodeT, NodeT]]
+    ) -> CompiledDAG[NodeT]:
+        """Build a compiled DAG from nodes whose node hashes the caller checked.
+
+        A compile (``_require_one_node_per_graph_key``) and a load (LOAD-DUP) refuse
+        two nodes with one node hash before they build the DAG, so this inserts
+        without checking again.
+
+        Args:
+            nodes: The vertices, in insertion order.
+            edges: The edges, as pairs of vertices.
+        """
+        dag = cls()
+        with dag._unchecked():
+            for node in nodes:
+                dag.add_node(node)
+            for up, down in edges:
+                dag.add_edge(up, down)
+        return dag
+
     def __init__(self) -> None:
         super().__init__()
-        # node hash -> the one vertex holding it (rule iii, ITL-1848)
-        self._by_node_hash: dict[str, NodeT] = {}
+        self._checking = True
+
+    @contextmanager
+    def _unchecked(self) -> Iterator[None]:
+        """Insert without the node-hash check (the caller has checked)."""
+        previous, self._checking = self._checking, False
+        try:
+            yield
+        finally:
+            self._checking = previous
 
     def add_node(self, node: NodeT, **attrs: Any) -> None:
         """Add *node* as ``OrcaDAG.add_node`` does, keeping node hashes unique.
@@ -501,29 +532,54 @@ class CompiledDAG(OrcaDAG[NodeT]):
             InconsistentSourceError: If another vertex already holds the node's node
                 hash: a node hash names one node within a pipeline (ITL-1848).
         """
-        self._require_unique_node_hash(node)
+        if self._checking:
+            self._require_unique_node_hashes(node)
         super().add_node(node, **attrs)
 
     def add_edge(self, u: NodeT, v: NodeT) -> None:
         """Add an edge as ``OrcaDAG.add_edge`` does, keeping node hashes unique.
 
+        Both ends are checked before either is inserted, so a refused edge leaves
+        the DAG as it was.
+
         Raises:
             InconsistentSourceError: If either end is a new vertex whose node hash
-                another vertex already holds (ITL-1848).
+                another vertex already holds, or the two ends are distinct new
+                vertices with one node hash (ITL-1848).
         """
-        self._require_unique_node_hash(u)
-        self._require_unique_node_hash(v)
-        super().add_edge(u, v)
+        if self._checking:
+            self._require_unique_node_hashes(u, v)
+        # Both ends are checked: insert them without checking each again.
+        with self._unchecked():
+            super().add_edge(u, v)
 
-    def _require_unique_node_hash(self, node: NodeT) -> None:
-        if node in self._attrs:
+    def _require_unique_node_hashes(self, *candidates: NodeT) -> None:
+        """Refuse a candidate whose node hash another vertex holds now.
+
+        The node hashes are read at the call, never remembered: a compiled step's
+        setter can move a vertex's node hash after it was inserted (Q-B). A manual
+        add is rare, so reading every vertex's node hash (O(n)) is accepted.
+        """
+        vertices = tuple(self._attrs)
+        new: list[NodeT] = []
+        for candidate in candidates:
+            # By identity: a vertex's Python hash can move after insertion (ITL-1873).
+            if not any(node is candidate for node in (*vertices, *new)):
+                new.append(candidate)
+        if not new:
             return
-        node_hash = defined_node_hash(node)
-        if node_hash is None:
-            return
-        held = self._by_node_hash.setdefault(node_hash, node)
-        if held is not node:
-            raise shared_node_hash_error(held, node)
+        holders: dict[str, NodeT] = {}
+        for vertex in vertices:
+            node_hash = defined_node_hash(vertex)
+            if node_hash is not None:
+                holders.setdefault(node_hash, vertex)
+        for candidate in new:
+            node_hash = defined_node_hash(candidate)
+            if node_hash is None:
+                continue
+            held = holders.setdefault(node_hash, candidate)
+            if held is not candidate:
+                raise shared_node_hash_error(held, candidate)
 
     def __contains__(self, node: object) -> bool:
         return _require_held(self, node)

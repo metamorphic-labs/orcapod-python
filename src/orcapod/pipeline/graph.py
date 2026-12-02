@@ -654,14 +654,15 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     nodes_by_label[node.label] = node
         pipeline._nodes = nodes_by_label
 
-        node_dag: CompiledDAG[GraphNode] = CompiledDAG()
-        for node in reconstructed.values():
-            node_dag.add_node(node)
-        for up_hash, down_hash in edges:
-            up_node = reconstructed.get(up_hash)
-            down_node = reconstructed.get(down_hash)
-            if up_node is not None and down_node is not None:
-                node_dag.add_edge(up_node, down_node)
+        # Two nodes with one node hash are refused below, before return (LOAD-DUP).
+        node_dag: CompiledDAG[GraphNode] = CompiledDAG.of_checked(
+            reconstructed.values(),
+            (
+                (reconstructed[up_hash], reconstructed[down_hash])
+                for up_hash, down_hash in edges
+                if up_hash in reconstructed and down_hash in reconstructed
+            ),
+        )
         pipeline._node_graph = node_dag
 
         pipeline._graph_edges = edges

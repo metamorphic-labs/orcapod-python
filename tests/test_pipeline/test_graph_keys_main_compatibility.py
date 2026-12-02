@@ -93,12 +93,31 @@ def total(x: int, y: int) -> int:
     return x + y
 
 
+# How the lifecycle and bind cases lay out their sources: ``plain`` (tags ``id``,
+# ``part``, both tag only) or ``alternate`` (tags in the order ``part``, ``id``, with
+# ``part`` a data-tag, and the data columns in the other order).
+ARRANGEMENTS = ["plain", "alternate"]
+# The arrangement of the case running in this interpreter (set by ``dispatch``).
+CASE_SETTINGS = {"arrangement": "plain"}
+
+
 def source(name: str, base: int, *, column: str = "x") -> DictSource:
     """Two tag columns and two data columns, so every step sees several of each."""
+    note = f"{column}_note"
+    if CASE_SETTINGS["arrangement"] == "alternate":
+        return DictSource(
+            [
+                {"part": "p", note: "n", column: base, "id": 1},
+                {"part": "q", note: "m", column: base + 1, "id": 2},
+            ],
+            source_id=name,
+            tag_columns=["part", "id"],
+            tag_only_columns=["id"],
+        )
     return DictSource(
         [
-            {"id": 1, "part": "p", column: base, f"{column}_note": "n"},
-            {"id": 2, "part": "q", column: base + 1, f"{column}_note": "m"},
+            {"id": 1, "part": "p", column: base, note: "n"},
+            {"id": 2, "part": "q", column: base + 1, note: "m"},
         ],
         source_id=name,
         tag_columns=["id", "part"],
@@ -449,6 +468,14 @@ def capture_case(case: str, receiver: str, order: str) -> dict[str, Any]:
             lambda: double.pod(SourceNode.from_stream(shared), label="slot"),
             lambda: triple.pod(shared, label="direct"),
         ]
+    elif case == "compiled-slot-and-direct":  # R-MIX after the slot was compiled (D3)
+        declared = SourceNode.from_stream(shared, name="b")
+        with Pipeline("first"):
+            double.pod(declared, label="slot_use")
+        steps = [
+            lambda: double.pod(declared, label="slot"),
+            lambda: triple.pod(shared, label="direct"),
+        ]
     elif case == "slot-and-direct-renamed":  # R-MIX
         steps = [
             lambda: double.pod(SourceNode.from_stream(shared, name="b"), label="slot"),
@@ -537,26 +564,39 @@ def rewire_case(kind: str, receiver: str, route: str) -> dict[str, Any]:
     }
 
 
-def imported_mixed_case(receiver: str) -> dict[str, Any]:
-    """R-MIX through ``from_invocations``: one object directly and through a slot."""
+def imported_mixed_case(receiver: str, case: str = "renamed") -> dict[str, Any]:
+    """The capture refusals through ``from_invocations``.
+
+    *case* is ``renamed`` (R-MIX: one object directly and through a slot of another
+    name), ``same`` (R-53/54: through a slot named by default) or ``other-object``
+    (ROWS-37-38: a slot ``a`` and another source object named ``a``).
+    """
     from orcapod.core.identity_chains import graph_hash
 
-    # One data column: an invocation reads exactly its function's parameters.
-    shared = DictSource(
-        [{"id": 1, "x": 3}, {"id": 2, "x": 4}],
-        source_id="a",
-        tag_columns=["id"],
-        tag_only_columns=True,
-    )
-    slot = SourceNode.from_stream(shared, name="different")
+    def narrow(base: int) -> DictSource:
+        # One data column: an invocation reads exactly its function's parameters.
+        return DictSource(
+            [{"id": 1, "x": base}, {"id": 2, "x": base + 1}],
+            source_id="a",
+            tag_columns=["id"],
+            tag_only_columns=True,
+        )
+
+    shared = narrow(3)
+    if case == "renamed":
+        slot, direct = SourceNode.from_stream(shared, name="different"), shared
+    elif case == "same":
+        slot, direct = SourceNode.from_stream(shared), shared
+    else:
+        slot, direct = SourceNode.from_stream(shared, name="a"), narrow(9)
     imported = InvocationGraph(
         tuple(
             FunctionInvocation(
                 pod=cast("Any", double.pod), input_streams=(leaf,), label=label
             )
-            for leaf, label in ((shared, "direct"), (slot, "declared"))
+            for leaf, label in ((direct, "direct"), (slot, "declared"))
         ),
-        {graph_hash(leaf).to_string(): leaf for leaf in (shared, slot)},
+        {graph_hash(leaf).to_string(): leaf for leaf in (direct, slot)},
     )
     receiver_class = PipelineJob if receiver == "job" else Pipeline
     return {
@@ -586,6 +626,52 @@ def dag_duplicate_case() -> dict[str, Any]:
         "add_node": caught(lambda: left.dag.add_node(other)),
         "add_edge": caught(lambda: left.dag.add_edge(left.nodes["slot"], other)),
         "dag_nodes": sorted(node.label for node in left.dag.nodes()),
+        "refused_edge": refused_edge_route(),
+        "after_setter": after_setter_route(),
+    }
+
+
+def one_step_job(label: str, slot: str, source_name: str) -> PipelineJob:
+    """A job of one function step over the slot *slot*, bound to a fresh source."""
+    data = source(source_name, 1)
+    blueprint = Pipeline(label)
+    with blueprint:
+        double.pod(SourceNode.from_stream(data, name=slot), label=label)
+    return PipelineJob.from_pipeline(blueprint, sources={slot: data})
+
+
+def refused_edge_route() -> dict[str, Any]:
+    """D1: a refused edge inserts nothing and reserves nothing."""
+    dag = one_step_job("held", "slot_a", "origin").dag
+    target = one_step_job("target", "slot_a", "other").nodes["target"]
+    candidate = one_step_job("candidate", "slot_b", "first").nodes["candidate"]
+    retry = one_step_job("retry", "slot_b", "second").nodes["retry"]
+    edge = caught(lambda: dag.add_edge(candidate, target))
+    after_edge = [node.label for node in dag.nodes()]
+    return {
+        "retry_shares_candidate_hash": retry.node_hash() == candidate.node_hash(),
+        "edge": edge,
+        "after_edge": after_edge,
+        "retry": caught(lambda: dag.add_node(retry)),
+        "final": [node.label for node in dag.nodes()],
+    }
+
+
+def after_setter_route() -> dict[str, Any]:
+    """D2: a vertex moved by the compiled-step setter is checked by its node hash now."""
+    job = one_step_job("held", "slot_a", "origin")
+    held = job.nodes["held"]
+    old_hash = held.node_hash()
+    moved = one_step_job("moved", "slot_b", "other").nodes["moved"]
+    held.upstreams = moved.upstreams
+    slot_a = one_step_job("slot_a_node", "slot_a", "first").nodes["slot_a_node"]
+    slot_b = one_step_job("slot_b_node", "slot_b", "second").nodes["slot_b_node"]
+    return {
+        "slot_a_has_old_hash": slot_a.node_hash() == old_hash,
+        "slot_b_has_new_hash": slot_b.node_hash() == held.node_hash(),
+        "slot_a_add": caught(lambda: job.dag.add_node(slot_a)),
+        "slot_b_add": caught(lambda: job.dag.add_node(slot_b)),
+        "final": [node.label for node in job.dag.nodes()],
     }
 
 
@@ -691,10 +777,10 @@ def require_no_write_failure(outcome: dict[str, Any]) -> None:
 
 def dispatch(args: list[str]) -> Any:
     name, rest = args[0], args[1:]
-    if name == "lifecycle":
-        return lifecycle_case(Path(rest[0]), rest[1])
-    if name == "bind":
-        return bind_case(Path(rest[0]), rest[1])
+    if name in ("lifecycle", "bind"):
+        CASE_SETTINGS["arrangement"] = rest[2]
+        case = lifecycle_case if name == "lifecycle" else bind_case
+        return case(Path(rest[0]), rest[1])
     if name == "custom":
         return custom_operator_case(Path(rest[0]), rest[1], rest[2])
     if name == "membership":
@@ -704,7 +790,7 @@ def dispatch(args: list[str]) -> Any:
     if name == "rewire":
         return rewire_case(rest[0], rest[1], rest[2])
     if name == "imported-mixed":
-        return imported_mixed_case(rest[0])
+        return imported_mixed_case(*rest)
     if name == "dag-dup":
         return dag_duplicate_case()
     if name == "project-dup":
@@ -721,36 +807,33 @@ def no_failed_rows(summary: dict[str, list[int]]) -> bool:
 
 
 @pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("arrangement", ARRANGEMENTS)
 def test_lifecycle_rows_stores_and_saved_bytes_match_main(
-    main_package: Path, tmp_path: Path, mode: str
+    main_package: Path, tmp_path: Path, mode: str, arrangement: str
 ) -> None:
     (tmp_path / "branch").mkdir()
     (tmp_path / "main").mkdir()
-    branch = probe(ROOT / "src", "lifecycle", "work", mode, cwd=tmp_path / "branch")
-    assert branch["rows"]["double_a"] == sorted(
-        map(
-            repr,
-            [
-                {"id": 1, "part": "p", "doubled": 6},
-                {"id": 2, "part": "q", "doubled": 8},
-            ],
-        )
-    )
+    args = ("lifecycle", "work", mode, arrangement)
+    branch = probe(ROOT / "src", *args, cwd=tmp_path / "branch")
+    assert sorted(
+        (row["id"], row["part"], row["doubled"])
+        for row in map(eval, branch["rows"]["double_a"])
+    ) == [(1, "p", 6), (2, "q", 8)]
     assert no_failed_rows(branch["summary"])
     assert branch["recompiled"]["dag_is_orca_dag"] is True
     require_no_write_failure(branch)
-    assert branch == probe(
-        main_package, "lifecycle", "work", mode, cwd=tmp_path / "main"
-    )
+    assert branch == probe(main_package, *args, cwd=tmp_path / "main")
 
 
 @pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("arrangement", ARRANGEMENTS)
 def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
-    main_package: Path, tmp_path: Path, mode: str
+    main_package: Path, tmp_path: Path, mode: str, arrangement: str
 ) -> None:
     (tmp_path / "branch").mkdir()
     (tmp_path / "main").mkdir()
-    branch = probe(ROOT / "src", "bind", "work", mode, cwd=tmp_path / "branch")
+    args = ("bind", "work", mode, arrangement)
+    branch = probe(ROOT / "src", *args, cwd=tmp_path / "branch")
     # Every bind, rebind and restore recompiles and runs without a failed row.
     for step in ("initial", "rebind", "setter", "swap", "restore", "final"):
         recompiled, ran = branch[step][-2], branch[step][-1]
@@ -758,18 +841,16 @@ def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
         assert ran[0] == "ok", (step, ran)
         assert no_failed_rows(ran[1]["summary"]), (step, ran)
     assert branch["unbind"][2][0] == "ok"
-    assert branch["rebind"][-1][1]["rows"]["left_doubled"] == sorted(
-        map(
-            repr,
-            [
-                {"id": 1, "part": "p", "doubled": 60},
-                {"id": 2, "part": "q", "doubled": 62},
-            ],
-        )
-    )
+    # The run after unbind is itself required to succeed with no failed row.
+    assert branch["run_unbound"][0] == "ok", branch["run_unbound"]
+    assert no_failed_rows(branch["run_unbound"][1]["summary"]), branch["run_unbound"]
+    assert sorted(
+        (row["id"], row["part"], row["doubled"])
+        for row in map(eval, branch["rebind"][-1][1]["rows"]["left_doubled"])
+    ) == [(1, "p", 60), (2, "q", 62)]
     assert branch["own_node"][0] == "SourceSpecMismatchError"
     require_no_write_failure(branch)
-    assert branch == probe(main_package, "bind", "work", mode, cwd=tmp_path / "main")
+    assert branch == probe(main_package, *args, cwd=tmp_path / "main")
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -861,6 +942,7 @@ def capture_refusal(code: str, order: str) -> str:
         ("slot-and-direct", "R-53/54"),
         ("unnamed-slot-and-direct", "R-53/54"),
         ("slot-and-direct-renamed", "R-MIX"),
+        ("compiled-slot-and-direct", "R-MIX"),
         ("slot-and-root-one-name", "ROWS-37-38"),
     ],
 )
@@ -903,18 +985,32 @@ def test_rewire_87_differs_from_main_as_accepted(
     assert branch["other_compile"] == branch["same_compile"]
 
 
+IMPORT_REFUSALS = {
+    "renamed": CAPTURE_REFUSALS["R-MIX"].format(first="a", second="different"),
+    "same": CAPTURE_REFUSALS["R-53/54"],
+    "other-object": CAPTURE_REFUSALS["ROWS-37-38"].format(
+        held="source 'dict_v1:a'", other="declared slot 'a'"
+    ),
+}
+
+
 @pytest.mark.parametrize("receiver", ["pipeline", "job"])
-def test_r_mix_through_from_invocations_differs_from_main_as_accepted(
-    main_package: Path, receiver: str
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [("renamed", "R-MIX"), ("same", "R-53/54"), ("other-object", "ROWS-37-38")],
+)
+def test_capture_refusals_through_from_invocations_differ_from_main_as_accepted(
+    main_package: Path, receiver: str, case: str, code: str
 ) -> None:
-    branch, main = both(main_package, "imported-mixed", receiver)
-    assert branch["import"] == [  # R-MIX, as a direct capture refuses it
-        "InconsistentSourceError",
-        "Source 'dict_v1:a' would be read by slots 'a' and 'different'. One source "
-        "object on two slots is not supported yet (ITL-1559, step 6). Read it through "
-        "one slot and branch from that slot.",
-    ]
-    assert main["import"][0] == "ok"
+    branch, main = both(main_package, "imported-mixed", receiver, case)
+    # An imported graph is checked as a direct capture is (B3).
+    assert branch["import"] == ["InconsistentSourceError", IMPORT_REFUSALS[case]], code
+    main_nodes = {
+        "renamed": ["a", "declared", "different", "direct"],
+        "same": ["a_1", "a_2", "declared", "direct"],
+        "other-object": ["a_1", "a_2", "declared", "direct"],
+    }
+    assert main["import"] == ["ok", main_nodes[case]], code
 
 
 def test_dag_dup_differs_from_main_as_accepted(main_package: Path) -> None:
@@ -933,6 +1029,33 @@ def test_dag_dup_differs_from_main_as_accepted(main_package: Path) -> None:
     assert main["add_node"] == main["add_edge"] == ["ok", None]
     assert main["dag_nodes"].count("d") == 2
     assert sorted(set(main["dag_nodes"])) == sorted(branch["dag_nodes"])
+
+    def refusal(held: str, other: str) -> list[str]:
+        return [
+            refused[0],
+            refused[1].replace("'d' and 'd'", f"{held!r} and {other!r}"),
+        ]
+
+    # D1: a refused edge inserts nothing and reserves nothing; the retry is added.
+    edge, main_edge = branch["refused_edge"], main["refused_edge"]
+    assert (
+        edge["retry_shares_candidate_hash"]
+        is main_edge["retry_shares_candidate_hash"]
+        is True
+    )
+    assert edge["edge"] == refusal("held", "target")
+    assert edge["after_edge"] == ["slot_a", "SelectDataColumns", "held"]
+    assert edge["retry"] == main_edge["retry"] == ["ok", None]
+    assert edge["final"] == [*edge["after_edge"], "retry"]
+    assert main_edge["edge"] == ["ok", None]
+    # D2: after the setter moves a vertex, its current node hash is the one held.
+    moved, main_moved = branch["after_setter"], main["after_setter"]
+    for side in (moved, main_moved):
+        assert side["slot_a_has_old_hash"] is side["slot_b_has_new_hash"] is True
+    assert moved["slot_a_add"] == main_moved["slot_a_add"] == ["ok", None]
+    assert moved["slot_b_add"] == refusal("held", "slot_b_node")
+    assert main_moved["slot_b_add"] == ["ok", None]
+    assert moved["final"] == ["slot_a", "SelectDataColumns", "held", "slot_a_node"]
 
 
 def test_project_dup_differs_from_main_as_accepted(main_package: Path) -> None:

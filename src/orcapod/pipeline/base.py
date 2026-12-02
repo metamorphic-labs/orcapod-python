@@ -715,10 +715,13 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def _source_node_from_recording(self, key: str) -> Any:
         """Create the source node for a recorded leaf."""
-        node = self.source_node_class.from_stream(self._source_streams[key])
-        # A slot a compile builds is not a declaration: another pipeline may capture
-        # it beside its source, as on main (ITL-1848).
-        node._declared_from = None
+        stream = self._source_streams[key]
+        node = self.source_node_class.from_stream(stream)
+        if node is not stream:
+            # A slot a compile builds is not a declaration: another pipeline may
+            # capture it beside its source, as on main (ITL-1848). A slot the user
+            # declared (returned as it is) keeps its origin.
+            node._declared_from = None
         return node
 
     # ------------------------------------------------------------------
@@ -982,14 +985,15 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         # 5. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
-        node_dag: OrcaDAG[NodeT] = CompiledDAG()
-        for node in node_map.values():
-            node_dag.add_node(node)
-        for up_hash, down_hash in graph_edges:
-            up_node = node_map.get(up_hash)
-            down_node = node_map.get(down_hash)
-            if up_node is not None and down_node is not None:
-                node_dag.add_edge(up_node, down_node)
+        # The node hashes were checked above (_require_one_node_per_graph_key).
+        node_dag: OrcaDAG[NodeT] = CompiledDAG.of_checked(
+            node_map.values(),
+            (
+                (node_map[up_hash], node_map[down_hash])
+                for up_hash, down_hash in graph_edges
+                if up_hash in node_map and down_hash in node_map
+            ),
+        )
         self._node_graph = node_dag
 
         # 6. Enrich hash_graph node attributes (used by serialization).
@@ -1083,10 +1087,20 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             keys: Each capture key's graph key (``None``: a node without one).
 
         Raises:
-            InconsistentSourceError: Naming both nodes.
+            InconsistentSourceError: Naming both nodes: two slots when slots share a
+                node hash (the steps below them then share one too), so the error
+                names what its remedy renames.
         """
-        for _, first, second in shared_graph_keys(keys):
-            raise shared_node_hash_error(nodes[first], nodes[second])
+        pairs = shared_graph_keys(keys)
+        if not pairs:
+            return
+        slots = [
+            pair
+            for pair in pairs
+            if getattr(nodes[pair[1]], "node_type", None) == "source"
+        ]
+        _, first, second = (slots or pairs)[0]
+        raise shared_node_hash_error(nodes[first], nodes[second])
 
     def _publish_graph_keys(self, keys: Mapping[str, str]) -> None:
         """Re-key the compiled maps, given by capture key, to their graph keys."""
