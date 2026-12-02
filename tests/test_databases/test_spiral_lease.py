@@ -12,6 +12,7 @@ import pytest
 from orcapod.databases.spiraldb_connector import SpiralDBConnector
 from orcapod.databases.spiraldb_lease import (
     LeaseBusyError,
+    Lease,
     LeaseError,
     acquire,
     check,
@@ -305,9 +306,16 @@ def test_acquire_releases_after_verification_error(
             patch.setattr(fake.FakeKeyedTable, "scan", unavailable)
         if failed_call == "scan_after_write_error":
             patch.setattr(fake.FakeKeyedTable, "append", lose_owner_reply)
-        with pytest.raises(TimeoutError, match="verification unavailable") as caught:
-            _ = acquire(client, _PROJECT, _DATASET, owner="first")
-        assert caught.value is unavailable_error
+        if failed_call == "open":
+            with pytest.raises(LeaseError, match="Could not reopen") as reopened:
+                _ = acquire(client, _PROJECT, _DATASET, owner="first")
+            assert reopened.value.__cause__ is unavailable_error
+        else:
+            with pytest.raises(
+                TimeoutError, match="verification unavailable"
+            ) as caught:
+                _ = acquire(client, _PROJECT, _DATASET, owner="first")
+            assert caught.value is unavailable_error
     check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
 
 
@@ -331,6 +339,74 @@ def test_acquire_reports_cleanup_failure_with_generation_id(
     )
     clear(client, refused.value.table_id, confirm_writer_stopped=True)
     check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+
+
+def test_release_reports_a_failed_reopen_as_a_lease_error(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    cause = TimeoutError("reopen unavailable")
+
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise cause
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeClient, "keyed_table_by_id", unavailable)
+        with pytest.raises(LeaseError, match=holder.table_id) as failed:
+            release(client, holder)
+    assert failed.value.__cause__ is cause
+    release(client, holder)
+    check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+
+
+def test_release_from_another_process_is_refused_before_the_reopen(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    elsewhere = Lease(holder.table_id, holder.key, holder.pid + 1)
+
+    def unexpected_open(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("the lease table was reopened")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeClient, "keyed_table_by_id", unexpected_open)
+        with pytest.raises(RuntimeError) as refused:
+            release(client, elsewhere)
+    assert not isinstance(refused.value, LeaseError)
+    release(client, holder)
+
+
+def test_interrupted_cleanup_keeps_the_acquisition_error(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    append = fake.FakeKeyedTable.append
+    verification_error = TimeoutError("verification unavailable")
+
+    def interrupt_release(
+        table: fake.FakeKeyedTable, rows: pa.Table
+    ) -> fake.FakeKeyedTable:
+        if rows.column("owner").null_count == 0:
+            return append(table, rows)
+        raise KeyboardInterrupt
+
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise verification_error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "append", interrupt_release)
+        patch.setattr(fake.FakeKeyedTable, "scan", unavailable)
+        with pytest.raises(TimeoutError) as failed:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+    assert failed.value is verification_error
+    with pytest.raises(LeaseBusyError) as refused:
+        _ = acquire(client, _PROJECT, _DATASET, owner="next")
+    assert any(
+        "Releasing the failed acquisition also failed" in note
+        and refused.value.table_id in note
+        and "KeyboardInterrupt" in note
+        for note in failed.value.__notes__
+    )
+    clear(client, refused.value.table_id, confirm_writer_stopped=True)
 
 
 @pytest.mark.parametrize("landed", [True, False])
