@@ -189,12 +189,15 @@ def _ignore_keyed_table_deprecation() -> None:
     """Ignore spiral-sdk's keyed-table deprecation for this module's own opens.
 
     Called before each open, not once at import: a ``warnings.catch_warnings`` block
-    (pytest wraps every test in one) drops a filter added inside it. Added only when it
-    is missing, so the filter list does not change in steady state. No
-    ``catch_warnings`` here: it swaps the process-wide filter list and is not safe with
-    threads.
+    (pytest wraps every test in one) drops a filter added inside it. The first matching
+    filter wins, so the filter is kept FIRST, not merely present: a filter added after
+    an earlier open (``simplefilter("error")``, ``pytest.warns``, a recording
+    ``catch_warnings``) would otherwise rank ahead of it. ``filterwarnings`` removes the
+    older copy before inserting at the front, so the list never grows; in steady state
+    the filter is already first and the list does not change. No ``catch_warnings``
+    here: it swaps the process-wide filter list and is not safe with threads.
     """
-    if _KEYED_TABLE_FILTER not in warnings.filters:
+    if not warnings.filters or warnings.filters[0] != _KEYED_TABLE_FILTER:
         warnings.filterwarnings(
             "ignore",
             message=_KEYED_TABLE_DEPRECATION,
@@ -237,15 +240,31 @@ def _open_keyed_table_by_id(client: Any, table_id: str) -> Any:
 
 
 def _create_keyed_table(
-    client: Any, project_id: str, dataset: str, name: str, key_schema: pa.Schema
+    client: Any,
+    project_id: str,
+    dataset: str,
+    name: str,
+    key_schema: pa.Schema,
+    *,
+    exist_ok: bool,
 ) -> Any:
-    """Create a keyed table in a dataset, by name and key schema.
+    """Create a keyed table and return it, with the SDK's errors as they are.
 
-    Created here, so spiral-sdk's keyed-table deprecation is ignored for it as for every
-    open Orcapod makes (``_ignore_keyed_table_deprecation``).
+    The one place Orcapod creates a keyed table, so that its creation is attributed to
+    this module and covered by the same filter as its opens (ITL-1837).
+
+    Args:
+        client: The spiral-sdk client.
+        project_id: The project.
+        dataset: The dataset.
+        name: The table.
+        key_schema: Its key columns, in key order.
+        exist_ok: Whether a table already there with these key columns is returned.
     """
     _ignore_keyed_table_deprecation()
-    return client.project(project_id).create_keyed_table(dataset, name, key_schema)
+    return client.project(project_id).create_keyed_table(
+        dataset, name, key_schema, exist_ok=exist_ok
+    )
 
 
 def _warn_unrecorded(table: str, table_id: str) -> None:
@@ -992,7 +1011,7 @@ class SpiralDBConnector:
                 ),
                 lambda table_id: _open_keyed_table_by_id(client, table_id),
                 lambda name, key: _create_keyed_table(
-                    client, project_id, dataset, name, key
+                    client, project_id, dataset, name, key, exist_ok=False
                 ),
                 lambda: _list_keyed_tables(client, project_id, dataset),
                 lambda doing: _service_call(

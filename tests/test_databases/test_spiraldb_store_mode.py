@@ -1850,32 +1850,28 @@ def test_a_store_mode_add_flush_and_listing_raise_no_keyed_table_deprecation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """spiral-sdk 0.16.79 and later warn on every keyed-table open and creation,
-    attributed to the module that calls the SDK; Orcapod ignores that warning for its
-    connector's own calls only. The fake warns the same way here, so the store's
-    creation, opens by name and opens by id must all be the connector's: with every
-    warning an error, an add, a flush and a listing raise none (the store used to create
-    a table and open one by id itself, and raised). A direct call from elsewhere still
-    warns."""
+    attributed to the module that calls the SDK (the fake warns the same way); Orcapod
+    ignores that warning for its connector's own calls only. So the store's creation,
+    opens by name and opens by id must all be the connector's: with every warning an
+    error, an add, a flush and a listing raise none (the store used to create a table
+    and open one by id itself, and raised). A direct call from elsewhere still warns."""
     import warnings
+
+    from orcapod.databases import spiraldb_connector
 
     called: dict[str, int] = {}
 
-    def deprecated(name: str, original: Any) -> Any:
+    def spy(name: str) -> None:
+        original = getattr(spiraldb_connector, name)
+
         def call(*args: Any, **kwargs: Any) -> Any:
             called[name] = called.get(name, 0) + 1
-            warnings.warn(
-                "Keyed tables are deprecated.", DeprecationWarning, stacklevel=2
-            )
             return original(*args, **kwargs)
 
-        return call
+        monkeypatch.setattr(spiraldb_connector, name, call)
 
-    for owner, name in [
-        (fake.FakeClient, "keyed_table"),
-        (fake.FakeClient, "keyed_table_by_id"),
-        (fake.FakeProject, "create_keyed_table"),
-    ]:
-        monkeypatch.setattr(owner, name, deprecated(name, getattr(owner, name)))
+    spy("_open_keyed_table_by_id")
+    spy("_create_keyed_table")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         db = ConnectorArrowDatabase(store())
@@ -1886,4 +1882,4 @@ def test_a_store_mode_add_flush_and_listing_raise_no_keyed_table_deprecation(
         assert got is not None and sorted(_record_ids(got)) == [b"r0", b"r1", b"r2"]
         with pytest.raises(DeprecationWarning, match="Keyed tables are deprecated"):
             _ = _table(identity.spiral_store_table_name(RESULT))
-    assert {"keyed_table", "keyed_table_by_id", "create_keyed_table"} <= called.keys()
+    assert called.keys() == {"_open_keyed_table_by_id", "_create_keyed_table"}
