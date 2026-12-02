@@ -79,7 +79,8 @@ source it reads.
 
 A process that stops in the middle of a run (killed, or a lost connection) leaves its
 lease held, and every later run is refused. Once you are sure that writer has stopped,
-and every write it sent has settled, clear the lease by the table id the refusal named:
+and every write it sent has settled, clear the lease by the project, dataset and table
+id the refusal named (its message spells out the call):
 
 <!-- docs-test: skip -->
 ```python
@@ -88,14 +89,19 @@ import spiral
 from orcapod.databases import spiraldb_lease
 
 spiraldb_lease.clear(
-    spiral.Client(), "<table id from the refusal>", confirm_writer_stopped=True
+    spiral.Client(),
+    "<project>",
+    "<dataset>",
+    "<table id from the refusal>",
+    confirm_writer_stopped=True,
 )
 ```
 
 `spiral.Client()` connects to the default service. When the job's connector was made
 for another service address (`SpiralDBConnector(..., overrides={"server.url": ...})`),
 make the client for that same address, with a sign-in allowed to update the dataset:
-a client of another service does not find the table id.
+a client of another service does not find the table id. Only the dataset's newest lease
+table can be cleared: any other table id is refused and nothing is written.
 
 Clearing the lease of a writer that is still running lets a second writer in while the
 first is still writing. Each lease is a small keyed table of the dataset; keep every

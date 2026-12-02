@@ -574,7 +574,11 @@ def test_the_lease_raises_no_keyed_table_deprecation() -> None:
         with pytest.raises(spiraldb_lease.LeaseBusyError) as refused:
             _ = take_lease(connector, "second")
         spiraldb_lease.clear(
-            fake.FakeClient(), refused.value.table_id, confirm_writer_stopped=True
+            fake.FakeClient(),
+            "p",
+            "d",
+            refused.value.table_id,
+            confirm_writer_stopped=True,
         )
         _, again = take_lease(connector, "third")
         again()
