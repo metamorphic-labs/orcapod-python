@@ -1257,7 +1257,16 @@ the corrections are listed below). Scope, as landed:
   stream's `token_shape_violations` / `token_shape_error`. A held node's rows on async
   stay unchecked (ITL-1534).
 - **Differences.** e7 (documented, no observable difference), e9 and e10 (awaiting
-  approval). Row order: a region node keeps arrival order, which for one snapshot source
+  approval).
+- **Differential (main 2075e85e2 against the branch).** Sync is byte-identical to main
+  in every fixture (tutorial, spikes, wide), mode and thread count. Async matches main's
+  async in tutorial and spikes. Async matches the branch's sync except:
+  - e8 (the side-effect node's `__computed` column);
+  - in the wide fixture, the stored tables of three function nodes over one function.
+    They share one result store, so which node computes an input and which reuses it
+    (`__computed`, `__record_id`) follows the async interleaving. Main's async run
+    differs from main's sync in the same tables. This is main's behaviour of function
+    nodes, which stage 5a does not change; their outputs are equal. Row order: a region node keeps arrival order, which for one snapshot source
   is the sync order.
 
 Corrections to this spec found by the survey, which the stage 5 sections above predate:
