@@ -1190,6 +1190,17 @@ class SpiralDBTableSource(RootSource):
     PROJECTS_COLUMNS: ClassVar[bool] = True
 
     @override
+    def snapshot_batch_streams(self) -> "Iterator[ArrowTableStream]":
+        """The table's rows as ``async_iter_data`` reads them: streams of at most
+        ``batch_rows`` rows, the pinned version scanned once, one SpiralDB batch held
+        at a time, read as they are asked for (ITL-1347, stage 5a).
+
+        Nothing is read until the first stream is asked for; the caller closes the
+        generator (on the thread that reads it) when it stops early.
+        """
+        return self._batch_streams()
+
+    @override
     def pinned_snapshot(self) -> "SpiralDBTableSource":
         """A copy of this source that reads its pinned version (``_copy``).
 

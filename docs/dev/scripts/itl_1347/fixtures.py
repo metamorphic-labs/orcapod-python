@@ -166,7 +166,50 @@ def build_spikes(data_dir: Path, database: Any) -> Any:
     return job
 
 
+def build_wide(data_dir: Path, database: Any) -> Any:
+    """Stage 5a's batch region (ITL-1845): the spike table, above 65,536 rows so an
+    in-memory source sends several record batches, through every kind of unary
+    operator, two chained, then a select and a function node on several branches."""
+    from orcapod import PipelineJob, function_pod
+    from orcapod.sources import ArrowTableSource
+
+    spikes = ArrowTableSource(
+        spikes_table(data_dir),
+        tag_columns=["subject_id", "session", "probe", "unit", "spike"],
+        tag_only_columns=True,
+        source_id="spikes",
+    )
+
+    @function_pod(output_keys="bin")
+    def time_bin(time_s: float) -> int:
+        return int(time_s // 10.0)
+
+    job = PipelineJob(name="itl1347_wide", database=database)
+    with job:
+        timed = spikes.select_data_columns(["time_s"], label="timed")
+        time_bin.pod(timed, label="binned")
+        early = spikes.filter(probe="imec0", label="probe0").select_data_columns(
+            ["time_s"], label="probe0_time"
+        )
+        time_bin.pod(early, label="probe0_binned")
+        fours = spikes.batch(batch_size=4, label="fours")
+        firsts = fours.index("time_s", 0, label="first_of_four")
+        time_bin.pod(
+            firsts.select_data_columns(["time_s"], label="first_time"),
+            label="first_binned",
+        )
+        spikes.batch(label="all_spikes")
+        spikes.group_by(["subject_id", "session", "probe", "unit"], label="per_unit")
+        spikes.map_data({"time_s": "t"}, label="renamed").add_tags(
+            study="itl1347", label="tagged"
+        ).drop_nulls(label="no_nulls")
+        spikes.tag_by("time_s", label="time_tagged")
+        spikes.drop_columns(["spike"], label="no_spike_index")
+    return job
+
+
 FIXTURES: dict[str, Callable[[Path, Any], Any]] = {
     "tutorial": build_tutorial,
     "spikes": build_spikes,
+    "wide": build_wide,
 }

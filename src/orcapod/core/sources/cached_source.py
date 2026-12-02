@@ -562,6 +562,14 @@ class CachedSource(RootSource):
         }
 
     @override
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """``None``: a ``CachedSource`` has no per-batch snapshot read of its own, so a job's
+        async route reads it whole (ITL-1347, stage 5a). It answers for itself, never
+        by asking what it wraps.
+        """
+        return None
+
+    @override
     def check_for_new_data(self) -> bool:
         """Check the wrapped source; move only if the next read shows new rows (ITL-1102).
 

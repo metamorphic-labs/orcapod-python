@@ -446,6 +446,19 @@ class RootSource(StreamBase):
         """
         return None
 
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """This source's whole rows as streams of record batches, or ``None``.
+
+        See ``SourceProtocol.snapshot_batch_streams`` (ITL-1347, stage 5a). Every
+        source kind answers for itself, a wrapper too.
+
+        Returns:
+            ``None``: this kind has no per-batch snapshot read; a job's async route
+            reads it whole (``open_channel``). ``SpiralDBTableSource`` returns its
+            batches.
+        """
+        return None
+
     def pinned_snapshot(self) -> "SourceProtocol | None":
         """A source that reads this source's current version, or ``None``.
 

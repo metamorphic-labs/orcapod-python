@@ -74,6 +74,19 @@ class SourceProtocol(StreamProtocol, Protocol):
         """
         ...
 
+    def snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
+        """This source's whole rows as streams of record batches, read as they are asked
+        for, or ``None`` when this kind has no per-batch snapshot read.
+
+        A kind that reads a fixed snapshot in batches (``SpiralDBTableSource``: one
+        pinned version, scanned once) hands on the streams its ``async_iter_data``
+        reads its rows from, in order. A job's async route sends a source node's rows
+        from them, a record batch per stream, as they are read (ITL-1347, stage 5a).
+        Every source kind answers for itself, a wrapper too: a wrapper answers
+        ``None`` unless it reads in batches itself, never by asking what it wraps.
+        """
+        ...
+
     def pinned_snapshot(self) -> SourceProtocol | None:
         """A source that reads this source's current version, whatever a later check
         pins, or ``None`` when this kind cannot keep a version.

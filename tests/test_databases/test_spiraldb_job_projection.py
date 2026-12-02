@@ -14,6 +14,7 @@ import asyncio
 import copy
 import dataclasses
 import datetime
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -23,7 +24,6 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.core.operators.static_output_pod import (
-    RowsOnRead,
     _RowsOfStream,  # pyright: ignore[reportPrivateUsage]  # main's sync output class
 )
 from orcapod.core.streams.arrow_table_stream import pending_whole_read
@@ -936,8 +936,10 @@ def _collected_output(route: str, *, whole: bool, monkeypatch: Any) -> Any:
             else AsyncPipelineOrchestrator()
         )
         output = orchestrator.run(dag).node_outputs[node]
-    # Main's own class on each route: the table-built stream, or the rows.
-    assert type(output) is (_RowsOfStream if route == "sync" else RowsOnRead)
+    # Main's sync class on both routes: the table-built stream. On the async route a
+    # source node's output is its record batches' stream (ITL-1347, stage 5a), which
+    # is the sync route's own form, no longer main's async ``RowsOnRead``.
+    assert type(output) is _RowsOfStream
     return output
 
 
@@ -982,9 +984,6 @@ def test_each_member_answers_as_main_and_reads_only_for_rows(
     _same_value(got[1], expected[1])
     if kind == "describe":
         assert scans == []
-    elif kind == "rows" and name == "__eq__" and route == "async":
-        # Main's output on this route (``RowsOnRead``) compares by object.
-        assert scans == []
     elif kind == "rows":
         assert scans == [_ALL]
     else:
@@ -997,8 +996,8 @@ def test_each_member_answers_as_main_and_reads_only_for_rows(
 def test_outputs_of_two_routes_compare_and_hash_as_main(
     project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Sync and async outputs, and two outputs of one route, compare and hash as
-    main's do (the mirror compared a sync and an async output equal with unequal
+    """Sync and async outputs, and two outputs of one route, compare and hash
+    consistently (the mirror compared a sync and an async output equal with unequal
     hashes)."""
 
     def answers(*, whole: bool) -> tuple[Any, ...]:
@@ -1027,9 +1026,14 @@ def test_outputs_of_two_routes_compare_and_hash_as_main(
     got = answers(whole=False)
     expected = answers(whole=True)
     assert got[0] == expected[0]
-    assert got[0][:3] == (False, False, True)
-    # Comparing two routes' outputs reads nothing, as on main.
-    assert got[1] == expected[1] == []
+    # Both routes now collect one stream form (ITL-1347, stage 5a): a sync and an
+    # async output compare equal (main: unequal, ``RowsOnRead`` against a stream).
+    assert got[0][:3] == (True, True, False)
+    # Comparing them compares their identities, which read their rows, as comparing
+    # two sync outputs does on main: each projected output takes its one whole read
+    # then (a whole output holds its rows already).
+    assert got[1] == [_ALL, _ALL]
+    assert expected[1] == []
     assert got[2] == expected[2]
 
 
@@ -1049,7 +1053,7 @@ def test_a_shallow_copy_shares_the_one_whole_read(
     _same(copied.as_table(all_info=True), expected.as_table(all_info=True))
     _same(output.as_table(all_info=True), expected.as_table(all_info=True))
     assert _row_scans() == [_ALL]
-    # A copy of the async output fails as main's does (``RowsOnRead.__getattr__``).
+    # A copy of the async output behaves as a copy of the whole read's output.
     async_expected = _collected_output("async", whole=True, monkeypatch=monkeypatch)
     async_output = _collected_output("async", whole=False, monkeypatch=monkeypatch)
     got = _outcome(lambda: copy.copy(async_output))
@@ -1059,26 +1063,20 @@ def test_a_shallow_copy_shares_the_one_whole_read(
         assert got[1][0] == want[1][0]
 
 
-@pytest.mark.parametrize("read_first", [True, False])
-def test_the_async_output_keeps_release_built(
-    project: Any, monkeypatch: pytest.MonkeyPatch, read_first: bool
+def test_the_async_output_reads_its_whole_rows_once(
+    project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The async collected output is main's ``RowsOnRead``, with ``release_built``: a
-    read after it builds the same table again, from the one whole read of the
-    pinned snapshot (the mirror had no ``release_built``)."""
+    """The async collected output of a projected source node is the sync route's
+    form (ITL-1347, stage 5a; main's async output was ``RowsOnRead``): its rows are
+    the whole read's, read from the pinned snapshot once, when first read, and every
+    later read takes that read."""
     expected = _collected_output("async", whole=True, monkeypatch=monkeypatch)
     output = _collected_output("async", whole=False, monkeypatch=monkeypatch)
     fake.scan_log.clear()
     fake.count_log.clear()
-    if read_first:
-        _same(output.as_table(all_info=True), expected.as_table(all_info=True))
-    output.release_built()
-    expected.release_built()
-    assert _row_scans() == ([_ALL] if read_first else [])
     _same(output.as_table(all_info=True), expected.as_table(all_info=True))
-    rows = [_pair(t, d) for t, d in output]
-    assert rows == [_pair(t, d) for t, d in expected]
-    output.release_built()
+    rows = [_pair(t, d) for t, d in output.iter_data()]
+    assert rows == [_pair(t, d) for t, d in expected.iter_data()]
     _same(output.as_table(all_info=True), expected.as_table(all_info=True))
     assert _row_scans() == [_ALL]
 
@@ -1423,3 +1421,226 @@ def test_two_threads_head_0_and_a_full_read_both_answer_as_main(
     assert shown[0] == "value", shown
     assert shown[1].table.equals(expected.table, check_metadata=True)
     assert shown[1].total_rows == expected.total_rows == 6
+
+
+@pytest.mark.parametrize("policy", ["continue", "fail_fast"])
+@pytest.mark.parametrize("projected", [True, False])
+def test_a_logging_operator_stores_nothing_after_its_source_fails_mid_scan(
+    project: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: Literal["continue", "fail_fast"],
+    projected: bool,
+) -> None:
+    """e7, the scan case: the scan fails on its third record batch, after two were
+    sent. The LOG operator node after the source stores nothing, on main and here.
+    Here it holds by construction: the node reads the failure from its input
+    channel (``UpstreamFailedError``), raises, and never reaches its store; on main
+    its input ended normally and the run's cancellation came first."""
+    if not projected:
+        _read_whole(monkeypatch)
+    original = fake.FakeReader.read_next_batch
+
+    def failing(self: Any) -> Any:
+        if self._record.batches_read == 2:
+            raise RuntimeError("the scan failed on its third batch")
+        return original(self)
+
+    monkeypatch.setattr(fake.FakeReader, "read_next_batch", failing)
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        SpiralDBTableSource(
+            "p", "wide", tag_only_columns=True, batch_rows=1
+        ).select_data_columns(["x", "y"], label="sxy")
+    log = InMemoryArrowDatabase()
+    job.nodes["sxy"].attach_databases(pipeline_database=log, cache_mode=CacheMode.LOG)
+    with pytest.raises(Exception, match="third batch"):
+        asyncio.run(
+            job.run_async(orchestrator=AsyncPipelineOrchestrator(error_policy=policy))
+        )
+    assert not any(
+        (log.get_all_records(path) or pa.table({})).num_rows
+        for path in log.list_table_paths()
+    )
+
+
+# Calls of ``x_twice``, and an event set at each call (stage 5a's delivery tests).
+X_CALLS: list[float] = []
+X_CALLED = threading.Event()
+
+
+@function_pod(output_keys="x2")
+def x_twice(x: float) -> float:
+    X_CALLS.append(x)
+    X_CALLED.set()
+    return 2 * x
+
+
+def _reads_rows(record: Any) -> bool:
+    """Whether a scan reads the table's rows: all columns or several (a count reads
+    one, a schema read another table)."""
+    return record not in fake.schema_scan_log and (
+        record.columns is None or len(record.columns) > 1
+    )
+
+
+def _gate_scan(
+    monkeypatch: pytest.MonkeyPatch, before_batch: int, action: Callable[[], None]
+) -> None:
+    """Run ``action`` on the scan's reading thread before it reads ``before_batch``
+    (counted from 1) of a scan of the table's rows."""
+    original = fake.FakeReader.read_next_batch
+
+    def gated(self: Any) -> Any:
+        if _reads_rows(self._record) and (
+            self._record.batches_read == before_batch - 1
+        ):
+            action()
+        return original(self)
+
+    monkeypatch.setattr(fake.FakeReader, "read_next_batch", gated)
+
+
+def _function_job(monkeypatch: pytest.MonkeyPatch) -> PipelineJob:
+    """A source read one row per record batch, a select and ``x_twice``."""
+    monkeypatch.setattr(fake, "scan_batch_rows", 1)
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        selected = SpiralDBTableSource(
+            "p", "wide", tag_only_columns=True, batch_rows=1
+        ).select_data_columns(["x"], label="sx")
+        x_twice.pod(selected, label="fn")
+    return job
+
+
+@pytest.mark.parametrize("policy", ["continue", "fail_fast"])
+def test_a_function_node_computes_the_first_batch_while_the_scan_reads(
+    project: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: Literal["continue", "fail_fast"],
+) -> None:
+    """D1, early delivery: the scan does not read its second record batch until the
+    function node after the select has computed a row of the first."""
+    X_CALLS.clear()
+    X_CALLED.clear()
+    waited: list[bool] = []
+    _gate_scan(monkeypatch, 2, lambda: waited.append(X_CALLED.wait(timeout=60)))
+    job = _function_job(monkeypatch)
+    asyncio.run(
+        job.run_async(orchestrator=AsyncPipelineOrchestrator(error_policy=policy))
+    )
+    assert waited == [True]
+    assert len(list(job.nodes["fn"].iter_data())) == 6
+
+
+@pytest.mark.parametrize("policy", ["continue", "fail_fast"])
+def test_a_failing_scan_leaves_the_rows_before_it_computed(
+    project: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: Literal["continue", "fail_fast"],
+) -> None:
+    """D2, partial results: the scan fails on its third record batch once the function
+    node has computed both rows before it; those two rows were computed, and the run
+    raises the scan's own error."""
+    X_CALLS.clear()
+    X_CALLED.clear()
+    expected = sorted(
+        row["x"]
+        for row in sorted(_rows().to_pylist(), key=lambda r: (r["unit"], r["t"]))[:2]
+    )
+
+    def fail_after_two() -> None:
+        while len(X_CALLS) < 2:
+            assert X_CALLED.wait(timeout=60)
+            X_CALLED.clear()
+        raise RuntimeError("the scan failed on its third batch")
+
+    _gate_scan(monkeypatch, 3, fail_after_two)
+    job = _function_job(monkeypatch)
+    with pytest.raises(Exception, match="third batch"):
+        asyncio.run(
+            job.run_async(orchestrator=AsyncPipelineOrchestrator(error_policy=policy))
+        )
+    assert sorted(X_CALLS) == expected
+
+
+def test_cancelling_a_run_mid_scan_closes_the_scan_on_its_thread(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run cancelled while the scan reads: the scan's reader is closed on the thread
+    that read it, and no task of the run is left."""
+    reading = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    threads: dict[str, int] = {}
+
+    def wait_for_release() -> None:
+        threads["read"] = threading.get_ident()
+        reading.set()
+        assert release.wait(timeout=60)
+
+    _gate_scan(monkeypatch, 2, wait_for_release)
+    original_close = fake.FakeReader.close
+
+    def recorded_close(self: Any) -> None:
+        if _reads_rows(self._record):
+            threads["close"] = threading.get_ident()
+            closed.set()
+        original_close(self)
+
+    monkeypatch.setattr(fake.FakeReader, "close", recorded_close)
+    job = _function_job(monkeypatch)
+
+    async def main() -> set[asyncio.Task[Any]]:
+        run = asyncio.ensure_future(job.run_async())
+        while not reading.is_set():
+            await asyncio.sleep(0.01)
+        run.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        return asyncio.all_tasks() - {asyncio.current_task()}
+
+    left = asyncio.run(main())
+    assert left == set()
+    assert closed.wait(timeout=60)
+    assert threads["close"] == threads["read"]
+
+
+@pytest.mark.parametrize("batch_rows", [1, 2, None])
+def test_every_scan_layout_shows_the_sync_runs_rows(
+    project: Any, monkeypatch: pytest.MonkeyPatch, batch_rows: int | None
+) -> None:
+    """A keyed scan in record batches of one row, two rows or the whole table,
+    through a chain of region operators to a function node: the async run shows what
+    the sync run shows, row order included."""
+    monkeypatch.setattr(fake, "scan_batch_rows", batch_rows or 1000)
+
+    def build() -> PipelineJob:
+        job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+        with job:
+            source = SpiralDBTableSource(
+                "p", "wide", tag_only_columns=True, batch_rows=batch_rows or 1000
+            )
+            kept = source.drop_nulls(["y"], label="kept").map_data(
+                {"y": "why"}, label="renamed"
+            )
+            pairs = kept.batch(batch_size=2, label="pairs")
+            kept.group_by(["unit"], label="grouped")
+            x_twice.pod(kept.select_data_columns(["x"], label="sx"), label="fn")
+            pairs.select_data_columns(["x", "why"], label="pairs_x")
+        return job
+
+    sync = build()
+    sync.run(orchestrator=SyncPipelineOrchestrator())
+    got = build()
+    got.run(orchestrator=AsyncPipelineOrchestrator())
+    for label in ("kept", "renamed", "pairs", "grouped", "sx", "pairs_x"):
+        assert (
+            got.nodes[label]
+            .as_table(all_info=True)
+            .equals(sync.nodes[label].as_table(all_info=True))
+        ), label
+    # The function node keeps main's async form: rows in completion order.
+    assert sorted(
+        repr(_pair(t, d)[0]) for t, d in got.nodes["fn"].iter_data()
+    ) == sorted(repr(_pair(t, d)[0]) for t, d in sync.nodes["fn"].iter_data())

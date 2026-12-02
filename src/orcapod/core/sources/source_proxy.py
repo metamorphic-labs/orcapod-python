@@ -218,6 +218,14 @@ class SourceProxy(RootSource):
         return max(own, bound)
 
     @override
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """``None``: a ``SourceProxy`` has no per-batch snapshot read of its own, so a job's
+        async route reads it whole (ITL-1347, stage 5a). It answers for itself, never
+        by asking what it wraps.
+        """
+        return None
+
+    @override
     def check_for_new_data(self) -> bool:
         """Check the bound source for new data; an unbound proxy has none (ITL-1102).
 

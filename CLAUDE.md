@@ -1635,7 +1635,7 @@ data. The rules:
   datagrams' Arrow tables (`as_table()`), never from `as_dict()` values, and take the data
   context from those datagrams (`data_context_key`). Add new async operators to
   `tests/test_core/operators/test_async_sync_equivalence.py`.
-- Record-batch channels (ITL-1347, ITL-1362; not wired into nodes or orchestrators yet):
+- Record-batch channels (ITL-1347, ITL-1362; wired into the async batch region, ITL-1845):
   `InputChannel` (`core/streams/record_batch_input.py`) and `OutputChannel`
   (`core/record_batch_channels.py`) carry a stream's rows as Arrow record batches; operators
   see them only through the protocols `RecordBatchInput` / `RecordBatchOutput` of
@@ -1661,6 +1661,20 @@ data. The rules:
   input (`to_stream()`); `Batch` with a size has its own form, grouping rows by arrival. A new
   operator whose output rows each come from one input row declares `ROW_BY_ROW`; write no
   other per-operator batch code.
+  The async orchestrator's batch region (stage 5a, ITL-1845; `_batch_region`): bound
+  snapshot source job nodes (the `StreamBase` default `async_iter_data`, or a source that
+  answers `snapshot_batch_streams()`, a required `SourceProtocol` member every source kind
+  and wrapper answers for itself: never probe it) and library unary operator job nodes whose
+  one input is a region node with declared Arrow types send record batches
+  (`async_execute_batches` of `SourceNodeBase` and `OperatorJobNode`, with `main`'s hook
+  placement, `LOG`, `REPLAY`, zero-row keep and failure handling). Every other node (joins,
+  function, side-effect, held, polling) keeps the row form and gets rows from the boundary
+  adapter `_rows_from_batches`, batch by batch, which turns an `UpstreamFailedError` into a
+  normal row-channel close. A region producer that fails calls `output.fail(error)`, so its
+  readers raise at the failure point and a region `LOG` node never stores a partial
+  result; failure selection skips `UpstreamFailedError`. An output channel and its readers
+  share one `BatchStreams` (`static_output_pod.py`): the description is derived once per
+  channel, never per batch; read it when wiring, inside `shared_zero_row_memo()`.
 - A Python declaration with a `float32` or `float16` dict key or set element raises
   `NarrowFloatKeyError` (ITL-1591, D16, D25 and D41). Narrowing can turn two distinct
   keys or elements into one stored value and lose an entry. The check in

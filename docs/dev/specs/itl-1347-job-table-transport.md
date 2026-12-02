@@ -549,8 +549,10 @@ is unsupported; what the run then does is undefined and is not part of the equal
 | e2 | An async input row of another data context | The async function node answers it from the cache (the ITL-858 inventory) | A whole-input error before the first batch, as on sync | **ITL-951** (its comment; ITL-858 decision 9). Reproducer: an async function node fed a stream of another data context, with its result stored | approved (developer, 2026-11-22) |
 | e3 | Function calls and stored rows for duplicate inputs, async; `RunSummary` computed counts | About 3× more calls than sync, and more stored rows (4,188 against 4,060 in ITL-1062's measurement) | Misses are deduplicated by base entry id, so calls, stored rows and counts equal sync | **ITL-1062.** Reproducer: ITL-1062's workshop-shaped pipeline with repeated input data, async | approved (developer, 2026-11-22) |
 | e6 | Async values that depend on an earlier validation of the same operator object | `SemiJoin._validated_common_keys` and `Index._element_arrow_type_fallback` hold the last validation's values (ITL-858, section 1.2). One operator object applied to two streams can use the other stream's keys or fallback type | Read from each input's description, with no state | The ITL-858 finding; filed as ITL-1358. Reproducer: one `SemiJoin` instance validated on stream B, then run async over stream A with other keys. To be confirmed in stage 5 | ITL-1358 (filed); fixed with stage 5 once a reproducer confirms it |
-| e7 | What a consumer does after its producer failed (async, failure path) | The producer closes its output in `finally`, so a consumer sees a normal end and may finish, and a `LOG` operator node may store, a partial result before the task group cancels it | Readers raise `UpstreamFailedError` at the failure point instead of seeing a normal end, so no consumer finishes, or stores its result, as if its input were complete. Batches a consumer processed before the failure are still processed, and a streaming node may already have passed them on or a function node stored results for them, as on `main`; there is no rollback. A barrier operator never computes over a partial input. The run raises the producer's own error, as today | A candidate race, to be confirmed with a reproducer in stage 5: a `fail_fast` function node raising on row 3 of 6, feeding a `Select` node in `LOG` mode; check the operator cache after the failed run. If `main` never stores in practice, this row is no difference | filed by the developer only once a test reproduces it |
+| e7 | What a consumer does after its producer failed (async, failure path) | The producer closes its output in `finally`, so a consumer's input ends normally; whether a `LOG` operator node after it stores a partial result depends on whether the task group's cancellation reaches it first | Stage 5a (ITL-1845), inside the batch region only: a region node's readers raise `UpstreamFailedError` at the failure point instead of seeing a normal end, so a region operator never finishes, keeps or stores its output as if its input were complete. **A region `LOG` node stores nothing after an upstream failure, by construction**: it reads the failure from its input channel, raises, and never reaches its store; it no longer depends on cancellation timing. Batches a consumer processed before the failure stay processed, and a function node after the region keeps the results it stored for them, as on `main` (no rollback). At a row boundary the adapter turns the failure into `main`'s normal row-channel close, so nodes outside the region see what they see on `main`. The run raises the producer's own error, as today | **No observable difference found on `main` 2075e85e2**: the stored outcome is unchanged (nothing stored). Reproducers, run on `main` and on the branch: a keyed scan that fails on its third record batch, feeding a `Select` in `LOG` mode (5 runs under each error policy, 10 in all: 0 rows stored every time), and a `fail_fast` function node raising on row 3 of 6 feeding a `Select` in `LOG` mode (5 runs: 0 rows stored). The row documents the internal signal change; both cases are tests that pass on `main` and the branch, with no timing assumption (`test_a_logging_operator_stores_nothing_after_its_source_fails_mid_scan`, `test_a_logging_operator_after_a_failing_function_stores_nothing`) | documented; no approval needed unless the developer asks |
 | e8 | Meta columns of an async side-effect node's rows | An async side-effect node passes on and holds the rows it receives as they are, so a computed row keeps its `__computed` meta column (from the cached function pod), and the node's `as_table(all_info=True)` shows it. On sync, its input is rebuilt from rows (`_rows_to_table` drops meta), so the column is absent | Async drops input meta columns as sync does. With table transport this follows from the transport columns, which hold no meta column | A `main` bug: the async and sync paths give the node different columns. Found by the stage 0 harness on `job-speed` 0e15d0db, which does not change side-effect nodes; the stage 0 differential checks it on pinned `main`. Reproducer: a function node (with a result store) feeding a `tap_pod`, async against sync, comparing the side-effect node's `as_table(all_info=True)` columns | approved (developer, 2026-11-22) |
+| e9 | Observer events across nodes, async (batch region) | Upstream end events (`on_node_end` of a source or operator) fall among a downstream node's data events at the granularity of one row: a source ends after about 16 rows have reached the function node, a `Select` after about 135 (in-memory, 200 rows); an off-loop keyed scan interleaves the same way | Each node's own event sequence is `main`'s, and hooks keep `main`'s placement (start at task start, end after the last send and before the output closes), so `main`'s invariants hold: (i) node starts in topological order; (ii) a node's data events lie between its start and end; (iii) an upstream node ends before its downstream node; (iv) a function node's row events in arrival order, in concurrency groups of 16; (v) downstream data events interleave with upstream end events. Only where an upstream end falls among downstream data events moves, in steps of one record batch (an in-memory source sends its table in 65,536-row batches, a keyed scan `batch_rows` rows) | Not a `main` bug: `main`'s interleaving itself depends on buffer sizes and timing, and no rule fixes it. The pinned-`main` observer test (`test_observer_main_compatibility.py`) exempts the end events of region nodes, as it already exempted `SelectDataColumns`' end; the invariants are tested on the branch | awaiting approval |
+| e10 | The class of a region node's collected async output (`OrchestratorResult.node_outputs`) | An async node's output is `RowsOnRead` over its collected rows, which compares unequal to the sync route's output stream of the same rows | A region node's output is its output channel's `result()` (for a source with column demand, the whole read, as on sync), the sync route's stream form: the same rows, table, types and hashes, and it now compares equal to the sync output. A projected source's whole read still happens once, when the output is first read | Not a bug on `main`, a form change: the equality between the two routes' outputs followed from their classes, not their rows (`test_outputs_of_two_routes_compare_and_hash_as_main`) | awaiting approval |
 
 **Resolved: refusals after rows have flowed (was c, question 9).** The developer's `Rejoin`
 rule (ITL-1355) removes every data-dependent refusal from `Rejoin`: it checks only what its
@@ -595,8 +597,9 @@ branch introduces: the branch keeps `main`'s behaviour, and they are documented 
 - **The sync path**, at every stage, by construction and L0–L5.
 - **Error types and messages**: `Join`'s schema-level checks keep their messages, asserted
   in L6.
-- **Observer events**: the same events in the same order and count. Function and side-effect
-  nodes are per row as today; operators and sources call node hooks only.
+- **Observer events**: the same events, and each node's own events in the same order and
+  count. Function and side-effect nodes are per row as today; operators and sources call
+  node hooks only. Where an upstream node's end falls among downstream events moves (e9).
 - **`RunSummary`**: identical on sync; on async it differs only under e3.
 - **`head()` and the preview**: identical on sync. On async they show arrival order, as on
   `main`.
@@ -1209,6 +1212,59 @@ in "Every difference from `main`" does not merge. The difference is either remov
 as a row with its bug and reproducer, for the developer's approval.
 
 Benchmarks follow the round's rules.
+
+### Stage 5a (ITL-1845): the batch region
+
+Built on `main` 2075e85e2 from the stage 5 survey (`main` had moved since this spec;
+the corrections are listed below). Scope, as landed:
+
+- **The batch region.** The async orchestrator chooses, once per run, the nodes whose
+  outputs travel as record batches (`_batch_region`):
+  - a bound source job node whose source is a snapshot (its class keeps the
+    `StreamBase` default `async_iter_data`, or answers `snapshot_batch_streams()`, the
+    required `SourceProtocol` member: `RootSource` answers `None`, `SpiralDBTableSource`
+    its per-batch streams, and each wrapper answers for itself) and whose Arrow types are
+    declared;
+  - a library unary operator job node whose one input is a region node with declared
+    Arrow types (`ROW_BY_ROW` operators per record batch; barriers, `GroupBy`,
+    `PolarsFilter`, `Filter` and `Batch` without a size, by `to_stream()`; `Batch` with a
+    size by arrival).
+
+  Joins, function, side-effect, held and polling nodes stay outside it and run `main`'s
+  row code (joins move in stage 5b).
+- **Channels.** Each region node writes one `OutputChannel` (`retain` is
+  `materialize_results` for a source node and always true for an operator node, whose
+  kept output is the result). Every out-edge opens a reader before any task starts. A
+  region successor reads the `InputChannel`; any other successor gets rows from a
+  boundary adapter (`_rows_from_batches`), which builds each batch's rows as it arrives
+  (D1, early delivery) and turns an `UpstreamFailedError` into `main`'s normal close.
+- **One description per channel.** An output channel's readers and its `result()` share
+  one `BatchStreams` (the per-batch stream maker over the channel's description), so the
+  description's zero-row table, tokens, keys and bindings are derived once per channel,
+  not once per batch. Descriptions are read when the channels are wired, inside
+  `shared_zero_row_memo()`.
+- **Source nodes** (`SourceNodeBase.async_execute_batches`): with column demand, the
+  narrowed per-batch read, and the whole read collected lazily (`whole_on_read`) as on
+  sync; otherwise the snapshot's batch streams or `open_channel()` batches. Every batch
+  is converted to the transport form (F) on the scan's owner thread. Hooks keep `main`'s
+  placement. A failure calls `output.fail(error)`.
+- **Operator nodes** (`OperatorJobNode.async_execute_batches`): `main`'s hook placement,
+  `LOG`, `REPLAY` (the stored table's batches, inputs drained), the zero-row keep,
+  `clear_cache` on failure and `_update_modified_time`; the kept output is
+  `output.result()`.
+- **Differences.** e7 (documented, no observable difference), e9 and e10 (awaiting
+  approval). Row order: a region node keeps arrival order, which for one snapshot source
+  is the sync order.
+
+Corrections to this spec found by the survey, which the stage 5 sections above predate:
+the channel modules are `core/streams/record_batch_input.py`,
+`core/record_batch_channels.py` and `static_output_pod.py`, and `open_channel()` takes no
+argument; source-info nullability and token types follow ITL-1557 and ITL-1491 (every
+`_source_*` field nullable, token types from the pipeline, the first-batch rule), not the
+value-derived rules described in F; system-tag suffixes come from the structural
+argument-symmetry digest (ITL-1590); held rows stay unchecked on async (ITL-1534); e6 is
+resolved on `main` (ITL-1358); the observer claim "same order" does not hold for any batch
+hand-off (e9).
 
 ### Release note (for the merge into `main`)
 
