@@ -314,9 +314,10 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
         # row can be written even if reading the current lease state failed.
         try:
             _write_release(client, claimed, key)
-        except Exception as cleanup_error:
+        except BaseException as cleanup_error:
             exc.add_note(
-                f"Releasing the failed acquisition also failed: {cleanup_error}"
+                f"Releasing the failed acquisition also failed (writer lease table ID "
+                f"{lease.table_id!r}): {cleanup_error!r}"
             )
         raise
     return lease
@@ -325,7 +326,12 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
 def _held_table(client: _Client, lease: Lease) -> _KeyedTable:
     """Reopen the lease by ID and verify that it belongs to this process and token."""
     sdk.require_same_process(lease.pid)
-    table = cast("_KeyedTable", sdk._open_keyed_table_by_id(client, lease.table_id))
+    try:
+        table = cast("_KeyedTable", sdk._open_keyed_table_by_id(client, lease.table_id))
+    except Exception as exc:
+        raise LeaseError(
+            f"Could not reopen SpiralDB lease table ID {lease.table_id!r}"
+        ) from exc
     if table.resource_id != lease.table_id or _key(table) != lease.key:
         raise LeaseError(f"SpiralDB lease table ID {lease.table_id!r} changed identity")
     return table
