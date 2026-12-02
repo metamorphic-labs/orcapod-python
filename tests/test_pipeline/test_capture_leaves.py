@@ -46,22 +46,27 @@ def _graph(receiver: str) -> Pipeline | PipelineJob:
 
 @pytest.mark.parametrize("receiver", ["pipeline", "job"])
 def test_dead_declared_origins_are_dropped(receiver: str) -> None:
-    """Delta review 4 on PR 695: 128 temporary declarations left 128 dead records."""
+    """Delta review 4 on PR 695: 128 temporary declarations left 128 dead records.
+
+    The origins stay alive through recording, so every one is recorded; they die
+    afterwards, with no further capture, so the weak-reference callback alone drops
+    their records (CodeRabbit on PR 695).
+    """
     graph = _graph(receiver)
     key = graph_hash(SourceNode.from_stream(_source("probe", 0), name="alias"))
-
-    def capture(number: int) -> None:
-        slot = SourceNode.from_stream(_source(f"origin_{number}", number), name="alias")
-        assert graph_hash(slot) == key
-        double.pod(slot, label="same")
-
+    origins = [_source(f"origin_{number}", number) for number in range(128)]
     with graph:
-        for number in range(128):
-            capture(number)
+        for origin in origins:
+            slot = SourceNode.from_stream(origin, name="alias")
+            assert graph_hash(slot) == key
+            double.pod(slot, label="same")
+    records = graph._capture_leaves  # pyright: ignore[reportPrivateUsage]  # the records under test
+    # Every live origin is recorded under the one capture key.
+    assert len(records[key.to_string()]) == len(origins)
+    origins.clear()
     gc.collect()
-    leaves = graph._capture_leaves[key.to_string()]  # pyright: ignore[reportPrivateUsage]  # the records under test
     # No origin is alive: one record of the slot is kept, for the structural checks.
-    assert len(leaves) == 1
+    assert len(records[key.to_string()]) == 1
 
 
 @pytest.mark.parametrize("receiver", ["pipeline", "job"])
