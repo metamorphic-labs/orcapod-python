@@ -868,3 +868,51 @@ def test_interrupt_during_token_verification_releases_the_claim(
             _ = acquire(client, _PROJECT, _DATASET, owner="first")
     assert caught.value is interrupted
     check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+
+
+def test_interrupted_lost_reply_lookup_releases_the_claim(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A create that commits but loses its reply, followed by an interruption during
+    the lost-reply lookup, releases the claim after a fresh lookup confirms the
+    caller's token; the interruption propagates. ``lose_reply`` commits the create
+    before it raises."""
+    create = fake.FakeProject.create_keyed_table
+    open_by_name = fake.FakeClient.keyed_table
+    interrupted = KeyboardInterrupt("lost-reply lookup interrupted")
+    created: list[str] = []
+    lookups: list[str] = []
+
+    def lose_reply(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        _ = create(project, dataset, name, key_schema, exist_ok=exist_ok)
+        created.append(name)
+        raise TimeoutError("lost reply")
+
+    def interrupt_first_lookup(
+        instance: fake.FakeClient,
+        project: str,
+        dataset: str,
+        name: str,
+        *,
+        asof: int | None = None,
+    ) -> fake.FakeKeyedTable:
+        if created and not lookups:
+            lookups.append(name)
+            raise interrupted
+        return open_by_name(instance, project, dataset, name, asof=asof)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeProject, "create_keyed_table", lose_reply)
+        patch.setattr(fake.FakeClient, "keyed_table", interrupt_first_lookup)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+    assert caught.value is interrupted
+    assert lookups == [spiral_lease_table_name(1)]
+    check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
