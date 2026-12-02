@@ -1160,7 +1160,9 @@ entries.
 
 Entries are kept per sign-in as Orcapod sees it when a read starts and ends: the
 environment and the saved login. What a batch read serves only that sign-in: after a
-change, an entry is read again under the new one. Changing the sign-in while reads run in other threads of
+change, an entry is read again under the new one. A kept entry is served without asking
+the service again (a table version never changes), so a change of permissions under the
+same sign-in is not seen while the process keeps it. Changing the sign-in while reads run in other threads of
 the same process is not supported: spiral-sdk does not say which sign-in a client used, so
 a read that saw the sign-in change and change back could keep what it read under the
 earlier one.

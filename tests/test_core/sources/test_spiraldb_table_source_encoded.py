@@ -2224,3 +2224,47 @@ def test_a_reference_column_declared_stored_is_not_prefetched():
     schema = pa.schema([("by_value", live), ("stored", as_stored), ("b", live)])
     found = prefetched_columns(schema, context.type_converter, context.semantic_hasher)
     assert sorted(found) == ["b", "by_value"]
+
+
+def test_a_forked_child_keeps_trust_but_no_client_cache_or_held_lock(
+    stored: dict[str, Any],
+):
+    """CodeRabbit on 4ce0a09 (review body, fork hook): the hooks a forked child runs
+    give it new locks for the trusted addresses, the clients held for references and
+    the entry cache (a parent thread may have held any of them), keep the trusted
+    addresses, and hold no client and no entry of the parent."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+    from orcapod.databases import spiraldb_connector as connector
+
+    entries = _entries(_table(_source()), "vector")[:2]
+    _ = [e.content_hash() for e in entries]
+    _ = [e.read() for e in entries]
+    assert connector._SERVICE_CLIENTS  # pyright: ignore[reportPrivateUsage]
+    trusted = set(connector._TRUSTED_SERVICES)  # pyright: ignore[reportPrivateUsage]
+    held = [
+        connector._trusted_services_lock,  # pyright: ignore[reportPrivateUsage]
+        connector._service_clients_lock,  # pyright: ignore[reportPrivateUsage]
+        spiraldb_entries._CACHE.lock,  # pyright: ignore[reportPrivateUsage]
+    ]
+    for lock in held:
+        assert lock.acquire(blocking=False)
+    try:
+        connector._forget_in_child()  # pyright: ignore[reportPrivateUsage]
+        spiraldb_entries._forget_in_child()  # pyright: ignore[reportPrivateUsage]
+        fresh = [
+            connector._trusted_services_lock,  # pyright: ignore[reportPrivateUsage]
+            connector._service_clients_lock,  # pyright: ignore[reportPrivateUsage]
+            spiraldb_entries._CACHE.lock,  # pyright: ignore[reportPrivateUsage]
+        ]
+        assert all(new is not old and not new.locked() for new, old in zip(fresh, held))
+        assert spiraldb_entries._CACHE.lock is fresh[2]  # pyright: ignore[reportPrivateUsage]
+        assert connector._TRUSTED_SERVICES == trusted  # pyright: ignore[reportPrivateUsage]
+        assert connector._SERVICE_CLIENTS == {}  # pyright: ignore[reportPrivateUsage]
+        cache = spiraldb_entries._CACHE  # pyright: ignore[reportPrivateUsage]
+        assert not cache.hashes and not cache.values
+        fake_spiral_sdk.scan_log.clear()
+        assert entries[0].read().num_rows == 1
+        assert [s.key_ranges for s in _entry_scans()] == [1]
+    finally:
+        for lock in held:
+            lock.release()

@@ -341,12 +341,14 @@ def test_a_function_declaring_a_reference_inside_a_user_class_is_refused():
 
         @function_pod(output_keys=("n",))
         def takes(plain: int, held: _HoldsAReference) -> int:
+            """Takes the class as an input: refused at declaration."""
             return held.count + plain
 
     with pytest.raises(ValueError, match=_REFUSED):
 
         @function_pod(output_keys=("n", "held"))
         def returns(n: int) -> tuple[int, _HoldsReferences]:
+            """Returns the class as an output: refused at declaration."""
             return n, _HoldsReferences([])
 
 

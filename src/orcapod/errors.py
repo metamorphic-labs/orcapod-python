@@ -763,6 +763,11 @@ class SpiralDBUntrustedServiceError(PermissionError):
     """
 
     def __init__(self, service: str) -> None:
+        """Create the error.
+
+        Args:
+            service: The service address the reference names.
+        """
         self.service = service
         super().__init__(
             f"SpiralDB service {service!r} was not reached through a SpiralDBConnector "

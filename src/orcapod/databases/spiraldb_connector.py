@@ -414,11 +414,20 @@ _registry_lock = Lock()  # held for the registries' own operations only
 
 
 def _forget_in_child() -> None:
-    """In a forked child: leave the parent's clients, kept rows and lock."""
+    """In a forked child: leave the parent's clients, kept rows and locks.
+
+    The clients held for references' services are left too, with their lock; the
+    trusted service addresses are kept (the child runs what its parent built), under a
+    new lock (ITL-1789).
+    """
     global _clients, _kept_rows, _registry_lock
+    global _trusted_services_lock, _service_clients_lock
     _clients = WeakValueDictionary()
     _kept_rows = {}
     _registry_lock = Lock()
+    _trusted_services_lock = Lock()
+    _service_clients_lock = Lock()
+    _SERVICE_CLIENTS.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -527,7 +536,7 @@ _TRUSTED_SERVICES: set[str] = set()
 SpiralDB source it built: the only addresses a reference's own address may sign in to
 (``client_for_service``)."""
 
-_TRUSTED_SERVICES_LOCK = Lock()
+_trusted_services_lock = Lock()
 
 
 def trust_service(address: str) -> None:
@@ -537,13 +546,13 @@ def trust_service(address: str) -> None:
     Args:
         address: The service's address (its API URL).
     """
-    with _TRUSTED_SERVICES_LOCK:
+    with _trusted_services_lock:
         _TRUSTED_SERVICES.add(normalize_service_address(address))
 
 
 def forget_trusted_services() -> None:
     """Forget every trusted address (``trust_service``) and the clients held for them."""
-    with _TRUSTED_SERVICES_LOCK:
+    with _trusted_services_lock:
         _TRUSTED_SERVICES.clear()
     clear_service_clients()
 
@@ -562,7 +571,7 @@ def require_trusted_service(address: str) -> None:
         SpiralDBUntrustedServiceError: If this process reached no service at
             ``address`` through a connector or source it built.
     """
-    with _TRUSTED_SERVICES_LOCK:
+    with _trusted_services_lock:
         trusted = normalize_service_address(address) in _TRUSTED_SERVICES
     if not trusted:
         raise SpiralDBUntrustedServiceError(address)
@@ -593,7 +602,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     if sign_in is None:
         # Whose sign-in it is cannot be told: nothing is held for a later call.
         return _client_for({"server.url": service}).sdk  # pyright: ignore[reportAny]
-    with _SERVICE_CLIENTS_LOCK:
+    with _service_clients_lock:
         held = _SERVICE_CLIENTS.get(address)
     if (
         held is not None
@@ -606,7 +615,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     if _sign_in_key() != sign_in:
         # The sign-in changed meanwhile: whose client it is is not known.
         return shared.sdk  # pyright: ignore[reportAny]
-    with _SERVICE_CLIENTS_LOCK:
+    with _service_clients_lock:
         _SERVICE_CLIENTS[address] = (sign_in, os.getpid(), shared)
     return shared.sdk  # pyright: ignore[reportAny]
 
@@ -625,12 +634,12 @@ _SERVICE_CLIENTS: dict[str, tuple[Any, int, _SharedClient]] = {}  # pyright: ign
 the sign-in and the process that got it. A changed sign-in never reuses one; it replaces
 it."""
 
-_SERVICE_CLIENTS_LOCK = Lock()
+_service_clients_lock = Lock()
 
 
 def clear_service_clients() -> None:
     """Forget the clients ``client_for_service`` made; the next call makes new ones."""
-    with _SERVICE_CLIENTS_LOCK:
+    with _service_clients_lock:
         _SERVICE_CLIENTS.clear()
 
 

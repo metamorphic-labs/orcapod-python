@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import datetime
 import json
+import os
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -511,6 +512,17 @@ class _EntryCache:
 
 
 _CACHE = _EntryCache()
+
+
+def _forget_in_child() -> None:
+    """In a forked child: start with an empty entry cache, under a new lock (a thread
+    of the parent may have held the old one)."""
+    _CACHE.lock = Lock()
+    _CACHE.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_in_child)
 
 
 def clear_entry_cache() -> None:

@@ -26,16 +26,20 @@ from orcapod.sources import DictSource
 
 @function_pod(output_keys=("x", "y"))
 def first(n: int, s: str) -> tuple[int, str]:
+    """The chain's first function node: always succeeds."""
     return n + 1, s + s
 
 
 @function_pod(output_keys=("a", "b"))
 def second(x: int, y: str) -> tuple[int, str]:
+    """The chain's second function node, in the passing cases."""
     return x + 1, y + y
 
 
 @function_pod(output_keys=("a", "b"))
 def failing(x: int, y: str) -> tuple[int, str]:
+    """The chain's second function node in the failing cases: it raises for the row
+    whose ``x`` is 2 (row id 1), the one deliberate failure."""
     if x == 2:
         raise ValueError("synthetic row failure")
     return x + 1, y + y
@@ -48,12 +52,17 @@ class _Recorder:
         self.events: list[str] = []
 
     def contextualize(self, *args: Any) -> _Recorder:
+        """Return this recorder: every node's events go to one list, so their
+        interleaving across nodes is recorded."""
         return self
 
     def create_data_logger(self, *args: Any) -> None:
+        """No per-row logger: logs are not part of the trace."""
         return None
 
     def __getattr__(self, name: str) -> Any:
+        """Record the node and row events; ignore every other hook (run start and
+        end, which carry no node or row)."""
         if name in {"on_node_start", "on_node_end"}:
             return lambda node, *args, **kwargs: self.events.append(
                 f"{name.removeprefix('on_')} {node}"
