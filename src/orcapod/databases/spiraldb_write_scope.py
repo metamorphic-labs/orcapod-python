@@ -58,9 +58,10 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
     Every lease is acquired before the body runs; a refused one releases those already
     taken and raises. Each lease is released when the body ends, also when it raises
     (or is cancelled or interrupted). Every release is attempted, also after one fails
-    or is interrupted. An interruption of a release (``KeyboardInterrupt``,
-    ``CancelledError``, ``SystemExit``) is never swallowed: it raises once every release
-    was attempted, after a body that raised too (chained from the body's error, which
+    or is interrupted (also while letting go of the lease locally). An interruption of
+    a release (``KeyboardInterrupt``, ``CancelledError``, ``SystemExit``) is never
+    swallowed: it raises once every release was attempted, ahead of any ordinary
+    release failure, after a body that raised too (chained from the body's error, which
     is its ``__cause__``). A release that fails with an error after the body raised is
     added as a note to the body's error; after a body that succeeded the first failure
     raises.
@@ -80,15 +81,19 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
     groups: dict[tuple[str | None, str, str], list[SpiralDBConnector]] = {}
     for connector in store_connectors(databases):
         groups.setdefault(connector._writer_lease_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
-    held: list[
-        tuple[list[SpiralDBConnector], Callable[[], None], Callable[[], None]]
-    ] = []
+    held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]] = []  # pyright: ignore[reportExplicitAny]  # StoreTables
     try:
         for connectors in groups.values():
             check, release = take_lease(connectors[0], owner)
-            held.append((connectors, check, release))
+            # The store tables holding this lease: once each, as two connectors can
+            # share one (``SpiralDBConnector.share_client``).
+            holding: list[Any] = []  # pyright: ignore[reportExplicitAny]  # StoreTables
+            held.append((holding, check, release))
             for connector in connectors:
-                _tables(connector).hold_lease(check)
+                tables = _tables(connector)
+                if not any(tables is t for t in holding):
+                    tables.hold_lease(check)
+                    holding.append(tables)
     except BaseException as error:
         _release_all(held, error)
         raise
@@ -136,42 +141,53 @@ def _tables(connector: SpiralDBConnector) -> Any:  # pyright: ignore[reportExpli
 
 
 def _release_all(
-    held: list[tuple[list[SpiralDBConnector], Callable[[], None], Callable[[], None]]],
+    held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]],  # pyright: ignore[reportExplicitAny]  # StoreTables
     error: BaseException | None,
 ) -> None:
-    """Let go of and release every lease in ``held``.
+    """Let go of and release every lease in ``held``, each attempted whatever failed.
 
     Args:
-        held: The leases taken, with their connectors.
-        error: The body's error, which a release failing with an error is noted on;
-            ``None`` when the body succeeded, and the first failed release then raises.
+        held: The leases taken, with the store tables that hold each.
+        error: The body's error, ``None`` when the body succeeded.
 
     Raises:
-        BaseException: The first interruption of a release (chained from the body's
-            error, if any), or after a successful body the first failed release.
+        BaseException: The first interruption (``KeyboardInterrupt``,
+            ``CancelledError``, ``SystemExit``) of a let-go or release, chained from
+            the body's error when the body failed with an error; otherwise, after a
+            successful body, the first failed release. Any other failure is a note on
+            the error raised (on the body's error when the body failed and nothing
+            was interrupted, or when the body was itself interrupted).
     """
-    failure: BaseException | None = None
-    for connectors, check, release in reversed(held):
-        for connector in connectors:
-            with contextlib.suppress(RuntimeError):  # closed: holds nothing any more
-                _tables(connector).let_go_of_lease(check)
+    failures: list[BaseException] = []
+    for holding, check, release in reversed(held):
+        for tables in holding:
+            try:
+                tables.let_go_of_lease(check)
+            except BaseException as exc:  # noqa: BLE001  # an interruption too: the remote release is still attempted
+                failures.append(exc)
         try:
             release()
         except BaseException as exc:  # noqa: BLE001  # an interrupted release too: every lease is released; failures are reported below
-            interrupted = not isinstance(exc, Exception)
-            if error is not None and not (interrupted and isinstance(error, Exception)):
-                error.add_note(
-                    f"Releasing the SpiralDB writer lease also failed: {exc}"
-                )
-            elif failure is None:
-                failure = exc
-            else:
-                failure.add_note(
-                    f"Releasing another SpiralDB writer lease failed: {exc}"
-                )
-    if failure is not None:
-        if error is not None:
-            # An interruption of a release after a body that failed with an error:
-            # the interruption stops the program, with the body's error as its cause.
-            raise failure from error
-        raise failure
+            failures.append(exc)
+    if not failures:
+        return
+    interruptions = [f for f in failures if not isinstance(f, Exception)]
+    if error is not None and (not interruptions or not isinstance(error, Exception)):
+        # The body's error is raised by the caller; every failure is a note on it.
+        for failure in failures:
+            error.add_note(
+                f"Releasing the SpiralDB writer lease also failed: {failure}"
+            )
+        return
+    # An interruption outranks an ordinary failure: it stops the program.
+    primary = interruptions[0] if interruptions else failures[0]
+    for failure in failures:
+        if failure is not primary:
+            primary.add_note(
+                f"Releasing another SpiralDB writer lease failed: {failure}"
+            )
+    if error is not None:
+        # An interruption after a body that failed with an error: the body's error is
+        # its cause.
+        raise primary from error
+    raise primary

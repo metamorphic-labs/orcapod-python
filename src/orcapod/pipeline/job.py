@@ -2311,11 +2311,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             path: Path to the JSON file produced by ``save()``.
             database: Optional database override. When provided, takes precedence
                 over any database configuration in the file. Required when the file's
-                database is a connector database.
+                database is a connector database. A SpiralDB database must be of the
+                saved kind (store or plain); any other database may be given.
             result_database: Optional override of the separate function-result
                 database (ITL-1408), required when the file names a connector
                 database. When provided, it is used whatever the file
-                says. Otherwise the one the file names is rebuilt from its saved
+                says, except that a SpiralDB database must be of the saved kind
+                (store or plain). Otherwise the one the file names is rebuilt from its saved
                 configuration, as the job's database is; a file that names none
                 keeps the results in the job's database (``<name>/_result``). When
                 the file names one that cannot be rebuilt, the function nodes get no
@@ -2342,8 +2344,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 the argument that gives it is missing: a connector is not rebuilt
                 from a file. The message names each such binding. Also if a
                 SpiralDB database was saved on a store
-                (``SpiralDBConnector(..., store=True)``) and the one given is not,
-                or the other way round (ITL-1844).
+                (``SpiralDBConnector(..., store=True)``) and the one given is a
+                plain SpiralDB connector database, or the other way round
+                (ITL-1844). Only a SpiralDB database of the other kind is refused:
+                a database that is not a SpiralDB one may stand for a saved
+                SpiralDB database.
         """
         import json as _json
         import os

@@ -842,3 +842,123 @@ def test_the_lease_walk_visits_each_node_a_bounded_number_of_times(
 
     small, large = reads_per_node(50), reads_per_node(400)
     assert large <= small * 1.1 + 0.5
+
+
+# ------------------------------------------------- review of 291798da3 (ITL-1844)
+
+
+def test_a_job_on_a_shared_store_connector_takes_the_lease_after_its_original_is_gone(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store connector's ``share_client`` copy is a registered store connector: with
+    the original closed and collected (and no other store connector in the process),
+    a job on the copy still takes the lease and stores as on Delta."""
+    import gc
+
+    monkeypatch.setattr(spiraldb_store_registry, "_store_connectors", weakref.WeakSet())
+    original = SpiralDBConnector("p", "d", store=True)
+    shared = original.share_client()
+    original.close()
+    del original
+    _ = gc.collect()
+    store = ConnectorArrowDatabase(shared)
+    delta = DeltaTableDatabase(root / "delta")
+    assert _job(store).run().ok
+    assert _job(delta).run().ok
+    _same_tables(store, delta)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_job_on_a_store_connector_and_its_shared_copy_runs() -> None:
+    """Two connectors sharing one store (``share_client``) bound in one run hold the
+    dataset's one lease once: the run is not refused when it starts."""
+    connector = SpiralDBConnector("p", "d", store=True)
+    store = ConnectorArrowDatabase(connector)
+    results = ConnectorArrowDatabase(connector.share_client())
+    assert _job(store, result_database=results.at("results")).run().ok
+    assert results.list_table_paths(("results",)) != []
+    # Released at the end: another writer can take the lease.
+    _, again = take_lease(SpiralDBConnector("p", "d", store=True), "after")
+    again()
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_an_interrupted_let_go_still_releases_every_lease(
+    monkeypatch: pytest.MonkeyPatch, body_fails: bool
+) -> None:
+    """An interruption while a lease is let go of locally does not skip its remote
+    release nor the other leases': every lease can be taken again, and the
+    interruption raises (chained from a failed body's error)."""
+    from orcapod.databases.spiraldb_store_tables import StoreTables
+
+    real = StoreTables.let_go_of_lease
+    interrupted: list[None] = []
+
+    def interrupt_first(self: Any, check: Any) -> None:
+        if not interrupted:
+            interrupted.append(None)
+            raise KeyboardInterrupt
+        real(self, check)
+
+    monkeypatch.setattr(StoreTables, "let_go_of_lease", interrupt_first)
+    databases = [_store("d"), _store("r")]
+    with pytest.raises(KeyboardInterrupt) as raised:
+        with store_writes(databases, owner="test"):
+            if body_fails:
+                raise RuntimeError("body")
+    if body_fails:
+        cause = raised.value.__cause__
+        assert isinstance(cause, RuntimeError) and str(cause) == "body"
+    monkeypatch.undo()
+    for dataset in ("d", "r"):
+        _, again = take_lease(SpiralDBConnector("p", dataset, store=True), "after")
+        again()
+
+
+@pytest.mark.usefixtures("root")
+def test_a_release_interruption_outranks_an_earlier_release_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a successful body, a release that fails with an error and a later one
+    interrupted raise the interruption, with the error as a note on it."""
+    real = spiraldb_lease.release
+    seen: list[None] = []
+
+    def fail_then_interrupt(client: Any, lease: Any) -> None:
+        seen.append(None)
+        real(client, lease)
+        if len(seen) == 1:
+            raise spiraldb_lease.LeaseError("first release failed")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(spiraldb_lease, "release", fail_then_interrupt)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        with store_writes([_store("d"), _store("r")], owner="test"):
+            pass
+    assert len(seen) == 2
+    assert any("first release failed" in note for note in raised.value.__notes__)
+
+
+def test_a_decorator_result_database_on_a_store_is_leased(root: Path) -> None:
+    """A function pod's own result database (``@function_pod(result_database=...)``)
+    on a store is written under the run's lease on a cache miss, and a pod cache
+    database (``pod_cache_database``) too."""
+    on_store = ConnectorArrowDatabase(SpiralDBConnector("p", "f", store=True))
+    pod_cache = ConnectorArrowDatabase(SpiralDBConnector("p", "g", store=True))
+
+    @function_pod(
+        output_keys=("total",),
+        result_database=on_store.at("decorator"),
+        pod_cache_database=pod_cache.at("pod"),
+    )
+    def add(x: int, y: int) -> int:
+        return x + y
+
+    store = _store()
+    job = PipelineJob(name=JOB, database=store)
+    with job:
+        add.pod(_cached(store, _rows()), label="add")
+    assert job.run().ok
+    assert on_store.list_table_paths(("decorator",)) != []
+    assert pod_cache.list_table_paths(("pod",)) != []

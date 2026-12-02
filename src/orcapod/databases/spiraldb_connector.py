@@ -1090,9 +1090,16 @@ class SpiralDBConnector:
             )
 
     def share_client(self) -> SpiralDBConnector:
-        """Return an independently closable connector in the same SDK client scope."""
+        """Return an independently closable connector in the same SDK client scope.
+
+        A store connector's copy is a store connector too, registered as one, so a
+        run on it takes the dataset's writer lease also after the original is gone.
+        """
         self._require_open()
-        return copy(self)
+        shared = copy(self)
+        if self._store_mode:
+            register_store_connector(shared)
+        return shared
 
     def _qualified(self, table_name: str) -> str:
         """Return ``"<project>/<dataset>/<table>"``, the table as errors name it."""

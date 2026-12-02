@@ -48,7 +48,9 @@ are on one dataset takes one lease.
 
 While one run holds the lease, a second writer, in this process or another, is refused
 when its run starts, with `LeaseBusyError`. Nothing of its run has happened then: no
-source was checked, nothing computed, no table made. The error names the lease's table
+source was checked, nothing computed, no store data table made. (A run that writes
+several datasets takes their leases one after another, so a dataset whose lease it took
+before the refusal may hold a new lease table, released.) The error names the lease's table
 id and who holds it. The lease is refuse-only: the second writer does not wait and never
 takes the lease over, and a lease does not expire.
 
@@ -89,6 +91,11 @@ spiraldb_lease.clear(
     spiral.Client(), "<table id from the refusal>", confirm_writer_stopped=True
 )
 ```
+
+`spiral.Client()` connects to the default service. When the job's connector was made
+for another service address (`SpiralDBConnector(..., overrides={"server.url": ...})`),
+make the client for that same address, with a sign-in allowed to update the dataset:
+a client of another service does not find the table id.
 
 Clearing the lease of a writer that is still running lets a second writer in while the
 first is still writing. Each lease is a small keyed table of the dataset; keep every

@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -106,6 +106,20 @@ def rows(n: int) -> pa.Table:
     )
 
 
+def trials(name: str, database: Any, *, n: int) -> CachedSource:
+    """The job's input: ``n`` rows, cached in ``database`` (slot ``trials``)."""
+    return CachedSource(
+        ArrowTableSource(
+            rows(n),
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+            source_id="trials",
+            record_id_columns=["unit", "trial"],
+        ),
+        cache_database=database.at(name, "cache"),
+    )
+
+
 def build(
     name: str,
     database: Any,
@@ -117,17 +131,7 @@ def build(
     """The evaluated job: every table kind."""
     job = PipelineJob(name=name, database=database, result_database=result_database)
     with job:
-        source = CachedSource(
-            ArrowTableSource(
-                rows(n),
-                tag_columns=["unit", "trial"],
-                tag_only_columns=True,
-                source_id="trials",
-                record_id_columns=["unit", "trial"],
-            ),
-            cache_database=database.at(name, "cache"),
-        )
-        out = combine.pod(source, label="combine")
+        out = combine.pod(trials(name, database, n=n), label="combine")
         SelectDataColumns(["total", "ratio"])(out, label="select")
         sink = sink_pod(deliver)
         assert isinstance(sink, SideEffectPod)
@@ -138,26 +142,50 @@ def build(
     return job
 
 
-def comparable(table: pa.Table) -> list[tuple[str, ...]]:
+def comparable(table: pa.Table) -> tuple[dict[str, str], list[tuple[Any, ...]]]:
+    """The Arrow type of every kept column, and the rows as native values in no row
+    order (sorted by their repr, so values of differing types still sort); the
+    volatile columns are left out."""
     kept = [c for c in sorted(table.column_names) if c not in VOLATILE]
-    return sorted(
-        tuple(str(r[c]) for c in kept) for r in table.select(kept).to_pylist()
+    types = {c: str(table.schema.field(c).type) for c in kept}
+    values = sorted(
+        (tuple(r[c] for c in kept) for r in table.select(kept).to_pylist()), key=repr
+    )
+    return types, values
+
+
+def same_table(a: pa.Table | None, b: pa.Table | None) -> bool:
+    """Both present, with the same column names, kept column types and rows."""
+    return (
+        a is not None
+        and b is not None
+        and a.schema.names == b.schema.names
+        and comparable(a) == comparable(b)
     )
 
 
 def compare(store: Any, delta: Any, prefix: tuple[str, ...]) -> dict[str, Any]:
     """Every table under ``prefix``: the same paths and rows on both."""
+    return compare_paths(
+        store, [(p, delta, p) for p in delta.list_table_paths(prefix)], prefix
+    )
+
+
+def compare_paths(
+    store: Any,
+    expected: list[tuple[tuple[str, ...], Any, tuple[str, ...]]],
+    prefix: tuple[str, ...],
+) -> dict[str, Any]:
+    """The store's tables under ``prefix`` against ``expected``: each store path with
+    the database and path it must equal there."""
     paths = sorted(store.list_table_paths(prefix))
-    other = sorted(delta.list_table_paths(prefix))
-    report: dict[str, Any] = {"same_paths": paths == other, "tables": {}}
-    for path in paths:
-        a, b = store.get_all_records(path), delta.get_all_records(path)
-        same = (
-            a is not None
-            and b is not None
-            and a.schema.names == b.schema.names
-            and comparable(a) == comparable(b)
-        )
+    report: dict[str, Any] = {
+        "same_paths": paths == sorted(p for p, _, _ in expected),
+        "tables": {},
+    }
+    for path, database, other in sorted(expected, key=lambda e: e[0]):
+        a = store.get_all_records(path) if path in paths else None
+        same = same_table(a, database.get_all_records(other))
         report["tables"]["/".join(path)] = {
             "layout": path[-1],
             "rows": None if a is None else a.num_rows,
@@ -217,7 +245,11 @@ def evaluate(
         job = build(name, database, n=7, cache_mode=CacheMode.REPLAY)
         _ = job.run()
         replayed.append(comparable(job.nodes["select"].as_table()))
-    s["replay"] = {"ok": replayed[0] == replayed[1], "rows": len(replayed[0])}
+    # The incremental run stored seven rows: an empty replay on both is no success.
+    s["replay"] = {
+        "ok": replayed[0] == replayed[1] and len(replayed[0][1]) == 7,
+        "rows": len(replayed[0][1]),
+    }
 
     # 4. run_async and 5. node runs, on fresh names.
     for label, run in (
@@ -234,13 +266,9 @@ def evaluate(
     results_delta = DeltaTableDatabase(work / "delta_results")
     _ = build(fresh, store(), n=6, result_database=store().at(fresh, "results")).run()
     _ = build(fresh, delta, n=6, result_database=results_delta).run()
-    stored = sorted(store().list_table_paths((fresh,)))
-    s["separate results"] = {
-        "ok": len(stored)
-        == len(delta.list_table_paths((fresh,)))
-        + len(results_delta.list_table_paths()),
-        "tables": len(stored),
-    }
+    s["separate results"] = compare_paths(
+        store(), separate_results_expected(fresh, delta, results_delta), (fresh,)
+    )
 
     # 7. save, load with the store, read back, load-only run.
     saved = work / "job.json"
@@ -250,10 +278,14 @@ def evaluate(
         k: loaded.nodes[k].as_source().as_table().num_rows
         for k in ("combine", "select")
     }
+    # The cached source is not rebuilt on load: bind its slot, so the load-only run
+    # loads the whole branch.
+    loaded.bind(sources={"trials": trials(name, store(), n=7)})
     _ = loaded.run(load_only=True)
     s["save and load"] = {
         "store_flag_saved": '"store": true' in saved.read_text(),
         "rows_read": read,
+        "load_only_rows": loaded.nodes["select"].as_table().num_rows,
         "ok": read == {"combine": 7, "select": 7},
     }
 
@@ -277,11 +309,24 @@ def evaluate(
     report["ok"] = succeeded(s)
 
 
+def separate_results_expected(
+    name: str, delta: Any, results_delta: Any
+) -> list[tuple[tuple[str, ...], Any, tuple[str, ...]]]:
+    """Where each store table of the separate-results job must equal a Delta table:
+    a result table (under ``<name>/results``) the same path in ``results_delta``, any
+    other the same path in ``delta``."""
+    return [(p, delta, p) for p in delta.list_table_paths((name,))] + [
+        ((name, "results", *p), results_delta, p)
+        for p in results_delta.list_table_paths()
+    ]
+
+
 def succeeded(scenarios: dict[str, Any]) -> bool:
     """Every scenario as expected: tables as on Delta and the recorded outcomes.
 
     The first run computes all six rows; the new row is the only one computed and
-    delivered; the store flag is saved; a refused writer wrote nothing.
+    delivered; the store flag is saved; the load-only run loads seven rows; a refused
+    writer wrote nothing.
     """
     first, new = scenarios.get("first run", {}), scenarios.get("new row", {})
     saved, second = (
@@ -294,6 +339,7 @@ def succeeded(scenarios: dict[str, Any]) -> bool:
         and new.get("calls_on_store") == 1
         and new.get("delivered_on_store") == 1
         and saved.get("store_flag_saved") is True
+        and saved.get("load_only_rows") == 7
         and second.get("refused") is True
         and second.get("nothing_written") is True
     )
@@ -332,6 +378,20 @@ def lease_tables(project: str, dataset: str) -> list[dict[str, str]]:
         generation += 1
 
 
+def inventory(
+    report: dict[str, Any], label: str, listing: Callable[[], list[dict[str, str]]]
+) -> list[dict[str, str]] | None:
+    """``listing()``, or ``None`` with its error recorded under ``inventory_errors``
+    (the evaluation's own error, if any, stays in ``error``)."""
+    try:
+        return listing()
+    except Exception as exc:  # best-effort: the report is printed whatever fails here
+        report.setdefault("inventory_errors", {})[label] = (
+            f"{type(exc).__name__}: {exc}"
+        )
+        return None
+
+
 @contextlib.contextmanager
 def fake_service(work: Path) -> Iterator[None]:
     from tests.test_databases import fake_spiral_sdk as fake
@@ -352,21 +412,37 @@ def main() -> int:
         work = Path(tmp)
         if args.mode == "fake":
             stack.enter_context(fake_service(work))
-        before = {t["name"] for t in lease_tables(args.project, args.dataset)}
         report: dict[str, Any] = {"stamp": stamp, "scenarios": {}, "ok": False}
         print(f"stamp {stamp}", file=sys.stderr)
+        before = inventory(
+            report,
+            "lease tables before",
+            lambda: lease_tables(args.project, args.dataset),
+        )
         try:
             evaluate(args.project, args.dataset, stamp, work, report)
         except Exception as exc:  # reported with every table made so far
             report["error"] = f"{type(exc).__name__}: {exc}"
             report["ok"] = False
-        # Every table this run made, also after a failed scenario.
-        report["store_tables"] = store_tables(args.project, args.dataset, stamp)
-        report["lease_tables_created"] = [
-            t
-            for t in lease_tables(args.project, args.dataset)
-            if t["name"] not in before
-        ]
+        # Every table this run made, also after a failed scenario; an inventory that
+        # fails (the service still down) is reported apart and never hides the report.
+        report["store_tables"] = inventory(
+            report,
+            "store tables",
+            lambda: store_tables(args.project, args.dataset, stamp),
+        )
+        after = inventory(
+            report,
+            "lease tables after",
+            lambda: lease_tables(args.project, args.dataset),
+        )
+        if before is not None and after is not None:
+            known = {t["name"] for t in before}
+            report["lease_tables_created"] = [
+                t for t in after if t["name"] not in known
+            ]
+    if "inventory_errors" in report:  # the tables made are not all known
+        report["ok"] = False
     report["mode"] = args.mode
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report["ok"] else 1

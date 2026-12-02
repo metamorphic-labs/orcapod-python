@@ -155,6 +155,32 @@ def _databases(nodes: Iterable[Any]) -> list[ArrowDatabaseProtocol]:
     return found
 
 
+def _pod_result_databases(node: Any) -> list[Any]:
+    """The result databases a function node's own pod writes on a cache miss.
+
+    The result database of each pod the node's function pod is or wraps
+    (``@function_pod(pod_cache_database=...)``) and of each data function under them
+    (``@function_pod(result_database=...)``). Not the job's result database
+    (``_databases``); not committed at the end of a run, only leased.
+    """
+    found: list[Any] = []
+    pods: list[Any] = [getattr(node, "_function_pod", None)]
+    visited: set[int] = set()
+    while pods:
+        pod = pods.pop(0)
+        if pod is None or id(pod) in visited:
+            continue
+        visited.add(id(pod))
+        found.append(getattr(pod, "result_database", None))
+        pods.append(getattr(pod, "_function_pod", None))  # a wrapping pod's inner pod
+        function = getattr(pod, "data_function", None)
+        while function is not None and id(function) not in visited:
+            visited.add(id(function))
+            found.append(getattr(function, "result_database", None))
+            function = getattr(function, "_data_function", None)  # a wrapper's inner
+    return found
+
+
 def _job_name(node: Any) -> str:
     """The name of the job ``node`` belongs to: its pipeline database's location."""
     database = getattr(node, "_pipeline_database", None)
@@ -270,8 +296,9 @@ def store_scope_databases(
     """The databases a run may write, for its writer leases (``store_write_scope``).
 
     A full run may write ``databases`` (a job's database and result database), the
-    databases of the job nodes in ``streams`` and of every job node they depend on, and
-    the cache of every ``CachedSource`` feeding them. A load-only run writes none of
+    databases of the job nodes in ``streams`` and of every job node they depend on
+    (a function pod's own result databases included), and the cache of every
+    ``CachedSource`` feeding them. A load-only run writes none of
     the nodes' databases; it may still write a cached source's cache, which takes in
     new rows when checked or read. Each node is visited once.
 
@@ -286,7 +313,12 @@ def store_scope_databases(
     written: list[Any] = []
     if not load_only:
         written.extend(databases)
-        written.extend(_databases(_job_nodes_under(streams)))
+        nodes = _job_nodes_under(streams)
+        written.extend(_databases(nodes))
+        # A function pod's own result databases are written on a cache miss too.
+        written.extend(
+            db for node in nodes for db in _pod_result_databases(node) if db is not None
+        )
     written.extend(_cache_databases(streams))
     return written
 
