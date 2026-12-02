@@ -1087,7 +1087,9 @@ def test_a_closed_store_connector_refuses_every_call_and_releases_its_tables() -
     ):
         with pytest.raises(RuntimeError, match="closed"):
             _ = call()
-    # the connector sharing its client keeps its own reference
+    # the connector sharing its client keeps its own reference; it has its own store
+    # tables, so the test's lease is attached to them too (as a run attaches it)
+    tables_of(shared).hold_lease(_test_leases[("p", "d")][0])
     other = ConnectorArrowDatabase(shared)
     other.add_records(RESULT, rows(["r0"]), record_id_column="__record_id", flush=True)
     assert other.table_exists(RESULT)

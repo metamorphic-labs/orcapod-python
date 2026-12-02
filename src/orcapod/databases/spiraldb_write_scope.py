@@ -85,8 +85,8 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
     try:
         for connectors in groups.values():
             check, release = take_lease(connectors[0], owner)
-            # The store tables holding this lease: once each, as two connectors can
-            # share one (``SpiralDBConnector.share_client``).
+            # The store tables holding this lease, each once (every store connector has
+            # its own, ``share_client`` copies too; a repeat is skipped all the same).
             holding: list[Any] = []  # pyright: ignore[reportExplicitAny]  # StoreTables
             held.append((holding, check, release))
             for connector in connectors:
