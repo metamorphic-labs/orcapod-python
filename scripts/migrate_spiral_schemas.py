@@ -281,19 +281,29 @@ def dry_run(args: argparse.Namespace) -> None:
     # A reserved name holds a writer lease generation, which is not migrated, or a
     # table the upgraded connector no longer reads: refuse before planning anything.
     generations: dict[str, list[str]] = {}
-    collisions: list[str] = []
+    collisions: dict[str, list[str]] = {}
     for dataset, connector in connectors.items():
         for name in sorted(reserved.get(dataset, [])):
             if is_lease_generation(table_key_columns(connector, name)):
                 generations.setdefault(dataset, []).append(name)
             else:
-                collisions.append(f"{args.project}/{dataset}/{name}")
+                collisions.setdefault(dataset, []).append(name)
     if collisions:
-        raise MigrationError(
-            f"table(s) {collisions} have names reserved for writer lease generations "
-            "but are not lease generations; Orcapod on spiral-sdk does not read them. "
-            "Rename them, then run the dry run again"
+        named = [
+            f"{args.project}/{d}/{n}" for d, names in collisions.items() for n in names
+        ]
+        message = (
+            f"table(s) {named} have names reserved for writer lease generations but "
+            "are not lease generations; Orcapod on spiral-sdk does not read them. "
+            "Rename them before migrating"
         )
+        if migrated := [d for d in collisions if d in schema_tables]:
+            message += (
+                f". Dataset(s) {migrated} already have {SCHEMA_TABLE}: renaming does not "
+                "update a row it holds for such a table, and no supported step does "
+                "yet (ITL-1860)"
+            )
+        raise MigrationError(message)
     plan: dict[str, Any] = {
         "format": PLAN_FORMAT,
         "version": PLAN_VERSION,

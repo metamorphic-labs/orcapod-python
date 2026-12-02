@@ -198,11 +198,13 @@ def _legacy_listing(
     args: argparse.Namespace,
     monkeypatch: pytest.MonkeyPatch,
     reserved: list[tuple[str, str, list[str]]],
+    schema_tables: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], list[str]]:
     """List the planned tables and ``reserved`` (dataset, name, key columns) as the
     pyspiral client would, and return the plan and the reserved names opened.
 
-    Each reserved name is used in one dataset only.
+    Each reserved name is used in one dataset only. ``schema_tables`` names the
+    datasets whose listing also holds a schema table.
 
     The tables under reserved names are made on the fake; the dry run's table
     descriptions are the plan's, and the key columns it reads are recorded.
@@ -228,6 +230,10 @@ def _legacy_listing(
         assert name not in keys, "reserved names are distinct across datasets here"
         keys[name] = key_columns
         listed.append(SimpleNamespace(dataset=dataset, table=name, id=made.resource_id))
+    listed.extend(
+        SimpleNamespace(dataset=dataset, table=st.SCHEMA_TABLE, id=f"schemas-{dataset}")
+        for dataset in schema_tables
+    )
     opened: list[str] = []
 
     def key_columns_of(_connector: Any, name: str) -> list[str]:
@@ -306,6 +312,8 @@ def test_dry_run_refuses_a_reserved_name_table_without_a_lease_key(
     with pytest.raises(tool.MigrationError, match="Rename them") as refused:
         tool.dry_run(args)
     message = str(refused.value)
+    assert "run the dry run again" not in message
+    assert "ITL-1860" not in message
     assert f"{args.project}/{first}/{spiral_lease_table_name(2)}" in message
     assert f"{args.project}/{second}/{spiral_lease_table_name(3)}" in message
     assert spiral_lease_table_name(1) not in message
@@ -645,3 +653,27 @@ def test_the_principal_is_named_and_the_token_is_not(tool: ModuleType) -> None:
 
     body = base64.urlsafe_b64encode(b'{"sub": "work_1"}').decode().rstrip("=")
     assert tool.principal_of(f"head.{body}.secret") == "work_1"
+
+
+def test_dry_run_refusal_names_the_existing_schema_row_limitation(
+    tool: ModuleType, args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a dataset with a colliding table already has a schema table, the refusal
+    says that a rename does not update a row it holds (ITL-1860), naming only that
+    dataset."""
+    first, second = args.dataset[:2]
+    _ = _legacy_listing(
+        tool,
+        args,
+        monkeypatch,
+        [
+            (first, spiral_lease_table_name(1), ["k"]),
+            (second, spiral_lease_table_name(2), ["k"]),
+        ],
+        schema_tables=(second,),
+    )
+    with pytest.raises(tool.MigrationError, match="ITL-1860") as refused:
+        tool.dry_run(args)
+    message = str(refused.value)
+    assert "Rename them before migrating" in message
+    assert f"Dataset(s) {[second]!r} already have {st.SCHEMA_TABLE}" in message

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pyarrow as pa
@@ -90,6 +90,7 @@ def test_crashed_holder_refuses_until_manually_cleared(client: fake.FakeClient) 
             f"spiraldb_lease.clear(client, {_PROJECT!r}, {_DATASET!r}, "
             f"{first.table_id!r}, confirm_writer_stopped=True)"
         ) in message
+        assert "all its pending writes have settled" in message
     with pytest.raises(ValueError, match="stopped"):
         clear(other, _PROJECT, _DATASET, first.table_id, confirm_writer_stopped=False)
     check(client, first)
@@ -844,3 +845,26 @@ def test_clear_refuses_a_table_that_is_not_the_newest_generation(
         assert client.keyed_table_by_id(table_id).version_id == before
     check(client, holder)
     check(client, elsewhere)
+
+
+def test_interrupt_during_token_verification_releases_the_claim(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interruption while the created claim's token is verified releases the claim
+    after a fresh lookup confirms the token, and the interruption propagates."""
+    recognize = spiraldb_lease.spiral_lease_key_column
+    interrupted = KeyboardInterrupt("interrupted during token verification")
+    calls: list[int] = []
+
+    def interrupt_first(keys: Sequence[str]) -> str | None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise interrupted
+        return recognize(keys)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spiraldb_lease, "spiral_lease_key_column", interrupt_first)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+    assert caught.value is interrupted
+    check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
