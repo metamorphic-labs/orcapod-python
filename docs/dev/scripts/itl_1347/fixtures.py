@@ -176,7 +176,8 @@ WIDE_COPIES = 2
 
 def wide_table(data_dir: Path) -> pa.Table:
     """The spike table ``WIDE_COPIES`` times, each copy told apart by a ``copy`` tag
-    (0, 1, ...), copies in order, each in the spike table's order."""
+    (0, 1, ...), copies in order, each in the spike table's order, in one chunk: the
+    source splits it at its own batch size (65,536 rows), not at the copies."""
     spikes = spikes_table(data_dir)
     copies = [
         spikes.append_column(
@@ -185,7 +186,7 @@ def wide_table(data_dir: Path) -> pa.Table:
         )
         for copy in range(WIDE_COPIES)
     ]
-    return pa.concat_tables(copies)
+    return pa.concat_tables(copies).combine_chunks()
 
 
 def build_wide(data_dir: Path, database: Any) -> Any:
