@@ -50,10 +50,19 @@ def _identity_read() -> Iterator[None]:
         _reading_chains.reset(token)
 
 
+class UndefinedIdentityError(ValueError):
+    """A pipeline element cannot give its node hash in this step.
+
+    Raised for a custom operator, and for an element whose identity would need rows
+    or a source callback. A compiled graph then keys the node by its capture key
+    (ITL-1848).
+    """
+
+
 def refuse_identity_io(reason: str = "this source requires a schema") -> None:
     """Report why an identity read would need rows or a source callback."""
     if reading_identity_chains():
-        raise ValueError(f"Pipeline identity is undefined: {reason}.")
+        raise UndefinedIdentityError(f"Pipeline identity is undefined: {reason}.")
 
 
 def reading_identity_chains() -> bool:
@@ -67,7 +76,7 @@ def require_builtin_operator_identity(operator: object) -> None:
         from orcapod.core.operators import BUILTIN_OPERATOR_TYPES
 
         if type(operator) not in BUILTIN_OPERATOR_TYPES:
-            raise ValueError(
+            raise UndefinedIdentityError(
                 "Pipeline identity is undefined for a custom operator in this step."
             )
 

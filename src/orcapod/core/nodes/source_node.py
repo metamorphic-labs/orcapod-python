@@ -1743,7 +1743,17 @@ class SourceNode(SourceNodeBase):
             # A loaded job's slot keeps all its saved state (ITL-1138, ITL-640),
             # through the one method every copy of a slot uses.
             node._take_saved_state_of(stream)
+        elif name is not None:
+            # The stream an explicit slot was declared from: a pipeline refuses to
+            # capture it directly as well (ITL-1848). Only weakly held.
+            try:
+                node._declared_from = weakref.ref(stream)
+            except TypeError:
+                pass
         return node
+
+    # The stream a slot declared with ``from_stream`` was declared from (ITL-1848).
+    _declared_from: weakref.ReferenceType[StreamProtocol] | None = None
 
 
 class SourceJobNode(ProvenanceMethods, SourceNodeBase):

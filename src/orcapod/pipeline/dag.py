@@ -18,8 +18,9 @@ Example:
 from __future__ import annotations
 
 import heapq
-from collections.abc import Hashable
+from collections.abc import Hashable, KeysView
 from graphlib import CycleError, TopologicalSorter
+from inspect import getattr_static
 from typing import (
     Any,
     Generic,
@@ -30,7 +31,9 @@ from typing import (
     runtime_checkable,
 )
 
-__all__ = ["Comparable", "GraphProtocol", "OrcaDAG", "CycleError"]
+from orcapod.errors import UndefinedGraphMembershipError
+
+__all__ = ["Comparable", "CompiledDAG", "GraphProtocol", "OrcaDAG", "CycleError"]
 
 
 class Comparable(Hashable, Protocol):
@@ -366,3 +369,128 @@ class OrcaDAG(Generic[NodeT]):
                 visited.add(n)
                 queue.extend(self._predecessors[n])
         return frozenset(visited)
+
+
+def _is_graph_object(node: object) -> bool:
+    """Whether *node* is a node, stream or pod invocation (anything with identity chains).
+
+    Read statically, so a stream is never asked to compute anything.
+    """
+    return getattr_static(node, "_identity_chains", None) is not None
+
+
+def _require_held(dag: CompiledDAG[Any], node: object) -> bool:
+    """Answer ``in`` for a compiled DAG: a held object, or refuse any other graph object."""
+    if not _is_graph_object(node):
+        return node in dag._attrs  # pyright: ignore[reportPrivateUsage]  # the DAG's own vertices
+    if any(vertex is node for vertex in dag._attrs):  # pyright: ignore[reportPrivateUsage]  # the DAG's own vertices
+        return True
+    raise UndefinedGraphMembershipError(
+        "Graph object membership is not defined yet (ITL-1559): this object is not "
+        "one of the DAG's own nodes. Access the node by label with job.nodes[label] "
+        "or pipeline.nodes[label]."
+    )
+
+
+class CompiledNodeView(KeysView[NodeT]):
+    """The vertices of a compiled DAG, as ``OrcaDAG.nodes()`` gives them.
+
+    Everything is the plain ``dict_keys`` view's, delegated to it (set operations,
+    comparisons, ``repr``, ``mapping``), except ``in`` with a node, stream or
+    invocation that is not one of the DAG's own objects: that raises
+    ``UndefinedGraphMembershipError``, as ``in`` on the DAG does.
+    """
+
+    def __init__(self, dag: CompiledDAG[NodeT]) -> None:
+        super().__init__(dag._attrs)  # pyright: ignore[reportPrivateUsage]  # the DAG's own vertices
+        self._dag = dag
+        self._keys = dag._attrs.keys()  # pyright: ignore[reportPrivateUsage]  # the DAG's own vertices
+
+    def __contains__(self, node: object) -> bool:
+        return _require_held(self._dag, node)
+
+    def __iter__(self) -> Iterator[NodeT]:
+        return iter(self._keys)
+
+    def __reversed__(self) -> Iterator[NodeT]:
+        return reversed(self._keys)
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def __repr__(self) -> str:
+        return repr(self._keys)
+
+    @property
+    def mapping(self) -> Any:
+        """The attribute mapping behind the view, as ``dict_keys.mapping`` gives it."""
+        return self._keys.mapping
+
+    @staticmethod
+    def _plain(other: object) -> Any:
+        return other._keys if isinstance(other, CompiledNodeView) else other
+
+    def __eq__(self, other: object) -> bool:
+        return self._keys == self._plain(other)
+
+    def __ne__(self, other: object) -> bool:
+        return self._keys != self._plain(other)
+
+    def __le__(self, other: Any) -> bool:
+        return self._keys <= self._plain(other)
+
+    def __lt__(self, other: Any) -> bool:
+        return self._keys < self._plain(other)
+
+    def __ge__(self, other: Any) -> bool:
+        return self._keys >= self._plain(other)
+
+    def __gt__(self, other: Any) -> bool:
+        return self._keys > self._plain(other)
+
+    def __and__(self, other: Any) -> Any:
+        return self._keys & self._plain(other)
+
+    def __rand__(self, other: Any) -> Any:
+        return self._plain(other) & self._keys
+
+    def __or__(self, other: Any) -> Any:
+        return self._keys | self._plain(other)
+
+    def __ror__(self, other: Any) -> Any:
+        return self._plain(other) | self._keys
+
+    def __sub__(self, other: Any) -> Any:
+        return self._keys - self._plain(other)
+
+    def __rsub__(self, other: Any) -> Any:
+        return self._plain(other) - self._keys
+
+    def __xor__(self, other: Any) -> Any:
+        return self._keys ^ self._plain(other)
+
+    def __rxor__(self, other: Any) -> Any:
+        return self._plain(other) ^ self._keys
+
+    def isdisjoint(self, other: Iterable[Any]) -> bool:
+        return self._keys.isdisjoint(other)
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]  # unhashable, as dict_keys
+
+
+class CompiledDAG(OrcaDAG[NodeT]):
+    """The DAG a pipeline or job publishes as ``dag`` after compiling.
+
+    The same structure and answers as ``OrcaDAG``, except membership (ITL-1559):
+    ``node in dag`` and ``node in dag.nodes()`` answer ``True`` for the DAG's own
+    node objects and raise ``UndefinedGraphMembershipError`` for any other node,
+    stream or pod invocation, even one that compares equal. Other operands (a
+    string, a number) answer as on ``OrcaDAG``.
+    """
+
+    def __contains__(self, node: object) -> bool:
+        return _require_held(self, node)
+
+    def nodes(self) -> CompiledNodeView[NodeT]:
+        """Return the vertices in insertion order (see the class docstring)."""
+        return CompiledNodeView(self)

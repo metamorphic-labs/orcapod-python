@@ -464,6 +464,18 @@ This includes a direct self-join alongside a join of two slots bound to the same
 same function pod applied to both slots. Put the conflicting steps in separate jobs or use just
 one form in the job.
 
+Within one pipeline or job, a node hash names one node: two distinct nodes with one node
+hash are refused, never told apart. A step's inputs are fixed once a pipeline or job has
+captured it: setting a captured step's `upstreams` to other streams raises
+`InconsistentSourceError` (following such a change is ITL-1847); build a new step for the new
+inputs. Loading a saved file in which two distinct nodes share one node hash is refused too.
+
+The compiled graph is `job.dag` (or `pipeline.dag`), and `job.nodes[label]` gives a node by
+its label. A pipeline or job has no `graph` attribute. `node in job.dag` answers for the
+DAG's own nodes; for any other node, stream or invocation object it raises
+`UndefinedGraphMembershipError`, since membership of a node object is not defined yet
+(ITL-1559): look the node up by label instead.
+
 
 ## Seeing the graph
 

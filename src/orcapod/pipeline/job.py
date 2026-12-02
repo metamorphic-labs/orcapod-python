@@ -35,7 +35,12 @@ from orcapod.errors import (
     UnboundSourceError,
 )
 from orcapod.pipeline.base import AbstractPipelineBase
-from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.dag import CompiledDAG, OrcaDAG
+from orcapod.pipeline.graph_keys import (
+    compiled_graph_key,
+    is_legacy_graph_key,
+    legacy_graph_key,
+)
 from orcapod.pipeline.node_run import (
     RunPlan,
     check_sources,
@@ -365,7 +370,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         if isinstance(upstream, SourceJobNode):
             for key, slot in self._persistent_node_map.items():
                 if slot is upstream:
-                    return key
+                    return self._capture_key(key)
         return super()._input_graph_key(upstream)
 
     def _validate_capture_sources(self, streams: Iterable[cp.StreamProtocol]) -> None:
@@ -440,8 +445,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         for key, stream in self._source_streams.items():
             if key in self._invocation_lut:
                 continue
-            slot = self._persistent_node_map.get(key)
-            if key in self._rebound_source_keys and isinstance(slot, SourceJobNode):
+            compiled_key = self._compiled_key(key)
+            slot = self._persistent_node_map.get(compiled_key)
+            if compiled_key in self._rebound_source_keys and isinstance(
+                slot, SourceJobNode
+            ):
                 yield f"node {slot.label!r}", slot
             else:
                 yield f"source {stream.label!r}", stream
@@ -451,8 +459,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
     def _source_node_from_recording(self, key: str) -> SourceJobNode:
         """Preserve an explicit binding when recompiling its slot."""
         stream = self._source_streams[key]
-        if key in self._rebound_source_keys:
-            slot = self._persistent_node_map.get(key)
+        compiled_key = self._compiled_key(key)
+        if compiled_key in self._rebound_source_keys:
+            slot = self._persistent_node_map.get(compiled_key)
             if isinstance(slot, SourceJobNode):
                 stream = slot
         source = stream.bound_source if isinstance(stream, SourceJobNode) else stream
@@ -1121,8 +1130,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # valid for the blueprint nodes.
         bp_hash_graph = _nx.DiGraph()
         for old_h, new_h in old_to_new.items():
+            captured = self._capture_key(old_h)
             old_attrs = (
-                dict(self._hash_graph.nodes[old_h]) if old_h in self._hash_graph else {}
+                dict(self._hash_graph.nodes[captured])
+                if captured in self._hash_graph
+                else {}
             )
             bp_hash_graph.add_node(new_h, **old_attrs)
         new_graph_edges = sorted(
@@ -1151,12 +1163,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         # Build _node_graph (OrcaDAG with node objects as vertices).
         # node_map here contains GraphNode objects (blueprint nodes).
-        bp_dag: OrcaDAG = OrcaDAG()
+        bp_dag: OrcaDAG = CompiledDAG()
         for node in pipeline._persistent_node_map.values():
             bp_dag.add_node(node)
         for up_h, down_h in new_graph_edges:
             bp_dag.add_edge(new_node_map[up_h], new_node_map[down_h])
         pipeline._node_graph = bp_dag
+
+        # The blueprint's graph keys (ITL-1848): each node's node hash, or its
+        # capture key under legacy: where the job's node has none or was loaded.
+        blueprint_keys = {
+            new_h: legacy_graph_key(new_h)
+            if is_legacy_graph_key(old_h)
+            else compiled_graph_key(new_node_map[new_h], new_h)
+            for old_h, new_h in old_to_new.items()
+        }
+        pipeline._require_one_node_per_graph_key(new_node_map, blueprint_keys)  # pyright: ignore[reportPrivateUsage]  # the blueprint is built here
+        pipeline._publish_graph_keys(blueprint_keys)  # pyright: ignore[reportPrivateUsage]  # the blueprint is built here
 
         pipeline._compiled = True
 
@@ -1252,11 +1275,12 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         target_hash = node_id_to_hash.get(id(target))
         if target_hash is None:
             return False
+        target_hash = self._capture_key(target_hash)
 
         import networkx as nx
 
         for h in nx.ancestors(self._hash_graph, target_hash) | {target_hash}:
-            node = self._persistent_node_map.get(h)
+            node = self._persistent_node_map.get(self._compiled_key(h))
             if isinstance(node, SourceJobNode) and node.bound_source is None:
                 return False
         return True
@@ -1644,12 +1668,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     continue  # below an unbound source: not part of this run
                 if not isinstance(node, (FunctionJobNode, OperatorJobNode)):
                     continue
-                if node_hash not in self._hash_graph:
+                capture_key = self._capture_key(node_hash)
+                if capture_key not in self._hash_graph:
                     continue
                 missing = [
                     upstream
-                    for upstream in self._hash_graph.predecessors(node_hash)
-                    if upstream not in self._persistent_node_map
+                    for upstream in self._hash_graph.predecessors(capture_key)
+                    if self._compiled_key(upstream) not in self._persistent_node_map
                 ]
                 if missing:
                     raise RuntimeError(
@@ -2513,13 +2538,16 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         job._compiled = True
 
         # Populate _upstreams / _node_lut / _graph_edges / _hash_graph from pipeline.
-        job._upstreams = dict(pipeline._upstreams)
-        job._node_lut = dict(pipeline._node_lut)
-        job._graph_edges = list(pipeline._graph_edges)
+        # The job is built by saved (capture) keys, then holds its nodes under the
+        # loaded pipeline's graph keys (``legacy:`` and the saved key until ITL-1864).
+        bp_map = pipeline._capture_keyed(pipeline._persistent_node_map)  # pyright: ignore[reportPrivateUsage]  # the loader reads the loaded pipeline
+        job._upstreams = pipeline._capture_keyed(pipeline._upstreams)  # pyright: ignore[reportPrivateUsage]  # the loader reads the loaded pipeline
+        job._node_lut = pipeline._capture_keyed(pipeline._node_lut)  # pyright: ignore[reportPrivateUsage]  # the loader reads the loaded pipeline
+        job._graph_edges = pipeline._capture_keyed_edges()  # pyright: ignore[reportPrivateUsage]  # the loader reads the loaded pipeline
         job._hash_graph = pipeline._hash_graph.copy()
 
         # Populate _persistent_node_map with job-node instances for ALL node types,
-        # keyed by the same hash keys as pipeline._persistent_node_map.
+        # keyed by the same hash keys as bp_map.
         #
         # SourceJobNode stubs must be present so that bind() can locate source slots
         # and update them in-place.  FunctionJobNode and OperatorJobNode stubs must
@@ -2554,14 +2582,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         unbound_slots = set(run_block.get("unbound_sources", ()))
         unbound_nodes = {
-            pipeline._persistent_node_map[downstream].label
-            for key, slot in pipeline._persistent_node_map.items()
+            bp_map[downstream].label
+            for key, slot in bp_map.items()
             if isinstance(slot, SourceNodeBase) and slot.name in unbound_slots
             for downstream in descendants(pipeline._hash_graph, key)
         }
         unrecorded = sorted(
             bp_node.label
-            for bp_node in pipeline._persistent_node_map.values()
+            for bp_node in bp_map.values()
             if isinstance(bp_node, (_FunctionNode, _OperatorNode, SideEffectNode))
             and (
                 bp_node.label not in node_job_content_hashes
@@ -2587,7 +2615,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # is the source of truth.
         expected_rows: dict[str, int] = run_block.get("expected_rows", {})
 
-        for node_hash, bp_node in pipeline._persistent_node_map.items():
+        for node_hash, bp_node in bp_map.items():
             if isinstance(bp_node, _SourceNode):
                 # Keeps the loaded slot's saved hashes and saved type texts (ITL-1138).
                 sjn = SourceJobNode._from_loaded_slot(  # pyright: ignore[reportPrivateUsage]  # the loader is the one caller
@@ -2655,9 +2683,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Update _nodes to point to job nodes (FunctionJobNode/OperatorJobNode stubs)
         # rather than blueprint nodes, so that job.nodes["label"].get_all_records()
         # works on a loaded job.
-        bp_id_to_hash: dict[int, str] = {
-            id(bp): h for h, bp in pipeline._persistent_node_map.items()
-        }
+        bp_id_to_hash: dict[int, str] = {id(bp): h for h, bp in bp_map.items()}
         job._nodes = {
             label: job._persistent_node_map.get(
                 bp_id_to_hash.get(id(bp_node), ""), bp_node
@@ -2671,7 +2697,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Callers needing blueprint nodes for rendering use job.pipeline.dag.
         # Stored views read the persistent nodes directly. Check for shadowed
         # steps if a load-only run builds an execution graph to fill live views.
-        job_dag: OrcaDAG = OrcaDAG()
+        job._publish_graph_keys(pipeline._graph_key_of)  # pyright: ignore[reportPrivateUsage]  # the loaded pipeline's graph keys
+        job_dag: OrcaDAG = CompiledDAG()
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
