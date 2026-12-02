@@ -44,6 +44,7 @@ from orcapod.databases._sql_store import (
 )
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
 from orcapod.databases.spiraldb_connector import SpiralDBConnector
+from orcapod.databases.spiral_store_identity import refuse_other_format_path
 from orcapod.databases.spiraldb_store_tables import (
     StoreTables,
     declared_keeping_identifier,
@@ -340,8 +341,10 @@ class ConnectorArrowDatabase:
         full_path = self._plain_path(self._path_prefix + record_path)
         if self._sql_store is None:
             if self._spiral_connector is not None:
-                # The one path domain of a SpiralDB store (its identity record and
-                # manifest apply it too).
+                # A path list_table_paths gives a table of another store format,
+                # then the one path domain of a SpiralDB store (its identity record
+                # and manifest apply it too).
+                refuse_other_format_path(full_path)
                 _ = require_store_path_domain(full_path)
             return "/".join(full_path)
         self._validate_path_components(full_path)
@@ -384,6 +387,8 @@ class ConnectorArrowDatabase:
     def _validate_record_path(self, record_path: tuple[str, ...]) -> None:
         if not record_path:
             raise ValueError("record_path cannot be empty")
+        if self._spiral_connector is not None:
+            refuse_other_format_path(record_path)
         if len(self._path_prefix) + len(record_path) > self.max_hierarchy_depth:
             raise ValueError(
                 f"record_path depth {len(record_path)} exceeds maximum "
@@ -521,6 +526,15 @@ class ConnectorArrowDatabase:
         SQLite and PostgreSQL match the original path components from the
         catalog and pending batches. Other connectors list by sanitized names.
         No record table is read.
+
+        A SpiralDB store lists its tables by the paths their identity records hold.
+        A table whose record names another store format is listed with the last
+        component ``"<recorded layout>/<format>"``, which no layout and no store path
+        can equal (a component never holds ``/``): stale-layout detection reports it
+        as a table of another layout, and opening that path raises ``ValueError``
+        saying what it is. A partial or unreadable record, or a record of a path
+        whose table has another name, refuses the whole listing
+        (``SpiralStoreTableCollisionError``).
 
         Args:
             prefix: Leading path components, relative to ``self.base_path``.

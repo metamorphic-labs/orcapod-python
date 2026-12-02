@@ -185,7 +185,8 @@ class StoreTables:
         # manifest never change once it holds rows. Which table a name opens is asked
         # on every call (a table can be renamed, and another made under its name).
         self._found_by_id: dict[str, _Found] = {}
-        self._records_by_id: dict[str, identity.StoreTableRecord] = {}
+        # The record of a listed table and the store format it names, by its id.
+        self._records_by_id: dict[str, tuple[identity.StoreTableRecord, str]] = {}
         # Within one public operation (``operation``): what each name was judged, its
         # name opened once and its handle reused. Empty outside an operation.
         # Kept per thread: an operation is one thread's call, and no other operation
@@ -276,10 +277,12 @@ class StoreTables:
             The table's name.
 
         Raises:
-            ValueError: If the path is outside the store path domain
-                (``store_table_names.require_store_path_domain``), which the table's
-                identity record and manifest apply too.
+            ValueError: If the path is how ``table_paths`` lists a table of another
+                store format (``identity.refuse_other_format_path``), or is outside the
+                store path domain (``store_table_names.require_store_path_domain``),
+                which the table's identity record and manifest apply too.
         """
+        identity.refuse_other_format_path(path)
         components = require_store_path_domain(path)
         name = identity.spiral_store_table_name(components)
         self._paths[name] = components
@@ -464,7 +467,16 @@ class StoreTables:
 
         One listing of the dataset; the names that start as a table under ``prefix``
         must; then the record of each candidate, read once per table id. A listed table
-        whose record is of a path with another name is refused.
+        whose record is of a path with another name is refused, and so is a partial or
+        unreadable record.
+
+        A table whose complete, readable record names another store format, with its
+        recorded path under ``prefix``, is listed as its recorded path with the last
+        component ``"<recorded layout>/<format>"``
+        (``identity.other_format_last_component``): no layout and no store path has that
+        component, so the table is reported as one of another layout, and opening that
+        path is refused (``table_name``). Its name is not checked: another format may
+        name its tables otherwise.
 
         Args:
             prefix: The full path prefix.
@@ -481,36 +493,49 @@ class StoreTables:
             if not table_name.startswith(start):
                 continue
             with self._about(table_name):
-                record = self._record_of(table_id, table_name)
-            if record is not None and record.path[: len(prefix)] == prefix:
+                read = self._record_of(table_id, table_name)
+            if read is None:
+                continue
+            record, store_format = read
+            if record.path[: len(prefix)] != prefix:
+                continue
+            if store_format == identity.STORE_FORMAT:
                 found.add(record.path)
+            else:
+                last = identity.other_format_last_component(record, store_format)
+                found.add((*record.path[:-1], last))
         return sorted(found)
 
     def _record_of(
         self, table_id: str, table_name: str
-    ) -> identity.StoreTableRecord | None:
-        """The record of a listed table, read once per id; ``None`` without one.
+    ) -> tuple[identity.StoreTableRecord, str] | None:
+        """The record of a listed table and the store format it names, read once per
+        id; ``None`` without one.
 
-        The name it is listed under now is checked against its record on every call,
-        the cached one included: a table renamed keeps its id.
+        For this store's format, the name it is listed under now is checked against its
+        record on every call, the cached one included: a table renamed keeps its id.
 
         Args:
             table_id: The listed table's id.
             table_name: The name it is listed under.
         """
-        record = self._records_by_id.get(table_id)
-        if record is None:
+        read = self._records_by_id.get(table_id)
+        if read is None:
             with self._service_call("read the metadata of a store table"):
                 metadata = self._open_table_by_id(table_id).get_metadata()
-            record = identity.read_store_table_metadata(metadata)
-            if record is None:
+            read = identity.read_store_table_record_of_any_format(metadata)
+            if read is None:
                 return None  # never kept: its record may be written later
-            self._records_by_id[table_id] = record
-        if identity.spiral_store_table_name(record.path) != table_name:
+            self._records_by_id[table_id] = read
+        record, store_format = read
+        if (
+            store_format == identity.STORE_FORMAT
+            and identity.spiral_store_table_name(record.path) != table_name
+        ):
             raise SpiralStoreTableCollisionError(
                 f"it records path {list(record.path)}, whose table has another name"
             )
-        return record
+        return read
 
     # ── reading ──────────────────────────────────────────────────────────────
 
