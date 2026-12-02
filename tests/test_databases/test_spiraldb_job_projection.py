@@ -15,7 +15,7 @@ import copy
 import dataclasses
 import datetime
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -27,7 +27,7 @@ from orcapod.core.operators.static_output_pod import (
     BatchStreams,
     _RowsOfStream,  # pyright: ignore[reportPrivateUsage]  # main's sync output class
 )
-from orcapod.core.streams.arrow_table_stream import pending_whole_read
+from orcapod.core.streams.arrow_table_stream import ArrowTableStream, pending_whole_read
 from orcapod.core.sources import spiraldb_table_source as source_module
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.databases import spiraldb_connector as connector_module
@@ -1729,3 +1729,48 @@ def test_a_run_that_keeps_no_result_keeps_no_whole_source_batches(
     assert whole == ([6] if materialize_results else [])
     assert len(list(job.nodes["sx"].iter_data())) == 6
     assert len(list(job.nodes["sy"].iter_data())) == 6
+
+
+@pytest.mark.parametrize("replaced", ["async_iter_data", "snapshot_batch_streams"])
+def test_a_subclass_that_replaces_one_reader_keeps_mains_route(
+    project: Any, replaced: str
+) -> None:
+    """A keyed source subclass that replaces only its async reader, or only its
+    snapshot batches, is not read through its batches in an async job: it stays on
+    main's row route, so its own async reader runs, as on main (CodeRabbit on PR
+    #696). ``reads_snapshot_batches`` admits only a library source kind's exact
+    class (``table_is_rows``), so any subclass keeps main's route."""
+    calls: list[str] = []
+
+    class OwnReader(SpiralDBTableSource):
+        if replaced == "async_iter_data":
+
+            async def async_iter_data(  # pyright: ignore[reportImplicitOverride]  # the reader under test
+                self,
+            ) -> AsyncIterator[tuple[Any, Any]]:
+                calls.append("async")
+                for pair in list(self.iter_data())[:2]:
+                    yield pair
+
+        else:
+
+            def snapshot_batch_streams(  # pyright: ignore[reportImplicitOverride]  # the batches under test
+                self,
+            ) -> Iterator[ArrowTableStream]:
+                calls.append("snapshot")
+                return super().snapshot_batch_streams()
+
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        OwnReader("p", "wide", tag_only_columns=True).select_data_columns(
+            ["x"], label="sx"
+        )
+    job.run(orchestrator=AsyncPipelineOrchestrator())
+    rows = len(list(job.nodes["sx"].iter_data()))
+    if replaced == "async_iter_data":
+        assert calls == ["async"]
+        assert rows == 2
+    else:
+        # Main reads it through the inherited async reader, never its batches.
+        assert calls == []
+        assert rows == 6
