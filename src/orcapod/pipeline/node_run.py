@@ -14,7 +14,10 @@ the commit ``job.run()`` makes.
 
 from __future__ import annotations
 
+import contextlib
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -132,7 +135,7 @@ def refuse_unloadable_inputs(node: Any) -> None:
         )
 
 
-def _databases(nodes: list[Any]) -> list[ArrowDatabaseProtocol]:
+def _databases(nodes: Iterable[Any]) -> list[ArrowDatabaseProtocol]:
     """The distinct databases the given nodes write to, each node's results first.
 
     A function node's result database comes before its pipeline database, so the
@@ -140,12 +143,14 @@ def _databases(nodes: list[Any]) -> list[ArrowDatabaseProtocol]:
     also when the results are in a separate database (ITL-1408).
     """
     found: list[ArrowDatabaseProtocol] = []
+    seen: set[int] = set()
     for node in nodes:
         pipeline_database = getattr(node, "_pipeline_database", None)
         cached_pod = getattr(node, "_cached_function_pod", None)
         result_database = getattr(cached_pod, "result_database", None)
         for database in (result_database, pipeline_database):
-            if database is not None and not any(database is d for d in found):
+            if database is not None and id(database) not in seen:
+                seen.add(id(database))
                 found.append(database)
     return found
 
@@ -213,18 +218,20 @@ def run_sources(streams: Iterable[Any]) -> list[Any]:
 def _cache_databases(streams: Iterable[Any]) -> list[Any]:
     """The databases of every ``CachedSource`` feeding ``streams`` (a cached source
     writes its cache when it is checked or read), through wrapped sources and streams.
+
+    Each stream is visited once (linear in the size of the graph).
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.cached_source import CachedSource
 
     found: list[Any] = []
-    visited: list[Any] = []
-    pending = list(streams)
+    visited: set[int] = set()
+    pending = deque(streams)
     while pending:
-        stream = pending.pop(0)
-        if any(stream is seen for seen in visited):
+        stream = pending.popleft()
+        if id(stream) in visited:
             continue
-        visited.append(stream)
+        visited.add(id(stream))
         if isinstance(stream, SourceJobNode):
             if stream.bound_source is not None:
                 pending.append(stream.bound_source)
@@ -237,17 +244,51 @@ def _cache_databases(streams: Iterable[Any]) -> list[Any]:
     return found
 
 
-def _job_nodes_under(target: Any) -> list[Any]:
-    """``target`` and every job node it depends on."""
+def _job_nodes_under(targets: Iterable[Any]) -> list[Any]:
+    """Every job node among ``targets`` and the job nodes they depend on, once each.
+
+    One walk shared by all targets (linear in the size of the graph).
+    """
     found: list[Any] = []
-    pending = [target]
+    visited: set[int] = set()
+    pending = list(targets)
     while pending:
         node = pending.pop()
-        if any(node is seen for seen in found) or not _is_job_node(node):
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
+        if not _is_job_node(node):
             continue
         found.append(node)
         pending.extend(getattr(node, "upstreams", ()))
     return found
+
+
+def store_scope_databases(
+    streams: Sequence[Any], *, load_only: bool, databases: Iterable[Any] = ()
+) -> list[Any]:
+    """The databases a run may write, for its writer leases (``store_write_scope``).
+
+    A full run may write ``databases`` (a job's database and result database), the
+    databases of the job nodes in ``streams`` and of every job node they depend on, and
+    the cache of every ``CachedSource`` feeding them. A load-only run writes none of
+    the nodes' databases; it may still write a cached source's cache, which takes in
+    new rows when checked or read. Each node is visited once.
+
+    Args:
+        streams: The nodes of the run, or the node whose ``run()`` it is.
+        load_only: Whether the run is load-only.
+        databases: The job's own databases, for a full run.
+
+    Returns:
+        The databases, in the order met (repeats are left to ``store_writes``).
+    """
+    written: list[Any] = []
+    if not load_only:
+        written.extend(databases)
+        written.extend(_databases(_job_nodes_under(streams)))
+    written.extend(_cache_databases(streams))
+    return written
 
 
 def store_write_scope(
@@ -256,15 +297,13 @@ def store_write_scope(
     load_only: bool,
     databases: Iterable[Any] = (),
     owner: str | None = None,
-) -> Any:
+) -> AbstractContextManager[None]:
     """The writer leases a run holds on the SpiralDB stores it may write (ITL-1844).
 
-    A full run may write ``databases`` (a job's database and result database), the
-    databases of the job nodes in ``streams`` and of every job node they depend on, and
-    the cache of every ``CachedSource`` feeding them. A load-only run writes none of
-    the nodes' databases; it may still write a cached source's cache, which takes in
-    new rows when checked or read. Entered before the run checks its sources
-    (``spiraldb_write_scope.store_writes``).
+    The run may write the databases ``store_scope_databases`` lists. Entered before the
+    run checks its sources (``spiraldb_write_scope.store_writes``). When no SpiralDB
+    store connector exists in the process, no run can write a store: nothing is walked
+    and the scope holds nothing.
 
     Args:
         streams: The nodes of the run, or the node whose ``run()`` it is.
@@ -276,14 +315,13 @@ def store_write_scope(
     Returns:
         The context manager that holds the leases.
     """
+    from orcapod.databases.spiraldb_store_registry import any_store_connector
+
+    if not any_store_connector():
+        return contextlib.nullcontext()
     from orcapod.databases.spiraldb_write_scope import store_writes
 
-    written: list[Any] = []
-    if not load_only:
-        written.extend(databases)
-        nodes = [n for stream in streams for n in _job_nodes_under(stream)]
-        written.extend(_databases(nodes))
-    written.extend(_cache_databases(streams))
+    written = store_scope_databases(streams, load_only=load_only, databases=databases)
     if owner is None:
         owner = run_owner(_job_name(streams[0]) if streams else "")
     return store_writes(written, owner=owner)

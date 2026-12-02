@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import warnings
+import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -25,15 +26,22 @@ from orcapod.core.sources.cached_source import CachedSource
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
+    InMemoryArrowDatabase,
     SpiralDBConnector,
 )
 from orcapod.contexts import get_default_context
-from orcapod.databases import spiraldb_connector, spiraldb_lease
+from orcapod.databases import (
+    spiraldb_connector,
+    spiraldb_lease,
+    spiraldb_store_registry,
+    spiraldb_write_scope,
+)
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.spiraldb_write_scope import store_writes, take_lease
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import SpiralDBStoreLeaseRequiredError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.pipeline import node_run
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
@@ -715,8 +723,9 @@ def test_a_write_through_another_connector_during_a_run_is_refused() -> None:
 def test_an_interrupted_release_still_releases_every_other_lease(
     monkeypatch: pytest.MonkeyPatch, body_fails: bool
 ) -> None:
-    """A release interrupted (KeyboardInterrupt) does not skip the other leases; after a
-    successful body it is raised, after a failed one it is a note on the body's error."""
+    """A release interrupted (KeyboardInterrupt) does not skip the other leases, and the
+    interruption raises once every release was attempted: after a failed body too,
+    chained from the body's error (never only a note on it)."""
     real = spiraldb_lease.release
     interrupted: list[None] = []
 
@@ -729,10 +738,11 @@ def test_an_interrupted_release_still_releases_every_other_lease(
     monkeypatch.setattr(spiraldb_lease, "release", interrupt_first)
     databases = [_store("d"), _store("r")]
     if body_fails:
-        with pytest.raises(RuntimeError, match="body") as raised:
+        with pytest.raises(KeyboardInterrupt) as raised:
             with store_writes(databases, owner="test"):
                 raise RuntimeError("body")
-        assert any("also failed" in n for n in getattr(raised.value, "__notes__", []))
+        cause = raised.value.__cause__
+        assert isinstance(cause, RuntimeError) and str(cause) == "body"
     else:
         with pytest.raises(KeyboardInterrupt):
             with store_writes(databases, owner="test"):
@@ -742,3 +752,93 @@ def test_an_interrupted_release_still_releases_every_other_lease(
     # in reverse order) can be taken again.
     _, again = take_lease(SpiralDBConnector("p", "d", store=True), "after")
     again()
+
+
+def test_a_job_with_no_store_connector_in_the_process_takes_no_lease_and_walks_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no SpiralDB store connector in the process, a run builds no lease scope and
+    walks no graph for one: every entry (sync, async, node run, load-only) on a job with
+    a cached source, a function node, a logged operator node and a sink."""
+    monkeypatch.setattr(spiraldb_store_registry, "_store_connectors", weakref.WeakSet())
+    walks: list[None] = []
+    real_walk = node_run.store_scope_databases
+
+    def counting_walk(*args: Any, **kwargs: Any) -> list[Any]:
+        walks.append(None)
+        return real_walk(*args, **kwargs)
+
+    def no_lease(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a lease scope was built")
+
+    monkeypatch.setattr(node_run, "store_scope_databases", counting_walk)
+    monkeypatch.setattr(spiraldb_write_scope, "store_writes", no_lease)
+    calls.clear()
+    delivered.clear()
+    job = _job(InMemoryArrowDatabase())
+    assert job.run().ok
+    job.run(orchestrator=AsyncPipelineOrchestrator())
+    asyncio.run(job.run_async())
+    job.nodes["select"].clear_cache()
+    job.nodes["select"].run()
+    job.run(load_only=True)
+    assert walks == []
+    assert calls != []
+
+
+def test_a_store_connector_in_the_process_makes_the_run_walk_for_leases(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The early return is only for a process without a store connector: with one, the
+    run walks its graph (and takes the store's lease, as the other tests show)."""
+    walks: list[None] = []
+    real_walk = node_run.store_scope_databases
+
+    def counting_walk(*args: Any, **kwargs: Any) -> list[Any]:
+        walks.append(None)
+        return real_walk(*args, **kwargs)
+
+    monkeypatch.setattr(node_run, "store_scope_databases", counting_walk)
+    store = _store()
+    assert spiraldb_store_registry.any_store_connector()
+    _ = _job(store).run()
+    assert len(walks) == 1
+    assert len(_lease_tables()) == 1
+
+
+def _select_chain(n: int, database: Any) -> PipelineJob:
+    job = PipelineJob(name="chain", database=database)
+    with job:
+        stream: Any = ArrowTableSource(
+            _rows(), tag_columns=["unit", "trial"], tag_only_columns=True, source_id="t"
+        )
+        for i in range(n):
+            names = ["x", "y"] if i % 2 == 0 else ["y", "x"]
+            stream = SelectDataColumns(names)(stream, label=f"s{i}")
+    return job
+
+
+@pytest.mark.parametrize("load_only", [False, True])
+def test_the_lease_walk_visits_each_node_a_bounded_number_of_times(
+    monkeypatch: pytest.MonkeyPatch, load_only: bool
+) -> None:
+    """The walk for a run's leases is linear in the graph: its attribute reads per node
+    stay the same from a 51-node chain to a 401-node one (it was quadratic)."""
+
+    def reads_per_node(n: int) -> float:
+        job = _select_chain(n, InMemoryArrowDatabase())
+        job.run()
+        nodes = list(job.nodes.values())
+        counted: list[None] = []
+
+        def counting_getattr(obj: Any, name: str, *default: Any) -> Any:
+            counted.append(None)
+            return getattr(obj, name, *default)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(node_run, "getattr", counting_getattr, raising=False)
+            node_run.store_scope_databases(nodes, load_only=load_only)
+        return len(counted) / len(nodes)
+
+    small, large = reads_per_node(50), reads_per_node(400)
+    assert large <= small * 1.1 + 0.5

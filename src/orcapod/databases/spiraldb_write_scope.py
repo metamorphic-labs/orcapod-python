@@ -58,9 +58,12 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
     Every lease is acquired before the body runs; a refused one releases those already
     taken and raises. Each lease is released when the body ends, also when it raises
     (or is cancelled or interrupted). Every release is attempted, also after one fails
-    or is interrupted. A release that fails after the body raised is added as a note to
-    the body's error; after a body that succeeded the first failure (an interruption
-    included) raises.
+    or is interrupted. An interruption of a release (``KeyboardInterrupt``,
+    ``CancelledError``, ``SystemExit``) is never swallowed: it raises once every release
+    was attempted, after a body that raised too (chained from the body's error, which
+    is its ``__cause__``). A release that fails with an error after the body raised is
+    added as a note to the body's error; after a body that succeeded the first failure
+    raises.
 
     Args:
         databases: The databases the run may write. Nothing happens when none is a
@@ -140,8 +143,12 @@ def _release_all(
 
     Args:
         held: The leases taken, with their connectors.
-        error: The body's error, which a failed release is noted on; ``None`` when the
-            body succeeded, and the first failed release then raises.
+        error: The body's error, which a release failing with an error is noted on;
+            ``None`` when the body succeeded, and the first failed release then raises.
+
+    Raises:
+        BaseException: The first interruption of a release (chained from the body's
+            error, if any), or after a successful body the first failed release.
     """
     failure: BaseException | None = None
     for connectors, check, release in reversed(held):
@@ -151,7 +158,8 @@ def _release_all(
         try:
             release()
         except BaseException as exc:  # noqa: BLE001  # an interrupted release too: every lease is released; failures are reported below
-            if error is not None:
+            interrupted = not isinstance(exc, Exception)
+            if error is not None and not (interrupted and isinstance(error, Exception)):
                 error.add_note(
                     f"Releasing the SpiralDB writer lease also failed: {exc}"
                 )
@@ -162,4 +170,8 @@ def _release_all(
                     f"Releasing another SpiralDB writer lease failed: {exc}"
                 )
     if failure is not None:
+        if error is not None:
+            # An interruption of a release after a body that failed with an error:
+            # the interruption stops the program, with the body's error as its cause.
+            raise failure from error
         raise failure

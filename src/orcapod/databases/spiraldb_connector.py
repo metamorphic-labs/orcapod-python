@@ -49,6 +49,7 @@ from orcapod.databases.spiraldb_schema_table import (
     describe_difference,
 )
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
+from orcapod.databases.spiraldb_store_registry import register_store_connector
 from orcapod.databases.spiraldb_store_tables import StoreTables
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import (
@@ -1028,6 +1029,8 @@ class SpiralDBConnector:
         self._store_mode = store
         self._store: StoreTables | None = None
         if store:
+            # A run looks for store leases only while a store connector exists.
+            register_store_connector(self)
             self._store = StoreTables(
                 sp,
                 project_id,
