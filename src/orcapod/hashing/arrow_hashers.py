@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -16,7 +17,7 @@ from orcapod.hashing.schema_cleaner import (
 )
 from orcapod.errors import MissingOptionalDependencyError, SpiralDBEntryMissingError
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
-from orcapod.hashing.prefetch import prefetch_table
+from orcapod.hashing.prefetch import prefetched_table
 from orcapod.hashing.visitors import SemanticHashingVisitor
 from orcapod.logical_types.canonical_form import storage_form_schema
 from orcapod.utils.arrow_utils import normalize_extension_columns
@@ -141,74 +142,80 @@ class StarfixArrowHasher:
         new_columns: list[pa.Array | pa.ChunkedArray] = []
         new_fields: list[pa.Field] = []
 
-        if table.num_rows > 1:
-            # Values whose hash needs a fetch are fetched together, not one per cell
-            # (ITL-1789); a one-row table's cell is fetched by its own hash.
-            prefetch_table(table, self._type_converter, self._semantic_hasher)
+        # Values whose hash needs a fetch are fetched together, not one per cell, and
+        # hashed from that batch (ITL-1789); a one-row table's cell is fetched by its
+        # own hash.
+        batch = (
+            prefetched_table(table, self._type_converter, self._semantic_hasher)
+            if table.num_rows > 1
+            else nullcontext()
+        )
+        with batch:
+            for i, field in enumerate(table.schema):
+                # Short-circuit: columns that cannot contain semantic types skip
+                # the costly Python round-trip. Extension types must pass through
+                # so visit_extension can process them.
+                process_values = (
+                    isinstance(field.type, pa.ExtensionType)
+                    or pa.types.is_struct(field.type)
+                    or pa.types.is_list(field.type)
+                    or pa.types.is_large_list(field.type)
+                    or pa.types.is_fixed_size_list(field.type)
+                    or pa.types.is_map(field.type)
+                )
+                if not process_values and b"ARROW:extension:name" not in (
+                    field.metadata or {}
+                ):
+                    new_columns.append(table.column(i))
+                    new_fields.append(field)
+                    continue
 
-        for i, field in enumerate(table.schema):
-            # Short-circuit: columns that cannot contain semantic types skip
-            # the costly Python round-trip. Extension types must pass through
-            # so visit_extension can process them.
-            process_values = (
-                isinstance(field.type, pa.ExtensionType)
-                or pa.types.is_struct(field.type)
-                or pa.types.is_list(field.type)
-                or pa.types.is_large_list(field.type)
-                or pa.types.is_fixed_size_list(field.type)
-                or pa.types.is_map(field.type)
-            )
-            if not process_values and b"ARROW:extension:name" not in (
-                field.metadata or {}
-            ):
-                new_columns.append(table.column(i))
-                new_fields.append(field)
-                continue
+                visitor = SemanticHashingVisitor(
+                    self._type_converter, self._semantic_hasher
+                )
 
-            visitor = SemanticHashingVisitor(
-                self._type_converter, self._semantic_hasher
-            )
+                try:
+                    # The hashed type is derived from the declared type alone, never
+                    # from a row: nested nullability, field metadata and list item
+                    # fields are kept, and a column hashes the same way whether it
+                    # holds data, nulls or no rows (ITL-942 I).
+                    # A value-hashed logical type keeps its identifier on the field, so
+                    # it is part of the hash also when the column holds no value
+                    # (ITL-967).
+                    new_field = visitor.hashed_field(field)
+                    column = table.column(i)
+                    if process_values:
+                        processed_data = [
+                            visitor.visit(field.type, value)[1]
+                            for value in column.to_pylist()
+                        ]
+                        new_columns.append(
+                            pa.array(processed_data, type=new_field.type)
+                        )
+                    else:
+                        new_columns.append(column)
+                    new_fields.append(new_field)
 
-            try:
-                # The hashed type is derived from the declared type alone, never
-                # from a row: nested nullability, field metadata and list item
-                # fields are kept, and a column hashes the same way whether it
-                # holds data, nulls or no rows (ITL-942 I).
-                # A value-hashed logical type keeps its identifier on the field, so
-                # it is part of the hash also when the column holds no value
-                # (ITL-967).
-                new_field = visitor.hashed_field(field)
-                column = table.column(i)
-                if process_values:
-                    processed_data = [
-                        visitor.visit(field.type, value)[1]
-                        for value in column.to_pylist()
-                    ]
-                    new_columns.append(pa.array(processed_data, type=new_field.type))
-                else:
-                    new_columns.append(column)
-                new_fields.append(new_field)
-
-            except SpiralDBEntryMissingError as exc:
-                # A value whose content is gone: raised as itself, so a node fails
-                # that row under its error policy (ITL-1789).
-                exc.add_note(f"in column {field.name!r}")
-                raise
-            except MissingOptionalDependencyError:
-                # A logical type whose library is not installed: raised as itself,
-                # naming the type and the package (the schema hash looks nothing up
-                # since ITL-640, so this is where such a column is first met).
-                raise
-            except LogicalTypeIdentifierError as exc:
-                # An identifier this installation cannot read: raised as itself,
-                # naming the column (met here first, as above).
-                if exc.column is not None:
+                except SpiralDBEntryMissingError as exc:
+                    # A value whose content is gone: raised as itself, so a node fails
+                    # that row under its error policy (ITL-1789).
+                    exc.add_note(f"in column {field.name!r}")
                     raise
-                raise exc.for_column(field.name) from exc
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Failed to process column '{field.name}': {exc}"
-                ) from exc
+                except MissingOptionalDependencyError:
+                    # A logical type whose library is not installed: raised as itself,
+                    # naming the type and the package (the schema hash looks nothing up
+                    # since ITL-640, so this is where such a column is first met).
+                    raise
+                except LogicalTypeIdentifierError as exc:
+                    # An identifier this installation cannot read: raised as itself,
+                    # naming the column (met here first, as above).
+                    if exc.column is not None:
+                        raise
+                    raise exc.for_column(field.name) from exc
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Failed to process column '{field.name}': {exc}"
+                    ) from exc
 
         intermediate = pa.table(
             new_columns,

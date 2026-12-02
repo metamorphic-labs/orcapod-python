@@ -20,6 +20,7 @@ load the fetching code when called.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
@@ -269,6 +270,26 @@ class SpiralDBEntry:
         from orcapod.core.sources.spiraldb_entries import prefetch_entries
 
         prefetch_entries(entries)
+
+    @staticmethod
+    def prefetched(entries: Iterable[SpiralDBEntry]) -> AbstractContextManager[None]:
+        """Fetch ``entries`` together, and hash them from that batch inside the block.
+
+        One SpiralDB scan per (service, table, version) for the entries the process
+        has not kept. Inside the ``with`` block, hashing one of ``entries`` uses what
+        this batch fetched (its content hash, that it is missing, or the error its
+        fetch raised, raised where it is hashed), whatever the process cache evicts
+        meanwhile.
+
+        Args:
+            entries: The references.
+
+        Returns:
+            A context manager.
+        """
+        from orcapod.core.sources.spiraldb_entries import prefetched_entries
+
+        return prefetched_entries(entries)
 
 
 class LogicalSpiralDBEntry(BaseLogicalType):

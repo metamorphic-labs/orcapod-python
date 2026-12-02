@@ -749,6 +749,33 @@ class SpiralDBSignInError(RuntimeError):
     """
 
 
+class SpiralDBUntrustedServiceError(PermissionError):
+    """A SpiralDB entry reference names a service this process did not reach itself.
+
+    A reference's service address is data: it can name any host. Its entry is read, or
+    hashed, with the process's own sign-in only at an address this process reached
+    through a ``SpiralDBConnector`` or a SpiralDB source it built (ITL-1789). Raised
+    before any client is made or credential taken. To read from another service, pass
+    a client of it (``entry.read(client=...)``, ``entry.scan(client=...)``).
+
+    Attributes:
+        service: The address the reference names.
+    """
+
+    def __init__(self, service: str) -> None:
+        self.service = service
+        super().__init__(
+            f"SpiralDB service {service!r} was not reached through a SpiralDBConnector "
+            "or a SpiralDB source built in this process, so it is not signed in to with "
+            "this process's sign-in. Build a source or connector of that service first, "
+            "or pass a client of it: entry.read(client=...)"
+        )
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the address (executors send errors across processes)."""
+        return (type(self), (self.service,), self.__dict__)
+
+
 class SpiralDBEntryMissingError(LookupError):
     """A SpiralDB entry reference names an entry its table version does not hold.
 

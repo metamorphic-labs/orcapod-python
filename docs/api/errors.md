@@ -136,6 +136,8 @@ These exceptions and warnings report storage, schema, and connector problems.
 
 ::: orcapod.errors.SpiralDBEntryMissingError
 
+::: orcapod.errors.SpiralDBUntrustedServiceError
+
 ## Feature availability and stability
 
 These exceptions and warnings report optional dependencies and features still in development.

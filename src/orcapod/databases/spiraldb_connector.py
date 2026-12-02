@@ -52,6 +52,7 @@ from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
 from orcapod.databases.spiraldb_store_tables import StoreTables
 from orcapod.errors import (
     NullInNonNullableColumnError,
+    SpiralDBUntrustedServiceError,
     SpiralDBWriteNotSupportedError,
     TableSchemaError,
     UnrecordedTableSchemaWarning,
@@ -492,35 +493,121 @@ def new_client() -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK client,
     return _client_for(None).sdk  # pyright: ignore[reportAny]
 
 
+def normalize_service_address(address: str) -> str:
+    """Return the form of a service address that two spellings of one address share.
+
+    The scheme and host are lower-cased, a port that is the scheme's default is dropped
+    and a trailing ``/`` is removed; the rest is kept as written.
+
+    Args:
+        address: A service address (an API URL).
+    """
+    parts = urllib.parse.urlsplit(address.strip())
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is not None and (scheme, port) not in (("https", 443), ("http", 80)):
+        host = f"{host}:{port}"
+    netloc = host
+    if parts.username is not None or parts.password is not None:
+        # An address with credentials in it is never one a connector reached.
+        netloc = f"{parts.netloc.rsplit('@', 1)[0]}@{host}"
+    return urllib.parse.urlunsplit(
+        (scheme, netloc, parts.path.rstrip("/"), parts.query, parts.fragment)
+    )
+
+
+_TRUSTED_SERVICES: set[str] = set()
+"""The service addresses (normalized) this process reached through a connector or a
+SpiralDB source it built: the only addresses a reference's own address may sign in to
+(``client_for_service``)."""
+
+_TRUSTED_SERVICES_LOCK = Lock()
+
+
+def trust_service(address: str) -> None:
+    """Record that this process reached the service at ``address`` through a connector
+    or a source it built, so that a reference read from it may sign in to it.
+
+    Args:
+        address: The service's address (its API URL).
+    """
+    with _TRUSTED_SERVICES_LOCK:
+        _TRUSTED_SERVICES.add(normalize_service_address(address))
+
+
+def forget_trusted_services() -> None:
+    """Forget every trusted address (``trust_service``) and the clients held for them."""
+    with _TRUSTED_SERVICES_LOCK:
+        _TRUSTED_SERVICES.clear()
+    clear_service_clients()
+
+
+def require_trusted_service(address: str) -> None:
+    """Refuse to sign in to ``address`` unless this process reached it itself.
+
+    A reference names the service it was read from; its address is data and can name
+    any host. Only an address this process reached through a ``SpiralDBConnector`` or a
+    SpiralDB source it built is signed in to with the process's own sign-in.
+
+    Args:
+        address: The service's address (its API URL).
+
+    Raises:
+        SpiralDBUntrustedServiceError: If this process reached no service at
+            ``address`` through a connector or source it built.
+    """
+    with _TRUSTED_SERVICES_LOCK:
+        trusted = normalize_service_address(address) in _TRUSTED_SERVICES
+    if not trusted:
+        raise SpiralDBUntrustedServiceError(address)
+
+
 def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
     """Return this process's spiral-sdk client of the service at ``service``.
 
-    The client is the one the connectors of that address and sign-in share
-    (``_client_for``), held here, for that sign-in only, so that it outlives them. Signed in as spiral-sdk signs
-    in (``SPIRAL_*`` environment variables, or a saved ``spiral login``); it never asks
-    a person to sign in.
+    Only an address this process reached through a connector or source it built is
+    signed in to (``require_trusted_service``); the check comes before any client or
+    credential is taken. The client is the one the connectors of that address and
+    sign-in share (``_client_for``), held here, for that sign-in only, so that it
+    outlives them; one client per address is held, the latest sign-in's. Signed in as
+    spiral-sdk signs in (``SPIRAL_*`` environment variables, or a saved ``spiral
+    login``); it never asks a person to sign in.
 
     Args:
         service: The service's address (its API URL).
 
     Raises:
+        SpiralDBUntrustedServiceError: If ``service`` is not a trusted address.
         SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
         ImportError: If spiral-sdk is not installed.
     """
+    require_trusted_service(service)
+    address = normalize_service_address(service)
     sign_in = _sign_in_key()
     if sign_in is None:
         # Whose sign-in it is cannot be told: nothing is held for a later call.
         return _client_for({"server.url": service}).sdk  # pyright: ignore[reportAny]
     with _SERVICE_CLIENTS_LOCK:
-        held = _SERVICE_CLIENTS.get((service, sign_in))
-    if held is not None and held[0] == os.getpid() and not held[1].health.failed:
-        return held[1].sdk  # pyright: ignore[reportAny]
+        held = _SERVICE_CLIENTS.get(address)
+    if (
+        held is not None
+        and held[0] == sign_in
+        and held[1] == os.getpid()
+        and not held[2].health.failed
+    ):
+        return held[2].sdk  # pyright: ignore[reportAny]
     shared = _client_for({"server.url": service})
     if _sign_in_key() != sign_in:
         # The sign-in changed meanwhile: whose client it is is not known.
         return shared.sdk  # pyright: ignore[reportAny]
     with _SERVICE_CLIENTS_LOCK:
-        _SERVICE_CLIENTS[(service, sign_in)] = (os.getpid(), shared)
+        _SERVICE_CLIENTS[address] = (sign_in, os.getpid(), shared)
     return shared.sdk  # pyright: ignore[reportAny]
 
 
@@ -533,9 +620,10 @@ def sign_in_scope() -> object | None:
     return _sign_in_key()  # pyright: ignore[reportAny]
 
 
-_SERVICE_CLIENTS: dict[tuple[str, Any], tuple[int, _SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
-"""The clients ``client_for_service`` holds, by address and sign-in, with the process
-that got them: a changed sign-in never reuses one."""
+_SERVICE_CLIENTS: dict[str, tuple[Any, int, _SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
+"""The clients ``client_for_service`` holds: one per trusted address (normalized), with
+the sign-in and the process that got it. A changed sign-in never reuses one; it replaces
+it."""
 
 _SERVICE_CLIENTS_LOCK = Lock()
 
@@ -1167,6 +1255,8 @@ class SpiralDBConnector:
         shared = _client_for(overrides)
         self._shared = shared
         self._client = client = shared.sdk
+        # References read through this connector may sign in to its service.
+        trust_service(service_address(client))
         # Kept after close(): a read may end after it.
         self._health = health = shared.health
         self._pid = os.getpid()

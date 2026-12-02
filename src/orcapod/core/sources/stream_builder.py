@@ -34,7 +34,7 @@ from orcapod.logical_types.canonical_form import (
     EXTENSION_METADATA_KEY,
     EXTENSION_NAME_KEY,
 )
-from orcapod.hashing.prefetch import fetching_columns
+from orcapod.hashing.prefetch import fetching_columns, prefetched_columns
 from orcapod.logical_types.identifier import LogicalTypeIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import ContentHash
@@ -983,6 +983,24 @@ class SourceStreamBuilder:
             self._data_context.type_converter,
             self._data_context.semantic_hasher,
         )
+        nested = sorted(
+            set(fetching)
+            - set(
+                prefetched_columns(
+                    table.schema,
+                    self._data_context.type_converter,
+                    self._data_context.semantic_hasher,
+                )
+            )
+        )
+        if nested:
+            raise InputValidationError(
+                f"column(s) {nested} hold SpiralDB entry references inside a struct, "
+                "a map or a user class: a reference is supported only as a column's "
+                "own type, or inside a list there (its hash is its entry's content, "
+                "which is fetched for a column's references). Hold the references in "
+                "a column of their own."
+            )
         table_hash: ContentHash | None = None
         if fetching:
             if source_name is None:

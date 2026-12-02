@@ -19,6 +19,7 @@ import pytest
 
 import orcapod as op
 from orcapod import function_pod
+from orcapod.errors import InputValidationError
 from orcapod.logical_types.identifier import logical_type_identifier
 from orcapod.logical_types.spiraldb_entry_type import (
     SPIRALDB_ENTRY_HASH_LABEL,
@@ -287,23 +288,118 @@ class _HoldsAHolder:
     name: str
 
 
-def test_a_source_over_references_inside_user_classes_needs_a_source_id():
-    """CodeRabbit on PR 680 (prefetch.py:206): a reference inside a column (a user
-    class's field, also one level further down) fetches when hashed, so such a source
-    has no default source id either; with one, it builds without fetching."""
-    rows: Any = [
-        {
-            "id": 1,
-            "plain": 3,
-            "held": _HoldsAReference(_entry(), 1),
-            "deep": _HoldsAHolder(_HoldsAReference(_entry(version=8), 2), "x"),
-        }
-    ]
-    with pytest.raises(ValueError, match=r"\['deep', 'held'\].*source_id"):
+@dataclass
+class _HoldsReferences:
+    """A user class with a list of entry references."""
+
+    refs: list[SpiralDBEntry]
+
+
+@op.dataclass
+class _StructuralHolder:
+    """A structural class with a field of entry references."""
+
+    ref: SpiralDBEntry
+
+
+@dataclass
+class _Plain:
+    """A user class of plain fields."""
+
+    count: int
+    name: str
+
+
+_REFUSED = r"declares a SpiralDBEntry inside a field.*column of its own"
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("held", _HoldsAReference(_entry(), 1)),
+        ("deep", _HoldsAHolder(_HoldsAReference(_entry(version=8), 2), "x")),
+        ("listed", _HoldsReferences([_entry(), _entry(version=8)])),
+        ("structural", _StructuralHolder(_entry())),
+    ],
+)
+def test_a_reference_inside_a_user_class_is_refused(column: str, value: Any):
+    """Review B6 of fd64224: a reference inside a user class (a field, a nested class's
+    field, a list field, a structural class) would hash as its stored fields, not its
+    entry's content; it is refused where the class is declared, with or without a
+    source id, beside a plain column and a column of references."""
+    rows: Any = [{"id": 1, "plain": 3, "ref": _entry(column="x"), column: value}]
+    with pytest.raises(ValueError, match=_REFUSED):
+        DictSource(rows, tag_columns=["id"], tag_only_columns=True, source_id="held")
+    with pytest.raises(ValueError, match=_REFUSED):
         DictSource(rows, tag_columns=["id"], tag_only_columns=True)
-    source = DictSource(
-        rows, tag_columns=["id"], tag_only_columns=True, source_id="held"
+
+
+def test_a_function_declaring_a_reference_inside_a_user_class_is_refused():
+    """Review B6 of fd64224: a function pod taking or returning such a class is
+    refused where it is declared, for an input and for an output."""
+    with pytest.raises(ValueError, match=_REFUSED):
+
+        @function_pod(output_keys=("n",))
+        def takes(plain: int, held: _HoldsAReference) -> int:
+            return held.count + plain
+
+    with pytest.raises(ValueError, match=_REFUSED):
+
+        @function_pod(output_keys=("n", "held"))
+        def returns(n: int) -> tuple[int, _HoldsReferences]:
+            return n, _HoldsReferences([])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"a": _entry(), "b": _entry(version=8)}, (_entry(), 1)],
+    ids=["dict", "tuple"],
+)
+def test_a_reference_in_a_dict_or_tuple_is_refused(value: Any):
+    """Review B6 of fd64224: a dict value or a tuple field holding a reference is
+    refused where its type is converted, as any logical type there (a tuple of a
+    logical type is not supported at all)."""
+    rows: Any = [{"id": 1, "plain": 3, "held": value}]
+    refused = "cannot be a dict key or value or a tuple|Unsupported annotation: tuple"
+    with pytest.raises(ValueError, match=refused):
+        DictSource(rows, tag_columns=["id"], tag_only_columns=True, source_id="held")
+
+
+def test_an_arrow_struct_holding_references_is_refused():
+    """Review B6 of fd64224: an Arrow table whose struct or map column holds references
+    is refused when its source is built, naming the columns in name order; a list of
+    references in a column is accepted."""
+    refs = _reference_array(_entry(), _entry(version=8))
+    struct = pa.StructArray.from_arrays([refs, pa.array([1, 2])], names=["ref", "n"])
+    table = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int64()),
+            "z_held": struct,
+            "a_held": struct,
+            "plain": pa.array([3, 4], pa.int64()),
+        }
     )
+    with pytest.raises(InputValidationError, match=r"\['a_held', 'z_held'\]"):
+        ArrowTableSource(
+            table, tag_columns=["id"], tag_only_columns=True, source_id="s"
+        )
+    rows: list[dict[str, Any]] = [
+        {"id": 1, "refs": [_entry(), _entry(version=8)], "plain": 3}
+    ]
+    listed = DictSource(
+        rows,
+        tag_columns=["id"],
+        tag_only_columns=True,
+        source_id="listed",
+    )
+    assert listed.as_table().num_rows == 1
+
+
+def test_a_user_class_without_references_is_unchanged():
+    """Review B6 of fd64224: the refusal concerns references only: a user class of
+    plain fields and a column of references build side by side, and the class's
+    identity does not move (its golden values are checked by the golden tests)."""
+
+    rows: Any = [{"id": 1, "held": _Plain(1, "a"), "ref": _entry()}]
+    source = DictSource(rows, tag_columns=["id"], tag_only_columns=True, source_id="p")
     assert source.as_table().num_rows == 1
-    plain: Any = [{"id": 1, "plain": 3}]
-    assert DictSource(plain, tag_columns=["id"], tag_only_columns=True).source_id

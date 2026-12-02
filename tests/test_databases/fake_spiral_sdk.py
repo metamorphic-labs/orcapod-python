@@ -1352,14 +1352,15 @@ class ExternalProject:
 def install(root: Path | str):
     """Route Orcapod's SpiralDB calls to the fake, with tables stored under ``root``.
 
-    The process's SpiralDB entry cache and its clients by service address start empty
-    and are emptied again at the end, so no test sees another's entries or store.
+    The process's SpiralDB entry cache, its trusted service addresses and its clients by
+    service address start empty and are emptied again at the end, so no test sees
+    another's entries or store.
     """
     from orcapod.core.sources.spiraldb_entries import clear_entry_cache
-    from orcapod.databases.spiraldb_connector import clear_service_clients
+    from orcapod.databases.spiraldb_connector import forget_trusted_services
 
     clear_entry_cache()
-    clear_service_clients()
+    forget_trusted_services()
     try:
         with (
             patch.dict(os.environ, {_ROOT_ENV: str(root)}),
@@ -1373,7 +1374,7 @@ def install(root: Path | str):
             yield
     finally:
         clear_entry_cache()
-        clear_service_clients()
+        forget_trusted_services()
 
 
 def migrate(

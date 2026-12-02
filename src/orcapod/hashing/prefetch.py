@@ -3,19 +3,21 @@
 Some value hashes need something fetched from elsewhere first: a ``SpiralDBEntry``'s hash
 is the hash of its entry's content, read from SpiralDB. Hashing rows one by one would
 fetch one value per row. A value handler that can fetch many values together implements
-``PrefetchingHandlerProtocol``; before rows are hashed one by one, ``prefetch_rows``
-(rows) or ``prefetch_table`` (a table) hands it every value of its columns at once.
-Prefetching changes no hash: it only fills the handler's own cache.
+``PrefetchingHandlerProtocol``; rows are hashed one by one inside ``prefetched_rows``
+(rows) or ``prefetched_table`` (a table), which hands it every value of its columns at
+once and keeps what was fetched for that batch while it is hashed. Prefetching changes
+no hash.
 
 Only top-level columns are looked at: a column of such a logical type, or a native
-container (``list[T]``, ``set[T]``) of one, at any depth. A value anywhere else (inside a
-struct) is fetched on its own when hashed.
+container (``list[T]``, ``set[T]``) of one, at any depth. Such a value is refused
+anywhere else (inside a struct, a user class or a map: ITL-1789).
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import pyarrow as pa
@@ -43,14 +45,18 @@ class ExtensionLookupProtocol(Protocol):
 
 @runtime_checkable
 class PrefetchingHandlerProtocol(Protocol):
-    """A value handler that can fetch many values' inputs together (``prefetch``)."""
+    """A value handler that can fetch many values' inputs together (``prefetched``)."""
 
-    def prefetch(self, values: Sequence[object]) -> None:
-        """Fetch what hashing ``values`` needs, together, into the handler's cache.
+    def prefetched(self, values: Sequence[object]) -> AbstractContextManager[None]:
+        """Fetch what hashing ``values`` needs, together; inside the block, hashing
+        one of ``values`` uses what was fetched.
 
         Args:
             values: Python values of the handler's type; a value it does not fetch
                 for is ignored.
+
+        Returns:
+            A context manager: the batch lasts while it is entered.
         """
         ...
 
@@ -175,10 +181,13 @@ class _Batches:
     def add(self, handler: PrefetchingHandlerProtocol, values: list[object]) -> None:
         self._values.setdefault(id(handler), (handler, []))[1].extend(values)
 
-    def prefetch(self) -> None:
-        for handler, values in self._values.values():
-            if values:
-                handler.prefetch(values)
+    @contextmanager
+    def prefetched(self) -> Iterator[None]:
+        with ExitStack() as stack:
+            for handler, values in self._values.values():
+                if values:
+                    _ = stack.enter_context(handler.prefetched(values))
+            yield
 
 
 def _flatten(values: list[Any], depth: int) -> list[Any]:
@@ -188,39 +197,43 @@ def _flatten(values: list[Any], depth: int) -> list[Any]:
     return [value for value in values if value is not None]  # pyright: ignore[reportAny]
 
 
-def prefetch_table(
+@contextmanager
+def prefetched_table(
     table: pa.Table | pa.RecordBatch,
     type_converter: ExtensionLookupProtocol,
     semantic_hasher: SemanticHasherProtocol,
-) -> None:
-    """Hand every prefetching handler all the values of its columns of ``table``.
+) -> Iterator[None]:
+    """Hand every prefetching handler all the values of its columns of ``table``; hash
+    the table inside the block.
 
     Args:
         table: The table about to be hashed.
         type_converter: The data context's type converter.
         semantic_hasher: The data context's semantic hasher (its handler registry).
     """
-    if table.num_rows == 0:
-        return
     batches = _Batches()
-    for index, field in enumerate(table.schema):
-        found = _prefetching(field.type, type_converter, semantic_hasher)
-        if found is None:
-            continue
-        stored = _flatten(table.column(index).to_pylist(), found.depth)
-        batches.add(
-            found.handler,
-            [found.logical_type.storage_to_python(value) for value in stored],  # pyright: ignore[reportAny]
-        )
-    batches.prefetch()
+    if table.num_rows:
+        for index, field in enumerate(table.schema):
+            found = _prefetching(field.type, type_converter, semantic_hasher)
+            if found is None:
+                continue
+            stored = _flatten(table.column(index).to_pylist(), found.depth)
+            batches.add(
+                found.handler,
+                [found.logical_type.storage_to_python(value) for value in stored],  # pyright: ignore[reportAny]
+            )
+    with batches.prefetched():
+        yield
 
 
-def prefetch_rows(
+@contextmanager
+def prefetched_rows(
     rows: Sequence[DataProtocol],
     type_converter: ExtensionLookupProtocol,
     semantic_hasher: SemanticHasherProtocol,
-) -> None:
-    """Hand every prefetching handler all the values of its columns in ``rows``.
+) -> Iterator[None]:
+    """Hand every prefetching handler all the values of its columns in ``rows``; hash
+    the rows inside the block.
 
     The columns are found from the first row's Arrow schema (the rows of one stream
     share it).
@@ -232,20 +245,42 @@ def prefetch_rows(
         semantic_hasher: The data context's semantic hasher (its handler registry).
     """
     payloads = list(rows)
-    if not payloads:
-        return
     batches = _Batches()
-    for field in payloads[0].arrow_schema():
-        found = _prefetching(field.type, type_converter, semantic_hasher)
-        if found is None:
-            continue
-        batches.add(
-            found.handler,
-            _flatten(
-                [row[field.name] for row in payloads if field.name in row], found.depth
-            ),
-        )
-    batches.prefetch()
+    if payloads:
+        for field in payloads[0].arrow_schema():
+            found = _prefetching(field.type, type_converter, semantic_hasher)
+            if found is None:
+                continue
+            batches.add(
+                found.handler,
+                _flatten(
+                    [row[field.name] for row in payloads if field.name in row],
+                    found.depth,
+                ),
+            )
+    with batches.prefetched():
+        yield
+
+
+def prefetched_columns(
+    schema: pa.Schema,
+    type_converter: ExtensionLookupProtocol,
+    semantic_hasher: SemanticHasherProtocol,
+) -> list[str]:
+    """Return the top-level columns whose values are prefetched (``prefetched_rows``),
+    in name order: a column of a prefetching logical type, or a native container of
+    one.
+
+    Args:
+        schema: The rows' schema.
+        type_converter: The data context's type converter.
+        semantic_hasher: The data context's semantic hasher (its handler registry).
+    """
+    return sorted(
+        field.name
+        for field in schema
+        if _prefetching(field.type, type_converter, semantic_hasher) is not None
+    )
 
 
 def fetching_columns(

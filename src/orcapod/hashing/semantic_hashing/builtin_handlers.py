@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Sequence
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -115,7 +116,7 @@ class SpiralDBEntryHandler:
     The hash is ``entry_content_hash`` of the entry's value as SpiralDB holds it, labelled
     ``SPIRALDB_ENTRY_HASH_LABEL``; the reference's own fields (table, version, key,
     column, service) are not part of it. The value is fetched once per process; a node
-    fetches the entries of many rows together through ``prefetch`` first.
+    fetches the entries of many rows together through ``prefetched`` first.
     """
 
     EXTENSION_NAME = SPIRALDB_ENTRY_EXTENSION_NAME
@@ -141,13 +142,19 @@ class SpiralDBEntryHandler:
             f"SpiralDBEntryHandler: expected SpiralDBEntry, got {type(obj)!r}"
         )
 
-    def prefetch(self, values: Sequence[object]) -> None:
-        """Fetch the entries of ``values`` together, before they are hashed one by one.
+    def prefetched(self, values: Sequence[object]) -> AbstractContextManager[None]:
+        """Fetch the entries of ``values`` together; inside the block they are hashed
+        from that batch (``SpiralDBEntry.prefetched``).
 
         Args:
             values: ``SpiralDBEntry`` references; anything else is left to ``handle``.
+
+        Returns:
+            A context manager.
         """
-        SpiralDBEntry.prefetch(v for v in values if isinstance(v, SpiralDBEntry))
+        return SpiralDBEntry.prefetched(
+            v for v in values if isinstance(v, SpiralDBEntry)
+        )
 
 
 class BytesHandler:
