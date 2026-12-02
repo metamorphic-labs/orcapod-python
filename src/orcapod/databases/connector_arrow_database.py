@@ -484,7 +484,14 @@ class ConnectorArrowDatabase:
     def _get_committed_table(
         self, record_path: tuple[str, ...], *, schema: str | None
     ) -> pa.Table | None:
-        """Fetch all committed records for a path from the connector."""
+        """Fetch all committed records for a path from the connector.
+
+        Raises:
+            OrcapodDatabaseReadError: If the table exists and cannot be read, on
+                every connector: a lookup that cannot read the stored table fails
+                the run rather than one row (``job.run``'s contract for an
+                unreadable stored table), as ``get_table_schema`` does.
+        """
         full_path = self._path_prefix + record_path
         table_name = self._path_to_table_name(full_path)
         self._require_table_name(table_name)
@@ -492,17 +499,20 @@ class ConnectorArrowDatabase:
         if table is None:
             return None
         schema, name = table
-        if (store := self._spiral) is not None:
-            batches = list(store.scan(name))
-            return pa.Table.from_batches(batches) if batches else None
-        batches = list(
-            self._connector.iter_batches(
-                f"SELECT * FROM {sql_table_identifier(name, schema)}"
-            )
-        )
-        if not batches:
-            return None
-        return pa.Table.from_batches(batches)
+        try:
+            if (store := self._spiral) is not None:
+                batches = list(store.scan(name))
+            else:
+                batches = list(
+                    self._connector.iter_batches(
+                        f"SELECT * FROM {sql_table_identifier(name, schema)}"
+                    )
+                )
+        except OrcapodDatabaseError:
+            raise
+        except Exception as exc:
+            raise OrcapodDatabaseReadError(table_name, full_path) from exc
+        return pa.Table.from_batches(batches) if batches else None
 
     def _stored_conflicts(
         self, table: tuple[str | None, str], input_ids: set[bytes]
@@ -1282,7 +1292,14 @@ class ConnectorArrowDatabase:
         existing = self._stored_columns(table_name, schema) if table_exists else None
         check = self._pending_commits.schema_check(record_key)
         if check is not None:
-            schema_now = pending.schema if existing is None else pa.schema(existing)
+            if existing is None:
+                schema_now = pending.schema
+            elif store is not None:
+                # As recorded: field and schema metadata included, as
+                # ``get_table_schema`` gives it.
+                schema_now = store.arrow_schema(table_name)
+            else:
+                schema_now = pa.schema(existing)
             if store is None:
                 check(schema_now)
             else:

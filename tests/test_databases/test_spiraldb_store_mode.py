@@ -32,10 +32,12 @@ from orcapod.databases.spiral_store_identity import SpiralStoreTableCollisionErr
 from orcapod.databases.spiraldb_store_tables import StoreTables
 from orcapod.errors import (
     InputValidationError,
+    OrcapodDatabaseReadError,
     SideEffectLogDataContextError,
     SpiralDBWriteNotSupportedError,
 )
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.pipeline.observer import NoOpObserver
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource, DictSource
 from orcapod.types import CacheMode
@@ -2013,3 +2015,112 @@ def test_a_store_mode_add_flush_and_listing_raise_no_keyed_table_deprecation(
         with pytest.raises(DeprecationWarning, match="Keyed tables are deprecated"):
             _ = _table(identity.spiral_store_table_name(RESULT))
     assert called.keys() == {"_open_keyed_table_by_id", "_create_keyed_table"}
+
+
+class _CrashRecorder(NoOpObserver):
+    """Records every row an orchestrator reports as crashed."""
+
+    def __init__(self) -> None:
+        self.crashed: list[Exception] = []
+
+    def on_data_crash(
+        self, node_label: str, tag: Any, data: Any, error: Exception
+    ) -> None:
+        self.crashed.append(error)
+
+
+@pytest.mark.usefixtures("root", "_cleared")
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_a_stored_table_a_lookup_cannot_read_fails_a_continue_run(
+    orchestrator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read failure is the run's, never one row's, under ``error_policy="continue"``."""
+    run = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
+
+    def build() -> Any:
+        job = PipelineJob(name=JOB, database=ConnectorArrowDatabase(store()))
+        with job:
+            source = DictSource(
+                data=SOURCE_ROWS,
+                tag_columns=["k"],
+                tag_only_columns=True,
+                source_id="src",
+            )
+            _ = double.pod(source, label="dbl")
+        return job
+
+    _ = build().run(orchestrator=run[orchestrator](error_policy="continue"))
+    calls.clear()
+
+    def unreadable(self: StoreTables, table_name: str) -> Iterator[pa.RecordBatch]:
+        raise RuntimeError("the service could not read the table")
+
+    monkeypatch.setattr(StoreTables, "scan", unreadable)
+    observer = _CrashRecorder()
+    with pytest.raises(OrcapodDatabaseReadError) as raised:
+        _ = build().run(
+            orchestrator=run[orchestrator](error_policy="continue"), observer=observer
+        )
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    assert observer.crashed == [] and calls == []
+
+
+@pytest.mark.usefixtures("root")
+def test_a_table_left_empty_by_a_failed_first_write_is_not_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recorded, then its first append failed: no rows, so nothing stored there."""
+    db = ConnectorArrowDatabase(store())
+
+    def failing(self: StoreTables, table: Any, found: Any, encoded: pa.Table) -> None:
+        raise RuntimeError("the append failed")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(StoreTables, "_append", failing)
+        with pytest.raises(Exception, match="the append failed"):
+            db.add_records(
+                RESULT, rows(["r0"]), record_id_column="__record_id", flush=True
+            )
+    assert identity.spiral_store_table_name(RESULT) in [t["name"] for t in _tables()]
+    fresh = ConnectorArrowDatabase(store())
+    assert fresh.list_table_paths(("my_fn",)) == []
+    assert tables_of_another_layout(fresh, ("my_fn",), result_revision="rev1") == []
+    # Pending rows are listed; once written, the table is listed by its rows.
+    fresh.add_records(RESULT, rows(["r0"]), record_id_column="__record_id")
+    assert fresh.list_table_paths(("my_fn",)) == [RESULT]
+    fresh.flush()
+    assert ConnectorArrowDatabase(store()).list_table_paths(("my_fn",)) == [RESULT]
+
+
+@pytest.mark.usefixtures("root")
+def test_an_empty_table_of_another_store_format_is_not_listed() -> None:
+    metadata = {
+        **identity.store_table_metadata(OTHER, CONTEXT),
+        identity.STORE_KEY: OTHER_FORMAT.encode(),
+    }
+    _make_table(identity.spiral_store_table_name(OTHER), metadata, with_rows=False)
+    assert ConnectorArrowDatabase(store()).list_table_paths(("my_fn",)) == []
+
+
+@pytest.mark.usefixtures("root")
+def test_the_commit_guard_is_given_the_recorded_schema_with_its_metadata() -> None:
+    """The schema check at the commit sees field metadata, as ``get_table_schema``."""
+
+    def with_metadata(table: pa.Table) -> pa.Table:
+        fields = [
+            f.with_metadata({b"unit": b"mm"}) if f.name == "a.b" else f
+            for f in table.schema
+        ]
+        return table.cast(pa.schema(fields))
+
+    db = ConnectorArrowDatabase(store())
+    _add(db, with_metadata(rows(["r0"])), flush=True)
+    _add(db, with_metadata(rows(["r1"], offset=1)))
+    seen: list[pa.Schema] = []
+    with db.guard_table_schema(RESULT, seen.append):
+        db.flush()
+    assert len(seen) == 1
+    assert seen[0].field("a.b").metadata == {b"unit": b"mm"}
+    recorded = db.get_table_schema(RESULT)
+    assert recorded is not None
+    assert seen[0].equals(recorded, check_metadata=True)
