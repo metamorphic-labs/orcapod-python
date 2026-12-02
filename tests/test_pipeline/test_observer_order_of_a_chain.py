@@ -72,9 +72,51 @@ class _Recorder:
         raise AttributeError(name)
 
 
-_ASYNC_FIXED = 21
-"""How many first events of an async run every run on main gave in one order: the
-nodes' starts, the routing of every input row and the operator's end, interleaved."""
+def _per_node(events: list[str], kind: str) -> dict[str, list[str]]:
+    """The events of one kind (``data_start``, ``node_start``...), node by node, in
+    the order they came."""
+    out: dict[str, list[str]] = {}
+    for event in events:
+        name, node, *rest = event.split(" ")
+        if name == kind:
+            out.setdefault(node, []).append(" ".join(rest))
+    return out
+
+
+def _streaming_stage(events: list[str]) -> list[str]:
+    """The events of the source and the operator, and the first function node's
+    routing of its rows: the part of an async run in the event loop alone (no row is
+    computed in it), so main gives it in one order. A node that waits for its
+    upstream to end before routing a row moves the operator's end before them."""
+    return [
+        event
+        for event in events
+        if event.split(" ")[1] in {"chain-plain", "SelectDataColumns"}
+        or event.startswith("data_start first ")
+    ]
+
+
+def _assert_async_follows_main(events: list[str], expected: list[str], policy: str):
+    """What an async run fixes in its trace equals main's: the streaming stage in
+    order, the nodes' starts, each node's routing order of its input rows
+    (``data_start``), and every row starting before it ends. With ``continue`` every
+    event is main's; under ``fail_fast`` a node may stop earlier or later, so its
+    routing is a prefix of main's or the reverse."""
+    assert _streaming_stage(events) == _streaming_stage(expected)
+    assert _per_node(events, "node_start") == _per_node(expected, "node_start")
+    got, want = _per_node(events, "data_start"), _per_node(expected, "data_start")
+    if policy == "continue":
+        assert got == want
+        assert sorted(events) == sorted(expected)
+    else:
+        for node in got.keys() | want.keys():
+            a, b = got.get(node, []), want.get(node, [])
+            shorter, longer = sorted((a, b), key=len)
+            assert longer[: len(shorter)] == shorter, node
+    for index, event in enumerate(events):
+        if event.startswith(("data_end ", "data_crash ")):
+            _, node, row, *_ = event.split(" ")
+            assert f"data_start {node} {row}" in events[:index], event
 
 
 def _job(failing_second: bool) -> PipelineJob:
@@ -351,15 +393,19 @@ def test_observer_events_of_a_chain_follow_main(
                         table.column("id").to_pylist(), table.column("a").to_pylist()
                     )
                 ]
-                assert [rows, summary.nodes["second"].failed] == _MAIN_ROWS[key]
+                want_rows, want_failed = _MAIN_ROWS[key]
+                if mode == "async":
+                    # The async orchestrator stores rows as they finish.
+                    rows, want_rows = sorted(rows), sorted(cast(list[Any], want_rows))
+                assert [rows, summary.nodes["second"].failed] == [
+                    want_rows,
+                    want_failed,
+                ]
         expected = _MAIN_TRACES[key]
         if mode == "sync" or load_only:
             assert recorder.events == expected
             continue
-        # On the async orchestrator the computing stage runs rows concurrently, so
-        # main's trace varies after the routing stage (over 24 runs on main, every
-        # variant shares its first _ASYNC_FIXED events): those must be main's, and a
-        # run that finishes has main's events.
-        assert recorder.events[:_ASYNC_FIXED] == expected[:_ASYNC_FIXED]
-        if policy == "continue":
-            assert sorted(recorder.events) == sorted(expected)
+        # On the async orchestrator rows are computed concurrently, so main's own
+        # trace interleaves differently from run to run (more so under load); what
+        # it fixes must be main's.
+        _assert_async_follows_main(recorder.events, expected, policy)

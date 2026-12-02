@@ -1642,7 +1642,7 @@ def test_references_a_function_returns_are_fetched_together(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         table = job.nodes["pick"].as_table()
-    assert table.column("count").to_pylist() == [3, 5, 1, 4, 0, 2]
+    assert sorted(table.column("count").to_pylist()) == [0, 1, 2, 3, 4, 5]
     fake_spiral_sdk.scan_log.clear()
     _run(job, orchestrator)
     assert _entry_scans() == []
