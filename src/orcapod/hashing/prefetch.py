@@ -14,8 +14,9 @@ struct) is fetched on its own when hashed.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+import json
+from collections.abc import Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import pyarrow as pa
 
@@ -68,6 +69,26 @@ class _Prefetching:
         self.depth = depth
 
 
+def _prefetching_handler(
+    extension_name: str,
+    type_converter: ExtensionLookupProtocol,
+    semantic_hasher: SemanticHasherProtocol,
+) -> tuple[PrefetchingHandlerProtocol, Any] | None:
+    """Return the prefetching handler of the logical type ``extension_name`` and the
+    logical type, or ``None`` when its values are not prefetched."""
+    logical_type = type_converter.get_logical_type_by_arrow_extension_name(
+        extension_name
+    )
+    if logical_type is None or not isinstance(logical_type.python_type, type):
+        return None
+    handler = semantic_hasher.type_handler_registry.get_handler_for_type(
+        logical_type.python_type
+    )
+    if not isinstance(handler, PrefetchingHandlerProtocol):
+        return None
+    return handler, logical_type
+
+
 def _prefetching(
     arrow_type: pa.DataType,
     type_converter: ExtensionLookupProtocol,
@@ -86,19 +107,61 @@ def _prefetching(
         while (inner := container_element_identifier(element)) is not None:
             element = inner
             depth += 1
-        logical_type = type_converter.get_logical_type_by_arrow_extension_name(
-            element.name
-        )
-        if logical_type is None or not isinstance(logical_type.python_type, type):
-            return None
-        handler = semantic_hasher.type_handler_registry.get_handler_for_type(
-            logical_type.python_type
-        )
+        found = _prefetching_handler(element.name, type_converter, semantic_hasher)
     except Exception:
         return None
-    if not isinstance(handler, PrefetchingHandlerProtocol):
+    if found is None:
         return None
-    return _Prefetching(handler, logical_type, depth)
+    return _Prefetching(found[0], found[1], depth)
+
+
+def _record_logical_names(arrow_type: pa.ExtensionType) -> Iterator[str]:
+    """Yield the extension names of the logical types an extension's metadata names in
+    an identity record (``{"logical": "<name>;<metadata hex>"}``, as a user class
+    records a field of a logical type), at any depth."""
+    try:
+        record: object = json.loads(arrow_type.__arrow_ext_serialize__())
+    except (ValueError, UnicodeDecodeError):
+        return
+    pending: list[object] = [record]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            for key, value in cast("dict[str, object]", item).items():
+                if key == "logical" and isinstance(value, str):
+                    yield value.split(";", 1)[0]
+                else:
+                    pending.append(value)
+        elif isinstance(item, list):
+            pending.extend(cast("list[object]", item))
+
+
+def _fetches(
+    arrow_type: pa.DataType,
+    type_converter: ExtensionLookupProtocol,
+    semantic_hasher: SemanticHasherProtocol,
+) -> bool:
+    """Whether hashing a value of ``arrow_type`` fetches something, at any depth: the
+    type itself, a struct field, a list item, a map key or item, the storage of a
+    logical type, or a field a user class records in its identity."""
+    if _prefetching(arrow_type, type_converter, semantic_hasher) is not None:
+        return True
+    if isinstance(arrow_type, pa.ExtensionType):
+        for name in _record_logical_names(arrow_type):
+            try:
+                if _prefetching_handler(name, type_converter, semantic_hasher):
+                    return True
+            except Exception:
+                continue
+        return _fetches(arrow_type.storage_type, type_converter, semantic_hasher)
+    if isinstance(arrow_type, pa.MapType):
+        return _fetches(
+            arrow_type.key_type, type_converter, semantic_hasher
+        ) or _fetches(arrow_type.item_type, type_converter, semantic_hasher)
+    return any(
+        _fetches(arrow_type.field(index).type, type_converter, semantic_hasher)
+        for index in range(arrow_type.num_fields)
+    )
 
 
 class _Batches:
@@ -193,7 +256,8 @@ def fetching_columns(
     """Return the top-level columns whose values' hash fetches something, in name order.
 
     Hashing a table with such a column reads every value it names from elsewhere (a
-    SpiralDB entry's content).
+    SpiralDB entry's content). A column counts when such a value is anywhere inside
+    it (``_fetches``), though only top-level columns are prefetched.
 
     Args:
         schema: The table's schema.
@@ -203,5 +267,5 @@ def fetching_columns(
     return sorted(
         field.name
         for field in schema
-        if _prefetching(field.type, type_converter, semantic_hasher) is not None
+        if _fetches(field.type, type_converter, semantic_hasher)
     )

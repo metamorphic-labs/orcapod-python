@@ -11,6 +11,7 @@ reaches SpiralDB: none installs a fake, so a fetch would fail.
 from __future__ import annotations
 
 import pickle
+from dataclasses import dataclass
 from typing import Any
 
 import pyarrow as pa
@@ -268,3 +269,41 @@ def test_a_source_over_references_with_a_source_id_builds_and_passes_them_on():
         second,
     ]
     assert table.column("column").to_pylist() == ["vector", "vector"]
+
+
+@dataclass
+class _HoldsAReference:
+    """A user class with a field of entry references."""
+
+    ref: SpiralDBEntry
+    count: int
+
+
+@dataclass
+class _HoldsAHolder:
+    """A user class whose field is a user class holding a reference."""
+
+    inner: _HoldsAReference
+    name: str
+
+
+def test_a_source_over_references_inside_user_classes_needs_a_source_id():
+    """CodeRabbit on PR 680 (prefetch.py:206): a reference inside a column (a user
+    class's field, also one level further down) fetches when hashed, so such a source
+    has no default source id either; with one, it builds without fetching."""
+    rows: Any = [
+        {
+            "id": 1,
+            "plain": 3,
+            "held": _HoldsAReference(_entry(), 1),
+            "deep": _HoldsAHolder(_HoldsAReference(_entry(version=8), 2), "x"),
+        }
+    ]
+    with pytest.raises(ValueError, match=r"\['deep', 'held'\].*source_id"):
+        DictSource(rows, tag_columns=["id"], tag_only_columns=True)
+    source = DictSource(
+        rows, tag_columns=["id"], tag_only_columns=True, source_id="held"
+    )
+    assert source.as_table().num_rows == 1
+    plain: Any = [{"id": 1, "plain": 3}]
+    assert DictSource(plain, tag_columns=["id"], tag_only_columns=True).source_id

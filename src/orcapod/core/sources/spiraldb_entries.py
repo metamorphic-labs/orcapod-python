@@ -9,10 +9,10 @@ through spiral-sdk (``read_entry``).
 
 A reference's value hash is the hash of its entry's content. The entries are fetched
 together (``prefetch_entries``: one scan per service, table and version, with one key
-range per entry) into a process-wide cache (``_CACHE``), which keeps every entry's
-content hash, or that it is missing, and the fetched values up to a byte budget
-(``ENTRY_CACHE_BYTES``), so ``read`` after hashing returns the bytes that were hashed
-without another fetch.
+range per entry) into a process-wide cache (``_CACHE``), kept per sign-in, which keeps
+entries' content hashes, or that they are missing (``ENTRY_CACHE_HASHES``), and the
+fetched values up to a byte budget (``ENTRY_CACHE_BYTES``), so ``read`` after hashing
+returns the bytes that were hashed without another fetch while they are held.
 """
 
 from __future__ import annotations
@@ -31,10 +31,12 @@ from orcapod.core.sources.stream_builder import (
     row_identifiers,
 )
 from orcapod.databases.spiraldb_connector import (
+    TableVersionNotFoundError,
     client_for_service,
     open_table_version,
     scan_keys,
     scan_one_key,
+    sign_in_scope,
 )
 from orcapod.errors import SpiralDBEntryMissingError
 from orcapod.logical_types.spiraldb_entry_type import (
@@ -301,16 +303,23 @@ def scan_entry(entry: SpiralDBEntry, client: Any = None) -> Any:  # pyright: ign
 
 
 ENTRY_CACHE_BYTES = 512 * 1024 * 1024
-"""How many bytes of fetched entry values the process keeps for ``read`` (512 MiB).
+"""How many bytes of fetched entry values the process keeps for ``read`` (512 MiB)."""
 
-Content hashes, and which entries are missing, are kept for the life of the process
-whatever this budget: they are small.
+ENTRY_CACHE_HASHES = 1_000_000
+"""How many entries' content hashes (or that they are missing) the process keeps.
+
+Each holds a reference's fields and a digest: a few hundred bytes. An entry evicted is
+fetched again at its exact version when it is next hashed.
 """
+
+_NO_ROW = "the table at version {version} holds no row with this key"
 
 
 class _EntryKey(NamedTuple):
-    """What names one entry in the cache: every field of its reference."""
+    """What names one entry in the cache: the sign-in it was read with, and every field
+    of its reference."""
 
+    sign_in: object
     service: str
     table_id: str
     version: int
@@ -318,42 +327,69 @@ class _EntryKey(NamedTuple):
     column: str
 
 
-def _entry_key(entry: SpiralDBEntry) -> _EntryKey:
+def _entry_key(entry: SpiralDBEntry, sign_in: object) -> _EntryKey:
     return _EntryKey(
-        entry.service, entry.table_id, entry.version, entry.key, entry.column
+        sign_in, entry.service, entry.table_id, entry.version, entry.key, entry.column
     )
+
+
+class _Fetched(NamedTuple):
+    """What a fetch found for one entry: its value, or why there is none."""
+
+    value: pa.Table | None
+    missing: str | None
 
 
 class _EntryCache:
     """The process-wide cache of fetched entries (``_CACHE``).
 
-    ``hashes`` holds each fetched entry's content hash, or ``None`` for an entry its
-    version does not hold; ``values`` the fetched values, least recently used first,
-    within ``ENTRY_CACHE_BYTES``. A table version never changes, so neither ever goes
-    stale.
+    Entries are kept per sign-in (``sign_in_scope``): what one sign-in read is never
+    given to another. ``hashes`` holds each fetched entry's content hash, or the reason
+    it is missing, least recently used first, at most ``ENTRY_CACHE_HASHES``;
+    ``values`` the fetched values, least recently used first, within
+    ``ENTRY_CACHE_BYTES``. A table version never changes, so neither goes stale.
     """
 
     def __init__(self) -> None:
         self.lock = Lock()
-        self.hashes: dict[_EntryKey, ContentHash | None] = {}
+        self.hashes: OrderedDict[_EntryKey, ContentHash | str] = OrderedDict()
         self.values: OrderedDict[_EntryKey, pa.Table] = OrderedDict()
         self.value_bytes = 0
 
-    def keep(self, key: _EntryKey, value: pa.Table | None) -> None:
-        """Record what was fetched for ``key`` (``None``: no such entry)."""
+    def keep(self, key: _EntryKey, fetched: _Fetched) -> ContentHash | str:
+        """Record what was fetched for ``key``; return its content hash, or the reason
+        it is missing."""
+        value = fetched.value
+        known: ContentHash | str = (
+            entry_content_hash(value)
+            if value is not None
+            else cast(str, fetched.missing)
+        )
         with self.lock:
-            if value is None:
-                self.hashes[key] = None
-                return
-            self.hashes[key] = entry_content_hash(value)
+            self.hashes[key] = known
+            self.hashes.move_to_end(key)
+            while len(self.hashes) > ENTRY_CACHE_HASHES:
+                _ = self.hashes.popitem(last=False)
+            if value is None or key in self.values:
+                return known
             size = value.nbytes
-            if size > ENTRY_CACHE_BYTES or key in self.values:
-                return
+            if size > ENTRY_CACHE_BYTES:
+                return known
             self.values[key] = value
             self.value_bytes += size
             while self.value_bytes > ENTRY_CACHE_BYTES:
                 _, dropped = self.values.popitem(last=False)
                 self.value_bytes -= dropped.nbytes
+        return known
+
+    def known(self, key: _EntryKey) -> ContentHash | str | None:
+        """Return the held content hash of ``key``, the reason it is missing, or
+        ``None`` when nothing is held."""
+        with self.lock:
+            found = self.hashes.get(key)
+            if found is not None:
+                self.hashes.move_to_end(key)
+            return found
 
     def value(self, key: _EntryKey) -> pa.Table | None:
         """Return the held value of ``key``, if any, as the most recently used."""
@@ -379,17 +415,30 @@ def clear_entry_cache() -> None:
     _CACHE.clear()
 
 
+def _one_row(rows: pa.Table, column: str, index: int) -> pa.Table:
+    """Return row ``index`` of ``column`` as a one-row table with its own buffers.
+
+    ``take`` copies the value, so a cached entry never holds the whole scan's buffers;
+    the field (name, type, metadata) is the scan's.
+    """
+    return pa.Table.from_arrays(
+        [rows.column(column).take([index])],
+        schema=pa.schema([rows.schema.field(column)]),
+    )
+
+
 def _fetch(
     entries: Sequence[SpiralDBEntry],
-    client: Any,
+    client: Any,  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
     *,
-    skip_malformed: bool,  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
-) -> dict[_EntryKey, pa.Table | None]:
-    """Fetch ``entries`` with one scan per (service, table, version) and cache them.
+    skip_malformed: bool,
+) -> dict[SpiralDBEntry, _Fetched]:
+    """Fetch ``entries`` with one scan per (service, table, version).
 
     Each scan reads the key columns and every column asked for in that table version,
     over one key range per distinct key; the rows are matched to the entries by their
-    key text.
+    key text. A table that is gone, or that holds no snapshot of exactly the version,
+    makes each entry of its group missing; the other groups are still fetched.
 
     Args:
         entries: The references, all fetched (the cache is not consulted).
@@ -398,8 +447,7 @@ def _fetch(
             key (hashing it raises later) instead of raising.
 
     Returns:
-        What was fetched for each entry: its value, or ``None`` when its version holds
-        no row with its key.
+        What was fetched for each entry: its value, or why it is missing.
 
     Raises:
         ValueError: If ``skip_malformed`` is false and a key does not fit its table.
@@ -409,9 +457,14 @@ def _fetch(
         groups.setdefault((entry.service, entry.table_id, entry.version), []).append(
             entry
         )
-    fetched: dict[_EntryKey, pa.Table | None] = {}
+    fetched: dict[SpiralDBEntry, _Fetched] = {}
     for group in groups.values():
-        table = _table_of(group[0], client)  # pyright: ignore[reportAny]
+        try:
+            table = _table_of(group[0], client)  # pyright: ignore[reportAny]
+        except TableVersionNotFoundError as exc:
+            for entry in group:
+                fetched[entry] = _Fetched(None, str(exc))
+            continue
         key_columns = [str(c) for c in table.key_columns]  # pyright: ignore[reportAny]
         schema: pa.Schema = table.schema()  # pyright: ignore[reportAny]
         keys: dict[str, list[pa.Array[Any]]] = {}
@@ -437,16 +490,11 @@ def _fetch(
         }
         for entry in wanted:
             index = row_of.get(entry.key)
-            value = (
-                None
+            fetched[entry] = (
+                _Fetched(None, _NO_ROW.format(version=entry.version))
                 if index is None
-                else pa.Table.from_arrays(
-                    [rows.column(entry.column).slice(index, 1)],
-                    schema=pa.schema([rows.schema.field(entry.column)]),
-                )
+                else _Fetched(_one_row(rows, entry.column, index), None)
             )
-            _CACHE.keep(_entry_key(entry), value)
-            fetched[_entry_key(entry)] = value
     return fetched
 
 
@@ -454,67 +502,88 @@ def prefetch_entries(entries: Iterable[SpiralDBEntry]) -> None:
     """Fetch, together, the entries this process has not fetched yet.
 
     One scan per (service, table, version), never one per entry. An entry whose key
-    does not fit its table is left for its own hash to refuse.
+    does not fit its table is left for its own hash to refuse. Nothing is fetched when
+    the current sign-in cannot be told apart (``sign_in_scope``): nothing could be
+    kept for it.
 
     Args:
         entries: The references; repeats are fetched once.
     """
-    with _CACHE.lock:
-        todo = {
-            _entry_key(entry): entry
-            for entry in entries
-            if _entry_key(entry) not in _CACHE.hashes
-        }
+    sign_in = sign_in_scope()
+    if sign_in is None:
+        return
+    todo = {
+        entry: key
+        for entry in entries
+        if _CACHE.known(key := _entry_key(entry, sign_in)) is None
+    }
     if todo:
-        _ = _fetch(list(todo.values()), None, skip_malformed=True)
+        for entry, found in _fetch(list(todo), None, skip_malformed=True).items():
+            _ = _CACHE.keep(todo[entry], found)
 
 
-def _missing(entry: SpiralDBEntry) -> SpiralDBEntryMissingError:
-    return SpiralDBEntryMissingError(
-        entry, f"the table at version {entry.version} holds no row with this key"
-    )
+def _missing(entry: SpiralDBEntry, reason: str) -> SpiralDBEntryMissingError:
+    return SpiralDBEntryMissingError(entry, reason)
 
 
 def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
     """Return the content hash of ``entry``, fetching it if this process has not.
 
     Raises:
-        SpiralDBEntryMissingError: If its version holds no row with its key.
+        SpiralDBEntryMissingError: If its version holds no row with its key, or the
+            table or that version cannot be opened.
         ValueError: If its key does not fit the table's primary key.
     """
-    key = _entry_key(entry)
-    with _CACHE.lock:
-        known = key in _CACHE.hashes
-        found = _CACHE.hashes.get(key)
-    if not known:
-        _ = _fetch([entry], None, skip_malformed=False)
-        with _CACHE.lock:
-            found = _CACHE.hashes.get(key)
-    if found is None:
-        raise _missing(entry)
-    return found
+    sign_in = sign_in_scope()
+    key = None if sign_in is None else _entry_key(entry, sign_in)
+    known = None if key is None else _CACHE.known(key)
+    if known is None:
+        found = _fetch([entry], None, skip_malformed=False)[entry]
+        known = (
+            _CACHE.keep(key, found)
+            if key is not None
+            else (
+                entry_content_hash(found.value)
+                if found.value is not None
+                else cast(str, found.missing)
+            )
+        )
+    if isinstance(known, str):
+        raise _missing(entry, known)
+    return known
 
 
 def read_entry(entry: SpiralDBEntry, client: Any = None) -> pa.Table:  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
     """Read ``entry``: one row, one column, as SpiralDB stores it at its version.
 
-    The value comes from the process cache when it holds it (the bytes that were
-    hashed), else from SpiralDB at the entry's version, never another.
+    Without ``client``, the value comes from the process cache while it holds it for the
+    current sign-in (the bytes that were hashed), else from SpiralDB at the entry's
+    version, never another. With ``client``, it is always read through that client, and
+    nothing is taken from the cache or kept in it.
 
     Args:
         entry: The reference.
         client: A ``spiral.Client``; ``None`` uses a client of the entry's service.
 
     Raises:
-        SpiralDBEntryMissingError: If its version holds no row with its key.
+        SpiralDBEntryMissingError: If its version holds no row with its key, or the
+            table or that version cannot be opened.
         ValueError: If the key does not fit the table's primary key.
     """
-    key = _entry_key(entry)
-    value = _CACHE.value(key)
-    with _CACHE.lock:
-        known_missing = key in _CACHE.hashes and _CACHE.hashes[key] is None
-    if value is None and not known_missing:
-        value = _fetch([entry], client, skip_malformed=False)[key]
-    if value is None:
-        raise _missing(entry)
-    return value
+    if client is not None:
+        found = _fetch([entry], client, skip_malformed=False)[entry]
+    else:
+        sign_in = sign_in_scope()
+        key = None if sign_in is None else _entry_key(entry, sign_in)
+        value = None if key is None else _CACHE.value(key)
+        if value is not None:
+            return value
+        known = None if key is None else _CACHE.known(key)
+        if isinstance(known, str):
+            raise _missing(entry, known)
+        found = _fetch([entry], None, skip_malformed=False)[entry]
+        if key is not None:
+            _ = _CACHE.keep(key, found)
+    if found.value is None:
+        raise _missing(entry, cast(str, found.missing))
+    return found.value

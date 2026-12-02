@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import os
 import warnings
 from pathlib import Path
 from typing import Any
@@ -336,9 +337,15 @@ def test_an_encoded_column_cannot_be_a_tag(stored: dict[str, Any]):
 
 
 def test_a_condition_on_a_reference_column_is_refused(stored: dict[str, Any]):
-    """``where`` on a reference column is refused when the source is built."""
-    with pytest.raises((TypeError, ValueError)):
+    """CodeRabbit on PR 680 (test line 340): ``where`` on a reference column is refused
+    with ``ValueError`` naming it, when the source is built and by ``where()``, before
+    the value's type is checked."""
+    with pytest.raises(ValueError, match=r"\['vector'\].*entry references"):
         _source(where={"vector": "x"})
+    source = _source()
+    for value in ("x", 1.5):
+        with pytest.raises(ValueError, match=r"\['embeddings', 'vector'\]"):
+            source.where(vector=value, embeddings=value, rate=1.5)
 
 
 def test_another_stored_extension_is_still_refused():
@@ -591,6 +598,14 @@ def _rewrite_vector(keep: list[bool], values: pa.Array[Any]) -> None:
     )
 
 
+def _rewrite_column(keep: list[bool], column: str, values: pa.Array[Any]) -> None:
+    """Write a new version of ``encoded``: the rows ``keep`` names, with ``column``
+    replaced by ``values``."""
+    fake_spiral_sdk.ExternalProject(_PROJECT).table("default.encoded").rewrite_rows(
+        pa.array(keep), column, values
+    )
+
+
 def _run(job: Any, orchestrator: str, error_policy: str = "continue") -> Any:
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
@@ -712,14 +727,26 @@ def test_a_job_fetches_its_entries_with_one_scan_per_version(
     assert calls == []
     assert _entry_scans() == []
 
+    # CodeRabbit on PR 680 (test line 722): the new row gets both encoded values, so
+    # it computes and stores its result, not only starts.
     _write_row("u9", _TIMES[2])
-    _rewrite_vector([True] * 4, _encoded_values(0).take([0, 1, 2, 0]))
+    # A vector of its own (equal content would reuse a stored result, by design).
+    _rewrite_vector(
+        [True] * 4,
+        pa.concat_arrays([_encoded_values(0), _encoded_values(5).slice(0, 1)]),
+    )
+    _rewrite_column([True] * 4, "embeddings", stored["embeddings"].take([0, 1, 2, 1]))
     fake_spiral_sdk.scan_log.clear()
-    _run(job, orchestrator)
+    summary = _run(job, orchestrator)
     scans = _entry_scans()
     assert len(scans) == 1
     assert scans[0].key_ranges == 4
     assert calls == ['{"unit":"u9","time":"2026-01-01T12:00:00.123456Z"}']
+    assert summary.nodes["both"].failed == 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = job.nodes["both"].as_table()
+    assert sorted(result.column("count").to_pylist()) == [10, 20, 20, 30]
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
@@ -968,13 +995,28 @@ def test_references_record_the_service_and_read_through_it(
 
 
 @pytest.mark.parametrize(
-    "selected", [["rate"], ["vector", "rate"], ["label", "embeddings", "vector"]]
+    ("selected", "kwargs"),
+    [
+        (["rate"], {}),
+        (["vector", "rate"], {}),
+        (["label", "embeddings", "vector"], {}),
+        # CodeRabbit on PR 680 (spiraldb_table_source.py:591): rows named by a column
+        # that is not the primary key; a reference still needs the primary key.
+        (["vector"], {"tag_columns": ["label"], "record_id_columns": "label"}),
+        (
+            ["rate", "embeddings"],
+            {"tag_columns": ["label"], "record_id_columns": "label"},
+        ),
+        (["rate"], {"tag_columns": ["label"], "record_id_columns": "label"}),
+    ],
 )
 def test_a_projected_read_places_the_references_as_the_whole_read(
-    stored: dict[str, Any], selected: list[str]
+    stored: dict[str, Any], selected: list[str], kwargs: dict[str, Any]
 ):
     """A read of some data columns (ITL-1776, merged into this PR) scans no encoded
-    column, and each reference it keeps is in its place with the whole read's values."""
+    column, and each reference it keeps is in its place with the whole read's values.
+    The primary key is scanned for the references when they are kept, and left out of
+    the result when the selection did not ask for it."""
     from orcapod import PipelineJob
     from orcapod.core.streams.arrow_table_stream import pending_whole_read
     from orcapod.databases import InMemoryArrowDatabase
@@ -984,7 +1026,7 @@ def test_a_projected_read_places_the_references_as_the_whole_read(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with job:
-            _source().select_data_columns(selected, label="sel")
+            _source(**kwargs).select_data_columns(selected, label="sel")
         node = next(n for n in job.nodes.values() if n.node_type == "source")
         whole = node.execute().as_table(columns=config)
         fake_spiral_sdk.scan_log.clear()
@@ -993,7 +1035,12 @@ def test_a_projected_read_places_the_references_as_the_whole_read(
         narrowed = read.projected_table(selected, columns=config)
 
     assert narrowed is not None
-    unread = [c for c in ("rate", "label", "vector", "embeddings") if c not in selected]
+    tags = set(kwargs.get("tag_columns", ["unit", "time"]))
+    unread = [
+        c
+        for c in ("unit", "time", "rate", "label", "vector", "embeddings")
+        if c not in selected and c not in tags
+    ]
     expected = whole.drop_columns(
         unread + [f"{constants.SOURCE_PREFIX}{c}" for c in unread]
     )
@@ -1002,3 +1049,206 @@ def test_a_projected_read_places_the_references_as_the_whole_read(
     for record in fake_spiral_sdk.scan_log:
         assert record.columns is not None
         assert not {"vector", "embeddings"} & set(record.columns)
+
+
+# --------------------------------------------------------------------------------------
+# Review of 96c8ae4 (CodeRabbit on PR 680): one test per finding.
+# --------------------------------------------------------------------------------------
+
+
+def _store_folder(table_id: str) -> Path:
+    """The fake store's folder of one table (its versions are ``v<N>.arrow``)."""
+    return Path(os.environ[fake_spiral_sdk._ROOT_ENV]) / table_id  # pyright: ignore[reportPrivateUsage]
+
+
+def _at_version(entry: SpiralDBEntry, version: int) -> SpiralDBEntry:
+    return SpiralDBEntry(
+        entry.table_id, version, entry.key, entry.column, entry.service
+    )
+
+
+def test_a_version_the_table_no_longer_holds_is_missing(stored: dict[str, Any]):
+    """CodeRabbit (spiraldb_connector.py:552): SpiralDB's ``asof`` is a cutoff. A
+    reference to a version that is gone (or never was) is missing, never read from the
+    snapshot before it, when read and when hashed."""
+    entries = _entries(_table(_source()), "vector")
+    pinned = entries[0].version
+    _rewrite_vector([True] * 3, _encoded_values(3))  # pinned + 1
+    _rewrite_vector([True] * 3, _encoded_values(4))  # pinned + 2
+    (_store_folder(entries[0].table_id) / f"v{pinned + 1}.arrow").unlink()
+
+    for gone in (_at_version(entries[0], pinned + 1), _at_version(entries[1], 999)):
+        with pytest.raises(SpiralDBEntryMissingError, match="has no version"):
+            gone.read()
+        with pytest.raises(SpiralDBEntryMissingError, match="has no version"):
+            gone.content_hash()
+    newest = _at_version(entries[0], pinned + 2)
+    assert newest.read().column("vector")[0] == _encoded_values(4)[0]
+
+
+def test_a_dropped_table_makes_its_group_missing_and_others_fetch(
+    stored: dict[str, Any],
+):
+    """CodeRabbit (spiraldb_entries.py:414): when one table of a prefetch is gone, its
+    entries are missing and the other table's entries are still fetched, in the same
+    prefetch; nothing more is scanned after."""
+    kept = _entries(_table(_source()), "vector")
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        doomed = project.create_table("default.doomed", key_schema=_key_schema())
+        doomed.write(_plain_rows())
+        doomed.write_encoded(
+            "vector",
+            _encoded_values(2),
+            pa.field("vector", _STORAGE, metadata=_ENCODING),
+        )
+    gone = _entries(_table(_source("doomed")), "vector")
+    project.drop_table("default.doomed")
+    fake_spiral_sdk.scan_log.clear()
+
+    SpiralDBEntry.prefetch([*gone, *kept])
+    assert len(_entry_scans()) == 1
+    fake_spiral_sdk.scan_log.clear()
+    assert len({e.content_hash() for e in kept}) == 3
+    for entry in gone:
+        with pytest.raises(SpiralDBEntryMissingError, match="cannot be opened"):
+            entry.content_hash()
+    assert _entry_scans() == []
+
+
+def test_a_cache_cleared_during_a_fetch_does_not_make_an_entry_missing(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit (spiraldb_entries.py:494): the hash comes from what the fetch found,
+    not from reading the cache again, so a clear in between changes nothing."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entry = _entries(_table(_source()), "vector")[0]
+    real = spiraldb_entries._fetch  # pyright: ignore[reportPrivateUsage]
+
+    def fetch_then_clear(*args: Any, **kwargs: Any) -> Any:
+        found = real(*args, **kwargs)
+        spiraldb_entries.clear_entry_cache()
+        return found
+
+    monkeypatch.setattr(spiraldb_entries, "_fetch", fetch_then_clear)
+    spiraldb_entries.clear_entry_cache()
+    assert entry.content_hash().method == "spiraldb_entry_v1"
+
+
+def test_a_read_through_a_given_client_neither_uses_nor_fills_the_cache(
+    stored: dict[str, Any],
+):
+    """CodeRabbit (spiraldb_entries.py:515): a read with ``client`` always asks
+    SpiralDB through it, also for an entry held; what it read is not kept for reads
+    without a client."""
+    entries = _entries(_table(_source()), "vector")
+    given = fake_spiral_sdk.fake_module.Client()
+    SpiralDBEntry.prefetch(entries[:1])
+    fake_spiral_sdk.scan_log.clear()
+
+    assert entries[0].read(client=given).column("vector")[0] == stored["vector"][0]
+    _ = entries[1].read(client=given)
+    assert len(_entry_scans()) == 2
+    fake_spiral_sdk.scan_log.clear()
+    _ = entries[1].content_hash()
+    assert len(_entry_scans()) == 1
+
+
+def test_entries_are_held_per_sign_in(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit (spiraldb_entries.py:515, spiraldb_connector.py:513): what one sign-in
+    fetched is not given to another, and the client held for a service is not reused
+    after the sign-in changed; the same sign-in shares both."""
+    from orcapod.databases.spiraldb_connector import client_for_service
+
+    entries = _entries(_table(_source()), "vector")
+    service = entries[0].service
+    first_client = client_for_service(service)
+    SpiralDBEntry.prefetch(entries)
+    fake_spiral_sdk.scan_log.clear()
+    _ = entries[0].read()
+    assert _entry_scans() == []
+    assert client_for_service(service) is first_client
+
+    monkeypatch.setenv("SPIRAL_EXAMPLE_OTHER_SIGN_IN", "1")
+    assert client_for_service(service) is not first_client
+    _ = entries[0].read()
+    _ = entries[1].content_hash()
+    assert len(_entry_scans()) == 2
+
+
+def test_hashes_held_are_bounded(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit (spiraldb_entries.py:338): at most ``ENTRY_CACHE_HASHES`` hashes are
+    held, least recently used first out; an entry let go is fetched again at its
+    version, with the same hash."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    monkeypatch.setattr(spiraldb_entries, "ENTRY_CACHE_HASHES", 2)
+    monkeypatch.setattr(spiraldb_entries, "ENTRY_CACHE_BYTES", 0)  # no value held
+    entries = _entries(_table(_source()), "vector")
+    first = entries[0].content_hash()
+    _ = entries[1].content_hash()
+    _ = entries[2].content_hash()
+    assert len(spiraldb_entries._CACHE.hashes) == 2  # pyright: ignore[reportPrivateUsage]
+    fake_spiral_sdk.scan_log.clear()
+    assert entries[0].content_hash() == first
+    assert len(_entry_scans()) == 1
+
+
+def test_a_held_value_holds_its_own_buffers_only(stored: dict[str, Any]):
+    """CodeRabbit (spiraldb_entries.py:349): a value kept from a scan of many rows is a
+    copy of its one row, not a slice that keeps the scan's buffers; its field and bytes
+    are the scan's."""
+    entries = _entries(_table(_source()), "vector")
+    SpiralDBEntry.prefetch(entries)
+    for index, entry in enumerate(entries):
+        value = entry.read()
+        # One row: a few bytes of values and validity, never the scan's buffers.
+        assert value.get_total_buffer_size() <= 2 * value.nbytes
+        assert value.schema.field("vector").metadata == _ENCODING
+        assert value.column("vector")[0] == stored["vector"][index]
+
+
+def test_references_name_the_version_spiraldb_read(stored: dict[str, Any]):
+    """CodeRabbit (spiraldb_table_source.py:593): a source built with an ``asof`` that
+    is not itself a version names, in its references, the version SpiralDB resolved
+    it to, which reads the same entry later."""
+    pinned = _entries(_table(_source()), "vector")[0].version
+    source = _source(asof=pinned + 50)
+    entries = _entries(_table(source), "vector")
+    assert {e.version for e in entries} == {pinned}
+    _rewrite_vector([True] * 3, _encoded_values(6))  # pinned + 1, under the asof
+    assert entries[0].read().column("vector")[0] == stored["vector"][0]
+
+
+def test_reading_with_warnings_as_errors(stored: dict[str, Any]):
+    """CodeRabbit (spiraldb_connector.py:552): the SDK's keyed-table deprecation on
+    opening a version is ignored as for every other open, so ``read`` works with
+    warnings turned into errors."""
+    entries = _entries(_table(_source()), "vector")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warnings.filterwarnings("ignore", category=ProvisionalHashWarning)
+        assert entries[0].read().column("vector")[0] == stored["vector"][0]
+
+
+def test_a_missing_entry_error_pickles_with_its_notes(stored: dict[str, Any]):
+    """CodeRabbit (errors.py:766): the error round-trips through pickle and copy with
+    its type, reference, reason, message and notes."""
+    import copy
+    import pickle
+
+    entry = _entries(_table(_source()), "vector")[0]
+    error = SpiralDBEntryMissingError(entry, "the table at version 1 holds no row")
+    error.add_note("in column 'vector'")
+    for back in (pickle.loads(pickle.dumps(error)), copy.deepcopy(error)):
+        assert type(back) is SpiralDBEntryMissingError
+        assert back.entry == entry
+        assert back.reason == error.reason
+        assert str(back) == str(error)
+        assert back.__notes__ == ["in column 'vector'"]

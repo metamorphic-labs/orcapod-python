@@ -564,19 +564,27 @@ class SpiralDBTableSource(RootSource):
                     f"null. Key columns, which can be copied: {list(self._key_columns)}."
                 )
 
-    def _with_references(self, rows: "pa.Table", asof: int | None) -> "pa.Table":
-        """Return ``rows`` with a reference column for each encoded column (ITL-1789).
+    def _with_references(
+        self, rows: "pa.Table", version: int | None, columns: Collection[str]
+    ) -> "pa.Table":
+        """Return ``rows`` with a reference column for each of ``columns`` (ITL-1789).
 
-        Each reference names its row's entry: the table id, the version read
-        (``asof``), the row's primary-key values and the column. It takes the encoded
-        column's name and position in the table's schema.
+        Each reference names its row's entry: the table id, ``version`` (the version
+        SpiralDB read, as it resolved the source's pin), the row's primary-key values
+        and the column. It takes the encoded column's position in the table's schema,
+        among the columns read.
+
+        Args:
+            rows: The rows read, holding every primary-key column.
+            version: The version read.
+            columns: The encoded columns to add.
 
         Raises:
             RowIdentifierError: If a primary-key value is null.
         """
-        if not self._encoded:
+        if not columns:
             return rows
-        if asof is None and rows.num_rows:
+        if version is None:
             raise ValueError(
                 f"SpiralDB table {self._qualified!r} returned rows without a version, "
                 "which a reference to its entries needs"
@@ -585,12 +593,12 @@ class SpiralDBTableSource(RootSource):
         # columns read (a projected read reads only some).
         position = 0
         for field in self._table_schema:
-            if field.name in self._encoded:
+            if field.name in columns:
                 reference = reference_column(
                     rows,
                     self._primary_key,
                     table_id=self._table_id,
-                    version=asof or 0,
+                    version=version,
                     column=field.name,
                     service=self._service,
                 )
@@ -764,12 +772,18 @@ class SpiralDBTableSource(RootSource):
             condition: The condition to add.
 
         Raises:
-            ValueError: If a column is not in the table, or a column must equal two
-                different values.
+            ValueError: If a column is not in the table, is a column of entry
+                references, or must equal two different values.
             TypeError: If the condition holds anything but equalities and ranges, a
                 range names a column of another type, or a value is not of its
                 column's type or does not fit it.
         """
+        references = sorted(condition.columns & set(self._encoded))
+        if references:
+            raise ValueError(
+                f"column(s) {references} are stored in a Vortex encoding and read as "
+                "SpiralDB entry references, which a condition cannot name"
+            )
         check_restriction(condition, self._table_schema)
         combined = self._condition.combined(condition)
         # Again with the one in force: a column equals one value (ranges add up, and
@@ -1157,10 +1171,19 @@ class SpiralDBTableSource(RootSource):
         # Keys must be unique across the whole read, not only within a slice.
         identifiers: set[str] = set()
         # What the scan returns: the table's columns (or ``table_columns``) without
-        # the encoded ones, whose references are added after (ITL-1789).
+        # the encoded ones, whose references are added after (ITL-1789). A reference
+        # names its row by the primary key, which is scanned for it, and left out
+        # again when a projection did not ask for it.
+        references = [
+            c for c in self._encoded if table_columns is None or c in table_columns
+        ]
         expected_schema = self._scanned_schema
+        unasked: list[str] = []
         if table_columns is not None:
             scanned = set(table_columns)
+            if references:
+                unasked = [c for c in self._primary_key if c not in scanned]
+                scanned |= set(unasked)
             expected_schema = pa.schema(
                 [f for f in self._scanned_schema if f.name in scanned],
                 metadata=cast(
@@ -1168,6 +1191,7 @@ class SpiralDBTableSource(RootSource):
                     self._scanned_schema.metadata,
                 ),
             )
+        version = table.version_at(asof) if references else None
         read_columns = (
             expected_schema.names
             if table_columns is not None
@@ -1211,7 +1235,9 @@ class SpiralDBTableSource(RootSource):
                         f"{sorted(repeated)[0]} appears in two rows; key values "
                         "must be unique, so each row has its own identifier"
                     )
-                rows = self._with_references(rows, asof)
+                rows = self._with_references(rows, version, references)
+                if unasked:
+                    rows = rows.drop_columns(unasked)
                 rows = self._with_tag_copies(rows)
                 if not rows.num_rows:
                     continue

@@ -759,11 +759,18 @@ class SpiralDBEntryMissingError(LookupError):
 
     Attributes:
         entry: The reference (a ``SpiralDBEntry``).
+        reason: Why the entry cannot be read.
     """
 
     def __init__(self, entry: object, reason: str) -> None:
         self.entry = entry
+        self.reason = reason
         super().__init__(f"SpiralDB entry {entry!r}: {reason}")
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild from the reference and reason (executors send errors across
+        processes); the state keeps notes added to it."""
+        return (type(self), (self.entry, self.reason), self.__dict__)
 
 
 class UnrecordedTableSchemaWarning(UserWarning):

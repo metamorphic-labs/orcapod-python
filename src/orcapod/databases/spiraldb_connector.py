@@ -496,7 +496,7 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     """Return this process's spiral-sdk client of the service at ``service``.
 
     The client is the one the connectors of that address and sign-in share
-    (``_client_for``), held here so that it outlives them. Signed in as spiral-sdk signs
+    (``_client_for``), held here, for that sign-in only, so that it outlives them. Signed in as spiral-sdk signs
     in (``SPIRAL_*`` environment variables, or a saved ``spiral login``); it never asks
     a person to sign in.
 
@@ -507,18 +507,32 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
         SpiralDBSignInError: If spiral-sdk would have to ask a person to sign in.
         ImportError: If spiral-sdk is not installed.
     """
+    sign_in = _sign_in_key()
+    if sign_in is None:
+        # Whose sign-in it is cannot be told: nothing is held for a later call.
+        return _client_for({"server.url": service}).sdk  # pyright: ignore[reportAny]
     with _SERVICE_CLIENTS_LOCK:
-        held = _SERVICE_CLIENTS.get(service)
+        held = _SERVICE_CLIENTS.get((service, sign_in))
     if held is not None and held[0] == os.getpid() and not held[1].health.failed:
         return held[1].sdk  # pyright: ignore[reportAny]
     shared = _client_for({"server.url": service})
     with _SERVICE_CLIENTS_LOCK:
-        _SERVICE_CLIENTS[service] = (os.getpid(), shared)
+        _SERVICE_CLIENTS[(service, sign_in)] = (os.getpid(), shared)
     return shared.sdk  # pyright: ignore[reportAny]
 
 
-_SERVICE_CLIENTS: dict[str, tuple[int, _SharedClient]] = {}
-"""The clients ``client_for_service`` holds, by address, with the process that got them."""
+def sign_in_scope() -> object | None:
+    """Return what tells this process's current sign-in apart, holding no credential.
+
+    Two calls return equal values while the sign-in (the environment and the saved
+    login) is unchanged; ``None`` when it cannot be told.
+    """
+    return _sign_in_key()  # pyright: ignore[reportAny]
+
+
+_SERVICE_CLIENTS: dict[tuple[str, Any], tuple[int, _SharedClient]] = {}  # pyright: ignore[reportExplicitAny]
+"""The clients ``client_for_service`` holds, by address and sign-in, with the process
+that got them: a changed sign-in never reuses one."""
 
 _SERVICE_CLIENTS_LOCK = Lock()
 
@@ -538,18 +552,55 @@ def service_address(client: Any) -> str:  # pyright: ignore[reportExplicitAny]  
     return str(client._native.api_url)  # pyright: ignore[reportAny]  # no public accessor
 
 
+class TableVersionNotFoundError(LookupError):
+    """A table version that SpiralDB does not hold: the table is gone, or no snapshot
+    of it has exactly that version (ITL-1789)."""
+
+
+def _reports_not_found(exc: BaseException) -> bool:
+    """Whether a spiral-sdk error says the resource does not exist, and nothing else.
+
+    SpiralDB has no error class for it: its message names the missing resource, or,
+    when the service hides the body, only the status (404).
+    """
+    text = str(exc).strip()
+    return text.startswith("resource not found:") or text.endswith("(status 404)")
+
+
 def open_table_version(client: Any, table_id: str, version: int) -> Any:  # pyright: ignore[reportExplicitAny]  # SDK objects, untyped
-    """Return spiral-sdk's keyed table ``table_id`` at ``version`` (ITL-1789).
+    """Return spiral-sdk's keyed table ``table_id`` at exactly ``version`` (ITL-1789).
+
+    spiral-sdk's ``asof`` is a cutoff: it opens the newest snapshot not after it. The
+    snapshot opened must have ``version`` itself, or the version is not there.
 
     Args:
-        client: A ``spiral.Client``; ``None`` makes one (``new_client``).
+        client: A ``spiral.Client``; ``None`` uses ``new_client``.
         table_id: SpiralDB's id of the table.
         version: The version.
+
+    Raises:
+        TableVersionNotFoundError: If the table does not exist, or holds no snapshot of
+            exactly ``version``.
     """
     if client is None:
         client = new_client()
     with _service_call(f"open table {table_id} at version {version}"):
-        return client.keyed_table_by_id(table_id, asof=version)  # pyright: ignore[reportAny]
+        try:
+            _ignore_keyed_table_deprecation()
+            table = client.keyed_table_by_id(table_id, asof=version)  # pyright: ignore[reportAny]
+        except sp.SpiralError as exc:
+            if not _reports_not_found(exc):
+                raise
+            raise TableVersionNotFoundError(
+                f"table {table_id} cannot be opened: {exc}"
+            ) from exc
+    opened = str(table.version_id)  # pyright: ignore[reportAny]
+    if opened != str(version):
+        raise TableVersionNotFoundError(
+            f"table {table_id} has no version {version} (the snapshot at it is "
+            f"version {opened})"
+        )
+    return table  # pyright: ignore[reportAny]
 
 
 def _key_range(key: Sequence[pa.Array[Any]]) -> Any:  # pyright: ignore[reportExplicitAny]  # an SDK object, untyped
@@ -852,6 +903,11 @@ class SpiralDBTable:
         """The table's version at the lookup (``get_table_version``)."""
         self._connector._require_open()  # pyright: ignore[reportPrivateUsage]  # owns the handle
         return int(self._table.version_id)
+
+    def version_at(self, asof: int | None) -> int:
+        """The version a read with ``asof`` reads: the newest not after it (``None``:
+        the version at the lookup), as SpiralDB resolves it."""
+        return int(self._at(asof).version_id)  # pyright: ignore[reportAny]
 
     def _at(self, asof: int | None) -> Any:
         """Return the SDK's handle of this same table at version ``asof``."""
