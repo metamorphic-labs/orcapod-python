@@ -128,9 +128,7 @@ _REFUSALS = [
 # through the explicit slot ``a`` and directly (as source ``a``) are refused at the
 # capture that brings the second form, R-53/54 (one name) or R-MIX (``a2``), before
 # their steps could shadow each other. ``unary`` keeps main's compile refusal.
-_CAPTURE_REFUSAL = (
-    "One source object on two slots|captured directly and through a slot declared from it"
-)
+_CAPTURE_REFUSAL = "One source object on two slots|captured directly and through a slot declared from it"
 
 
 def _refused_at_capture(case: str) -> bool:
