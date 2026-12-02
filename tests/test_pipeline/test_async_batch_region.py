@@ -503,3 +503,28 @@ def test_observer_events_keep_mains_invariants(rows: int) -> None:
             "start",
             "end",
         ]
+
+
+def test_a_source_whose_instance_replaces_its_reader_keeps_mains_route(
+    batch_nodes: list[str],
+) -> None:
+    """A bound source whose instance replaces ``async_iter_data`` stays outside the
+    region: the async run reads it through the replacement, as main does, and the
+    operator after it runs on rows (CodeRabbit on PR #696)."""
+    source = make_source(MAIN)
+    rows = list(source.iter_data())
+    read: list[int] = []
+
+    async def first_two() -> Any:
+        read.append(1)
+        for pair in rows[:2]:
+            yield pair
+
+    source.async_iter_data = first_two  # pyright: ignore[reportAttributeAccessIssue]  # an instance-level reader, the case under test
+    job = PipelineJob(name="replaced", database=InMemoryArrowDatabase())
+    with job:
+        source.select_data_columns(["d1"], label="selected")
+    _run(job, AsyncPipelineOrchestrator())
+    assert read == [1]
+    assert "selected" not in batch_nodes
+    assert len(list(job.nodes["selected"].iter_data())) == 2

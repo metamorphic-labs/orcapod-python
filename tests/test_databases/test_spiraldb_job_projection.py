@@ -1644,3 +1644,40 @@ def test_every_scan_layout_shows_the_sync_runs_rows(
     assert sorted(
         repr(_pair(t, d)[0]) for t, d in got.nodes["fn"].iter_data()
     ) == sorted(repr(_pair(t, d)[0]) for t, d in sync.nodes["fn"].iter_data())
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_a_source_that_sends_no_row_collects_every_column(
+    project: Any, monkeypatch: pytest.MonkeyPatch, whole: bool
+) -> None:
+    """A source whose read holds no row (a restriction that matches nothing), its
+    successor reading one column: the async collected output keeps every column of
+    the node, the unread ones and their source-info columns included, as the sync
+    route's output does (CodeRabbit on PR #696: the projected read collected the
+    narrowed columns)."""
+
+    def collected(route: str) -> Any:
+        with monkeypatch.context() as m:
+            if whole:
+                _read_whole(m)
+            job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+            with job:
+                source = SpiralDBTableSource(
+                    "p", "wide", tag_only_columns=True, where={"unit": "nobody"}
+                )
+                source.select_data_columns(["x"], label="sx")
+            node = next(n for n in job.nodes.values() if n.node_type == "source")
+            dag: OrcaDAG[Any] = OrcaDAG()
+            dag.add_edge(node, job.nodes["sx"])
+            orchestrator = (
+                SyncPipelineOrchestrator()
+                if route == "sync"
+                else AsyncPipelineOrchestrator()
+            )
+            return orchestrator.run(dag).node_outputs[node]
+
+    got = collected("async").as_table(all_info=True)
+    expected = collected("sync").as_table(all_info=True)
+    assert got.num_rows == expected.num_rows == 0
+    assert {"y", "blob", "_source_y", "_source_blob"} <= set(got.column_names)
+    assert got.schema.equals(expected.schema)

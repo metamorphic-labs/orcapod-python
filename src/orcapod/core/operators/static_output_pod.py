@@ -1292,13 +1292,16 @@ class BatchStreams:
     def read_description(
         self, declared_tokens: Mapping[str, pa.DataType] | None = None
     ) -> None:
-        """Read the description's zero-row table and token types now (reads no row).
+        """Read the description's zero-row table, token types and output bindings
+        now (reads no row): the streams made later carry the bindings as they are
+        now.
 
         Args:
             declared_tokens: The description's token types, when already read
                 (``declared_token_types`` of the same stream).
         """
         _ = self._typed_table()
+        _ = self._description_bindings()
         if self._tokens is None:
             self._tokens = (
                 declared_token_types(self.stream)

@@ -849,6 +849,11 @@ def _batch_region(
             if not declared[id(node)]:
                 continue
             kind = type(source)
+            # Main's async route reads the instance's ``async_iter_data``: a source
+            # whose instance replaces one of its class's members stays outside the
+            # region, which reads it through its class's readers.
+            if not reads_as_its_class(source, kind):
+                continue
             reads_whole = kind.async_iter_data is StreamBase.async_iter_data
             in_batches = isinstance(source, RootSource) and (
                 type(source).snapshot_batch_streams

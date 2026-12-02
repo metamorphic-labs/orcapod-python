@@ -1757,7 +1757,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             UnboundSourceError: When no concrete data is available.
         """
         from orcapod.core.operators.static_output_pod import (
-            stream_from_batches,
+            BatchStreams,
+            rows_on_read,
             whole_on_read,
         )
         from orcapod.core.output_bindings import capture_output_bindings
@@ -1789,12 +1790,22 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                         # The whole read's own stream, its rows read when first read,
                         # as ``execute`` gives it (``whole_on_read``).
                         whole = whole_on_read(self, whole_read(sent), bindings=bindings)
+                    else:
+                        # No row: the node's own zero-row output, every column of it,
+                        # as main collected a node that sent no row.
+                        whole = rows_on_read([], self, bindings=bindings)
                     sent_whole = True
             if not sent_whole:
                 # The whole batches, kept only when they are not what is sent: a
                 # narrowed description over a whole read (a source that cannot make
                 # the narrowed read), whose output is the whole batches.
                 kept: list[pa.RecordBatch] | None = [] if unread else None
+                # The whole batches' stream takes the bindings as they are before the
+                # first read, as main collected a node's rows under the bindings the
+                # run started with: a rebind during the read makes it stale.
+                whole_streams = BatchStreams(self) if kept is not None else None
+                if whole_streams is not None:
+                    whole_streams.read_description()
                 streams = self._snapshot_batch_streams()
                 if streams is not None:
                     _ = await _send_record_batches(
@@ -1813,8 +1824,8 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                         )
                         for piece in narrowed.to_batches():
                             await output.send(piece)
-                if kept is not None:
-                    whole = stream_from_batches(self, kept)
+                if whole_streams is not None and kept is not None:
+                    whole = whole_streams(kept)
             if observer is not None:
                 observer.on_node_end(node_label, node_hash)
         except BaseException as error:
