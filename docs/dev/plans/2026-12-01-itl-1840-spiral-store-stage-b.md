@@ -49,7 +49,12 @@ plain `SpiralDBConnector` included, the code paths are `main`'s.
   (store mode only), so one column has one form in the manifest.
 - Listing (`list_table_paths`, hence the stale-layout check of ITL-954): one listing of the
   dataset narrowed by the name prefix, then each candidate's recorded path, cached by table
-  id; a listed table whose record is of a path with another name is refused.
+  id; a listed table whose record is of a path with another name is refused, and so is a
+  partial or unreadable record. A table whose complete record names another store format
+  is listed under its recorded path with the last component `<recorded layout>/<format>`,
+  which no path can hold (a component never contains `/`): the stale-layout check reports
+  it (a side-effect node refuses, any other node reports and runs), and opening that path
+  raises a `ValueError` saying what it is. No protocol method is added (D4).
 
 ## The write rules of ITL-1386
 

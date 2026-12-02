@@ -44,6 +44,7 @@ from orcapod.databases._sql_store import (
 )
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
 from orcapod.databases.spiraldb_connector import SpiralDBConnector
+from orcapod.databases.spiral_store_identity import refuse_other_format_path
 from orcapod.databases.spiraldb_store_tables import (
     StoreTables,
     declared_keeping_identifier,
@@ -342,8 +343,10 @@ class ConnectorArrowDatabase:
         full_path = self._plain_path(self._path_prefix + record_path)
         if self._sql_store is None:
             if self._spiral_connector is not None:
-                # The one path domain of a SpiralDB store (its identity record and
-                # manifest apply it too).
+                # A path list_table_paths gives a table of another store format,
+                # then the one path domain of a SpiralDB store (its identity record
+                # and manifest apply it too).
+                refuse_other_format_path(full_path)
                 _ = require_store_path_domain(full_path)
             return "/".join(full_path)
         self._validate_path_components(full_path)
@@ -386,6 +389,8 @@ class ConnectorArrowDatabase:
     def _validate_record_path(self, record_path: tuple[str, ...]) -> None:
         if not record_path:
             raise ValueError("record_path cannot be empty")
+        if self._spiral_connector is not None:
+            refuse_other_format_path(record_path)
         if len(self._path_prefix) + len(record_path) > self.max_hierarchy_depth:
             raise ValueError(
                 f"record_path depth {len(record_path)} exceeds maximum "
@@ -481,7 +486,14 @@ class ConnectorArrowDatabase:
     def _get_committed_table(
         self, record_path: tuple[str, ...], *, schema: str | None
     ) -> pa.Table | None:
-        """Fetch all committed records for a path from the connector."""
+        """Fetch all committed records for a path from the connector.
+
+        Raises:
+            OrcapodDatabaseReadError: If the table exists and cannot be read, on
+                every connector: a lookup that cannot read the stored table fails
+                the run rather than one row (``job.run``'s contract for an
+                unreadable stored table), as ``get_table_schema`` does.
+        """
         full_path = self._path_prefix + record_path
         table_name = self._path_to_table_name(full_path)
         self._require_table_name(table_name)
@@ -489,17 +501,20 @@ class ConnectorArrowDatabase:
         if table is None:
             return None
         schema, name = table
-        if (store := self._spiral) is not None:
-            batches = list(store.scan(name))
-            return pa.Table.from_batches(batches) if batches else None
-        batches = list(
-            self._connector.iter_batches(
-                f"SELECT * FROM {sql_table_identifier(name, schema)}"
-            )
-        )
-        if not batches:
-            return None
-        return pa.Table.from_batches(batches)
+        try:
+            if (store := self._spiral) is not None:
+                batches = list(store.scan(name))
+            else:
+                batches = list(
+                    self._connector.iter_batches(
+                        f"SELECT * FROM {sql_table_identifier(name, schema)}"
+                    )
+                )
+        except OrcapodDatabaseError:
+            raise
+        except Exception as exc:
+            raise OrcapodDatabaseReadError(table_name, full_path) from exc
+        return pa.Table.from_batches(batches) if batches else None
 
     def _stored_conflicts(
         self, table: tuple[str | None, str], input_ids: set[bytes]
@@ -523,6 +538,15 @@ class ConnectorArrowDatabase:
         SQLite and PostgreSQL match the original path components from the
         catalog and pending batches. Other connectors list by sanitized names.
         No record table is read.
+
+        A SpiralDB store lists its tables by the paths their identity records hold.
+        A table whose record names another store format is listed with the last
+        component ``"<recorded layout>/<format>"``, which no layout and no store path
+        can equal (a component never holds ``/``): stale-layout detection reports it
+        as a table of another layout, and opening that path raises ``ValueError``
+        saying what it is. A partial or unreadable record, or a record of a path
+        whose table has another name, refuses the whole listing
+        (``SpiralStoreTableCollisionError``).
 
         Args:
             prefix: Leading path components, relative to ``self.base_path``.
@@ -1270,7 +1294,14 @@ class ConnectorArrowDatabase:
         existing = self._stored_columns(table_name, schema) if table_exists else None
         check = self._pending_commits.schema_check(record_key)
         if check is not None:
-            schema_now = pending.schema if existing is None else pa.schema(existing)
+            if existing is None:
+                schema_now = pending.schema
+            elif store is not None:
+                # As recorded: field and schema metadata included, as
+                # ``get_table_schema`` gives it.
+                schema_now = store.arrow_schema(table_name)
+            else:
+                schema_now = pa.schema(existing)
             if store is None:
                 check(schema_now)
             else:
