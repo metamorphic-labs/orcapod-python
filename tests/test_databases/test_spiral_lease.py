@@ -785,6 +785,10 @@ def test_a_failure_of_on_claim_releases_the_claim(
         _ = acquire(client, _PROJECT, _DATASET, owner="first", on_claim=on_claim)
     assert caught.value is failure
     assert len(recorded) == 1
+    # Released by acquire itself, before any release of the caller's.
+    with pytest.raises(LeaseError, match="released"):
+        check(client, recorded[0])
+    # A caller that recorded the lease releases it again: harmless.
     release(client, recorded[0])
     with pytest.raises(LeaseError, match="released"):
         check(client, recorded[0])
