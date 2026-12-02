@@ -6,6 +6,7 @@ import hashlib
 import json as _json
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from enum import Enum
 from functools import partial
@@ -80,7 +81,8 @@ def require_positively_commutative(
     different inputs is accepted only when it is positively known to be fully
     commutative: the operator is available, and ``argument_symmetry``, called as its
     contract requires (on the rebuilt input streams), returns a flat ``SymmetricGroup``
-    or ``frozenset`` of exactly those inputs. A binary operator with other than two edges (one stream
+    of exactly those inputs, each as many times as it is an input (ITL-1590), or a
+    flat ``frozenset`` of exactly those inputs (a set collapses repeats). A binary operator with other than two edges (one stream
     given twice) cannot have its inputs restored and is refused too. Anything else (the call raises, a tuple, a nested group, an
     operator that is not available, an input not restored) is refused: when in doubt,
     refuse.
@@ -121,13 +123,18 @@ def require_positively_commutative(
         symmetry = operator.argument_symmetry(input_streams)
     except Exception as exc:
         raise refusal from exc
+    inputs = Counter(id(stream) for stream in input_streams)
     if isinstance(symmetry, SymmetricGroup):
-        members = symmetry.members
+        # A SymmetricGroup counts every occurrence (ITL-1590): the same inputs with
+        # another multiplicity are not these inputs.
+        if Counter(id(member) for member in symmetry.members) != inputs:
+            raise refusal
     elif isinstance(symmetry, frozenset):
+        # A set collapses repeats: it can only name which inputs commute.
         members = cast("frozenset[Any]", symmetry)
+        if {id(member) for member in members} != set(inputs):
+            raise refusal
     else:
-        raise refusal
-    if {id(member) for member in members} != {id(stream) for stream in input_streams}:
         raise refusal
 
 
