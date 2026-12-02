@@ -230,7 +230,24 @@ def _row(
 def _claim_generation(
     client: _Client, project_id: str, dataset: str, generation: int, key: str
 ) -> _KeyedTable:
-    """Make one exclusive create attempt and reconcile a lost reply by token."""
+    """Make one exclusive create attempt and reconcile a lost reply by token.
+
+    Any exit other than returning the caller's claim, by an error or an
+    interruption at any step (the create, a lost-reply lookup, the token check),
+    releases the generation after a fresh lookup by name, and only if that table
+    carries the caller's token. Another writer's claim is left untouched.
+    """
+    try:
+        return _create_and_verify(client, project_id, dataset, generation, key)
+    except BaseException as exc:
+        _release_if_claimed(client, project_id, dataset, generation, key, exc)
+        raise
+
+
+def _create_and_verify(
+    client: _Client, project_id: str, dataset: str, generation: int, key: str
+) -> _KeyedTable:
+    """Create the generation exclusively and confirm it carries the caller's token."""
     name = spiral_lease_table_name(generation)
     key_schema = pa.schema([pa.field(key, pa.large_string(), nullable=False)])
     try:
@@ -260,16 +277,7 @@ def _claim_generation(
         raise LeaseBusyError(
             project_id, dataset, found.resource_id, state.owner, released=state.released
         ) from exc
-    except BaseException as exc:
-        _release_if_claimed(client, project_id, dataset, generation, key, exc)
-        raise
-
-    try:
-        verified = _key(claimed) == key
-    except BaseException as exc:
-        _release_if_claimed(client, project_id, dataset, generation, key, exc)
-        raise
-    if not verified:
+    if _key(claimed) != key:
         raise LeaseError(f"Unexpected claim token in table ID {claimed.resource_id!r}")
     return claimed
 
@@ -284,7 +292,7 @@ def _release_if_claimed(
 ) -> None:
     """Release the generation if a fresh lookup shows the caller's token.
 
-    Used when creating or verifying a claim stops part way. A generation that
+    Used when claiming a generation stops before the claim is returned. A generation that
     carries another token is left untouched. A failure of this cleanup is noted on
     ``interrupted``, which the caller re-raises.
     """
