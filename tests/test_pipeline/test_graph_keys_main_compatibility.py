@@ -507,7 +507,33 @@ def capture_case(case: str, receiver: str, order: str) -> dict[str, Any]:
         for number, step in enumerate(steps, start=1):
             outcome[f"step_{number}"] = caught(lambda: step() and None)
     outcome["nodes"] = caught(lambda: sorted(graph.nodes))
+    if case == "compiled-implicit-slot-and-direct":
+        outcome["remedies"] = compiled_slot_remedies(shared)
     return outcome
+
+
+def compiled_slot_remedies(shared: DictSource) -> dict[str, Any]:
+    """The two remedies the compiled-slot refusal names, each in a fresh pipeline."""
+
+    def source_in_its_place() -> list[str]:
+        graph = Pipeline("remedy_source")
+        with graph:
+            triple.pod(shared, label="direct")
+            double.pod(shared, label="slot")
+        return sorted(graph.nodes)
+
+    def one_declared_slot() -> list[str]:
+        declared = SourceNode.from_stream(shared, name="b")
+        graph = Pipeline("remedy_slot")
+        with graph:
+            triple.pod(declared, label="direct")
+            double.pod(declared, label="slot")
+        return sorted(graph.nodes)
+
+    return {
+        "source_in_its_place": caught(source_in_its_place),
+        "one_declared_slot": caught(one_declared_slot),
+    }
 
 
 def rewire_case(kind: str, receiver: str, route: str) -> dict[str, Any]:
@@ -928,8 +954,17 @@ CAPTURE_REFUSALS = {
     "ROWS-37-38": "Slot 'a' would be two slots with one node hash: {held} and "
     "{other} are distinct objects. A node hash names one node within a pipeline "
     "(ITL-1559), and a slot holds one source object until source equivalence is "
-    "defined (ITL-1553). Read the source through one of them, or give the second "
-    "its own slot name with SourceNode.from_stream(stream, name=...).",
+    "defined (ITL-1553). {remedy}",
+}
+
+
+ROWS_37_38_REMEDIES = {
+    "ROWS-37-38": "Read the source through one of them, or give the second its own "
+    "slot name with SourceNode.from_stream(stream, name=...).",
+    # A compiled slot keeps its name, so the remedy names the source (F2).
+    "ROWS-37-38-compiled": "Capture the source itself in place of the compiled slot, "
+    "or read every use through one slot declared with "
+    "SourceNode.from_stream(source, name=...).",
 }
 
 
@@ -943,7 +978,9 @@ def capture_refusal(code: str, order: str) -> str:
         held, other = slot, "source 'dict_v1:a'"
         if order == "reversed":
             held, other = other, held
-        return CAPTURE_REFUSALS["ROWS-37-38"].format(held=held, other=other)
+        return CAPTURE_REFUSALS["ROWS-37-38"].format(
+            held=held, other=other, remedy=ROWS_37_38_REMEDIES[code]
+        )
     return CAPTURE_REFUSALS[code]
 
 
@@ -972,6 +1009,10 @@ def test_capture_refusals_differ_from_main_as_accepted(
     ], code
     # Main accepts both captures.
     assert main["step_1"] == main["step_2"] == ["ok", None], (code, main)
+    if "remedies" in branch:
+        # The remedies the refusal names work, here as on main (F2).
+        assert branch["remedies"] == main["remedies"]
+        assert all(result[0] == "ok" for result in branch["remedies"].values())
     # The graph keeps what the first capture recorded, as main does before it.
     assert branch["nodes"][0] == "ok"
 
@@ -1003,7 +1044,9 @@ IMPORT_REFUSALS = {
     "renamed": CAPTURE_REFUSALS["R-MIX"].format(first="a", second="different"),
     "same": CAPTURE_REFUSALS["R-53/54"],
     "other-object": CAPTURE_REFUSALS["ROWS-37-38"].format(
-        held="source 'dict_v1:a'", other="declared slot 'a'"
+        held="source 'dict_v1:a'",
+        other="declared slot 'a'",
+        remedy=ROWS_37_38_REMEDIES["ROWS-37-38"],
     ),
 }
 

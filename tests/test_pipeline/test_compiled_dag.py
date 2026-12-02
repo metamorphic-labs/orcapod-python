@@ -174,24 +174,69 @@ class _Reentrant(_Vertex):
         return object.__hash__(self)
 
 
-def test_an_add_node_during_add_edge_is_checked() -> None:
-    # E2: inserting an edge turns no check off, so a nested add is still refused.
+_REENTRANT = "was called while another change of this DAG was in progress"
+
+
+@pytest.mark.parametrize("outer", ["add_node", "add_edge"])
+@pytest.mark.parametrize("nested", ["add_node", "add_edge"])
+@pytest.mark.parametrize("twin_of", ["held", "pending"])
+def test_a_reentrant_change_is_refused_and_the_outer_one_completes(
+    outer: str, nested: str, twin_of: str
+) -> None:
+    """F1: a change made from a vertex's hash while the DAG changes is refused.
+
+    ``pending`` is the reviewer's reentrant_pending_endpoint case: the twin shares the
+    node hash of the endpoint being added, which no check can see yet.
+    """
     dag: CompiledDAG[_Vertex] = CompiledDAG()
     dag.add_node(_Reentrant("held", "shared"))
     start, end = _Reentrant("start", "x"), _Reentrant("end", "y")
-    duplicate = _Reentrant("duplicate", "shared")
+    twin = _Reentrant("twin", "shared" if twin_of == "held" else "x")
     inner: list[BaseException] = []
 
-    def nested_add() -> None:
+    def nested_change() -> None:
         try:
-            dag.add_node(duplicate)
-        except InconsistentSourceError as error:
+            if nested == "add_node":
+                dag.add_node(twin)
+            else:
+                dag.add_edge(twin, _Reentrant("other", "z"))
+        except RuntimeError as error:
             inner.append(error)
 
-    start.on_hash = nested_add
-    dag.add_edge(start, end)
-    assert len(inner) == 1
-    assert _refusal("held", "duplicate") in str(inner[0])
+    start.on_hash = nested_change
+    if outer == "add_node":
+        dag.add_node(start)
+    else:
+        dag.add_edge(start, end)
+    assert len(inner) == 1 and _REENTRANT in str(inner[0])
+    assert f"CompiledDAG.{nested}" in str(inner[0])
+    expected = ["held", "start"] + (["end"] if outer == "add_edge" else [])
+    assert _labels(dag) == expected
+    # The guard is cleared: the next change is checked as usual.
+    with pytest.raises(InconsistentSourceError, match=_refusal("start", "twin2")):
+        dag.add_node(_Reentrant("twin2", "x"))
+
+
+@pytest.mark.parametrize("outer", ["add_node", "add_edge"])
+def test_a_reentrant_change_that_propagates_leaves_the_dag_unchanged(
+    outer: str,
+) -> None:
+    dag: CompiledDAG[_Vertex] = CompiledDAG()
+    dag.add_node(_Reentrant("held", "shared"))
+    start, end = _Reentrant("start", "x"), _Reentrant("end", "y")
+
+    def nested_change() -> None:
+        dag.add_node(_Reentrant("twin", "x"))
+
+    start.on_hash = nested_change
+    with pytest.raises(RuntimeError, match=_REENTRANT):
+        if outer == "add_node":
+            dag.add_node(start)
+        else:
+            dag.add_edge(start, end)
+    assert _labels(dag) == ["held"]
+    assert list(dag.edges()) == []
+    dag.add_edge(start, end)  # the guard is cleared
     assert _labels(dag) == ["held", "start", "end"]
 
 

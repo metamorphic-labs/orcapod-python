@@ -18,6 +18,7 @@ Example:
 from __future__ import annotations
 
 import heapq
+from contextlib import contextmanager
 from collections.abc import Hashable, KeysView
 from graphlib import CycleError, TopologicalSorter
 from inspect import getattr_static
@@ -531,26 +532,51 @@ class CompiledDAG(OrcaDAG[NodeT]):
         Raises:
             InconsistentSourceError: If another vertex already holds the node's node
                 hash: a node hash names one node within a pipeline (ITL-1848).
+            RuntimeError: If called while another change of this DAG is in progress.
         """
-        self._require_unique_node_hashes(node)
-        self._store_node(node, attrs)
+        with self._mutation("add_node"):
+            self._require_unique_node_hashes(node)
+            self._store_node(node, attrs)
 
     def add_edge(self, u: NodeT, v: NodeT) -> None:
         """Add an edge as ``OrcaDAG.add_edge`` does, keeping node hashes unique.
 
         Both ends are checked before either is inserted, so a refused edge leaves
-        the DAG as it was. The checked ends are stored directly: no check is turned
-        off, so an ``add_node`` that runs meanwhile is checked as any other.
+        the DAG as it was.
 
         Raises:
             InconsistentSourceError: If either end is a new vertex whose node hash
                 another vertex already holds, or the two ends are distinct new
                 vertices with one node hash (ITL-1848).
+            RuntimeError: If called while another change of this DAG is in progress.
         """
-        self._require_unique_node_hashes(u, v)
-        self._store_node(u, {})
-        self._store_node(v, {})
-        self._store_edge(u, v)
+        with self._mutation("add_edge"):
+            self._require_unique_node_hashes(u, v)
+            self._store_node(u, {})
+            self._store_node(v, {})
+            self._store_edge(u, v)
+
+    _mutating: bool = False
+
+    @contextmanager
+    def _mutation(self, call: str) -> Iterator[None]:
+        """Refuse a change of this DAG made while another is in progress.
+
+        Storing a vertex calls its ``__hash__`` and ``__eq__``; a change of the DAG
+        made from there (re-entrantly) is not supported, like an observer that
+        changes what it observes. It is refused before it writes anything.
+        """
+        if self._mutating:
+            raise RuntimeError(
+                f"CompiledDAG.{call} was called while another change of this DAG was "
+                "in progress (from a vertex's __hash__ or __eq__). A compiled DAG "
+                "cannot be changed re-entrantly."
+            )
+        self._mutating = True
+        try:
+            yield
+        finally:
+            self._mutating = False
 
     def _require_unique_node_hashes(self, *candidates: NodeT) -> None:
         """Refuse a candidate whose node hash another vertex holds now.

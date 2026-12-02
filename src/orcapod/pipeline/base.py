@@ -111,6 +111,7 @@ class CaptureLeaf:
             or the stream itself. ``None`` when it is not known.
         declared: Whether the leaf came through an explicit slot declaration.
         root: Whether the leaf is a source captured directly.
+        compiled: Whether the leaf is a slot a pipeline's compile built.
     """
 
     capture_key: str
@@ -120,6 +121,7 @@ class CaptureLeaf:
     leaf: ReferenceType[Any] | None
     declared: bool
     root: bool
+    compiled: bool = False
 
     def is_object(self, other: CaptureLeaf) -> bool:
         """Whether both leaves are one live object."""
@@ -538,12 +540,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         from orcapod.types import ContentHash
 
         declared = isinstance(stream, SourceNode)
+        compiled = declared and stream._built_by_compile  # pyright: ignore[reportPrivateUsage]  # set by a compile
         if declared:
             name = stream.name
             described = (
-                f"compiled slot {name!r}"
-                if stream._built_by_compile  # pyright: ignore[reportPrivateUsage]  # set by a compile
-                else f"declared slot {name!r}"
+                f"compiled slot {name!r}" if compiled else f"declared slot {name!r}"
             )
             leaf = stream._declared_from  # pyright: ignore[reportPrivateUsage]  # the stream the slot was declared from
         else:
@@ -585,6 +586,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             leaf=leaf,
             declared=declared,
             root=isinstance(stream, RootSource),
+            compiled=compiled,
         )
 
     @staticmethod
@@ -624,13 +626,21 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 # Two sources with one slot name: main refuses them itself, when
                 # capturing (one content hash) or compiling (one slot name).
                 continue
+            remedy = (
+                # A compiled slot keeps its name: from_stream returns it unchanged.
+                "Capture the source itself in place of the compiled slot, or read "
+                "every use through one slot declared with "
+                "SourceNode.from_stream(source, name=...)."
+                if other.compiled or leaf.compiled
+                else "Read the source through one of them, or give the second its own "
+                "slot name with SourceNode.from_stream(stream, name=...)."
+            )
             raise InconsistentSourceError(
                 f"Slot {leaf.name!r} would be two slots with one node hash: "
                 f"{other.described} and {leaf.described} are distinct objects. A node "
                 "hash names one node within a pipeline (ITL-1559), and a slot holds "
                 "one source object until source equivalence is defined (ITL-1553). "
-                "Read the source through one of them, or give the second its own slot "
-                "name with SourceNode.from_stream(stream, name=...)."
+                f"{remedy}"
             )
 
     def _hold_captured(self, stream: StreamProtocol) -> None:
@@ -723,9 +733,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         stream = self._source_streams[key]
         node = self.source_node_class.from_stream(stream)
         if node is not stream:
-            # A slot a compile builds is not a declaration: another pipeline may
-            # capture it beside its source, as on main (ITL-1848). A slot the user
-            # declared (returned as it is) keeps its origin.
+            # A slot a compile builds is not a declaration: it has no origin to
+            # refuse as R-53/54. Captured beside its source in another pipeline it is
+            # refused as two slots with one node hash (ROWS-37-38, ITL-1848). A slot
+            # the user declared (returned as it is) keeps its origin.
             node._declared_from = None
             node._built_by_compile = True
         return node
