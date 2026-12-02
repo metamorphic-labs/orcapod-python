@@ -2,7 +2,8 @@
 
 Generation discovery requires a contiguous sequence. Deleting a generation
 table by hand can admit a second holder while a newer generation is still
-held. Keep every generation table and use ``clear`` by ID to release stale leases.
+held. Keep every generation table and use ``clear`` by ID to release a stale
+newest generation.
 """
 
 from __future__ import annotations
@@ -97,11 +98,18 @@ class LeaseBusyError(LeaseError):
     table_id: str
 
     def __init__(
-        self, dataset: str, table_id: str, owner: str | None, *, released: bool = False
+        self,
+        project_id: str,
+        dataset: str,
+        table_id: str,
+        owner: str | None,
+        *,
+        released: bool = False,
     ) -> None:
         """Identify the conflicting generation and explain how to proceed.
 
         Args:
+            project_id: Project containing the dataset.
             dataset: Dataset where acquisition was refused.
             table_id: Immutable ID of the conflicting generation.
             owner: Owner details if recorded.
@@ -110,7 +118,8 @@ class LeaseBusyError(LeaseError):
         self.table_id = table_id
         description = f"owner {owner!r}" if owner is not None else "owner unknown"
         how_to_clear = (
-            f"spiraldb_lease.clear(client, {table_id!r}, confirm_writer_stopped=True)"
+            f"spiraldb_lease.clear(client, {project_id!r}, {dataset!r}, {table_id!r}, "
+            "confirm_writer_stopped=True)"
         )
         conflict = f"SpiralDB dataset {dataset!r} has a conflicting writer lease"
         recovery = (
@@ -246,17 +255,24 @@ def _claim_generation(
             return found
         state = _state(found, found_key)
         raise LeaseBusyError(
-            dataset, found.resource_id, state.owner, released=state.released
+            project_id, dataset, found.resource_id, state.owner, released=state.released
         ) from exc
     except BaseException as exc:
+        claimed_id: str | None = None
         try:
             found = _open(client, project_id, dataset, generation)
             if found is not None and spiral_lease_key_column(found.key_columns) == key:
+                claimed_id = found.resource_id
                 _write_release(client, found, key)
         except BaseException as cleanup_error:
+            where = (
+                f"writer lease table ID {claimed_id!r}"
+                if claimed_id is not None
+                else f"generation {generation}"
+            )
             exc.add_note(
-                f"Reconciling interrupted writer lease creation at generation "
-                f"{generation} also failed: {cleanup_error}"
+                f"Reconciling interrupted writer lease creation ({where}) also "
+                f"failed: {cleanup_error!r}"
             )
         raise
 
@@ -288,15 +304,16 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
     if latest is not None:
         state = _state(latest, _key(latest))
         if not state.released:
-            raise LeaseBusyError(dataset, latest.resource_id, state.owner)
+            raise LeaseBusyError(project_id, dataset, latest.resource_id, state.owner)
 
     key = f"{SPIRAL_LEASE_KEY_PREFIX}{uuid4().hex}"
     row = _row(key, _CLAIM, owner, datetime.now(timezone.utc).isoformat())
     claimed = _claim_generation(client, project_id, dataset, generation + 1, key)
-    lease = Lease(claimed.resource_id, key, os.getpid())
-    # Owner details and release are different keys. An operator's release survives
-    # even if this write publishes after it.
+    # From here the claim is confirmed as this caller's: every exit but a verified
+    # lease releases it. Owner details and release are different keys, so an
+    # operator's release survives even if the owner write publishes after it.
     try:
+        lease = Lease(claimed.resource_id, key, os.getpid())
         try:
             _ = claimed.append(row)
         except Exception as exc:
@@ -317,7 +334,7 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
         except BaseException as cleanup_error:
             exc.add_note(
                 f"Releasing the failed acquisition also failed (writer lease table ID "
-                f"{lease.table_id!r}): {cleanup_error!r}"
+                f"{claimed.resource_id!r}): {cleanup_error!r}"
             )
         raise
     return lease
@@ -381,7 +398,15 @@ def _write_release(client: _Client, table: _KeyedTable, key: str) -> None:
 
 def _mark_released(client: _Client, table: _KeyedTable, key: str) -> None:
     """Write a release marker if this snapshot does not already show one."""
-    if not _state(table, key).released:
+    try:
+        released = _state(table, key).released
+    except LeaseError:
+        raise
+    except Exception as exc:
+        raise LeaseError(
+            f"Could not read the state of SpiralDB lease table ID {table.resource_id!r}"
+        ) from exc
+    if not released:
         _write_release(client, table, key)
 
 
@@ -399,24 +424,48 @@ def release(client: _Client, lease: Lease) -> None:
     _mark_released(client, _held_table(client, lease), lease.key)
 
 
-def clear(client: _Client, table_id: str, *, confirm_writer_stopped: bool) -> None:
-    """Manually release a stale generation by immutable table ID.
+def clear(
+    client: _Client,
+    project_id: str,
+    dataset: str,
+    table_id: str,
+    *,
+    confirm_writer_stopped: bool,
+) -> None:
+    """Manually release a stale newest generation, named by its immutable table ID.
+
+    Only the newest generation of a dataset can block acquisition, so only it can be
+    cleared. It is found by its reserved name, which proves that the table is a lease
+    generation (a table opened by ID has no name); a table ID that is not the newest
+    generation of the dataset is refused and nothing is written.
 
     Args:
         client: SDK client for the service holding the generation table.
+        project_id: Project containing the dataset.
+        dataset: Dataset reported in the refusal.
         table_id: Immutable ID reported in the refusal.
         confirm_writer_stopped: Whether the previous writer and all pending
             writes have stopped.
 
     Raises:
         ValueError: If the operator did not confirm the writer has stopped.
-        LeaseError: If the generation's identity or release cannot be verified.
+        LeaseError: If the table is not the dataset's newest generation, or the
+            generation's identity, state or release cannot be verified.
     """
     if confirm_writer_stopped is not True:
         raise ValueError(
             "Confirm that the writer has stopped before clearing its lease"
         )
-    table = cast("_KeyedTable", sdk._open_keyed_table_by_id(client, table_id))
-    if table.resource_id != table_id:
-        raise LeaseError(f"Could not verify SpiralDB lease table ID {table_id!r}")
-    _mark_released(client, table, _key(table))
+    try:
+        _, newest = _newest(client, project_id, dataset)
+    except Exception as exc:
+        raise LeaseError(
+            f"Could not look up the writer lease generations of SpiralDB dataset "
+            f"{dataset!r} to verify table ID {table_id!r}"
+        ) from exc
+    if newest is None or newest.resource_id != table_id:
+        raise LeaseError(
+            f"SpiralDB table ID {table_id!r} is not the newest writer lease "
+            f"generation of dataset {dataset!r}; nothing was cleared"
+        )
+    _mark_released(client, newest, _key(newest))

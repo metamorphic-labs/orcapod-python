@@ -9,6 +9,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
+from orcapod.databases import spiraldb_lease
 from orcapod.databases.spiraldb_connector import SpiralDBConnector
 from orcapod.databases.spiraldb_lease import (
     LeaseBusyError,
@@ -40,6 +41,7 @@ def client(tmp_path: Path) -> Iterator[fake.FakeClient]:
 
 
 def test_take_check_release_and_retake(client: fake.FakeClient) -> None:
+    """A released lease can be released again, and a new acquire takes the next generation."""
     first = acquire(client, _PROJECT, _DATASET, owner="first run")
     check(client, first)
     release(client, first)
@@ -55,9 +57,12 @@ def test_take_check_release_and_retake(client: fake.FakeClient) -> None:
 def test_lease_operations_raise_no_keyed_table_deprecation(
     client: fake.FakeClient,
 ) -> None:
-    """Every keyed-table open and create of a lease goes through the connector's
-    helpers, which ignore the SDK's keyed-table deprecation for their own calls, also
-    after an earlier open made before the error filter."""
+    """Lease operations raise no keyed-table deprecation warning.
+
+    Every keyed-table open and create of a lease goes through the connector's helpers,
+    which ignore the SDK's keyed-table deprecation for their own calls, also after an
+    earlier open made before the error filter.
+    """
     earlier = acquire(client, _PROJECT, _DATASET, owner="earlier run")
     release(client, earlier)
     with warnings.catch_warnings():
@@ -65,12 +70,13 @@ def test_lease_operations_raise_no_keyed_table_deprecation(
         lease = acquire(client, _PROJECT, _DATASET, owner="checked run")
         check(client, lease)
         release(client, lease)
-        clear(client, lease.table_id, confirm_writer_stopped=True)
+        clear(client, _PROJECT, _DATASET, lease.table_id, confirm_writer_stopped=True)
         with pytest.raises(LeaseError, match="released"):
             check(client, lease)
 
 
 def test_crashed_holder_refuses_until_manually_cleared(client: fake.FakeClient) -> None:
+    """A held lease refuses others, naming the clear call, until it is cleared by ID."""
     first = acquire(client, _PROJECT, _DATASET, owner="same owner")
     other = fake.FakeClient()
     for _ in range(2):
@@ -80,13 +86,17 @@ def test_crashed_holder_refuses_until_manually_cleared(client: fake.FakeClient) 
         assert _DATASET in message
         assert first.table_id in message
         assert "same owner" in message
-        assert "confirm_writer_stopped=True" in message
+        assert (
+            f"spiraldb_lease.clear(client, {_PROJECT!r}, {_DATASET!r}, "
+            f"{first.table_id!r}, confirm_writer_stopped=True)"
+        ) in message
     with pytest.raises(ValueError, match="stopped"):
-        clear(other, first.table_id, confirm_writer_stopped=False)
+        clear(other, _PROJECT, _DATASET, first.table_id, confirm_writer_stopped=False)
     check(client, first)
-    clear(other, first.table_id, confirm_writer_stopped=True)
+    clear(other, _PROJECT, _DATASET, first.table_id, confirm_writer_stopped=True)
     second = acquire(other, _PROJECT, _DATASET, owner="next run")
-    clear(other, first.table_id, confirm_writer_stopped=True)
+    with pytest.raises(LeaseError, match="not the newest"):
+        clear(other, _PROJECT, _DATASET, first.table_id, confirm_writer_stopped=True)
     check(other, second)
     with pytest.raises(LeaseError, match="released"):
         check(client, first)
@@ -96,6 +106,8 @@ def test_crashed_holder_refuses_until_manually_cleared(client: fake.FakeClient) 
 def test_two_writers_that_observed_the_same_generation(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, winner_releases: bool
 ) -> None:
+    """Two writers racing for one generation: the loser is refused, told to retry if
+    the winner already released."""
     create = fake.FakeProject.create_keyed_table
     attempted: list[str] = []
 
@@ -129,6 +141,7 @@ def test_two_writers_that_observed_the_same_generation(
 
 
 def test_crash_between_create_and_owner_record(client: fake.FakeClient) -> None:
+    """A bare claim with no owner row refuses others until it is cleared."""
     # A process that stops after exclusive creation leaves only its claim key.
     key = f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}"
     _ = client.project(_PROJECT).create_keyed_table(
@@ -138,13 +151,19 @@ def test_crash_between_create_and_owner_record(client: fake.FakeClient) -> None:
     )
     with pytest.raises(LeaseBusyError, match="owner unknown") as refused:
         _ = acquire(client, _PROJECT, _DATASET, owner="second")
-    clear(client, refused.value.table_id, confirm_writer_stopped=True)
+    clear(
+        client, _PROJECT, _DATASET, refused.value.table_id, confirm_writer_stopped=True
+    )
     check(client, acquire(client, _PROJECT, _DATASET, owner="third"))
 
 
 def test_stale_clear_cannot_be_overwritten_by_late_owner_record(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A clear that lands before the owner row keeps the lease released.
+
+    The hook runs before the owner write commits; that write then commits.
+    """
     append = fake.FakeKeyedTable.append
     ids: list[str] = []
 
@@ -153,7 +172,13 @@ def test_stale_clear_cannot_be_overwritten_by_late_owner_record(
     ) -> fake.FakeKeyedTable:
         if not ids:
             ids.append(table.resource_id)
-            clear(client, table.resource_id, confirm_writer_stopped=True)
+            clear(
+                client,
+                _PROJECT,
+                _DATASET,
+                table.resource_id,
+                confirm_writer_stopped=True,
+            )
             next_lease = acquire(client, _PROJECT, _DATASET, owner="next")
             ids.append(next_lease.table_id)
         return append(table, rows)
@@ -170,6 +195,10 @@ def test_stale_clear_cannot_be_overwritten_by_late_owner_record(
 def test_create_reply_reconciles_the_callers_token(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, reply: str
 ) -> None:
+    """A create whose reply is lost (timeout) or answered 409 is the caller's claim.
+
+    ``lose_reply`` commits the create before it raises or creates again.
+    """
     create = fake.FakeProject.create_keyed_table
 
     def lose_reply(
@@ -193,6 +222,7 @@ def test_create_reply_reconciles_the_callers_token(
 def test_create_reply_reports_an_unexpected_claim_token(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A create that returns a table with another claim key is refused."""
     create = fake.FakeProject.create_keyed_table
     other_key = f"{SPIRAL_LEASE_KEY_PREFIX}{'a' * 32}"
 
@@ -216,6 +246,8 @@ def test_create_reply_reports_an_unexpected_claim_token(
 def test_create_interruption_releases_only_the_callers_claim(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, own_claim: bool
 ) -> None:
+    """An interrupted create releases the generation only when it carries the caller's
+    key. ``interrupt_create`` commits the create before it raises."""
     create = fake.FakeProject.create_keyed_table
     interrupted = KeyboardInterrupt("create reply interrupted")
 
@@ -252,6 +284,10 @@ def test_create_interruption_releases_only_the_callers_claim(
 def test_acquire_recovers_or_releases_after_owner_write_error(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, owner_reply: str
 ) -> None:
+    """A failed owner write releases the claim; a lost reply that committed holds.
+
+    ``fail_owner_write`` commits the owner row before raising only for ``lost``.
+    """
     append = fake.FakeKeyedTable.append
 
     def fail_owner_write(
@@ -285,6 +321,10 @@ def test_acquire_recovers_or_releases_after_owner_write_error(
 def test_acquire_releases_after_verification_error(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, failed_call: str
 ) -> None:
+    """A verification failure after the claim releases it and keeps the error.
+
+    ``lose_owner_reply`` commits the owner row before it raises.
+    """
     append = fake.FakeKeyedTable.append
     unavailable_error = TimeoutError("verification unavailable")
 
@@ -322,6 +362,9 @@ def test_acquire_releases_after_verification_error(
 def test_acquire_reports_cleanup_failure_with_generation_id(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """When the release after a failed acquire also fails, the note names the table ID.
+    No write commits."""
+
     def unavailable(*_args: object) -> None:
         raise TimeoutError("writes unavailable")
 
@@ -337,13 +380,16 @@ def test_acquire_reports_cleanup_failure_with_generation_id(
         and refused.value.table_id in note
         for note in failed.value.__notes__
     )
-    clear(client, refused.value.table_id, confirm_writer_stopped=True)
+    clear(
+        client, _PROJECT, _DATASET, refused.value.table_id, confirm_writer_stopped=True
+    )
     check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
 
 
 def test_release_reports_a_failed_reopen_as_a_lease_error(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A failed reopen on release is a chained ``LeaseError`` naming the table ID."""
     holder = acquire(client, _PROJECT, _DATASET, owner="holder")
     cause = TimeoutError("reopen unavailable")
 
@@ -362,6 +408,7 @@ def test_release_reports_a_failed_reopen_as_a_lease_error(
 def test_release_from_another_process_is_refused_before_the_reopen(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Another process's release is refused before the table is reopened."""
     holder = acquire(client, _PROJECT, _DATASET, owner="holder")
     elsewhere = Lease(holder.table_id, holder.key, holder.pid + 1)
 
@@ -379,6 +426,10 @@ def test_release_from_another_process_is_refused_before_the_reopen(
 def test_interrupted_cleanup_keeps_the_acquisition_error(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """An interrupted release after a failed acquire keeps the acquisition error.
+
+    ``interrupt_release`` commits the owner row and raises before the release commits.
+    """
     append = fake.FakeKeyedTable.append
     verification_error = TimeoutError("verification unavailable")
 
@@ -406,13 +457,19 @@ def test_interrupted_cleanup_keeps_the_acquisition_error(
         and "KeyboardInterrupt" in note
         for note in failed.value.__notes__
     )
-    clear(client, refused.value.table_id, confirm_writer_stopped=True)
+    clear(
+        client, _PROJECT, _DATASET, refused.value.table_id, confirm_writer_stopped=True
+    )
 
 
 @pytest.mark.parametrize("landed", [True, False])
 def test_release_reply_lost(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, landed: bool
 ) -> None:
+    """A release whose reply is lost holds if it committed and raises if it did not.
+
+    ``lose_reply`` commits the release before raising only when ``landed``.
+    """
     holder = acquire(client, _PROJECT, _DATASET, owner="holder")
     append = fake.FakeKeyedTable.append
 
@@ -439,6 +496,8 @@ def test_release_reply_lost(
 def test_numbered_lease_tables_are_hidden_but_store_tables_are_visible(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, reverse: bool
 ) -> None:
+    """Generations are hidden from listings; store and look-alike tables stay visible
+    and cannot be cleared."""
     holder = acquire(client, _PROJECT, _DATASET, owner="holder")
     lease_name = spiral_lease_table_name(1)
     full_path = [lease_name, "records"]
@@ -456,7 +515,13 @@ def test_numbered_lease_tables_are_hidden_but_store_tables_are_visible(
         assert not is_spiral_lease_table_name(name)
         data = client.project(_PROJECT).create_keyed_table(_DATASET, name, key_schema)
         with pytest.raises(LeaseError, match=data.resource_id):
-            clear(client, data.resource_id, confirm_writer_stopped=True)
+            clear(
+                client,
+                _PROJECT,
+                _DATASET,
+                data.resource_id,
+                confirm_writer_stopped=True,
+            )
     _ = client.project(_PROJECT).create_keyed_table(_DATASET, lookalike, key_schema)
 
     monkeypatch.setattr(fake, "list_page_size", 1)
@@ -472,10 +537,11 @@ def test_numbered_lease_tables_are_hidden_but_store_tables_are_visible(
 def test_release_and_clear_keep_the_generation_sequence_contiguous(
     client: fake.FakeClient,
 ) -> None:
+    """Release and clear keep every generation, so the sequence stays contiguous."""
     first = acquire(client, _PROJECT, _DATASET, owner="first")
     release(client, first)
     second = acquire(client, _PROJECT, _DATASET, owner="second")
-    clear(client, second.table_id, confirm_writer_stopped=True)
+    clear(client, _PROJECT, _DATASET, second.table_id, confirm_writer_stopped=True)
     third = acquire(client, _PROJECT, _DATASET, owner="third")
     assert [
         client.keyed_table(_PROJECT, _DATASET, spiral_lease_table_name(i)).resource_id
@@ -488,6 +554,8 @@ def test_release_and_clear_keep_the_generation_sequence_contiguous(
 def test_connector_reserves_generation_names_even_without_a_claim_key(
     client: fake.FakeClient,
 ) -> None:
+    """The connector reserves generation names; a non-lease table under one blocks
+    acquire and cannot be cleared."""
     name = spiral_lease_table_name(1)
     with SpiralDBConnector(_PROJECT, dataset=_DATASET) as connector:
         with pytest.raises(ValueError, match="reserved"):
@@ -504,7 +572,9 @@ def test_connector_reserves_generation_names_even_without_a_claim_key(
     with pytest.raises(LeaseError, match=table.resource_id):
         _ = acquire(client, _PROJECT, _DATASET, owner="writer")
     with pytest.raises(LeaseError, match=table.resource_id):
-        clear(client, table.resource_id, confirm_writer_stopped=True)
+        clear(
+            client, _PROJECT, _DATASET, table.resource_id, confirm_writer_stopped=True
+        )
     assert client.keyed_table_by_id(table.resource_id).version_id == table.version_id
 
 
@@ -512,6 +582,7 @@ def test_connector_reserves_generation_names_even_without_a_claim_key(
 def test_listing_skips_generations_without_any_sdk_table_opens(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, past_generations: int
 ) -> None:
+    """A listing skips generations by name without opening any table."""
     for _ in range(past_generations):
         release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
     name = store_table_name(["records"], hint_length=96, digest_length=64)
@@ -532,6 +603,7 @@ def test_listing_skips_generations_without_any_sdk_table_opens(
 def test_manual_deletion_can_admit_a_second_holder(
     client: fake.FakeClient, dropped_generation: int
 ) -> None:
+    """Dropping a generation by hand breaks the sequence and admits a second holder."""
     for _ in range(3):
         release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
     first = acquire(client, _PROJECT, _DATASET, owner="first")
@@ -544,6 +616,7 @@ def test_manual_deletion_can_admit_a_second_holder(
 
 
 def test_other_datasets_have_independent_leases(client: fake.FakeClient) -> None:
+    """Each dataset has its own generation sequence."""
     first = acquire(client, _PROJECT, _DATASET, owner="first")
     second = acquire(client, _PROJECT, "other", owner="second")
     assert first.table_id != second.table_id
@@ -555,6 +628,10 @@ def test_other_datasets_have_independent_leases(client: fake.FakeClient) -> None
 def test_create_that_arrives_after_timeout_never_grants_a_second_lease(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, late_create_wins: bool
 ) -> None:
+    """A create that commits after its timeout never yields two holders.
+
+    ``delay_create`` commits nothing; the test commits the pending create later.
+    """
     create = fake.FakeProject.create_keyed_table
     pending: list[tuple[fake.FakeProject, str, str, pa.Schema]] = []
 
@@ -590,6 +667,7 @@ def test_create_that_arrives_after_timeout_never_grants_a_second_lease(
 def test_generation_search_uses_logarithmic_probes(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Finding the newest of 19 generations takes a logarithmic number of opens."""
     for _ in range(19):
         release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
     open_by_name = fake.FakeClient.keyed_table
@@ -618,6 +696,8 @@ def test_generation_search_uses_logarithmic_probes(
 def test_lookup_error_never_licenses_creation(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A failed generation lookup never leads to a create."""
+
     def unavailable(*_args: object) -> fake.FakeKeyedTable:
         raise fake.SpiralError("remote service returned an unknown error (status 404)")
 
@@ -628,3 +708,139 @@ def test_lookup_error_never_licenses_creation(
     monkeypatch.setattr(fake.FakeProject, "create_keyed_table", never_create)
     with pytest.raises(fake.SpiralError, match="404"):
         _ = acquire(client, _PROJECT, _DATASET, owner="writer")
+
+
+def test_interrupted_create_cleanup_failure_names_the_table_id(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second interruption during the cleanup of an interrupted create keeps the
+    first and notes the claimed table ID. ``interrupt_create`` commits the create
+    before it raises; ``interrupt_release`` commits nothing."""
+    create = fake.FakeProject.create_keyed_table
+    interrupted = KeyboardInterrupt("create reply interrupted")
+
+    def interrupt_create(
+        project: fake.FakeProject,
+        dataset: str,
+        name: str,
+        key_schema: pa.Schema,
+        *,
+        exist_ok: bool = False,
+    ) -> fake.FakeKeyedTable:
+        _ = create(project, dataset, name, key_schema, exist_ok=exist_ok)
+        raise interrupted
+
+    def interrupt_release(*_args: object) -> fake.FakeKeyedTable:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeProject, "create_keyed_table", interrupt_create)
+        patch.setattr(fake.FakeKeyedTable, "append", interrupt_release)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+    assert caught.value is interrupted
+    claimed = client.keyed_table(_PROJECT, _DATASET, spiral_lease_table_name(1))
+    assert any(
+        "Reconciling interrupted writer lease creation" in note
+        and claimed.resource_id in note
+        and "KeyboardInterrupt" in note
+        for note in caught.value.__notes__
+    )
+
+
+def test_interrupt_after_the_claim_releases_it(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interruption after the claim is confirmed, before the owner write, releases
+    the claim, so the next writer is not refused."""
+    interrupted = KeyboardInterrupt("interrupted after the claim")
+
+    def interrupt(*_args: object) -> Lease:
+        raise interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spiraldb_lease, "Lease", interrupt)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            _ = acquire(client, _PROJECT, _DATASET, owner="first")
+    assert caught.value is interrupted
+    check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+
+
+@pytest.mark.parametrize("operation", ["release", "clear"])
+def test_a_failed_state_read_before_release_is_a_lease_error(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """An ordinary failure reading the state before a release marker is a chained
+    ``LeaseError`` naming the table ID; an interruption propagates unchanged."""
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    cause = TimeoutError("scan unavailable")
+    interrupted = KeyboardInterrupt("scan interrupted")
+
+    def run() -> None:
+        if operation == "release":
+            release(client, holder)
+        else:
+            clear(
+                client, _PROJECT, _DATASET, holder.table_id, confirm_writer_stopped=True
+            )
+
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise cause
+
+    def interrupt(*_args: object, **_kwargs: object) -> None:
+        raise interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "scan", unavailable)
+        with pytest.raises(LeaseError, match=holder.table_id) as failed:
+            run()
+        patch.setattr(fake.FakeKeyedTable, "scan", interrupt)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            run()
+    assert failed.value.__cause__ is cause
+    assert caught.value is interrupted
+    check(client, holder)
+
+
+def test_clear_reports_a_failed_lookup_as_a_lease_error(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed lookup in ``clear`` is a chained ``LeaseError`` and writes nothing."""
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    cause = TimeoutError("lookup unavailable")
+
+    def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise cause
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeClient, "keyed_table", unavailable)
+        patch.setattr(fake.FakeClient, "keyed_table_by_id", unavailable)
+        with pytest.raises(LeaseError, match=holder.table_id) as failed:
+            clear(
+                client, _PROJECT, _DATASET, holder.table_id, confirm_writer_stopped=True
+            )
+    assert failed.value.__cause__ is cause
+    check(client, holder)
+
+
+def test_clear_refuses_a_table_that_is_not_the_newest_generation(
+    client: fake.FakeClient,
+) -> None:
+    """``clear`` refuses, writing nothing, a user table with a lease-shaped key, an
+    older generation and a generation of another dataset."""
+    older = acquire(client, _PROJECT, _DATASET, owner="older")
+    release(client, older)
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    elsewhere = acquire(client, _PROJECT, "other", owner="elsewhere")
+    key = f"{SPIRAL_LEASE_KEY_PREFIX}{'b' * 32}"
+    user = client.project(_PROJECT).create_keyed_table(
+        _DATASET, "example", pa.schema([pa.field(key, pa.large_string(), False)])
+    )
+    for table_id in (user.resource_id, older.table_id, elsewhere.table_id):
+        before = client.keyed_table_by_id(table_id).version_id
+        with pytest.raises(LeaseError, match="not the newest") as refused:
+            clear(client, _PROJECT, _DATASET, table_id, confirm_writer_stopped=True)
+        assert table_id in str(refused.value)
+        assert client.keyed_table_by_id(table_id).version_id == before
+    check(client, holder)
+    check(client, elsewhere)
