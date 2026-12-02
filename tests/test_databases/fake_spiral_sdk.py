@@ -21,6 +21,7 @@ import threading
 import types
 import urllib.parse
 import uuid
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -69,8 +70,12 @@ RULES = {
     "nul": "a column name is cut at a NUL character; so is a struct field name, at every "
     "depth (spiral-sdk 0.16.78, November 26, 2026)",
     "type-conflict": "a column of another type than stored is refused",
-    "unsupported": "duration, interval, fixed-size binary, union, an empty struct and a "
-    "null struct outside a list are refused",
+    "deprecated": "spiral-sdk 0.16.79 and later (read in the 0.16.80 wheel, December 1, "
+    "2026): keyed_table, keyed_table_by_id and create_keyed_table warn 'Keyed tables are "
+    "deprecated.' (DeprecationWarning, stacklevel=3: attributed to the calling module)",
+    "unsupported": "interval, fixed-size binary, union, an empty struct and a null "
+    "struct outside a list are refused; a duration is accepted and read back as given "
+    "(spiral-sdk 0.16.80, December 1, 2026: a duration[s] column, which 0.16.78 refused)",
     "non-null": "a null in a column, struct field or list item declared or stored "
     "non-null is refused",
     "literal": "a literal must have the column's exact type (large_string is none)",
@@ -193,8 +198,7 @@ def _refused_type(t: pa.DataType) -> str | None:
     if isinstance(t, pa.BaseExtensionType):
         return _refused_type(t.storage_type)
     if (
-        pa.types.is_duration(t)
-        or pa.types.is_interval(t)
+        pa.types.is_interval(t)
         or pa.types.is_fixed_size_binary(t)
         or pa.types.is_union(t)
     ):
@@ -1045,6 +1049,13 @@ def _open(store: _Store, table: dict[str, Any], asof: int | None) -> FakeKeyedTa
     return FakeKeyedTable(store, table, version)
 
 
+def _warn_deprecated() -> None:
+    """Warn as spiral-sdk 0.16.79 and later do on every keyed-table open and creation
+    (``deprecated``): from a helper at ``stacklevel=3``, so the warning is attributed to
+    the module that called the SDK."""
+    warnings.warn("Keyed tables are deprecated.", DeprecationWarning, stacklevel=3)
+
+
 class FakeProject:
     """Stands in for ``spiral.projects.Project``."""
 
@@ -1055,7 +1066,15 @@ class FakeProject:
     def create_keyed_table(
         self, dataset: str, name: str, key_schema: pa.Schema, *, exist_ok: bool = False
     ) -> FakeKeyedTable:
-        """Create a table (``create-409``, ``create-key-types``, ``names``)."""
+        """Create a table (``create-409``, ``create-key-types``, ``names``,
+        ``deprecated``)."""
+        _warn_deprecated()
+        return self._create(dataset, name, key_schema, exist_ok=exist_ok)
+
+    def _create(
+        self, dataset: str, name: str, key_schema: pa.Schema, *, exist_ok: bool
+    ) -> FakeKeyedTable:
+        """Create a table, with no deprecation warning: the fake's own creations."""
         if not dataset or not name:
             raise ValueError("dataset and table names must be nonempty")
         if len(name) > 255:
@@ -1101,7 +1120,8 @@ class FakeClient:
     def keyed_table(
         self, project: str, dataset: str, name: str, *, asof: int | None = None
     ) -> FakeKeyedTable:
-        """Open a table by name (``missing``)."""
+        """Open a table by name (``missing``, ``deprecated``)."""
+        _warn_deprecated()
         table = self._store.find(project, dataset, name)
         if table is None:
             raise SpiralError(f"resource not found: {project}.{dataset}.{name}")
@@ -1110,7 +1130,8 @@ class FakeClient:
     def keyed_table_by_id(
         self, table_id: str, *, asof: int | None = None
     ) -> FakeKeyedTable:
-        """Open a table by its id."""
+        """Open a table by its id (``deprecated``)."""
+        _warn_deprecated()
         return _open(self._store, self._store.by_id(table_id), asof)
 
 
@@ -1263,7 +1284,7 @@ def migrate(
     from orcapod.utils import arrow_utils
 
     store = _store()
-    handle = FakeProject(store, project).create_keyed_table(
+    handle = FakeProject(store, project)._create(
         dataset, SCHEMA_TABLE, st.KEY_SCHEMA, exist_ok=True
     )
     stored = store.read(handle.resource_id, int(handle.version_id))

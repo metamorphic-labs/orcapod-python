@@ -17,25 +17,60 @@ so: the identity record's format is `orcapod.spiral_store.draft`
 version 0 (`spiral_store.MANIFEST_FORMAT`). When the format is fixed it gets a new marker,
 and what to do with draft tables is decided then. No golden value pins any of it.
 
-## 1. spiral-sdk 0.16.78
+## 1. spiral-sdk 0.16.80
 
 Table metadata arrives in two steps: `KeyedTable.get_metadata` first appears in 0.16.76,
-and `set_metadata` in 0.16.77 (neither is in 0.16.74 or 0.16.75). The Python files of
-0.16.77 and 0.16.78 are identical; only their native libraries differ. 0.16.78 is kept
-because it is the release the table metadata, the type rules and the entry limits were
-measured with (live, 2026-11-26), and it is the last release before the keyed-table
-deprecation of 0.16.79. Compared with `main`'s 0.16.74, the Python layer of 0.16.78 changes
-only those two methods (and the generated service schemas); the snapshot pinning
-(`keyed_table_by_id(..., asof=)`), projection (`scan(columns=)`) and key ranges `main` uses
-are untouched there.
+and `set_metadata` in 0.16.77 (neither is in 0.16.74 or 0.16.75). The table metadata, the
+type rules and the entry limits were measured live with 0.16.78 (2026-11-26). Compared with
+`main`'s 0.16.74, the Python layer changes only those two methods (and the generated service
+schemas); the snapshot pinning (`keyed_table_by_id(..., asof=)`), projection
+(`scan(columns=)`) and key ranges `main` uses are untouched.
 
-0.16.79 (2026-11-27) is newer but not chosen: it marks keyed tables deprecated, and
-`Client.keyed_table`, `keyed_table_by_id` and `Project.create_keyed_table` each issue a
-`DeprecationWarning`. Every SpiralDB path of Orcapod (the source, the connector, the store)
-is on keyed tables. Its other change is a description of the ingest writer's lifetime.
+The pin is 0.16.80 (2026-12-01), the newest release, at the developer's request: the newest
+SDK, provided the keyed-table deprecation can be silenced in a targeted way. 0.16.79 marks
+keyed tables deprecated: `Client.keyed_table`, `keyed_table_by_id` and
+`Project.create_keyed_table` each call `warn("Keyed tables are deprecated.",
+DeprecationWarning, stacklevel=3)`, so the warning is attributed to the module that calls
+the SDK. 0.16.80 changes nothing else Orcapod uses (it removes the duration types, which
+the store already refuses). Orcapod's only module that opens or creates keyed tables is
+`orcapod.databases.spiraldb_connector` (the schema migration script opens and creates
+through its helpers `_open_keyed_table` and `_create_keyed_table`); before each open or
+creation it puts one filter FIRST in the filter list: action `ignore`, that exact message,
+`DeprecationWarning`, and that module only (`_ignore_keyed_table_deprecation`). First, not
+merely present, because the first matching filter wins: a filter added after an earlier
+open (`simplefilter("error")`, `pytest.warns`, a recording `catch_warnings`) would
+otherwise rank ahead of it. `filterwarnings` removes the older copy before inserting, so
+the list never grows. A user's own call to the SDK, another message and another category
+still warn. It is installed before each open, not once at import, because a
+`warnings.catch_warnings` block (pytest wraps every test in one) drops a filter added
+inside it, and it uses no `catch_warnings` itself, which is not safe with threads.
+`tests/test_databases/test_spiraldb_keyed_table_deprecation.py` checks both sides with the
+real SDK client over a stub native client, and the fake SDK warns as 0.16.80 does (rule
+`deprecated`). Not tested: Python 3.14's context-aware warnings (the default of the
+free-threaded build), where `catch_warnings` filters are context-local; CI covers Python
+3.11 to 3.13 only.
+
+The live conformance run on 0.16.80 (2026-12-01, as the agent workload, in the
+conformance dataset of the test project) found one measured rule change: a keyed-table
+write of a `duration[s]` column, which 0.16.78 refused, is accepted and read back with the
+same unit and value (the same case run again with 0.16.78 is still refused, so the change
+comes with the SDK, not the service). The fake follows 0.16.80 (rule `unsupported`), the
+refusal test no longer lists durations, and
+`test_a_duration_is_stored_and_read_back_as_given` checks the read-back. The store codec
+still refuses durations: whether it stores them is ITL-1852. `main`'s CI keeps the 0.16.78
+rules until this pin merges. Side effect of the run: the existing fixed table
+`store_codec_refusals` got a new version at 2026-12-01 23:41:50 UTC with a new column
+`d: duration[s]` and one row (`k = "r0"`, one second), and the read-back check wrote that
+same row again at 23:44:22 UTC. No table was created. A SpiralDB source over a duration
+column reads it as any source does: the Arrow type is kept and the Python type is `Any`;
+no test pins it.
+
+Keyed tables are on their way out; their replacement (Tables, with branches and commits)
+has no primary key and no table metadata. The move is ITL-1846. The conformance tests ran
+live on 0.16.80 before the pin moved.
 
 The bump is a dependency change for the developer to approve; it is one commit of its own
-(`pyproject.toml`, `uv.lock`, `RELEASING.md`).
+(`pyproject.toml`, `uv.lock`, `RELEASING.md`, the filter and its tests).
 
 ## 2. The fake's table metadata
 

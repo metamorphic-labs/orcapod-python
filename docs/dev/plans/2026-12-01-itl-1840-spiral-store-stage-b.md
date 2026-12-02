@@ -70,26 +70,52 @@ plain `SpiralDBConnector` included, the code paths are `main`'s.
   (every stored id found, under the service's own order) and the work on the service are
   to be validated live before it replaces the key-column read.
 - A flush reads the keys again, also for ids its add found absent (review round 2
-  considered skipping it): until the one-writer lease (stage C, ITL-1452), another writer,
-  in this process or another, may store one of those ids between the add and the flush,
-  and an append would then replace its row. Once the lease makes this writer the only
+  considered skipping it): until the one-writer lease (ITL-1838, wired into every job run
+  by stage D, ITL-1844), another writer, in this process or another, may store one of
+  those ids between the add and the flush, and an append would then replace its row. Once the lease makes this writer the only
   one, the flush can rely on the add's check (ITL-1841).
-- A flush never overwrites a stored row. A SpiralDB append replaces a row of the same key,
-  so the store writes only the keys the table does not hold (the same key-column read): a
-  key another writer stored after this one's add keeps its first commit, as with every
-  other connector.
+- A flush never overwrites a row its key scan sees. A SpiralDB append replaces a row of the
+  same key, so the store writes only the keys the table does not hold in the snapshot the
+  flush reads its keys from (the same key-column read): a key another writer stored after
+  this one's add, and before that scan, keeps its first commit, as with every other
+  connector. A key another writer commits between that scan and the append is not seen,
+  and the pending row then replaces it: SpiralDB has no insert-if-absent. Nothing in this
+  stage closes that window; the one-writer lease (ITL-1838) and stage D, which takes it in
+  every job run and refuses store writes outside one (ITL-1844), do.
 - Storage metadata must match on append: the stored schema (the manifest's, logical types
   live) is held as for any connector that keeps field metadata (`_refuse_changed_columns`),
   and the store compares the rows with the manifest again when it writes.
+- An append is refused when the table's manifest records other stored names than the
+  codec's rule gives the rows (at any depth): the reader reads the names the manifest
+  records, so columns written under other names could not be read back. Only a manifest
+  this writer did not make (another writer, or a later naming rule) records other names.
+- Rows of another data context than those pending for the same table are refused when
+  they are added, never buffered, as the write refuses a batch of two contexts.
 
 ## Finding a table, and what is kept
 
+- Every keyed table the store opens (by name or by id) or creates is opened or created by
+  `spiraldb_connector` (`_open_keyed_table`, `_open_keyed_table_by_id`,
+  `_create_keyed_table`), handed to `StoreTables` as callables: spiral-sdk 0.16.79 and later
+  warn on every keyed-table call, attributed to the calling module, and Orcapod ignores that
+  warning for that module's own calls only (stage A, `_ignore_keyed_table_deprecation`).
+
 - A table's name is opened once per public operation of `ConnectorArrowDatabase` (an add,
   a flush, a read, a schema or listing call; `StoreTables.operation`), and that handle
-  reused within it until the store writes to the table (review round 2). The next
+  reused within it until the store writes to the table (review round 2). A flush of a table
+  that holds rows opens the name twice: the caller's schema check reads through the
+  operation's handle, and the write then looks the name up again and reads the keys from
+  that new snapshot. The second lookup is needed because the check is the caller's code
+  (run outside the operation): it, or another writer meanwhile, can rename or replace the
+  table or commit a key, and a write through the earlier handle would then append to the
+  wrong table or replace that key's row. The next
   operation opens it again: a table can be renamed and another made under its name, so
   nothing is read or written through an earlier operation's answer. What a table that
   holds rows records (key, identity record, manifest) is kept by its table id.
+- What a name was judged (no table; a table with no rows, with what it recorded; a table
+  with rows) is kept in the thread's operation only. No other call can change it: a table
+  judged empty reads as no rows for the rest of the operation, and a first write compares
+  the table with what its own judgment saw.
 - What a first write records is kept only once its append succeeded. A failed append
   (also one the service stored before the error reached the client) forgets it, and the
   next call judges the table again.

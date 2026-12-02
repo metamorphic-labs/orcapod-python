@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -475,3 +476,42 @@ def test_a_store_write_outside_a_run_is_refused_before_anything() -> None:
     with pytest.raises(SpiralDBStoreLeaseRequiredError):
         store.flush()
     assert _store_tables() == [] and _lease_tables() == []
+
+
+# ------------------------------------------- spiral-sdk's keyed-table deprecation
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_job_run_on_a_store_raises_no_keyed_table_deprecation(entry: str) -> None:
+    """Every keyed-table open and create of a run (store tables, the schema table and
+    the lease generations) goes through the connector's helpers, which ignore the
+    SDK's keyed-table deprecation; a second run reopens every table."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        for _ in range(2):
+            _ = _run(_job(_store(), result_database=_store("r")), entry)
+    assert sorted(p[-1] for p in _store().list_table_paths()) != []
+    assert len(_lease_tables("d")) == 2 * LEASES[entry]
+
+
+@pytest.mark.usefixtures("root")
+def test_the_lease_raises_no_keyed_table_deprecation() -> None:
+    """Acquire, check, release, a refused second writer and a clear by id: each open
+    and create of a generation table is the connector's."""
+    connector = SpiralDBConnector("p", "d", store=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        check, release = take_lease(connector, "first")
+        check()
+        with pytest.raises(spiraldb_lease.LeaseBusyError) as refused:
+            _ = take_lease(connector, "second")
+        spiraldb_lease.clear(
+            fake.FakeClient(), refused.value.table_id, confirm_writer_stopped=True
+        )
+        _, again = take_lease(connector, "third")
+        again()
+        release()  # cleared already: its release reopens it by id and finds it released
+    # The SDK itself still warns on an open Orcapod did not make.
+    with pytest.warns(DeprecationWarning, match="Keyed tables are deprecated"):
+        _ = fake.FakeClient().keyed_table("p", "d", _lease_tables()[0])

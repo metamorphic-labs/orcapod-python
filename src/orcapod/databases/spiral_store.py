@@ -191,7 +191,9 @@ REFUSALS: tuple[Refusal, ...] = (
     VIEW,
     # Substitutes that held live, not used yet: large_binary, int64.
     Refusal("a fixed-size binary", _REFUSED_LIVE, _types.is_fixed_size_binary),
-    Refusal("a duration", _REFUSED_LIVE, _types.is_duration),
+    # spiral-sdk 0.16.80 accepts a duration column (0.16.78 refused it); whether the
+    # store keeps durations is decided apart (ITL-1852).
+    Refusal("a duration", "its encoding is not decided (ITL-1852)", _types.is_duration),
     Refusal("an interval", _REFUSED_LIVE, _types.is_interval),
 )
 """Every refusal that new evidence or a decision may lift. A type that is in neither this

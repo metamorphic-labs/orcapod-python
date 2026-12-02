@@ -305,7 +305,7 @@ def fake_service(work: Path) -> Iterator[None]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("mode", choices=["fake", "live"])
     parser.add_argument("--project", default="p")
     parser.add_argument("--dataset", default="d")

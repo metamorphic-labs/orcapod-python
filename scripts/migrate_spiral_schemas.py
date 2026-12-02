@@ -345,7 +345,10 @@ def require_unchanged(
     rows: list[Any],
 ) -> None:
     """Refuse unless every table of the dataset is as the plan found it."""
-    from orcapod.databases.spiraldb_connector import _list_keyed_tables
+    from orcapod.databases.spiraldb_connector import (
+        _list_keyed_tables,
+        open_keyed_table,
+    )
     from orcapod.databases.spiraldb_schema_table import (
         compared_columns,
         describe_difference,
@@ -361,8 +364,10 @@ def require_unchanged(
             f"{sorted(set(names) ^ set(planned))}"
         )
     for table, row in zip(tables, rows):
-        handle = client.keyed_table(project, dataset, row.table_name)
+        handle = open_keyed_table(client, project, dataset, row.table_name)
         where = f"{dataset}/{row.table_name}"
+        if handle is None:
+            raise MigrationError(f"{where} was removed since it was listed")
         if handle.resource_id != row.table_id:
             raise MigrationError(f"{where} is another table than in the dry run")
         if int(handle.version_id) != table["row"]["captured_version"]:
@@ -462,6 +467,7 @@ def write(args: argparse.Namespace) -> None:
     import pyarrow as pa
 
     from orcapod.databases import spiraldb_schema_table as st
+    from orcapod.databases.spiraldb_connector import create_keyed_table
 
     plan = read_plan(args.plan)
     require_scope(plan, args)
@@ -502,8 +508,13 @@ def write(args: argparse.Namespace) -> None:
             # Created once, exclusively; the note is there before and after.
             write_note(args, dataset, CREATING)
             try:
-                handle = client.project(project).create_keyed_table(
-                    dataset, SCHEMA_TABLE, st.KEY_SCHEMA, exist_ok=False
+                handle = create_keyed_table(
+                    client,
+                    project,
+                    dataset,
+                    SCHEMA_TABLE,
+                    st.KEY_SCHEMA,
+                    exist_ok=False,
                 )
             except Exception as exc:
                 if "status 409" not in str(exc):
