@@ -1675,6 +1675,15 @@ data. The rules:
   result; failure selection skips `UpstreamFailedError`. An output channel and its readers
   share one `BatchStreams` (`static_output_pod.py`): the description is derived once per
   channel, never per batch; read it when wiring, inside `shared_zero_row_memo()`.
+  A source with its own `async_iter_data` joins only where its batches are read exactly as
+  `snapshot_batch_streams` gives them (`SourceJobNode.reads_snapshot_batches`), otherwise it
+  stays on main's row route; never read it whole in place of its own reader. Every region
+  output holds its end (`OutputChannel(hold_end=True)`) until its node's work after the last
+  batch (kept output, `LOG` store, modified time, end hook) returned; the orchestrator then
+  calls `release_end()`, so a failure there reaches readers as `UpstreamFailedError`, never
+  as a normal end. A region node that sent no row is collected as the sync route collects
+  it (`rows_on_read([], node)`). A source keeps the whole batches of a narrowed whole read
+  only when the run collects results (`keep_whole`).
 - A Python declaration with a `float32` or `float16` dict key or set element raises
   `NarrowFloatKeyError` (ITL-1591, D16, D25 and D41). Narrowing can turn two distinct
   keys or elements into one stored value and lose an entry. The check in

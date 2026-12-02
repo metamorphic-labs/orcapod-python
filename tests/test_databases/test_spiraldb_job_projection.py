@@ -24,6 +24,7 @@ import pytest
 
 from orcapod import PipelineJob, function_pod
 from orcapod.core.operators.static_output_pod import (
+    BatchStreams,
     _RowsOfStream,  # pyright: ignore[reportPrivateUsage]  # main's sync output class
 )
 from orcapod.core.streams.arrow_table_stream import pending_whole_read
@@ -1500,10 +1501,12 @@ def _gate_scan(
     monkeypatch.setattr(fake.FakeReader, "read_next_batch", gated)
 
 
-def _function_job(monkeypatch: pytest.MonkeyPatch) -> PipelineJob:
+def _function_job(
+    monkeypatch: pytest.MonkeyPatch, database: InMemoryArrowDatabase | None = None
+) -> PipelineJob:
     """A source read one row per record batch, a select and ``x_twice``."""
     monkeypatch.setattr(fake, "scan_batch_rows", 1)
-    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    job = PipelineJob(name="j", database=database or InMemoryArrowDatabase())
     with job:
         selected = SpiralDBTableSource(
             "p", "wide", tag_only_columns=True, batch_rows=1
@@ -1555,12 +1558,24 @@ def test_a_failing_scan_leaves_the_rows_before_it_computed(
         raise RuntimeError("the scan failed on its third batch")
 
     _gate_scan(monkeypatch, 3, fail_after_two)
-    job = _function_job(monkeypatch)
+    database = InMemoryArrowDatabase()
+    job = _function_job(monkeypatch, database)
     with pytest.raises(Exception, match="third batch"):
         asyncio.run(
             job.run_async(orchestrator=AsyncPipelineOrchestrator(error_policy=policy))
         )
     assert sorted(X_CALLS) == expected
+    # The two computed rows are stored, as on main: two results and two pipeline
+    # records of the function node, nothing else.
+    stored: dict[str, pa.Table] = {}
+    for path in database.list_table_paths():
+        table = database.get_all_records(path)
+        assert table is not None
+        stored[path[-1]] = table
+    assert sorted(stored) == ["pdb_v2", "rdb_v1"]
+    results = cast("list[float]", stored["rdb_v1"].column("x2").to_pylist())
+    assert sorted(results) == [2 * x for x in expected]
+    assert stored["pdb_v2"].num_rows == 2
 
 
 def test_cancelling_a_run_mid_scan_closes_the_scan_on_its_thread(
@@ -1681,3 +1696,36 @@ def test_a_source_that_sends_no_row_collects_every_column(
     assert got.num_rows == expected.num_rows == 0
     assert {"y", "blob", "_source_y", "_source_blob"} <= set(got.column_names)
     assert got.schema.equals(expected.schema)
+
+
+@pytest.mark.parametrize("materialize_results", [True, False])
+def test_a_run_that_keeps_no_result_keeps_no_whole_source_batches(
+    project: Any, monkeypatch: pytest.MonkeyPatch, materialize_results: bool
+) -> None:
+    """A source read whole while its successors read two columns (no projected read),
+    in a run that collects no result: the source keeps no whole-width record batch
+    for an output nobody reads; in a run that collects them it keeps them once, its
+    output (independent review of PR #696, S2)."""
+    monkeypatch.setattr(fake, "scan_batch_rows", 1)
+    _read_whole(monkeypatch)
+    whole: list[int] = []
+    original = BatchStreams.__call__
+
+    def recorded(self: Any, batches: Any, **kwargs: Any) -> Any:
+        if batches and "blob" in batches[0].schema.names:
+            whole.append(sum(b.num_rows for b in batches))
+        return original(self, batches, **kwargs)
+
+    monkeypatch.setattr(BatchStreams, "__call__", recorded)
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        source = SpiralDBTableSource("p", "wide", tag_only_columns=True, batch_rows=1)
+        source.select_data_columns(["x"], label="sx")
+        source.select_data_columns(["y"], label="sy")
+    job.run(
+        orchestrator=AsyncPipelineOrchestrator(),
+        materialize_results=materialize_results,
+    )
+    assert whole == ([6] if materialize_results else [])
+    assert len(list(job.nodes["sx"].iter_data())) == 6
+    assert len(list(job.nodes["sy"].iter_data())) == 6

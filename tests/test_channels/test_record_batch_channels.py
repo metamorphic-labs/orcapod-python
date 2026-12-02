@@ -2568,3 +2568,49 @@ def test_a_sent_batch_whose_tokens_break_the_shape_rule_is_refused(
         return output.result().as_table(columns=ALL).num_rows
 
     assert run(write) == batch.num_rows
+
+
+@pytest.mark.parametrize("retain", [True, False], ids=["retained", "bounded"])
+@pytest.mark.parametrize("ending", ["released", "failed"])
+def test_an_output_that_holds_its_end_ends_its_readers_only_when_released(
+    retain: bool, ending: str
+) -> None:
+    """``hold_end``: after ``close`` the readers get every batch but not the end, and
+    ``result`` is there; ``release_end`` ends them normally, and a ``fail`` before it
+    reaches them as ``UpstreamFailedError``, never as a normal end (independent review
+    of PR #696, B1)."""
+    stream = source(5)
+    batches = batches_of(stream, rows=2)
+
+    async def read() -> None:
+        output = OutputChannel(stream, retain=retain, hold_end=True)
+        readers = [output.open_reader(), output.open_reader()]
+        for batch in batches:
+            await output.send(batch)
+        await output.close()
+        if retain:
+            assert output.result().as_table().num_rows == 5
+        got: list[list[int]] = [[], []]
+
+        async def drain(position: int) -> None:
+            async for batch in readers[position]:
+                got[position].append(batch.num_rows)
+
+        tasks = [asyncio.create_task(drain(i)) for i in (0, 1)]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert got == [[2, 2, 1], [2, 2, 1]]
+        assert not any(task.done() for task in tasks)
+        if ending == "released":
+            output.release_end()
+            await asyncio.gather(*tasks)
+        else:
+            output.fail(RuntimeError("the store refused the write"))
+            for task in tasks:
+                with pytest.raises(UpstreamFailedError):
+                    await task
+            # A failed output has no result.
+            with pytest.raises(RuntimeError):
+                _ = output.result()
+
+    run(read)

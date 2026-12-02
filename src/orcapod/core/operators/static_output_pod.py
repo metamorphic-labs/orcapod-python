@@ -1021,10 +1021,11 @@ class StaticOutputOperatorPod(TraceableBase):
     ) -> None:
         """Run this operator over input channels of Arrow record batches.
 
-        The Arrow-record-batch form of ``async_execute`` (ITL-1347, stage 5); the
-        nodes and the orchestrator still call the row form until they are wired to
-        this one, which then takes its name. The operator has one body for both
-        paths, ``static_process``: each input's description is its channel's stream
+        The Arrow-record-batch form of ``async_execute`` (ITL-1347, stage 5). A job's
+        async run calls it through ``OperatorJobNode.async_execute_batches`` for the
+        operator nodes of its batch region (stage 5a, ITL-1845); every other node
+        still calls the row form. The operator has one body for both paths,
+        ``static_process``: each input's description is its channel's stream
         (identity, pipeline hash, data context, keys), as on the sync path.
 
         A row-by-row operator (``ROW_BY_ROW``) is applied to each record batch as it
@@ -1042,7 +1043,9 @@ class StaticOutputOperatorPod(TraceableBase):
         When the operator is done its inputs are closed, then its output
         (``finish_operator``), so a failing close fails the output. If the operator
         fails or is cancelled, the output fails instead, so no reader takes it for
-        complete; every input is closed in either case.
+        complete; every input is closed in either case. In a job the output holds its
+        end (``OutputChannel(hold_end=True)``): its readers see the end only once the
+        node's own work after the close succeeded.
 
         Args:
             inputs: One input channel per input stream, in the operator's order.

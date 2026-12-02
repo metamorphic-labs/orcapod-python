@@ -278,7 +278,11 @@ class AsyncPipelineOrchestrator:
                     else:
                         description = node
                         retain = True
-                    batch_outputs[node] = OutputChannel(description, retain=retain)
+                    # The end is shown to the readers only once the node's own work
+                    # after its last batch succeeded (``_start_region_node``).
+                    batch_outputs[node] = OutputChannel(
+                        description, retain=retain, hold_end=True
+                    )
                     try:
                         batch_outputs[node].read_description()
                     except Exception:  # noqa: BLE001  # read again, and raised, by the node's first send
@@ -365,6 +369,7 @@ class AsyncPipelineOrchestrator:
                             demand=demands.get(node),
                             whole_outputs=whole_outputs,
                             load_only=load_only,
+                            keep_whole=materialize_results,
                         )
                         continue
                     writer = node_output_channels[node].writer
@@ -472,8 +477,18 @@ class AsyncPipelineOrchestrator:
                 # it was computed under are current, as main collected its rows then;
                 # the stream carries those bindings, so using it after a rebind raises
                 # ``StaleOutputError``, as main's collected output does.
+                # A region node that sent no row is collected as the sync route
+                # collects it, its rows (none) as a ``RowsOnRead`` (e10), so the two
+                # routes give one form, empty or not.
                 region_results.update(
-                    (node, output.result())
+                    (
+                        node,
+                        output.result()
+                        if output.sent_rows
+                        else rows_on_read(
+                            [], node, bindings=bindings_at_collection[id(node)]
+                        ),
+                    )
                     for node, output in batch_outputs.items()
                     if id(node) not in whole_outputs
                 )
@@ -859,7 +874,10 @@ def _batch_region(
                 type(source).snapshot_batch_streams
                 is not RootSource.snapshot_batch_streams
             )
-            if reads_whole or in_batches:
+            # A source with its own reader joins only where its batches are read
+            # exactly as its ``snapshot_batch_streams`` gives them; otherwise it
+            # stays on main's row route (its own ``async_iter_data``).
+            if reads_whole or (in_batches and source_node.reads_snapshot_batches()):
                 region.add(node)
         elif is_operator_node(node):
             if not reads_as_its_class(node, OperatorJobNode):
@@ -902,8 +920,13 @@ def _start_region_node(
     demand: frozenset[str] | None,
     whole_outputs: dict[int, Any],
     load_only: bool,
+    keep_whole: bool,
 ) -> None:
     """Start a region node's record-batch form (ITL-1347, stage 5a).
+
+    The node's output holds its end (``hold_end``): it is released when the node's
+    work returned, so a reader never ends normally before the producer's own work
+    after its last batch succeeded.
 
     Args:
         tg: The run's task group.
@@ -916,27 +939,37 @@ def _start_region_node(
         whole_outputs: Where a source node's whole output is recorded when it sent
             a narrowed read.
         load_only: Whether the run is load-only.
+        keep_whole: Whether a source node keeps its whole batches when it sends a
+            narrowed form of them (only when the run's results are collected).
     """
     if is_source_node(node):
         source_node = cast("SourceJobNode", node)
 
         async def source_work() -> None:
             whole = await source_node.async_execute_batches(
-                output, observer=observer, read_columns=demand
+                output,
+                observer=observer,
+                read_columns=demand,
+                keep_whole=keep_whole,
             )
             if whole is not None:
                 whole_outputs[id(node)] = whole
+            output.release_end()
 
         _start_node(tg, failed_nodes, node, source_work())
     else:
-        _start_node(
-            tg,
-            failed_nodes,
-            node,
-            node.async_execute_batches(
+
+        async def operator_work() -> None:
+            # The operator closes the output after its last batch; the node then keeps
+            # its output, stores it, moves its modified time and calls its end hook. A
+            # failure there fails the output (the node's handler), so the readers see
+            # the end only now, when all of it succeeded (e7).
+            await node.async_execute_batches(
                 inputs, output, observer=observer, load_only=load_only
-            ),
-        )
+            )
+            output.release_end()
+
+        _start_node(tg, failed_nodes, node, operator_work())
 
 
 async def _rows_from_batches(reader: Any, writer: Any) -> None:

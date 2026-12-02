@@ -82,7 +82,7 @@ class _OutputFeed:
                 batch = self.queue.popleft()
                 output._notify()  # pyright: ignore[reportPrivateUsage]  # room for the producer
                 return batch
-            if output._closed:  # pyright: ignore[reportPrivateUsage]
+            if output._end_published:  # pyright: ignore[reportPrivateUsage]
                 return None
             await output._changed.wait()  # pyright: ignore[reportPrivateUsage]
         return None
@@ -124,6 +124,11 @@ class OutputChannel:
             and ``result`` raises.
         buffer_size: Without ``retain``, how many record batches each reader queues
             before ``send`` waits.
+        hold_end: Hold the end back from the readers after ``close``, until
+            ``release_end``: the producer's own work after its last batch (a job
+            node's kept output, store, modified time and end hook) can still fail the
+            output, so no reader takes it for complete before that work succeeded.
+            ``result`` is available from ``close`` on.
     """
 
     def __init__(
@@ -132,6 +137,7 @@ class OutputChannel:
         *,
         retain: bool = True,
         buffer_size: int = BATCH_BUFFER_SIZE,
+        hold_end: bool = False,
     ) -> None:
         """Make an output channel for ``stream``'s rows (the arguments: see the class).
 
@@ -151,6 +157,9 @@ class OutputChannel:
         self._sending = 0
         self._send_lock = asyncio.Lock()
         self._closed = False
+        # Whether readers see the end: at ``close``, or at ``release_end`` when held.
+        self._hold_end = hold_end
+        self._end_published = False
         self._error: BaseException | None = None
         self._result: StreamProtocol | None = None
         # The schema every record batch must have: the description's, or the first
@@ -172,6 +181,11 @@ class OutputChannel:
     def stream(self) -> StreamProtocol:
         """The stream whose rows are written here: the description."""
         return self._stream
+
+    @property
+    def sent_rows(self) -> bool:
+        """Whether a record batch with rows was sent."""
+        return self._sent > 0
 
     def _notify(self) -> None:
         """Wake everything waiting on this channel: readers and a waiting ``send``."""
@@ -356,6 +370,10 @@ class OutputChannel:
         and readers never complete normally with different inputs. The channel fails
         instead: the waiting send raises ``ChannelClosed``, and every reader's next
         read raises ``UpstreamFailedError`` whose cause is a ``ChannelClosed``.
+
+        An output that holds its end (``hold_end``) is complete for its producer
+        (no more sends, ``result`` available); its readers see the end at
+        ``release_end``.
         """
         if self._closed or self._error is not None:
             return
@@ -366,7 +384,18 @@ class OutputChannel:
             )
         else:
             self._closed = True
+            self._end_published = not self._hold_end
         self._notify()
+
+    def release_end(self) -> None:
+        """Let the readers see the end of a closed output that holds it (``hold_end``).
+
+        Does nothing on an output that is not closed, failed, or already shows its
+        end.
+        """
+        if self._closed and self._error is None and not self._end_published:
+            self._end_published = True
+            self._notify()
 
     def fail(self, error: BaseException) -> None:
         """End the output with the producer's failure or cancellation.
@@ -374,12 +403,14 @@ class OutputChannel:
         Every reader's next read raises ``UpstreamFailedError`` (its cause is
         ``error``), never a normal end. The failure is seen at once: record batches a
         reader has not yet read are not delivered first, so no consumer acts on part of
-        a failed output. Does nothing on a channel already closed or failed.
+        a failed output. Does nothing on a channel already failed, or closed with its
+        end shown to the readers; a closed output that holds its end (``hold_end``)
+        fails.
 
         Args:
             error: The producer's error.
         """
-        if not self._closed and self._error is None:
+        if not self._end_published and self._error is None:
             self._error = error
             self._notify()
 

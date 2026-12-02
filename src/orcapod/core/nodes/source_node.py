@@ -1661,6 +1661,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             c for c in data_keys if c not in wanted and c not in set(tag_keys)
         )
 
+    def _reads_its_own_way(self) -> bool:
+        """Whether this node's bound source reads its rows with its own
+        ``async_iter_data`` (not the default whole read of ``StreamBase``)."""
+        from orcapod.core.streams.base import StreamBase
+
+        source = self._bound_stream()
+        return (
+            source is not None
+            and type(source).async_iter_data is not StreamBase.async_iter_data
+        )
+
     def _snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
         """This node's whole rows as per-batch streams of a pinned snapshot, or
         ``None``: the node is read whole (``open_channel``).
@@ -1718,6 +1729,7 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         *,
         observer: ExecutionObserverProtocol | None = None,
         read_columns: Collection[str] | None = None,
+        keep_whole: bool = True,
     ) -> StreamProtocol | None:
         """Send this node's rows into ``output`` as Arrow record batches, as they are
         read (ITL-1347, stage 5a).
@@ -1746,11 +1758,15 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
             observer: Optional execution observer.
             read_columns: The data columns every successor reads (as for
                 ``async_execute``).
+            keep_whole: Whether to return the node's whole output when the batches
+                sent are narrowed. Without it (a run that collects no result) the
+                whole batches of a narrowed whole read are not kept, and nothing is
+                returned for them.
 
         Returns:
             The node's whole output when the batches sent are a narrowed read's
             (``whole_on_read``, as ``execute`` gives it, or the whole batches read
-            as a stream), else
+            as a stream, kept only with ``keep_whole``), else
             ``None``: the output channel's result is the node's output.
 
         Raises:
@@ -1799,7 +1815,9 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 # The whole batches, kept only when they are not what is sent: a
                 # narrowed description over a whole read (a source that cannot make
                 # the narrowed read), whose output is the whole batches.
-                kept: list[pa.RecordBatch] | None = [] if unread else None
+                kept: list[pa.RecordBatch] | None = (
+                    [] if unread and keep_whole else None
+                )
                 # The whole batches' stream takes the bindings as they are before the
                 # first read, as main collected a node's rows under the bindings the
                 # run started with: a rebind during the read makes it stale.
@@ -1807,6 +1825,14 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                 if whole_streams is not None:
                     whole_streams.read_description()
                 streams = self._snapshot_batch_streams()
+                if streams is None and self._reads_its_own_way():
+                    # Admitted for its batches (``reads_snapshot_batches``): a whole
+                    # read would bypass the source's own reader.
+                    raise RuntimeError(
+                        f"The source of {node_label!r} gave no snapshot batches in a "
+                        + "job's async run, and it reads its rows its own way "
+                        + "(async_iter_data): it is not read whole in its place."
+                    )
                 if streams is not None:
                     _ = await _send_record_batches(
                         streams,
@@ -2551,6 +2577,19 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             return stream
 
         return streams, lambda num_rows: WholeRead(whole, None, keys, num_rows)
+
+    def reads_snapshot_batches(self) -> bool:
+        """Whether a job's async batch region can read this node through its bound
+        source's ``snapshot_batch_streams`` (ITL-1347, stage 5a).
+
+        Exactly where ``_snapshot_batch_streams`` asks the source for its batches: a
+        projected read could be made of it (``_projection_snapshot``: this class, the
+        table route, no declared form, the node's data context, a pinned version). A
+        source that reads its rows its own way (its own ``async_iter_data``) and
+        cannot be read so stays on main's row route, outside the region: it is never
+        read whole in place of its own reader.
+        """
+        return self._projection_snapshot() is not None
 
     def _snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
         """The bound source's per-batch snapshot streams (ITL-1347, stage 5a), or

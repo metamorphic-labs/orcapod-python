@@ -403,15 +403,22 @@ def _run_probe(source: Path, path: str) -> dict[str, _RunRecord]:
     return cast("dict[str, _RunRecord]", json.loads(completed.stdout))
 
 
-def _operator_completion(calls: list[list[object]]) -> list[list[object]]:
-    """Partition out the column selector's async completion after checking its order."""
+# The nodes of this job's async batch region (ITL-1845): the source node, named by
+# its source, and the automatic column select, named by its operator. Their end events
+# keep their own order, but where they fall among a downstream node's row events
+# follows the record batches (the approved rule (v) at record-batch granularity).
+REGION_NODES = frozenset({MAIN.source_id, "SelectDataColumns"})
+
+
+def _region_completion(calls: list[list[object]]) -> list[list[object]]:
+    """Partition out the region nodes' async end events after checking their order."""
     completion: list[list[object]] = []
     started: list[list[object]] = []
     for call in calls:
         if len(call) < 4 or call[2] not in ("on_node_start", "on_node_end"):
             continue
         payload = call[3]
-        if not isinstance(payload, list) or payload[0] != "SelectDataColumns":
+        if not isinstance(payload, list) or payload[0] not in REGION_NODES:
             continue
         scope = call[:2]
         if call[2] == "on_node_start":
@@ -514,11 +521,17 @@ def test_run_behavior_matches_reviewed_main(tmp_path: Path, path: str) -> None:
         _normalize_content_identity(actual["calls"])
         _normalize_content_identity(expected["calls"])
         if path != "sync":
-            # The operator forwards rows before it completes. Its end hook can run
-            # before or after downstream row hooks, even with one input row.
-            assert _operator_completion(actual["calls"]) == _operator_completion(
-                expected["calls"]
-            ), case
+            # A region node hands its rows on before it completes. Its end hook can
+            # run before or after downstream row hooks, even with one input row; the
+            # region nodes' end events, in their own order, are main's.
+            completion = _region_completion(actual["calls"])
+            assert completion == _region_completion(expected["calls"]), case
+            # Where the observer records node events, both region nodes' end events
+            # were exempted, by name, not only the operator's.
+            if scenario in ("continue", "fail_fast", "custom", "composite"):
+                assert {cast("list[object]", call[3])[0] for call in completion} == set(
+                    REGION_NODES
+                ), case
         assert actual == expected, case
 
 

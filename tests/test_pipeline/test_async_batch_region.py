@@ -14,9 +14,10 @@ from __future__ import annotations
 import asyncio
 import threading
 import warnings
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any, Literal
 
+import polars as pl
 import pyarrow as pa
 import pytest
 
@@ -24,7 +25,7 @@ from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import ArrowTableSource, DictSource
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import ProvisionalHashWarning
+from orcapod.errors import PolarsFilterWarning, ProvisionalHashWarning
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline.observer import NoOpObserver
 from orcapod.types import CacheMode
@@ -73,6 +74,10 @@ REGION = (
     "after_filtered",
     "after_nothing",
     "after_first",
+    "tags_selected",
+    "tags_dropped",
+    "tags_mapped",
+    "polars_filtered",
 )
 
 # Function nodes: a fresh computation names a fresh result, so their source-info
@@ -82,8 +87,9 @@ FUNCTIONS = ("doubled_no_nulls", "doubled_filtered", "doubled_nothing", "doubled
 
 
 def build_job(source: Any, database: Any = None) -> PipelineJob:
-    """Every library unary operator kind over one source, two of them chained, each
-    of several feeding a select and a function node."""
+    """Every library unary operator kind but ``Pick`` (which needs a dictionary
+    column: ``test_pick_and_tag_operators_show_the_sync_runs_rows``) over one source,
+    two of them chained, each of several feeding a select and a function node."""
     job = PipelineJob(name="batch_region", database=database or InMemoryArrowDatabase())
     with job:
         source.select_data_columns(["d3", "d1"], label="selected")
@@ -100,6 +106,12 @@ def build_job(source: Any, database: Any = None) -> PipelineJob:
         source.tag_by("d3", "d1", label="tag_by")
         source.select_columns(["d1", "d3"], label="columns")
         source.drop_columns(["d2"], label="dropped_columns")
+        source.select_tag_columns(["t3", "t1"], label="tags_selected")
+        source.drop_tag_columns(["t2", "t3"], label="tags_dropped")
+        source.map_tags({"t3": "u3", "t1": "u1"}, label="tags_mapped")
+        source.polars_filter(
+            pl.col("d1") > 15, pl.col("d3") != "z", label="polars_filtered"
+        )
         for name, stream in (
             ("no_nulls", no_nulls),
             ("filtered", filtered),
@@ -128,6 +140,7 @@ def batch_nodes(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 def _run(job: PipelineJob, orchestrator: Any, **kwargs: Any) -> Any:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProvisionalHashWarning)
+        warnings.simplefilter("ignore", PolarsFilterWarning)
         return job.run(orchestrator=orchestrator, **kwargs)
 
 
@@ -162,6 +175,7 @@ def _shown(job: PipelineJob) -> dict[str, Any]:
 def _build(arrangement: Arrangement) -> PipelineJob:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ProvisionalHashWarning)
+        warnings.simplefilter("ignore", PolarsFilterWarning)
         return build_job(make_source(MAIN, arrangement))
 
 
@@ -178,6 +192,101 @@ def test_every_node_shows_the_sync_runs_rows(
     _run(async_job, AsyncPipelineOrchestrator(error_policy=policy))
     assert sorted(batch_nodes) == sorted(REGION)
     assert _shown(async_job) == _shown(sync_job)
+
+
+# The dictionary encoding Orcapod stores a ``dict[str, int]`` in: ``Pick`` reads a key.
+DICT_OF_INT = pa.large_list(
+    pa.struct(
+        [
+            pa.field("key", pa.large_string(), nullable=False),
+            pa.field("value", pa.int64()),
+        ]
+    )
+)
+
+
+def _plain_tag_source(rows: int, reverse: bool) -> ArrowTableSource:
+    """Two plain tags and three data columns, one a dictionary, in a declared order
+    and a table layout that ``reverse`` turns around, in record batches of 3 rows."""
+    values: dict[str, list[Any]] = {
+        "a": [f"u{i % 3}" for i in range(rows)],
+        "b": list(range(rows)),
+        "d1": list(range(rows)),
+        "d2": [float(i) for i in range(rows)],
+        "struct": [[{"key": "x", "value": i}] for i in range(rows)],
+    }
+    types = {
+        "a": pa.large_string(),
+        "b": pa.int64(),
+        "d1": pa.int64(),
+        "d2": pa.float64(),
+        "struct": DICT_OF_INT,
+    }
+    names = list(reversed(values)) if reverse else list(values)
+    schema = pa.schema([pa.field(n, types[n], nullable=False) for n in names])
+    table = pa.Table.from_pydict({n: values[n] for n in names}, schema=schema)
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=3), schema=schema)
+    return ArrowTableSource(
+        table,
+        tag_columns=["b", "a"] if reverse else ["a", "b"],
+        tag_only_columns=True,
+        source_id="numbers",
+    )
+
+
+TAG_REGION = (
+    "tag_select",
+    "tag_drop",
+    "map_tags",
+    "map_columns",
+    "pick",
+    "polars",
+)
+
+
+def _tag_operator_job(rows: int, reverse: bool) -> PipelineJob:
+    """``Pick``, ``MapColumns``, ``MapTags``, ``SelectTagColumns``,
+    ``DropTagColumns`` and ``PolarsFilter`` over one source of plain tags, each
+    several-item argument given in the order ``reverse`` chooses."""
+
+    def ordered(items: list[Any]) -> list[Any]:
+        return list(reversed(items)) if reverse else items
+
+    source = _plain_tag_source(rows, reverse)
+    job = PipelineJob(name="tag_operators", database=InMemoryArrowDatabase())
+    with job:
+        source.select_tag_columns(ordered(["a", "b"]), label="tag_select")
+        source.drop_tag_columns(ordered(["a", "b"]), label="tag_drop")
+        source.map_tags(dict(ordered([("a", "a1"), ("b", "b1")])), label="map_tags")
+        source.map_columns(
+            dict(ordered([("a", "a1"), ("d1", "one")])), label="map_columns"
+        )
+        source.pick("struct", "x", out="picked", label="pick")
+        source.polars_filter(
+            *ordered([pl.col("d1") > 1, pl.col("d2") < 7]), label="polars"
+        )
+    return job
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("rows", [0, 8])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pick_and_tag_operators_show_the_sync_runs_rows(
+    reverse: bool, rows: int, policy: Policy, batch_nodes: list[str]
+) -> None:
+    """The unary operators ``build_job`` cannot hold (``Pick`` needs a dictionary,
+    ``MapColumns`` plain tags), with ``MapTags``, ``SelectTagColumns``,
+    ``DropTagColumns`` and ``PolarsFilter`` again: in the batch region, in two tag
+    orders and layouts, with and without rows, they show the sync run's rows."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ProvisionalHashWarning)
+        warnings.simplefilter("ignore", PolarsFilterWarning)
+        sync = _tag_operator_job(rows, reverse)
+        got = _tag_operator_job(rows, reverse)
+    _run(sync, SyncPipelineOrchestrator(error_policy=policy))
+    _run(got, AsyncPipelineOrchestrator(error_policy=policy))
+    assert sorted(batch_nodes) == sorted(TAG_REGION)
+    assert _shown(got) == _shown(sync)
 
 
 def _stored(database: InMemoryArrowDatabase) -> list[Any]:
@@ -241,6 +350,7 @@ def test_a_load_only_run_shows_the_sync_runs_rows(batch_nodes: list[str]) -> Non
     def build() -> PipelineJob:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ProvisionalHashWarning)
+            warnings.simplefilter("ignore", PolarsFilterWarning)
             return build_job(make_source(MAIN), database)
 
     _run(build(), SyncPipelineOrchestrator())
@@ -438,10 +548,13 @@ class _Recorder(NoOpObserver):
 
 @pytest.mark.parametrize("rows", [5, 300])
 def test_observer_events_keep_mains_invariants(rows: int) -> None:
-    """e9: a source, two region operators and a function node, async. Each node starts
-    in topological order, its row events lie between its start and end, an upstream
-    node ends before its downstream node, and the function node's rows start in the
-    order they arrive, which is the sync run's order."""
+    """e9: a source, three region operators and a function node, async. Each node
+    starts in topological order, its row events lie between its start and end, an
+    upstream node ends before its downstream node, the function node's rows start in
+    the order they arrive (the sync run's order), each node's own event sequence is
+    the sync run's, and (v) holds at record-batch granularity: the source sends one
+    record batch, so every upstream node ends before the function node's first row
+    event."""
     # A source's node is named by its source's name.
     chain = ("numbers", "selected", "filtered", "fn")
 
@@ -497,12 +610,27 @@ def test_observer_events_keep_mains_invariants(rows: int) -> None:
         assert events.index(("data_start", "fn", row)) < events.index(
             ("data_end", "fn", row)
         )
-    # Each node's own node events are the sync run's.
-    for label in order:
-        assert [k for k, n, _ in events if n == label and k in ("start", "end")] == [
-            "start",
-            "end",
+
+    # Each node's own events, in the order they happen (not as a set), are the sync
+    # run's; the function node's row ends follow its computations (checked above).
+    def sequence(recorded: list[tuple[str, str, Any]], label: str) -> list[Any]:
+        return [
+            (k, d)
+            for k, n, d in recorded
+            if n == label and not (label == "fn" and k == "data_end")
         ]
+
+    for label in order:
+        assert sequence(events, label) == sequence(sync_events.events, label), label
+    # (v), at record-batch granularity (the approved rule): an upstream node's end
+    # and a downstream node's row events interleave only between record batches.
+    # This in-memory source sends its rows in one record batch, so it and the region
+    # operators after it end before the function node's first row event.
+    first_row = min(
+        i for i, (k, n, _) in enumerate(events) if n == "fn" and k == "data_start"
+    )
+    for label in order[:-1]:
+        assert index("end", label) < first_row, label
 
 
 def test_a_source_whose_instance_replaces_its_reader_keeps_mains_route(
@@ -528,3 +656,186 @@ def test_a_source_whose_instance_replaces_its_reader_keeps_mains_route(
     assert read == [1]
     assert "selected" not in batch_nodes
     assert len(list(job.nodes["selected"].iter_data())) == 2
+
+
+def _chain() -> PipelineJob:
+    """A five-row source and two selects, ``up`` then ``down``, both region nodes."""
+    job = PipelineJob(name="chain", database=InMemoryArrowDatabase())
+    with job:
+        source = DictSource(
+            [{"a": "x", "b": i, "d1": i, "d2": 2 * i, "d3": str(i)} for i in range(5)],
+            tag_columns=["a", "b"],
+            tag_only_columns=True,
+            source_id="numbers",
+        )
+        up = source.select_data_columns(["d1", "d2"], label="up")
+        up.select_data_columns(["d2", "d1"], label="down")
+    return job
+
+
+class _RefusingDatabase(InMemoryArrowDatabase):
+    """A store whose every write fails."""
+
+    def add_records(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the store refused the write")
+
+
+class _FailingEnd(NoOpObserver):
+    """An observer whose end hook raises for ``up``."""
+
+    def contextualize(self, *identity_path: str) -> _FailingEnd:
+        return self
+
+    def on_node_end(self, node_label: str, node_hash: str) -> None:
+        if node_label == "up":
+            raise RuntimeError("the end hook failed")
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("failure", ["store", "end_hook"])
+def test_a_producer_failing_after_its_last_batch_stores_nothing_downstream(
+    failure: str, policy: Policy, batch_nodes: list[str]
+) -> None:
+    """e7 (independent review of PR #696, B1): the region operator ``up`` sends every
+    batch, then its LOG write or its end hook fails. Its reader ``down`` (LOG) sees
+    the failure, never a normal end, and stores nothing; the run raises ``up``'s
+    error, as on main."""
+    job = _chain()
+    log = InMemoryArrowDatabase()
+    job.nodes["down"].attach_databases(pipeline_database=log, cache_mode=CacheMode.LOG)
+    observer = None
+    if failure == "store":
+        job.nodes["up"].attach_databases(
+            pipeline_database=_RefusingDatabase(), cache_mode=CacheMode.LOG
+        )
+        expected = "the store refused the write"
+    else:
+        observer = _FailingEnd()
+        expected = "the end hook failed"
+    with pytest.raises(Exception, match=expected):
+        _run(job, AsyncPipelineOrchestrator(error_policy=policy), observer=observer)
+    assert {"up", "down"} <= set(batch_nodes)
+    assert _records(log) == 0
+
+
+def test_a_source_whose_own_reader_has_no_pinned_snapshot_keeps_mains_route(
+    batch_nodes: list[str],
+) -> None:
+    """A source that reads its rows its own way (``async_iter_data``) and gives
+    snapshot batches, but keeps no pinned version, is not read through its batches:
+    it stays on main's row route, outside the region, and its own reader runs (and
+    raises), as on main; it is never read whole in its place (independent review of
+    PR #696, B2)."""
+    calls: list[str] = []
+
+    class OwnReader(ArrowTableSource):
+        def snapshot_batch_streams(self) -> Iterator[Any]:
+            calls.append("snapshot")
+            yield ArrowTableSource(
+                self.as_table().slice(0, 1),
+                tag_columns=["part", "idx"],
+                tag_only_columns=True,
+                source_id="snapshot",
+            )
+            raise RuntimeError("the snapshot reader failed")
+
+        async def async_iter_data(  # pyright: ignore[reportImplicitOverride]  # the reader under test
+            self,
+        ) -> AsyncIterator[tuple[Any, Any]]:
+            calls.append("async")
+            for stream in self.snapshot_batch_streams():
+                for row in stream.iter_data():
+                    yield row
+
+    schema = pa.schema(
+        [
+            pa.field("part", pa.large_string(), False),
+            pa.field("idx", pa.int64(), False),
+            pa.field("x", pa.int64(), False),
+            pa.field("y", pa.int64(), False),
+        ]
+    )
+    source = OwnReader(
+        pa.Table.from_pydict(
+            {"part": ["a", "b"], "idx": [1, 2], "x": [2, 3], "y": [3, 4]},
+            schema=schema,
+        ),
+        tag_columns=["part", "idx"],
+        tag_only_columns=True,
+        source_id="snapshot",
+    )
+    job = PipelineJob(name="own_reader", database=InMemoryArrowDatabase())
+    with job:
+        source.select_data_columns(["y", "x"], label="selected")
+    with pytest.raises(RuntimeError, match="the snapshot reader failed"):
+        _run(job, AsyncPipelineOrchestrator())
+    assert calls == ["async", "snapshot"]
+    assert "selected" not in batch_nodes
+
+
+class _KeptSync(SyncPipelineOrchestrator):
+    """The sync orchestrator, keeping its last result."""
+
+    last: Any = None
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        self.last = super().run(*args, **kwargs)
+        return self.last
+
+
+class _KeptAsync(AsyncPipelineOrchestrator):
+    """The async orchestrator, keeping its last result."""
+
+    last: Any = None
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        self.last = super().run(*args, **kwargs)
+        return self.last
+
+
+@pytest.mark.parametrize("rows", ["some", "none"])
+def test_collected_outputs_compare_and_hash_as_the_sync_runs(
+    rows: str, batch_nodes: list[str]
+) -> None:
+    """e10 (independent review of PR #696, B3): every node output a run collects has
+    the sync run's form, empty or not: a region node with rows the same stream,
+    equal and with an equal hash; one with none (a filter matching no row, the
+    nodes after it, every node over a source with no rows) the sync run's
+    ``RowsOnRead``, whose stream is equal and has an equal hash."""
+    from orcapod.core.operators.static_output_pod import RowsOnRead
+
+    def build() -> PipelineJob:
+        source = make_source(MAIN)
+        if rows == "none":
+            source = ArrowTableSource(
+                source.as_table().slice(0, 0),
+                tag_columns=list(source.keys()[0]),
+                tag_only_columns=True,
+                source_id="none",
+            )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ProvisionalHashWarning)
+            warnings.simplefilter("ignore", PolarsFilterWarning)
+            return build_job(source)
+
+    sync, run = _KeptSync(), _KeptAsync()
+    _run(build(), sync)
+    _run(build(), run)
+    assert sorted(batch_nodes) == sorted(REGION)
+    expected = {node.label: s for node, s in sync.last.node_outputs.items()}
+    got = {node.label: s for node, s in run.last.node_outputs.items()}
+    assert got.keys() == expected.keys()
+    empty = {"nothing", "after_nothing"} if rows == "some" else set(REGION)
+    for label in REGION:
+        left, right = got[label], expected[label]
+        assert type(left) is type(right), label
+        assert isinstance(left, RowsOnRead) == (label in empty), label
+        if isinstance(left, RowsOnRead):
+            left, right = left.built(), right.built()
+        if label == "polars_filtered":
+            # ``==`` on a ``PolarsFilter`` stream raises on main as here (it compares
+            # Polars expressions); its identity is compared by its content hash.
+            assert left.content_hash() == right.content_hash(), label
+        else:
+            assert left == right, label
+        assert hash(left) == hash(right), label

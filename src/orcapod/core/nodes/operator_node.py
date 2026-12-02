@@ -2627,10 +2627,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         row-by-row operator sends each input batch's result as it arrives, a barrier
         reads all of its input first (``InputChannel.to_stream``). The kept output is
         what was sent (``output.result()``, the output retains its batches). A
-        failure of an input's producer reaches the operator as
-        ``UpstreamFailedError`` at the failure point, never as a normal end: the
-        operator then fails, so the node keeps and stores nothing, by construction. A
-        failure or cancellation fails ``output`` and closes every input.
+        failure of an input's producer, also one after its last batch (its store,
+        modified time or end hook), reaches the operator as ``UpstreamFailedError``,
+        never as a normal end: the producer's output holds its end until its node's
+        work succeeded (``hold_end``). The operator then fails, so the node keeps and
+        stores nothing, by construction. A failure or cancellation fails ``output``
+        (also once closed, while it holds its end) and closes every input.
 
         Args:
             inputs: The input channels, one per upstream, in the operator's order.
@@ -2689,8 +2691,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     )
             operator = cast(StaticOutputOperatorPod, self._operator)
             # The operator closes its inputs, then the output, once it is done; it
-            # fails the output if it fails. Nothing awaits between that close and the
-            # bookkeeping below, so no successor runs before the node ends.
+            # fails the output if it fails. The output holds its end from its readers
+            # until the orchestrator releases it after this method returned: a failure
+            # of the bookkeeping below fails the output, and a reader raises
+            # ``UpstreamFailedError``, never ends normally (e7).
             await operator.async_execute_batches(inputs, output)
             kept = output.result()
             if kept.as_table(columns=ZERO_ROW_INPUT_COLUMNS).num_rows:
