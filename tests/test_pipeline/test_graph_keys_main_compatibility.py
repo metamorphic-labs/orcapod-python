@@ -64,7 +64,7 @@ from orcapod.pipeline.pod_invocation import FunctionInvocation
 from orcapod.sources import DictSource
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN = "2075e85e2c9418444ec5368e800f71d354fd0b5e"
+MAIN = "924e62f94d481adf2ab6717494d625613b51bc43"
 MODES = ["sync", "async"]
 # One sequence per interpreter, never restarted, so every run's ids are unique.
 FROZEN_RUNS = count(1)
