@@ -46,7 +46,8 @@ def test_every_multi_input_operator_is_classified() -> None:
         ):
             continue
         # Placeholders stand for two different streams: only the kind of the
-        # returned group (tuple: ordered, frozenset: commutative) is read.
+        # returned group (tuple: ordered; SymmetricGroup, or a frozenset, which
+        # collapses repeated inputs: commutative) is read.
         two_inputs: Any = ("a", "b")
         symmetry = cls().argument_symmetry(two_inputs)
         (ordered if isinstance(symmetry, tuple) else commutative).add(name)
@@ -266,7 +267,38 @@ class NestedMergeJoin(MergeJoin):
         return frozenset((tuple(streams),))
 
 
+class CommutativeBinaryJoin(BinaryOperator):
+    """A custom commutative binary operator: ``is_commutative()`` is true, so the
+    inherited ``argument_symmetry`` declares a flat ``frozenset`` of the streams (the
+    form the saved-job order check still accepts besides a ``SymmetricGroup``)."""
+
+    def validate_binary_inputs(self, left_stream: Any, right_stream: Any) -> None:
+        Join().validate_inputs(left_stream, right_stream)
+
+    def binary_static_process(self, left_stream: Any, right_stream: Any) -> Any:
+        return Join().static_process(left_stream, right_stream)
+
+    def binary_output_schema(
+        self,
+        left_stream: Any,
+        right_stream: Any,
+        *,
+        columns: Any = None,
+        all_info: bool = False,
+    ) -> Any:
+        return Join().output_schema(
+            left_stream, right_stream, columns=columns, all_info=all_info
+        )
+
+    def is_commutative(self) -> bool:
+        return True
+
+    def identity_structure(self) -> Any:
+        return self.__class__.__name__
+
+
 register_operator("SchemaAwareJoin", SchemaAwareJoin)
+register_operator("CommutativeBinaryJoin", CommutativeBinaryJoin)
 register_operator("SchemaAwareSemiJoin", SchemaAwareSemiJoin)
 register_operator("NestedMergeJoin", NestedMergeJoin)
 
@@ -303,6 +335,33 @@ def test_a_legacy_custom_commutative_operator_that_reads_its_streams_loads(
         ),
         blueprint,
     )
+    if blueprint:
+        assert "step" in Pipeline.load(path).nodes
+    else:
+        loaded = PipelineJob.load(path, database=DeltaTableDatabase(db_path))
+        loaded.run(load_only=True)
+        assert _rows(loaded.step.as_table()) == _rows(job.step.as_table())
+
+
+@pytest.mark.parametrize("blueprint", [False, True], ids=["job", "blueprint"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["a_c", "c_a"])
+def test_a_legacy_custom_operator_declaring_a_frozenset_loads(
+    reverse: bool, blueprint: bool, tmp_path: Path
+) -> None:
+    """A custom operator still declaring commutativity as a flat ``frozenset`` (here a
+    commutative ``BinaryOperator``) is positively commutative: its legacy file loads in
+    either argument order and gives the live rows, as on main (ITL-1854 review)."""
+    assert isinstance(
+        CommutativeBinaryJoin().argument_symmetry(("a", "c")),  # pyright: ignore[reportArgumentType]  # Placeholders; only the kind is read.
+        frozenset,
+    )
+
+    def make(s: dict[str, Any]) -> Any:
+        pair = (s["a"].select_data_columns(["y"]), s["c"])
+        first, second = reversed(pair) if reverse else pair
+        return CommutativeBinaryJoin()(first, second, label="step")
+
+    path, db_path, job = _legacy_custom(tmp_path, make, blueprint)
     if blueprint:
         assert "step" in Pipeline.load(path).nodes
     else:
