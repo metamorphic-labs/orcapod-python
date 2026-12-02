@@ -7,7 +7,11 @@ insertion, as the compiled step's ``upstreams`` setter moves one.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -122,7 +126,7 @@ def test_a_vertex_without_a_node_hash_is_not_checked() -> None:
     assert _labels(dag) == ["first", "second"]
 
 
-def test_of_checked_builds_without_reading_node_hashes() -> None:
+def test_the_checked_builder_reads_no_node_hash() -> None:
     # A compile or load has checked its node hashes before it builds the DAG.
     class _Counted(_Vertex):
         reads = 0
@@ -132,10 +136,113 @@ def test_of_checked_builds_without_reading_node_hashes() -> None:
             return super().node_hash()
 
     up, down = _Counted("up", "h1"), _Counted("down", "h2")
-    dag = CompiledDAG.of_checked([up, down], [(up, down)])
+    dag = CompiledDAG._from_checked([up, down], [(up, down)])  # pyright: ignore[reportPrivateUsage]  # the builder under test
     assert _Counted.reads == 0
     assert _labels(dag) == ["up", "down"]
     assert [(u.label, d.label) for u, d in dag.edges()] == [("up", "down")]
     # Afterwards, a manual add is checked again.
     with pytest.raises(InconsistentSourceError, match=_refusal("up", "copy")):
         dag.add_node(_Counted("copy", "h1"))
+
+
+def test_the_checked_builder_takes_no_endpoint_outside_its_nodes() -> None:
+    # E1: an edge cannot bring in a vertex the caller did not check.
+    first, second = _Vertex("first", "h1"), _Vertex("second", "h2")
+    with pytest.raises(ValueError, match="names a vertex it lacks"):
+        CompiledDAG._from_checked([first], [(first, second)])  # pyright: ignore[reportPrivateUsage]  # the builder under test
+
+
+def test_the_checked_builder_is_not_public() -> None:
+    assert not hasattr(CompiledDAG, "of_checked")
+    assert not hasattr(CompiledDAG, "from_checked")
+
+
+class _Reentrant(_Vertex):
+    """A vertex whose first Python hash runs a callback (E2 reproduction)."""
+
+    def __init__(self, label: str, node_hash: str) -> None:
+        super().__init__(label, node_hash)
+        self.on_hash: Callable[[], None] | None = None
+
+    def __eq__(self, other: object) -> bool:
+        return other is self
+
+    def __hash__(self) -> int:
+        callback, self.on_hash = self.on_hash, None
+        if callback is not None:
+            callback()
+        return object.__hash__(self)
+
+
+def test_an_add_node_during_add_edge_is_checked() -> None:
+    # E2: inserting an edge turns no check off, so a nested add is still refused.
+    dag: CompiledDAG[_Vertex] = CompiledDAG()
+    dag.add_node(_Reentrant("held", "shared"))
+    start, end = _Reentrant("start", "x"), _Reentrant("end", "y")
+    duplicate = _Reentrant("duplicate", "shared")
+    inner: list[BaseException] = []
+
+    def nested_add() -> None:
+        try:
+            dag.add_node(duplicate)
+        except InconsistentSourceError as error:
+            inner.append(error)
+
+    start.on_hash = nested_add
+    dag.add_edge(start, end)
+    assert len(inner) == 1
+    assert _refusal("held", "duplicate") in str(inner[0])
+    assert _labels(dag) == ["held", "start", "end"]
+
+
+@pytest.mark.parametrize("route", ["compile", "load"])
+def test_node_hashes_are_checked_before_the_dag_is_built(
+    route: str, tmp_path: Path
+) -> None:
+    """E1: the builder's precondition holds at both of its call sites."""
+    from orcapod import Pipeline, function_pod
+    from orcapod.pipeline.base import AbstractPipelineBase
+    from orcapod.sources import DictSource
+
+    @function_pod(output_keys="doubled")
+    def double(x: int) -> int:
+        return 2 * x
+
+    pipeline = Pipeline("order")
+    with pipeline:
+        double.pod(
+            DictSource(
+                [{"id": 1, "x": 1}, {"id": 2, "x": 2}],
+                source_id="a",
+                tag_columns=["id"],
+                tag_only_columns=True,
+            )
+        )
+    path = tmp_path / "pipeline.json"
+    pipeline.save(path)
+    calls: list[str] = []
+    check = AbstractPipelineBase._require_one_node_per_graph_key  # pyright: ignore[reportPrivateUsage]  # the order under test
+    build = CompiledDAG._from_checked  # pyright: ignore[reportPrivateUsage]  # the order under test
+
+    def checked(nodes: Any, keys: Any) -> None:
+        calls.append("check")
+        check(nodes, keys)
+
+    def built(nodes: Any, edges: Any) -> Any:
+        calls.append("build")
+        return build(nodes, edges)
+
+    with (
+        patch.object(
+            AbstractPipelineBase,
+            "_require_one_node_per_graph_key",
+            staticmethod(checked),
+        ),
+        patch.object(CompiledDAG, "_from_checked", staticmethod(built)),
+    ):
+        if route == "compile":
+            pipeline.compile()
+        else:
+            Pipeline.load(path)
+    assert calls and calls[-1] == "build"
+    assert "check" in calls[: calls.index("build")]

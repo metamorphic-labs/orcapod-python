@@ -476,6 +476,17 @@ def capture_case(case: str, receiver: str, order: str) -> dict[str, Any]:
             lambda: double.pod(declared, label="slot"),
             lambda: triple.pod(shared, label="direct"),
         ]
+    elif case == "compiled-implicit-slot-and-direct":
+        # ROWS-37-38, wider reading (E3): another pipeline's compiled slot over the
+        # source, beside the source itself: two slots with one node hash.
+        first = Pipeline("first")
+        with first:
+            double.pod(shared, label="first_use")
+        compiled_slot = first.nodes["a"]
+        steps = [
+            lambda: double.pod(compiled_slot, label="slot"),
+            lambda: triple.pod(shared, label="direct"),
+        ]
     elif case == "slot-and-direct-renamed":  # R-MIX
         steps = [
             lambda: double.pod(SourceNode.from_stream(shared, name="b"), label="slot"),
@@ -914,10 +925,11 @@ CAPTURE_REFUSALS = {
     "R-MIX": "Source 'dict_v1:a' would be read by slots {first!r} and {second!r}. One "
     "source object on two slots is not supported yet (ITL-1559, step 6). Read it "
     "through one slot and branch from that slot.",
-    "ROWS-37-38": "Slot 'a' already holds {held}; {other} is another object under "
-    "the same name. A slot holds exactly one source object until source equivalence "
-    "is defined (ITL-1553). Pass the same object again, or declare the second one "
-    "under its own slot name with SourceNode.from_stream(stream, name=...).",
+    "ROWS-37-38": "Slot 'a' would be two slots with one node hash: {held} and "
+    "{other} are distinct objects. A node hash names one node within a pipeline "
+    "(ITL-1559), and a slot holds one source object until source equivalence is "
+    "defined (ITL-1553). Read the source through one of them, or give the second "
+    "its own slot name with SourceNode.from_stream(stream, name=...).",
 }
 
 
@@ -926,11 +938,12 @@ def capture_refusal(code: str, order: str) -> str:
     if code == "R-MIX":
         first, second = ("b", "a") if order == "forward" else ("a", "b")
         return CAPTURE_REFUSALS[code].format(first=first, second=second)
-    if code == "ROWS-37-38":
-        held, other = "declared slot 'a'", "source 'dict_v1:a'"
+    if code in ("ROWS-37-38", "ROWS-37-38-compiled"):
+        slot = "compiled slot 'a'" if code.endswith("compiled") else "declared slot 'a'"
+        held, other = slot, "source 'dict_v1:a'"
         if order == "reversed":
             held, other = other, held
-        return CAPTURE_REFUSALS[code].format(held=held, other=other)
+        return CAPTURE_REFUSALS["ROWS-37-38"].format(held=held, other=other)
     return CAPTURE_REFUSALS[code]
 
 
@@ -943,6 +956,7 @@ def capture_refusal(code: str, order: str) -> str:
         ("unnamed-slot-and-direct", "R-53/54"),
         ("slot-and-direct-renamed", "R-MIX"),
         ("compiled-slot-and-direct", "R-MIX"),
+        ("compiled-implicit-slot-and-direct", "ROWS-37-38-compiled"),
         ("slot-and-root-one-name", "ROWS-37-38"),
     ],
 )

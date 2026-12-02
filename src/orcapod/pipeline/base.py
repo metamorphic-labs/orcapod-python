@@ -540,7 +540,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         declared = isinstance(stream, SourceNode)
         if declared:
             name = stream.name
-            described = f"declared slot {name!r}"
+            described = (
+                f"compiled slot {name!r}"
+                if stream._built_by_compile  # pyright: ignore[reportPrivateUsage]  # set by a compile
+                else f"declared slot {name!r}"
+            )
             leaf = stream._declared_from  # pyright: ignore[reportPrivateUsage]  # the stream the slot was declared from
         else:
             name = slot_name_for(stream, ContentHash.from_string(key))
@@ -621,11 +625,12 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                 # capturing (one content hash) or compiling (one slot name).
                 continue
             raise InconsistentSourceError(
-                f"Slot {leaf.name!r} already holds {other.described}; "
-                f"{leaf.described} is another object under the same name. A slot "
-                "holds exactly one source object until source equivalence is defined "
-                "(ITL-1553). Pass the same object again, or declare the second one "
-                "under its own slot name with SourceNode.from_stream(stream, name=...)."
+                f"Slot {leaf.name!r} would be two slots with one node hash: "
+                f"{other.described} and {leaf.described} are distinct objects. A node "
+                "hash names one node within a pipeline (ITL-1559), and a slot holds "
+                "one source object until source equivalence is defined (ITL-1553). "
+                "Read the source through one of them, or give the second its own slot "
+                "name with SourceNode.from_stream(stream, name=...)."
             )
 
     def _hold_captured(self, stream: StreamProtocol) -> None:
@@ -722,6 +727,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             # capture it beside its source, as on main (ITL-1848). A slot the user
             # declared (returned as it is) keeps its origin.
             node._declared_from = None
+            node._built_by_compile = True
         return node
 
     # ------------------------------------------------------------------
@@ -986,7 +992,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         # 5. Build node_graph (OrcaDAG with node objects as vertices).
         graph_edges = sorted(self._hash_graph.edges())
         # The node hashes were checked above (_require_one_node_per_graph_key).
-        node_dag: OrcaDAG[NodeT] = CompiledDAG.of_checked(
+        node_dag: OrcaDAG[NodeT] = CompiledDAG._from_checked(  # pyright: ignore[reportPrivateUsage]  # node hashes checked by _graph_keys_for
             node_map.values(),
             (
                 (node_map[up_hash], node_map[down_hash])

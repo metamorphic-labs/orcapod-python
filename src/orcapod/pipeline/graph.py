@@ -654,8 +654,15 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
                     nodes_by_label[node.label] = node
         pipeline._nodes = nodes_by_label
 
-        # Two nodes with one node hash are refused below, before return (LOAD-DUP).
-        node_dag: CompiledDAG[GraphNode] = CompiledDAG.of_checked(
+        # A file in which two distinct nodes share one node hash is refused before
+        # anything is built from it (LOAD-DUP, ITL-1848). A loaded node is held under
+        # ``legacy:`` and its saved key until saved files record node hashes
+        # (ITL-1864).
+        pipeline._require_one_node_per_graph_key(
+            reconstructed,
+            {key: defined_node_hash(node) for key, node in reconstructed.items()},
+        )
+        node_dag: CompiledDAG[GraphNode] = CompiledDAG._from_checked(  # pyright: ignore[reportPrivateUsage]  # node hashes checked just above
             reconstructed.values(),
             (
                 (reconstructed[up_hash], reconstructed[down_hash])
@@ -688,13 +695,6 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
             h: n for h, n in reconstructed.items() if n.node_type == "source"
         }
 
-        # A loaded node is held under ``legacy:`` and its saved key until saved
-        # files record node hashes (ITL-1864); a file in which two distinct nodes
-        # share one node hash is refused (ITL-1848).
-        pipeline._require_one_node_per_graph_key(
-            reconstructed,
-            {key: defined_node_hash(node) for key, node in reconstructed.items()},
-        )
         pipeline._publish_graph_keys(
             {key: legacy_graph_key(key) for key in reconstructed}
         )

@@ -18,7 +18,6 @@ Example:
 from __future__ import annotations
 
 import heapq
-from contextlib import contextmanager
 from collections.abc import Hashable, KeysView
 from graphlib import CycleError, TopologicalSorter
 from inspect import getattr_static
@@ -139,6 +138,10 @@ class OrcaDAG(Generic[NodeT]):
             node: The node to add.
             **attrs: Attribute key/value pairs to store on the node.
         """
+        self._store_node(node, attrs)
+
+    def _store_node(self, node: NodeT, attrs: dict[str, Any]) -> None:
+        """Store *node* and its attributes; the storage under ``add_node``."""
         if node not in self._attrs:
             self._attrs[node] = {}
             self._successors[node] = {}
@@ -159,6 +162,10 @@ class OrcaDAG(Generic[NodeT]):
         """
         self.add_node(u)
         self.add_node(v)
+        self._store_edge(u, v)
+
+    def _store_edge(self, u: NodeT, v: NodeT) -> None:
+        """Store the edge between two stored nodes; the storage under ``add_edge``."""
         if v not in self._successors[u]:
             self._successors[u][v] = None
             self._predecessors[v][u] = None
@@ -491,39 +498,32 @@ class CompiledDAG(OrcaDAG[NodeT]):
     """
 
     @classmethod
-    def of_checked(
+    def _from_checked(
         cls, nodes: Iterable[NodeT], edges: Iterable[tuple[NodeT, NodeT]]
     ) -> CompiledDAG[NodeT]:
         """Build a compiled DAG from nodes whose node hashes the caller checked.
 
-        A compile (``_require_one_node_per_graph_key``) and a load (LOAD-DUP) refuse
-        two nodes with one node hash before they build the DAG, so this inserts
-        without checking again.
+        For a compile (``_require_one_node_per_graph_key``) and a load (LOAD-DUP),
+        which refuse two nodes with one node hash before they build the DAG. It
+        inserts through the storage without reading node hashes, and takes no edge
+        endpoint that is not among *nodes*.
 
         Args:
             nodes: The vertices, in insertion order.
-            edges: The edges, as pairs of vertices.
+            edges: The edges, as pairs of vertices among *nodes*.
+
+        Raises:
+            ValueError: If an edge names a vertex that is not among *nodes*.
         """
         dag = cls()
-        with dag._unchecked():
-            for node in nodes:
-                dag.add_node(node)
-            for up, down in edges:
-                dag.add_edge(up, down)
+        for node in nodes:
+            dag._store_node(node, {})
+        for up, down in edges:
+            # As the storage finds a vertex (an edge never adds one here).
+            if up not in dag._attrs or down not in dag._attrs:
+                raise ValueError("an edge of a checked DAG names a vertex it lacks")
+            dag._store_edge(up, down)
         return dag
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._checking = True
-
-    @contextmanager
-    def _unchecked(self) -> Iterator[None]:
-        """Insert without the node-hash check (the caller has checked)."""
-        previous, self._checking = self._checking, False
-        try:
-            yield
-        finally:
-            self._checking = previous
 
     def add_node(self, node: NodeT, **attrs: Any) -> None:
         """Add *node* as ``OrcaDAG.add_node`` does, keeping node hashes unique.
@@ -532,26 +532,25 @@ class CompiledDAG(OrcaDAG[NodeT]):
             InconsistentSourceError: If another vertex already holds the node's node
                 hash: a node hash names one node within a pipeline (ITL-1848).
         """
-        if self._checking:
-            self._require_unique_node_hashes(node)
-        super().add_node(node, **attrs)
+        self._require_unique_node_hashes(node)
+        self._store_node(node, attrs)
 
     def add_edge(self, u: NodeT, v: NodeT) -> None:
         """Add an edge as ``OrcaDAG.add_edge`` does, keeping node hashes unique.
 
         Both ends are checked before either is inserted, so a refused edge leaves
-        the DAG as it was.
+        the DAG as it was. The checked ends are stored directly: no check is turned
+        off, so an ``add_node`` that runs meanwhile is checked as any other.
 
         Raises:
             InconsistentSourceError: If either end is a new vertex whose node hash
                 another vertex already holds, or the two ends are distinct new
                 vertices with one node hash (ITL-1848).
         """
-        if self._checking:
-            self._require_unique_node_hashes(u, v)
-        # Both ends are checked: insert them without checking each again.
-        with self._unchecked():
-            super().add_edge(u, v)
+        self._require_unique_node_hashes(u, v)
+        self._store_node(u, {})
+        self._store_node(v, {})
+        self._store_edge(u, v)
 
     def _require_unique_node_hashes(self, *candidates: NodeT) -> None:
         """Refuse a candidate whose node hash another vertex holds now.

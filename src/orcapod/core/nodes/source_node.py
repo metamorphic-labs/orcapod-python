@@ -1754,6 +1754,9 @@ class SourceNode(SourceNodeBase):
 
     # The stream a slot declared with ``from_stream`` was declared from (ITL-1848).
     _declared_from: weakref.ReferenceType[StreamProtocol] | None = None
+    # Whether a pipeline's compile built this slot over a source it captured
+    # directly, rather than a user declaring it (ITL-1848).
+    _built_by_compile: bool = False
 
 
 class SourceJobNode(ProvenanceMethods, SourceNodeBase):

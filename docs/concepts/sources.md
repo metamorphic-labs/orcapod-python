@@ -109,11 +109,13 @@ A slot holds one source object. Read a source either through an explicit slot
 (`SourceNode.from_stream(source, name="units")`) or directly, never both in one pipeline
 or job: the capture that brings the second form raises `InconsistentSourceError`, under
 the same name or another, and also when the slot takes the source's own name
-(`SourceNode.from_stream(source)`). Likewise, an explicit slot `units` and another source object named
-`units` would be two slots with one node hash, so the capture that brings the second one is
-refused; declare the second source under its own slot name
+(`SourceNode.from_stream(source)`). Likewise, two slots that would have one node hash are
+refused: an explicit slot `units` and another source object named `units`, or a source and
+the slot another pipeline's compile built over it (`other_pipeline.nodes["units"]`). The
+capture that brings the second one raises `InconsistentSourceError`. Read the source through
+one of them, or give the second its own slot name
 (`SourceNode.from_stream(other, name="units_2")`). Until source equivalence is defined
-(ITL-1553), pass the same object again or give each its own slot.
+(ITL-1553), a slot holds one source object.
 
 An output stream returned by a run uses the slot bindings that were in effect when
 its rows were produced. Binding any slot that feeds it makes that output stale,
