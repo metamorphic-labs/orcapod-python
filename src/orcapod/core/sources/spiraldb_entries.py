@@ -20,6 +20,7 @@ through a connector or source it built (``client_for_service``).
 
 from __future__ import annotations
 
+import copy
 import datetime
 import json
 from collections import OrderedDict
@@ -653,10 +654,48 @@ _Outcome = ContentHash | str | Exception
 """What a batch knows of one entry: its content hash, the reason it is missing, or the
 error fetching it raised."""
 
-_BATCH: ContextVar[dict[SpiralDBEntry, _Outcome] | None] = ContextVar(
+
+class _Batch(NamedTuple):
+    """The outcomes fetched for a batch, and the sign-in they were fetched under."""
+
+    sign_in: object
+    outcomes: dict[SpiralDBEntry, _Outcome]
+
+
+_BATCH: ContextVar[_Batch | None] = ContextVar(
     "orcapod_spiraldb_entry_batch", default=None
 )
 """The outcomes fetched for the batch being hashed (``prefetched_entries``)."""
+
+
+def _detached(exc: Exception) -> Exception:
+    """Return ``exc`` without the tracebacks of it and of the errors it chains, so a
+    held error keeps no fetch's frames (and with them its scan) alive."""
+    seen: set[int] = set()
+    todo: list[BaseException | None] = [exc]
+    while todo:
+        current = todo.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        current.__traceback__ = None
+        todo += [current.__cause__, current.__context__]
+    return exc
+
+
+def _fresh(exc: Exception) -> Exception:
+    """A new raise of a held error: a copy with its chain, so raising it at every row
+    that hashes it never grows or changes the held one; the held one itself when it
+    cannot be copied."""
+    try:
+        fresh = copy.copy(exc)
+    except Exception:  # an error class that cannot be rebuilt from its state
+        return exc.with_traceback(None)
+    if type(fresh) is not type(exc) or fresh.args != exc.args:
+        return exc.with_traceback(None)
+    fresh.__cause__ = exc.__cause__
+    fresh.__suppress_context__ = exc.__suppress_context__
+    return fresh.with_traceback(None)
 
 
 @contextmanager
@@ -667,16 +706,21 @@ def prefetched_entries(entries: Iterable[SpiralDBEntry]) -> Iterator[None]:
     hold. Inside the block, hashing one of ``entries`` takes its outcome from this
     batch: its content hash, the reason it is missing (``SpiralDBEntryMissingError``),
     or the error fetching it raised, raised where it is hashed, as hashing it alone
-    would raise it. The batch keeps only outcomes, never values: it holds whatever the
-    process cache evicts meanwhile, and works when the sign-in cannot be told apart.
+    would raise it. An entry fetched before its group failed keeps what was found.
+    The batch keeps only outcomes, never values: it holds whatever the process cache
+    evicts meanwhile, and works when the sign-in cannot be told apart. Its outcomes
+    serve only the sign-in they were fetched under: after a change of sign-in inside
+    the block an entry is hashed as outside it, and a nested batch inherits nothing.
     Values are kept in the process cache (``read``) as ``prefetch_entries`` keeps them.
 
     Args:
         entries: The references; repeats are fetched once.
     """
     outer = _BATCH.get()
-    batch: dict[SpiralDBEntry, _Outcome] = {} if outer is None else dict(outer)
     sign_in = sign_in_scope()
+    batch: dict[SpiralDBEntry, _Outcome] = (
+        dict(outer.outcomes) if outer is not None and outer.sign_in == sign_in else {}
+    )
     todo: list[SpiralDBEntry] = []
     for entry in dict.fromkeys(entries):
         if entry in batch:
@@ -695,10 +739,10 @@ def prefetched_entries(entries: Iterable[SpiralDBEntry]) -> Iterator[None]:
                 _ = publish(entry, fetched)
 
         def failed(entry: SpiralDBEntry, exc: Exception) -> None:
-            batch[entry] = exc
+            _ = batch.setdefault(entry, _detached(exc))
 
         _fetch(todo, None, found, failed=failed)
-    token = _BATCH.set(batch)
+    token = _BATCH.set(_Batch(sign_in, batch))
     try:
         yield
     finally:
@@ -731,7 +775,8 @@ def _one(
 def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
     """Return the content hash of ``entry``, fetching it if this process has not.
 
-    Inside ``prefetched_entries`` of ``entry``, the batch's outcome is used.
+    Inside ``prefetched_entries`` of ``entry``, the batch's outcome is used while the
+    sign-in is the one it was fetched under.
 
     Raises:
         SpiralDBEntryMissingError: If its version holds no row with its key, or the
@@ -740,9 +785,13 @@ def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
         ValueError: If its key does not fit the table's primary key.
     """
     batch = _BATCH.get()
-    known: _Outcome | None = None if batch is None else batch.get(entry)
+    sign_in = sign_in_scope()
+    known: _Outcome | None = (
+        batch.outcomes.get(entry)
+        if batch is not None and batch.sign_in == sign_in
+        else None
+    )
     if known is None:
-        sign_in = sign_in_scope()
         key = None if sign_in is None else _entry_key(entry, sign_in)
         known = None if key is None else _CACHE.known(key)
         if known is None:
@@ -753,7 +802,7 @@ def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
                 publish=None if sign_in is None else _publisher(sign_in),
             ).known
     if isinstance(known, Exception):
-        raise known
+        raise _fresh(known)
     if isinstance(known, str):
         raise _missing(entry, known)
     return known

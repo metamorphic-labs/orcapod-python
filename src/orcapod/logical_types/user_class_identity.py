@@ -522,16 +522,18 @@ def _require_held_in_user_class(extension_name: str, path: tuple[type, ...]) -> 
     own type, or inside ``list[...]`` there.
 
     Raises:
-        NestedTypeNotStorableError: If ``extension_name`` is the reference type's.
+        NestedTypeNotStorableError: If ``extension_name`` is the reference type's and
+            ``path`` names the user class that holds it.
     """
     from orcapod.logical_types.spiraldb_entry_type import (
         SPIRALDB_ENTRY_EXTENSION_NAME,
     )
     from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
 
-    if extension_name != SPIRALDB_ENTRY_EXTENSION_NAME:
+    if extension_name != SPIRALDB_ENTRY_EXTENSION_NAME or not path:
+        # No class encloses it: ``type_token`` of the type itself.
         return
-    holder = path[-1].__qualname__ if path else "a user class"
+    holder = path[-1].__qualname__
     raise NestedTypeNotStorableError(
         f"{holder} declares a SpiralDBEntry inside a field: a SpiralDB entry reference "
         "is supported only as a column's own type, or inside list[...] there, never "

@@ -403,3 +403,24 @@ def test_a_user_class_without_references_is_unchanged():
     rows: Any = [{"id": 1, "held": _Plain(1, "a"), "ref": _entry()}]
     source = DictSource(rows, tag_columns=["id"], tag_only_columns=True, source_id="p")
     assert source.as_table().num_rows == 1
+
+
+def test_the_type_token_of_the_reference_type_itself_is_its_identifier():
+    """CodeRabbit on 4ce0a09 (user_class_identity.py:532): only a class that holds a
+    reference is refused; the type token of ``SpiralDBEntry`` itself, with no class
+    around it, is its logical identifier, and a class holding it, also in a list,
+    is still refused."""
+    from orcapod.contexts import get_default_context
+    from orcapod.logical_types import user_class_identity as uci
+    from orcapod.logical_types.identifier import logical_type_identifier
+    from orcapod.semantic_types.nested_storage import NestedTypeNotStorableError
+
+    converter: Any = get_default_context().type_converter
+    logical = converter.get_logical_type_for_python_type(SpiralDBEntry)
+    assert logical is not None
+    assert uci.type_token(SpiralDBEntry, converter) == {
+        "logical": logical_type_identifier(logical).text
+    }
+    for holder in (_HoldsAReference, _HoldsReferences):
+        with pytest.raises(NestedTypeNotStorableError, match=_REFUSED):
+            uci.class_record(holder, converter)

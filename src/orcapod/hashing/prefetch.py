@@ -25,6 +25,7 @@ import pyarrow as pa
 from orcapod.logical_types.identifier import (
     arrow_type_identifier,
     container_element_identifier,
+    declared_value_hash,
 )
 
 if TYPE_CHECKING:
@@ -102,8 +103,11 @@ def _prefetching(
 ) -> _Prefetching | None:
     """Return how a column of ``arrow_type`` is prefetched, or ``None`` if it is not.
 
-    Anything this cannot resolve is not prefetched: hashing the column then resolves it
-    and raises what it raises.
+    Only a column hashed by value is: one whose identifier declares a value hash (or,
+    with empty metadata, whose registered type does, as the hashing visitor reads it).
+    A column declared ``stored`` is hashed as stored and fetches nothing. Anything this
+    cannot resolve is not prefetched: hashing the column then resolves it and raises
+    what it raises.
     """
     if not isinstance(arrow_type, pa.ExtensionType):
         return None
@@ -114,9 +118,16 @@ def _prefetching(
             element = inner
             depth += 1
         found = _prefetching_handler(element.name, type_converter, semantic_hasher)
+        if found is None:
+            return None
+        declaration = declared_value_hash(element)
+        if declaration is None and element.metadata == b"":
+            declaration = declared_value_hash(
+                arrow_type_identifier(found[1].get_arrow_extension_type())  # pyright: ignore[reportAny]
+            )
     except Exception:
         return None
-    if found is None:
+    if declaration in (None, "stored"):
         return None
     return _Prefetching(found[0], found[1], depth)
 
@@ -218,10 +229,15 @@ def prefetched_table(
             if found is None:
                 continue
             stored = _flatten(table.column(index).to_pylist(), found.depth)
-            batches.add(
-                found.handler,
-                [found.logical_type.storage_to_python(value) for value in stored],  # pyright: ignore[reportAny]
-            )
+            try:
+                values = [
+                    found.logical_type.storage_to_python(value)  # pyright: ignore[reportAny]
+                    for value in stored
+                ]
+            except Exception:
+                # Not prefetched: hashing the column raises it, naming the column.
+                continue
+            batches.add(found.handler, values)
     with batches.prefetched():
         yield
 

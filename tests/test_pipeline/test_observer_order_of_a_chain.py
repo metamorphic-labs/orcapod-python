@@ -383,8 +383,11 @@ def test_observer_events_of_a_chain_follow_main(
                     observer=cast(Any, recorder),
                     load_only=load_only,
                 )
-            except ValueError:
+            except ValueError as error:
+                # The run stopped at the synthetic failure, reported at its row.
                 assert _MAIN_ROWS[key] == ["ValueError", None]
+                assert str(error) == "synthetic row failure"
+                assert "data_crash second 1" in recorder.events
             else:
                 table = job.nodes["second"].as_table()
                 rows = [

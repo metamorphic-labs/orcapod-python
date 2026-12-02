@@ -3060,8 +3060,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         other path; its pipeline record (which holds its result's hash), its end and
         its place in the node's rows wait until up to ``_PREFETCH_ROWS`` computed rows
         are held, whose results' references are then fetched together, one scan per
-        table version. The rows keep their input order. A row that fails under
-        ``fail_fast`` first finishes the rows held before it.
+        table version. The rows keep their input order. Under ``fail_fast`` each row
+        is finished before the next one runs, so the first failure stops the run
+        before any later row is computed. A repeated input whose first occurrence is
+        still held ends with that occurrence's outcome. Only a result that names a
+        missing entry is a failed row; any other error raised while hashing a result
+        stops the run, after the rows held before it are finished.
 
         Returns:
             How many rows failed.
@@ -3083,18 +3087,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 ctx_obs.on_node_end(node_label, node_hash)
                 raise exc
 
-        def stop(
-            tag: TagProtocol,
-            data: DataProtocol,
-            exc: OrcapodDatabaseError | TypeIdentityError,
-        ) -> None:
-            """Report a row whose database read or write failed, or whose stored
-            result cannot be decoded: the run stops whatever the policy."""
+        def stop(tag: TagProtocol, data: DataProtocol, exc: Exception) -> None:
+            """Report a row whose database read or write failed, whose stored result
+            cannot be decoded, or whose result's hash raised another error than a
+            missing entry: the run stops whatever the policy."""
+            kept = (
+                exc
+                if isinstance(exc, (OrcapodDatabaseError, TypeIdentityError))
+                else None
+            )
             if isinstance(exc, OrcapodDatabaseError):
                 exc.add_context(node_label=node_label, tag=tag.as_dict())
-            with keep_database_error(exc, "Observer on_data_crash"):
+            with keep_database_error(kept, "Observer on_data_crash"):
                 ctx_obs.on_data_crash(node_label, tag, data, exc)
-            with keep_database_error(exc, "Observer on_node_end"):
+            with keep_database_error(kept, "Observer on_node_end"):
                 ctx_obs.on_node_end(node_label, node_hash)
 
         def finish() -> None:
@@ -3105,6 +3111,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._deferred_records = []
             rows = list(held)
             held.clear()
+            # The instances whose held result names a missing entry, with the error.
+            missing: dict[bytes, SpiralDBEntryMissingError] = {}
             with prefetched_rows(
                 [record.output_data for record in pending],
                 self.data_context.type_converter,
@@ -3117,17 +3125,25 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             deferred.record(
                                 output_data_hash=deferred.output_data.content_hash()
                             )
-                        except (OrcapodDatabaseError, TypeIdentityError) as exc:
-                            stop(row.tag, row.data, exc)
-                            raise
-                        except Exception as exc:
+                        except SpiralDBEntryMissingError as exc:
+                            # Not reused: a repeat of this input fails with it.
+                            missing[row.instance_id] = exc
+                            _ = self._cached_output_datas.pop(row.instance_id, None)
+                            self._cached_output_table = None
+                            self._cached_content_hash_column = None
                             crash(row.tag, row.data, exc)
                             failed += 1
                             continue
-                    if not row.cached:
-                        ctx_obs.on_data_end(
-                            node_label, row.tag, row.data, row.result, cached=False
-                        )
+                        except Exception as exc:
+                            stop(row.tag, row.data, exc)
+                            raise
+                    elif row.instance_id in missing:
+                        crash(row.tag, row.data, missing[row.instance_id])
+                        failed += 1
+                        continue
+                    ctx_obs.on_data_end(
+                        node_label, row.tag, row.data, row.result, cached=row.cached
+                    )
                     emitted_entry_ids.append(row.instance_id)
                     if row.result is not None:
                         output.append((row.tag_out, row.result))
@@ -3151,10 +3167,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     self._cached_output_datas[instance_id][1], EmptyData
                 ):
                     tag_out, result = self._cached_output_datas[instance_id]
-                    ctx_obs.on_data_end(node_label, tag, data, result, cached=True)
+                    # Ends in ``finish``: its result may be a held one not yet hashed.
                     held.append(
                         _HeldRow(tag, data, instance_id, tag_out, result, None, True)
                     )
+                    if error_policy == "fail_fast":
+                        finish()
                     continue
                 pkt_logger = ctx_obs.create_data_logger(tag, data)
                 before = len(self._deferred_records)
@@ -3167,6 +3185,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         instance_id=instance_id,
                     )
                 except (OrcapodDatabaseError, TypeIdentityError) as exc:
+                    # The rows held before it are recorded first; this error is the
+                    # one the run raises.
+                    with keep_database_error(exc, "Finishing the rows held before it"):
+                        finish()
                     stop(tag, data, exc)
                     raise
                 except Exception as exc:
@@ -3179,7 +3201,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 held.append(
                     _HeldRow(tag, data, instance_id, tag_out, result, record, False)
                 )
-                if len(self._deferred_records) >= _PREFETCH_ROWS:
+                if (
+                    error_policy == "fail_fast"
+                    or len(self._deferred_records) >= _PREFETCH_ROWS
+                ):
                     finish()
             finish()
         finally:
@@ -5081,6 +5106,14 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 run_entry_ids: list[bytes] = []
                 # Rows whose function raised (error policy "continue").
                 failed_rows: list[int] = [0]
+                # When the results' values fetch when hashed (ITL-1789), their
+                # hashes are taken together in the record stage, and a row's end is
+                # reported only once its result is hashed and recorded: the end
+                # events held meanwhile, by correlation key.
+                outputs_fetch = self._outputs_fetch()
+                held_ends: dict[
+                    bytes, tuple[TagProtocol, DataProtocol, DataProtocol, bool]
+                ] = {}
 
                 def lookup_crashed(
                     tag: TagProtocol, data: DataProtocol, exc: Exception
@@ -5201,9 +5234,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             # Not computed, stored in neither result store
                             # again: straight to the record stage.
                             ctx_obs.on_data_start(node_label, tag, data)
-                            ctx_obs.on_data_end(
-                                node_label, tag, data, found, cached=False
-                            )
+                            if outputs_fetch:
+                                held_ends[correlation_key] = (tag, data, found, False)
+                            else:
+                                ctx_obs.on_data_end(
+                                    node_label, tag, data, found, cached=False
+                                )
                             persistent_hits.add(correlation_key)
                             await result_channel.writer.send((stamped_tag, found))
                             return
@@ -5251,16 +5287,27 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             execution_pod.RESULT_COMPUTED_FLAG, False
                         )
                     )
+                    held_end = held_ends.pop(cast(bytes, correlation_key), None)
                     try:
                         output_hash = output_data.content_hash()
                     except Exception as exc:
-                        # A result that cannot be hashed (it returns a reference to
-                        # a missing entry): a failed row under the row failure
-                        # policy, as on the sync path (ITL-1789).
+                        # A result that names a missing entry: a failed row under
+                        # the row failure policy, as on the sync path; any other
+                        # error stops the run (ITL-1789).
                         persistent_hits.discard(cast(bytes, correlation_key))
-                        if not lookup_crashed(original_tag, input_data, exc):
-                            raise
-                        return
+                        if isinstance(
+                            exc,
+                            (
+                                SpiralDBEntryMissingError,
+                                OrcapodDatabaseError,
+                                TypeIdentityError,
+                            ),
+                        ):
+                            if not lookup_crashed(original_tag, input_data, exc):
+                                raise
+                            return
+                        ctx_obs.on_data_crash(node_label, original_tag, input_data, exc)
+                        raise
                     try:
                         self._add_pipeline_record(
                             original_tag,
@@ -5281,6 +5328,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         )
                         raise
                     persistent_hits.discard(cast(bytes, correlation_key))
+                    if held_end is not None:
+                        ctx_obs.on_data_end(
+                            node_label, *held_end[:3], cached=held_end[3]
+                        )
                     # The row's data-tag columns fall through onto the stored
                     # result, as on the sync path (ITL-1023).
                     # Not None: the result channel carries only results.
@@ -5310,7 +5361,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     # When the results' values fetch when hashed (ITL-1789), the
                     # results waiting are taken together and their references
                     # fetched together, one scan per table version.
-                    outputs_fetch = self._outputs_fetch()
                     async for output_tag, output_data in result_channel.reader:
                         if not outputs_fetch:
                             await record_one(output_tag, output_data)
@@ -5363,6 +5413,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         clean = tag.drop_meta_columns(
                             _TAG_NODE_INPUT_REF, ignore_missing=True
                         )
+                        key = tag.get_meta_value(_TAG_NODE_INPUT_REF, None)
+                        if outputs_fetch and out is not None and key is not None:
+                            # Reported by the record stage once the result is
+                            # hashed and recorded (see ``held_ends``).
+                            held_ends[key] = (clean, inp, out, cached)
+                            return
                         ctx_obs.on_data_end(node_label, clean, inp, out, cached=cached)
                         if out is None:
                             # The function filtered this item (returned None).

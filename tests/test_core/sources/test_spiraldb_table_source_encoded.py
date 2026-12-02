@@ -1380,8 +1380,8 @@ def test_a_batch_keeps_outcomes_not_values(stored: dict[str, Any]):
     with SpiralDBEntry.prefetched(entries):
         batch = spiraldb_entries._BATCH.get()  # pyright: ignore[reportPrivateUsage]
         assert batch is not None
-        assert set(batch) == set(entries)
-        assert all(isinstance(v, ContentHash) for v in batch.values())
+        assert set(batch.outcomes) == set(entries)
+        assert all(isinstance(v, ContentHash) for v in batch.outcomes.values())
     assert spiraldb_entries._BATCH.get() is None  # pyright: ignore[reportPrivateUsage]
     assert len({e.content_hash() for e in entries}) == 3
 
@@ -1840,3 +1840,387 @@ def test_the_documented_sample_runs(
     summary = _run(job, orchestrator)
     assert summary.nodes["summarize"].failed == 0
     assert sum(s.key_ranges for s in _entry_scans()) == 3
+
+
+# --------------------------------------------------------------------------------------
+# CodeRabbit on 4ce0a09 (PR 680).
+# --------------------------------------------------------------------------------------
+
+
+class _Events:
+    """An observer recording ``<event> <node> <id>`` for every row event."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def contextualize(self, *args: Any) -> _Events:
+        return self
+
+    def create_data_logger(self, *args: Any) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        if name in {"on_data_start", "on_data_end", "on_data_crash"}:
+
+            def record(node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+                row = tag.as_dict().get("id")
+                self.events.append(f"{name.removeprefix('on_')} {node} {row}")
+
+            return record
+        if name.startswith("on_"):
+            return lambda *args, **kwargs: None
+        raise AttributeError(name)
+
+    def terminal(self, node: str) -> dict[str, list[str]]:
+        """Each row's end and crash events at ``node``, by row id."""
+        out: dict[str, list[str]] = {}
+        for event in self.events:
+            kind, at, row = event.split(" ")
+            if at == node and kind in {"data_end", "data_crash"}:
+                out.setdefault(row, []).append(kind)
+        return out
+
+
+def _missing_reference(entry: SpiralDBEntry) -> SpiralDBEntry:
+    """A reference to a key ``entry``'s version does not hold."""
+    return SpiralDBEntry(
+        entry.table_id,
+        entry.version,
+        '{"unit":"u7","time":"2026-01-01T12:00:00.123456Z"}',
+        "vector",
+        entry.service,
+    )
+
+
+def _picking_job(
+    tmp_path: Path, returned: list[SpiralDBEntry], calls: list[int]
+) -> Any:
+    """A job whose node ``pick`` returns ``returned[slot]`` for rows ``id = slot``,
+    recording the slots it is called with."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+
+    rows: Any = [{"id": i, "slot": i, "count": 10 * i} for i in range(len(returned))]
+    plain = DictSource(rows, tag_columns=["id"], tag_only_columns=True)
+
+    @function_pod(output_keys=("ref", "count"))
+    def pick(slot: int, count: int) -> tuple[SpiralDBEntry, int]:
+        calls.append(slot)
+        return returned[slot], count
+
+    job = PipelineJob(name="out", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        pick.pod(plain, label="pick")
+    return job
+
+
+def _run_observed(job: Any, orchestrator: str, error_policy: str, events: _Events):
+    from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
+    from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
+
+    cls = (
+        AsyncPipelineOrchestrator
+        if orchestrator == "async"
+        else SyncPipelineOrchestrator
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return job.run(
+            orchestrator=cls(error_policy=error_policy),  # pyright: ignore[reportArgumentType]
+            observer=events,  # pyright: ignore[reportArgumentType]
+        )
+
+
+def test_a_repeated_input_does_not_reuse_a_result_that_failed_its_hash(
+    stored: dict[str, Any], tmp_path: Path
+):
+    """CodeRabbit on 4ce0a09 (function_node.py:3151): an input given twice in one sync
+    run, whose result names a missing entry, fails at both occurrences: the second
+    does not take the first's result before it was hashed. Rows with a valid result
+    around them are recorded."""
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entries[0], _missing_reference(entries[0])], calls)
+    node = job.nodes["pick"]
+    repeated = ArrowTableStream(
+        pa.table({"id": [1, 0, 1], "slot": [1, 0, 1], "count": [10, 0, 10]}),
+        tag_columns=["id"],
+    )
+    events = _Events()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        output = node.execute(repeated, observer=events, error_policy="continue")  # pyright: ignore[reportArgumentType]
+        rows = output.as_table()
+    assert rows.column("id").to_pylist() == [0]
+    assert events.terminal("pick") == {
+        "1": ["data_crash", "data_crash"],
+        "0": ["data_end"],
+    }
+    assert sorted(calls) == [0, 1]
+
+
+def test_a_fatal_error_keeps_the_records_of_the_rows_held_before_it(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 4ce0a09 (function_node.py:3171): when a later row's database
+    write fails, the rows held before it are recorded first, and the run raises
+    that row's error; a load-only run then finds them."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.errors import OrcapodDatabaseError
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entries[0], entries[1], entries[2]], calls)
+    real = FunctionJobNode._process_data_internal  # pyright: ignore[reportPrivateUsage]
+
+    def failing_third(self: Any, tag: Any, data: Any, **kwargs: Any) -> Any:
+        if tag.as_dict()["id"] == 2:
+            raise OrcapodDatabaseError("synthetic write failure")
+        return real(self, tag, data, **kwargs)
+
+    monkeypatch.setattr(FunctionJobNode, "_process_data_internal", failing_third)
+    with pytest.raises(BaseException) as raised:
+        _run(job, "sync")
+    assert any("synthetic write failure" in str(e) for e in _error_chain(raised.value))
+    monkeypatch.setattr(FunctionJobNode, "_process_data_internal", real)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        summary = job.run(load_only=True)
+        table = job.nodes["pick"].as_table()
+    assert sorted(table.column("id").to_pylist()) == [0, 1]
+    assert summary.nodes["pick"].failed == 0
+
+
+def test_fail_fast_stops_before_computing_the_row_after_a_failed_result(
+    stored: dict[str, Any], tmp_path: Path
+):
+    """CodeRabbit on 4ce0a09 (function_node.py:3183): under ``fail_fast`` a sync run
+    hashes each result before the next row runs, so the first failure stops the run
+    before any later row is computed."""
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    returned = [entries[0], _missing_reference(entries[0]), entries[1], entries[2]]
+    job = _picking_job(tmp_path, returned, calls)
+    with pytest.raises(BaseException) as raised:
+        _run(job, "sync", "fail_fast")
+    assert any(
+        isinstance(e, SpiralDBEntryMissingError) for e in _error_chain(raised.value)
+    )
+    assert calls == [0, 1]
+
+
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_a_row_whose_result_names_a_missing_entry_has_one_terminal_event(
+    stored: dict[str, Any], tmp_path: Path, orchestrator: str
+):
+    """CodeRabbit on 4ce0a09 (function_node.py:5263): a computed row whose result
+    names a missing entry is reported as a crash only, never also as ended; every
+    other row ends once."""
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    returned = [entries[0], _missing_reference(entries[0]), entries[1], entries[2]]
+    job = _picking_job(tmp_path, returned, calls)
+    events = _Events()
+    summary = _run_observed(job, orchestrator, "continue", events)
+    assert summary.nodes["pick"].failed == 1
+    assert events.terminal("pick") == {
+        "0": ["data_end"],
+        "1": ["data_crash"],
+        "2": ["data_end"],
+        "3": ["data_end"],
+    }
+
+
+def test_a_stored_result_naming_a_missing_entry_has_one_terminal_event(
+    stored: dict[str, Any], tmp_path: Path
+):
+    """CodeRabbit on 4ce0a09 (function_node.py:5206): in ephemeral mode, a result
+    the persistent store holds that names a missing entry is reported as a crash
+    only on the async path, never also as ended."""
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.types import NodeConfig
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    returned = [entries[0], _missing_reference(entries[0]), entries[1]]
+    job = _picking_job(tmp_path, returned, calls)
+    first = _run(job, "async")
+    assert first.nodes["pick"].failed == 1
+    node = job.nodes["pick"]
+    node.node_config = NodeConfig(is_result_ephemeral=True)
+    node.set_ephemeral_database(InMemoryArrowDatabase())
+    events = _Events()
+    calls.clear()
+    summary = _run_observed(job, "async", "continue", events)
+    assert 1 not in calls  # its stored result answered it
+    assert summary.nodes["pick"].failed == 1
+    assert events.terminal("pick")["1"] == ["data_crash"]
+    assert all(
+        kinds == ["data_end"]
+        for row, kinds in events.terminal("pick").items()
+        if row != "1"
+    )
+
+
+@pytest.mark.parametrize("orchestrator", ["sync", "async"])
+def test_a_fetch_error_hashing_a_result_stops_the_run(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    orchestrator: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CodeRabbit on 4ce0a09 (function_node.py:5263): only a missing entry fails a
+    row; a scan that fails while a result's references are hashed stops the run,
+    also under ``continue``."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entries[0], entries[1], entries[2]], calls)
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+    with pytest.raises(BaseException) as raised:
+        _run(job, orchestrator, "continue")
+    assert any("synthetic scan failure" in str(e) for e in _error_chain(raised.value))
+
+
+def test_a_later_failure_in_a_group_keeps_an_earlier_entrys_hash(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 4ce0a09 (spiraldb_entries.py:575): when hashing one entry of a
+    group fails after another of the group was found, the found one keeps its hash
+    inside the batch, as hashing it alone gives; the failing ones raise."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    alone = [e.content_hash() for e in entries]
+    spiraldb_entries.clear_entry_cache()
+    real = spiraldb_entries.entry_content_hash
+    seen: list[int] = []
+
+    def second_fails(value: pa.Table) -> Any:
+        seen.append(1)
+        if len(seen) == 2:
+            raise ValueError("synthetic digest failure")
+        return real(value)
+
+    monkeypatch.setattr(spiraldb_entries, "entry_content_hash", second_fails)
+    with SpiralDBEntry.prefetched(entries):
+        monkeypatch.setattr(spiraldb_entries, "entry_content_hash", real)
+        assert entries[0].content_hash() == alone[0]
+        for entry in entries[1:]:
+            with pytest.raises(ValueError, match="synthetic digest failure"):
+                entry.content_hash()
+
+
+def test_a_held_batch_error_keeps_no_traceback_and_is_raised_afresh(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 4ce0a09 (spiraldb_entries.py:698): a fetch error held for a batch
+    keeps no traceback (no fetch frames, no scan), and each hash raises a new error
+    of the same type and message, so the held one never grows."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")[:2]
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+    with SpiralDBEntry.prefetched(entries):
+        batch = spiraldb_entries._BATCH.get()  # pyright: ignore[reportPrivateUsage]
+        assert batch is not None
+        held = [
+            h for h in (batch.outcomes[e] for e in entries) if isinstance(h, ValueError)
+        ]
+        assert len(held) == len(entries)
+        assert all(h.__traceback__ is None for h in held)
+        raised: list[BaseException] = []
+        for _ in range(2):
+            for entry in entries:
+                with pytest.raises(ValueError, match="synthetic scan failure") as error:
+                    entry.content_hash()
+                raised.append(error.value)
+        assert all(h.__traceback__ is None for h in held)
+        assert all(r is not h for r in raised for h in held)
+
+
+def test_a_batch_serves_only_the_sign_in_it_was_fetched_under(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 4ce0a09 (spiraldb_entries.py:745): after the sign-in changes
+    inside a batch, its outcomes are not used: hashing an entry fetches it again under
+    the new sign-in, and a batch nested under it inherits nothing."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    monkeypatch.setenv("SPIRAL_TOKEN", "first")
+    spiraldb_entries.clear_entry_cache()
+    with SpiralDBEntry.prefetched(entries):
+        fake_spiral_sdk.scan_log.clear()
+        first = [e.content_hash() for e in entries]
+        assert _entry_scans() == []
+        monkeypatch.setenv("SPIRAL_TOKEN", "second")
+        assert entries[0].content_hash() == first[0]
+        assert [s.key_ranges for s in _entry_scans()] == [1]
+        fake_spiral_sdk.scan_log.clear()
+        with SpiralDBEntry.prefetched(entries[1:]):
+            assert [s.key_ranges for s in _entry_scans()] == [2]
+        monkeypatch.setenv("SPIRAL_TOKEN", "first")
+        fake_spiral_sdk.scan_log.clear()
+        assert [e.content_hash() for e in entries] == first
+        assert _entry_scans() == []
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_reference_that_cannot_be_read_names_its_column(rows: int):
+    """CodeRabbit on 4ce0a09 (arrow_hashers.py:153): a stored reference that is not a
+    valid reference raises naming its column, in a table of one row and of several
+    (whose references are gathered for a batch fetch first)."""
+    from orcapod.contexts import get_default_context
+
+    good = {
+        "table_id": "t",
+        "version": 1,
+        "key": '{"k":1}',
+        "column": "v",
+        "service": "https://api.fake.invalid",
+    }
+    values = [{**good, "table_id": None}] + [good] * (rows - 1)
+    ext = LogicalSpiralDBEntry().get_arrow_extension_type()
+    storage = pa.array(values, type=ext.storage_type)
+    table = pa.table({"refs": pa.ExtensionArray.from_storage(ext, storage)})
+    with pytest.raises(RuntimeError, match="Failed to process column 'refs'"):
+        get_default_context().arrow_hasher.hash_table(table)
+
+
+def test_a_reference_column_declared_stored_is_not_prefetched():
+    """CodeRabbit on 4ce0a09 (prefetch.py:217): only a column hashed by value is
+    prefetched; the same extension name declared ``stored`` is hashed as stored and
+    fetches nothing."""
+    from orcapod.contexts import get_default_context
+    from orcapod.hashing.prefetch import prefetched_columns
+    from orcapod.logical_types.registry import make_arrow_extension_type
+    from orcapod.logical_types.spiraldb_entry_type import (
+        SPIRALDB_ENTRY_EXTENSION_NAME,
+        SPIRALDB_ENTRY_STORAGE,
+    )
+
+    context = get_default_context()
+    live = LogicalSpiralDBEntry().get_arrow_extension_type()
+    as_stored = make_arrow_extension_type(
+        SPIRALDB_ENTRY_EXTENSION_NAME,
+        SPIRALDB_ENTRY_STORAGE,
+        b'{"value_hash":"stored","version":1}',
+    )()  # pyright: ignore[reportCallIssue]
+    schema = pa.schema([("by_value", live), ("stored", as_stored), ("b", live)])
+    found = prefetched_columns(schema, context.type_converter, context.semantic_hasher)
+    assert sorted(found) == ["b", "by_value"]

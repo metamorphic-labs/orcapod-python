@@ -1144,9 +1144,11 @@ once (all its input rows on the synchronous path, the rows that have arrived on 
 asynchronous one), and hashes those rows from what that scan read. The references a
 function returns are read the same way before its results are recorded (each result's
 hash is part of its record): one scan per table version for the results a node holds at
-once (up to 256 on the synchronous path, the results that have arrived on the
-asynchronous one). A node whose inputs hold no reference takes its rows one by one, as
-before. The entries read also stay in a cache for the process, per sign-in (up to a
+once (up to 256 on the synchronous path under `continue`, one at a time under
+`fail_fast`, so the first failure stops the run before a later row is computed; the
+results that have arrived on the asynchronous one). Such a row is reported as ended only
+once its result is hashed and recorded. A node whose inputs hold no reference takes its
+rows one by one, as before. The entries read also stay in a cache for the process, per sign-in (up to a
 million hashes and 256 MiB charged for them, and 512 MiB of values, least recently used
 first; each charged its key, its missing reason or its bytes with their field metadata).
 An entry that is no longer held is read again on its own, at its version, when it is
@@ -1157,7 +1159,8 @@ the preview read no entry; a read that asks for row hashes
 entries.
 
 Entries are kept per sign-in as Orcapod sees it when a read starts and ends: the
-environment and the saved login. Changing the sign-in while reads run in other threads of
+environment and the saved login. What a batch read serves only that sign-in: after a
+change, an entry is read again under the new one. Changing the sign-in while reads run in other threads of
 the same process is not supported: spiral-sdk does not say which sign-in a client used, so
 a read that saw the sign-in change and change back could keep what it read under the
 earlier one.
@@ -1165,8 +1168,9 @@ earlier one.
 In a job, an entry that cannot be read (`SpiralDBEntryMissingError`) fails its own input
 row, under the node's error policy (`continue` records it and goes on; `fail_fast` stops
 the run); so does a returned reference whose entry cannot be read. Any other error (a
-failed scan, a refused service address) is raised as for any other input, at the first
-row whose hash needs that entry, with the column named.
+failed scan, a refused service address) stops the run, whatever the policy: for an input,
+at the first row whose hash needs that entry, with the column named; for a returned
+reference, at the row whose result names it, after the rows before it are recorded.
 
 **A source over references needs a source id.** A source built from a table, rows or
 Python values that hold `SpiralDBEntry` references (an `ArrowTableSource`, `DictSource`,
