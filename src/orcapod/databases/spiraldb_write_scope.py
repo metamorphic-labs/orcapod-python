@@ -165,6 +165,12 @@ def _release_all(
                 tables.let_go_of_lease(check)
             except BaseException as exc:  # noqa: BLE001  # an interruption too: the remote release is still attempted
                 failures.append(exc)
+                # Let go again (idempotent), so the next run on these tables is not
+                # refused for a lease still attached.
+                try:
+                    tables.let_go_of_lease(check)
+                except BaseException as again:  # noqa: BLE001  # reported with the others
+                    failures.append(again)
         try:
             release()
         except BaseException as exc:  # noqa: BLE001  # an interrupted release too: every lease is released; failures are reported below

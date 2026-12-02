@@ -873,14 +873,31 @@ def test_a_job_on_a_shared_store_connector_takes_the_lease_after_its_original_is
 
 
 @pytest.mark.usefixtures("root")
-def test_a_job_on_a_store_connector_and_its_shared_copy_runs() -> None:
-    """Two connectors sharing one store (``share_client``) bound in one run hold the
-    dataset's one lease once: the run is not refused when it starts."""
+def test_a_job_on_a_store_connector_and_its_shared_copy_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connector and its ``share_client`` copy bound in one run: the run takes ONE
+    lease of the dataset and attaches it to the store tables of both."""
+    from orcapod.databases.spiraldb_store_tables import StoreTables
+
     connector = SpiralDBConnector("p", "d", store=True)
     store = ConnectorArrowDatabase(connector)
-    results = ConnectorArrowDatabase(connector.share_client())
+    shared = connector.share_client()
+    results = ConnectorArrowDatabase(shared)
+    held: list[tuple[object, object]] = []
+    real_hold = StoreTables.hold_lease
+
+    def recording_hold(self: Any, check: Any) -> None:
+        held.append((self, check))
+        real_hold(self, check)
+
+    monkeypatch.setattr(StoreTables, "hold_lease", recording_hold)
     assert _job(store, result_database=results.at("results")).run().ok
     assert results.list_table_paths(("results",)) != []
+    assert len(_lease_tables()) == 1
+    tables = [connector._store_tables(), shared._store_tables()]  # pyright: ignore[reportPrivateUsage]
+    assert len(held) == 2 and held[0][1] is held[1][1]
+    assert {id(t) for t, _ in held} == {id(t) for t in tables}
     # Released at the end: another writer can take the lease.
     _, again = take_lease(SpiralDBConnector("p", "d", store=True), "after")
     again()
@@ -918,6 +935,9 @@ def test_an_interrupted_let_go_still_releases_every_lease(
     for dataset in ("d", "r"):
         _, again = take_lease(SpiralDBConnector("p", dataset, store=True), "after")
         again()
+    # The same databases run again: no lease was left attached to their tables.
+    with store_writes(databases, owner="next run"):
+        pass
 
 
 @pytest.mark.usefixtures("root")
@@ -966,3 +986,62 @@ def test_a_decorator_result_database_on_a_store_is_leased(root: Path) -> None:
     assert job.run().ok
     assert on_store.list_table_paths(("decorator",)) != []
     assert pod_cache.list_table_paths(("pod",)) != []
+
+
+@pytest.mark.usefixtures("root")
+def test_a_write_through_a_shared_copy_outside_the_run_is_refused() -> None:
+    """A ``share_client`` copy is another connector: while a run holds the lease
+    through the original, a write through the copy (not part of the run) is refused
+    and nothing is written."""
+    connector = SpiralDBConnector("p", "d", store=True)
+    outside = ConnectorArrowDatabase(connector.share_client())
+    row = pa.table(
+        {
+            "__data_context": pa.array(["std:v1:default"], pa.large_string()),
+            "v": pa.array([1], pa.int64()),
+        }
+    )
+    with store_writes([ConnectorArrowDatabase(connector)], owner="run"):
+        outside.add_record(("elsewhere",), b"r", row, flush=False)
+        with pytest.raises(SpiralDBStoreLeaseRequiredError):
+            outside.flush()
+    assert _store().list_table_paths(("elsewhere",)) == []
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+def test_a_bound_function_pod_stream_built_outside_the_job_is_leased(
+    entry: str, cache: str
+) -> None:
+    """A function pod stream built outside the job (it becomes a bound slot) whose
+    pod caches on a store (``result_database``, or a ``CachedFunctionPod`` through
+    ``pod_cache_database``) writes under the run's lease."""
+    on_store = ConnectorArrowDatabase(SpiralDBConnector("p", "f", store=True))
+
+    def add(x: int, y: int) -> int:
+        return x + y
+
+    if cache == "result_database":
+        pod = function_pod(
+            output_keys=("total",), result_database=on_store.at("outside")
+        )(add)
+    else:
+        pod = function_pod(
+            output_keys=("total",), pod_cache_database=on_store.at("outside")
+        )(add)
+
+    outside = pod.pod(
+        ArrowTableSource(
+            _rows(),
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+            source_id="trials",
+            record_id_columns=["unit", "trial"],
+        )
+    )
+    job = PipelineJob(name=JOB, database=_store())
+    with job:
+        SelectDataColumns(["total"])(outside, label="select")
+    _ = _run(job, entry)
+    assert on_store.list_table_paths(("outside",)) != []

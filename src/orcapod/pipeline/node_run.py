@@ -241,11 +241,15 @@ def run_sources(streams: Iterable[Any]) -> list[Any]:
     return found
 
 
-def _cache_databases(streams: Iterable[Any]) -> list[Any]:
-    """The databases of every ``CachedSource`` feeding ``streams`` (a cached source
-    writes its cache when it is checked or read), through wrapped sources and streams.
+def _source_side_databases(streams: Iterable[Any]) -> list[Any]:
+    """The databases written by what feeds ``streams`` from outside the job's nodes,
+    through bound sources, wrapped sources and streams.
 
-    Each stream is visited once (linear in the size of the graph).
+    The cache of every ``CachedSource`` (written when it is checked or read), and the
+    result databases of every function pod stream met (a stream built outside the job
+    and bound to a slot computes, and writes its pod's caches, when the run reads it;
+    ``_pod_result_databases``). Each stream is visited once (linear in the size of the
+    graph).
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.cached_source import CachedSource
@@ -264,6 +268,8 @@ def _cache_databases(streams: Iterable[Any]) -> list[Any]:
             continue
         if isinstance(stream, CachedSource):
             found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the store a run must hold the lease of
+        if not _is_job_node(stream):  # a job node's pods: ``store_scope_databases``
+            found.extend(db for db in _pod_result_databases(stream) if db is not None)
         inputs = getattr(stream, "live_source_inputs", None)
         pending.extend(inputs or ())
         pending.extend(getattr(stream, "upstreams", ()))
@@ -297,10 +303,12 @@ def store_scope_databases(
 
     A full run may write ``databases`` (a job's database and result database), the
     databases of the job nodes in ``streams`` and of every job node they depend on
-    (a function pod's own result databases included), and the cache of every
-    ``CachedSource`` feeding them. A load-only run writes none of
-    the nodes' databases; it may still write a cached source's cache, which takes in
-    new rows when checked or read. Each node is visited once.
+    (a function pod's own result databases included), and what feeds them from
+    outside the job's nodes: the cache of every ``CachedSource`` and the result
+    databases of a function pod stream bound to a slot (``_source_side_databases``).
+    A load-only run writes none of the nodes' databases; it may still write a cached
+    source's cache, which takes in new rows when checked or read (it refuses a
+    function pod stream). Each node is visited once.
 
     Args:
         streams: The nodes of the run, or the node whose ``run()`` it is.
@@ -319,7 +327,7 @@ def store_scope_databases(
         written.extend(
             db for node in nodes for db in _pod_result_databases(node) if db is not None
         )
-    written.extend(_cache_databases(streams))
+    written.extend(_source_side_databases(streams))
     return written
 
 

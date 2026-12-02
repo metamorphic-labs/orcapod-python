@@ -1031,22 +1031,28 @@ class SpiralDBConnector:
         if store:
             # A run looks for store leases only while a store connector exists.
             register_store_connector(self)
-            self._store = StoreTables(
-                sp,
-                project_id,
-                dataset,
-                lambda name: _open_keyed_table(
-                    client, project_id, dataset, name, health
-                ),
-                lambda table_id: _open_keyed_table_by_id(client, table_id),
-                lambda name, key: _create_keyed_table(
-                    client, project_id, dataset, name, key, exist_ok=False
-                ),
-                lambda: _list_keyed_tables(client, project_id, dataset),
-                lambda doing: _service_call(
-                    f"{doing} of {project_id}/{dataset}", health
-                ),
-            )
+            self._store = self._new_store_tables()
+
+    def _new_store_tables(self) -> StoreTables:
+        """The store's tables of this connector's dataset, over its SDK client.
+
+        Each store connector has its own, so the writer lease a run attaches to one
+        connector's tables never lets another connector write (``share_client`` too).
+        """
+        client, health = self._client, self._health
+        project_id, dataset = self._project_id, self._dataset
+        return StoreTables(
+            sp,
+            project_id,
+            dataset,
+            lambda name: _open_keyed_table(client, project_id, dataset, name, health),
+            lambda table_id: _open_keyed_table_by_id(client, table_id),
+            lambda name, key: _create_keyed_table(
+                client, project_id, dataset, name, key, exist_ok=False
+            ),
+            lambda: _list_keyed_tables(client, project_id, dataset),
+            lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
+        )
 
     def _require_open(self) -> None:
         """Raise RuntimeError if this connector has been closed."""
@@ -1093,11 +1099,14 @@ class SpiralDBConnector:
         """Return an independently closable connector in the same SDK client scope.
 
         A store connector's copy is a store connector too, registered as one, so a
-        run on it takes the dataset's writer lease also after the original is gone.
+        run on it takes the dataset's writer lease also after the original is gone. It
+        has its own store tables: a run's lease held through one of the two never lets
+        the other write.
         """
         self._require_open()
         shared = copy(self)
         if self._store_mode:
+            shared._store = shared._new_store_tables()  # pyright: ignore[reportPrivateUsage]  # a copy of this class
             register_store_connector(shared)
         return shared
 
@@ -1520,7 +1529,7 @@ class SpiralDBConnector:
             del self._shared
             del self._schemas
             # The store's tables hold the client too; a connector from
-            # ``share_client`` keeps its own reference to them.
+            # ``share_client`` has its own.
             self._store = None
 
     def __enter__(self) -> SpiralDBConnector:
