@@ -32,15 +32,23 @@ keyed tables deprecated: `Client.keyed_table`, `keyed_table_by_id` and
 `Project.create_keyed_table` each call `warn("Keyed tables are deprecated.",
 DeprecationWarning, stacklevel=3)`, so the warning is attributed to the module that calls
 the SDK. 0.16.80 changes nothing else Orcapod uses (it removes the duration types, which
-the store already refuses). Orcapod's only module that opens keyed tables is
-`orcapod.databases.spiraldb_connector`; before each open it installs, if missing, one
-filter: action `ignore`, that exact message, `DeprecationWarning`, and that module only
-(`_ignore_keyed_table_deprecation`). A user's own call to the SDK, another message and
-another category still warn. It is installed before each open, not once at import,
-because a `warnings.catch_warnings` block (pytest wraps every test in one) drops a filter
-added inside it, and it uses no `catch_warnings` itself, which is not safe with threads.
+the store already refuses). Orcapod's only module that opens or creates keyed tables is
+`orcapod.databases.spiraldb_connector` (the schema migration script opens and creates
+through its helpers `_open_keyed_table` and `_create_keyed_table`); before each open or
+creation it puts one filter FIRST in the filter list: action `ignore`, that exact message,
+`DeprecationWarning`, and that module only (`_ignore_keyed_table_deprecation`). First, not
+merely present, because the first matching filter wins: a filter added after an earlier
+open (`simplefilter("error")`, `pytest.warns`, a recording `catch_warnings`) would
+otherwise rank ahead of it. `filterwarnings` removes the older copy before inserting, so
+the list never grows. A user's own call to the SDK, another message and another category
+still warn. It is installed before each open, not once at import, because a
+`warnings.catch_warnings` block (pytest wraps every test in one) drops a filter added
+inside it, and it uses no `catch_warnings` itself, which is not safe with threads.
 `tests/test_databases/test_spiraldb_keyed_table_deprecation.py` checks both sides with the
-real SDK client over a stub native client.
+real SDK client over a stub native client, and the fake SDK warns as 0.16.80 does (rule
+`deprecated`). Not tested: Python 3.14's context-aware warnings (the default of the
+free-threaded build), where `catch_warnings` filters are context-local; CI covers Python
+3.11 to 3.13 only.
 
 The live conformance run on 0.16.80 (2026-12-01, as the agent workload, in the
 conformance dataset of the test project) found one measured rule change: a keyed-table

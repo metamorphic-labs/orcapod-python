@@ -102,3 +102,46 @@ def test_a_direct_sdk_open_still_warns(connector: SpiralDBConnector) -> None:
             _ = client.keyed_table("p", "d", "t")
         with pytest.raises(DeprecationWarning, match=MESSAGE):
             _ = client.keyed_table_by_id("tbl_1", asof=1)
+
+
+def test_an_error_filter_added_after_an_open_does_not_reach_orcapods_opens(
+    connector: SpiralDBConnector,
+) -> None:
+    """The first matching filter wins: an error filter added after Orcapod's first open
+    ranks ahead of a filter that is merely present. Orcapod's later opens, by name and
+    by id, still raise no warning and no misleading connection error."""
+    with warnings.catch_warnings():
+        table = connector.lookup_table("t")  # installs Orcapod's filter
+        warnings.simplefilter("error")
+        again = connector.lookup_table("t")
+        assert again.table_id == "tbl_1"
+        with pytest.raises(sp.SpiralError, match="no version 2"):
+            _ = table.arrow_schema(asof=2)
+
+
+def test_a_pytest_warns_block_after_an_open_records_no_deprecation(
+    connector: SpiralDBConnector,
+) -> None:
+    """``pytest.warns`` adds an "always" filter; Orcapod's opens inside it, after an
+    earlier open, record nothing of the SDK's deprecation."""
+    with warnings.catch_warnings():
+        table = connector.lookup_table("t")  # installs Orcapod's filter
+        with pytest.warns(UserWarning, match="the block's own") as recorded:
+            _ = connector.lookup_table("t")
+            with pytest.raises(sp.SpiralError, match="no version 2"):
+                _ = table.arrow_schema(asof=2)
+            warnings.warn("the block's own", UserWarning, stacklevel=1)
+        assert [type(w.message) for w in recorded] == [UserWarning]
+
+
+def test_the_filter_is_kept_once_however_often_orcapod_opens(
+    connector: SpiralDBConnector,
+) -> None:
+    """Moved to the front rather than added again: the filter list never grows."""
+    with warnings.catch_warnings():
+        for _ in range(3):
+            _ = connector.lookup_table("t")
+            warnings.simplefilter("error")
+        _ = connector.lookup_table("t")
+        assert warnings.filters[0] == spiraldb_connector._KEYED_TABLE_FILTER
+        assert warnings.filters.count(spiraldb_connector._KEYED_TABLE_FILTER) == 1
