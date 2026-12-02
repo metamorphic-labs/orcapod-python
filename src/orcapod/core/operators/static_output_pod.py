@@ -267,22 +267,26 @@ class StaticOutputOperatorPod(TraceableBase):
         """Describe symmetry/ordering constraints on input arguments.
 
         Returns a structure encoding which arguments can be reordered:
-        - ``frozenset``: Arguments commute (order doesn't matter).
+        - ``SymmetricGroup``: Arguments commute (order doesn't matter); every
+          occurrence is kept, so an input given twice counts twice.
+        - ``frozenset``: Arguments commute too, but a set collapses repeated inputs
+          and hashes its members (the streams); prefer ``SymmetricGroup``.
         - ``tuple``: Arguments have fixed positions.
         - Nesting expresses partial symmetry.
 
         Examples:
             Full symmetry (Join)::
 
-                return frozenset([a, b, c])
+                return SymmetricGroup((a, b, c))
 
             No symmetry (Concatenate)::
 
                 return (a, b, c)
 
-            Partial symmetry::
+            Partial symmetry (``a`` and ``b`` are interchangeable, ``c`` has a
+            fixed position)::
 
-                return (frozenset([a, b]), c)
+                return (SymmetricGroup((a, b)), c)
         """
         ...
 
