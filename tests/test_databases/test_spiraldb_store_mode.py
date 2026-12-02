@@ -2074,7 +2074,7 @@ def test_a_stored_table_a_lookup_cannot_read_fails_a_continue_run(
     run = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
 
     def build() -> Any:
-        job = PipelineJob(name=JOB, database=ConnectorArrowDatabase(store()))
+        job = PipelineJob(name=JOB, database=ConnectorArrowDatabase(store(held=False)))
         with job:
             source = DictSource(
                 data=SOURCE_ROWS,

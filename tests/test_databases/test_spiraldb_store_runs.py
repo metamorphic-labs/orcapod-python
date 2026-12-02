@@ -28,7 +28,7 @@ from orcapod.databases import (
     SpiralDBConnector,
 )
 from orcapod.contexts import get_default_context
-from orcapod.databases import spiraldb_lease
+from orcapod.databases import spiraldb_connector, spiraldb_lease
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.spiraldb_write_scope import store_writes, take_lease
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
@@ -468,6 +468,32 @@ def test_a_failed_release_after_a_run_raises_and_the_tables_are_complete(
 
 
 @pytest.mark.usefixtures("root")
+def test_a_release_whose_reopen_fails_after_a_run_raises_lease_error(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service fails while the release reopens the lease table: the run raises
+    ``LeaseError`` (not the SDK's error), and its tables are complete."""
+    real_release = spiraldb_lease.release
+
+    def release_with_reopen_lost(client: Any, lease: Any) -> None:
+        def lost(*args: Any, **kwargs: Any) -> Any:
+            raise TimeoutError("the service did not answer")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(spiraldb_connector, "_open_keyed_table_by_id", lost)
+            real_release(client, lease)
+
+    monkeypatch.setattr(spiraldb_lease, "release", release_with_reopen_lost)
+    with pytest.raises(spiraldb_lease.LeaseError) as raised:
+        _ = _job(_store()).run()
+    assert isinstance(raised.value.__cause__, TimeoutError)
+    monkeypatch.undo()
+    delta = DeltaTableDatabase(root / "delta")
+    _ = _job(delta).run()
+    _same_tables(_store(), delta)
+
+
+@pytest.mark.usefixtures("root")
 def test_a_failed_release_after_a_failed_run_is_noted_on_its_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -491,7 +517,9 @@ def test_a_failed_release_after_a_failed_run_is_noted_on_its_error(
 @pytest.mark.usefixtures("root")
 def test_a_store_write_outside_a_run_is_refused_before_anything() -> None:
     store = _store()
-    with pytest.raises(SpiralDBStoreLeaseRequiredError, match="through the connectors of a job run"):
+    with pytest.raises(
+        SpiralDBStoreLeaseRequiredError, match="through the connectors of a job run"
+    ):
         _ = _cached(store, _rows()).as_table()
     store.add_records(
         ("t", "rdb_v1"),
