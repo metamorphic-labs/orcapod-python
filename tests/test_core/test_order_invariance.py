@@ -68,6 +68,7 @@ from orcapod import (
     streams,
 )
 from orcapod.channels import Channel
+from orcapod.types.argument_groups import SymmetricGroup
 from orcapod.core.nodes import OperatorJobNode, SourceJobNode
 from orcapod.core.nodes.function_node import (
     PIPELINE_RECORDED_AT_COL,
@@ -660,7 +661,7 @@ def _commutative_cases() -> list[Any]:
         for case in cases
         for role in case.roles
         if len(case.inputs) > 1
-        and isinstance(case.build().argument_symmetry([]), frozenset)
+        and isinstance(case.build().argument_symmetry([]), (frozenset, SymmetricGroup))
     ]
 
 

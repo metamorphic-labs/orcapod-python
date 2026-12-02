@@ -174,13 +174,63 @@ def read_store_table_metadata(metadata: Mapping[str, bytes]) -> StoreTableRecord
     """
     if not any(k in metadata for k in _RECORD_KEYS):
         return None
-    missing = [k for k in _RECORD_KEYS if k not in metadata]
-    if missing:
-        raise SpiralStoreTableCollisionError(f"its record lacks {missing}")
+    _require_complete(metadata)
     if metadata[STORE_KEY] != STORE_FORMAT.encode():
         raise SpiralStoreTableCollisionError(
             f"its format is {metadata[STORE_KEY]!r}, not {STORE_FORMAT!r}"
         )
+    return _read_record(metadata)
+
+
+def read_store_table_record_of_any_format(
+    metadata: Mapping[str, bytes],
+) -> tuple[StoreTableRecord, str] | None:
+    """Return a table's record and the store format it names, whatever the format.
+
+    For a listing only: it places a table of another store format by its recorded
+    path, so the listing can report it without reading it. Every check
+    ``read_store_table_metadata`` makes is made, except that the format must be this
+    store's; a table is never opened through what this returns.
+
+    Args:
+        metadata: The table's metadata, as SpiralDB returns it.
+
+    Returns:
+        The record and its format, or ``None`` when the table holds none of its
+        entries.
+
+    Raises:
+        SpiralStoreTableCollisionError: If the record is partial or unreadable (its
+            format included, or empty).
+    """
+    if not any(k in metadata for k in _RECORD_KEYS):
+        return None
+    _require_complete(metadata)
+    try:
+        store_format = metadata[STORE_KEY].decode()
+    except UnicodeDecodeError as exc:
+        raise SpiralStoreTableCollisionError(
+            f"its record cannot be read: {exc}"
+        ) from exc
+    if not store_format:
+        raise SpiralStoreTableCollisionError("its record names no store format")
+    return _read_record(metadata), store_format
+
+
+def _require_complete(metadata: Mapping[str, bytes]) -> None:
+    """Refuse a record that lacks one of its entries."""
+    missing = [k for k in _RECORD_KEYS if k not in metadata]
+    if missing:
+        raise SpiralStoreTableCollisionError(f"its record lacks {missing}")
+
+
+def _read_record(metadata: Mapping[str, bytes]) -> StoreTableRecord:
+    """The record of complete metadata, its format aside.
+
+    Raises:
+        SpiralStoreTableCollisionError: If the record cannot be read, or its path,
+            layout or data context is not one a store table records.
+    """
     try:
         path: object = json.loads(metadata[PATH_KEY].decode())  # pyright: ignore[reportAny]  # checked below
         layout = metadata[LAYOUT_KEY].decode()
@@ -209,6 +259,46 @@ def read_store_table_metadata(metadata: Mapping[str, bytes]) -> StoreTableRecord
     if not data_context_key:
         raise SpiralStoreTableCollisionError("it records no data context")
     return StoreTableRecord(components, layout, data_context_key)
+
+
+OTHER_FORMAT_SEPARATOR = "/"
+"""Joins a recorded layout and a store format in the last component a listing gives a
+table of another store format. No store path component holds it
+(``require_store_path_domain``), so that component never names a layout or a path."""
+
+
+def other_format_last_component(record: StoreTableRecord, store_format: str) -> str:
+    """The last component a listing gives a table of another store format.
+
+    Args:
+        record: The table's record.
+        store_format: The store format the record names.
+
+    Returns:
+        ``"<recorded layout>/<format>"``.
+    """
+    return f"{record.layout}{OTHER_FORMAT_SEPARATOR}{store_format}"
+
+
+def refuse_other_format_path(path: Sequence[str]) -> None:
+    """Refuse a path a listing gives a table of another store format.
+
+    Args:
+        path: A record path to open.
+
+    Raises:
+        ValueError: If the path's last component is of the form
+            ``"<recorded layout>/<format>"`` (``other_format_last_component``).
+    """
+    if not path or not isinstance(path[-1], str):
+        return
+    layout, separator, store_format = path[-1].partition(OTHER_FORMAT_SEPARATOR)
+    if separator and layout and store_format:
+        raise ValueError(
+            f"{list(path)} is how list_table_paths shows a table of another store "
+            f"format ({store_format!r}): it is not this store's table and cannot be "
+            "opened"
+        )
 
 
 def require_store_table_path(record: StoreTableRecord, path: Sequence[str]) -> None:

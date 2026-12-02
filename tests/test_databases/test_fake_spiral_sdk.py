@@ -64,5 +64,10 @@ def test_an_encoded_column_with_no_chunk_is_written_as_no_rows(
         )
         rows = pa.Table.from_batches([], schema=schema)
         assert rows.column("v").num_chunks == 0
+        writer = table.writer()
+        writer.append(rows)
+        (staged,) = writer._parts  # pyright: ignore[reportPrivateUsage]
+        assert staged.num_rows == 0
+        assert staged.schema.field("v").type == pa.string()  # its values' type
         written = table.append(rows)
         assert written.scan().to_table().num_rows == 0
