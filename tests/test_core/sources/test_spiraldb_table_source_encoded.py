@@ -1252,3 +1252,83 @@ def test_a_missing_entry_error_pickles_with_its_notes(stored: dict[str, Any]):
         assert back.reason == error.reason
         assert str(back) == str(error)
         assert back.__notes__ == ["in column 'vector'"]
+
+
+# --------------------------------------------------------------------------------------
+# Review of 6f629f3 (CodeRabbit on PR 680): the threads it left open.
+# --------------------------------------------------------------------------------------
+
+
+def test_scan_of_a_gone_version_raises_the_missing_entry_error(stored: dict[str, Any]):
+    """CodeRabbit (thread on the ``scan()`` docs): ``scan()`` raises
+    ``SpiralDBEntryMissingError`` when the table or the version cannot be opened, as
+    documented; for a key its version does not hold, it yields no row."""
+    entry = _entries(_table(_source()), "vector")[0]
+    with pytest.raises(SpiralDBEntryMissingError, match="has no version"):
+        _ = _at_version(entry, 999).scan()
+    absent = SpiralDBEntry(
+        entry.table_id,
+        entry.version,
+        '{"unit":"u7","time":"2026-01-01T12:00:01.000000Z"}',
+        "vector",
+        entry.service,
+    )
+    assert absent.scan().to_table().num_rows == 0
+
+
+def test_a_sign_in_change_during_a_fetch_keeps_nothing(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit (sign-in isolation): a value fetched while the sign-in changed is not
+    kept under the earlier sign-in, for a prefetch, a hash and a read; the client is
+    not held for it either."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+    from orcapod.databases import spiraldb_connector
+
+    entries = _entries(_table(_source()), "vector")
+    calls = {"n": 0}
+
+    def changing() -> object:
+        calls["n"] += 1
+        return ("sign-in", calls["n"])  # a new sign-in on every look
+
+    monkeypatch.setattr(spiraldb_entries, "sign_in_scope", changing)
+    SpiralDBEntry.prefetch(entries)
+    _ = entries[0].content_hash()
+    _ = entries[1].read()
+    assert len(spiraldb_entries._CACHE.hashes) == 0  # pyright: ignore[reportPrivateUsage]
+    assert len(spiraldb_entries._CACHE.values) == 0  # pyright: ignore[reportPrivateUsage]
+
+    spiraldb_connector.clear_service_clients()
+    monkeypatch.setattr(spiraldb_connector, "_sign_in_key", changing)
+    _ = spiraldb_connector.client_for_service(entries[0].service)
+    assert spiraldb_connector._SERVICE_CLIENTS == {}  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_later_groups_error_keeps_the_earlier_groups(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit (async error policy detail): each group is kept as soon as it is
+    fetched, so when a later group's scan raises (a transport error, which
+    propagates), the earlier group's entries are not fetched again."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    first = _entries(_table(_source()), "vector")
+    later = [_at_version(e, e.version + 1) for e in first]
+    _rewrite_vector([True] * 3, _encoded_values(3))
+    real = spiraldb_entries.scan_keys
+    scans = {"n": 0}
+
+    def second_fails(*args: Any, **kwargs: Any) -> Any:
+        scans["n"] += 1
+        if scans["n"] == 2:
+            raise ConnectionError("transport failed")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", second_fails)
+    with pytest.raises(ConnectionError):
+        SpiralDBEntry.prefetch([*first, *later])
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", real)
+    fake_spiral_sdk.scan_log.clear()
+    assert len({e.content_hash() for e in first}) == 3
+    assert _entry_scans() == []

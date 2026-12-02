@@ -20,7 +20,7 @@ from __future__ import annotations
 import datetime
 import json
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from threading import Lock
 from typing import Any, NamedTuple, cast
 
@@ -295,8 +295,13 @@ def scan_entry(entry: SpiralDBEntry, client: Any = None) -> Any:  # pyright: ign
         SpiralDBSignInError: If ``client`` is ``None`` and spiral-sdk would have to
             ask a person to sign in.
         ValueError: If the key does not fit the table's primary key.
+        SpiralDBEntryMissingError: If the table or the entry's version cannot be
+            opened. (For a key the version does not hold, the scan yields no row.)
     """
-    table = _table_of(entry, client)  # pyright: ignore[reportAny]
+    try:
+        table = _table_of(entry, client)  # pyright: ignore[reportAny]
+    except TableVersionNotFoundError as exc:
+        raise _missing(entry, str(exc)) from exc
     key_columns = [str(c) for c in table.key_columns]  # pyright: ignore[reportAny]
     schema: pa.Schema = table.schema()  # pyright: ignore[reportAny]
     return scan_one_key(table, entry.column, _key_arrays(entry, key_columns, schema))  # pyright: ignore[reportAny]
@@ -334,10 +339,38 @@ def _entry_key(entry: SpiralDBEntry, sign_in: object) -> _EntryKey:
 
 
 class _Fetched(NamedTuple):
-    """What a fetch found for one entry: its value, or why there is none."""
+    """What a fetch found for one entry: its value and content hash, or why there is
+    none."""
 
     value: pa.Table | None
     missing: str | None
+    content_hash: ContentHash | None = None
+
+    @property
+    def known(self) -> ContentHash | str:
+        """The content hash, or the reason the entry is missing."""
+        return (
+            cast(ContentHash, self.content_hash)
+            if self.value is not None
+            else cast(str, self.missing)
+        )
+
+
+def _found(value: pa.Table) -> _Fetched:
+    return _Fetched(value, None, entry_content_hash(value))
+
+
+def _publisher(sign_in: object) -> Callable[[SpiralDBEntry, _Fetched], object]:
+    """Return how a fetch made under ``sign_in`` is kept: only while that sign-in is
+    still the current one, so a value read after the sign-in changed is never kept
+    under the earlier one (the client was taken under whichever was current)."""
+
+    def publish(entry: SpiralDBEntry, found: _Fetched) -> object:
+        if sign_in_scope() != sign_in:
+            return None
+        return _CACHE.keep(_entry_key(entry, sign_in), found)
+
+    return publish
 
 
 class _EntryCache:
@@ -360,11 +393,7 @@ class _EntryCache:
         """Record what was fetched for ``key``; return its content hash, or the reason
         it is missing."""
         value = fetched.value
-        known: ContentHash | str = (
-            entry_content_hash(value)
-            if value is not None
-            else cast(str, fetched.missing)
-        )
+        known = fetched.known
         with self.lock:
             self.hashes[key] = known
             self.hashes.move_to_end(key)
@@ -432,6 +461,7 @@ def _fetch(
     client: Any,  # pyright: ignore[reportExplicitAny]  # an SDK client, untyped
     *,
     skip_malformed: bool,
+    publish: Callable[[SpiralDBEntry, _Fetched], object] | None = None,
 ) -> dict[SpiralDBEntry, _Fetched]:
     """Fetch ``entries`` with one scan per (service, table, version).
 
@@ -445,6 +475,8 @@ def _fetch(
         client: A ``spiral.Client`` for every group; ``None`` uses one per service.
         skip_malformed: Leave out an entry whose key does not fit its table's primary
             key (hashing it raises later) instead of raising.
+        publish: Called with each entry and what was found, as soon as its group is
+            fetched, so a later group's error does not lose an earlier group's.
 
     Returns:
         What was fetched for each entry: its value, or why it is missing.
@@ -464,6 +496,8 @@ def _fetch(
         except TableVersionNotFoundError as exc:
             for entry in group:
                 fetched[entry] = _Fetched(None, str(exc))
+                if publish is not None:
+                    _ = publish(entry, fetched[entry])
             continue
         key_columns = [str(c) for c in table.key_columns]  # pyright: ignore[reportAny]
         schema: pa.Schema = table.schema()  # pyright: ignore[reportAny]
@@ -493,8 +527,10 @@ def _fetch(
             fetched[entry] = (
                 _Fetched(None, _NO_ROW.format(version=entry.version))
                 if index is None
-                else _Fetched(_one_row(rows, entry.column, index), None)
+                else _found(_one_row(rows, entry.column, index))
             )
+            if publish is not None:
+                _ = publish(entry, fetched[entry])
     return fetched
 
 
@@ -518,8 +554,7 @@ def prefetch_entries(entries: Iterable[SpiralDBEntry]) -> None:
         if _CACHE.known(key := _entry_key(entry, sign_in)) is None
     }
     if todo:
-        for entry, found in _fetch(list(todo), None, skip_malformed=True).items():
-            _ = _CACHE.keep(todo[entry], found)
+        _ = _fetch(list(todo), None, skip_malformed=True, publish=_publisher(sign_in))
 
 
 def _missing(entry: SpiralDBEntry, reason: str) -> SpiralDBEntryMissingError:
@@ -538,16 +573,13 @@ def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
     key = None if sign_in is None else _entry_key(entry, sign_in)
     known = None if key is None else _CACHE.known(key)
     if known is None:
-        found = _fetch([entry], None, skip_malformed=False)[entry]
-        known = (
-            _CACHE.keep(key, found)
-            if key is not None
-            else (
-                entry_content_hash(found.value)
-                if found.value is not None
-                else cast(str, found.missing)
-            )
-        )
+        found = _fetch(
+            [entry],
+            None,
+            skip_malformed=False,
+            publish=None if sign_in is None else _publisher(sign_in),
+        )[entry]
+        known = found.known
     if isinstance(known, str):
         raise _missing(entry, known)
     return known
@@ -581,9 +613,12 @@ def read_entry(entry: SpiralDBEntry, client: Any = None) -> pa.Table:  # pyright
         known = None if key is None else _CACHE.known(key)
         if isinstance(known, str):
             raise _missing(entry, known)
-        found = _fetch([entry], None, skip_malformed=False)[entry]
-        if key is not None:
-            _ = _CACHE.keep(key, found)
+        found = _fetch(
+            [entry],
+            None,
+            skip_malformed=False,
+            publish=None if sign_in is None else _publisher(sign_in),
+        )[entry]
     if found.value is None:
         raise _missing(entry, cast(str, found.missing))
     return found.value

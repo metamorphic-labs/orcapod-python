@@ -516,6 +516,9 @@ def client_for_service(service: str) -> Any:  # pyright: ignore[reportExplicitAn
     if held is not None and held[0] == os.getpid() and not held[1].health.failed:
         return held[1].sdk  # pyright: ignore[reportAny]
     shared = _client_for({"server.url": service})
+    if _sign_in_key() != sign_in:
+        # The sign-in changed meanwhile: whose client it is is not known.
+        return shared.sdk  # pyright: ignore[reportAny]
     with _SERVICE_CLIENTS_LOCK:
         _SERVICE_CLIENTS[(service, sign_in)] = (os.getpid(), shared)
     return shared.sdk  # pyright: ignore[reportAny]
