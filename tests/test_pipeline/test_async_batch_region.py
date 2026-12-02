@@ -76,7 +76,8 @@ REGION = (
 )
 
 # Function nodes: a fresh computation names a fresh result, so their source-info
-# tokens are compared without values.
+# tokens are compared without values, and their rows in no order (main's async
+# function node yields rows as their computations end).
 FUNCTIONS = ("doubled_no_nulls", "doubled_filtered", "doubled_nothing", "doubled_first")
 
 
@@ -139,6 +140,10 @@ def _shown(job: PipelineJob) -> dict[str, Any]:
             row_fingerprint(tag, data, source_info=not functional)
             for tag, data in node.iter_data()
         ]
+        if functional:
+            # A function node is outside the region and keeps main's async form: its
+            # rows in the order their computations end.
+            rows.sort()
         table = node.as_table(columns=ALL_COLUMNS)
         schema = [
             (field.name, str(field.type), field.nullable)
