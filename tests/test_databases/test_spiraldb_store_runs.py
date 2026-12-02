@@ -681,14 +681,68 @@ def test_a_job_on_a_wrapped_store_holds_its_lease_and_stores_as_on_delta(
 
 @pytest.mark.usefixtures("root")
 def test_the_lease_key_keeps_the_service_address_of_construction() -> None:
-    """Changing the caller's overrides after construction moves neither the client nor
-    the lease to another service."""
+    """Changing the caller's overrides after construction moves neither the client, the
+    lease nor the saved configuration to another service."""
     overrides = {"server.url": "https://one.example"}
     connector = SpiralDBConnector("p", "d", store=True, overrides=overrides)
     key = connector._writer_lease_key()  # pyright: ignore[reportPrivateUsage]
     overrides["server.url"] = "https://two.example"
     assert connector._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
     assert key[0] == "https://one.example"
+    saved = connector.to_config()
+    assert saved["overrides"] == {"server.url": "https://one.example"}
+    saved["overrides"]["server.url"] = "https://three.example"
+    assert connector.to_config()["overrides"] == {"server.url": "https://one.example"}
+    loaded = SpiralDBConnector.from_config(connector.to_config())
+    assert loaded._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(
+    "given", ["https://api.fake.invalid", "https://api.fake.invalid/"]
+)
+def test_connectors_reaching_one_service_share_one_lease(given: str) -> None:
+    """A store connector with no address and one given the default address (also with
+    a final slash) reach one service: a run over both takes one lease, held by both
+    stores; another service keeps its own lease."""
+    plain = SpiralDBConnector("p", "d", store=True)
+    addressed = SpiralDBConnector("p", "d", {"server.url": given}, store=True)
+    other = SpiralDBConnector(
+        "p", "d", {"server.url": "https://other.invalid"}, store=True
+    )
+    databases = [ConnectorArrowDatabase(c) for c in (plain, addressed, other)]
+    key = plain._writer_lease_key()  # pyright: ignore[reportPrivateUsage]
+    assert addressed._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
+    assert other._writer_lease_key() != key  # pyright: ignore[reportPrivateUsage]
+    with spiraldb_write_scope.store_writes(databases[:2], owner="test"):
+        assert len(_lease_tables()) == 1
+        held = [c._store_tables()._lease_check for c in (plain, addressed)]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+        assert held[0] is not None and held[0] is held[1]
+    assert all(c._store_tables()._lease_check is None for c in (plain, addressed))  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("native", ["missing", "no address"])
+def test_a_client_without_its_resolved_address_is_refused(
+    monkeypatch: pytest.MonkeyPatch, native: str
+) -> None:
+    """A client that does not expose the address it resolved is refused when a run
+    takes the lease: no address is guessed, and no lease is taken."""
+    from types import SimpleNamespace
+
+    connector = SpiralDBConnector("p", "d", store=True)
+    client = connector._client  # pyright: ignore[reportPrivateUsage]
+    stand_in = (
+        SimpleNamespace()
+        if native == "missing"
+        else SimpleNamespace(_native=SimpleNamespace(access_token=lambda: "t"))
+    )
+    monkeypatch.setattr(connector, "_client", stand_in)
+    with pytest.raises(RuntimeError, match="resolved"):
+        with store_writes([ConnectorArrowDatabase(connector)], owner="test"):
+            pass
+    assert _lease_tables() == []
+    monkeypatch.setattr(connector, "_client", client)
 
 
 @pytest.mark.usefixtures("root")
@@ -1074,6 +1128,93 @@ def test_an_interrupted_hold_is_let_go_of(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.undo()
     with store_writes(databases, owner="next run"):
         pass
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("datasets", [("d",), ("d", "r")])
+def test_an_interruption_once_the_lease_is_taken_still_releases_it(
+    monkeypatch: pytest.MonkeyPatch, datasets: tuple[str, ...]
+) -> None:
+    """An interruption right after the lease is acquired (before the scope goes on)
+    still releases it: the claim was recorded inside the acquisition. Every dataset is
+    free afterwards."""
+    real = spiraldb_write_scope.take_lease
+    taken: list[None] = []
+
+    def take_then_interrupt(*args: Any, **kwargs: Any) -> Any:
+        result = real(*args, **kwargs)
+        taken.append(None)
+        if len(taken) == len(datasets):
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(spiraldb_write_scope, "take_lease", take_then_interrupt)
+    databases = [_store(dataset) for dataset in datasets]
+    with pytest.raises(KeyboardInterrupt):
+        with store_writes(databases, owner="interrupted"):
+            pass
+    monkeypatch.undo()
+    for dataset in datasets:
+        _, release = take_lease(SpiralDBConnector("p", dataset, store=True), "after")
+        release()
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("body", [asyncio.CancelledError, KeyboardInterrupt])
+def test_a_release_interruption_after_an_interrupted_body_is_raised(
+    monkeypatch: pytest.MonkeyPatch, body: type[BaseException]
+) -> None:
+    """A body cancelled or interrupted, then a release interrupted: the release's
+    interruption is raised, chained from the body's, with an ordinary release error as
+    a note; every lease is released."""
+    real = spiraldb_lease.release
+    seen: list[None] = []
+    released = KeyboardInterrupt("release interrupted")
+
+    def fail_then_interrupt(client: Any, lease: Any) -> None:
+        seen.append(None)
+        real(client, lease)
+        if len(seen) == 1:
+            raise spiraldb_lease.LeaseError("first release failed")
+        raise released
+
+    monkeypatch.setattr(spiraldb_lease, "release", fail_then_interrupt)
+    stopped = body("body stopped")
+    with pytest.raises(KeyboardInterrupt) as raised:
+        with store_writes([_store("d"), _store("r")], owner="test"):
+            raise stopped
+    assert raised.value is released
+    assert raised.value.__cause__ is stopped
+    assert any("first release failed" in note for note in raised.value.__notes__)
+    monkeypatch.undo()
+    for dataset in ("d", "r"):
+        _, release = take_lease(SpiralDBConnector("p", dataset, store=True), "after")
+        release()
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("job_database", ["in-memory", "store"])
+def test_an_ephemeral_result_database_on_a_store_is_leased(job_database: str) -> None:
+    """A job's ephemeral result database (``set_ephemeral_database``) on a store is
+    written under the run's lease: the run succeeds, its results are stored there, and
+    the lease is released."""
+    from orcapod.types import NodeConfig
+
+    database = InMemoryArrowDatabase() if job_database == "in-memory" else _store()
+    ephemeral = _store("e")
+    job = PipelineJob(name=JOB, database=database)
+    with job:
+        combine.pod(_cached(InMemoryArrowDatabase(), _rows()), label="combine")
+    job.set_ephemeral_database(ephemeral)
+    job.nodes["combine"].node_config = NodeConfig(is_result_ephemeral=True)
+    assert job.run().ok
+    fresh = _store("e")
+    paths = fresh.list_table_paths()
+    assert len(paths) == 1
+    stored = fresh.get_all_records(paths[0])
+    assert stored is not None and stored.num_rows == len(_rows())
+    _, release = take_lease(SpiralDBConnector("p", "e", store=True), "after")
+    release()
 
 
 def _held_table_over(upstream: Any) -> Any:

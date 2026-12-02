@@ -159,12 +159,16 @@ def _pod_result_databases(node: Any) -> list[Any]:
     """The result databases a function node's own pod writes on a cache miss.
 
     The result database of each pod the node's function pod is or wraps
-    (``@function_pod(pod_cache_database=...)``) and of each data function under them
-    (``@function_pod(result_database=...)``). Not the job's result database
-    (``_databases``); not committed at the end of a run, only leased.
+    (``@function_pod(pod_cache_database=...)``), of each data function under them
+    (``@function_pod(result_database=...)``), and the node's ephemeral result database
+    (``set_ephemeral_database``, through the pod that writes it). Not the job's result
+    database (``_databases``); not committed at the end of a run, only leased.
     """
     found: list[Any] = []
-    pods: list[Any] = [getattr(node, "_function_pod", None)]
+    pods: list[Any] = [
+        getattr(node, "_function_pod", None),
+        getattr(node, "_ephemeral_cached_pod", None),
+    ]
     visited: set[int] = set()
     while pods:
         pod = pods.pop(0)

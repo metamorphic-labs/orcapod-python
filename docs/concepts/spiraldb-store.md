@@ -73,7 +73,9 @@ anything is written, also while a run holds the dataset's lease. A write through
 running job's own databases from outside the run (another thread, an observer) is not
 told apart from the run's own: do not write through them while the job runs. A
 load-only run of a job writes no node's table, so it takes a lease only for a cached
-source it reads.
+source it reads. A run takes one lease per dataset of one service: store connectors
+whose client reaches the same service share it, whether their address was left to the
+default or given (`overrides={"server.url": ...}`).
 
 ### A lease left behind
 

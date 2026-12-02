@@ -767,6 +767,38 @@ def test_interrupt_after_the_claim_releases_it(
     check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
 
 
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, RuntimeError])
+def test_a_failure_of_on_claim_releases_the_claim(
+    client: fake.FakeClient, raised: type[BaseException]
+) -> None:
+    """``on_claim`` is given the verified lease inside the guard: when it raises or is
+    interrupted, the claim is released before the error propagates, also after it
+    recorded the lease (a second release of it is harmless)."""
+    recorded: list[Lease] = []
+    failure = raised("stopped while recording the claim")
+
+    def on_claim(lease: Lease) -> None:
+        recorded.append(lease)
+        raise failure
+
+    with pytest.raises(raised) as caught:
+        _ = acquire(client, _PROJECT, _DATASET, owner="first", on_claim=on_claim)
+    assert caught.value is failure
+    assert len(recorded) == 1
+    release(client, recorded[0])
+    with pytest.raises(LeaseError, match="released"):
+        check(client, recorded[0])
+    check(client, acquire(client, _PROJECT, _DATASET, owner="next"))
+
+
+def test_on_claim_is_given_the_lease_acquire_returns(client: fake.FakeClient) -> None:
+    """``on_claim`` is called once, with the lease ``acquire`` then returns."""
+    recorded: list[Lease] = []
+    lease = acquire(client, _PROJECT, _DATASET, owner="first", on_claim=recorded.append)
+    assert recorded == [lease]
+    check(client, lease)
+
+
 @pytest.mark.parametrize("operation", ["release", "clear"])
 def test_a_failed_state_read_before_release_is_a_lease_error(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, operation: str

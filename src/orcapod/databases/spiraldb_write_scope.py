@@ -61,8 +61,8 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
     or is interrupted (also while letting go of the lease locally). An interruption of
     a release (``KeyboardInterrupt``, ``CancelledError``, ``SystemExit``) is never
     swallowed: it raises once every release was attempted, ahead of any ordinary
-    release failure, after a body that raised too (chained from the body's error, which
-    is its ``__cause__``). A release that fails with an error after the body raised is
+    release failure, after a body that raised or was itself interrupted too (chained
+    from the body's error, which is its ``__cause__``). A release that fails with an error after the body raised is
     added as a note to the body's error; after a body that succeeded the first failure
     raises.
 
@@ -78,17 +78,26 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
             succeeded (the run's writes are committed then; the message says how to
             clear the lease).
     """
-    groups: dict[tuple[str | None, str, str], list[SpiralDBConnector]] = {}
+    groups: dict[tuple[str, str, str], list[SpiralDBConnector]] = {}
     for connector in store_connectors(databases):
         groups.setdefault(connector._writer_lease_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
     held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]] = []  # pyright: ignore[reportExplicitAny]  # StoreTables
     try:
         for connectors in groups.values():
-            check, release = take_lease(connectors[0], owner)
             # The store tables holding this lease, each once (every store connector has
             # its own, ``share_client`` copies too; a repeat is skipped all the same).
             holding: list[Any] = []  # pyright: ignore[reportExplicitAny]  # StoreTables
-            held.append((holding, check, release))
+
+            def register(
+                check: Callable[[], None],
+                release: Callable[[], None],
+                holding: list[Any] = holding,  # pyright: ignore[reportExplicitAny]  # StoreTables
+            ) -> None:
+                held.append((holding, check, release))
+
+            # The claim is recorded in ``held`` inside the acquisition's guard: an
+            # interruption either finds it there or is reconciled by the acquisition.
+            check, _ = take_lease(connectors[0], owner, on_taken=register)
             for connector in connectors:
                 tables = _tables(connector)
                 if not any(tables is t for t in holding):
@@ -108,13 +117,20 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
 
 
 def take_lease(
-    connector: SpiralDBConnector, owner: str
+    connector: SpiralDBConnector,
+    owner: str,
+    *,
+    on_taken: Callable[[Callable[[], None], Callable[[], None]], None] | None = None,
 ) -> tuple[Callable[[], None], Callable[[], None]]:
     """Acquire the writer lease of a store connector's dataset (``spiraldb_lease``).
 
     Args:
         connector: A SpiralDB store connector.
         owner: Who holds it, shown to a refused second writer.
+        on_taken: Optional: given ``(check, release)`` once the claim is verified,
+            inside the acquisition's guard (``spiraldb_lease.acquire``'s ``on_claim``):
+            if it raises or is interrupted, the claim is released before the error
+            propagates.
 
     Returns:
         ``(check, release)``: verifies the lease is still held; releases it.
@@ -124,15 +140,23 @@ def take_lease(
         LeaseError: If the claim cannot be verified.
     """
     client, project_id, dataset = connector._writer_lease_target()  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
-    lease = spiraldb_lease.acquire(client, project_id, dataset, owner=owner)
+    taken: list[tuple[Callable[[], None], Callable[[], None]]] = []
 
-    def check() -> None:
-        spiraldb_lease.check(client, lease)
+    def claimed(lease: spiraldb_lease.Lease) -> None:
+        def check() -> None:
+            spiraldb_lease.check(client, lease)
 
-    def release() -> None:
-        spiraldb_lease.release(client, lease)
+        def release() -> None:
+            spiraldb_lease.release(client, lease)
 
-    return check, release
+        taken.append((check, release))
+        if on_taken is not None:
+            on_taken(check, release)
+
+    _ = spiraldb_lease.acquire(
+        client, project_id, dataset, owner=owner, on_claim=claimed
+    )
+    return taken[0]
 
 
 def _tables(connector: SpiralDBConnector) -> Any:  # pyright: ignore[reportExplicitAny]  # StoreTables; a store connector always has them while open
@@ -155,10 +179,10 @@ def _release_all(
     Raises:
         BaseException: The first interruption (``KeyboardInterrupt``,
             ``CancelledError``, ``SystemExit``) of a let-go or release, chained from
-            the body's error when the body failed with an error; otherwise, after a
-            successful body, the first failed release. Any other failure is a note on
-            the error raised (on the body's error when the body failed and nothing
-            was interrupted, or when the body was itself interrupted).
+            the body's error when the body failed (with an error or itself
+            interrupted); otherwise, after a successful body, the first failed
+            release. Any other failure is a note on the error raised (on the body's
+            error when the body failed and nothing was interrupted).
     """
     failures: list[BaseException] = []
     for holding, check, release in reversed(held):
@@ -180,7 +204,7 @@ def _release_all(
     if not failures:
         return
     interruptions = [f for f in failures if not isinstance(f, Exception)]
-    if error is not None and (not interruptions or not isinstance(error, Exception)):
+    if error is not None and not interruptions:
         # The body's error is raised by the caller; every failure is a note on it.
         for failure in failures:
             error.add_note(
@@ -195,7 +219,7 @@ def _release_all(
                 f"Releasing another SpiralDB writer lease failed: {failure}"
             )
     if error is not None:
-        # An interruption after a body that failed with an error: the body's error is
-        # its cause.
+        # An interruption after a body that failed (an error, or interrupted itself):
+        # the body's error is its cause.
         raise primary from error
     raise primary

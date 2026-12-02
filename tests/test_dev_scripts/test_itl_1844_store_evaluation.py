@@ -68,6 +68,24 @@ def test_a_wrong_recorded_outcome_fails(
     assert not script.succeeded(scenarios)
 
 
+@pytest.mark.parametrize(
+    ("rows_read", "load_only_rows", "ok"),
+    [
+        ({"combine": 7, "select": 7}, 7, True),
+        ({"combine": 7, "select": 7}, 0, False),
+        ({"combine": 7, "select": 6}, 7, False),
+    ],
+)
+def test_the_save_and_load_scenario_checks_the_load_only_rows(
+    script: ModuleType, rows_read: dict[str, int], load_only_rows: int, ok: bool
+) -> None:
+    """The scenario's own ok needs the load-only run's seven rows too, not only the
+    rows read back."""
+    outcome = script.save_and_load_outcome(True, rows_read, load_only_rows)
+    assert outcome["ok"] is ok
+    assert outcome["load_only_rows"] == load_only_rows
+
+
 def test_a_column_of_another_arrow_type_is_not_comparable_equal(
     script: ModuleType,
 ) -> None:

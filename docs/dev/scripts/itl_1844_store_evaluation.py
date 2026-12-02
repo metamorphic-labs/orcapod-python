@@ -282,12 +282,11 @@ def evaluate(
     # loads the whole branch.
     loaded.bind(sources={"trials": trials(name, store(), n=7)})
     _ = loaded.run(load_only=True)
-    s["save and load"] = {
-        "store_flag_saved": '"store": true' in saved.read_text(),
-        "rows_read": read,
-        "load_only_rows": loaded.nodes["select"].as_table().num_rows,
-        "ok": read == {"combine": 7, "select": 7},
-    }
+    s["save and load"] = save_and_load_outcome(
+        '"store": true' in saved.read_text(),
+        read,
+        loaded.nodes["select"].as_table().num_rows,
+    )
 
     # 8. a second writer is refused while another holds the lease.
     _, release = take_lease(
@@ -319,6 +318,25 @@ def separate_results_expected(
         ((name, "results", *p), results_delta, p)
         for p in results_delta.list_table_paths()
     ]
+
+
+def save_and_load_outcome(
+    flag_saved: bool, rows_read: dict[str, int], load_only_rows: int
+) -> dict[str, Any]:
+    """The "save and load" scenario's record: ok only when both the stored rows read
+    back and the load-only run's rows are the seven expected.
+
+    Args:
+        flag_saved: Whether the saved job file holds the store flag.
+        rows_read: Rows read back from each node's stored results, by node.
+        load_only_rows: Rows of the load-only run's last node.
+    """
+    return {
+        "store_flag_saved": flag_saved,
+        "rows_read": rows_read,
+        "load_only_rows": load_only_rows,
+        "ok": rows_read == {"combine": 7, "select": 7} and load_only_rows == 7,
+    }
 
 
 def succeeded(scenarios: dict[str, Any]) -> bool:

@@ -523,6 +523,28 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
         return json.load(response)
 
 
+def _service_address(client: Any) -> str:
+    """Return the service address a spiral-sdk client resolved, without a final ``/``.
+
+    The client's address and sign-in are not public API of the SDK: the pinned version
+    has them, and a version without them is refused here rather than guessed.
+
+    Args:
+        client: A spiral-sdk client.
+
+    Raises:
+        RuntimeError: If the client does not expose its resolved address.
+    """
+    native = getattr(client, "_native", None)  # no public accessor of the address
+    address = getattr(native, "api_url", None)
+    if not isinstance(address, str) or not address:
+        raise RuntimeError(
+            "this spiral-sdk client does not expose the service address it resolved "
+            "(_native.api_url); Orcapod needs the spiral-sdk version it pins"
+        )
+    return address.rstrip("/")
+
+
 def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, str]:
     """Return keyed table names by ID, omitting writer lease generations.
 
@@ -535,9 +557,9 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
         project_id: The project.
         dataset: The dataset; matched exactly by the service.
     """
-    native = client._native  # no public accessor of the address and sign-in
+    native = client._native  # no public accessor of the sign-in
     base = (
-        f"{str(native.api_url).rstrip('/')}/api/keyed-tables/projects/"
+        f"{_service_address(client)}/api/keyed-tables/projects/"
         f"{urllib.parse.quote(project_id, safe='')}/tables"
     )
     names: dict[str, str] = {}
@@ -1001,10 +1023,10 @@ class SpiralDBConnector:
             raise TypeError(f"store must be True or False, got {store!r}")
         self._project_id = project_id
         self._dataset = dataset
+        # A copy: a later change to the caller's mapping must not change the service
+        # this connector reads, saves or leases.
+        overrides = None if overrides is None else dict(overrides)
         self._overrides = overrides
-        # The address the client is made for, kept for the writer-lease key: a later
-        # change to the caller's ``overrides`` must not move the lease to another service.
-        self._service_url = _api_url(overrides)
         self._closed = False
         # One client per service address and sign-in in the process (ITL-1457).
         shared = _client_for(overrides)
@@ -1073,9 +1095,17 @@ class SpiralDBConnector:
         self._require_open()
         return self._store
 
-    def _writer_lease_key(self) -> tuple[str | None, str, str]:
-        """The dataset a writer lease is taken for: service address, project, dataset."""
-        return (self._service_url, self._project_id, self._dataset)
+    def _writer_lease_key(self) -> tuple[str, str, str]:
+        """The dataset a writer lease is taken for: service address, project, dataset.
+
+        The address is the one the client resolved, so connectors that reach one
+        service share one lease however their address was given (none, or the
+        default's).
+
+        Raises:
+            RuntimeError: If the client does not expose its resolved address.
+        """
+        return (_service_address(self._client), self._project_id, self._dataset)
 
     def _writer_lease_target(self) -> tuple[Any, str, str]:
         """What ``spiraldb_write_scope`` takes the writer lease with: the SDK client,
@@ -1556,7 +1586,7 @@ class SpiralDBConnector:
             "connector_type": "spiraldb",
             "project_id": self._project_id,
             "dataset": self._dataset,
-            "overrides": self._overrides,
+            "overrides": None if self._overrides is None else dict(self._overrides),
         }
         if self._store_mode:
             config["store"] = True
