@@ -1264,15 +1264,25 @@ the corrections are listed below). Scope, as landed:
   stay unchecked (ITL-1534).
 - **Differences.** e7 (documented, no observable difference), e9 and e10 (awaiting
   approval).
-- **Differential (main 2075e85e2 against the branch).** Sync is byte-identical to main
-  in every fixture (tutorial, spikes, wide), mode and thread count. Async matches main's
-  async in tutorial and spikes. Async matches the branch's sync except:
-  - e8 (the side-effect node's `__computed` column);
-  - in the wide fixture, the stored tables of three function nodes over one function.
-    They share one result store, so which node computes an input and which reuses it
-    (`__computed`, `__record_id`) follows the async interleaving. Main's async run
-    differs from main's sync in the same tables. This is main's behaviour of function
-    nodes, which stage 5a does not change; their outputs are equal. Row order: a region node keeps arrival order, which for one snapshot source
+- **Differential (main 2075e85e2 against the branch, rerun after the independent
+  review; one Polars thread).** The wide fixture is the spike table twice (`wide_table`):
+  73,232 rows with the stock generator, which its in-memory source sends as two record
+  batches of 65,536 and 7,696 rows on `main` and on the branch. Sync is byte-identical to
+  main in every fixture (tutorial, spikes, wide) and mode (cold, warm, load-only, held).
+  Async matches main's async in tutorial and spikes. Async matches the branch's sync
+  except:
+  - e8 (the side-effect node's `__computed` column; spikes, cold and held);
+  - in the wide fixture, the shared result store's Delta version count, the run summary's
+    computed and reused counts (cold), and the stored tables of three function nodes
+    over one function. They share one result store, so which node computes an input and
+    which reuses it (`__computed`) follows the async interleaving: every run computes
+    36,029 results in all, and with `__computed` and the calibrated volatile columns
+    left out the three tables are equal as multisets across main sync, main async,
+    branch sync and branch async, in every mode. Main's async run differs from main's
+    sync in exactly these tables, in every mode. This is main's behaviour of function
+    nodes, which stage 5a does not change; their outputs are equal. The calibration
+    treats `__record_id` as volatile, so record ids are not compared there.
+- **Row order.** A region node keeps arrival order, which for one snapshot source
   is the sync order.
 
 Corrections to this spec found by the survey, which the stage 5 sections above predate:
