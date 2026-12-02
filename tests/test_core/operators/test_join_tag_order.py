@@ -1,6 +1,6 @@
 """Column order produced by Join and MergeJoin.
 
-``Join`` is commutative (``argument_symmetry`` returns a ``frozenset``), so its
+``Join`` is commutative (``argument_symmetry`` returns a ``SymmetricGroup``), so its
 column order must not depend on the order of the operands: tag and data columns
 are listed by first appearance across the inputs taken in canonical
 ``pipeline_hash`` order. ``MergeJoin`` is ordered (ITL-1281): its columns follow
