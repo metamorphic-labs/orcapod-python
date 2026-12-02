@@ -1142,9 +1142,10 @@ pins a newer version of the table, a function pod computes again only for the en
 content changed: an entry that is the same in both versions has the same hash, and its
 stored result is used. Hashing needs the content, so a job first reads the entries it is
 about to hash, together: one SpiralDB scan per table version for the rows a function node
-takes at once (all its input rows on the synchronous path; on the asynchronous one, the
-rows that have arrived, at most 256 at a time, so 257 rows waiting in one version take
-two scans, of 256 and 1 keys), and hashes those rows from what that scan read. The
+takes at once (all its input rows on the synchronous path and in a load-only run,
+`run(load_only=True)`, on either path; when an asynchronous run executes, the rows that
+have arrived, at most 256 at a time, so 257 rows waiting in one version take two scans,
+of 256 and 1 keys), and hashes those rows from what that scan read. The
 bound is per function-node batch, not per batch a source reads. The references a
 function returns are read the same way before its results are recorded (each result's
 hash is part of its record): one scan per table version for the results a node holds at

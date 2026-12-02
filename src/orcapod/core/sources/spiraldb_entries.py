@@ -781,6 +781,9 @@ def prefetched_entries(entries: Iterable[SpiralDBEntry]) -> Iterator[None]:
     Args:
         entries: The references; repeats are fetched once.
     """
+    # The batch belongs to the process that starts preparing it: a fork while
+    # ``entries`` is consumed leaves the child a batch that serves it nothing.
+    pid = os.getpid()
     sign_in = sign_in_scope()
     batch: dict[SpiralDBEntry, _Outcome] = dict(_batch_outcomes(sign_in))
     todo: list[SpiralDBEntry] = []
@@ -805,7 +808,7 @@ def prefetched_entries(entries: Iterable[SpiralDBEntry]) -> Iterator[None]:
 
         _fetch(todo, None, found, failed=failed)
     is_open = [True]
-    token = _BATCH.set(_Batch(sign_in, batch, os.getpid(), is_open))
+    token = _BATCH.set(_Batch(sign_in, batch, pid, is_open))
     try:
         yield
     finally:

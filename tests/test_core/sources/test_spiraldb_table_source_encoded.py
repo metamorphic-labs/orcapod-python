@@ -20,6 +20,7 @@ import datetime
 import os
 import warnings
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
 import pyarrow as pa
@@ -2484,3 +2485,35 @@ def test_a_batch_serves_only_its_own_process_while_open(
         return await task
 
     assert asyncio.run(outlives()) == alone
+
+
+def test_a_fork_while_a_nested_batch_reads_its_entries_inherits_nothing(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """Final delta review of b4a1c3a (fork during preparation): a nested batch belongs
+    to the process that started preparing it. A fork while the nested batch consumes
+    its entries (simulated by a new process id) leaves the child a batch that serves
+    it none of the outer batch's outcomes: the child hashes the entries again."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")[:2]
+    alone = [e.content_hash() for e in entries]
+    real_scan = spiraldb_entries.scan_keys
+    parent = os.getpid()
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic transient failure")
+
+    def forking(chosen: list[SpiralDBEntry]) -> Iterator[SpiralDBEntry]:
+        monkeypatch.setattr(spiraldb_entries.os, "getpid", lambda: parent + 1)
+        yield from chosen
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+    with SpiralDBEntry.prefetched(entries):
+        monkeypatch.setattr(spiraldb_entries, "scan_keys", real_scan)
+        with SpiralDBEntry.prefetched(forking(list(reversed(entries)))):
+            assert [e.content_hash() for e in entries] == alone
+        monkeypatch.setattr(spiraldb_entries.os, "getpid", lambda: parent)
+        with pytest.raises(ValueError, match="synthetic transient failure"):
+            entries[0].content_hash()
