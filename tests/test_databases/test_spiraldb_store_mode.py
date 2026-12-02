@@ -1172,6 +1172,9 @@ def test_a_new_input_adds_rows_to_every_table_and_keeps_the_others(
         p: database.get_all_records(p, record_id_column="__rid")
         for p in database.list_table_paths()
     }
+    # Every table kind of the job is in the snapshot, the operator cache included: a
+    # kind missing here would never be compared below.
+    assert sorted(p[-1] for p in before) == sorted(k for k in LAYOUTS if k != "sdb_v2")
     calls.clear()
     delivered.clear()
     fresh = ConnectorArrowDatabase(store())
@@ -1932,7 +1935,7 @@ def test_a_first_writer_compares_the_table_with_its_own_observation(
     another manifest and a second thread then judges it; the first write refuses it
     and keeps that manifest (it used to take the second thread's judgment as its own
     and record over it)."""
-    import threading
+    from concurrent.futures import ThreadPoolExecutor
 
     first_seen = rows(["x"]).drop_columns(["s"])
     _make_table(
@@ -1962,9 +1965,9 @@ def test_a_first_writer_compares_the_table_with_its_own_observation(
                     **codec.manifest_entries(peers_manifest),
                 }
             )
-            judge = threading.Thread(target=lambda: tables.has_table(name))
-            judge.start()
-            judge.join()
+            # The peer's judgment must succeed: ``result()`` raises what it raised.
+            with ThreadPoolExecutor(max_workers=1) as peer:
+                assert peer.submit(tables.has_table, name).result() is False
         return new_manifest(*args, **kwargs)
 
     monkeypatch.setattr(codec, "new_manifest", recorded_meanwhile)
@@ -2124,3 +2127,94 @@ def test_the_commit_guard_is_given_the_recorded_schema_with_its_metadata() -> No
     recorded = db.get_table_schema(RESULT)
     assert recorded is not None
     assert seen[0].equals(recorded, check_metadata=True)
+
+
+# ------------------------------------- review round 7 (PR 692): CodeRabbit, final head
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("lookup", ["by_id", "all"])
+def test_a_table_whose_metadata_cannot_be_read_fails_the_lookup_as_a_read_error(
+    lookup: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding the table is a read too: a fresh reader whose metadata read fails
+    raises ``OrcapodDatabaseReadError``, as a failing scan does, never the service's
+    own error."""
+    db = ConnectorArrowDatabase(store())
+    _add(db, rows(["r0"]), flush=True)
+
+    def unreadable(self: Any) -> dict[str, bytes]:
+        raise RuntimeError("the service could not read the metadata")
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "get_metadata", unreadable)
+    fresh = ConnectorArrowDatabase(store())
+    with pytest.raises(OrcapodDatabaseReadError) as raised:
+        if lookup == "by_id":
+            _ = fresh.get_record_by_id(RESULT, b"r0", record_id_column="__record_id")
+        else:
+            _ = fresh.get_all_records(RESULT, record_id_column="__record_id")
+    assert isinstance(raised.value.__cause__, RuntimeError)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_lookup_of_a_table_that_is_not_this_paths_still_raises_a_collision() -> None:
+    """A collision found while finding the table keeps its own type."""
+    _make_table(identity.spiral_store_table_name(RESULT), {}, with_rows=True)
+    with pytest.raises(SpiralStoreTableCollisionError):
+        _ = ConnectorArrowDatabase(store()).get_all_records(RESULT)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_record_with_an_empty_store_format_refuses_the_listing() -> None:
+    """An empty format is a malformed record, not another format to list."""
+    metadata = {
+        **identity.store_table_metadata(OTHER, CONTEXT),
+        identity.STORE_KEY: b"",
+    }
+    _make_table(identity.spiral_store_table_name(OTHER), metadata, with_rows=True)
+    with pytest.raises(SpiralStoreTableCollisionError, match="no store format"):
+        _ = ConnectorArrowDatabase(store()).list_table_paths(("my_fn",))
+
+
+@pytest.mark.usefixtures("root")
+def test_a_first_write_refuses_an_empty_table_recorded_meanwhile_under_another_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty table judged with manifest M under context A, then recorded by another
+    writer with M under context B before the write: the write refuses it and keeps B's
+    record (it used to see the same manifest and record A over it)."""
+    other_context = "std:v1:other"
+    written = rows(["r0"])
+    manifest_entries = codec.manifest_entries(
+        codec.new_manifest(RESULT, "rdb_v1", written.schema)
+    )
+    _make_table(
+        identity.spiral_store_table_name(RESULT),
+        {**identity.store_table_metadata(RESULT, CONTEXT), **manifest_entries},
+        with_rows=False,
+    )
+    connector = store()
+    tables = tables_of(connector)
+    name = tables.table_name(RESULT)
+    new_manifest = codec.new_manifest
+    interfered: list[bool] = []
+
+    def recorded_meanwhile(*args: Any, **kwargs: Any) -> codec.StoreManifest:
+        if not interfered:
+            interfered.append(True)
+            _table(name).set_metadata(
+                {
+                    **identity.store_table_metadata(RESULT, other_context),
+                    **manifest_entries,
+                }
+            )
+        return new_manifest(*args, **kwargs)
+
+    monkeypatch.setattr(codec, "new_manifest", recorded_meanwhile)
+    with tables.operation():
+        with pytest.raises(InputValidationError):
+            tables.write(name, written)
+    assert interfered == [True]
+    kept = identity.read_store_table_metadata(_table(name).get_metadata())
+    assert kept is not None and kept.data_context_key == other_context
+    assert _table(name).scan().to_table().num_rows == 0

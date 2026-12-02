@@ -201,7 +201,7 @@ def read_store_table_record_of_any_format(
 
     Raises:
         SpiralStoreTableCollisionError: If the record is partial or unreadable (its
-            format included).
+            format included, or empty).
     """
     if not any(k in metadata for k in _RECORD_KEYS):
         return None
@@ -212,6 +212,8 @@ def read_store_table_record_of_any_format(
         raise SpiralStoreTableCollisionError(
             f"its record cannot be read: {exc}"
         ) from exc
+    if not store_format:
+        raise SpiralStoreTableCollisionError("its record names no store format")
     return _read_record(metadata), store_format
 
 

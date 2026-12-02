@@ -30,7 +30,13 @@ refuses every write (`SpiralDBWriteNotSupportedError`).
   is a store-mode `SpiralDBConnector`. `DBConnectorProtocol` is unchanged.
 
 The branch is taken only for a store-mode connector. For every other connector, the
-plain `SpiralDBConnector` included, the code paths are `main`'s.
+plain `SpiralDBConnector` included, the code paths are `main`'s, with one exception: a
+lookup of committed rows (`get_record_by_id`, `get_all_records` and the reads built on
+them) now raises `OrcapodDatabaseReadError` on every connector when finding or reading
+the stored table fails, as `get_table_schema` already did. For example, a SQLite
+`iter_batches` failure, or a failing catalog query, reaches the caller as
+`OrcapodDatabaseReadError` (its cause the driver's error), no longer as
+`sqlite3.OperationalError`; a table refused as another path's keeps its own error.
 
 ## Rules carried over
 
