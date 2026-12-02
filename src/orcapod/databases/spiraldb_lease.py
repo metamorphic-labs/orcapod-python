@@ -329,8 +329,10 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
     Raises:
         LeaseBusyError: If another claim prevents acquisition.
         LeaseError: If the claim or its state cannot be verified.
-        TimeoutError: If an SDK operation times out and the error propagates.
-            Other SDK transport errors can also propagate unchanged. After claiming,
+        TimeoutError: If the generation lookup before the claim, or a state read
+            of a generation, times out. Other SDK errors from those calls also
+            propagate unchanged. A failed create and a failed reopen by ID are
+            wrapped as ``LeaseError``. After claiming,
             acquisition attempts release before re-raising. The one unguarded point
             is between the claim's return and its assignment: an interruption there
             leaves the generation held until it is cleared.
@@ -492,7 +494,8 @@ def clear(
     """
     if confirm_writer_stopped is not True:
         raise ValueError(
-            "Confirm that the writer has stopped before clearing its lease"
+            "Confirm that the writer has stopped and all its pending writes have "
+            "settled before clearing its lease"
         )
     try:
         _, newest = _newest(client, project_id, dataset)
