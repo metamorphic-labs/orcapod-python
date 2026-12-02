@@ -54,6 +54,6 @@ def require_observer_database(database: ArrowDatabaseProtocol) -> None:
     connector = _stored_reference(backend, "_connector")
     if issubclass(type(connector), SpiralDBConnector):
         raise SpiralDBObserverNotSupportedError(
-            "Observers cannot record to a SpiralDB store in this version. "
+            "Observers cannot record to a SpiralDB database in this version. "
             + "Give the observer another database, for example Delta."
         )

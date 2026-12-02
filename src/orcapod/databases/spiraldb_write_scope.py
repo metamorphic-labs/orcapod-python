@@ -1,16 +1,17 @@
-"""The writer leases a job run holds on the SpiralDB stores it writes (ITL-1844).
+"""The writer leases a job run holds on the writable SpiralDB databases it writes
+(ITL-1844).
 
-A SpiralDB store (``SpiralDBConnector(..., store=True)``) has one writer at a time. A
-job run (``job.run()``, ``job.run_async()`` or a job node's ``run()``) takes the writer
-lease of every store dataset it may write (``store_writes``) before it checks a source,
-computes or writes anything, and releases each lease when it ends, also when it fails.
-A second writer is refused when it asks for the lease (``LeaseBusyError``), so before it
-writes. A store write with no lease held is refused (``SpiralDBStoreLeaseRequiredError``,
-raised by ``spiraldb_store_tables``).
+A writable SpiralDB database (``SpiralDBConnector(..., writable=True)``) has one writer
+at a time. A job run (``job.run()``, ``job.run_async()`` or a job node's ``run()``)
+takes the writer lease of every writable dataset it may write (``database_writes``)
+before it checks a source, computes or writes anything, and releases each lease when it
+ends, also when it fails. A second writer is refused when it asks for the lease
+(``LeaseBusyError``), so before it writes. A database write with no lease held is
+refused (``SpiralDBLeaseRequiredError``, raised by ``spiraldb_tables``).
 
-One lease per dataset: several store connectors on one dataset (a job's database and its
-result database, a cached source's database) share the one lease the run takes. The lease
-is refuse-only: no waiting, no taking over, no expiry (``spiraldb_lease``).
+One lease per dataset: several writable connectors on one dataset (a job's database and
+its result database, a cached source's database) share the one lease the run takes. The
+lease is refuse-only: no waiting, no taking over, no expiry (``spiraldb_lease``).
 """
 
 from __future__ import annotations
@@ -25,15 +26,15 @@ if TYPE_CHECKING:
     from orcapod.databases.spiraldb_connector import SpiralDBConnector
 
 
-def store_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
-    """The distinct SpiralDB store connectors under ``databases``, in the order met.
+def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
+    """The distinct writable SpiralDB connectors under ``databases``, in the order met.
 
     Args:
         databases: Databases a run may write, through ``ExtensionAwareDatabase``
             views too; ``None`` entries are skipped.
 
     Returns:
-        Each store connector once (by object).
+        Each writable connector once (by object).
     """
     from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
     from orcapod.databases.extension_aware_database import unwrap_database_views
@@ -42,18 +43,19 @@ def store_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
     for given in databases:
         database = unwrap_database_views(
             given
-        )  # a store under a library view is leased too
+        )  # a writable database under a library view is leased too
         if not isinstance(database, ConnectorArrowDatabase):
             continue
-        connector = database._spiral_connector  # pyright: ignore[reportPrivateUsage]  # the store's connector, read by the one module that leases it
+        connector = database._spiral_connector  # pyright: ignore[reportPrivateUsage]  # the database's connector, read by the one module that leases it
         if connector is not None and not any(connector is c for c in found):
             found.append(connector)
     return found
 
 
 @contextlib.contextmanager
-def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
-    """Hold the writer lease of every SpiralDB store dataset among ``databases``.
+def database_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
+    """Hold the writer lease of every writable SpiralDB database dataset among
+    ``databases``.
 
     Every lease is acquired before the body runs; a refused one releases those already
     taken and raises. Each lease is released when the body ends, also when it raises
@@ -68,7 +70,7 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
 
     Args:
         databases: The databases the run may write. Nothing happens when none is a
-            SpiralDB store.
+            writable SpiralDB database.
         owner: Who holds the leases, shown to a refused second writer.
 
     Raises:
@@ -79,19 +81,20 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
             clear the lease).
     """
     groups: dict[tuple[str, str, str], list[SpiralDBConnector]] = {}
-    for connector in store_connectors(databases):
+    for connector in writable_connectors(databases):
         groups.setdefault(connector._writer_lease_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # the lease is taken by this module only
-    held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]] = []  # pyright: ignore[reportExplicitAny]  # StoreTables
+    held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]] = []  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
     try:
         for connectors in groups.values():
-            # The store tables holding this lease, each once (every store connector has
-            # its own, ``share_client`` copies too; a repeat is skipped all the same).
-            holding: list[Any] = []  # pyright: ignore[reportExplicitAny]  # StoreTables
+            # The database tables holding this lease, each once (every writable
+            # connector has its own, ``share_client`` copies too; a repeat is skipped
+            # all the same).
+            holding: list[Any] = []  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
 
             def register(
                 check: Callable[[], None],
                 release: Callable[[], None],
-                holding: list[Any] = holding,  # pyright: ignore[reportExplicitAny]  # StoreTables
+                holding: list[Any] = holding,  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
             ) -> None:
                 held.append((holding, check, release))
 
@@ -122,10 +125,10 @@ def take_lease(
     *,
     on_taken: Callable[[Callable[[], None], Callable[[], None]], None] | None = None,
 ) -> tuple[Callable[[], None], Callable[[], None]]:
-    """Acquire the writer lease of a store connector's dataset (``spiraldb_lease``).
+    """Acquire the writer lease of a writable connector's dataset (``spiraldb_lease``).
 
     Args:
-        connector: A SpiralDB store connector.
+        connector: A writable SpiralDB connector.
         owner: Who holds it, shown to a refused second writer.
         on_taken: Optional: given ``(check, release)`` once the claim is verified,
             inside the acquisition's guard (``spiraldb_lease.acquire``'s ``on_claim``):
@@ -159,21 +162,21 @@ def take_lease(
     return taken[0]
 
 
-def _tables(connector: SpiralDBConnector) -> Any:  # pyright: ignore[reportExplicitAny]  # StoreTables; a store connector always has them while open
-    tables = connector._store_tables()  # pyright: ignore[reportPrivateUsage]  # the lease is handed to the store by this module only
+def _tables(connector: SpiralDBConnector) -> Any:  # pyright: ignore[reportExplicitAny]  # SpiralDBTables; a writable connector always has them while open
+    tables = connector._writable_tables()  # pyright: ignore[reportPrivateUsage]  # the lease is handed to the database by this module only
     if tables is None:
-        raise RuntimeError("not a SpiralDB store connector")
+        raise RuntimeError("not a writable SpiralDB connector")
     return tables
 
 
 def _release_all(
-    held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]],  # pyright: ignore[reportExplicitAny]  # StoreTables
+    held: list[tuple[list[Any], Callable[[], None], Callable[[], None]]],  # pyright: ignore[reportExplicitAny]  # SpiralDBTables
     error: BaseException | None,
 ) -> None:
     """Let go of and release every lease in ``held``, each attempted whatever failed.
 
     Args:
-        held: The leases taken, with the store tables that hold each.
+        held: The leases taken, with the database tables that hold each.
         error: The body's error, ``None`` when the body succeeded.
 
     Raises:

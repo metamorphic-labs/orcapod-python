@@ -42,7 +42,7 @@ from orcapod.pipeline.node_run import (
     clear_run_rows,
     plan_run,
     run_owner,
-    store_write_scope,
+    database_write_scope,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
@@ -1375,15 +1375,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 whatever the orchestrator's ``error_policy``, also when the read
                 was needed to write a node's results. Its rows are not recomputed
                 and the table is not overwritten.
-            LeaseBusyError: If another writer holds a SpiralDB store the run would
-                write (ITL-1844): refused before any source is checked and before
-                anything is computed or written. The leases a run takes are
+            LeaseBusyError: If another writer holds a writable SpiralDB database the
+                run would write (ITL-1844): refused before any source is checked and
+                before anything is computed or written. The leases a run takes are
                 released when it ends, also when it fails.
             LeaseError: If a SpiralDB writer lease cannot be verified, or released
                 at the end of a run that succeeded (its writes are committed).
         """
-        # The writer leases of the SpiralDB stores the run writes are held from the
-        # source check to the end of the run (ITL-1844).
+        # The writer leases of the writable SpiralDB databases the run writes are held
+        # from the source check to the end of the run (ITL-1844).
         with contextlib.ExitStack() as leases:
             summary = self._run_holding(
                 leases,
@@ -1506,7 +1506,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{type(orchestrator).__name__}. Use job.run(orchestrator=...) to run "
                 "it."
             )
-        # The writer leases of the SpiralDB stores the run writes (ITL-1844).
+        # The writer leases of the writable SpiralDB databases the run writes
+        # (ITL-1844).
         with contextlib.ExitStack() as leases:
             summary = await self._run_async_holding(
                 leases,
@@ -1776,13 +1777,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts(exec_dag.nodes())
-        # One writer per SpiralDB store (ITL-1844): the run takes the writer lease of
-        # every store it may write before a source is checked (a cached source writes
+        # One writer per SpiralDB database (ITL-1844): the run takes the writer lease of
+        # every database it may write before a source is checked (a cached source writes
         # its cache then) and before anything is computed or written. A second writer
         # is refused here.
         if leases is not None:
             leases.enter_context(
-                store_write_scope(
+                database_write_scope(
                     list(exec_dag.nodes()),
                     load_only=load_only,
                     # Every database a full run's flushes may write: its own, the
@@ -2343,12 +2344,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 database is a connector database (SQLite, PostgreSQL, SpiralDB) and
                 the argument that gives it is missing: a connector is not rebuilt
                 from a file. The message names each such binding. Also if a
-                SpiralDB database was saved on a store
-                (``SpiralDBConnector(..., store=True)``) and the one given is a
+                SpiralDB database was saved writable
+                (``SpiralDBConnector(..., writable=True)``) and the one given is a
                 plain SpiralDB connector database, or the other way round
                 (ITL-1844). Only a SpiralDB database of the other kind is refused:
                 a database that is not a SpiralDB one may stand for a saved
-                SpiralDB database.
+                SpiralDB database. A saved SpiralDB connector with a ``store`` key
+                is refused whatever database is given.
         """
         import json as _json
         import os
@@ -2367,7 +2369,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_connector_kind,
             saved_database_kind,
             saved_source_kind,
-            spiraldb_store_mismatch,
+            spiraldb_writable_mismatch,
             warn_saved_tags_as_data,
         )
 
@@ -2403,8 +2405,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{path}: a database connector is not rebuilt from a saved job; it "
                 "must be given to PipelineJob.load. " + "; ".join(missing) + "."
             )
-        # A SpiralDB store and a plain SpiralDB connector read different tables
-        # (ITL-1844).
+        # A writable SpiralDB database and a plain SpiralDB connector read different
+        # tables (ITL-1844).
         mismatched = [
             f"bindings.{slot_name}: {reason}"
             for slot_name, given in (
@@ -2412,7 +2414,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 ("result_database", result_database),
             )
             if (
-                reason := spiraldb_store_mismatch(
+                reason := spiraldb_writable_mismatch(
                     data.get("bindings", {}).get(slot_name), given
                 )
             )

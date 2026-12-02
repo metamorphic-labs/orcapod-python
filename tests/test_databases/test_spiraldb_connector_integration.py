@@ -577,21 +577,21 @@ def test_the_fake_keeps_concurrent_upserts_of_different_keys(tmp_path: Path) -> 
         assert made.get_metadata() == {"a": b"1", "b": b"1"}
 
 
-# ------------------------------------------------ the store codec (ITL-1497)
+# ------------------------------------------------ the database codec (ITL-1497)
 
 
 map_of: Any = pa.map_  # the stubs lack keys_sorted
 
 
 def _codec_rows() -> pa.Table:
-    """Rows of a store table: names the codec escapes, and every kept kind of value."""
-    from orcapod.databases import spiral_store
+    """Rows of a database table: names the codec escapes, and every kept kind of value."""
+    from orcapod.databases import spiral_database_codec
 
     utc = dt.timezone.utc
     inner = pa.struct([pa.field("a.b", pa.int8(), False), pa.field("__c", pa.int8())])
     keys = [b"r0", b"r1", b"r2"]
     columns: dict[str, Any] = {  # pyarrow arrays of several types
-        spiral_store.KEY_COLUMN: pa.array(keys, pa.large_binary()),
+        spiral_database_codec.KEY_COLUMN: pa.array(keys, pa.large_binary()),
         "__data_context": pa.array(["std:v1:default"] * 3, pa.large_string()),
         "a.b": pa.array([1, 2, None], pa.int64()),
         "$x": pa.array([True, None, False]),
@@ -635,33 +635,37 @@ def _codec_rows() -> pa.Table:
     return pa.table(columns)
 
 
-def test_the_store_codec_round_trips(place: _Place) -> None:
+def test_the_database_codec_round_trips(place: _Place) -> None:
     """Encoded rows written through spiral-sdk and decoded back are the rows, exactly.
 
     A fixed table and fixed rows, so a live run writes the same rows each time.
     """
-    from orcapod.databases import spiral_store
+    from orcapod.databases import spiral_database_codec
 
     rows = _codec_rows()
-    manifest = spiral_store.new_manifest(("conformance", "rdb_v1"), "test", rows.schema)
-    encoded = spiral_store.encode_rows(rows)
-    key = pa.schema([pa.field(spiral_store.KEY_COLUMN, pa.large_binary(), False)])
+    manifest = spiral_database_codec.new_manifest(
+        ("conformance", "rdb_v1"), "test", rows.schema
+    )
+    encoded = spiral_database_codec.encode_rows(rows)
+    key = pa.schema(
+        [pa.field(spiral_database_codec.KEY_COLUMN, pa.large_binary(), False)]
+    )
     client = _client(place)
     table = client.project(place.project).create_keyed_table(
-        place.dataset, "store_codec", key, exist_ok=True
+        place.dataset, "database_codec", key, exist_ok=True
     )
     table = table.append(encoded)
     read_back = client.keyed_table_by_id(table.resource_id).scan().to_table()
-    decoded = spiral_store.decode_rows(read_back, manifest)
+    decoded = spiral_database_codec.decode_rows(read_back, manifest)
     order = pa.array(
         sorted(
             range(decoded.num_rows),
-            key=lambda i: decoded[spiral_store.KEY_COLUMN][i].as_py(),
+            key=lambda i: decoded[spiral_database_codec.KEY_COLUMN][i].as_py(),
         ),
         pa.int64(),
     )
     got = decoded.take(order)
-    want = rows.cast(spiral_store.logical_schema(rows.schema))
+    want = rows.cast(spiral_database_codec.logical_schema(rows.schema))
     assert got.schema.equals(want.schema, check_metadata=True)
     for name in want.column_names:
         a, b = got.column(name).combine_chunks(), want.column(name).combine_chunks()
@@ -688,14 +692,14 @@ def test_the_store_codec_round_trips(place: _Place) -> None:
     ],
     ids=lambda t: f"{t.schema.names[0]!r}: {t.schema.types[0]}",
 )
-def test_what_the_store_codec_avoids_is_refused(
+def test_what_the_database_codec_avoids_is_refused(
     place: _Place, column: pa.Table
 ) -> None:
     """The service refuses each name and value the codec never writes; nothing is written."""
     client = _client(place)
     key = pa.schema([pa.field("k", pa.large_string(), False)])
     table = client.project(place.project).create_keyed_table(
-        place.dataset, "store_codec_refusals", key, exist_ok=True
+        place.dataset, "database_codec_refusals", key, exist_ok=True
     )
     n = column.num_rows
     rows = column.add_column(
@@ -712,7 +716,7 @@ def test_a_duration_is_stored_and_read_back_as_given(place: _Place) -> None:
     and value (the fake's ``unsupported``; 0.16.78 refused it). Written to the table of
     the refusals above, which already holds this column and row: no new table."""
     column = pa.table({"d": pa.array([1], pa.duration("s"))})
-    got = _written_and_read(place, "store_codec_refusals", column)
+    got = _written_and_read(place, "database_codec_refusals", column)
     assert got.schema.field("d").type == pa.duration("s")
     assert got.column("d").to_pylist() == [dt.timedelta(seconds=1)]
 

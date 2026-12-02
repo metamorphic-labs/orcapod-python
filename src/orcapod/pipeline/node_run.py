@@ -275,9 +275,9 @@ def _source_side_databases(streams: Iterable[Any]) -> list[Any]:
                 pending.append((stream.bound_source, behind_table))
             continue
         if isinstance(stream, CachedSource):
-            found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the store a run must hold the lease of
+            found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the database a run must hold the lease of
         if not behind_table and not _is_job_node(stream):
-            # A job node's pods: ``store_scope_databases``.
+            # A job node's pods: ``write_scope_databases``.
             found.extend(db for db in _pod_result_databases(stream) if db is not None)
         behind = behind_table or isinstance(stream, ArrowTableStream)
         inputs = getattr(stream, "live_source_inputs", None)
@@ -306,10 +306,10 @@ def _job_nodes_under(targets: Iterable[Any]) -> list[Any]:
     return found
 
 
-def store_scope_databases(
+def write_scope_databases(
     streams: Sequence[Any], *, load_only: bool, databases: Iterable[Any] = ()
 ) -> list[Any]:
-    """The databases a run may write, for its writer leases (``store_write_scope``).
+    """The databases a run may write, for its writer leases (``database_write_scope``).
 
     A full run may write ``databases`` (a job's database and result database), the
     databases of the job nodes in ``streams`` and of every job node they depend on
@@ -326,7 +326,7 @@ def store_scope_databases(
         databases: The job's own databases, for a full run.
 
     Returns:
-        The databases, in the order met (repeats are left to ``store_writes``).
+        The databases, in the order met (repeats are left to ``database_writes``).
     """
     written: list[Any] = []
     if not load_only:
@@ -341,18 +341,19 @@ def store_scope_databases(
     return written
 
 
-def store_write_scope(
+def database_write_scope(
     streams: Sequence[Any],
     *,
     load_only: bool,
     databases: Iterable[Any] = (),
     owner: str | None = None,
 ) -> AbstractContextManager[None]:
-    """The writer leases a run holds on the SpiralDB stores it may write (ITL-1844).
+    """The writer leases a run holds on the writable SpiralDB databases it may write
+    (ITL-1844).
 
-    The run may write the databases ``store_scope_databases`` lists. Entered before the
-    run checks its sources (``spiraldb_write_scope.store_writes``). When no SpiralDB
-    store connector exists in the process, no run can write a store: nothing is walked
+    The run may write the databases ``write_scope_databases`` lists. Entered before the
+    run checks its sources (``spiraldb_write_scope.database_writes``). When no writable
+    SpiralDB connector exists in the process, no run can write one: nothing is walked
     and the scope holds nothing.
 
     Args:
@@ -365,16 +366,16 @@ def store_write_scope(
     Returns:
         The context manager that holds the leases.
     """
-    from orcapod.databases.spiraldb_store_registry import any_store_connector
+    from orcapod.databases.spiraldb_writable_registry import any_writable_connector
 
-    if not any_store_connector():
+    if not any_writable_connector():
         return contextlib.nullcontext()
-    from orcapod.databases.spiraldb_write_scope import store_writes
+    from orcapod.databases.spiraldb_write_scope import database_writes
 
-    written = store_scope_databases(streams, load_only=load_only, databases=databases)
+    written = write_scope_databases(streams, load_only=load_only, databases=databases)
     if owner is None:
         owner = run_owner(_job_name(streams[0]) if streams else "")
-    return store_writes(written, owner=owner)
+    return database_writes(written, owner=owner)
 
 
 def run_owner(name: str) -> str:

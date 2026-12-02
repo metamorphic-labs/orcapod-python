@@ -2074,7 +2074,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
             SourceSpecMismatchError: If a bound source now depends on a bindable slot
                 or the live inputs contain a cycle (ITL-1559).
         """
-        from orcapod.pipeline.node_run import store_write_scope
+        from orcapod.pipeline.node_run import database_write_scope
         from orcapod.pipeline.restrictions import refuse_restriction_conflicts
         from orcapod.pipeline.source_consistency import (
             require_consistent_sources,
@@ -2089,9 +2089,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts([self])
-        # The writer leases of the SpiralDB stores the run may write are held from the
-        # source check to the end of the run; a second writer is refused (ITL-1844).
-        with store_write_scope([self], load_only=load_only):
+        # The writer leases of the writable SpiralDB databases the run may write are
+        # held from the source check to the end of the run; a second writer is refused
+        # (ITL-1844).
+        with database_write_scope([self], load_only=load_only):
             return self._run_holding_leases(
                 load_only=load_only,
                 caller=sys._getframe(1),  # pyright: ignore[reportPrivateUsage]  # the caller's line is where the warning is shown

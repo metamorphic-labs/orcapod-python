@@ -494,10 +494,10 @@ def test_release_reply_lost(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_numbered_lease_tables_are_hidden_but_store_tables_are_visible(
+def test_numbered_lease_tables_are_hidden_but_database_tables_are_visible(
     client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, reverse: bool
 ) -> None:
-    """Generations are hidden from listings; store and look-alike tables stay visible
+    """Generations are hidden from listings; database and look-alike tables stay visible
     and cannot be cleared."""
     holder = acquire(client, _PROJECT, _DATASET, owner="holder")
     lease_name = spiral_lease_table_name(1)

@@ -371,7 +371,7 @@ def run_job_node(
         depends_on_job_nodes,
         refuse_unloadable_inputs,
         run_with_dependencies,
-        store_write_scope,
+        database_write_scope,
     )
     from orcapod.pipeline.restrictions import refuse_restriction_conflicts
     from orcapod.pipeline.run_summary import warn_row_failures
@@ -386,9 +386,10 @@ def run_job_node(
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).
     refuse_restriction_conflicts([node])
-    # The writer leases of the SpiralDB stores the run may write are held from the
-    # source check to the end of the run; a second writer is refused (ITL-1844).
-    with store_write_scope([node], load_only=load_only):
+    # The writer leases of the writable SpiralDB databases the run may write are held
+    # from the source check to the end of the run; a second writer is refused
+    # (ITL-1844).
+    with database_write_scope([node], load_only=load_only):
         # Every source feeding the run first takes in any new data (ITL-1102).
         unchecked = check_sources([node])
         if node.holds_current_run(load_only=load_only):

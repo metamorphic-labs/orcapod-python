@@ -1881,7 +1881,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         from orcapod.pipeline.node_run import (
             check_sources,
             refuse_unloadable_inputs,
-            store_write_scope,
+            database_write_scope,
         )
         from orcapod.pipeline.source_consistency import (
             require_consistent_sources,
@@ -1892,7 +1892,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         require_consistent_sources([(f"node {self.label!r}", self)])
         # A cached source writes its cache when checked or read: its store's writer
         # lease is held for the run (ITL-1844).
-        with store_write_scope([self], load_only=load_only):
+        with database_write_scope([self], load_only=load_only):
             _ = check_sources([self])
             if load_only:
                 refuse_unloadable_inputs(self)

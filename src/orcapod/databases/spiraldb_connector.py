@@ -49,8 +49,8 @@ from orcapod.databases.spiraldb_schema_table import (
     describe_difference,
 )
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
-from orcapod.databases.spiraldb_store_registry import register_store_connector
-from orcapod.databases.spiraldb_store_tables import StoreTables
+from orcapod.databases.spiraldb_writable_registry import register_writable_connector
+from orcapod.databases.spiraldb_tables import SpiralDBTables
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import (
     NullInNonNullableColumnError,
@@ -521,6 +521,14 @@ def _http_get_json(url: str, token: str | None) -> dict[str, Any]:
     request = urllib.request.Request(url, headers=headers)
     with opener.open(request, timeout=_LIST_TIMEOUT_S) as response:
         return json.load(response)
+
+
+STORE_KEY_REFUSAL = (
+    "a SpiralDB connector configuration with a 'store' key is not read: the writable "
+    "SpiralDB database is SpiralDBConnector(..., writable=True), saved as "
+    "'writable': true"
+)
+"""The refusal of a saved SpiralDB connector configuration that names ``store``."""
 
 
 def _service_address(client: Any) -> str:
@@ -1002,13 +1010,13 @@ class SpiralDBConnector:
         dataset: Dataset within the project. Defaults to ``"default"``.
         overrides: Optional: ``{"server.url": "https://api.spiraldb.dev"}``, the address
             of the service. Any other key is refused.
-        store: Open the dataset as a job's pipeline store (ITL-1844), for
-            ``ConnectorArrowDatabase``: tables named from their paths, rows through the
-            store codec, one writer at a time (a job run takes the dataset's writer
-            lease, and a second writer is refused). Its tables are read and written only
-            through ``ConnectorArrowDatabase``, and only a job run writes them.
-            Provisional in 0.4.0: the store's table format and its lease may change in
-            a later version, which may not read tables written now.
+        writable: Open the dataset as a writable SpiralDB database, a job's database
+            (ITL-1844), for ``ConnectorArrowDatabase``: tables named from their paths,
+            rows through the database codec, one writer at a time (a job run takes the
+            dataset's writer lease, and a second writer is refused). Its tables are read
+            and written only through ``ConnectorArrowDatabase``, and only a job run
+            writes them. Provisional in 0.4.0: the table format and the lease may change
+            in a later version, which may not read tables written now.
     """
 
     def __init__(
@@ -1017,10 +1025,10 @@ class SpiralDBConnector:
         dataset: str = "default",
         overrides: dict[str, str] | None = None,
         *,
-        store: bool = False,
+        writable: bool = False,
     ) -> None:
-        if not isinstance(store, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # a saved or user value
-            raise TypeError(f"store must be True or False, got {store!r}")
+        if not isinstance(writable, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # a saved or user value
+            raise TypeError(f"writable must be True or False, got {writable!r}")
         self._project_id = project_id
         self._dataset = dataset
         # A copy: a later change to the caller's mapping must not change the service
@@ -1046,24 +1054,24 @@ class SpiralDBConnector:
             lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
             _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
-        # Kept after ``close`` releases the store's tables, so a closed store connector
-        # never acts as a plain one.
-        self._store_mode = store
-        self._store: StoreTables | None = None
-        if store:
-            # A run looks for store leases only while a store connector exists.
-            register_store_connector(self)
-            self._store = self._new_store_tables()
+        # Kept after ``close`` releases the tables, so a closed writable connector never
+        # acts as a plain one.
+        self._writable = writable
+        self._tables: SpiralDBTables | None = None
+        if writable:
+            # A run looks for writer leases only while a writable connector exists.
+            register_writable_connector(self)
+            self._tables = self._new_tables()
 
-    def _new_store_tables(self) -> StoreTables:
-        """The store's tables of this connector's dataset, over its SDK client.
+    def _new_tables(self) -> SpiralDBTables:
+        """The database tables of this connector's dataset, over its SDK client.
 
-        Each store connector has its own, so the writer lease a run attaches to one
+        Each writable connector has its own, so the writer lease a run attaches to one
         connector's tables never lets another connector write (``share_client`` too).
         """
         client, health = self._client, self._health
         project_id, dataset = self._project_id, self._dataset
-        return StoreTables(
+        return SpiralDBTables(
             sp,
             project_id,
             dataset,
@@ -1082,18 +1090,18 @@ class SpiralDBConnector:
             raise RuntimeError("SpiralDBConnector is closed")
         require_same_process(self._pid)
 
-    def _store_tables(self) -> StoreTables | None:
-        """The store's tables, or ``None`` on a plain connector.
+    def _writable_tables(self) -> SpiralDBTables | None:
+        """The database tables, or ``None`` on a plain connector.
 
-        For ``ConnectorArrowDatabase``, the only reader and writer of a store's tables.
+        For ``ConnectorArrowDatabase``, the only reader and writer of these tables.
 
         Raises:
-            RuntimeError: If this is a store-mode connector and it has been closed.
+            RuntimeError: If this is a writable connector and it has been closed.
         """
-        if not self._store_mode:
+        if not self._writable:
             return None
         self._require_open()
-        return self._store
+        return self._tables
 
     def _writer_lease_key(self) -> tuple[str, str, str]:
         """The dataset a writer lease is taken for: service address, project, dataset.
@@ -1117,27 +1125,27 @@ class SpiralDBConnector:
         self._require_open()
         return (self._client, self._project_id, self._dataset)
 
-    def _refuse_in_store_mode(self) -> None:
-        """Refuse an operation on raw tables of a store-mode connector."""
-        if self._store_mode:
+    def _refuse_if_writable(self) -> None:
+        """Refuse an operation on raw tables of a writable connector."""
+        if self._writable:
             raise ValueError(
-                "a store-mode SpiralDB connector reads and writes its tables through "
+                "a writable SpiralDB connector reads and writes its tables through "
                 "ConnectorArrowDatabase only, never as raw tables"
             )
 
     def share_client(self) -> SpiralDBConnector:
         """Return an independently closable connector in the same SDK client scope.
 
-        A store connector's copy is a store connector too, registered as one, so a
-        run on it takes the dataset's writer lease also after the original is gone. It
-        has its own store tables: a run's lease held through one of the two never lets
+        A writable connector's copy is writable too, registered as one, so a run on it
+        takes the dataset's writer lease also after the original is gone. It has its own
+        tables: a run's lease held through one of the two never lets
         the other write.
         """
         self._require_open()
         shared = copy(self)
-        if self._store_mode:
-            shared._store = shared._new_store_tables()  # pyright: ignore[reportPrivateUsage]  # a copy of this class
-            register_store_connector(shared)
+        if self._writable:
+            shared._tables = shared._new_tables()  # pyright: ignore[reportPrivateUsage]  # a copy of this class
+            register_writable_connector(shared)
         return shared
 
     def _qualified(self, table_name: str) -> str:
@@ -1171,7 +1179,7 @@ class SpiralDBConnector:
             Sorted list of plain table name strings (no ``dataset.`` prefix).
         """
         self._require_open()
-        self._refuse_in_store_mode()
+        self._refuse_if_writable()
         with self._service_call("list the tables of", "*"):
             listed = _list_keyed_tables(self._client, self._project_id, self._dataset)
         with _about_table(f"{self._project_id}/{self._dataset}"):
@@ -1203,10 +1211,10 @@ class SpiralDBConnector:
         Raises:
             SpiralDBTableNotFoundError: If there is no such table.
             ValueError: If the table is an internal schema or lease table, or this
-                connector is in store mode.
+                connector is writable.
         """
         self._require_open()
-        self._refuse_in_store_mode()
+        self._refuse_if_writable()
         self._require_user_table(table_name)
         missing = f"Table not found: {self._project_id}.{self._dataset}.{table_name}"
         if (
@@ -1345,7 +1353,7 @@ class SpiralDBConnector:
                 non-nullable column (naming the table and the column).
         """
         self._require_open()
-        self._refuse_in_store_mode()
+        self._refuse_if_writable()
         if params is not None:
             logger.warning(
                 "SpiralDBConnector does not support query parameters; "
@@ -1558,9 +1566,9 @@ class SpiralDBConnector:
             del self._client
             del self._shared
             del self._schemas
-            # The store's tables hold the client too; a connector from
+            # The database tables hold the client too; a connector from
             # ``share_client`` has its own.
-            self._store = None
+            self._tables = None
 
     def __enter__(self) -> SpiralDBConnector:
         return self
@@ -1576,7 +1584,7 @@ class SpiralDBConnector:
 
         Returns:
             Dict with ``connector_type``, ``project_id``, ``dataset``, and
-            ``overrides`` keys, and ``store: True`` for a store connector.
+            ``overrides`` keys, and ``writable: True`` for a writable connector.
 
         Raises:
             RuntimeError: If this connector has been closed.
@@ -1588,8 +1596,8 @@ class SpiralDBConnector:
             "dataset": self._dataset,
             "overrides": None if self._overrides is None else dict(self._overrides),
         }
-        if self._store_mode:
-            config["store"] = True
+        if self._writable:
+            config["writable"] = True
         return config
 
     @classmethod
@@ -1598,22 +1606,25 @@ class SpiralDBConnector:
 
         Args:
             config: Dict with ``connector_type``, ``project_id``, and optionally
-                ``dataset``, ``overrides`` and ``store`` keys.
+                ``dataset``, ``overrides`` and ``writable`` keys.
 
         Returns:
             A new, open SpiralDBConnector instance.
 
         Raises:
-            ValueError: If ``connector_type`` is not ``"spiraldb"``.
+            ValueError: If ``connector_type`` is not ``"spiraldb"``, or the config holds
+                a ``store`` key (not an option: ``writable``).
         """
         if config.get("connector_type") != "spiraldb":
             raise ValueError(
                 f"Expected connector_type 'spiraldb', "
                 f"got {config.get('connector_type')!r}"
             )
+        if "store" in config:
+            raise ValueError(STORE_KEY_REFUSAL)
         return cls(
             project_id=config["project_id"],
             dataset=config.get("dataset", "default"),
             overrides=config.get("overrides"),
-            store=config.get("store", False),
+            writable=config.get("writable", False),
         )

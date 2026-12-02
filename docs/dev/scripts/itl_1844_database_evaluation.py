@@ -1,21 +1,21 @@
-"""End-to-end evaluation of the SpiralDB store, as switched on by ITL-1844.
+"""End-to-end evaluation of the writable SpiralDB database, as switched on by ITL-1844.
 
 One job holding every table kind (a cached source: ``sdb_v2``; a function pod: ``pdb_v2``
 and ``rdb_v1``; a logged operator node: ``odb_v3``; a side-effect sink: ``tdb_v2``) is run
-through each scenario on Delta and on a SpiralDB store, and every stored table is compared
+through each scenario on Delta and on a writable SpiralDB database, and every stored table is compared
 value for value, apart from the columns a run fills with its own time or a random id.
 
 Scenarios: a first run (sync), a second run with one more input row, a REPLAY run of the
 operator, an async run (``run_async``) and a node run on fresh job names, a separate
-result database on the same dataset, a saved job loaded with the store and read back, a
+result database on the same dataset, a saved job loaded with the database and read back, a
 load-only run, and a second writer refused while a lease is held.
 
-    uv run python docs/dev/scripts/itl_1844_store_evaluation.py fake
-    uv run python docs/dev/scripts/itl_1844_store_evaluation.py live \\
+    uv run python docs/dev/scripts/itl_1844_database_evaluation.py fake
+    uv run python docs/dev/scripts/itl_1844_database_evaluation.py live \\
         --project <test project> --dataset <test dataset>
 
 ``live`` needs a sign-in spiral-sdk finds (the ``SPIRAL_*`` environment variables) and
-writes into the given dataset only: store tables of job names starting with
+writes into the given dataset only: database tables of job names starting with
 ``itl1844_eval_<UTC stamp>``, and one lease table per run. spiral-sdk cannot drop a keyed
 table, so they stay; the report lists every one. Prints a JSON report.
 """
@@ -49,7 +49,7 @@ from orcapod.databases import (  # noqa: E402
     SpiralDBConnector,
 )
 from orcapod.databases import spiraldb_lease  # noqa: E402
-from orcapod.databases.spiral_store_identity import spiral_store_table_name  # noqa: E402
+from orcapod.databases.spiral_database_identity import spiral_table_name  # noqa: E402
 from orcapod.databases.spiraldb_connector import _open_keyed_table  # noqa: E402
 from orcapod.databases.spiraldb_write_scope import take_lease  # noqa: E402
 from orcapod.databases.store_table_names import spiral_lease_table_name  # noqa: E402
@@ -164,27 +164,27 @@ def same_table(a: pa.Table | None, b: pa.Table | None) -> bool:
     )
 
 
-def compare(store: Any, delta: Any, prefix: tuple[str, ...]) -> dict[str, Any]:
+def compare(spiral_db: Any, delta: Any, prefix: tuple[str, ...]) -> dict[str, Any]:
     """Every table under ``prefix``: the same paths and rows on both."""
     return compare_paths(
-        store, [(p, delta, p) for p in delta.list_table_paths(prefix)], prefix
+        spiral_db, [(p, delta, p) for p in delta.list_table_paths(prefix)], prefix
     )
 
 
 def compare_paths(
-    store: Any,
+    spiral_db: Any,
     expected: list[tuple[tuple[str, ...], Any, tuple[str, ...]]],
     prefix: tuple[str, ...],
 ) -> dict[str, Any]:
-    """The store's tables under ``prefix`` against ``expected``: each store path with
+    """The database's tables under ``prefix`` against ``expected``: each database table path with
     the database and path it must equal there."""
-    paths = sorted(store.list_table_paths(prefix))
+    paths = sorted(spiral_db.list_table_paths(prefix))
     report: dict[str, Any] = {
         "same_paths": paths == sorted(p for p, _, _ in expected),
         "tables": {},
     }
     for path, database, other in sorted(expected, key=lambda e: e[0]):
-        a = store.get_all_records(path) if path in paths else None
+        a = spiral_db.get_all_records(path) if path in paths else None
         same = same_table(a, database.get_all_records(other))
         report["tables"]["/".join(path)] = {
             "layout": path[-1],
@@ -209,39 +209,41 @@ def evaluate(
 ) -> None:
     """Run every scenario, filling ``report`` as each one ends."""
 
-    def store() -> ConnectorArrowDatabase:
-        return ConnectorArrowDatabase(SpiralDBConnector(project, dataset, store=True))
+    def spiral_db() -> ConnectorArrowDatabase:
+        return ConnectorArrowDatabase(
+            SpiralDBConnector(project, dataset, writable=True)
+        )
 
     delta = DeltaTableDatabase(work / "delta")
     s = report["scenarios"]
 
     # 1. first run, sync.
     name = f"itl1844_eval_{stamp}_sync"
-    on_store = store()
+    on_spiral = spiral_db()
     CALLS.clear()
-    _ = timed(report, "first run (store)", lambda: build(name, on_store, n=6).run())
-    store_calls = len(CALLS)
+    _ = timed(report, "first run (spiral)", lambda: build(name, on_spiral, n=6).run())
+    spiral_calls = len(CALLS)
     _ = build(name, delta, n=6).run()
     s["first run"] = {
-        **compare(on_store, delta, (name,)),
-        "calls_on_store": store_calls,
+        **compare(on_spiral, delta, (name,)),
+        "calls_on_spiral": spiral_calls,
     }
 
     # 2. one more input row: only it is computed and delivered.
     CALLS.clear()
     SENT.clear()
-    _ = timed(report, "new row (store)", lambda: build(name, store(), n=7).run())
-    store_calls, store_sent = len(CALLS), len(SENT)
+    _ = timed(report, "new row (spiral)", lambda: build(name, spiral_db(), n=7).run())
+    spiral_calls, spiral_sent = len(CALLS), len(SENT)
     _ = build(name, delta, n=7).run()
     s["new row"] = {
-        **compare(store(), delta, (name,)),
-        "calls_on_store": store_calls,
-        "delivered_on_store": store_sent,
+        **compare(spiral_db(), delta, (name,)),
+        "calls_on_spiral": spiral_calls,
+        "delivered_on_spiral": spiral_sent,
     }
 
     # 3. REPLAY of the operator cache.
     replayed = []
-    for database in (store(), delta):
+    for database in (spiral_db(), delta):
         job = build(name, database, n=7, cache_mode=CacheMode.REPLAY)
         _ = job.run()
         replayed.append(comparable(job.nodes["select"].as_table()))
@@ -257,44 +259,48 @@ def evaluate(
         ("node run", lambda job: [job.nodes[k].run() for k in ("select", "sink")]),
     ):
         fresh = f"itl1844_eval_{stamp}_{label.replace(' ', '_')}"
-        _ = timed(report, f"{label} (store)", lambda: run(build(fresh, store(), n=6)))
+        _ = timed(
+            report, f"{label} (spiral)", lambda: run(build(fresh, spiral_db(), n=6))
+        )
         _ = run(build(fresh, delta, n=6))
-        s[label] = compare(store(), delta, (fresh,))
+        s[label] = compare(spiral_db(), delta, (fresh,))
 
     # 6. a separate result database on the same dataset (one lease).
     fresh = f"itl1844_eval_{stamp}_results"
     results_delta = DeltaTableDatabase(work / "delta_results")
-    _ = build(fresh, store(), n=6, result_database=store().at(fresh, "results")).run()
+    _ = build(
+        fresh, spiral_db(), n=6, result_database=spiral_db().at(fresh, "results")
+    ).run()
     _ = build(fresh, delta, n=6, result_database=results_delta).run()
     s["separate results"] = compare_paths(
-        store(), separate_results_expected(fresh, delta, results_delta), (fresh,)
+        spiral_db(), separate_results_expected(fresh, delta, results_delta), (fresh,)
     )
 
-    # 7. save, load with the store, read back, load-only run.
+    # 7. save, load with the database, read back, load-only run.
     saved = work / "job.json"
-    build(name, store(), n=7).save(saved)
-    loaded = PipelineJob.load(saved, database=store())
+    build(name, spiral_db(), n=7).save(saved)
+    loaded = PipelineJob.load(saved, database=spiral_db())
     read = {
         k: loaded.nodes[k].as_source().as_table().num_rows
         for k in ("combine", "select")
     }
     # The cached source is not rebuilt on load: bind its slot, so the load-only run
     # loads the whole branch.
-    loaded.bind(sources={"trials": trials(name, store(), n=7)})
+    loaded.bind(sources={"trials": trials(name, spiral_db(), n=7)})
     _ = loaded.run(load_only=True)
     s["save and load"] = save_and_load_outcome(
-        '"store": true' in saved.read_text(),
+        '"writable": true' in saved.read_text(),
         read,
         loaded.nodes["select"].as_table().num_rows,
     )
 
     # 8. a second writer is refused while another holds the lease.
     _, release = take_lease(
-        SpiralDBConnector(project, dataset, store=True), "evaluation: another writer"
+        SpiralDBConnector(project, dataset, writable=True), "evaluation: another writer"
     )
     fresh = f"itl1844_eval_{stamp}_refused"
     try:
-        build(fresh, store(), n=6).run()
+        build(fresh, spiral_db(), n=6).run()
         refused = False
     except spiraldb_lease.LeaseBusyError:
         refused = True
@@ -302,7 +308,7 @@ def evaluate(
         release()
     s["second writer"] = {
         "refused": refused,
-        "nothing_written": store().list_table_paths((fresh,)) == [],
+        "nothing_written": spiral_db().list_table_paths((fresh,)) == [],
     }
 
     report["ok"] = succeeded(s)
@@ -311,7 +317,7 @@ def evaluate(
 def separate_results_expected(
     name: str, delta: Any, results_delta: Any
 ) -> list[tuple[tuple[str, ...], Any, tuple[str, ...]]]:
-    """Where each store table of the separate-results job must equal a Delta table:
+    """Where each database table of the separate-results job must equal a Delta table:
     a result table (under ``<name>/results``) the same path in ``results_delta``, any
     other the same path in ``delta``."""
     return [(p, delta, p) for p in delta.list_table_paths((name,))] + [
@@ -327,12 +333,12 @@ def save_and_load_outcome(
     back and the load-only run's rows are the seven expected.
 
     Args:
-        flag_saved: Whether the saved job file holds the store flag.
+        flag_saved: Whether the saved job file holds the database flag.
         rows_read: Rows read back from each node's stored results, by node.
         load_only_rows: Rows of the load-only run's last node.
     """
     return {
-        "store_flag_saved": flag_saved,
+        "writable_flag_saved": flag_saved,
         "rows_read": rows_read,
         "load_only_rows": load_only_rows,
         "ok": rows_read == {"combine": 7, "select": 7} and load_only_rows == 7,
@@ -343,7 +349,7 @@ def succeeded(scenarios: dict[str, Any]) -> bool:
     """Every scenario as expected: tables as on Delta and the recorded outcomes.
 
     The first run computes all six rows; the new row is the only one computed and
-    delivered; the store flag is saved; the load-only run loads seven rows; a refused
+    delivered; the database flag is saved; the load-only run loads seven rows; a refused
     writer wrote nothing.
     """
     first, new = scenarios.get("first run", {}), scenarios.get("new row", {})
@@ -353,10 +359,10 @@ def succeeded(scenarios: dict[str, Any]) -> bool:
     )
     return (
         all(v.get("ok", True) for v in scenarios.values())
-        and first.get("calls_on_store") == 6
-        and new.get("calls_on_store") == 1
-        and new.get("delivered_on_store") == 1
-        and saved.get("store_flag_saved") is True
+        and first.get("calls_on_spiral") == 6
+        and new.get("calls_on_spiral") == 1
+        and new.get("delivered_on_spiral") == 1
+        and saved.get("writable_flag_saved") is True
         and saved.get("load_only_rows") == 7
         and second.get("refused") is True
         and second.get("nothing_written") is True
@@ -364,19 +370,21 @@ def succeeded(scenarios: dict[str, Any]) -> bool:
 
 
 def store_tables(project: str, dataset: str, stamp: str) -> list[dict[str, str]]:
-    """Every store table of this evaluation's jobs, by name and layout.
+    """Every database table of this evaluation's jobs, by name and layout.
 
     Listed under each job name only: a listing of the whole dataset is refused when the
-    dataset holds a table of another store format under a store table name.
+    dataset holds a table of another table format under a database table name.
     """
-    store = ConnectorArrowDatabase(SpiralDBConnector(project, dataset, store=True))
+    spiral_db = ConnectorArrowDatabase(
+        SpiralDBConnector(project, dataset, writable=True)
+    )
     every = sorted(
         path
         for job_name in sorted({f"itl1844_eval_{stamp}_{x}" for x in JOB_SUFFIXES})
-        for path in store.list_table_paths((job_name,))
+        for path in spiral_db.list_table_paths((job_name,))
     )
     return [
-        {"name": spiral_store_table_name(p), "layout": p[-1], "path": "/".join(p)}
+        {"name": spiral_table_name(p), "layout": p[-1], "path": "/".join(p)}
         for p in every
     ]
 
@@ -446,7 +454,7 @@ def main() -> int:
         # fails (the service still down) is reported apart and never hides the report.
         report["store_tables"] = inventory(
             report,
-            "store tables",
+            "database tables",
             lambda: store_tables(args.project, args.dataset, stamp),
         )
         after = inventory(

@@ -1,4 +1,4 @@
-"""The ITL-1844 store evaluation script reports success only for the expected outcomes."""
+"""The ITL-1844 database evaluation script reports success only for the expected outcomes."""
 
 from __future__ import annotations
 
@@ -17,13 +17,15 @@ _SCRIPT = (
     / "docs"
     / "dev"
     / "scripts"
-    / "itl_1844_store_evaluation.py"
+    / "itl_1844_database_evaluation.py"
 )
 
 
 @pytest.fixture(scope="module")
 def script() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("itl_1844_store_evaluation", _SCRIPT)
+    spec = importlib.util.spec_from_file_location(
+        "itl_1844_database_evaluation", _SCRIPT
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -32,11 +34,11 @@ def script() -> ModuleType:
 
 def _expected() -> dict[str, dict[str, Any]]:
     return {
-        "first run": {"ok": True, "calls_on_store": 6},
-        "new row": {"ok": True, "calls_on_store": 1, "delivered_on_store": 1},
+        "first run": {"ok": True, "calls_on_spiral": 6},
+        "new row": {"ok": True, "calls_on_spiral": 1, "delivered_on_spiral": 1},
         "replay": {"ok": True},
         "separate results": {"ok": True},
-        "save and load": {"ok": True, "store_flag_saved": True, "load_only_rows": 7},
+        "save and load": {"ok": True, "writable_flag_saved": True, "load_only_rows": 7},
         "second writer": {"refused": True, "nothing_written": True},
     }
 
@@ -48,10 +50,10 @@ def test_the_expected_outcomes_succeed(script: ModuleType) -> None:
 @pytest.mark.parametrize(
     ("scenario", "key", "value"),
     [
-        ("first run", "calls_on_store", 5),
-        ("new row", "calls_on_store", 7),
-        ("new row", "delivered_on_store", 7),
-        ("save and load", "store_flag_saved", False),
+        ("first run", "calls_on_spiral", 5),
+        ("new row", "calls_on_spiral", 7),
+        ("new row", "delivered_on_spiral", 7),
+        ("save and load", "writable_flag_saved", False),
         ("save and load", "load_only_rows", 0),
         ("separate results", "ok", False),
         ("second writer", "refused", False),
@@ -116,7 +118,7 @@ class _Listing:
 
 
 def test_separate_results_are_compared_table_by_table(script: ModuleType) -> None:
-    """Each store result table (under ``<name>/results``) is compared with the same
+    """Each SpiralDB result table (under ``<name>/results``) is compared with the same
     path in the result database, and every other table with Delta: a wrong row in one
     result table fails the scenario even when the table count matches."""
     one = pa.table({"v": pa.array([1], pa.int64())})
@@ -147,13 +149,13 @@ def test_a_failing_inventory_still_prints_the_report(
     monkeypatch.setattr(script, "lease_tables", down)
     monkeypatch.setattr(script, "store_tables", down)
     monkeypatch.setattr(script, "evaluate", failing)
-    monkeypatch.setattr(sys, "argv", ["itl_1844_store_evaluation.py", "fake"])
+    monkeypatch.setattr(sys, "argv", ["itl_1844_database_evaluation.py", "fake"])
     assert script.main() == 1
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is False
     assert report["error"] == "ConnectionError: scenario failed"
     assert set(report["inventory_errors"]) == {
         "lease tables before",
-        "store tables",
+        "database tables",
         "lease tables after",
     }

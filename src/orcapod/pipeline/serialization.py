@@ -582,13 +582,15 @@ def saved_connector_kind(config: Any) -> str | None:
     return "unknown connector kind"
 
 
-def spiraldb_store_mismatch(config: Any, given: Any) -> str | None:
+def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     """Why a database given at load cannot stand for a saved SpiralDB one, or ``None``.
 
-    A job saved on a SpiralDB store (``SpiralDBConnector(..., store=True)``, ITL-1844)
-    is loaded with a store connector, and one saved on a plain SpiralDB connector with
-    a plain one: the two read different tables. The project and dataset are not
-    compared (a job may be pointed at a copy).
+    A job saved on a writable SpiralDB database (``SpiralDBConnector(...,
+    writable=True)``, ITL-1844) is loaded with a writable connector, and one saved on a
+    plain SpiralDB connector with a plain one: the two read different tables. The
+    project and dataset are not compared (a job may be pointed at a copy). A saved
+    SpiralDB connector with a ``store`` key is refused whatever is given: it is not an
+    option of this version.
 
     Args:
         config: The saved database configuration.
@@ -600,28 +602,34 @@ def spiraldb_store_mismatch(config: Any, given: Any) -> str | None:
     """
     from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
     from orcapod.databases.extension_aware_database import unwrap_database_views
-    from orcapod.databases.spiraldb_connector import SpiralDBConnector
+    from orcapod.databases.spiraldb_connector import (
+        STORE_KEY_REFUSAL,
+        SpiralDBConnector,
+    )
 
     if saved_connector_kind(config) != "spiraldb":
         return None
+    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
+    if "store" in saved:
+        return STORE_KEY_REFUSAL
     given = unwrap_database_views(given)  # a library view over the connector database
     if not isinstance(given, ConnectorArrowDatabase):
         return None
     connector = given._connector  # pyright: ignore[reportPrivateUsage]  # which connector the given database is over
     if not isinstance(connector, SpiralDBConnector):
         return None
-    saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
-    saved_store = saved.get("store", False) is True
-    given_store = connector._store_mode  # pyright: ignore[reportPrivateUsage]  # whether it opens the dataset as a store
-    if saved_store == given_store:
+    saved_writable = saved.get("writable", False) is True
+    given_writable = connector._writable  # pyright: ignore[reportPrivateUsage]  # whether it opens the dataset as a writable database
+    if saved_writable == given_writable:
         return None
-    if saved_store:
+    if saved_writable:
         return (
-            "the job was saved on a SpiralDB store: pass a store connector, "
-            "SpiralDBConnector(..., store=True)"
+            "the job was saved on a writable SpiralDB database: pass a writable "
+            "connector, SpiralDBConnector(..., writable=True)"
         )
     return (
-        "the job was saved on a plain SpiralDB connector: pass one without store=True"
+        "the job was saved on a plain SpiralDB connector: pass one without "
+        "writable=True"
     )
 
 
