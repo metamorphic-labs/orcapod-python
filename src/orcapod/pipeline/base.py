@@ -232,8 +232,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         self._graph_key_of: dict[str, str] = {}  # capture key -> graph key
         self._capture_key_of: dict[str, str] = {}  # graph key -> capture key
         self._pinned_slot_names: dict[str, str] = {}  # capture key -> slot name
-        # Leaves recorded so far, by capture key, checked at each new capture.
-        self._capture_leaves: dict[str, CaptureLeaf] = {}
+        # Leaves recorded so far, by capture key, checked at each new capture. A
+        # key holds one leaf per origin: declarations of one slot from several
+        # streams share the key, and each origin is kept.
+        self._capture_leaves: dict[str, list[CaptureLeaf]] = {}
 
     # ------------------------------------------------------------------
     # Properties
@@ -487,9 +489,10 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             leaves: Leaves ``_new_capture_leaves`` admitted.
             streams: Capture key and stream of each input, leaves among them.
         """
-        admitted = {leaf.capture_key: leaf for leaf in leaves}
-        self._capture_leaves.update(admitted)
-        new_keys = admitted.keys()
+        new_keys: set[str] = set()
+        for leaf in leaves:
+            self._capture_leaves.setdefault(leaf.capture_key, []).append(leaf)
+            new_keys.add(leaf.capture_key)
         held: set[str] = set()
         for input_key, stream in streams:
             if input_key in new_keys and input_key not in held:
@@ -511,23 +514,50 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         and 38: a node hash is unique within a pipeline). Two sources sharing one
         slot name are left to main's own refusals.
 
+        A known capture key is skipped, except a declaration from a stream no leaf
+        of that key was declared from: declarations of one slot name and schema
+        share their key, and each origin is kept, so the refusal of one object
+        captured both ways does not depend on which declaration came first.
+
         Raises:
             InconsistentSourceError: Naming the slot and both leaves.
         """
         staged: list[CaptureLeaf] = []
         for stream, key in zip(inputs, input_keys, strict=True):
+            same_key = [
+                *self._capture_leaves.get(key, ()),
+                *(leaf for leaf in staged if leaf.capture_key == key),
+            ]
             if (
-                key in self._invocation_lut
-                or key in self._source_streams
-                or any(leaf.capture_key == key for leaf in staged)
-            ):
+                same_key or key in self._invocation_lut or key in self._source_streams
+            ) and not self._declared_from_new_origin(stream, same_key):
                 continue
             leaf = self._describe_capture_leaf(stream, key)
-            known = [*self._capture_leaves.values(), *staged]
+            known = [
+                *chain.from_iterable(self._capture_leaves.values()),
+                *staged,
+            ]
             self._refuse_one_object_twice(leaf, known)
             self._refuse_shared_node_hash(leaf, known)
             staged.append(leaf)
         return staged
+
+    @staticmethod
+    def _declared_from_new_origin(
+        stream: StreamProtocol, same_key: list[CaptureLeaf]
+    ) -> bool:
+        """Whether ``stream`` declares a known slot from a stream no leaf names."""
+        from orcapod.core.nodes.source_node import SourceNode
+
+        if not isinstance(stream, SourceNode):
+            return False
+        declared_from = stream._declared_from  # pyright: ignore[reportPrivateUsage]  # the stream the slot was declared from
+        origin = declared_from() if declared_from is not None else None
+        if origin is None:
+            return False
+        return not any(
+            leaf.leaf is not None and leaf.leaf() is origin for leaf in same_key
+        )
 
     def _describe_capture_leaf(self, stream: StreamProtocol, key: str) -> CaptureLeaf:
         """Describe a new leaf: the slot name and node hash compiling will give it."""

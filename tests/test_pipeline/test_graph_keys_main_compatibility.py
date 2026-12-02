@@ -126,6 +126,8 @@ def source(name: str, base: int, *, column: str = "x") -> DictSource:
 
 
 class FrozenClock(datetime):
+    """A clock fixed at 2026-01-01 UTC, so stored times compare."""
+
     @classmethod
     @override
     def now(cls, tz: tzinfo | None = None) -> datetime:
@@ -163,6 +165,20 @@ def rows(graph: Pipeline | PipelineJob) -> dict[str, Any]:
     return result
 
 
+def topological(dag: Any) -> list[str]:
+    """The DAG's topological order, checked, then normalized for comparison.
+
+    Every vertex appears once and every edge points forward in the traversal itself;
+    the labels are then sorted, since independent nodes may come in any valid order.
+    """
+    order = list(dag.topological_sort())
+    position = {id(node): number for number, node in enumerate(order)}
+    assert len(position) == len(order) == len(list(dag.nodes())), "a vertex repeated"
+    for up, down in dag.edges():
+        assert position[id(up)] < position[id(down)], (up.label, down.label)
+    return sorted(node.label for node in order)
+
+
 def listing(graph: Pipeline | PipelineJob) -> dict[str, Any]:
     """The public shape of a compiled graph, by label."""
     dag = graph.dag
@@ -171,9 +187,7 @@ def listing(graph: Pipeline | PipelineJob) -> dict[str, Any]:
         "kinds": {label: node.node_type for label, node in sorted(graph.nodes.items())},
         "dag_nodes": sorted(node.label for node in dag.nodes()),
         "edges": sorted([up.label, down.label] for up, down in dag.edges()),
-        "topological": [node.label for node in dag.topological_sort()]
-        if len(graph.nodes) < 2
-        else sorted(node.label for node in dag.topological_sort()),
+        "topological": topological(dag),
         "pipeline_hashes": {
             label: node.pipeline_hash().to_string()
             for label, node in sorted(graph.nodes.items())
@@ -184,6 +198,7 @@ def listing(graph: Pipeline | PipelineJob) -> dict[str, Any]:
 
 
 def saved(job: PipelineJob, path: Path) -> str:
+    """The job's saved file, with the library version pinned so bytes compare."""
     with patch("orcapod.__version__", "0.4.0"):
         job.save(path)
     return path.read_text()
@@ -243,6 +258,7 @@ def frozen_run(job: PipelineJob, mode: str) -> dict[str, Any]:
 
 
 def stored_tables(path: Path) -> dict[str, Any]:
+    """Every Delta table under *path*: its schema and its rows, sorted."""
     tables = {}
     for log in sorted(path.rglob("_delta_log")):
         table = DeltaTable(str(log.parent)).to_pyarrow_table()
@@ -285,7 +301,7 @@ def lifecycle_case(directory: Path, mode: str) -> dict[str, Any]:
         for label, node in sorted(loaded.nodes.items())
         if node.node_type != "source"
     }
-    run(loaded, mode, load_only=True)
+    outcome["loaded_summary"] = run(loaded, mode, load_only=True)
     outcome["loaded_rows"] = rows(loaded)
     with patch("orcapod.__version__", "0.4.0"):
         job.pipeline.save(directory / "pipeline.json")
@@ -387,11 +403,20 @@ class CommutativeJoin(Join):
 
 
 class OrderedJoin(Join):
+    """A custom operator that keeps its inputs in argument order."""
+
     def argument_symmetry(self, streams: Any) -> Any:
         return tuple(streams)
 
 
 def custom_operator_case(directory: Path, kind: str, mode: str) -> dict[str, Any]:
+    """Two custom joins without a node hash, captured, run and read.
+
+    Args:
+        directory: Unused; every case takes its working directory.
+        kind: ``commutative`` or ``ordered`` (a custom argument symmetry).
+        mode: ``sync`` or ``async``.
+    """
     operator_class = {"commutative": CommutativeJoin, "ordered": OrderedJoin}[kind]
     job = PipelineJob("custom", database=InMemoryArrowDatabase())
     with job:
@@ -411,7 +436,7 @@ def custom_operator_case(directory: Path, kind: str, mode: str) -> dict[str, Any
         label: caught(lambda label=label: job.nodes[label].node_hash())
         for label in ("ab", "ab_total")
     }
-    run(job, mode)
+    outcome["summary"] = run(job, mode)
     outcome["rows"] = rows(job)
     return outcome
 
@@ -512,6 +537,39 @@ def capture_case(case: str, receiver: str, order: str) -> dict[str, Any]:
     return outcome
 
 
+def two_declarations_case(receiver: str, order: str) -> dict[str, Any]:
+    """R-MIX after two declarations of one slot from two streams, in either order.
+
+    Two declarations of slot ``alias`` with one schema share a capture key: the
+    second adds no step of its own. Each origin is kept, so the later direct capture
+    of either origin is refused whichever declaration came first (CodeRabbit on PR
+    695: only the first origin was kept).
+    """
+    graph = (
+        PipelineJob("declarations", database=InMemoryArrowDatabase())
+        if receiver == "job"
+        else Pipeline("declarations")
+    )
+    shared, other = source("a", 3), source("other", 8)
+    declarations = [
+        SourceNode.from_stream(other, name="alias"),
+        SourceNode.from_stream(shared, name="alias"),
+    ]
+    if order == "shared-first":
+        declarations.reverse()
+    steps = [
+        lambda: double.pod(declarations[0], label="first"),
+        lambda: triple.pod(declarations[1], label="second"),
+        lambda: double.pod(shared, label="direct"),
+    ]
+    outcome: dict[str, Any] = {}
+    with graph:
+        for number, step in enumerate(steps, start=1):
+            outcome[f"step_{number}"] = caught(lambda: step() and None)
+    outcome["nodes"] = caught(lambda: sorted(graph.nodes))
+    return outcome
+
+
 def compiled_slot_remedies(shared: DictSource) -> dict[str, Any]:
     """The two remedies the compiled-slot refusal names, each in a fresh pipeline."""
 
@@ -593,12 +651,18 @@ def rewire_case(kind: str, receiver: str, route: str) -> dict[str, Any]:
         graph.compile()
         return sorted(graph.nodes)
 
-    return {
+    outcome = {
         "same": caught(lambda: set_upstreams(inputs)),
         "same_compile": caught(recompile),
         "other": caught(lambda: set_upstreams(replacement)),
-        "other_compile": caught(recompile),
     }
+    # Read right after the setter: the descriptor holds its first inputs, by identity.
+    kept = tuple(descriptor.upstreams)
+    outcome["inputs_kept"] = len(kept) == len(inputs) and all(
+        now is before for now, before in zip(kept, inputs, strict=True)
+    )
+    outcome["other_compile"] = caught(recompile)
+    return outcome
 
 
 def imported_mixed_case(receiver: str, case: str = "renamed") -> dict[str, Any]:
@@ -813,6 +877,15 @@ def require_no_write_failure(outcome: dict[str, Any]) -> None:
 
 
 def dispatch(args: list[str]) -> Any:
+    """Run one case in this interpreter.
+
+    Args:
+        args: The case name, then its arguments as text, in the order its function
+            takes them (``lifecycle`` and ``bind``: directory, mode, arrangement).
+
+    Returns:
+        The case's outcome, written as JSON by the worker for comparison.
+    """
     name, rest = args[0], args[1:]
     if name in ("lifecycle", "bind"):
         CASE_SETTINGS["arrangement"] = rest[2]
@@ -824,6 +897,8 @@ def dispatch(args: list[str]) -> Any:
         return membership_case(rest[0])
     if name == "capture":
         return capture_case(rest[0], rest[1], rest[2])
+    if name == "two-declarations":
+        return two_declarations_case(rest[0], rest[1])
     if name == "rewire":
         return rewire_case(rest[0], rest[1], rest[2])
     if name == "imported-mixed":
@@ -840,6 +915,7 @@ def dispatch(args: list[str]) -> Any:
 
 
 def no_failed_rows(summary: dict[str, list[int]]) -> bool:
+    """Whether no node of a run summary (``run``'s counts) reports a failed row."""
     return all(counts[2] == 0 for counts in summary.values())
 
 
@@ -857,6 +933,7 @@ def test_lifecycle_rows_stores_and_saved_bytes_match_main(
         for row in map(eval, branch["rows"]["double_a"])
     ) == [(1, "p", 6), (2, "q", 8)]
     assert no_failed_rows(branch["summary"])
+    assert no_failed_rows(branch["loaded_summary"])
     assert branch["recompiled"]["dag_is_orca_dag"] is True
     require_no_write_failure(branch)
     assert branch == probe(main_package, *args, cwd=tmp_path / "main")
@@ -886,6 +963,8 @@ def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
         for row in map(eval, branch["rebind"][-1][1]["rows"]["left_doubled"])
     ) == [(1, "p", 60), (2, "q", 62)]
     assert branch["own_node"][0] == "SourceSpecMismatchError"
+    # The saved bytes are compared, never two equal save errors.
+    assert branch["saved"][0] == "ok", branch["saved"]
     require_no_write_failure(branch)
     assert branch == probe(main_package, *args, cwd=tmp_path / "main")
 
@@ -898,6 +977,7 @@ def test_custom_operators_keep_main_nodes_and_rows(
     branch, main = both(main_package, "custom", str(tmp_path), kind, mode)
     if kind == "ordered":
         assert {"ab_total", "ba_total"} <= set(branch["listing"]["labels"])
+    assert no_failed_rows(branch["summary"])
     # S1: main's exact ValueError, never another error type.
     assert {error[0] for error in branch["node_hash"].values()} == {"ValueError"}
     require_no_write_failure(branch)
@@ -1013,8 +1093,33 @@ def test_capture_refusals_differ_from_main_as_accepted(
         # The remedies the refusal names work, here as on main (F2).
         assert branch["remedies"] == main["remedies"]
         assert all(result[0] == "ok" for result in branch["remedies"].values())
-    # The graph keeps what the first capture recorded, as main does before it.
+    # The graph keeps what the first capture recorded and nothing of the refused one.
+    first = "slot" if order == "forward" else "direct"
     assert branch["nodes"][0] == "ok"
+    assert first in branch["nodes"][1] and second not in branch["nodes"][1]
+
+
+@pytest.mark.parametrize("order", ["other-first", "shared-first"])
+@pytest.mark.parametrize("receiver", ["pipeline", "job"])
+def test_every_declared_origin_is_kept_for_the_r_mix_refusal(
+    main_package: Path, receiver: str, order: str
+) -> None:
+    """The refusal does not depend on which of two declarations came first."""
+    branch, main = both(main_package, "two-declarations", receiver, order)
+    for side in (branch, main):
+        assert side["step_1"] == side["step_2"] == ["ok", None]
+    assert branch["step_3"] == [
+        "InconsistentSourceError",
+        "While capturing step 'direct': "
+        + CAPTURE_REFUSALS["R-MIX"].format(first="alias", second="a"),
+    ]
+    # Main accepts the direct capture.
+    assert main["step_3"] == ["ok", None]
+    assert branch["nodes"][0] == main["nodes"][0] == "ok"
+    assert {"alias", "first", "second"} <= set(branch["nodes"][1])
+    # Auto-select labels are numbered by how many there are, so compare the rest.
+    assert {"a", "direct"} <= set(main["nodes"][1])
+    assert not {"a", "direct"} & set(branch["nodes"][1])
 
 
 @pytest.mark.parametrize("route", ["capture", "import"])
@@ -1036,7 +1141,9 @@ def test_rewire_87_differs_from_main_as_accepted(
         "input is ITL-1847.",
     ]
     assert main["other"] == ["ok", None]
-    # Refused, the step keeps its inputs: the graph compiles as before.
+    # Refused, the step keeps its inputs, the same objects, and compiles as before.
+    assert branch["inputs_kept"] is True
+    assert main["inputs_kept"] is False
     assert branch["other_compile"] == branch["same_compile"]
 
 

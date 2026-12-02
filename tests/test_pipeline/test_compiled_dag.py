@@ -291,3 +291,62 @@ def test_node_hashes_are_checked_before_the_dag_is_built(
             Pipeline.load(path)
     assert calls and calls[-1] == "build"
     assert "check" in calls[: calls.index("build")]
+
+
+def test_job_dags_are_built_in_bulk(tmp_path: Path) -> None:
+    """A job's blueprint and a loaded job build their DAGs with one check.
+
+    CodeRabbit on PR 695: inserting vertex by vertex reads every held vertex's node
+    hash at each insertion, which is quadratic in the number of nodes.
+    """
+    from orcapod import PipelineJob, function_pod
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.pipeline.job import PipelineJob as JobClass
+    from orcapod.sources import DictSource
+
+    @function_pod(output_keys="doubled")
+    def double(x: int) -> int:
+        return 2 * x
+
+    @function_pod(output_keys="tripled")
+    def triple(x: int) -> int:
+        return 3 * x
+
+    database = InMemoryArrowDatabase()
+    job = PipelineJob("bulk", database=database)
+    with job:
+        for name in ("a", "b"):
+            data = DictSource(
+                [{"id": 1, "x": 1}, {"id": 2, "x": 2}],
+                source_id=name,
+                tag_columns=["id"],
+                tag_only_columns=True,
+            )
+            double.pod(data, label=f"double_{name}")
+            triple.pod(data, label=f"triple_{name}")
+    path = tmp_path / "job.json"
+    checks: list[int] = []
+    check = JobClass._require_one_node_per_graph_key  # pyright: ignore[reportPrivateUsage]  # counted below
+
+    def counted(nodes: Any, keys: Any) -> None:
+        checks.append(len(nodes))
+        check(nodes, keys)
+
+    refuse = AssertionError("a job DAG was built vertex by vertex")
+    with (
+        patch.object(CompiledDAG, "add_node", side_effect=refuse),
+        patch.object(CompiledDAG, "add_edge", side_effect=refuse),
+        patch.object(
+            JobClass, "_require_one_node_per_graph_key", staticmethod(counted)
+        ),
+    ):
+        blueprint = job.pipeline
+        job.save(path)
+        loaded = PipelineJob.load(path, database=database)
+    assert sorted(node.label for node in blueprint.dag.nodes()) == sorted(
+        blueprint.nodes
+    )
+    assert sorted(node.label for node in loaded.dag.nodes()) == sorted(loaded.nodes)
+    assert len(list(loaded.dag.edges())) == len(list(job.dag.edges()))
+    # Every DAG built was checked as a whole, once per build.
+    assert checks and all(count == len(job.nodes) for count in checks)

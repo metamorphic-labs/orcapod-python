@@ -7,7 +7,7 @@ import enum
 import logging
 import sys
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
@@ -38,6 +38,7 @@ from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import CompiledDAG, OrcaDAG
 from orcapod.pipeline.graph_keys import (
     compiled_graph_key,
+    defined_node_hash,
     is_legacy_graph_key,
     legacy_graph_key,
     shared_graph_keys,
@@ -81,7 +82,6 @@ from orcapod.utils.database_errors import (
 from orcapod.utils.schema_utils import ReservedColumnNameError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
     from types import FrameType
 
@@ -1169,11 +1169,13 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
         # Build _node_graph (OrcaDAG with node objects as vertices).
         # node_map here contains GraphNode objects (blueprint nodes).
-        bp_dag: OrcaDAG = CompiledDAG()
-        for node in pipeline._persistent_node_map.values():
-            bp_dag.add_node(node)
-        for up_h, down_h in new_graph_edges:
-            bp_dag.add_edge(new_node_map[up_h], new_node_map[down_h])
+        bp_dag: OrcaDAG = _checked_compiled_dag(
+            pipeline._persistent_node_map,
+            (
+                (new_node_map[up_h], new_node_map[down_h])
+                for up_h, down_h in new_graph_edges
+            ),
+        )
         pipeline._node_graph = bp_dag
 
         # The blueprint's graph keys (ITL-1848): each node's node hash, or its
@@ -2704,16 +2706,18 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # Stored views read the persistent nodes directly. Check for shadowed
         # steps if a load-only run builds an execution graph to fill live views.
         job._publish_graph_keys(pipeline._graph_key_of)  # pyright: ignore[reportPrivateUsage]  # the loaded pipeline's graph keys
-        job_dag: OrcaDAG = CompiledDAG()
         for node in job._persistent_node_map.values():
             if isinstance(node, RunHoldingNode):
                 node._set_pipeline_job(job)  # pyright: ignore[reportPrivateUsage]  # restored node provenance
-            job_dag.add_node(node)
-        for u_hash, v_hash in job._graph_edges:
-            u_node = job._persistent_node_map.get(u_hash)
-            v_node = job._persistent_node_map.get(v_hash)
-            if u_node is not None and v_node is not None:
-                job_dag.add_edge(u_node, v_node)
+        persistent = job._persistent_node_map
+        job_dag: OrcaDAG = _checked_compiled_dag(
+            persistent,
+            (
+                (persistent[u_hash], persistent[v_hash])
+                for u_hash, v_hash in job._graph_edges
+                if u_hash in persistent and v_hash in persistent
+            ),
+        )
         job._node_graph = job_dag
 
         if effective_database is not None:
@@ -2727,3 +2731,31 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             job._run_id = run_id
 
         return job
+
+
+def _checked_compiled_dag(
+    nodes: Mapping[str, Any], edges: Iterable[tuple[Any, Any]]
+) -> CompiledDAG[Any]:
+    """A compiled DAG of *nodes*, their node hashes checked once (ITL-1848).
+
+    Reads each node's node hash once, refuses two distinct nodes with one node hash
+    before anything is built, then builds the DAG without reading them again (a
+    vertex-by-vertex ``add_node`` reads every held vertex's node hash each time).
+
+    Args:
+        nodes: The vertices by key, in insertion order.
+        edges: The edges, as pairs of vertices among *nodes*.
+
+    Raises:
+        InconsistentSourceError: If two distinct nodes share one node hash.
+    """
+    unique: dict[str, Any] = {}
+    seen: set[int] = set()
+    for key, node in nodes.items():
+        if id(node) not in seen:
+            seen.add(id(node))
+            unique[key] = node
+    PipelineJob._require_one_node_per_graph_key(  # pyright: ignore[reportPrivateUsage]  # the one uniqueness rule
+        unique, {key: defined_node_hash(node) for key, node in unique.items()}
+    )
+    return CompiledDAG._from_checked(unique.values(), edges)  # pyright: ignore[reportPrivateUsage]  # node hashes checked just above
