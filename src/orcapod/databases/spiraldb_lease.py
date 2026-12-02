@@ -146,7 +146,7 @@ def _open(
     """Open the latest snapshot of a generation by name."""
     return cast(
         "_KeyedTable | None",
-        sdk.open_keyed_table(
+        sdk._open_keyed_table(
             client, project_id, dataset, spiral_lease_table_name(generation)
         ),
     )
@@ -222,8 +222,11 @@ def _claim_generation(
     name = spiral_lease_table_name(generation)
     key_schema = pa.schema([pa.field(key, pa.large_string(), nullable=False)])
     try:
-        claimed = client.project(project_id).create_keyed_table(
-            dataset, name, key_schema, exist_ok=False
+        claimed = cast(
+            "_KeyedTable",
+            sdk._create_keyed_table(
+                client, project_id, dataset, name, key_schema, exist_ok=False
+            ),
         )
     except Exception as exc:
         location = f"dataset {dataset!r} at generation {generation}"
@@ -322,7 +325,7 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
 def _held_table(client: _Client, lease: Lease) -> _KeyedTable:
     """Reopen the lease by ID and verify that it belongs to this process and token."""
     sdk.require_same_process(lease.pid)
-    table = client.keyed_table_by_id(lease.table_id)
+    table = cast("_KeyedTable", sdk._open_keyed_table_by_id(client, lease.table_id))
     if table.resource_id != lease.table_id or _key(table) != lease.key:
         raise LeaseError(f"SpiralDB lease table ID {lease.table_id!r} changed identity")
     return table
@@ -356,7 +359,7 @@ def _write_release(client: _Client, table: _KeyedTable, key: str) -> None:
         _ = table.append(_row(key, _RELEASED))
     except Exception as exc:
         try:
-            latest = client.keyed_table_by_id(table_id)
+            latest = cast("_KeyedTable", sdk._open_keyed_table_by_id(client, table_id))
             if (
                 latest.resource_id == table_id
                 and _key(latest) == key
@@ -407,7 +410,7 @@ def clear(client: _Client, table_id: str, *, confirm_writer_stopped: bool) -> No
         raise ValueError(
             "Confirm that the writer has stopped before clearing its lease"
         )
-    table = client.keyed_table_by_id(table_id)
+    table = cast("_KeyedTable", sdk._open_keyed_table_by_id(client, table_id))
     if table.resource_id != table_id:
         raise LeaseError(f"Could not verify SpiralDB lease table ID {table_id!r}")
     _mark_released(client, table, _key(table))

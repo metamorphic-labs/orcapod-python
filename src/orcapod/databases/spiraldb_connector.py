@@ -168,7 +168,45 @@ def _service_call(doing: str, health: _Health | None = None) -> Iterator[None]:
         raise
 
 
-def open_keyed_table(
+# spiral-sdk 0.16.79 and later warn on every keyed-table open, attributed to the module
+# that calls the SDK (``stacklevel=3``): this one, for every open Orcapod makes. Orcapod
+# reads and writes keyed tables until it moves to spiral-sdk's Table format (ITL-1846), so
+# this one message is ignored for this module's own opens only: a user's own call to the
+# SDK, another message, and another category still warn.
+_KEYED_TABLE_DEPRECATION = r"Keyed tables are deprecated\.\Z"
+_THIS_MODULE = re.escape(__name__) + r"\Z"
+# The filter as ``warnings.filterwarnings`` stores it, to find it in ``warnings.filters``.
+_KEYED_TABLE_FILTER = (
+    "ignore",
+    re.compile(_KEYED_TABLE_DEPRECATION, re.IGNORECASE),
+    DeprecationWarning,
+    re.compile(_THIS_MODULE),
+    0,
+)
+
+
+def _ignore_keyed_table_deprecation() -> None:
+    """Ignore spiral-sdk's keyed-table deprecation for this module's own opens.
+
+    Called before each open, not once at import: a ``warnings.catch_warnings`` block
+    (pytest wraps every test in one) drops a filter added inside it. The first matching
+    filter wins, so the filter is kept FIRST, not merely present: a filter added after
+    an earlier open (``simplefilter("error")``, ``pytest.warns``, a recording
+    ``catch_warnings``) would otherwise rank ahead of it. ``filterwarnings`` removes the
+    older copy before inserting at the front, so the list never grows; in steady state
+    the filter is already first and the list does not change. No ``catch_warnings``
+    here: it swaps the process-wide filter list and is not safe with threads.
+    """
+    if not warnings.filters or warnings.filters[0] != _KEYED_TABLE_FILTER:
+        warnings.filterwarnings(
+            "ignore",
+            message=_KEYED_TABLE_DEPRECATION,
+            category=DeprecationWarning,
+            module=_THIS_MODULE,
+        )
+
+
+def _open_keyed_table(
     client: Any,
     project_id: str,
     dataset: str,
@@ -190,11 +228,57 @@ def open_keyed_table(
     """
     with _service_call(f"open table {project_id}/{dataset}/{name}", health):
         try:
+            _ignore_keyed_table_deprecation()
             return client.keyed_table(project_id, dataset, name)
         except sp.SpiralError as exc:
             if str(exc).strip() != f"resource not found: {project_id}.{dataset}.{name}":
                 raise
             return None
+
+
+def _open_keyed_table_by_id(client: Any, table_id: str, asof: int | None = None) -> Any:
+    """Open a keyed table by its id, at version ``asof`` or the latest.
+
+    The one place Orcapod opens a keyed table by id, covered by the same filter as its
+    opens by name; the SDK's errors are raised as they are.
+
+    Args:
+        client: The spiral-sdk client.
+        table_id: The table's immutable id.
+        asof: The version to open, or ``None`` for the latest.
+    """
+    _ignore_keyed_table_deprecation()
+    if asof is None:
+        return client.keyed_table_by_id(table_id)
+    return client.keyed_table_by_id(table_id, asof=asof)
+
+
+def _create_keyed_table(
+    client: Any,
+    project_id: str,
+    dataset: str,
+    name: str,
+    key_schema: pa.Schema,
+    *,
+    exist_ok: bool,
+) -> Any:
+    """Create a keyed table and return it, with the SDK's errors as they are.
+
+    The one place Orcapod creates a keyed table, so that its creation is attributed to
+    this module and covered by the same filter as its opens (ITL-1837).
+
+    Args:
+        client: The spiral-sdk client.
+        project_id: The project.
+        dataset: The dataset.
+        name: The table.
+        key_schema: Its key columns, in key order.
+        exist_ok: Whether a table already there with these key columns is returned.
+    """
+    _ignore_keyed_table_deprecation()
+    return client.project(project_id).create_keyed_table(
+        dataset, name, key_schema, exist_ok=exist_ok
+    )
 
 
 def _warn_unrecorded(table: str, table_id: str) -> None:
@@ -669,8 +753,10 @@ class SpiralDBTable:
         opened = self._versions.get(str(asof))
         if opened is None:
             with self._connector._service_call("open a version of", self._table_name):  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                opened = self._connector._client.keyed_table_by_id(  # pyright: ignore[reportPrivateUsage]  # owns the handle
-                    self.table_id, asof=asof
+                opened = _open_keyed_table_by_id(
+                    self._connector._client,  # pyright: ignore[reportPrivateUsage]  # owns the handle
+                    self.table_id,
+                    asof,
                 )
             self._versions[str(asof)] = opened
         return opened
@@ -916,7 +1002,9 @@ class SpiralDBConnector:
         self._schemas = SchemaTable(
             project_id,
             dataset,
-            lambda: open_keyed_table(client, project_id, dataset, SCHEMA_TABLE, health),
+            lambda: _open_keyed_table(
+                client, project_id, dataset, SCHEMA_TABLE, health
+            ),
             lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
             _kept_rows_for(_api_url(overrides), project_id, dataset),
         )
@@ -1005,7 +1093,7 @@ class SpiralDBConnector:
             or "." in table_name
         ):
             raise SpiralDBTableNotFoundError(missing)
-        table = open_keyed_table(
+        table = _open_keyed_table(
             self._client, self._project_id, self._dataset, table_name, self._health
         )
         if table is None:

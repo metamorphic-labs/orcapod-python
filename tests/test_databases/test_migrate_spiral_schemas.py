@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -218,6 +219,32 @@ def test_dry_run_and_write_skip_lease_generations(
     assert recorded == plan
     tool.write(args)
     tool.verify(args)
+
+
+def test_the_dry_run_reads_raise_no_keyed_table_deprecation(
+    tool: ModuleType, project: Any
+) -> None:
+    """The dry run's reads of each table go through the connector, which ignores the
+    SDK's keyed-table deprecation for its own opens, after an earlier open too."""
+    fake.migrate("p", dict.fromkeys(_TABLES, _WRITTEN), "one")
+    connector = SpiralDBConnector("p", "one")
+    _ = connector.lookup_table("trials")  # an earlier open, before the error filter
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        for name in _TABLES:
+            described = tool.describe_table(connector, "p", "one", name)
+            assert described["row"]["table_name"] == name
+
+
+def test_the_write_and_verify_raise_no_keyed_table_deprecation(
+    tool: ModuleType, args: argparse.Namespace
+) -> None:
+    """The write opens each planned table and creates each schema table through the
+    connector's helpers, never the SDK directly, so neither warns."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        tool.write(args)
+        tool.verify(args)
 
 
 @pytest.mark.parametrize("stop_after", [1, 2, 3, 4])

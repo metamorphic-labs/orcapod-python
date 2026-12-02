@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -48,6 +49,24 @@ def test_take_check_release_and_retake(client: fake.FakeClient) -> None:
     check(client, second)
     with pytest.raises(LeaseError, match="released"):
         check(client, first)
+
+
+def test_lease_operations_raise_no_keyed_table_deprecation(
+    client: fake.FakeClient,
+) -> None:
+    """Every keyed-table open and create of a lease goes through the connector's
+    helpers, which ignore the SDK's keyed-table deprecation for their own calls, also
+    after an earlier open made before the error filter."""
+    earlier = acquire(client, _PROJECT, _DATASET, owner="earlier run")
+    release(client, earlier)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        lease = acquire(client, _PROJECT, _DATASET, owner="checked run")
+        check(client, lease)
+        release(client, lease)
+        clear(client, lease.table_id, confirm_writer_stopped=True)
+        with pytest.raises(LeaseError, match="released"):
+            check(client, lease)
 
 
 def test_crashed_holder_refuses_until_manually_cleared(client: fake.FakeClient) -> None:

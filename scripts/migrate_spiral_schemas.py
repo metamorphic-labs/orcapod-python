@@ -345,7 +345,10 @@ def require_unchanged(
     rows: list[Any],
 ) -> None:
     """Refuse unless every table of the dataset is as the plan found it."""
-    from orcapod.databases.spiraldb_connector import _list_keyed_tables
+    from orcapod.databases.spiraldb_connector import (
+        _list_keyed_tables,
+        _open_keyed_table,
+    )
     from orcapod.databases.spiraldb_schema_table import (
         compared_columns,
         describe_difference,
@@ -361,8 +364,10 @@ def require_unchanged(
             f"{sorted(set(names) ^ set(planned))}"
         )
     for table, row in zip(tables, rows):
-        handle = client.keyed_table(project, dataset, row.table_name)
+        handle = _open_keyed_table(client, project, dataset, row.table_name)
         where = f"{dataset}/{row.table_name}"
+        if handle is None:
+            raise MigrationError(f"{where} was removed since it was listed")
         if handle.resource_id != row.table_id:
             raise MigrationError(f"{where} is another table than in the dry run")
         if int(handle.version_id) != table["row"]["captured_version"]:
@@ -413,13 +418,13 @@ def require_own_schema_table(
 ) -> Any | None:
     """Return the dataset's schema table when this plan's write created it, ``None`` when
     there is none yet; refuse any other."""
-    from orcapod.databases.spiraldb_connector import open_keyed_table
+    from orcapod.databases.spiraldb_connector import _open_keyed_table
 
     if planned["schema_table"] is not None:
         raise MigrationError(
             f"{dataset}: {SCHEMA_TABLE} existed at the dry run ({planned['schema_table']})"
         )
-    table = open_keyed_table(client, args.project, dataset, SCHEMA_TABLE)
+    table = _open_keyed_table(client, args.project, dataset, SCHEMA_TABLE)
     noted = read_note(args).get(dataset)
     if (
         table is not None
@@ -448,10 +453,10 @@ def require_own_schema_table(
 
 def open_rows(client: Any, project: str, dataset: str) -> tuple[dict[str, Any], Any]:
     """Return the schema table's rows by table id and its marker, as stored now."""
-    from orcapod.databases.spiraldb_connector import open_keyed_table
+    from orcapod.databases.spiraldb_connector import _open_keyed_table
     from orcapod.databases.spiraldb_schema_table import read_rows, require_schema_table
 
-    table = open_keyed_table(client, project, dataset, SCHEMA_TABLE)
+    table = _open_keyed_table(client, project, dataset, SCHEMA_TABLE)
     if table is None or not require_schema_table(table):
         return {}, None
     return read_rows(table.scan().to_table().to_pylist())
@@ -462,6 +467,7 @@ def write(args: argparse.Namespace) -> None:
     import pyarrow as pa
 
     from orcapod.databases import spiraldb_schema_table as st
+    from orcapod.databases.spiraldb_connector import _create_keyed_table
 
     plan = read_plan(args.plan)
     require_scope(plan, args)
@@ -502,8 +508,13 @@ def write(args: argparse.Namespace) -> None:
             # Created once, exclusively; the note is there before and after.
             write_note(args, dataset, CREATING)
             try:
-                handle = client.project(project).create_keyed_table(
-                    dataset, SCHEMA_TABLE, st.KEY_SCHEMA, exist_ok=False
+                handle = _create_keyed_table(
+                    client,
+                    project,
+                    dataset,
+                    SCHEMA_TABLE,
+                    st.KEY_SCHEMA,
+                    exist_ok=False,
                 )
             except Exception as exc:
                 if "status 409" not in str(exc):
