@@ -546,6 +546,13 @@ from the saved login. With neither, Orcapod raises `SpiralDBSignInError` instead
 the client start a sign-in. A saved login that has expired is not detected: the client may
 then print a sign-in prompt and wait. Stop it and run `uv run spiral login` again.
 
+The SpiralDB sources of one process that use one service address and one sign-in share one
+spiral-sdk client, and a dataset's schema table is read once for each of its versions: a new
+source of an already-read dataset opens the schema table to see its version, and reads it
+again only when the version moved. A changed environment or saved login, or a client one of
+whose calls failed, gives the next new source a new client. Closing a source affects no other;
+the client goes with the last source that uses it, and a forked process starts with none.
+
 Orcapod only reads SpiralDB for now. Writing a SpiralDB table (`SpiralDBConnector`, or a job
 whose database is on one) raises `SpiralDBWriteNotSupportedError`; store a job's results in
 another database, such as `DeltaTableDatabase`.
@@ -640,12 +647,36 @@ print(first.row_count_estimate)  # rows in the whole table; reads every key to c
   metadata lookup; it reads no row and moves nothing). `check_for_new_data()`, which every
   run calls first, moves the pin. `head()` and the preview never ask.
 
+**Reading only the columns a selection keeps.** A column selection placed directly on the
+source (`select_data_columns`, `drop_data_columns`, `select_columns`, `drop_columns`, or the
+selection a function pod adds before itself for columns it does not take) asks SpiralDB for
+the columns it keeps, so a wide column it drops (images, long arrays) is never transferred.
+Every tag column, every key column and the columns of a `where` condition are still read.
+This is only how the rows are read: the result, its hashes, schema and record ids are those
+of the whole read followed by the selection. In a pipeline job, a source node reads only
+the columns its steps keep when every step that reads it directly is a `select_data_columns`
+or `select_columns` (several such steps read the union of their columns); any other step on
+the source (a drop, a join, a function pod given the source's every column) means the whole
+table is read. With `run_async()`, the narrowed rows are read and sent batch by batch, as a
+whole read's are: the first row reaches the next step before the scan ends, and one batch
+is held at a time. The job's rows, stored rows, hashes and stored paths are the same either way.
+The source node's own output, as an orchestrator collects it (`node_outputs`), still stands
+for every column: reading it whole (its `as_table()`, its rows, or any read that needs the
+columns the selections left out) reads the source again, whole, the first time, and so
+transfers those columns after all. That read is of the version the run used, also after
+a later check or run has pinned a newer version, so it gives the rows a whole read gave
+when the run made the output. Describing that output reads nothing: its keys, schemas,
+hashes, `explain()` and a `head(0)` that asks for no row hash, and a step built on it reads only when its own rows
+are read.
+
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:
 `limit=`, `where=`, or a larger `max_rows` (`max_rows=None` removes the cap). When nothing
 but `limit=` bounds the read, the source decides before it hands on any row, by counting the
 table's keys. SpiralDB keeps no row count of a keyed table, so the count is a read of one key
-column; it stops one past the cap and is remembered for the version. The cap is there
+column; it stops one past the cap and is remembered for the version. `as_table()` hands on no
+row before it ends, so it does not count first: it reads at most one row past the cap and
+raises the same error. The cap is there
 because a pipeline job keeps every row it processes in memory, about 5 KB per row for each
 node, so 100,000 rows cost about 0.5 GB per node. A table of millions of rows can be iterated
 with `max_rows=None`, but it cannot yet be run through a job on a laptop.

@@ -215,6 +215,7 @@ class AsyncPipelineOrchestrator:
         from orcapod.core.operators.static_output_pod import (
             rows_on_read,
         )
+        from orcapod.pipeline.column_demand import read_columns
         from orcapod.pipeline.observer import NoOpObserver
 
         run_id = run_id or str(uuid.uuid4())
@@ -273,9 +274,16 @@ class AsyncPipelineOrchestrator:
                     collectors[node] = []
                     bindings_at_collection[id(node)] = capture_output_bindings(node)
 
+            # A source node that sent a narrowed read's rows (ITL-1798): its output is
+            # the whole one it returned, never the narrowed rows collected.
+            whole_outputs: dict[int, StreamProtocol] = {}
+
             def collected_output(
                 rows: list[tuple[TagProtocol, DataProtocol]], node: StreamProtocol
             ) -> StreamProtocol:
+                whole = whole_outputs.get(id(node))
+                if whole is not None:
+                    return whole
                 return rows_on_read(
                     rows, node, bindings=bindings_at_collection[id(node)]
                 )
@@ -307,7 +315,14 @@ class AsyncPipelineOrchestrator:
                             tg,
                             failed_nodes,
                             node,
-                            node.async_execute(writer, observer=effective_observer),
+                            _source_execution(
+                                node,
+                                writer,
+                                effective_observer,
+                                graph,
+                                read_columns,
+                                whole_outputs,
+                            ),
                         )
                     elif is_function_node(node) or is_side_effect_function_node(node):
                         predecessors = in_edges.get(node, [])
@@ -405,6 +420,32 @@ class AsyncPipelineOrchestrator:
             # A failing on_run_end must not replace a failed database read or write.
             with keep_database_error(database_error, "Observer on_run_end"):
                 effective_observer.on_run_end(run_id)
+
+
+async def _source_execution(
+    node: Any,
+    writer: Any,
+    observer: Any,
+    graph: Any,
+    read_columns: Callable[[Any, Any], frozenset[str] | None],
+    whole_outputs: dict[int, Any],
+) -> None:
+    """A source node's ``async_execute``, given its successors' columns when known
+    (ITL-1798); without them, called exactly as before.
+
+    When the node sends a narrowed read's rows, it returns its whole output, recorded
+    in ``whole_outputs`` (by the node's id): the run's collected output for the node
+    is that, never the narrowed rows its successors received.
+    """
+    demand = read_columns(node, graph)
+    if demand is None:
+        await node.async_execute(writer, observer=observer)
+        return
+    whole = await node.async_execute(writer, observer=observer, read_columns=demand)
+    if whole is not None:
+        whole_outputs[id(node)] = whole
+        if isinstance(writer, _CollectingWriter):
+            writer.discard_collected()
 
 
 def _run_on_own_thread(
@@ -835,6 +876,10 @@ class _CollectingWriter:
 
     async def close(self) -> None:
         await self._writer.close()
+
+    def discard_collected(self) -> None:
+        """Forget the items collected: the node's output is held elsewhere."""
+        self._collector.clear()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._writer, name)

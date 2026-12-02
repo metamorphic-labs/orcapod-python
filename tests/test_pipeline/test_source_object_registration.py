@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod, side_effect_pod
@@ -18,6 +19,7 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import CSVSource, DictSource
+from orcapod.types import ColumnConfig
 
 Orchestrator = type[AsyncPipelineOrchestrator] | type[SyncPipelineOrchestrator]
 ORCHESTRATORS = [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
@@ -1569,6 +1571,22 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
 
         @property
         def row_limit(self) -> int | None:
+            return None
+
+        def projected_table(
+            self,
+            data_columns: Collection[str],
+            *,
+            columns: ColumnConfig | dict[str, Any] | None = None,
+        ) -> pa.Table | None:
+            return None
+
+        def projected_batch_streams(
+            self, data_columns: Collection[str]
+        ) -> Iterator[StreamProtocol] | None:
+            return None
+
+        def pinned_snapshot(self) -> SourceProtocol | None:
             return None
 
         def to_config(

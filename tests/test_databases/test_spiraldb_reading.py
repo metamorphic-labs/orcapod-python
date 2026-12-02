@@ -6,6 +6,7 @@ review findings (B2, B3, B4, B9).
 
 from __future__ import annotations
 
+import gc
 import asyncio
 import datetime as dt
 import math
@@ -438,6 +439,11 @@ def test_a_preview_counts_no_further_than_its_bound(
     assert head.total_rows == 3
     monkeypatch.setattr(SpiralDBTableSource, "_preview_reads_rows", True)
     fake.count_log.clear()
+    # The count above is kept by the client of the process while a source holds it
+    # (ITL-1457): release it, so this preview counts.
+    source.close()
+    del source, head
+    gc.collect()
     head = SpiralDBTableSource("p", "units", max_rows=1, tag_only_columns=True).head(2)
     assert [c.limit for c in fake.count_log] == [3]
     assert (head.total_rows, "more than 2" in head.header()) == (None, True)

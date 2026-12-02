@@ -965,3 +965,40 @@ def test_references_record_the_service_and_read_through_it(
     _ = entries[1].read(client=given)
     assert asked == []
     assert opened == [entries[1].table_id]
+
+
+@pytest.mark.parametrize(
+    "selected", [["rate"], ["vector", "rate"], ["label", "embeddings", "vector"]]
+)
+def test_a_projected_read_places_the_references_as_the_whole_read(
+    stored: dict[str, Any], selected: list[str]
+):
+    """A read of some data columns (ITL-1776, merged into this PR) scans no encoded
+    column, and each reference it keeps is in its place with the whole read's values."""
+    from orcapod import PipelineJob
+    from orcapod.core.streams.arrow_table_stream import pending_whole_read
+    from orcapod.databases import InMemoryArrowDatabase
+
+    config = {"source": True, "system_tags": True}
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with job:
+            _source().select_data_columns(selected, label="sel")
+        node = next(n for n in job.nodes.values() if n.node_type == "source")
+        whole = node.execute().as_table(columns=config)
+        fake_spiral_sdk.scan_log.clear()
+        read = pending_whole_read(node.execute(read_columns=selected))
+        assert read is not None
+        narrowed = read.projected_table(selected, columns=config)
+
+    assert narrowed is not None
+    unread = [c for c in ("rate", "label", "vector", "embeddings") if c not in selected]
+    expected = whole.drop_columns(
+        unread + [f"{constants.SOURCE_PREFIX}{c}" for c in unread]
+    )
+    assert narrowed.schema.equals(expected.schema, check_metadata=True)
+    assert narrowed.equals(expected)
+    for record in fake_spiral_sdk.scan_log:
+        assert record.columns is not None
+        assert not {"vector", "embeddings"} & set(record.columns)

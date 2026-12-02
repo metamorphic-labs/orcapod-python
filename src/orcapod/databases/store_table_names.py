@@ -12,6 +12,52 @@ SPIRAL_TABLE_NAME_LABEL = "spiral_table_name_v1"
 STORE_TABLE_NAME_PREFIX = "o1_"
 
 
+def require_store_path_domain(path: Sequence[str]) -> tuple[str, ...]:
+    """Refuse a path outside the SpiralDB store's component syntax.
+
+    A SpiralDB store table's full path is at least one component, and every component
+    is a non-empty ``str`` (not a subclass) with a UTF-8 form that holds neither ``/``
+    nor NUL. Every writer and reader of a SpiralDB store table's identity record and
+    manifest applies it, so they accept and refuse the same component syntax. It is
+    the SpiralDB store's rule only: the other databases keep their own path rules (the
+    in-memory store accepts a lone surrogate or a ``str`` subclass, the Delta store
+    refuses a quoted component). Naming (``store_table_path_json``) encodes any path of
+    strings.
+
+    A path inside this syntax can still be refused for its size: each entry of the
+    identity record is capped at SpiralDB's entry limit
+    (``spiral_store_identity.MAX_METADATA_ENTRY_BYTES``, 8,192 bytes), so an
+    8,192-character component is valid here, round-trips through the chunked manifest,
+    and is refused by ``spiral_store_identity.store_table_metadata``.
+
+    Args:
+        path: The store's base path followed by its record path.
+
+    Returns:
+        The path, as a tuple.
+
+    Raises:
+        ValueError: If the path is outside the domain, naming the component.
+    """
+    components = tuple(path)
+    if not components:
+        raise ValueError("a store table path has at least one component")
+    for component in components:
+        if type(component) is not str or not component:
+            raise ValueError(f"a store table path component is {component!r}")
+        if "/" in component or "\0" in component:
+            raise ValueError(
+                f"a store table path component holds '/' or NUL: {component!r}"
+            )
+        try:
+            _ = component.encode()
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"a store table path component is not UTF-8 text: {component!r}"
+            ) from exc
+    return components
+
+
 def store_table_path_json(path: Sequence[str]) -> bytes:
     """Encode the full store path as a compact UTF-8 JSON array.
 
