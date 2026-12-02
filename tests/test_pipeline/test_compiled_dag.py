@@ -1,0 +1,141 @@
+"""``CompiledDAG`` keeps node hashes unique (ITL-1848, rule iii).
+
+The vertices here stand in for pipeline nodes: they compare equal by their node hash,
+as two nodes built from one pod and one input do, and their node hash can move after
+insertion, as the compiled step's ``upstreams`` setter moves one.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pytest
+
+from orcapod.errors import InconsistentSourceError
+from orcapod.pipeline.dag import CompiledDAG
+
+
+@dataclass(frozen=True)
+class _Hash:
+    text: str
+
+    def to_string(self) -> str:
+        return self.text
+
+
+class _Vertex:
+    """A vertex equal to every other vertex with its node hash."""
+
+    def __init__(self, label: str, node_hash: str) -> None:
+        self.label = label
+        self.current = node_hash
+
+    def node_hash(self) -> _Hash:
+        return _Hash(self.current)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Vertex) and other.current == self.current
+
+    def __hash__(self) -> int:
+        return hash(self.current)
+
+
+def _refusal(held: str, other: str) -> str:
+    return f"Nodes {held!r} and {other!r} are two distinct nodes with one node hash"
+
+
+def _labels(dag: CompiledDAG[_Vertex]) -> list[str]:
+    return [vertex.label for vertex in dag.nodes()]
+
+
+def test_an_equal_but_distinct_vertex_is_refused() -> None:
+    # CodeRabbit on PR 695: equality must not let a second node merge into the first.
+    dag: CompiledDAG[_Vertex] = CompiledDAG()
+    held = _Vertex("held", "h1")
+    dag.add_node(held)
+    twin = _Vertex("twin", "h1")
+    assert twin == held and twin is not held
+    with pytest.raises(InconsistentSourceError, match=_refusal("held", "twin")):
+        dag.add_node(twin)
+    with pytest.raises(InconsistentSourceError, match=_refusal("held", "twin")):
+        dag.add_edge(held, twin)
+    assert _labels(dag) == ["held"]
+    assert list(dag.edges()) == []
+
+
+def test_the_dags_own_vertex_is_added_again_without_refusal() -> None:
+    dag: CompiledDAG[_Vertex] = CompiledDAG()
+    held, other = _Vertex("held", "h1"), _Vertex("other", "h2")
+    dag.add_node(held)
+    dag.add_node(held)
+    dag.add_edge(held, other)
+    dag.add_edge(held, other)
+    assert _labels(dag) == ["held", "other"]
+    assert [(up.label, down.label) for up, down in dag.edges()] == [("held", "other")]
+
+
+@pytest.mark.parametrize("order", ["new-first", "new-second"])
+def test_a_refused_edge_inserts_nothing_and_reserves_nothing(order: str) -> None:
+    # D1: every end is checked before either is inserted.
+    dag: CompiledDAG[_Vertex] = CompiledDAG()
+    held = _Vertex("held", "h1")
+    dag.add_node(held)
+    candidate, target = _Vertex("candidate", "h2"), _Vertex("target", "h1")
+    ends = (candidate, target) if order == "new-first" else (target, candidate)
+    with pytest.raises(InconsistentSourceError, match=_refusal("held", "target")):
+        dag.add_edge(*ends)
+    assert _labels(dag) == ["held"]
+    assert list(dag.edges()) == []
+    retry = _Vertex("retry", "h2")
+    dag.add_node(retry)
+    assert _labels(dag) == ["held", "retry"]
+
+
+def test_two_new_ends_with_one_node_hash_are_refused() -> None:
+    dag: CompiledDAG[_Vertex] = CompiledDAG()
+    first, second = _Vertex("first", "h1"), _Vertex("second", "h1")
+    with pytest.raises(InconsistentSourceError, match=_refusal("first", "second")):
+        dag.add_edge(first, second)
+    assert _labels(dag) == []
+
+
+def test_a_moved_vertex_is_checked_by_its_node_hash_now() -> None:
+    # D2: the node hashes are read at the call, never remembered.
+    dag: CompiledDAG[_Vertex] = CompiledDAG()
+    held = _Vertex("held", "slot_a")
+    dag.add_node(held)
+    held.current = "slot_b"  # as the compiled step's setter moves a vertex
+    dag.add_node(_Vertex("slot_a_node", "slot_a"))
+    with pytest.raises(InconsistentSourceError, match=_refusal("held", "slot_b_node")):
+        dag.add_node(_Vertex("slot_b_node", "slot_b"))
+    assert _labels(dag) == ["held", "slot_a_node"]
+
+
+def test_a_vertex_without_a_node_hash_is_not_checked() -> None:
+    class _Undefined(_Vertex):
+        def node_hash(self) -> _Hash:
+            raise ValueError("Pipeline identity is undefined for a custom operator.")
+
+    dag: CompiledDAG[_Vertex] = CompiledDAG()
+    dag.add_node(_Undefined("first", "x"))
+    dag.add_node(_Undefined("second", "y"))
+    assert _labels(dag) == ["first", "second"]
+
+
+def test_of_checked_builds_without_reading_node_hashes() -> None:
+    # A compile or load has checked its node hashes before it builds the DAG.
+    class _Counted(_Vertex):
+        reads = 0
+
+        def node_hash(self) -> _Hash:
+            _Counted.reads += 1
+            return super().node_hash()
+
+    up, down = _Counted("up", "h1"), _Counted("down", "h2")
+    dag = CompiledDAG.of_checked([up, down], [(up, down)])
+    assert _Counted.reads == 0
+    assert _labels(dag) == ["up", "down"]
+    assert [(u.label, d.label) for u, d in dag.edges()] == [("up", "down")]
+    # Afterwards, a manual add is checked again.
+    with pytest.raises(InconsistentSourceError, match=_refusal("up", "copy")):
+        dag.add_node(_Counted("copy", "h1"))
