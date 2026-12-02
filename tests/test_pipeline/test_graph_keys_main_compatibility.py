@@ -7,18 +7,23 @@ commit (``MAIN``, extracted with ``git archive``), and the two outcomes are comp
 difference is named by its code and asserted on both sides:
 
 - R-IN: ``object in compiled_dag`` is refused for an object that is not one of the DAG's
-  own nodes (``UndefinedGraphMembershipError``); main compared by equality.
+  own nodes (``UndefinedGraphMembershipError``); main compared by equality. The compiled
+  DAG is a ``CompiledDAG`` (still an ``OrcaDAG``) and its node view a ``CompiledNodeView``.
 - R-GRAPH: the ``graph`` attribute of a pipeline or job is gone.
 - R-53/54: one source object read through an explicit slot and directly, one name.
 - R-MIX: the same, under two names.
 - ROWS-37-38: an explicit slot and another source object with the same name (two slots
   with one node hash).
-- REWIRE-87: setting a captured step's ``upstreams`` to other streams.
+- REWIRE-87: setting a captured step's ``upstreams`` to other streams, whether the step
+  was captured directly or imported with ``from_invocations``.
 - LOAD-DUP: loading a pipeline file in which two distinct nodes share one node hash.
+- DAG-DUP: adding to a compiled DAG a node whose node hash another of its nodes holds.
+- PROJECT-DUP: ``as_pipeline()`` of a job whose distinct nodes would share one key (after
+  a compiled step's ``upstreams`` setter, which stays as main).
 
 Everything else (labels, the compiled DAG, rows, stored tables, saved bytes, bind, rebind,
-unbind and the ITL-1469 refusals) must be identical. When the main commit is not available
-(a shallow clone), only this checkout's outcome is checked.
+unbind and the ITL-1469 refusals) must be identical. The main commit is required: without
+it the gate fails, it never checks this checkout alone.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -48,12 +54,19 @@ from orcapod.core.nodes.function_node import FunctionJobNode, FunctionNode
 from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
 from orcapod.core.operators import Join, SelectDataColumns
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
+from orcapod.pipeline.base import InvocationGraph
+from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.pod_invocation import FunctionInvocation
 from orcapod.sources import DictSource
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = "2075e85e2c9418444ec5368e800f71d354fd0b5e"
 MODES = ["sync", "async"]
-FIXED_RUN_ID = UUID("01234567-89ab-4def-8abc-0123456789ab")
+# One sequence per interpreter, never restarted, so every run's ids are unique.
+RESULT_IDS = count(1)
+RUN_IDS = count(1)
+# Warnings and errors Orcapod logs while a case runs (a write failure among them).
+LOGGED: list[str] = []
 
 
 @function_pod(output_keys="doubled")
@@ -104,11 +117,16 @@ def caught(action: Callable[[], Any]) -> Any:
         return [type(error).__name__, str(error)]
 
 
-def run(job: PipelineJob, mode: str, *, load_only: bool = False) -> None:
+def run(job: PipelineJob, mode: str, *, load_only: bool = False) -> dict[str, Any]:
+    """Run the job; the summary's counts per node."""
     if mode == "async":
-        _ = asyncio.run(job.run_async(load_only=load_only))
+        summary = asyncio.run(job.run_async(load_only=load_only))
     else:
-        _ = job.run(load_only=load_only)
+        summary = job.run(load_only=load_only)
+    return {
+        label: [node.computed, node.reused, node.failed, node.held]
+        for label, node in sorted(summary.nodes.items())
+    }
 
 
 def rows(graph: Pipeline | PipelineJob) -> dict[str, Any]:
@@ -138,6 +156,7 @@ def listing(graph: Pipeline | PipelineJob) -> dict[str, Any]:
             for label, node in sorted(graph.nodes.items())
         },
         "own_members": all(node in dag for node in graph.nodes.values()),
+        "dag_is_orca_dag": isinstance(dag, OrcaDAG),
     }
 
 
@@ -147,19 +166,24 @@ def saved(job: PipelineJob, path: Path) -> str:
     return path.read_text()
 
 
-def frozen_run(job: PipelineJob, mode: str) -> None:
-    """Run with every generated id and time fixed, so stored tables compare."""
-    results = count(1)
+def frozen_run(job: PipelineJob, mode: str) -> dict[str, Any]:
+    """Run with generated ids and times fixed, so stored tables compare.
+
+    The ids come from one sequence per interpreter, so no two runs share one.
+    """
     with (
         patch(
             "orcapod.core.data_function.uuid7",
-            side_effect=lambda: UUID(int=next(results)),
+            side_effect=lambda: UUID(int=next(RESULT_IDS)),
         ),
         patch("orcapod.core.result_cache.datetime", FrozenClock),
         patch("orcapod.core.nodes.function_node.datetime", FrozenClock),
-        patch("orcapod.pipeline.job.uuid", SimpleNamespace(uuid4=lambda: FIXED_RUN_ID)),
+        patch(
+            "orcapod.pipeline.job.uuid",
+            SimpleNamespace(uuid4=lambda: UUID(int=next(RUN_IDS) << 64)),
+        ),
     ):
-        run(job, mode)
+        return run(job, mode)
 
 
 def stored_tables(path: Path) -> dict[str, Any]:
@@ -194,7 +218,7 @@ def lifecycle_case(directory: Path, mode: str) -> dict[str, Any]:
     }
     job.compile()
     outcome["recompiled"] = listing(job)
-    frozen_run(job, mode)
+    outcome["summary"] = frozen_run(job, mode)
     outcome["rows"] = rows(job)
     outcome["stored"] = stored_tables(directory / "db")
     outcome["saved"] = saved(job, directory / "job.json")
@@ -237,13 +261,16 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
         }
 
     def run_and_read() -> dict[str, Any]:
-        frozen_run(job, mode)
-        return rows(job)
+        return {"summary": frozen_run(job, mode), "rows": rows(job)}
 
-    steps["initial"] = [state(), caught(run_and_read)]
+    def recompile() -> list[str]:
+        job.compile()
+        return sorted(node.label for node in job.dag.nodes())
+
+    steps["initial"] = [state(), caught(recompile), caught(run_and_read)]
     replacement = source("a_v2", 30)
     steps["rebind"] = [caught(lambda: job.bind(sources={"left": replacement}))]
-    steps["rebind"] += [state(), caught(run_and_read)]
+    steps["rebind"] += [state(), caught(recompile), caught(run_and_read)]
 
     def capture_after_rebind() -> None:
         with job:
@@ -251,21 +278,28 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
 
     steps["capture_after_rebind"] = caught(capture_after_rebind)
     unbinding: dict[str, Any] = {"right": None}  # None unbinds a slot
-    steps["unbind"] = [caught(lambda: job.bind(sources=unbinding)), state()]
+    steps["unbind"] = [
+        caught(lambda: job.bind(sources=unbinding)),
+        state(),
+        caught(recompile),
+    ]
     steps["run_unbound"] = caught(run_and_read)
 
     def setter() -> None:
         job.nodes["right"].bound_source = second  # pyright: ignore[reportAttributeAccessIssue]  # a source slot
 
-    steps["setter"] = [caught(setter), state(), caught(run_and_read)]
+    steps["setter"] = [caught(setter), state(), caught(recompile), caught(run_and_read)]
     steps["swap"] = [
         caught(lambda: job.bind(sources={"left": second, "right": replacement})),
         state(),
+        caught(recompile),
         caught(run_and_read),
     ]
     steps["restore"] = [
         caught(lambda: job.bind(sources={"left": first, "right": second})),
         state(),
+        caught(recompile),
+        caught(run_and_read),
     ]
     steps["own_node"] = caught(
         lambda: job.bind(sources={"left": job.nodes["right_doubled"].as_source()})
@@ -287,7 +321,7 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
             double.pod(SelectDataColumns(["tripled"])(prebuilt), label="prebuilt")
 
     steps["prebuilt"] = caught(prebuilt_over_own_slot)
-    steps["final"] = [state(), caught(run_and_read)]
+    steps["final"] = [state(), caught(recompile), caught(run_and_read)]
     steps["saved"] = caught(lambda: saved(job, directory / "bound.json"))
     return steps
 
@@ -315,7 +349,12 @@ def custom_operator_case(directory: Path, kind: str, mode: str) -> dict[str, Any
             SelectDataColumns(["x", "y"])(operator(right, left, label="ba")),
             label="ba_total",
         )
-    outcome = {"listing": listing(job)}
+    outcome: dict[str, Any] = {"listing": listing(job)}
+    # S1: a node without a defined identity raises main's ValueError, type and text.
+    outcome["node_hash"] = {
+        label: caught(lambda label=label: job.nodes[label].node_hash())
+        for label in ("ab", "ab_total")
+    }
     run(job, mode)
     outcome["rows"] = rows(job)
     return outcome
@@ -349,6 +388,9 @@ def membership_case(receiver: str) -> dict[str, Any]:
         "foreign_stream": caught(lambda: source("root", 3) in graph.dag),
         "label": caught(lambda: "result" in graph.nodes),
         "graph_attribute": hasattr(graph, "graph"),
+        "dag_type": type(graph.dag).__name__,
+        "view_type": type(graph.dag.nodes()).__name__,
+        "dag_is_orca_dag": isinstance(graph.dag, OrcaDAG),
     }
 
 
@@ -363,6 +405,11 @@ def capture_case(case: str, receiver: str, order: str) -> dict[str, Any]:
     if case == "slot-and-direct":  # R-53/54
         steps = [
             lambda: double.pod(SourceNode.from_stream(shared, name="a"), label="slot"),
+            lambda: triple.pod(shared, label="direct"),
+        ]
+    elif case == "unnamed-slot-and-direct":  # R-53/54, the slot named by default
+        steps = [
+            lambda: double.pod(SourceNode.from_stream(shared), label="slot"),
             lambda: triple.pod(shared, label="direct"),
         ]
     elif case == "slot-and-direct-renamed":  # R-MIX
@@ -380,17 +427,19 @@ def capture_case(case: str, receiver: str, order: str) -> dict[str, Any]:
     if order == "reversed":
         steps.reverse()
 
-    def capture() -> list[str]:
-        with graph:
-            for step in steps:
-                step()
-        return sorted(graph.nodes)
+    outcome: dict[str, Any] = {}
+    with graph:
+        for number, step in enumerate(steps, start=1):
+            outcome[f"step_{number}"] = caught(lambda: step() and None)
+    outcome["nodes"] = caught(lambda: sorted(graph.nodes))
+    return outcome
 
-    return {"capture": caught(capture)}
 
+def rewire_case(kind: str, receiver: str, route: str) -> dict[str, Any]:
+    """REWIRE-87: a captured descriptor's inputs are fixed; the same ones are accepted.
 
-def rewire_case(kind: str, receiver: str) -> dict[str, Any]:
-    """REWIRE-87: a captured descriptor's inputs are fixed; the same ones are accepted."""
+    *route* is ``capture`` (a ``with`` block) or ``import`` (``from_invocations``).
+    """
     first, second = source("a", 3), source("b", 9)
     descriptor: Any
     replacement: tuple[Any, ...] = (second,)
@@ -406,29 +455,126 @@ def rewire_case(kind: str, receiver: str) -> dict[str, Any]:
             cast("Any", double.pod), SelectDataColumns(["x"])(first), label="descriptor"
         )
         replacement = (SelectDataColumns(["x"])(second),)
-    graph = (
-        PipelineJob("rewire", database=InMemoryArrowDatabase())
-        if receiver == "job"
-        else Pipeline("rewire")
-    )
-    with graph:
-        if kind == "operator":
-            double.pod(descriptor, label="downstream")
-        else:
-            plus_one.pod(descriptor, label="downstream")
+    pod = double.pod if kind == "operator" else plus_one.pod
+    graph: Pipeline | PipelineJob
+    if route == "import":
+        from orcapod.core.identity_chains import graph_hash
+
+        imported = InvocationGraph(
+            (
+                FunctionInvocation(
+                    pod=cast("Any", pod),
+                    input_streams=(descriptor,),
+                    label="downstream",
+                ),
+            ),
+            {graph_hash(descriptor).to_string(): descriptor},
+        )
+        receiver_class = PipelineJob if receiver == "job" else Pipeline
+        graph = cast(
+            "Pipeline | PipelineJob",
+            receiver_class.from_invocations(imported, name="rewire"),
+        )
+    else:
+        graph = (
+            PipelineJob("rewire", database=InMemoryArrowDatabase())
+            if receiver == "job"
+            else Pipeline("rewire")
+        )
+        with graph:
+            pod(descriptor, label="downstream")
     inputs = tuple(descriptor.upstreams)
 
-    def same() -> list[str]:
-        descriptor.upstreams = inputs
+    def set_upstreams(value: tuple[Any, ...]) -> None:
+        descriptor.upstreams = value
+
+    def recompile() -> list[str]:
         graph.compile()
         return sorted(graph.nodes)
 
-    def other() -> list[str]:
-        descriptor.upstreams = replacement
-        graph.compile()
-        return sorted(graph.nodes)
+    return {
+        "same": caught(lambda: set_upstreams(inputs)),
+        "same_compile": caught(recompile),
+        "other": caught(lambda: set_upstreams(replacement)),
+        "other_compile": caught(recompile),
+    }
 
-    return {"same": caught(same), "other": caught(other)}
+
+def imported_mixed_case(receiver: str) -> dict[str, Any]:
+    """R-MIX through ``from_invocations``: one object directly and through a slot."""
+    from orcapod.core.identity_chains import graph_hash
+
+    # One data column: an invocation reads exactly its function's parameters.
+    shared = DictSource(
+        [{"id": 1, "x": 3}, {"id": 2, "x": 4}],
+        source_id="a",
+        tag_columns=["id"],
+        tag_only_columns=True,
+    )
+    slot = SourceNode.from_stream(shared, name="different")
+    imported = InvocationGraph(
+        tuple(
+            FunctionInvocation(
+                pod=cast("Any", double.pod), input_streams=(leaf,), label=label
+            )
+            for leaf, label in ((shared, "direct"), (slot, "declared"))
+        ),
+        {graph_hash(leaf).to_string(): leaf for leaf in (shared, slot)},
+    )
+    receiver_class = PipelineJob if receiver == "job" else Pipeline
+    return {
+        "import": caught(
+            lambda: sorted(
+                receiver_class.from_invocations(imported, name="mixed").nodes
+            )
+        )
+    }
+
+
+def dag_duplicate_case() -> dict[str, Any]:
+    """DAG-DUP: a compiled DAG refuses a second node with a node hash it holds."""
+    jobs = []
+    for name in ("left", "right"):
+        blueprint = Pipeline(name)
+        with blueprint:
+            double.pod(SourceNode.from_stream(source(name, 1), name="slot"), label="d")
+        jobs.append(
+            PipelineJob.from_pipeline(blueprint, sources={"slot": source(name, 1)})
+        )
+    left, right = jobs
+    held, other = left.nodes["d"], right.nodes["d"]
+    return {
+        "distinct": held is not other and held != other,
+        "one_node_hash": held.node_hash() == other.node_hash(),
+        "add_node": caught(lambda: left.dag.add_node(other)),
+        "add_edge": caught(lambda: left.dag.add_edge(left.nodes["slot"], other)),
+        "dag_nodes": sorted(node.label for node in left.dag.nodes()),
+    }
+
+
+def projection_duplicate_case() -> dict[str, Any]:
+    """PROJECT-DUP: ``as_pipeline()`` never collapses two distinct nodes into one."""
+    job = PipelineJob("editable")
+    with job:
+        double.pod(source("a", 1), label="first")
+        double.pod(source("b", 5), label="second")
+    first, second = job.nodes["first"], job.nodes["second"]
+    setter = caught(
+        lambda: setattr(first, "upstreams", second.upstreams)  # noqa: B010  # the setter as main has it
+    )
+
+    def project() -> dict[str, Any]:
+        blueprint = job.as_pipeline()
+        return {
+            "nodes": sorted(blueprint.nodes),
+            "dag": sorted(node.label for node in blueprint.dag.nodes()),
+        }
+
+    return {
+        "setter": setter,
+        "one_node_hash": first.node_hash() == second.node_hash(),
+        "project": caught(project),
+    }
 
 
 def shared_node_hash_file(path: Path) -> dict[str, Any]:
@@ -461,7 +607,8 @@ def load_case(path: Path) -> dict[str, Any]:
 
 
 @pytest.fixture(scope="module")
-def main_package(tmp_path_factory: pytest.TempPathFactory) -> Path | None:
+def main_package(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Main's ``src`` at ``MAIN``; the gate fails without it."""
     archive = subprocess.run(
         ["git", "archive", "--format=zip", MAIN, "src"],
         cwd=ROOT,
@@ -469,7 +616,10 @@ def main_package(tmp_path_factory: pytest.TempPathFactory) -> Path | None:
         check=False,
     )
     if archive.returncode:
-        return None
+        pytest.fail(
+            f"The main commit {MAIN} is required by the compatibility gate "
+            f"(git archive: {archive.stderr.decode().strip()})."
+        )
     path = tmp_path_factory.mktemp("itl-1848-main")
     with ZipFile(io.BytesIO(archive.stdout)) as contents:
         contents.extractall(path)
@@ -492,10 +642,14 @@ def probe(package: Path, *args: str, cwd: Path = ROOT) -> Any:
     return json.loads(output)
 
 
-def both(main_package: Path | None, *args: str) -> tuple[Any, Any]:
-    """This checkout's outcome and main's (``None`` when main is not available)."""
-    branch = probe(ROOT / "src", *args)
-    return branch, None if main_package is None else probe(main_package, *args)
+def both(main_package: Path, *args: str) -> tuple[Any, Any]:
+    """This checkout's outcome and main's."""
+    return probe(ROOT / "src", *args), probe(main_package, *args)
+
+
+def require_no_write_failure(outcome: dict[str, Any]) -> None:
+    """A passing gate holds no logged write failure or failed row (S2)."""
+    assert not [line for line in outcome["logged"] if "write" in line.lower()]
 
 
 def dispatch(args: list[str]) -> Any:
@@ -511,7 +665,13 @@ def dispatch(args: list[str]) -> Any:
     if name == "capture":
         return capture_case(rest[0], rest[1], rest[2])
     if name == "rewire":
-        return rewire_case(rest[0], rest[1])
+        return rewire_case(rest[0], rest[1], rest[2])
+    if name == "imported-mixed":
+        return imported_mixed_case(rest[0])
+    if name == "dag-dup":
+        return dag_duplicate_case()
+    if name == "project-dup":
+        return projection_duplicate_case()
     if name == "save-dup":
         return shared_node_hash_file(Path(rest[0]))
     if name == "load":
@@ -519,11 +679,16 @@ def dispatch(args: list[str]) -> Any:
     raise ValueError(name)
 
 
+def no_failed_rows(summary: dict[str, list[int]]) -> bool:
+    return all(counts[2] == 0 for counts in summary.values())
+
+
 @pytest.mark.parametrize("mode", MODES)
 def test_lifecycle_rows_stores_and_saved_bytes_match_main(
-    main_package: Path | None, tmp_path: Path, mode: str
+    main_package: Path, tmp_path: Path, mode: str
 ) -> None:
     (tmp_path / "branch").mkdir()
+    (tmp_path / "main").mkdir()
     branch = probe(ROOT / "src", "lifecycle", "work", mode, cwd=tmp_path / "branch")
     assert branch["rows"]["double_a"] == sorted(
         map(
@@ -534,43 +699,59 @@ def test_lifecycle_rows_stores_and_saved_bytes_match_main(
             ],
         )
     )
-    if main_package is not None:
-        (tmp_path / "main").mkdir()
-        assert branch == probe(
-            main_package, "lifecycle", "work", mode, cwd=tmp_path / "main"
-        )
+    assert no_failed_rows(branch["summary"])
+    assert branch["recompiled"]["dag_is_orca_dag"] is True
+    require_no_write_failure(branch)
+    assert branch == probe(
+        main_package, "lifecycle", "work", mode, cwd=tmp_path / "main"
+    )
 
 
 @pytest.mark.parametrize("mode", MODES)
 def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
-    main_package: Path | None, tmp_path: Path, mode: str
+    main_package: Path, tmp_path: Path, mode: str
 ) -> None:
     (tmp_path / "branch").mkdir()
+    (tmp_path / "main").mkdir()
     branch = probe(ROOT / "src", "bind", "work", mode, cwd=tmp_path / "branch")
-    assert branch["initial"][1][0] == "ok"
-    assert branch["own_node"][0] == "SourceSpecMismatchError"
-    if main_package is not None:
-        (tmp_path / "main").mkdir()
-        assert branch == probe(
-            main_package, "bind", "work", mode, cwd=tmp_path / "main"
+    # Every bind, rebind and restore recompiles and runs without a failed row.
+    for step in ("initial", "rebind", "setter", "swap", "restore", "final"):
+        recompiled, ran = branch[step][-2], branch[step][-1]
+        assert recompiled[0] == "ok", (step, recompiled)
+        assert ran[0] == "ok", (step, ran)
+        assert no_failed_rows(ran[1]["summary"]), (step, ran)
+    assert branch["unbind"][2][0] == "ok"
+    assert branch["rebind"][-1][1]["rows"]["left_doubled"] == sorted(
+        map(
+            repr,
+            [
+                {"id": 1, "part": "p", "doubled": 60},
+                {"id": 2, "part": "q", "doubled": 62},
+            ],
         )
+    )
+    assert branch["own_node"][0] == "SourceSpecMismatchError"
+    require_no_write_failure(branch)
+    assert branch == probe(main_package, "bind", "work", mode, cwd=tmp_path / "main")
 
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("kind", ["commutative", "ordered"])
 def test_custom_operators_keep_main_nodes_and_rows(
-    main_package: Path | None, tmp_path: Path, kind: str, mode: str
+    main_package: Path, tmp_path: Path, kind: str, mode: str
 ) -> None:
     branch, main = both(main_package, "custom", str(tmp_path), kind, mode)
     if kind == "ordered":
         assert {"ab_total", "ba_total"} <= set(branch["listing"]["labels"])
-    if main is not None:
-        assert branch == main
+    # S1: main's exact ValueError, never another error type.
+    assert {error[0] for error in branch["node_hash"].values()} == {"ValueError"}
+    require_no_write_failure(branch)
+    assert branch == main
 
 
 @pytest.mark.parametrize("receiver", ["pipeline", "job"])
 def test_r_in_and_r_graph_membership_differs_from_main_as_accepted(
-    main_package: Path | None, receiver: str
+    main_package: Path, receiver: str
 ) -> None:
     branch, main = both(main_package, "membership", receiver)
     refused = [
@@ -579,19 +760,60 @@ def test_r_in_and_r_graph_membership_differs_from_main_as_accepted(
         "one of the DAG's own nodes. Access the node by label with job.nodes[label] "
         "or pipeline.nodes[label].",
     ]
-    accepted = {"foreign", "foreign_view", "foreign_stream", "graph_attribute"}
-    assert branch["foreign"] == branch["foreign_view"] == refused  # R-IN
-    assert branch["foreign_stream"] == refused  # R-IN
-    assert branch["graph_attribute"] is False  # R-GRAPH
+    accepted = {
+        "foreign",
+        "foreign_view",
+        "foreign_stream",
+        "graph_attribute",
+        "dag_type",
+        "view_type",
+    }
+    # R-IN
+    assert branch["foreign"] == branch["foreign_view"] == refused
+    assert branch["foreign_stream"] == refused
+    assert (branch["dag_type"], branch["view_type"]) == (
+        "CompiledDAG",
+        "CompiledNodeView",
+    )
+    assert main["foreign"] == main["foreign_view"] == ["ok", True]
+    assert main["foreign_stream"][0] == "ok"
+    assert (main["dag_type"], main["view_type"]) == ("OrcaDAG", "dict_keys")
+    # R-GRAPH
+    assert branch["graph_attribute"] is False
+    assert main["graph_attribute"] is True
+    # The rest as main: own nodes, labels, and the DAG is still an OrcaDAG.
     assert branch["own"] == branch["own_view"] == branch["label"] == ["ok", True]
-    if main is not None:
-        assert main["foreign"] == main["foreign_view"] == ["ok", True]
-        assert main["foreign_stream"][0] == "ok"
-        assert main["graph_attribute"] is True
-        same = {key: value for key, value in branch.items() if key not in accepted}
-        assert same == {
-            key: value for key, value in main.items() if key not in accepted
-        }
+    assert branch["dag_is_orca_dag"] is True
+    same = {key: value for key, value in branch.items() if key not in accepted}
+    assert same == {key: value for key, value in main.items() if key not in accepted}
+
+
+# The one refusal per code, raised by the capture of the second form.
+CAPTURE_REFUSALS = {
+    "R-53/54": "The same stream is captured directly and through a slot declared "
+    "from it (slot 'a'). Use the slot declaration or capture the stream directly, "
+    "not both (ITL-1559).",
+    "R-MIX": "Source 'dict_v1:a' would be read by slots {first!r} and {second!r}. One "
+    "source object on two slots is not supported yet (ITL-1559, step 6). Read it "
+    "through one slot and branch from that slot.",
+    "ROWS-37-38": "Slot 'a' already holds {held}; {other} is another object under "
+    "the same name. A slot holds exactly one source object until source equivalence "
+    "is defined (ITL-1553). Pass the same object again, or declare the second one "
+    "under its own slot name with SourceNode.from_stream(stream, name=...).",
+}
+
+
+def capture_refusal(code: str, order: str) -> str:
+    """The exact refusal of the second capture, by code and capture order."""
+    if code == "R-MIX":
+        first, second = ("b", "a") if order == "forward" else ("a", "b")
+        return CAPTURE_REFUSALS[code].format(first=first, second=second)
+    if code == "ROWS-37-38":
+        held, other = "declared slot 'a'", "source 'dict_v1:a'"
+        if order == "reversed":
+            held, other = other, held
+        return CAPTURE_REFUSALS[code].format(held=held, other=other)
+    return CAPTURE_REFUSALS[code]
 
 
 @pytest.mark.parametrize("order", ["forward", "reversed"])
@@ -600,66 +822,128 @@ def test_r_in_and_r_graph_membership_differs_from_main_as_accepted(
     ("case", "code"),
     [
         ("slot-and-direct", "R-53/54"),
+        ("unnamed-slot-and-direct", "R-53/54"),
         ("slot-and-direct-renamed", "R-MIX"),
         ("slot-and-root-one-name", "ROWS-37-38"),
     ],
 )
 def test_capture_refusals_differ_from_main_as_accepted(
-    main_package: Path | None, case: str, code: str, receiver: str, order: str
+    main_package: Path, case: str, code: str, receiver: str, order: str
 ) -> None:
     branch, main = both(main_package, "capture", case, receiver, order)
-    error, message = branch["capture"]
-    assert error == "InconsistentSourceError", code
-    if code == "ROWS-37-38":
-        assert "is another object under the same name" in message
-        assert "(ITL-1553)" in message
-    else:
-        assert (
-            "One source object on two slots is not supported yet (ITL-1559, step 6)"
-            in message
-            or "already declared under slot" in message
-        )
-    if main is not None:
-        # Main accepts each of these captures.
-        assert main["capture"][0] == "ok", (code, main)
+    second = "direct" if order == "forward" else "slot"
+    assert branch["step_1"] == ["ok", None]
+    assert branch["step_2"] == [
+        "InconsistentSourceError",
+        f"While capturing step {second!r}: {capture_refusal(code, order)}",
+    ], code
+    # Main accepts both captures.
+    assert main["step_1"] == main["step_2"] == ["ok", None], (code, main)
+    # The graph keeps what the first capture recorded, as main does before it.
+    assert branch["nodes"][0] == "ok"
 
 
+@pytest.mark.parametrize("route", ["capture", "import"])
 @pytest.mark.parametrize("receiver", ["pipeline", "job"])
 @pytest.mark.parametrize("kind", ["operator", "function"])
 def test_rewire_87_differs_from_main_as_accepted(
-    main_package: Path | None, kind: str, receiver: str
+    main_package: Path, kind: str, receiver: str, route: str
 ) -> None:
-    branch, main = both(main_package, "rewire", kind, receiver)
-    assert branch["same"][0] == "ok"
-    assert branch["other"] == [  # REWIRE-87
+    branch, main = both(main_package, "rewire", kind, receiver, route)
+    # The same inputs again: accepted, as main, and the graph compiles.
+    assert branch["same"] == main["same"] == ["ok", None]
+    assert branch["same_compile"] == main["same_compile"]
+    assert branch["same_compile"][0] == "ok"
+    # REWIRE-87: refused at the setter itself; main accepts it.
+    assert branch["other"] == [
         "InconsistentSourceError",
         "Cannot rewire 'descriptor' because a pipeline or job captured it as an input "
         "(ITL-1559). Create a new descriptor for the new inputs; rewiring a captured "
         "input is ITL-1847.",
     ]
-    if main is not None:
-        assert main["same"] == branch["same"]
-        assert main["other"][0] == "ok"
+    assert main["other"] == ["ok", None]
+    # Refused, the step keeps its inputs: the graph compiles as before.
+    assert branch["other_compile"] == branch["same_compile"]
+
+
+@pytest.mark.parametrize("receiver", ["pipeline", "job"])
+def test_r_mix_through_from_invocations_differs_from_main_as_accepted(
+    main_package: Path, receiver: str
+) -> None:
+    branch, main = both(main_package, "imported-mixed", receiver)
+    assert branch["import"] == [  # R-MIX, as a direct capture refuses it
+        "InconsistentSourceError",
+        "Source 'dict_v1:a' would be read by slots 'a' and 'different'. One source "
+        "object on two slots is not supported yet (ITL-1559, step 6). Read it through "
+        "one slot and branch from that slot.",
+    ]
+    assert main["import"][0] == "ok"
+
+
+def test_dag_dup_differs_from_main_as_accepted(main_package: Path) -> None:
+    branch, main = both(main_package, "dag-dup")
+    refused = [
+        "InconsistentSourceError",
+        "Nodes 'd' and 'd' are two distinct nodes with one node hash. A node hash is "
+        "unique within a pipeline (ITL-1559): give the slots different names, or "
+        "build the pipeline again with this version of Orcapod.",
+    ]
+    for side in (branch, main):
+        assert side["distinct"] is True and side["one_node_hash"] is True
+    # DAG-DUP
+    assert branch["add_node"] == branch["add_edge"] == refused
+    assert branch["dag_nodes"].count("d") == 1
+    assert main["add_node"] == main["add_edge"] == ["ok", None]
+    assert main["dag_nodes"].count("d") == 2
+    assert sorted(set(main["dag_nodes"])) == sorted(branch["dag_nodes"])
+
+
+def test_project_dup_differs_from_main_as_accepted(main_package: Path) -> None:
+    branch, main = both(main_package, "project-dup")
+    # The compiled step's setter stays as main (Q-B).
+    assert branch["setter"] == main["setter"] == ["ok", None]
+    assert branch["one_node_hash"] is main["one_node_hash"] is True
+    # PROJECT-DUP: main keeps both labels but one DAG node; refused here.
+    assert main["project"][0] == "ok"
+    assert {"first", "second"} <= set(main["project"][1]["nodes"])
+    assert "first" not in main["project"][1]["dag"]
+    assert branch["project"] == [
+        "InconsistentSourceError",
+        "Nodes 'first' and 'second' are two distinct nodes with one node hash. A node "
+        "hash is unique within a pipeline (ITL-1559): give the slots different names, "
+        "or build the pipeline again with this version of Orcapod.",
+    ]
 
 
 def test_load_dup_refuses_a_file_main_writes_with_two_nodes_of_one_hash(
-    main_package: Path | None, tmp_path: Path
+    main_package: Path, tmp_path: Path
 ) -> None:
-    if main_package is None:
-        pytest.skip(f"The main commit {MAIN} is not available")
     path = tmp_path / "dup.json"
     written = probe(main_package, "save-dup", str(path))
     assert written["saved"][0] == "ok"
     branch = probe(ROOT / "src", "load", str(path))
     main = probe(main_package, "load", str(path))
     assert main["pipeline"][0] == "ok"
-    error, message = branch["pipeline"]  # LOAD-DUP
-    assert error == "InconsistentSourceError"
-    assert "are two distinct nodes with one node hash" in message
+    assert branch["pipeline"] == [  # LOAD-DUP
+        "InconsistentSourceError",
+        "Nodes 'a_1' and 'a_2' are two distinct nodes with one node hash. A node "
+        "hash is unique within a pipeline (ITL-1559): give the slots different names, "
+        "or build the pipeline again with this version of Orcapod.",
+    ]
+
+
+class _Logged(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        LOGGED.append(f"{record.levelname}: {record.getMessage()}")
 
 
 if __name__ == "__main__":
     import warnings
 
     warnings.simplefilter("ignore")
-    print(json.dumps(dispatch(sys.argv[1:]), default=str))
+    orcapod_logger = logging.getLogger("orcapod")
+    orcapod_logger.addHandler(_Logged(level=logging.WARNING))
+    outcome = dispatch(sys.argv[1:])
+    if isinstance(outcome, dict):
+        outcome["logged"] = LOGGED
+    print(json.dumps(outcome, default=str))

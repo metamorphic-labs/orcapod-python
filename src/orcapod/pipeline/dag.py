@@ -32,6 +32,7 @@ from typing import (
 )
 
 from orcapod.errors import UndefinedGraphMembershipError
+from orcapod.pipeline.graph_keys import defined_node_hash, shared_node_hash_error
 
 __all__ = ["Comparable", "CompiledDAG", "GraphProtocol", "OrcaDAG", "CycleError"]
 
@@ -487,6 +488,42 @@ class CompiledDAG(OrcaDAG[NodeT]):
     stream or pod invocation, even one that compares equal. Other operands (a
     string, a number) answer as on ``OrcaDAG``.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        # node hash -> the one vertex holding it (rule iii, ITL-1848)
+        self._by_node_hash: dict[str, NodeT] = {}
+
+    def add_node(self, node: NodeT, **attrs: Any) -> None:
+        """Add *node* as ``OrcaDAG.add_node`` does, keeping node hashes unique.
+
+        Raises:
+            InconsistentSourceError: If another vertex already holds the node's node
+                hash: a node hash names one node within a pipeline (ITL-1848).
+        """
+        self._require_unique_node_hash(node)
+        super().add_node(node, **attrs)
+
+    def add_edge(self, u: NodeT, v: NodeT) -> None:
+        """Add an edge as ``OrcaDAG.add_edge`` does, keeping node hashes unique.
+
+        Raises:
+            InconsistentSourceError: If either end is a new vertex whose node hash
+                another vertex already holds (ITL-1848).
+        """
+        self._require_unique_node_hash(u)
+        self._require_unique_node_hash(v)
+        super().add_edge(u, v)
+
+    def _require_unique_node_hash(self, node: NodeT) -> None:
+        if node in self._attrs:
+            return
+        node_hash = defined_node_hash(node)
+        if node_hash is None:
+            return
+        held = self._by_node_hash.setdefault(node_hash, node)
+        if held is not node:
+            raise shared_node_hash_error(held, node)
 
     def __contains__(self, node: object) -> bool:
         return _require_held(self, node)

@@ -108,7 +108,8 @@ and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
 A slot holds one source object. Read a source either through an explicit slot
 (`SourceNode.from_stream(source, name="units")`) or directly, never both in one pipeline
 or job: the capture that brings the second form raises `InconsistentSourceError`, under
-the same name or another. Likewise, an explicit slot `units` and another source object named
+the same name or another, and also when the slot takes the source's own name
+(`SourceNode.from_stream(source)`). Likewise, an explicit slot `units` and another source object named
 `units` would be two slots with one node hash, so the capture that brings the second one is
 refused; declare the second source under its own slot name
 (`SourceNode.from_stream(other, name="units_2")`). Until source equivalence is defined

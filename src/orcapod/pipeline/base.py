@@ -24,6 +24,7 @@ from orcapod.pipeline.graph_keys import (
     rekeyed,
     rekeyed_edges,
     shared_graph_keys,
+    shared_node_hash_error,
 )
 from orcapod.pipeline.pod_invocation import (
     FunctionInvocation,
@@ -470,12 +471,28 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
         if remember_streams:
             self._remember_capture_stream_keys(capture_streams.maps[0])
-            self._capture_leaves.update((leaf.capture_key, leaf) for leaf in leaves)
-            new_keys = {leaf.capture_key for leaf in leaves}
-            for stream, input_key in zip(inputs, input_keys, strict=True):
-                if input_key in new_keys:
-                    self._hold_captured(stream)
+            self._commit_capture_leaves(leaves, zip(input_keys, inputs, strict=True))
         return key, input_keys
+
+    def _commit_capture_leaves(
+        self,
+        leaves: Iterable[CaptureLeaf],
+        streams: Iterable[tuple[str, StreamProtocol]],
+    ) -> None:
+        """Record admitted leaves and hold what lies beneath them (ITL-1848).
+
+        Args:
+            leaves: Leaves ``_new_capture_leaves`` admitted.
+            streams: Capture key and stream of each input, leaves among them.
+        """
+        admitted = {leaf.capture_key: leaf for leaf in leaves}
+        self._capture_leaves.update(admitted)
+        new_keys = admitted.keys()
+        held: set[str] = set()
+        for input_key, stream in streams:
+            if input_key in new_keys and input_key not in held:
+                held.add(input_key)
+                self._hold_captured(stream)
 
     # ------------------------------------------------------------------
     # Capture leaves (ITL-1848)
@@ -583,8 +600,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
                     _one_object_on_two_slots(obj, other.name, leaf.name)
                 )
         raise InconsistentSourceError(
-            f"The same source object is already declared under slot {leaf.name!r}. "
-            "Use the slot declaration or capture the source directly (ITL-1559)."
+            "The same stream is captured directly and through a slot declared from "
+            f"it (slot {leaf.name!r}). Use the slot declaration or capture the "
+            "stream directly, not both (ITL-1559)."
         )
 
     @staticmethod
@@ -697,7 +715,11 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
 
     def _source_node_from_recording(self, key: str) -> Any:
         """Create the source node for a recorded leaf."""
-        return self.source_node_class.from_stream(self._source_streams[key])
+        node = self.source_node_class.from_stream(self._source_streams[key])
+        # A slot a compile builds is not a declaration: another pipeline may capture
+        # it beside its source, as on main (ITL-1848).
+        node._declared_from = None
+        return node
 
     # ------------------------------------------------------------------
     # Diagram (ITL-1197)
@@ -1064,12 +1086,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             InconsistentSourceError: Naming both nodes.
         """
         for _, first, second in shared_graph_keys(keys):
-            raise InconsistentSourceError(
-                f"Nodes {nodes[first].label!r} and {nodes[second].label!r} are two "
-                "distinct nodes with one node hash. A node hash is unique within a "
-                "pipeline (ITL-1559): give the slots different names, or build the "
-                "pipeline again with this version of Orcapod."
-            )
+            raise shared_node_hash_error(nodes[first], nodes[second])
 
     def _publish_graph_keys(self, keys: Mapping[str, str]) -> None:
         """Re-key the compiled maps, given by capture key, to their graph keys."""
@@ -1246,11 +1263,14 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         instance._validate_capture_sources(inputs)
         require_live_source_bindings(inputs)
         require_consistent_sources(invocation_source_uses(graph.invocations))
+        # The leaves pass the checks a direct capture applies, and are held as a
+        # direct capture holds them (ITL-1848).
+        imported = tuple(graph.source_streams.items())
+        leaves = instance._new_capture_leaves(
+            tuple(stream for _, stream in imported), tuple(key for key, _ in imported)
+        )
+        instance._commit_capture_leaves(leaves, imported)
         instance._source_streams = dict(graph.source_streams)
-        instance._capture_leaves = {
-            key: instance._describe_capture_leaf(stream, key)
-            for key, stream in graph.source_streams.items()
-        }
         capture_streams = instance._capture_key_memo()
         for inv in graph.invocations:
             key, input_keys = inv.capture_keys(

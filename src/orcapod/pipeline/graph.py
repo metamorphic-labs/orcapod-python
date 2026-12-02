@@ -18,7 +18,7 @@ from orcapod.side_effects import SideEffectNode
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
 from orcapod.pipeline.base import AbstractPipelineBase
 from orcapod.pipeline.dag import CompiledDAG
-from orcapod.pipeline.graph_keys import legacy_graph_key, loaded_node_hash
+from orcapod.pipeline.graph_keys import legacy_graph_key, defined_node_hash
 from orcapod.protocols import core_protocols as cp
 from orcapod.utils.lazy_module import LazyModule
 from orcapod.utils.schema_utils import ReservedColumnNameError
@@ -692,7 +692,7 @@ class Pipeline(AbstractPipelineBase[GraphNode]):
         # share one node hash is refused (ITL-1848).
         pipeline._require_one_node_per_graph_key(
             reconstructed,
-            {key: loaded_node_hash(node) for key, node in reconstructed.items()},
+            {key: defined_node_hash(node) for key, node in reconstructed.items()},
         )
         pipeline._publish_graph_keys(
             {key: legacy_graph_key(key) for key in reconstructed}

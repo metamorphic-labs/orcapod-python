@@ -11,6 +11,7 @@ attributes, source node access, and observer integration.
 
 from __future__ import annotations
 
+import json
 from typing import cast
 
 import pyarrow as pa
@@ -562,17 +563,24 @@ class TestHashGraph:
         pipeline = job.pipeline
         assert pipeline.nodes["my_join"].label == "my_join"
 
-    def test_graph_pipeline_hash_attribute(self, pipeline_db):
-        """Compiled nodes have pipeline_hash attribute set in the graph."""
+    def test_graph_pipeline_hash_attribute(self, pipeline_db, tmp_path):
+        """A compiled node's pipeline hash is recorded in the saved pipeline."""
         src_a, src_b = _make_two_sources()
         job = PipelineJob(database=pipeline_db)
         with job:
             Join()(src_a, src_b, label="joiner")
         pipeline = job.pipeline
-        joiner_hash = pipeline.joiner.node_hash().to_string()
-        stored_ph = pipeline._hash_graph.nodes[joiner_hash].get("pipeline_hash")
-        assert stored_ph is not None
-        assert stored_ph == pipeline.joiner.pipeline_hash().to_string()
+        path = tmp_path / "pipeline.json"
+        pipeline.save(path)
+        saved = json.loads(path.read_text())
+        (descriptor,) = [
+            node for node in saved["nodes"].values() if node["label"] == "joiner"
+        ]
+        assert (
+            descriptor["pipeline_hash"] == pipeline.joiner.pipeline_hash().to_string()
+        )
+        loaded = Pipeline.load(path)
+        assert loaded.joiner.pipeline_hash() == pipeline.joiner.pipeline_hash()
 
 
 # ---------------------------------------------------------------------------

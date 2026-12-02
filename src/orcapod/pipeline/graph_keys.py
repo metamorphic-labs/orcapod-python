@@ -17,7 +17,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any, TypeVar
 
-from orcapod.core.identity_chains import UndefinedIdentityError
+from orcapod.core.identity_chains import noting_undefined_identity
+from orcapod.errors import InconsistentSourceError
 
 LEGACY_KEY_PREFIX = "legacy:"
 
@@ -45,18 +46,23 @@ def compiled_graph_key(node: Any, capture_key: str) -> str:
         The node's node hash as text, or ``legacy:<capture key>`` when the node has
         no node hash in this step.
     """
-    try:
-        return node.node_hash().to_string()
-    except UndefinedIdentityError:
-        return legacy_graph_key(capture_key)
+    with noting_undefined_identity() as undefined:
+        try:
+            return node.node_hash().to_string()
+        except ValueError:
+            if not undefined:
+                raise
+    return legacy_graph_key(capture_key)
 
 
-def loaded_node_hash(node: Any) -> str | None:
-    """The node hash of a node loaded from a file, where it is defined.
+def defined_node_hash(node: Any) -> str | None:
+    """A node's node hash, where it is defined.
+
+    Used where nodes are compared by node hash (a loaded file, a compiled DAG).
 
     Returns:
         The node hash as text, or ``None`` for a node whose identity cannot be read
-        (a read-only node without its pod, a custom operator).
+        (a read-only loaded node without its pod, a custom operator).
     """
     try:
         return node.node_hash().to_string()
@@ -98,3 +104,18 @@ def rekeyed_edges(
 ) -> list[tuple[str, str]]:
     """Re-key an edge list through *keys*, keeping its order."""
     return [(keys.get(up, up), keys.get(down, down)) for up, down in edges]
+
+
+def shared_node_hash_error(first: Any, second: Any) -> InconsistentSourceError:
+    """The refusal of two distinct nodes with one node hash (rule iii).
+
+    Args:
+        first: The node already held.
+        second: The other node.
+    """
+    return InconsistentSourceError(
+        f"Nodes {getattr(first, 'label', first)!r} and "
+        f"{getattr(second, 'label', second)!r} are two distinct nodes with one node "
+        "hash. A node hash is unique within a pipeline (ITL-1559): give the slots "
+        "different names, or build the pipeline again with this version of Orcapod."
+    )

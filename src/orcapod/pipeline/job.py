@@ -40,6 +40,8 @@ from orcapod.pipeline.graph_keys import (
     compiled_graph_key,
     is_legacy_graph_key,
     legacy_graph_key,
+    shared_graph_keys,
+    shared_node_hash_error,
 )
 from orcapod.pipeline.node_run import (
     RunPlan,
@@ -1119,6 +1121,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         old_to_new: dict[str, str] = {
             h: graph_hash(bp_node).to_string() for h, bp_node in node_map.items()
         }
+        # Two distinct nodes under one key would collapse into one below: refuse
+        # them first, never keep one silently (rule iii, ITL-1848).
+        for _, first, second in shared_graph_keys(old_to_new):
+            raise shared_node_hash_error(node_map[first], node_map[second])
         # Re-key node_map with declaration hashes.
         new_node_map: dict[str, object] = {
             new_h: node_map[h] for h, new_h in old_to_new.items()
