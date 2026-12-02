@@ -75,21 +75,25 @@ LOGGED: list[str] = []
 
 @function_pod(output_keys="doubled")
 def double(x: int) -> int:
+    """Double ``x``."""
     return 2 * x
 
 
 @function_pod(output_keys="tripled")
 def triple(x: int) -> int:
+    """Triple ``x``."""
     return 3 * x
 
 
 @function_pod(output_keys="plus")
 def plus_one(doubled: int) -> int:
+    """Add one to ``doubled``."""
     return doubled + 1
 
 
 @function_pod(output_keys="total")
 def total(x: int, y: int) -> int:
+    """Add ``x`` and ``y``."""
     return x + y
 
 
@@ -131,6 +135,7 @@ class FrozenClock(datetime):
     @classmethod
     @override
     def now(cls, tz: tzinfo | None = None) -> datetime:
+        """The fixed time, in *tz*."""
         return cls(2026, 1, 1, tzinfo=timezone.utc).astimezone(tz)
 
 
@@ -214,6 +219,7 @@ class _ResultIds:
     """
 
     def __init__(self) -> None:
+        """Start a run's id sequence."""
         self.run = next(FROZEN_RUNS)
         self.seen: Counter[str] = Counter()
         self.lock = threading.Lock()
@@ -221,6 +227,7 @@ class _ResultIds:
         self.build = PythonDataFunction._build_output_data  # pyright: ignore[reportPrivateUsage]  # wrapped to know the output
 
     def build_output_data(self, function: Any, values: Any) -> Any:
+        """Build a function's output, noting what it is for ``uuid7``."""
         self.current.key = f"{function.uri}|{values!r}"
         try:
             return self.build(function, values)
@@ -228,6 +235,7 @@ class _ResultIds:
             self.current.key = None
 
     def uuid7(self) -> UUID:
+        """An id from the current output and its occurrence."""
         key = getattr(self.current, "key", None)
         assert key is not None, "a result id outside a function's output"
         with self.lock:
@@ -323,6 +331,7 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
     steps: dict[str, Any] = {}
 
     def state() -> dict[str, Any]:
+        """The job's bindings and which nodes can run."""
         return {
             "sources": {
                 name: getattr(bound, "source_id", None)
@@ -333,9 +342,11 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
         }
 
     def run_and_read() -> dict[str, Any]:
+        """Run the job and read every node's rows."""
         return {"summary": frozen_run(job, mode), "rows": rows(job)}
 
     def recompile() -> list[str]:
+        """Compile again; the compiled labels."""
         job.compile()
         return sorted(node.label for node in job.dag.nodes())
 
@@ -345,6 +356,7 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
     steps["rebind"] += [state(), caught(recompile), caught(run_and_read)]
 
     def capture_after_rebind() -> None:
+        """Capture a new step after a rebind."""
         with job:
             double.pod(source("late", 1), label="late")
 
@@ -358,6 +370,7 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
     steps["run_unbound"] = caught(run_and_read)
 
     def setter() -> None:
+        """Bind the slot through its ``bound_source`` setter."""
         job.nodes["right"].bound_source = second  # pyright: ignore[reportAttributeAccessIssue]  # a source slot
 
     steps["setter"] = [caught(setter), state(), caught(recompile), caught(run_and_read)]
@@ -382,6 +395,7 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
         double.pod(SourceNode.from_stream(source("o", 7), name="slot"), label="o")
 
     def foreign_slot() -> None:
+        """Capture another job's slot."""
         with job:
             triple.pod(other.nodes["slot"], label="foreign")
 
@@ -389,6 +403,7 @@ def bind_case(directory: Path, mode: str) -> dict[str, Any]:
     prebuilt = triple.pod(job.nodes["left"])
 
     def prebuilt_over_own_slot() -> None:
+        """Capture a stream built over the job's own slot."""
         with job:
             double.pod(SelectDataColumns(["tripled"])(prebuilt), label="prebuilt")
 
@@ -406,6 +421,7 @@ class OrderedJoin(Join):
     """A custom operator that keeps its inputs in argument order."""
 
     def argument_symmetry(self, streams: Any) -> Any:
+        """The inputs in argument order."""
         return tuple(streams)
 
 
@@ -450,6 +466,7 @@ def membership_case(receiver: str) -> dict[str, Any]:
     """R-IN and R-GRAPH."""
 
     def build() -> Pipeline | PipelineJob:
+        """A pipeline or job of one function step."""
         graph = (
             PipelineJob("members", database=InMemoryArrowDatabase())
             if receiver == "job"
@@ -541,7 +558,7 @@ def two_declarations_case(receiver: str, order: str) -> dict[str, Any]:
     """R-MIX after two declarations of one slot from two streams, in either order.
 
     Two declarations of slot ``alias`` with one schema share a capture key: the
-    second adds no step of its own. Each origin is kept, so the later direct capture
+    second adds no slot of its own (a second step reads it). Each origin is kept, so the later direct capture
     of either origin is refused whichever declaration came first (CodeRabbit on PR
     695: only the first origin was kept).
     """
@@ -574,6 +591,7 @@ def compiled_slot_remedies(shared: DictSource) -> dict[str, Any]:
     """The two remedies the compiled-slot refusal names, each in a fresh pipeline."""
 
     def source_in_its_place() -> list[str]:
+        """Capture the source itself where the compiled slot was."""
         graph = Pipeline("remedy_source")
         with graph:
             triple.pod(shared, label="direct")
@@ -581,6 +599,7 @@ def compiled_slot_remedies(shared: DictSource) -> dict[str, Any]:
         return sorted(graph.nodes)
 
     def one_declared_slot() -> list[str]:
+        """Read every use through one declared slot."""
         declared = SourceNode.from_stream(shared, name="b")
         graph = Pipeline("remedy_slot")
         with graph:
@@ -645,9 +664,11 @@ def rewire_case(kind: str, receiver: str, route: str) -> dict[str, Any]:
     inputs = tuple(descriptor.upstreams)
 
     def set_upstreams(value: tuple[Any, ...]) -> None:
+        """Set the descriptor's inputs."""
         descriptor.upstreams = value
 
     def recompile() -> list[str]:
+        """Compile again; the compiled labels."""
         graph.compile()
         return sorted(graph.nodes)
 
@@ -676,6 +697,7 @@ def imported_mixed_case(receiver: str, case: str = "renamed") -> dict[str, Any]:
 
     def narrow(base: int) -> DictSource:
         # One data column: an invocation reads exactly its function's parameters.
+        """A source with one data column."""
         return DictSource(
             [{"id": 1, "x": base}, {"id": 2, "x": base + 1}],
             source_id="a",
@@ -788,6 +810,7 @@ def projection_duplicate_case() -> dict[str, Any]:
     )
 
     def project() -> dict[str, Any]:
+        """Project the job to a pipeline."""
         blueprint = job.as_pipeline()
         return {
             "nodes": sorted(blueprint.nodes),
@@ -813,6 +836,7 @@ def shared_node_hash_file(path: Path) -> dict[str, Any]:
         triple.pod(source("a", 3), label="direct")
 
     def save() -> list[str]:
+        """Save the pipeline with the version pinned."""
         with patch("orcapod.__version__", "0.4.0"):
             pipeline.save(path)
         return sorted(pipeline.nodes)
@@ -924,6 +948,7 @@ def no_failed_rows(summary: dict[str, list[int]]) -> bool:
 def test_lifecycle_rows_stores_and_saved_bytes_match_main(
     main_package: Path, tmp_path: Path, mode: str, arrangement: str
 ) -> None:
+    """Capture, run, store, save and load give main's outcome exactly, with no failed row."""
     (tmp_path / "branch").mkdir()
     (tmp_path / "main").mkdir()
     args = ("lifecycle", "work", mode, arrangement)
@@ -944,6 +969,7 @@ def test_lifecycle_rows_stores_and_saved_bytes_match_main(
 def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
     main_package: Path, tmp_path: Path, mode: str, arrangement: str
 ) -> None:
+    """Every bind step recompiles, runs and saves as on main, and refuses as main does."""
     (tmp_path / "branch").mkdir()
     (tmp_path / "main").mkdir()
     args = ("bind", "work", mode, arrangement)
@@ -974,6 +1000,7 @@ def test_bind_rebind_unbind_and_itl_1469_refusals_match_main(
 def test_custom_operators_keep_main_nodes_and_rows(
     main_package: Path, tmp_path: Path, kind: str, mode: str
 ) -> None:
+    """Custom operators keep main's nodes, rows and ``node_hash`` error, with no failed row."""
     branch, main = both(main_package, "custom", str(tmp_path), kind, mode)
     if kind == "ordered":
         assert {"ab_total", "ba_total"} <= set(branch["listing"]["labels"])
@@ -988,6 +1015,7 @@ def test_custom_operators_keep_main_nodes_and_rows(
 def test_r_in_and_r_graph_membership_differs_from_main_as_accepted(
     main_package: Path, receiver: str
 ) -> None:
+    """Membership and the ``graph`` attribute differ from main only as R-IN and R-GRAPH."""
     branch, main = both(main_package, "membership", receiver)
     refused = [
         "UndefinedGraphMembershipError",
@@ -1080,6 +1108,7 @@ def capture_refusal(code: str, order: str) -> str:
 def test_capture_refusals_differ_from_main_as_accepted(
     main_package: Path, case: str, code: str, receiver: str, order: str
 ) -> None:
+    """The second capture is refused with its code's exact text; main accepts both."""
     branch, main = both(main_package, "capture", case, receiver, order)
     second = "direct" if order == "forward" else "slot"
     assert branch["step_1"] == ["ok", None]
@@ -1128,6 +1157,7 @@ def test_every_declared_origin_is_kept_for_the_r_mix_refusal(
 def test_rewire_87_differs_from_main_as_accepted(
     main_package: Path, kind: str, receiver: str, route: str
 ) -> None:
+    """Rewiring a captured descriptor is refused at the setter and leaves its inputs."""
     branch, main = both(main_package, "rewire", kind, receiver, route)
     # The same inputs again: accepted, as main, and the graph compiles.
     assert branch["same"] == main["same"] == ["ok", None]
@@ -1166,6 +1196,7 @@ IMPORT_REFUSALS = {
 def test_capture_refusals_through_from_invocations_differ_from_main_as_accepted(
     main_package: Path, receiver: str, case: str, code: str
 ) -> None:
+    """An imported graph is refused as a direct capture is; main imports it."""
     branch, main = both(main_package, "imported-mixed", receiver, case)
     # An imported graph is checked as a direct capture is (B3).
     assert branch["import"] == ["InconsistentSourceError", IMPORT_REFUSALS[case]], code
@@ -1178,6 +1209,7 @@ def test_capture_refusals_through_from_invocations_differ_from_main_as_accepted(
 
 
 def test_dag_dup_differs_from_main_as_accepted(main_package: Path) -> None:
+    """A compiled DAG refuses a second node with a held node hash; main adds it."""
     branch, main = both(main_package, "dag-dup")
     refused = [
         "InconsistentSourceError",
@@ -1195,6 +1227,7 @@ def test_dag_dup_differs_from_main_as_accepted(main_package: Path) -> None:
     assert sorted(set(main["dag_nodes"])) == sorted(branch["dag_nodes"])
 
     def refusal(held: str, other: str) -> list[str]:
+        """The DAG-DUP refusal naming *held* and *other*."""
         return [
             refused[0],
             refused[1].replace("'d' and 'd'", f"{held!r} and {other!r}"),
@@ -1223,6 +1256,7 @@ def test_dag_dup_differs_from_main_as_accepted(main_package: Path) -> None:
 
 
 def test_project_dup_differs_from_main_as_accepted(main_package: Path) -> None:
+    """``as_pipeline()`` refuses two nodes with one node hash; main collapses them."""
     branch, main = both(main_package, "project-dup")
     # The compiled step's setter stays as main (Q-B).
     assert branch["setter"] == main["setter"] == ["ok", None]
@@ -1242,6 +1276,7 @@ def test_project_dup_differs_from_main_as_accepted(main_package: Path) -> None:
 def test_load_dup_refuses_a_file_main_writes_with_two_nodes_of_one_hash(
     main_package: Path, tmp_path: Path
 ) -> None:
+    """A file main writes with two nodes of one node hash is refused on load."""
     path = tmp_path / "dup.json"
     written = probe(main_package, "save-dup", str(path))
     assert written["saved"][0] == "ok"
@@ -1257,7 +1292,10 @@ def test_load_dup_refuses_a_file_main_writes_with_two_nodes_of_one_hash(
 
 
 class _Logged(logging.Handler):
+    """Collect the warnings and errors Orcapod logs while a case runs."""
+
     def emit(self, record: logging.LogRecord) -> None:
+        """Keep the record's message."""
         LOGGED.append(f"{record.levelname}: {record.getMessage()}")
 
 

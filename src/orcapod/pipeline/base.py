@@ -492,6 +492,7 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
         new_keys: set[str] = set()
         for leaf in leaves:
             self._capture_leaves.setdefault(leaf.capture_key, []).append(leaf)
+            self._prune_capture_leaves(leaf.capture_key)
             new_keys.add(leaf.capture_key)
         held: set[str] = set()
         for input_key, stream in streams:
@@ -502,6 +503,37 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
     # ------------------------------------------------------------------
     # Capture leaves (ITL-1848)
     # ------------------------------------------------------------------
+
+    def _prune_capture_leaves(self, key: str) -> None:
+        """Drop the leaves of *key* whose declared origin has died.
+
+        Every leaf of one capture key describes one slot (one name and schema), so
+        the first is kept when none is alive: the structural checks still see the
+        slot. A key holds at most one leaf per live origin, or one leaf.
+        """
+        leaves = self._capture_leaves.get(key)
+        if leaves is None or len(leaves) < 2:
+            return
+        # A leaf with no reference names no live object (its origin was gone at
+        # capture, or it cannot be referenced weakly): it is kept only as the first.
+        live = [
+            leaf for leaf in leaves if leaf.leaf is not None and leaf.leaf() is not None
+        ]
+        if len(live) < len(leaves):
+            self._capture_leaves[key] = live or leaves[:1]
+
+    def _origin_ref(
+        self, origin: StreamProtocol, key: str
+    ) -> ReferenceType[StreamProtocol]:
+        """A weak reference to a declared origin that prunes *key* when it dies."""
+        owner = ref(self)
+
+        def prune(_dead: ReferenceType[StreamProtocol]) -> None:
+            graph = owner()
+            if graph is not None:
+                graph._prune_capture_leaves(key)
+
+        return ref(origin, prune)
 
     def _new_capture_leaves(
         self, inputs: tuple[StreamProtocol, ...], input_keys: tuple[str, ...]
@@ -576,7 +608,9 @@ class AbstractPipelineBase(Generic[NodeT], AutoRegisteringContextBasedTracker, A
             described = (
                 f"compiled slot {name!r}" if compiled else f"declared slot {name!r}"
             )
-            leaf = stream._declared_from  # pyright: ignore[reportPrivateUsage]  # the stream the slot was declared from
+            declared_from = stream._declared_from  # pyright: ignore[reportPrivateUsage]  # the stream the slot was declared from
+            origin = declared_from() if declared_from is not None else None
+            leaf = self._origin_ref(origin, key) if origin is not None else None
         else:
             name = slot_name_for(stream, ContentHash.from_string(key))
             if isinstance(stream, RootSource):
