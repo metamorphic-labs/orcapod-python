@@ -369,7 +369,7 @@ def succeeded(scenarios: dict[str, Any]) -> bool:
     )
 
 
-def store_tables(project: str, dataset: str, stamp: str) -> list[dict[str, str]]:
+def database_tables(project: str, dataset: str, stamp: str) -> list[dict[str, str]]:
     """Every database table of this evaluation's jobs, by name and layout.
 
     Listed under each job name only: a listing of the whole dataset is refused when the
@@ -452,10 +452,10 @@ def main() -> int:
             report["ok"] = False
         # Every table this run made, also after a failed scenario; an inventory that
         # fails (the service still down) is reported apart and never hides the report.
-        report["store_tables"] = inventory(
+        report["database_tables"] = inventory(
             report,
             "database tables",
-            lambda: store_tables(args.project, args.dataset, stamp),
+            lambda: database_tables(args.project, args.dataset, stamp),
         )
         after = inventory(
             report,

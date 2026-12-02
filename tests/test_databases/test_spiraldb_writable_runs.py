@@ -240,8 +240,9 @@ def test_every_table_kind_is_stored_as_on_delta(
 def test_a_separate_result_database_is_stored_as_on_delta(
     root: Path, entry: str, dataset: str
 ) -> None:
-    """Results in a separate result database, on another dataset (two leases) or on the same
-    dataset through another connector (one lease)."""
+    """Results in a separate result database, on another dataset (two leases) or on
+    the same dataset through another connector (one lease), table by table as on
+    Delta."""
     spiral_db, results = _database(), _database("r" if dataset == "other" else "d")
     delta = DeltaTableDatabase(root / "delta")
     delta_results = DeltaTableDatabase(root / "delta_results")
@@ -257,6 +258,16 @@ def test_a_separate_result_database_is_stored_as_on_delta(
             [*delta.list_table_paths(), *delta_results.list_table_paths()]
         )
         assert sorted(spiral_db.list_table_paths()) == on_delta
+        on_results = set(delta_results.list_table_paths())
+        for path in on_delta:
+            on_spiral = spiral_db.get_all_records(path)
+            expected = (delta_results if path in on_results else delta).get_all_records(
+                path
+            )
+            assert on_spiral is not None and expected is not None, path
+            assert on_spiral.schema.names == expected.schema.names, path
+            assert _types(on_spiral) == _types(expected), path
+            assert _comparable(on_spiral) == _comparable(expected), path
         assert len(_lease_tables("d")) == LEASES[entry]
 
 
@@ -365,6 +376,24 @@ def test_load_refuses_a_saved_spiraldb_connector_with_a_store_key(
     saved.write_text(json.dumps(data))
     given = ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=given_writable))
     with pytest.raises(ValueError, match=r"'store' key.*writable=True"):
+        _ = PipelineJob.load(saved, database=given)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("given_writable", [True, False])
+@pytest.mark.parametrize("saved_value", ["true", 1, None])
+def test_load_refuses_a_saved_writable_value_that_is_not_a_boolean(
+    root: Path, given_writable: bool, saved_value: object
+) -> None:
+    """A saved ``writable`` of another type is not read as plain (review of
+    de39bbc4c)."""
+    saved = root / "job.json"
+    _job(_database()).save(saved)
+    data = json.loads(saved.read_text())
+    data["bindings"]["database"]["connector"]["writable"] = saved_value
+    saved.write_text(json.dumps(data))
+    given = ConnectorArrowDatabase(SpiralDBConnector("p", "d", writable=given_writable))
+    with pytest.raises(ValueError, match="'writable' is .*not true or false"):
         _ = PipelineJob.load(saved, database=given)
 
 
@@ -1134,6 +1163,65 @@ def test_a_bound_function_pod_stream_built_outside_the_job_is_leased(
         SelectDataColumns(["total"])(outside, label="select")
     _ = _run(job, entry)
     assert on_spiral.list_table_paths(("outside",)) != []
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "async orchestrator", "run_async"])
+def test_a_load_only_run_over_an_outside_function_pod_stream_is_refused_not_busy(
+    entry: str,
+) -> None:
+    """A load-only run reads no function pod stream built outside the job, so it takes
+    no lease of that pod's database: on a busy dataset it gives the refusal that says
+    how to run the input, never ``LeaseBusyError`` (review of de39bbc4c)."""
+    on_spiral = ConnectorArrowDatabase(SpiralDBConnector("p", "f", writable=True))
+
+    def add(x: int, y: int) -> int:
+        return x + y
+
+    pod = function_pod(output_keys=("total",), result_database=on_spiral.at("outside"))(
+        add
+    )
+    outside = pod.pod(
+        ArrowTableSource(
+            _rows(),
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+            source_id="trials",
+            record_id_columns=["unit", "trial"],
+        )
+    )
+    job = PipelineJob(name=JOB, database=_database())
+    with job:
+        SelectDataColumns(["total"])(outside, label="select")
+    release = _held_by_another_writer("f")
+    try:
+        with pytest.raises(ValueError, match="function pod") as refused:
+            _ = _run(job, entry, load_only=True)
+        assert not isinstance(refused.value, spiraldb_lease.LeaseBusyError)
+    finally:
+        release()
+    assert on_spiral.list_table_paths(("outside",)) == []
+
+
+@pytest.mark.usefixtures("root")
+def test_a_run_refused_its_lease_keeps_the_last_runs_save_state(root: Path) -> None:
+    """A run refused with ``LeaseBusyError`` changes nothing: a save afterwards records
+    the last completed run's row counts as a save before it did (review of
+    de39bbc4c)."""
+    job = _job(_database())
+    _ = job.run()
+    before, after = root / "before.json", root / "after.json"
+    job.save(before)
+    expected = json.loads(before.read_text())["run"]["expected_rows"]
+    assert expected
+    release = _held_by_another_writer()
+    try:
+        with pytest.raises(spiraldb_lease.LeaseBusyError):
+            _ = job.run()
+    finally:
+        release()
+    job.save(after)
+    assert json.loads(after.read_text())["run"].get("expected_rows") == expected
 
 
 # ------------------------------------------------- review of e1581afe9 (ITL-1844)

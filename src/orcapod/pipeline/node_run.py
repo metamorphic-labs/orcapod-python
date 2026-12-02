@@ -245,7 +245,7 @@ def run_sources(streams: Iterable[Any]) -> list[Any]:
     return found
 
 
-def _source_side_databases(streams: Iterable[Any]) -> list[Any]:
+def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[Any]:
     """The databases written by what feeds ``streams`` from outside the job's nodes,
     through bound sources, wrapped sources and streams.
 
@@ -255,8 +255,10 @@ def _source_side_databases(streams: Iterable[Any]) -> list[Any]:
     slot computes, and writes its pod's caches, when the run reads it;
     ``_pod_result_databases``). Behind an ``ArrowTableStream`` no pod is read: the
     table holds its rows, whatever its ``upstreams`` name (ITL-1121), so only the
-    caches of the sources there are collected. Each stream is visited at most twice,
-    behind a table and not (linear in the size of the graph).
+    caches of the sources there are collected. A load-only run reads no function pod
+    stream (``refuse_unloadable_inputs`` refuses one), so it leases none of their
+    databases: the refusal is the error it gives, never a busy lease. Each stream is
+    visited at most twice, behind a table and not (linear in the size of the graph).
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.cached_source import CachedSource
@@ -276,7 +278,7 @@ def _source_side_databases(streams: Iterable[Any]) -> list[Any]:
             continue
         if isinstance(stream, CachedSource):
             found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the database a run must hold the lease of
-        if not behind_table and not _is_job_node(stream):
+        if not load_only and not behind_table and not _is_job_node(stream):
             # A job node's pods: ``write_scope_databases``.
             found.extend(db for db in _pod_result_databases(stream) if db is not None)
         behind = behind_table or isinstance(stream, ArrowTableStream)
@@ -337,7 +339,7 @@ def write_scope_databases(
         written.extend(
             db for node in nodes for db in _pod_result_databases(node) if db is not None
         )
-    written.extend(_source_side_databases(streams))
+    written.extend(_source_side_databases(streams, load_only=load_only))
     return written
 
 

@@ -589,8 +589,8 @@ def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     writable=True)``, ITL-1844) is loaded with a writable connector, and one saved on a
     plain SpiralDB connector with a plain one: the two read different tables. The
     project and dataset are not compared (a job may be pointed at a copy). A saved
-    SpiralDB connector with a ``store`` key is refused whatever is given: it is not an
-    option of this version.
+    SpiralDB connector with a ``store`` key, or a ``writable`` that is not a boolean, is
+    refused whatever is given: ``store`` is not an option of this version.
 
     Args:
         config: The saved database configuration.
@@ -612,13 +612,18 @@ def spiraldb_writable_mismatch(config: Any, given: Any) -> str | None:
     saved = cast("dict[str, Any]", cast("dict[str, Any]", config)["connector"])
     if "store" in saved:
         return STORE_KEY_REFUSAL
+    saved_writable = saved.get("writable", False)
+    if not isinstance(saved_writable, bool):
+        return (
+            "the saved SpiralDB connector's 'writable' is "
+            f"{saved_writable!r}, not true or false"
+        )
     given = unwrap_database_views(given)  # a library view over the connector database
     if not isinstance(given, ConnectorArrowDatabase):
         return None
     connector = given._connector  # pyright: ignore[reportPrivateUsage]  # which connector the given database is over
     if not isinstance(connector, SpiralDBConnector):
         return None
-    saved_writable = saved.get("writable", False) is True
     given_writable = connector._writable  # pyright: ignore[reportPrivateUsage]  # whether it opens the dataset as a writable database
     if saved_writable == given_writable:
         return None

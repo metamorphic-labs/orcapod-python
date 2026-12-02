@@ -147,7 +147,7 @@ def test_a_failing_inventory_still_prints_the_report(
         raise ConnectionError("scenario failed")
 
     monkeypatch.setattr(script, "lease_tables", down)
-    monkeypatch.setattr(script, "store_tables", down)
+    monkeypatch.setattr(script, "database_tables", down)
     monkeypatch.setattr(script, "evaluate", failing)
     monkeypatch.setattr(sys, "argv", ["itl_1844_database_evaluation.py", "fake"])
     assert script.main() == 1

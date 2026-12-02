@@ -1737,8 +1737,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if key not in excluded_hashes
         ]
         _refuse_shadowed_steps(runnable_nodes)
-        # Once preflight passes, stored row counts may change during the run.
-        self._last_run_finished = False
 
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
         exec_dag: OrcaDAG = OrcaDAG()
@@ -1798,6 +1796,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                     owner=run_owner("/".join(self._name)),
                 )
             )
+        # Once preflight passes and the leases are held, stored row counts may change
+        # during the run. A run refused its lease keeps the last run's save state.
+        self._last_run_finished = False
         # Every source first takes in any new data, moving its modified time, before
         # the state rule judges any node (ITL-1102).
         unchecked = check_sources(exec_dag.nodes())
@@ -2312,13 +2313,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             path: Path to the JSON file produced by ``save()``.
             database: Optional database override. When provided, takes precedence
                 over any database configuration in the file. Required when the file's
-                database is a connector database. A SpiralDB database must be of the
-                saved kind (store or plain); any other database may be given.
+                database is a connector database. When the saved and the given databases
+                are both SpiralDB, their modes (writable or plain) must match; any
+                other database may be given.
             result_database: Optional override of the separate function-result
                 database (ITL-1408), required when the file names a connector
                 database. When provided, it is used whatever the file
-                says, except that a SpiralDB database must be of the saved kind
-                (store or plain). Otherwise the one the file names is rebuilt from its saved
+                says, except that when the saved and the given databases are both
+                SpiralDB, their modes (writable or plain) must match. Otherwise the one the file names is rebuilt from its saved
                 configuration, as the job's database is; a file that names none
                 keeps the results in the job's database (``<name>/_result``). When
                 the file names one that cannot be rebuilt, the function nodes get no
