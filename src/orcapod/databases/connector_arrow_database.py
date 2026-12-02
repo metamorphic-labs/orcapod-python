@@ -44,7 +44,10 @@ from orcapod.databases._sql_store import (
 )
 from orcapod.databases.postgresql_connector import PostgreSQLConnector
 from orcapod.databases.spiraldb_connector import SpiralDBConnector
-from orcapod.databases.spiral_store_identity import refuse_other_format_path
+from orcapod.databases.spiral_store_identity import (
+    SpiralStoreTableCollisionError,
+    refuse_other_format_path,
+)
 from orcapod.databases.spiraldb_store_tables import (
     StoreTables,
     declared_keeping_identifier,
@@ -489,19 +492,26 @@ class ConnectorArrowDatabase:
         """Fetch all committed records for a path from the connector.
 
         Raises:
-            OrcapodDatabaseReadError: If the table exists and cannot be read, on
-                every connector: a lookup that cannot read the stored table fails
-                the run rather than one row (``job.run``'s contract for an
-                unreadable stored table), as ``get_table_schema`` does.
+            OrcapodDatabaseReadError: If the table cannot be found or read, on
+                every connector (finding it reads the store too): a lookup that
+                cannot read the stored table fails the run rather than one row
+                (``job.run``'s contract for an unreadable stored table), as
+                ``get_table_schema`` does.
+            SpiralStoreTableCollisionError: If the table under the name is not this
+                path's store table.
         """
         full_path = self._path_prefix + record_path
         table_name = self._path_to_table_name(full_path)
+        # Outside the ``try``: an invalid path is no table, so its refusal must
+        # not be reported as a stored table that could not be read.
         self._require_table_name(table_name)
-        table = self._find_committed_table(table_name, full_path, schema=schema)
-        if table is None:
-            return None
-        schema, name = table
         try:
+            # Finding the table reads the store too (a SpiralDB table's metadata, a
+            # SQL catalog): a failure there is a read error, as in ``get_table_schema``.
+            table = self._find_committed_table(table_name, full_path, schema=schema)
+            if table is None:
+                return None
+            schema, name = table
             if (store := self._spiral) is not None:
                 batches = list(store.scan(name))
             else:
@@ -510,7 +520,8 @@ class ConnectorArrowDatabase:
                         f"SELECT * FROM {sql_table_identifier(name, schema)}"
                     )
                 )
-        except OrcapodDatabaseError:
+        except (OrcapodDatabaseError, SpiralStoreTableCollisionError):
+            # A table that is not this path's is refused as such, never as unreadable.
             raise
         except Exception as exc:
             raise OrcapodDatabaseReadError(table_name, full_path) from exc
@@ -1345,8 +1356,10 @@ class ConnectorArrowDatabase:
         # Another writer can commit an ID after it was checked at add time.
         # Use the connector's atomic insert-if-missing for both modes.
         if store is not None:
-            # Writes only the keys the table does not hold: a stored row is never
-            # overwritten (SpiralDB's append replaces a row of the same key).
+            # Writes only the keys the write's fresh key read does not show: a row
+            # visible then is never overwritten (SpiralDB's append replaces a row of
+            # the same key). A key another writer stores after that read can still
+            # be replaced until the one-writer lease (ITL-1452).
             store.write(table_name, pending)
         elif self._sql_store is None:
             self._connector.create_table_if_not_exists(

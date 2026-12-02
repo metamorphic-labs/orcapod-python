@@ -66,7 +66,9 @@ DATA_CONTEXT_COLUMN = constants.DATA_CONTEXT_COL
 class _Scan(Protocol):
     """The part of spiral-sdk's scan the store uses."""
 
-    def to_table(self) -> pa.Table: ...
+    def to_table(self) -> pa.Table:
+        """The rows the scan reads, as one Arrow table."""
+        ...
 
 
 class _KeyedTable(Protocol):
@@ -80,9 +82,13 @@ class _KeyedTable(Protocol):
 
     def schema(self) -> pa.Schema: ...
 
-    def get_metadata(self) -> dict[str, bytes]: ...
+    def get_metadata(self) -> dict[str, bytes]:
+        """The table's metadata entries, as stored."""
+        ...
 
-    def set_metadata(self, metadata: dict[str, bytes]) -> None: ...
+    def set_metadata(self, metadata: dict[str, bytes]) -> None:
+        """Record metadata entries (an upsert of the given keys)."""
+        ...
 
     def scan(
         self,
@@ -90,9 +96,15 @@ class _KeyedTable(Protocol):
         *,
         filter: Any = None,  # pyright: ignore[reportExplicitAny]  # an SDK expression
         limit: int | None = None,
-    ) -> _Scan: ...
+    ) -> _Scan:
+        """A read of the table's current snapshot: only ``columns`` when given (every
+        column otherwise), the rows ``filter`` keeps, at most ``limit`` rows."""
+        ...
 
-    def append(self, data: pa.Table) -> _KeyedTable: ...
+    def append(self, data: pa.Table) -> _KeyedTable:
+        """Write rows; a row whose key the table holds replaces that row. The returned
+        table is not used: the store opens the table by name again."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -137,9 +149,12 @@ class _New:
     Attributes:
         seen: What it recorded when it was judged (``_seen_manifest``): its first write
             records it only as it was then.
+        record: The identity record it held when it was judged, if any: compared with
+            ``seen`` before the first write records over it.
     """
 
     seen: _Seen
+    record: identity.StoreTableRecord | None
 
 
 _Judgment = _Opened | _New | None
@@ -441,7 +456,7 @@ class StoreTables:
             identity.require_store_table_path(record, path)
         if not _holds_rows(table, self._service_call, [codec.KEY_COLUMN]):
             # New: its first write records it, unless what it saw here changed.
-            return _New(_seen_manifest(metadata, path))
+            return _New(_seen_manifest(metadata, path), record)
         try:
             manifest = None if record is None else codec.read_manifest(metadata, path)
         except codec.ManifestError as exc:
@@ -751,11 +766,15 @@ class StoreTables:
         return table
 
     def _unchanged_since_judged(
-        self, table: _KeyedTable, path: tuple[str, ...], seen: _Seen
+        self,
+        table: _KeyedTable,
+        path: tuple[str, ...],
+        seen: _Seen,
+        seen_record: identity.StoreTableRecord | None,
     ) -> bool:
-        """Whether a table opened to be recorded is still as it was judged new: an
-        equivalent manifest (or none; compared by name, never by order or bytes) and no
-        rows.
+        """Whether a table opened to be recorded is still as it was judged new: the same
+        identity record (or none), an equivalent manifest (or none; compared by name,
+        never by order or bytes) and no rows.
 
         Read immediately before the manifest is written, so a record that read shows is
         never overwritten. It narrows, and cannot close, the window in which two
@@ -767,6 +786,7 @@ class StoreTables:
             table: The table, opened under its name.
             path: The full record path the name was computed from.
             seen: What the table recorded when it was judged new.
+            seen_record: The identity record it held then, if any.
 
         Returns:
             Whether it is unchanged.
@@ -782,8 +802,10 @@ class StoreTables:
         if record is not None:
             identity.require_store_table_path(record, path)
         now = _seen_manifest(metadata, path)
-        return _same_seen(now, seen) and not _holds_rows(
-            table, self._service_call, [codec.KEY_COLUMN]
+        return (
+            record == seen_record
+            and _same_seen(now, seen)
+            and not _holds_rows(table, self._service_call, [codec.KEY_COLUMN])
         )
 
     def _require_same_manifest(
@@ -823,9 +845,12 @@ class StoreTables:
     def write(self, table_name: str, records: pa.Table) -> None:
         """Write rows whose keys the table does not hold yet; the first write creates the
         table and records its identity and manifest. Every check runs before anything is
-        created or written. A stored row is never overwritten: ``ConnectorArrowDatabase``
-        refuses a stored id when the rows are added (unless asked to skip it), and a key
-        another writer stored since is left as that writer stored it.
+        created or written. A row the write's fresh key read shows is never overwritten:
+        ``ConnectorArrowDatabase`` refuses a stored id when the rows are added (unless
+        asked to skip it), and a key another writer stored before that read is left as
+        that writer stored it. A key another writer stores after that read can still be
+        replaced (SpiralDB's append replaces a row of the same key) until the one-writer
+        lease (ITL-1452).
 
         What a table records is kept only once an append to it succeeded; a write that
         fails forgets it, so the next call judges the table again as the service has it
@@ -862,8 +887,11 @@ class StoreTables:
             if not isinstance(opened, _Opened):
                 # Compared with what this write's own judgment saw, never with what
                 # another call judged since.
-                seen = opened.seen if isinstance(opened, _New) else ("none", None)
-                self._write_first(table_name, path, context, records, seen)
+                if isinstance(opened, _New):
+                    seen, seen_record = opened.seen, opened.record
+                else:
+                    seen, seen_record = ("none", None), None
+                self._write_first(table_name, path, context, records, seen, seen_record)
                 return
             found = opened.found
             _require_data_context(found, context)
@@ -899,6 +927,7 @@ class StoreTables:
         context: str,
         records: pa.Table,
         seen: _Seen,
+        seen_record: identity.StoreTableRecord | None,
     ) -> None:
         """The first write of a table judged absent or new (``write``).
 
@@ -909,6 +938,8 @@ class StoreTables:
             records: The rows, record id column included.
             seen: What the table recorded when this write judged it
                 (``_seen_manifest``; ``("none", None)`` when it was absent).
+            seen_record: The identity record it held then (``None`` when absent or
+                unrecorded): a changed record is never recorded over.
         """
         manifest = codec.new_manifest(path, path[-1], records.schema)
         metadata = {
@@ -921,7 +952,7 @@ class StoreTables:
         self._forget_opened(table_name)
         table = self._create_or_open(table_name)
         _require_key(table, self._service_call)
-        if self._unchanged_since_judged(table, path, seen):
+        if self._unchanged_since_judged(table, path, seen, seen_record):
             with self._service_call("record a store table"):
                 table.set_metadata(metadata)
             recorded = _Found(
