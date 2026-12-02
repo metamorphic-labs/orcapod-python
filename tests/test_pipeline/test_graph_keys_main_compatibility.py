@@ -37,6 +37,9 @@ import subprocess
 import sys
 from collections.abc import Callable
 from datetime import datetime, timezone, tzinfo
+import hashlib
+import threading
+from collections import Counter
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +53,7 @@ from deltalake import DeltaTable
 from typing_extensions import override
 
 from orcapod import Pipeline, PipelineJob, SourceNode, function_pod
+from orcapod.core.data_function import PythonDataFunction
 from orcapod.core.nodes.function_node import FunctionJobNode, FunctionNode
 from orcapod.core.nodes.operator_node import OperatorJobNode, OperatorNode
 from orcapod.core.operators import Join, SelectDataColumns
@@ -63,7 +67,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MAIN = "2075e85e2c9418444ec5368e800f71d354fd0b5e"
 MODES = ["sync", "async"]
 # One sequence per interpreter, never restarted, so every run's ids are unique.
-RESULT_IDS = count(1)
+FROZEN_RUNS = count(1)
 RUN_IDS = count(1)
 # Warnings and errors Orcapod logs while a case runs (a write failure among them).
 LOGGED: list[str] = []
@@ -166,16 +170,49 @@ def saved(job: PipelineJob, path: Path) -> str:
     return path.read_text()
 
 
-def frozen_run(job: PipelineJob, mode: str) -> dict[str, Any]:
-    """Run with generated ids and times fixed, so stored tables compare.
+class _ResultIds:
+    """Result ids fixed by what a result is, never by when it is computed.
 
-    The ids come from one sequence per interpreter, so no two runs share one.
+    An async run computes rows in no fixed order, so an id taken from a counter at
+    computation would land on another row in each interpreter. Here a result's id is
+    a digest of the frozen run's number, the function's uri, its output values and
+    their occurrence: the same in this checkout and on main, unique across runs.
     """
+
+    def __init__(self) -> None:
+        self.run = next(FROZEN_RUNS)
+        self.seen: Counter[str] = Counter()
+        self.lock = threading.Lock()
+        self.current = threading.local()
+        self.build = PythonDataFunction._build_output_data  # pyright: ignore[reportPrivateUsage]  # wrapped to know the output
+
+    def build_output_data(self, function: Any, values: Any) -> Any:
+        self.current.key = f"{function.uri}|{values!r}"
+        try:
+            return self.build(function, values)
+        finally:
+            self.current.key = None
+
+    def uuid7(self) -> UUID:
+        key = getattr(self.current, "key", None)
+        assert key is not None, "a result id outside a function's output"
+        with self.lock:
+            self.seen[key] += 1
+            occurrence = self.seen[key]
+        digest = hashlib.sha256(f"{self.run}|{occurrence}|{key}".encode()).digest()
+        return UUID(bytes=digest[:16])
+
+
+def frozen_run(job: PipelineJob, mode: str) -> dict[str, Any]:
+    """Run with generated ids and times fixed, so stored tables compare."""
+    ids = _ResultIds()
     with (
-        patch(
-            "orcapod.core.data_function.uuid7",
-            side_effect=lambda: UUID(int=next(RESULT_IDS)),
+        patch.object(
+            PythonDataFunction,
+            "_build_output_data",
+            lambda function, values: ids.build_output_data(function, values),
         ),
+        patch("orcapod.core.data_function.uuid7", side_effect=ids.uuid7),
         patch("orcapod.core.result_cache.datetime", FrozenClock),
         patch("orcapod.core.nodes.function_node.datetime", FrozenClock),
         patch(
