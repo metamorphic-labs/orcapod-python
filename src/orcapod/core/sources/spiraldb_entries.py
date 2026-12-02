@@ -41,6 +41,7 @@ from orcapod.databases.spiraldb_connector import (
     TableVersionNotFoundError,
     client_for_service,
     open_table_version,
+    require_trusted_service,
     scan_keys,
     scan_one_key,
     sign_in_scope,
@@ -338,6 +339,11 @@ cache's objects)."""
 
 _NO_ROW = "the table at version {version} holds no row with this key"
 
+_NO_COLUMN = (
+    "SpiralDBEntry names column {column!r}, which the table at version {version} "
+    "does not have"
+)
+
 
 class _EntryKey(NamedTuple):
     """What names one entry in the cache: the sign-in it was read with, and every field
@@ -565,12 +571,14 @@ def _fetch(
             fetched, so a later group's error does not lose an earlier group's.
         digest: Whether to compute each value's content hash.
         failed: Called with each entry and the error that fetching it raised (its
-            key does not fit its table, or its group's client, table or scan
-            failed); the other entries are still fetched. ``None`` raises the first.
+            key does not fit its table or its column is not one of the table's,
+            or its group's client, table or scan failed); the other entries are
+            still fetched. ``None`` raises the first.
 
     Raises:
         Exception: Without ``failed``, what fetching raised: ``ValueError`` if a key
-            does not fit its table, ``SpiralDBUntrustedServiceError`` or
+            does not fit its table or a column is not one of its columns,
+            ``SpiralDBUntrustedServiceError`` or
             ``SpiralDBSignInError`` from the client, or the scan's own error.
     """
     groups: dict[tuple[str, str, int], list[SpiralDBEntry]] = {}
@@ -608,6 +616,15 @@ def _fetch_group(
     keys: dict[str, list[pa.Array[Any]]] = {}
     wanted: list[SpiralDBEntry] = []
     for entry in group:
+        if entry.column not in schema.names:
+            # Checked before the shared scan, so it fails this reference only.
+            exc = ValueError(
+                _NO_COLUMN.format(column=entry.column, version=entry.version)
+            )
+            if failed is None:
+                raise exc
+            _ = failed(entry, exc)
+            continue
         if entry.key not in keys:
             try:
                 keys[entry.key] = _key_arrays(entry, key_columns, schema)
@@ -632,10 +649,18 @@ def _fetch_group(
         if index is None:
             _ = found(entry, _Fetched(None, _NO_ROW.format(version=entry.version)))
             continue
-        value = _one_row(rows, entry.column, index)
-        _ = found(
-            entry, _Fetched(value, None, entry_content_hash(value) if digest else None)
-        )
+        try:
+            value = _one_row(rows, entry.column, index)
+            fetched = _Fetched(
+                value, None, entry_content_hash(value) if digest else None
+            )
+        except Exception as exc:
+            # This entry's own value: the other entries of the scan are unaffected.
+            if failed is None:
+                raise
+            _ = failed(entry, exc)
+            continue
+        _ = found(entry, fetched)
 
 
 def prefetch_entries(entries: Iterable[SpiralDBEntry]) -> None:
@@ -649,7 +674,14 @@ def prefetch_entries(entries: Iterable[SpiralDBEntry]) -> None:
 
     Args:
         entries: The references; repeats are fetched once.
+
+    Raises:
+        SpiralDBUntrustedServiceError: If a reference names a service this process
+            did not reach, as ``read`` raises it: before any client is made.
     """
+    entries = list(entries)
+    for service in dict.fromkeys(entry.service for entry in entries):
+        require_trusted_service(service)
     sign_in = sign_in_scope()
     if sign_in is None:
         return
@@ -668,10 +700,29 @@ error fetching it raised."""
 
 
 class _Batch(NamedTuple):
-    """The outcomes fetched for a batch, and the sign-in they were fetched under."""
+    """The outcomes fetched for a batch, and what they hold for: the sign-in they were
+    fetched under, the process that fetched them, and whether the block is still open
+    (one flag shared by every copy of the context, so a task that outlives the block
+    sees it closed)."""
 
     sign_in: object
     outcomes: dict[SpiralDBEntry, _Outcome]
+    pid: int
+    open: list[bool]
+
+
+def _batch_outcomes(sign_in: object) -> dict[SpiralDBEntry, _Outcome]:
+    """The outcomes of the batch being hashed, if they hold for ``sign_in`` in this
+    process now (``_Batch``); none otherwise."""
+    batch = _BATCH.get()
+    if (
+        batch is None
+        or not batch.open[0]
+        or batch.pid != os.getpid()
+        or batch.sign_in != sign_in
+    ):
+        return {}
+    return batch.outcomes
 
 
 _BATCH: ContextVar[_Batch | None] = ContextVar(
@@ -721,18 +772,17 @@ def prefetched_entries(entries: Iterable[SpiralDBEntry]) -> Iterator[None]:
     would raise it. An entry fetched before its group failed keeps what was found.
     The batch keeps only outcomes, never values: it holds whatever the process cache
     evicts meanwhile, and works when the sign-in cannot be told apart. Its outcomes
-    serve only the sign-in they were fetched under: after a change of sign-in inside
-    the block an entry is hashed as outside it, and a nested batch inherits nothing.
+    serve only the sign-in they were fetched under, in this process, while the block
+    is open: after a change of sign-in inside the block, in a forked child, or in a
+    task that hashes after the block closed, an entry is hashed as outside it, and a
+    nested batch inherits nothing.
     Values are kept in the process cache (``read``) as ``prefetch_entries`` keeps them.
 
     Args:
         entries: The references; repeats are fetched once.
     """
-    outer = _BATCH.get()
     sign_in = sign_in_scope()
-    batch: dict[SpiralDBEntry, _Outcome] = (
-        dict(outer.outcomes) if outer is not None and outer.sign_in == sign_in else {}
-    )
+    batch: dict[SpiralDBEntry, _Outcome] = dict(_batch_outcomes(sign_in))
     todo: list[SpiralDBEntry] = []
     for entry in dict.fromkeys(entries):
         if entry in batch:
@@ -754,10 +804,12 @@ def prefetched_entries(entries: Iterable[SpiralDBEntry]) -> Iterator[None]:
             _ = batch.setdefault(entry, _detached(exc))
 
         _fetch(todo, None, found, failed=failed)
-    token = _BATCH.set(_Batch(sign_in, batch))
+    is_open = [True]
+    token = _BATCH.set(_Batch(sign_in, batch, os.getpid(), is_open))
     try:
         yield
     finally:
+        is_open[0] = False
         _BATCH.reset(token)
 
 
@@ -794,15 +846,11 @@ def cached_content_hash(entry: SpiralDBEntry) -> ContentHash:
         SpiralDBEntryMissingError: If its version holds no row with its key, or the
             table or that version cannot be opened.
         SpiralDBUntrustedServiceError: If its service is not one this process reached.
-        ValueError: If its key does not fit the table's primary key.
+        ValueError: If its key does not fit the table's primary key, or the table
+            has no column of its name.
     """
-    batch = _BATCH.get()
     sign_in = sign_in_scope()
-    known: _Outcome | None = (
-        batch.outcomes.get(entry)
-        if batch is not None and batch.sign_in == sign_in
-        else None
-    )
+    known: _Outcome | None = _batch_outcomes(sign_in).get(entry)
     if known is None:
         key = None if sign_in is None else _entry_key(entry, sign_in)
         known = None if key is None else _CACHE.known(key)
@@ -838,7 +886,8 @@ def read_entry(entry: SpiralDBEntry, client: Any = None) -> pa.Table:  # pyright
             table or that version cannot be opened.
         SpiralDBUntrustedServiceError: If ``client`` is ``None`` and the entry's service
             is not one this process reached.
-        ValueError: If the key does not fit the table's primary key.
+        ValueError: If the key does not fit the table's primary key, or the table
+            has no column of its name.
     """
     if client is not None:
         found = _one(entry, client, digest=False, publish=None)

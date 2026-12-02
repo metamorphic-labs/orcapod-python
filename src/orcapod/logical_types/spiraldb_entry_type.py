@@ -263,9 +263,15 @@ class SpiralDBEntry:
         One SpiralDB scan per (service, table, version), with one key range per entry,
         never one per entry. An entry the version does not hold is remembered as
         missing: hashing it raises ``SpiralDBEntryMissingError``, for that row only.
+        Any other fetch error is left for the hash of the entry it concerns to raise.
 
         Args:
             entries: The references.
+
+        Raises:
+            SpiralDBUntrustedServiceError: If a reference names a service this process
+                did not reach through a connector or source it built, as ``read``
+                raises it: before any client is made.
         """
         from orcapod.core.sources.spiraldb_entries import prefetch_entries
 

@@ -92,36 +92,33 @@ def _per_node(events: list[str], kind: str) -> dict[str, list[str]]:
     return out
 
 
-def _streaming_stage(events: list[str]) -> list[str]:
-    """The events of the source and the operator, and the first function node's
-    routing of its rows: the part of an async run in the event loop alone (no row is
-    computed in it), so main gives it in one order. A node that waits for its
-    upstream to end before routing a row moves the operator's end before them."""
-    return [
-        event
-        for event in events
-        if event.split(" ")[1] in {"chain-plain", "SelectDataColumns"}
-        or event.startswith("data_start first ")
-    ]
-
-
 def _assert_async_follows_main(events: list[str], expected: list[str], policy: str):
-    """What an async run fixes in its trace equals main's: the streaming stage in
-    order, the nodes' starts, each node's routing order of its input rows
-    (``data_start``), and every row starting before it ends. With ``continue`` every
-    event is main's; under ``fail_fast`` a node may stop earlier or later, so its
-    routing is a prefix of main's or the reverse."""
-    assert _streaming_stage(events) == _streaming_stage(expected)
+    """What an async run fixes in its trace equals main's: the nodes' starts, the
+    first node's routing order of the source's rows (``data_start``), the second
+    node's routing in the order the first delivered (its ``data_end`` order in this
+    run), and every row starting before it ends. With ``continue`` every event is
+    main's; under ``fail_fast`` a node may stop earlier or later, so a routing is a
+    prefix of what it is compared with, or the reverse. (How events interleave across
+    nodes varies on main itself, with load; that the rows are routed one by one is
+    checked on the route taken.)"""
+
+    def agree(got: list[str], want: list[str], what: str) -> None:
+        if policy == "continue":
+            assert got == want, what
+        else:
+            shorter, longer = sorted((got, want), key=len)
+            assert longer[: len(shorter)] == shorter, what
+
     assert _per_node(events, "node_start") == _per_node(expected, "node_start")
-    got, want = _per_node(events, "data_start"), _per_node(expected, "data_start")
+    starts = _per_node(events, "data_start")
+    agree(starts.get("first", []), _per_node(expected, "data_start")["first"], "first")
+    agree(
+        starts.get("second", []),
+        _per_node(events, "data_end").get("first", []),
+        "second",
+    )
     if policy == "continue":
-        assert got == want
         assert sorted(events) == sorted(expected)
-    else:
-        for node in got.keys() | want.keys():
-            a, b = got.get(node, []), want.get(node, [])
-            shorter, longer = sorted((a, b), key=len)
-            assert longer[: len(shorter)] == shorter, node
     for index, event in enumerate(events):
         if event.startswith(("data_end ", "data_crash ")):
             _, node, row, *_ = event.split(" ")
@@ -367,12 +364,24 @@ _MAIN_ROWS: dict[str, Any] = {
     [("continue", False), ("continue", True), ("fail_fast", True)],
 )
 def test_observer_events_of_a_chain_follow_main(
-    mode: str, policy: str, failing_second: bool
+    mode: str, policy: str, failing_second: bool, monkeypatch: pytest.MonkeyPatch
 ):
     """Review B4 of fd64224: the full ordered event trace across the source, an
     operator and two function nodes equals main's, on both orchestrators, with a
     passing and a failing second function under both policies, and so do the rows,
-    the failed count and a load-only run after."""
+    the failed count and a load-only run after. No node of this chain (no column
+    whose hash fetches) takes its rows as a drained batch: each row is routed as it
+    arrives, as on main."""
+    from orcapod.core.nodes import function_node
+
+    drained: list[int] = []
+    real_drain = function_node._with_waiting_rows  # pyright: ignore[reportPrivateUsage]
+
+    async def recording_drain(*args: Any, **kwargs: Any) -> Any:
+        drained.append(1)
+        return await real_drain(*args, **kwargs)
+
+    monkeypatch.setattr(function_node, "_with_waiting_rows", recording_drain)
     job = _job(failing_second)
     orchestrator_class = (
         AsyncPipelineOrchestrator if mode == "async" else SyncPipelineOrchestrator
@@ -421,3 +430,4 @@ def test_observer_events_of_a_chain_follow_main(
         # trace interleaves differently from run to run (more so under load); what
         # it fixes must be main's.
         _assert_async_follows_main(recorder.events, expected, policy)
+    assert drained == []

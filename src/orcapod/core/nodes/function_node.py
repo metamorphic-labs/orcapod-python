@@ -25,7 +25,7 @@ import sys
 import uuid
 from abc import abstractmethod
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Literal, NamedTuple, cast
@@ -2222,11 +2222,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
             tag_schema = input_stream.output_schema(columns={"system_tags": True})[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
-            pairs = list(input_stream.iter_data())
-            inputs = [
-                (tag, data, eid)
-                for (tag, data), eid in zip(pairs, self._instance_ids_of(pairs))
-            ]
+            inputs = self._input_entries(input_stream.iter_data())
             _ = self.get_cached_results(
                 instance_ids=[eid for _, _, eid in inputs if isinstance(eid, bytes)]
             )
@@ -2284,11 +2280,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 columns={"system_tags": True}
             )[0]
             ctx_obs.on_node_start(node_label, node_hash, tag_schema=tag_schema)
-            pairs = [(tag, data) async for tag, data in input_channel]
-            inputs = [
-                (tag, data, eid)
-                for (tag, data), eid in zip(pairs, self._instance_ids_of(pairs))
-            ]
+            inputs = await self._input_entries_of_channel(input_channel)
             _ = self.get_cached_results(
                 instance_ids=[eid for _, _, eid in inputs if isinstance(eid, bytes)]
             )
@@ -2801,13 +2793,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         output: list[tuple[TagProtocol, DataProtocol]] = []
         try:
             # Collect upstream entries and resolve their instance ids.
-            pairs = list(input_stream.iter_data())
-            upstream_entries: list[
-                tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
-            ] = [
-                (tag, data, eid)
-                for (tag, data), eid in zip(pairs, self._instance_ids_of(pairs))
-            ]
+            upstream_entries = self._input_entries(input_stream.iter_data())
             instance_ids = [
                 eid for _, _, eid in upstream_entries if isinstance(eid, bytes)
             ]
@@ -3543,6 +3529,61 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self.data_context.semantic_hasher,
             )
         )
+
+    def _input_entries(
+        self, rows: Iterable[tuple[TagProtocol, DataProtocol]]
+    ) -> list[tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]]:
+        """Return each input row with its instance id, in input order.
+
+        Decided from the first row with a payload, as the async router decides: when
+        its hash fetches (``_inputs_fetch``), the rest of the input is read and the
+        rows' entries fetched together (``_instance_ids_of``); otherwise each row's
+        id is computed as the row arrives, before the next row is asked for, so an
+        error hashing a row is raised before anything after it is read (ITL-1789).
+        """
+        entries: list[
+            tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
+        ] = []
+        rows = iter(rows)
+        fetching: bool | None = None
+        for tag, data in rows:
+            if fetching is None and not isinstance(data, EmptyData):
+                fetching = self._inputs_fetch(data)
+                if fetching:
+                    pairs = [(tag, data), *rows]
+                    entries += [
+                        (pair_tag, pair_data, eid)
+                        for (pair_tag, pair_data), eid in zip(
+                            pairs, self._instance_ids_of(pairs), strict=True
+                        )
+                    ]
+                    return entries
+            entries.append((tag, data, self.compute_instance_id(tag, data)))
+        return entries
+
+    async def _input_entries_of_channel(
+        self, rows: ReadableChannel[tuple[TagProtocol, DataProtocol]]
+    ) -> list[tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]]:
+        """The async form of ``_input_entries``, over a channel."""
+        entries: list[
+            tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
+        ] = []
+        pairs: list[tuple[TagProtocol, DataProtocol]] = []
+        fetching: bool | None = None
+        async for tag, data in rows:
+            if fetching is None and not isinstance(data, EmptyData):
+                fetching = self._inputs_fetch(data)
+            if fetching:
+                pairs.append((tag, data))
+            else:
+                entries.append((tag, data, self.compute_instance_id(tag, data)))
+        entries += [
+            (tag, data, eid)
+            for (tag, data), eid in zip(
+                pairs, self._instance_ids_of(pairs), strict=True
+            )
+        ]
+        return entries
 
     def _instance_ids_of(
         self, pairs: Sequence[tuple[TagProtocol, DataProtocol]]

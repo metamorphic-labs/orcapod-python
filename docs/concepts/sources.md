@@ -1095,8 +1095,10 @@ as **references** to its entries, one per row:
   or a SpiralDB source it built (compared without regard to the case of the scheme and
   host, a default port or a trailing `/`). Reading, scanning or hashing a reference to
   any other address raises `orcapod.errors.SpiralDBUntrustedServiceError` before a client
-  is made or a credential taken: build a source of that service first, or pass a client
-  of it (`entry.read(client=...)`).
+  is made or a credential taken (`SpiralDBEntry.prefetch` included): build a source of
+  that service first, or pass a client of it (`entry.read(client=...)`). A process forked
+  from one that reached an address trusts it too, as the same program with the same
+  credentials, but holds none of its parent's clients or entries.
 - When the version no longer holds a row with the key, or the table or that version can
   no longer be opened, `entry.read()` raises `orcapod.errors.SpiralDBEntryMissingError`
   (a `LookupError`) naming the reference; a newer version is never read in its place.
@@ -1139,14 +1141,18 @@ parameters), not of the reference's fields. So when a run's check (`check_for_ne
 pins a newer version of the table, a function pod computes again only for the entries whose
 content changed: an entry that is the same in both versions has the same hash, and its
 stored result is used. Hashing needs the content, so a job first reads the entries it is
-about to hash, together: one SpiralDB scan per table version for the rows a node takes at
-once (all its input rows on the synchronous path, the rows that have arrived on the
-asynchronous one), and hashes those rows from what that scan read. The references a
+about to hash, together: one SpiralDB scan per table version for the rows a function node
+takes at once (all its input rows on the synchronous path; on the asynchronous one, the
+rows that have arrived, at most 256 at a time, so 257 rows waiting in one version take
+two scans, of 256 and 1 keys), and hashes those rows from what that scan read. The
+bound is per function-node batch, not per batch a source reads. The references a
 function returns are read the same way before its results are recorded (each result's
 hash is part of its record): one scan per table version for the results a node holds at
 once (up to 256 on the synchronous path under `continue`, one at a time under
-`fail_fast`, so the first failure stops the run before a later row is computed; the
-results that have arrived on the asynchronous one). Such a row is reported as ended only
+`fail_fast`, so the first failure stops the run before a later row is computed; on the
+asynchronous path the results that have arrived, at most 256, under either policy, so
+under `fail_fast` the results computed beside a failing one are read with it before the
+run stops). Such a row is reported as ended only
 once its result is hashed and recorded. A node whose inputs hold no reference takes its
 rows one by one, as before. The entries read also stay in a cache for the process, per sign-in (up to a
 million hashes and 256 MiB charged for them, and 512 MiB of values, least recently used
@@ -1170,7 +1176,8 @@ earlier one.
 In a job, an entry that cannot be read (`SpiralDBEntryMissingError`) fails its own input
 row, under the node's error policy (`continue` records it and goes on; `fail_fast` stops
 the run); so does a returned reference whose entry cannot be read. Any other error (a
-failed scan, a refused service address) stops the run, whatever the policy: for an input,
+failed scan, a refused service address, a reference to a column the table's version does
+not have, which concerns that reference only) stops the run, whatever the policy: for an input,
 at the first row whose hash needs that entry, with the column named; for a returned
 reference, at the row whose result names it, after the rows before it are recorded.
 

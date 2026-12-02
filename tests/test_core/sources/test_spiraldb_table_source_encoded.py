@@ -2057,12 +2057,11 @@ def test_a_stored_result_naming_a_missing_entry_has_one_terminal_event(
     summary = _run_observed(job, "async", "continue", events)
     assert 1 not in calls  # its stored result answered it
     assert summary.nodes["pick"].failed == 1
-    assert events.terminal("pick")["1"] == ["data_crash"]
-    assert all(
-        kinds == ["data_end"]
-        for row, kinds in events.terminal("pick").items()
-        if row != "1"
-    )
+    assert events.terminal("pick") == {
+        "0": ["data_end"],
+        "1": ["data_crash"],
+        "2": ["data_end"],
+    }
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
@@ -2094,9 +2093,10 @@ def test_a_fetch_error_hashing_a_result_stops_the_run(
 def test_a_later_failure_in_a_group_keeps_an_earlier_entrys_hash(
     stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ):
-    """CodeRabbit on 4ce0a09 (spiraldb_entries.py:575): when hashing one entry of a
-    group fails after another of the group was found, the found one keeps its hash
-    inside the batch, as hashing it alone gives; the failing ones raise."""
+    """CodeRabbit on 4ce0a09 (spiraldb_entries.py:575) and on 836fb1f
+    (spiraldb_entries.py:588): when computing one entry's digest fails, that entry
+    alone raises inside the batch; the entries of its group before and after it keep
+    the hash they have alone."""
     import orcapod.core.sources.spiraldb_entries as spiraldb_entries
 
     entries = _entries(_table(_source()), "vector")
@@ -2115,9 +2115,9 @@ def test_a_later_failure_in_a_group_keeps_an_earlier_entrys_hash(
     with SpiralDBEntry.prefetched(entries):
         monkeypatch.setattr(spiraldb_entries, "entry_content_hash", real)
         assert entries[0].content_hash() == alone[0]
-        for entry in entries[1:]:
-            with pytest.raises(ValueError, match="synthetic digest failure"):
-                entry.content_hash()
+        with pytest.raises(ValueError, match="synthetic digest failure"):
+            entries[1].content_hash()
+        assert entries[2].content_hash() == alone[2]
 
 
 def test_a_held_batch_error_keeps_no_traceback_and_is_raised_afresh(
@@ -2268,3 +2268,219 @@ def test_a_forked_child_keeps_trust_but_no_client_cache_or_held_lock(
     finally:
         for lock in held:
             lock.release()
+
+
+# --------------------------------------------------------------------------------------
+# Delta review of 836fb1f (PR 680).
+# --------------------------------------------------------------------------------------
+
+
+def _other_column(entry: SpiralDBEntry, column: str) -> SpiralDBEntry:
+    """``entry`` naming another column."""
+    return SpiralDBEntry(
+        entry.table_id, entry.version, entry.key, column, entry.service
+    )
+
+
+def test_a_reference_to_a_missing_column_fails_only_itself(stored: dict[str, Any]):
+    """Delta review D1 of 836fb1f: a reference to a column its version does not have
+    fails at its own hash, naming the column; good references of the same table
+    version beside it (the same key, another key) hash as they do alone."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")
+    alone = [e.content_hash() for e in entries[:2]]
+    misspelled = [_other_column(entries[0], "vectr"), _other_column(entries[1], "nope")]
+    for bad in misspelled:
+        spiraldb_entries.clear_entry_cache()
+        with pytest.raises(ValueError, match=repr(bad.column)):
+            bad.content_hash()
+    spiraldb_entries.clear_entry_cache()
+    fake_spiral_sdk.scan_log.clear()
+    with SpiralDBEntry.prefetched([entries[0], *misspelled, entries[1]]):
+        assert [e.content_hash() for e in entries[:2]] == alone
+        for bad in misspelled:
+            with pytest.raises(ValueError, match=repr(bad.column)):
+                bad.content_hash()
+    assert [s.key_ranges for s in _entry_scans()] == [2]
+
+
+def _input_failing_after_one_row(source: Any, events: list[str]) -> Any:
+    """A stream over ``source`` that yields its first row, then fails when asked for
+    the next."""
+
+    class Input:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(source, name)
+
+        def iter_data(self) -> Any:
+            events.append("yield first row")
+            yield next(iter(source.iter_data()))
+            events.append("read next row")
+            raise RuntimeError("synthetic input iteration failure")
+
+    return Input()
+
+
+@pytest.mark.parametrize("load_only", [False, True])
+def test_a_plain_input_is_hashed_row_by_row_before_the_next_is_read(load_only: bool):
+    """Delta review D2 of 836fb1f: an input with no column whose hash fetches is not
+    read ahead: each row is hashed before the next row is asked for, so a failing hash
+    of the first row is raised and the next row is never read, on the sync run and the
+    load-only run, as on main. Two rows, two data columns."""
+    from orcapod import PipelineJob
+    from orcapod.databases import InMemoryArrowDatabase
+    from orcapod.sources import DictSource
+
+    @function_pod(output_keys=("out",))
+    def add(n: int, m: int) -> int:
+        return n + m
+
+    source = DictSource(
+        [{"id": 1, "n": 1, "m": 3}, {"id": 2, "n": 2, "m": 4}],
+        tag_columns=["id"],
+        tag_only_columns=True,
+        source_id="plain",
+    )
+    job = PipelineJob(name="plain-order", database=InMemoryArrowDatabase())
+    with job:
+        add.pod(source, label="add")
+    node: Any = job.nodes["add"]
+    events: list[str] = []
+
+    def cannot_hash(*args: Any) -> bytes:
+        events.append("hash first row")
+        raise ValueError("synthetic row hash failure")
+
+    node.compute_instance_id = cannot_hash
+    with pytest.raises(ValueError, match="synthetic row hash failure"):
+        node.execute(_input_failing_after_one_row(source, events), load_only=load_only)
+    assert events == ["yield first row", "hash first row"]
+
+
+def test_prefetch_refuses_an_untrusted_service_before_signing_in(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """Delta review D3 of 836fb1f: ``SpiralDBEntry.prefetch`` refuses a reference to
+    a service this process never reached, as ``read`` does, before any client is
+    made, also when trusted references are beside it; trusted ones alone still
+    prefetch."""
+    from orcapod.errors import SpiralDBUntrustedServiceError
+
+    entries = _entries(_table(_source()), "vector")
+    others = [_elsewhere(e, "https://elsewhere.invalid") for e in entries[:2]]
+    made: list[object] = []
+
+    class Recording(fake_spiral_sdk.FakeClient):
+        def __init__(self, **kwargs: Any) -> None:
+            made.append(kwargs.get("api_url"))
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(fake_spiral_sdk.fake_module, "Client", Recording)
+    for batch in (others, [entries[0], *others]):
+        with pytest.raises(SpiralDBUntrustedServiceError, match=r"client="):
+            SpiralDBEntry.prefetch(batch)
+    assert made == []
+    fake_spiral_sdk.scan_log.clear()
+    SpiralDBEntry.prefetch(entries)
+    assert [s.key_ranges for s in _entry_scans()] == [3]
+
+
+def test_an_async_node_reads_at_most_256_rows_per_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Delta review D4 of 836fb1f: the bound is per function-node batch, not per batch
+    a source reads: 257 rows of one version read by the source in one batch take two
+    scans on the async path, of 256 and 1 keys, and one on the sync path."""
+    from orcapod import PipelineJob
+    from orcapod.databases import InMemoryArrowDatabase
+
+    monkeypatch.setattr(fake_spiral_sdk, "scan_batch_rows", 1000)
+    count = 257
+    project = fake_spiral_sdk.ExternalProject(_PROJECT)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        table = project.create_table("default.encoded", key_schema=_key_schema())
+        picks = pa.array([i % 3 for i in range(count)])
+        rows = (
+            _plain_rows()
+            .take(picks)
+            .set_column(
+                0,
+                "unit",
+                pa.array([f"u{i:03}" for i in range(count)], pa.large_string()),
+            )
+        )
+        table.write(rows)
+        table.write_encoded(
+            "vector",
+            _encoded_values(0).take(picks),
+            pa.field("vector", _STORAGE, metadata=_ENCODING),
+        )
+
+    @function_pod(output_keys=("size",))
+    def size(vector: SpiralDBEntry, rate: float | None) -> int:
+        return len(vector.key) + int(rate or 0)
+
+    for orchestrator, expected in (("async", [256, 1]), ("sync", [257])):
+        job = PipelineJob(name=orchestrator, database=InMemoryArrowDatabase())
+        with job:
+            size.pod(_source().select_data_columns(["vector", "rate"]), label="size")
+        import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+        spiraldb_entries.clear_entry_cache()
+        fake_spiral_sdk.scan_log.clear()
+        summary = _run(job, orchestrator)
+        assert summary.nodes["size"].failed == 0
+        assert sorted(s.key_ranges for s in _entry_scans()) == sorted(expected)
+
+
+def test_a_batch_serves_only_its_own_process_while_open(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on 836fb1f (spiraldb_entries.py:521 and :757): a batch's outcomes
+    serve only the process that fetched them, while its block is open. A forked
+    child (another process id) inside the block, and a task that hashes after the
+    block closed, do not take a held error; they fetch the entries again, and a
+    batch nested in the child inherits nothing."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entries = _entries(_table(_source()), "vector")[:2]
+    alone = [e.content_hash() for e in entries]
+    real_scan = spiraldb_entries.scan_keys
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic transient failure")
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+    with SpiralDBEntry.prefetched(entries):
+        monkeypatch.setattr(spiraldb_entries, "scan_keys", real_scan)
+        with pytest.raises(ValueError, match="synthetic transient failure"):
+            entries[0].content_hash()
+        parent = os.getpid()
+        monkeypatch.setattr(spiraldb_entries.os, "getpid", lambda: parent + 1)
+        spiraldb_entries.clear_entry_cache()
+        assert [e.content_hash() for e in entries] == alone
+        spiraldb_entries.clear_entry_cache()
+        fake_spiral_sdk.scan_log.clear()
+        with SpiralDBEntry.prefetched(entries):
+            assert [s.key_ranges for s in _entry_scans()] == [2]
+        monkeypatch.setattr(spiraldb_entries.os, "getpid", lambda: parent)
+
+    async def outlives() -> list[Any]:
+        monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+        release = asyncio.Event()
+
+        async def late_hash() -> list[Any]:
+            await release.wait()
+            return [e.content_hash() for e in entries]
+
+        spiraldb_entries.clear_entry_cache()
+        with SpiralDBEntry.prefetched(entries):
+            task = asyncio.ensure_future(late_hash())
+        monkeypatch.setattr(spiraldb_entries, "scan_keys", real_scan)
+        release.set()
+        return await task
+
+    assert asyncio.run(outlives()) == alone
