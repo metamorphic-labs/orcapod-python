@@ -581,16 +581,19 @@ def spiraldb_store_mismatch(config: Any, given: Any) -> str | None:
 
     Args:
         config: The saved database configuration.
-        given: The database given to ``PipelineJob.load``.
+        given: The database given to ``PipelineJob.load``, wrapped in library views
+            (``ExtensionAwareDatabase``) or not.
 
     Returns:
         The reason, or ``None`` when they agree or either is not a SpiralDB database.
     """
     from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
+    from orcapod.databases.extension_aware_database import unwrap_database_views
     from orcapod.databases.spiraldb_connector import SpiralDBConnector
 
     if saved_connector_kind(config) != "spiraldb":
         return None
+    given = unwrap_database_views(given)  # a library view over the connector database
     if not isinstance(given, ConnectorArrowDatabase):
         return None
     connector = given._connector  # pyright: ignore[reportPrivateUsage]  # which connector the given database is over

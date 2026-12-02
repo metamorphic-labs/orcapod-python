@@ -63,10 +63,15 @@ except LeaseBusyError as refused:
     # SpiralDB dataset 'pipeline_results' has a conflicting writer lease (owner ..., table ID ...). ...
 ```
 
-Only a job run writes a store. A write anywhere else (a cached source read outside a
-run, a `ConnectorArrowDatabase` flushed directly) raises
-`SpiralDBStoreLeaseRequiredError` before anything is written. A load-only run of a job
-writes no node's table, so it takes a lease only for a cached source it reads.
+Only a job run writes a store, through the store connectors it holds the lease with
+(those of its databases and of the cached sources it reads). A write through any other
+store connector (a cached source read outside a run, a `ConnectorArrowDatabase` over a
+connector of its own flushed directly) raises `SpiralDBStoreLeaseRequiredError` before
+anything is written, also while a run holds the dataset's lease. A write through a
+running job's own databases from outside the run (another thread, an observer) is not
+told apart from the run's own: do not write through them while the job runs. A
+load-only run of a job writes no node's table, so it takes a lease only for a cached
+source it reads.
 
 ### A lease left behind
 

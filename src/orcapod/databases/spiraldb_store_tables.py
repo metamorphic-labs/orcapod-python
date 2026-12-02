@@ -1,7 +1,7 @@
 """The tables of a SpiralDB pipeline store, one dataset's (ITL-1840).
 
-What ``ConnectorArrowDatabase`` does with the tables of a ``SpiralDBConnector`` opened in
-store mode (a private constructor argument: nothing about the store is public yet). The
+What ``ConnectorArrowDatabase`` does with the tables of a SpiralDB store,
+``SpiralDBConnector(..., store=True)`` (public and provisional in 0.4.0, ITL-1844). The
 design is ``docs/dev/specs/itl-1446-round2-spiral-sdk.md`` (PR 588), section 2, carried
 from PR 595 onto ``main``'s database structure.
 
@@ -665,6 +665,11 @@ class StoreTables:
     def _require_lease(self) -> None:
         """Refuse a write unless a run holds the dataset's writer lease, and check it.
 
+        The lease is held by the store connectors of the run that took it: a write
+        through any other connector to the dataset is refused, also while that run
+        holds the lease. A write through the run's own connectors is the run's (its
+        databases, its cached sources); the lease does not tell its callers apart.
+
         Raises:
             SpiralDBStoreLeaseRequiredError: If no run holds the lease.
             LeaseError: If the lease is no longer held (``spiraldb_lease.check``).
@@ -672,10 +677,10 @@ class StoreTables:
         check = self._lease_check
         if check is None:
             raise SpiralDBStoreLeaseRequiredError(
-                f"no job run holds the writer lease of SpiralDB dataset "
+                f"this SpiralDB store connector holds no writer lease of dataset "
                 f"{self._project_id}/{self._dataset}: a SpiralDB store is written only "
-                "within a job run (job.run(), job.run_async() or a job node's run()), "
-                "which takes the lease; nothing was written"
+                "through the connectors of a job run (job.run(), job.run_async() or a "
+                "job node's run()), which takes the lease; nothing was written"
             )
         check()
 

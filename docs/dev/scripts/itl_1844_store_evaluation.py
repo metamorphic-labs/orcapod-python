@@ -57,7 +57,6 @@ from orcapod.side_effects import SideEffectPod, sink_pod  # noqa: E402
 from orcapod.sources import ArrowTableSource  # noqa: E402
 from orcapod.types import CacheMode  # noqa: E402
 
-warnings.filterwarnings("ignore")
 
 VOLATILE = {
     "__data_id",
@@ -275,7 +274,29 @@ def evaluate(
         "nothing_written": store().list_table_paths((fresh,)) == [],
     }
 
-    report["ok"] = all(v.get("ok", True) for v in s.values()) and refused
+    report["ok"] = succeeded(s)
+
+
+def succeeded(scenarios: dict[str, Any]) -> bool:
+    """Every scenario as expected: tables as on Delta and the recorded outcomes.
+
+    The first run computes all six rows; the new row is the only one computed and
+    delivered; the store flag is saved; a refused writer wrote nothing.
+    """
+    first, new = scenarios.get("first run", {}), scenarios.get("new row", {})
+    saved, second = (
+        scenarios.get("save and load", {}),
+        scenarios.get("second writer", {}),
+    )
+    return (
+        all(v.get("ok", True) for v in scenarios.values())
+        and first.get("calls_on_store") == 6
+        and new.get("calls_on_store") == 1
+        and new.get("delivered_on_store") == 1
+        and saved.get("store_flag_saved") is True
+        and second.get("refused") is True
+        and second.get("nothing_written") is True
+    )
 
 
 def store_tables(project: str, dataset: str, stamp: str) -> list[dict[str, str]]:
@@ -325,6 +346,7 @@ def main() -> int:
     parser.add_argument("--project", default="p")
     parser.add_argument("--dataset", default="d")
     args = parser.parse_args()
+    warnings.filterwarnings("ignore")  # the report is the output
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
         work = Path(tmp)

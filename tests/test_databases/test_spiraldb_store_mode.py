@@ -52,9 +52,22 @@ def root(tmp_path: Path) -> Iterator[Path]:
         try:
             yield tmp_path
         finally:
-            for _, release in _test_leases.values():
-                release()
-            _test_leases.clear()
+            _release_test_leases()
+
+
+def _release_test_leases() -> None:
+    """Release every test lease, each attempted, and forget them all; then raise the
+    first failed release, so a later test never inherits a lease of this one."""
+    leases = list(_test_leases.values())
+    _test_leases.clear()
+    failure: BaseException | None = None
+    for _, release in leases:
+        try:
+            release()
+        except BaseException as exc:  # noqa: BLE001  # every lease is released; the first failure is raised below
+            failure = failure or exc
+    if failure is not None:
+        raise failure
 
 
 def store(

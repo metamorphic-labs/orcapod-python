@@ -1001,6 +1001,9 @@ class SpiralDBConnector:
         self._project_id = project_id
         self._dataset = dataset
         self._overrides = overrides
+        # The address the client is made for, kept for the writer-lease key: a later
+        # change to the caller's ``overrides`` must not move the lease to another service.
+        self._service_url = _api_url(overrides)
         self._closed = False
         # One client per service address and sign-in in the process (ITL-1457).
         shared = _client_for(overrides)
@@ -1063,7 +1066,7 @@ class SpiralDBConnector:
 
     def _writer_lease_key(self) -> tuple[str | None, str, str]:
         """The dataset a writer lease is taken for: service address, project, dataset."""
-        return (_api_url(self._overrides), self._project_id, self._dataset)
+        return (self._service_url, self._project_id, self._dataset)
 
     def _writer_lease_target(self) -> tuple[Any, str, str]:
         """What ``spiraldb_write_scope`` takes the writer lease with: the SDK client,

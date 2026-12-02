@@ -27,11 +27,14 @@ from orcapod.databases import (
     DeltaTableDatabase,
     SpiralDBConnector,
 )
+from orcapod.contexts import get_default_context
 from orcapod.databases import spiraldb_lease
-from orcapod.databases.spiraldb_write_scope import take_lease
+from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
+from orcapod.databases.spiraldb_write_scope import store_writes, take_lease
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import SpiralDBStoreLeaseRequiredError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
+from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode
@@ -159,10 +162,18 @@ def _lease_tables(dataset: str = "d") -> list[str]:
 
 
 def _comparable(table: pa.Table) -> list[tuple[Any, ...]]:
+    """The rows, apart from the volatile columns, as native values in no row order
+    (sorted by their repr, so a null is never taken for the text ``"None"``)."""
     kept = [c for c in sorted(table.column_names) if c not in VOLATILE]
     return sorted(
-        (tuple(str(row[c]) for c in kept) for row in table.select(kept).to_pylist())
+        (tuple(row[c] for c in kept) for row in table.select(kept).to_pylist()),
+        key=repr,
     )
+
+
+def _types(table: pa.Table) -> dict[str, pa.DataType]:
+    """The Arrow type of every column apart from the volatile ones."""
+    return {f.name: f.type for f in table.schema if f.name not in VOLATILE}
 
 
 def _same_tables(store: Any, delta: Any) -> None:
@@ -174,6 +185,7 @@ def _same_tables(store: Any, delta: Any) -> None:
         on_delta = delta.get_all_records(path)
         assert on_store is not None and on_delta is not None, path
         assert on_store.schema.names == on_delta.schema.names, path
+        assert _types(on_store) == _types(on_delta), path
         assert _comparable(on_store) == _comparable(on_delta), path
 
 
@@ -349,6 +361,21 @@ def test_the_store_flag_is_saved_without_credentials() -> None:
 # ------------------------------------------------------------------ the lease
 
 
+def _count_source_checks(job: PipelineJob) -> list[None]:
+    """Record each ``check_for_new_data`` of the source the job holds for its slot."""
+    source = job.nodes["trials"].bound_source
+    assert source is not None
+    checks: list[None] = []
+    check = source.check_for_new_data
+
+    def counted() -> bool:
+        checks.append(None)
+        return check()
+
+    source.check_for_new_data = counted  # pyright: ignore[reportAttributeAccessIssue]  # counted on the instance the job holds
+    return checks
+
+
 def _held_by_another_writer(dataset: str = "d") -> Callable[[], None]:
     """Hold the dataset's lease as another writer would; returns its release."""
     _, release = take_lease(
@@ -365,15 +392,19 @@ def test_a_second_writer_is_refused_before_anything(
 ) -> None:
     release = _held_by_another_writer()
     job = _job(_store())
+    checks = _count_source_checks(job)
     with pytest.raises(spiraldb_lease.LeaseBusyError, match="another writer"):
         _ = _run(job, entry, load_only=load_only)
     assert _store_tables() == []
     assert calls == [] and delivered == []
+    # Refused before any source was checked (a cached source writes its cache then).
+    assert checks == []
     # Once the other writer releases, the run goes ahead.
     release()
     if not load_only:
         _ = _run(job, entry)
         assert len(calls) == 3
+        assert checks != []  # the counter sees the checks a run makes
 
 
 @pytest.mark.usefixtures("root")
@@ -460,7 +491,7 @@ def test_a_failed_release_after_a_failed_run_is_noted_on_its_error(
 @pytest.mark.usefixtures("root")
 def test_a_store_write_outside_a_run_is_refused_before_anything() -> None:
     store = _store()
-    with pytest.raises(SpiralDBStoreLeaseRequiredError, match="within a job run"):
+    with pytest.raises(SpiralDBStoreLeaseRequiredError, match="through the connectors of a job run"):
         _ = _cached(store, _rows()).as_table()
     store.add_records(
         ("t", "rdb_v1"),
@@ -515,3 +546,171 @@ def test_the_lease_raises_no_keyed_table_deprecation() -> None:
     # The SDK itself still warns on an open Orcapod did not make.
     with pytest.warns(DeprecationWarning, match="Keyed tables are deprecated"):
         _ = fake.FakeClient().keyed_table("p", "d", _lease_tables()[0])
+
+
+# ------------------------------------------------ review round 1 (CodeRabbit, #693)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_retried_attachment_flush_runs_under_its_dataset_lease() -> None:
+    """An attachment whose flush failed is retried by the next run, also after the node
+    was attached elsewhere; that run leases the old attachment's dataset too."""
+    job = _job(_store())
+    old = _store("a").at(JOB)
+    job.nodes["select"].attach_databases(
+        pipeline_database=old, cache_mode=CacheMode.LOG
+    )
+    flush = old.flush
+    failures: list[None] = []
+
+    def failing_once() -> None:
+        if not failures:
+            failures.append(None)
+            raise RuntimeError("flush lost")
+        flush()
+
+    old.flush = failing_once  # pyright: ignore[reportAttributeAccessIssue]  # this attachment's flush fails once
+    with pytest.raises(Exception, match="flush lost"):
+        _ = job.run()
+    assert _store_tables("a") == []
+    job.nodes["select"].attach_databases(
+        pipeline_database=_store("b").at(JOB), cache_mode=CacheMode.LOG
+    )
+    _ = job.run()
+    # The retry wrote the old attachment's operator cache, under a lease of its dataset.
+    assert [p[-1] for p in _store("a").list_table_paths()] == ["odb_v3"]
+    assert len(_lease_tables("a")) == 2
+
+
+def _wrapped(database: Any) -> ExtensionAwareDatabase:
+    """``database`` under the library's extension-aware view."""
+    converter = get_default_context().type_converter
+    assert isinstance(converter, UniversalTypeConverter)
+    return ExtensionAwareDatabase(database, converter)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(("saved_store", "given_store"), [(True, False), (False, True)])
+def test_load_refuses_a_wrapped_spiraldb_connector_of_the_other_kind(
+    root: Path, saved_store: bool, given_store: bool
+) -> None:
+    """The mode check sees through an ``ExtensionAwareDatabase`` view."""
+    saved = root / "job.json"
+    if saved_store:
+        _job(_store()).save(saved)
+    else:
+        _job(DeltaTableDatabase(root / "delta")).save(saved)
+        data = json.loads(saved.read_text())
+        data["bindings"]["database"] = ConnectorArrowDatabase(
+            SpiralDBConnector("p", "d")
+        ).to_config()
+        saved.write_text(json.dumps(data))
+    given = _wrapped(
+        ConnectorArrowDatabase(SpiralDBConnector("p", "d", store=given_store))
+    )
+    with pytest.raises(ValueError, match="bindings.database.*store"):
+        _ = PipelineJob.load(saved, database=given)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_wrapped_store_of_the_same_kind_loads(root: Path) -> None:
+    saved = root / "job.json"
+    _ = _job(_store()).run()
+    _job(_store()).save(saved)
+    loaded = PipelineJob.load(saved, database=_wrapped(_store()))
+    assert loaded.nodes["combine"].as_source().as_table().num_rows == 3
+
+
+@pytest.mark.usefixtures("root")
+def test_a_job_on_a_wrapped_store_holds_its_lease_and_stores_as_on_delta(
+    root: Path,
+) -> None:
+    """Lease discovery sees a store under an ``ExtensionAwareDatabase`` view: the run
+    takes the dataset's lease, writes every table kind, and a second writer waits on it."""
+    store = _store()
+    delta = DeltaTableDatabase(root / "delta")
+    _ = _job(_wrapped(store)).run()
+    _ = _job(delta).run()
+    assert len(_lease_tables()) == 1
+    _same_tables(store, delta)
+    release = _held_by_another_writer()
+    with pytest.raises(spiraldb_lease.LeaseBusyError):
+        _ = _job(_wrapped(_store())).run()
+    release()
+
+
+@pytest.mark.usefixtures("root")
+def test_the_lease_key_keeps_the_service_address_of_construction() -> None:
+    """Changing the caller's overrides after construction moves neither the client nor
+    the lease to another service."""
+    overrides = {"server.url": "https://one.example"}
+    connector = SpiralDBConnector("p", "d", store=True, overrides=overrides)
+    key = connector._writer_lease_key()  # pyright: ignore[reportPrivateUsage]
+    overrides["server.url"] = "https://two.example"
+    assert connector._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
+    assert key[0] == "https://one.example"
+
+
+@pytest.mark.usefixtures("root")
+def test_a_write_through_another_connector_during_a_run_is_refused() -> None:
+    """While a run holds the dataset's lease, a store connector of its own (not one the
+    run holds) is still refused, and writes nothing."""
+    seen: list[BaseException] = []
+
+    @function_pod(output_keys="z")
+    def write_elsewhere(x: int) -> int:
+        other = ConnectorArrowDatabase(SpiralDBConnector("p", "d", store=True))
+        row = pa.table(
+            {
+                "__data_context": pa.array(["std:v1:default"], pa.large_string()),
+                "v": pa.array([x], pa.int64()),
+            }
+        )
+        other.add_record(("elsewhere",), b"r", row, flush=False)
+        try:
+            other.flush()
+        except SpiralDBStoreLeaseRequiredError as exc:
+            seen.append(exc)
+        return x
+
+    store = _store()
+    job = PipelineJob(name=JOB, database=store)
+    with job:
+        write_elsewhere.pod(_cached(store, _rows()).select_data_columns(["x"]))
+    _ = job.run()
+    assert len(seen) == 3
+    assert _store().list_table_paths(("elsewhere",)) == []
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_an_interrupted_release_still_releases_every_other_lease(
+    monkeypatch: pytest.MonkeyPatch, body_fails: bool
+) -> None:
+    """A release interrupted (KeyboardInterrupt) does not skip the other leases; after a
+    successful body it is raised, after a failed one it is a note on the body's error."""
+    real = spiraldb_lease.release
+    interrupted: list[None] = []
+
+    def interrupt_first(client: Any, lease: Any) -> None:
+        if not interrupted:
+            interrupted.append(None)
+            raise KeyboardInterrupt
+        real(client, lease)
+
+    monkeypatch.setattr(spiraldb_lease, "release", interrupt_first)
+    databases = [_store("d"), _store("r")]
+    if body_fails:
+        with pytest.raises(RuntimeError, match="body") as raised:
+            with store_writes(databases, owner="test"):
+                raise RuntimeError("body")
+        assert any("also failed" in n for n in getattr(raised.value, "__notes__", []))
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            with store_writes(databases, owner="test"):
+                pass
+    monkeypatch.undo()
+    # The lease released after the interruption (the first one taken, released last
+    # in reverse order) can be taken again.
+    _, again = take_lease(SpiralDBConnector("p", "d", store=True), "after")
+    again()

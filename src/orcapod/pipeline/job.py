@@ -1785,7 +1785,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 store_write_scope(
                     list(exec_dag.nodes()),
                     load_only=load_only,
-                    databases=(pipeline_db, result_db),
+                    # Every database a full run's flushes may write: its own, the
+                    # node views and the attachments whose failed flush it retries.
+                    databases=(
+                        pipeline_db,
+                        result_db,
+                        *self._node_database_views,
+                        self._database,
+                        *(r.database for r in self._retry_attachment_flushes.values()),
+                    ),
                     owner=run_owner("/".join(self._name)),
                 )
             )

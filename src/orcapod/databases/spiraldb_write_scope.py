@@ -29,15 +29,20 @@ def store_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
     """The distinct SpiralDB store connectors under ``databases``, in the order met.
 
     Args:
-        databases: Databases a run may write; ``None`` entries are skipped.
+        databases: Databases a run may write, through ``ExtensionAwareDatabase``
+            views too; ``None`` entries are skipped.
 
     Returns:
         Each store connector once (by object).
     """
     from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
+    from orcapod.databases.extension_aware_database import unwrap_database_views
 
     found: list[SpiralDBConnector] = []
-    for database in databases:
+    for given in databases:
+        database = unwrap_database_views(
+            given
+        )  # a store under a library view is leased too
         if not isinstance(database, ConnectorArrowDatabase):
             continue
         connector = database._spiral_connector  # pyright: ignore[reportPrivateUsage]  # the store's connector, read by the one module that leases it
@@ -52,8 +57,10 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
 
     Every lease is acquired before the body runs; a refused one releases those already
     taken and raises. Each lease is released when the body ends, also when it raises
-    (or is cancelled or interrupted). A release that fails after the body raised is
-    added as a note to the body's error; after a body that succeeded it raises.
+    (or is cancelled or interrupted). Every release is attempted, also after one fails
+    or is interrupted. A release that fails after the body raised is added as a note to
+    the body's error; after a body that succeeded the first failure (an interruption
+    included) raises.
 
     Args:
         databases: The databases the run may write. Nothing happens when none is a
@@ -143,7 +150,7 @@ def _release_all(
                 _tables(connector).let_go_of_lease(check)
         try:
             release()
-        except Exception as exc:  # noqa: BLE001  # every lease is released; failures are reported below
+        except BaseException as exc:  # noqa: BLE001  # an interrupted release too: every lease is released; failures are reported below
             if error is not None:
                 error.add_note(
                     f"Releasing the SpiralDB writer lease also failed: {exc}"

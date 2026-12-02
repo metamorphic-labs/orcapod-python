@@ -223,10 +223,12 @@ class ConnectorArrowDatabase:
     on ``flush()``. SQLite and PostgreSQL table names use a readable path hint
     and a digest of the full path. A catalog records the original path.
 
-    A ``SpiralDBConnector`` opened in store mode (private, ITL-1840) is read and
-    written through its store tables (``spiraldb_store_tables``): names computed from
-    the full path, identity and manifest in each table's metadata, rows through the
-    store codec. A plain ``SpiralDBConnector`` refuses every write, as before.
+    A SpiralDB store, ``SpiralDBConnector(..., store=True)`` (provisional in 0.4.0), is
+    read and written through its store tables (``spiraldb_store_tables``): names
+    computed from the full path, identity and manifest in each table's metadata, rows
+    through the store codec. Its writes need the writer lease a job run holds
+    (``spiraldb_write_scope``). A plain ``SpiralDBConnector`` refuses every write, as
+    before.
 
     Args:
         connector: A ``DBConnectorProtocol`` implementation providing the

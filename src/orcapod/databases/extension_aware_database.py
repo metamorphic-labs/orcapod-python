@@ -333,3 +333,21 @@ class ExtensionAwareDatabase:
             "TypeConverterProtocol", cast(object, get_default_type_converter())
         )
         return cls(database, converter)
+
+
+def unwrap_database_views(database: object) -> object:
+    """The database under every ``ExtensionAwareDatabase`` wrapping ``database``.
+
+    The one unwrap of the library's database views, for code that must see the
+    backend: which SpiralDB connector a database writes through (its writer lease) and
+    in which mode (a saved job's binding).
+
+    Args:
+        database: Any database, wrapped or not.
+
+    Returns:
+        The innermost database; ``database`` itself when it is not wrapped.
+    """
+    while isinstance(database, ExtensionAwareDatabase):
+        database = database._db  # pyright: ignore[reportPrivateUsage]  # the wrapper's backend
+    return database
