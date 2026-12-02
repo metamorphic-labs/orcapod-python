@@ -245,34 +245,40 @@ def _source_side_databases(streams: Iterable[Any]) -> list[Any]:
     """The databases written by what feeds ``streams`` from outside the job's nodes,
     through bound sources, wrapped sources and streams.
 
-    The cache of every ``CachedSource`` (written when it is checked or read), and the
-    result databases of every function pod stream met (a stream built outside the job
-    and bound to a slot computes, and writes its pod's caches, when the run reads it;
-    ``_pod_result_databases``). Each stream is visited once (linear in the size of the
-    graph).
+    The cache of every ``CachedSource`` (written when it is checked, and a run checks
+    every source it finds, ``check_sources``), and the result databases of every
+    function pod stream a run reads (a stream built outside the job and bound to a
+    slot computes, and writes its pod's caches, when the run reads it;
+    ``_pod_result_databases``). Behind an ``ArrowTableStream`` no pod is read: the
+    table holds its rows, whatever its ``upstreams`` name (ITL-1121), so only the
+    caches of the sources there are collected. Each stream is visited at most twice,
+    behind a table and not (linear in the size of the graph).
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.cached_source import CachedSource
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 
     found: list[Any] = []
-    visited: set[int] = set()
-    pending = deque(streams)
+    visited: set[tuple[int, bool]] = set()
+    pending: deque[tuple[Any, bool]] = deque((stream, False) for stream in streams)
     while pending:
-        stream = pending.popleft()
-        if id(stream) in visited:
+        stream, behind_table = pending.popleft()
+        if (id(stream), behind_table) in visited:
             continue
-        visited.add(id(stream))
+        visited.add((id(stream), behind_table))
         if isinstance(stream, SourceJobNode):
             if stream.bound_source is not None:
-                pending.append(stream.bound_source)
+                pending.append((stream.bound_source, behind_table))
             continue
         if isinstance(stream, CachedSource):
             found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the store a run must hold the lease of
-        if not _is_job_node(stream):  # a job node's pods: ``store_scope_databases``
+        if not behind_table and not _is_job_node(stream):
+            # A job node's pods: ``store_scope_databases``.
             found.extend(db for db in _pod_result_databases(stream) if db is not None)
+        behind = behind_table or isinstance(stream, ArrowTableStream)
         inputs = getattr(stream, "live_source_inputs", None)
-        pending.extend(inputs or ())
-        pending.extend(getattr(stream, "upstreams", ()))
+        pending.extend((each, behind) for each in inputs or ())
+        pending.extend((each, behind) for each in getattr(stream, "upstreams", ()))
     return found
 
 

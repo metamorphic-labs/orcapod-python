@@ -1045,3 +1045,99 @@ def test_a_bound_function_pod_stream_built_outside_the_job_is_leased(
         SelectDataColumns(["total"])(outside, label="select")
     _ = _run(job, entry)
     assert on_store.list_table_paths(("outside",)) != []
+
+
+# ------------------------------------------------- review of e1581afe9 (ITL-1844)
+
+
+@pytest.mark.usefixtures("root")
+def test_an_interrupted_hold_is_let_go_of(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An interruption once a lease is attached to a store's tables (before the scope
+    has recorded them) still lets go of it: the next run on the same databases is not
+    refused."""
+    from orcapod.databases.spiraldb_store_tables import StoreTables
+
+    real = StoreTables.hold_lease
+    interrupted: list[None] = []
+
+    def attach_then_interrupt(self: Any, check: Any) -> None:
+        real(self, check)
+        if not interrupted:
+            interrupted.append(None)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(StoreTables, "hold_lease", attach_then_interrupt)
+    databases = [_store("d")]
+    with pytest.raises(KeyboardInterrupt):
+        with store_writes(databases, owner="interrupted"):
+            pass
+    monkeypatch.undo()
+    with store_writes(databases, owner="next run"):
+        pass
+
+
+def _held_table_over(upstream: Any) -> Any:
+    """A stream holding its rows, naming ``upstream`` as what it was built from."""
+    from orcapod.core.streams import ArrowTableStream
+
+    return ArrowTableStream(
+        _rows().select(["unit", "trial", "x"]),
+        tag_columns=["unit", "trial"],
+        upstreams=(upstream,),
+    )
+
+
+def _twice_over(stream: Any) -> Any:
+    from orcapod.core.nodes.function_node import FunctionJobNode
+
+    def twice(x: int) -> int:
+        return 2 * x
+
+    pod: Any = function_pod(output_keys=("w",))(twice).pod
+    return FunctionJobNode(pod, stream, pipeline_database=InMemoryArrowDatabase())
+
+
+@pytest.mark.usefixtures("root")
+def test_a_held_table_does_not_lease_its_upstream_pods_database() -> None:
+    """A run over a table that holds its rows reads no pod behind it (ITL-1121), so it
+    takes no lease of that pod's store: it runs while another writer holds it, and the
+    pod is not called."""
+    on_store = ConnectorArrowDatabase(SpiralDBConnector("p", "f", store=True))
+    called: list[int] = []
+
+    def add(x: int, y: int) -> int:
+        called.append(x)
+        return x + y
+
+    pod = function_pod(output_keys=("total",), result_database=on_store.at("behind"))(
+        add
+    )
+    behind = pod.pod(
+        ArrowTableSource(
+            _rows(),
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+            source_id="trials",
+            record_id_columns=["unit", "trial"],
+        )
+    )
+    node = _twice_over(_held_table_over(behind))
+    _, release = take_lease(SpiralDBConnector("p", "f", store=True), "another")
+    try:
+        _ = node.run()
+    finally:
+        release()
+    assert node.as_table().num_rows == 3
+    assert called == []
+
+
+@pytest.mark.usefixtures("root")
+def test_a_cached_source_behind_a_held_table_is_still_leased() -> None:
+    """A run checks every source it finds, also behind a held table, and a check can
+    write a cached source's cache: its store stays among the run's leased databases."""
+    connector = SpiralDBConnector("p", "g", store=True)
+    cache = ConnectorArrowDatabase(connector)
+    node = _twice_over(_held_table_over(_cached(cache.at("c"), _rows())))
+    databases = node_run.store_scope_databases([node], load_only=False)
+    leased = spiraldb_write_scope.store_connectors(databases)
+    assert any(c is connector for c in leased)

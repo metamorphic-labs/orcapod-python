@@ -92,8 +92,10 @@ def store_writes(databases: Iterable[object], *, owner: str) -> Iterator[None]:
             for connector in connectors:
                 tables = _tables(connector)
                 if not any(tables is t for t in holding):
-                    tables.hold_lease(check)
+                    # Recorded first, so an interruption once the lease is attached
+                    # still lets go of it (a let-go clears only this check).
                     holding.append(tables)
+                    tables.hold_lease(check)
     except BaseException as error:
         _release_all(held, error)
         raise
