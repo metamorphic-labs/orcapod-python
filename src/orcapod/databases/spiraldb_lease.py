@@ -125,7 +125,10 @@ class LeaseBusyError(LeaseError):
         recovery = (
             "The conflicting lease was released. Retry acquisition."
             if released
-            else f"If the lease is stale, confirm the writer has stopped and call {how_to_clear}."
+            else (
+                "If the lease is stale, confirm that the writer has stopped and all "
+                f"its pending writes have settled, then call {how_to_clear}."
+            )
         )
         super().__init__(
             f"{conflict} ({description}, table ID {table_id!r}). {recovery}"
@@ -258,27 +261,49 @@ def _claim_generation(
             project_id, dataset, found.resource_id, state.owner, released=state.released
         ) from exc
     except BaseException as exc:
-        claimed_id: str | None = None
-        try:
-            found = _open(client, project_id, dataset, generation)
-            if found is not None and spiral_lease_key_column(found.key_columns) == key:
-                claimed_id = found.resource_id
-                _write_release(client, found, key)
-        except BaseException as cleanup_error:
-            where = (
-                f"writer lease table ID {claimed_id!r}"
-                if claimed_id is not None
-                else f"generation {generation}"
-            )
-            exc.add_note(
-                f"Reconciling interrupted writer lease creation ({where}) also "
-                f"failed: {cleanup_error!r}"
-            )
+        _release_if_claimed(client, project_id, dataset, generation, key, exc)
         raise
 
-    if _key(claimed) != key:
+    try:
+        verified = _key(claimed) == key
+    except BaseException as exc:
+        _release_if_claimed(client, project_id, dataset, generation, key, exc)
+        raise
+    if not verified:
         raise LeaseError(f"Unexpected claim token in table ID {claimed.resource_id!r}")
     return claimed
+
+
+def _release_if_claimed(
+    client: _Client,
+    project_id: str,
+    dataset: str,
+    generation: int,
+    key: str,
+    interrupted: BaseException,
+) -> None:
+    """Release the generation if a fresh lookup shows the caller's token.
+
+    Used when creating or verifying a claim stops part way. A generation that
+    carries another token is left untouched. A failure of this cleanup is noted on
+    ``interrupted``, which the caller re-raises.
+    """
+    claimed_id: str | None = None
+    try:
+        found = _open(client, project_id, dataset, generation)
+        if found is not None and spiral_lease_key_column(found.key_columns) == key:
+            claimed_id = found.resource_id
+            _write_release(client, found, key)
+    except BaseException as cleanup_error:
+        where = (
+            f"writer lease table ID {claimed_id!r}"
+            if claimed_id is not None
+            else f"generation {generation}"
+        )
+        interrupted.add_note(
+            f"Reconciling interrupted writer lease creation ({where}) also "
+            f"failed: {cleanup_error!r}"
+        )
 
 
 def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Lease:
@@ -298,7 +323,9 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
         LeaseError: If the claim or its state cannot be verified.
         TimeoutError: If an SDK operation times out and the error propagates.
             Other SDK transport errors can also propagate unchanged. After claiming,
-            acquisition attempts release before re-raising.
+            acquisition attempts release before re-raising. The one unguarded point
+            is between the claim's return and its assignment: an interruption there
+            leaves the generation held until it is cleared.
     """
     generation, latest = _newest(client, project_id, dataset)
     if latest is not None:
@@ -308,11 +335,12 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
 
     key = f"{SPIRAL_LEASE_KEY_PREFIX}{uuid4().hex}"
     row = _row(key, _CLAIM, owner, datetime.now(timezone.utc).isoformat())
-    claimed = _claim_generation(client, project_id, dataset, generation + 1, key)
-    # From here the claim is confirmed as this caller's: every exit but a verified
-    # lease releases it. Owner details and release are different keys, so an
-    # operator's release survives even if the owner write publishes after it.
+    claimed: _KeyedTable | None = None
+    # Once the claim is confirmed as this caller's, every exit but a verified lease
+    # releases it. Owner details and release are different keys, so an operator's
+    # release survives even if the owner write publishes after it.
     try:
+        claimed = _claim_generation(client, project_id, dataset, generation + 1, key)
         lease = Lease(claimed.resource_id, key, os.getpid())
         try:
             _ = claimed.append(row)
@@ -327,6 +355,8 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
         else:
             check(client, lease)
     except BaseException as exc:
+        if claimed is None:
+            raise
         # The claim token was verified and no store writes could start. The release
         # row can be written even if reading the current lease state failed.
         try:
