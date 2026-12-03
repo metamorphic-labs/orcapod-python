@@ -45,6 +45,7 @@ from orcapod.core.streams.view import (
 from orcapod.contexts.stored import (
     data_context_field,
     require_storable,
+    require_storable_path,
     keep_rows_of_data_context,
     require_same_data_context,
     account_for_stale_tables,
@@ -395,6 +396,23 @@ class CachedSource(RootSource):
         explicit ``cache_path`` was given.
         """
         return self._unversioned_cache_path + (SOURCE_DB_SCHEMA_VERSION,)
+
+    def require_storable_cache(self) -> None:
+        """Check a writable SpiralDB cache against its source's known Arrow types."""
+        from orcapod.databases.spiraldb_write_scope import writable_connectors
+
+        database = self._cache_database
+        if not writable_connectors((database,)) or schema_requires_io(
+            self._source, ColumnConfig()
+        ):
+            return
+        require_storable_path(database, lambda: self.cache_path, node_label=self.label)
+        try:
+            for schema in typed_arrow_schemas(self._source):
+                require_storable(database, schema)
+        except UnstorableColumnError as exc:
+            exc.add_context(node_label=self.label)
+            raise
 
     def _account_for_stale_tables(self) -> None:
         """Report, once per source object, cache tables of another layout.

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Protocol, cast
 
@@ -611,3 +611,15 @@ def require_storable(database: object, schema: pa.Schema) -> None:
     check = getattr(database, "require_storable", None)
     if callable(check):
         _ = check(schema)
+
+
+def require_storable_path(
+    database: object, record_path: Callable[[], tuple[str, ...]], *, node_label: str
+) -> None:
+    """Check a node's table path on databases that declare a path limit."""
+    check = getattr(database, "require_storable_path", None)
+    if callable(check):
+        try:
+            _ = check(record_path())
+        except ValueError as exc:
+            raise ValueError(f"Node {node_label!r}: {exc}") from exc

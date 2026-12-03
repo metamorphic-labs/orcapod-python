@@ -64,7 +64,9 @@ from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
     check_head_size,
+    schema_requires_io,
     short_stream_repr,
+    typed_arrow_schemas,
 )
 from orcapod.core.streams.view import (
     BLUEPRINT_NOTE,
@@ -104,6 +106,7 @@ from orcapod.contexts.stored import (
     report_rows_of_other_data_contexts,
     report_unexpected_row_count,
     require_storable,
+    require_storable_path,
 )
 from orcapod.utils.database_errors import (
     commit_best_effort,
@@ -1007,9 +1010,11 @@ class FunctionNodeBase(StreamBase):
         if self._function_pod is None:
             return
         try:
-            CachedFunctionPod(
-                self._function_pod, result_database=result_database
-            ).require_storable_results()
+            pod = CachedFunctionPod(self._function_pod, result_database=result_database)
+            require_storable_path(
+                result_database, lambda: pod.record_path, node_label=self.label
+            )
+            pod.require_storable_results()
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
@@ -1740,6 +1745,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         if self._function_pod is None:
             return
+        require_storable_path(
+            pipeline_database,
+            lambda: self._versioned_pipeline_path,
+            node_label=self.label,
+        )
         # A table must state its data-tags (ITL-1019): a database that cannot
         # is refused first, with the two ways out, as ``attach_databases`` refuses it.
         require_database_keeps_marker(
@@ -1748,8 +1758,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if result_database is None:
             result_database = pipeline_database.at("_result")
         self.require_storable_results(result_database)
+        from orcapod.databases.spiraldb_write_scope import writable_connectors
+
         try:
             require_storable(pipeline_database, _pipeline_meta_schema())
+            if writable_connectors((pipeline_database,)) and not schema_requires_io(
+                self._input_stream, ColumnConfig()
+            ):
+                tags, _ = typed_arrow_schemas(self._input_stream)
+                require_storable(pipeline_database, tags)
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise

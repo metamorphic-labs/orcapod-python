@@ -273,6 +273,11 @@ class ExtensionAwareDatabase:
         """
         return getattr(self._db, "require_storable")  # noqa: B009  # AttributeError when absent, by design
 
+    @property
+    def require_storable_path(self) -> Callable[[tuple[str, ...]], None]:
+        """Delegate the optional record-path check to the wrapped database."""
+        return getattr(self._db, "require_storable_path")  # noqa: B009  # AttributeError when absent, by design
+
     # ── Structural delegation ─────────────────────────────────────────────────
 
     @property

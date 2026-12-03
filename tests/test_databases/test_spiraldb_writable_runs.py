@@ -30,6 +30,7 @@ from orcapod.databases import (
     DeltaTableDatabase,
     InMemoryArrowDatabase,
     SpiralDBConnector,
+    SQLiteConnector,
 )
 from orcapod.contexts import get_default_context
 from orcapod.databases import (
@@ -41,7 +42,7 @@ from orcapod.databases import (
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.spiraldb_write_scope import database_writes, take_lease
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
-from orcapod.errors import SpiralDBLeaseRequiredError
+from orcapod.errors import SpiralDBLeaseRequiredError, UnstorableColumnError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import node_run
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
@@ -219,6 +220,65 @@ LEASES = {"sync": 1, "async orchestrator": 1, "run_async": 1, "node run": 2}
 
 
 # ------------------------------------------------------------ every table kind
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+def test_overdeep_pipeline_path_is_refused_before_writes(entry: str) -> None:
+    database = _database().at("a", "b", "c", "d", "e")
+    with pytest.raises(ValueError, match=r"combine.*depth \d+ exceeds maximum 10"):
+        _run(_job(database, result_database=_database("results")), entry)
+    assert _database_tables() == [] and _lease_tables() == []
+    assert calls == []
+
+
+def test_sqlite_job_checks_the_pipeline_path_at_compile_time() -> None:
+    database = ConnectorArrowDatabase(SQLiteConnector()).at("a", "b", "c", "d", "e")
+    with pytest.raises(ValueError, match=r"combine.*depth \d+ exceeds maximum 10"):
+        _ = _job(database, result_database=InMemoryArrowDatabase())
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+@pytest.mark.parametrize("storage", ["source cache", "pipeline tag", "operator cache"])
+@pytest.mark.parametrize(
+    ("name", "values"),
+    [
+        ("elapsed", pa.array([1, 2, 3], type=pa.duration("us"))),
+        ("digest", pa.array([b"ab", b"cd", b"ef"], type=pa.binary(2))),
+    ],
+)
+def test_unsupported_job_column_is_refused_before_writes(
+    entry: str, storage: str, name: str, values: pa.Array[Any]
+) -> None:
+    database = _database()
+    tags = ["unit", "trial"]
+    if storage == "pipeline tag":
+        tags.append(name)
+    with pytest.raises(UnstorableColumnError, match=name):
+        with PipelineJob(name=JOB, database=database) as job:
+            combine.pod(_cached(database, _rows()), label="first")
+            source = ArrowTableSource(
+                _rows().append_column(name, values),
+                tag_columns=tags,
+                tag_only_columns=True,
+                source_id="other_trials",
+            )
+            if storage == "source cache":
+                combine.pod(
+                    CachedSource(source, cache_database=database), label="second"
+                )
+            elif storage == "pipeline tag":
+                combine.pod(source, label="second")
+            else:
+                SelectDataColumns(["x", name])(source, label="second")
+        if storage == "operator cache":
+            job.nodes["second"].attach_databases(
+                pipeline_database=database.at(JOB), cache_mode=CacheMode.LOG
+            )
+        _run(job, entry)
+    assert _database_tables() == [] and _lease_tables() == []
+    assert calls == []
 
 
 @pytest.mark.usefixtures("root")
@@ -609,7 +669,8 @@ def test_a_failed_release_after_a_failed_run_is_noted_on_its_error(
 def test_a_database_write_outside_a_run_is_refused_before_anything() -> None:
     spiral_db = _database()
     with pytest.raises(
-        SpiralDBLeaseRequiredError, match="through the connectors of a job run"
+        SpiralDBLeaseRequiredError,
+        match=r"through the connectors of a job run \(job\.run\(\)",
     ):
         _ = _cached(spiral_db, _rows()).as_table()
     spiral_db.add_records(

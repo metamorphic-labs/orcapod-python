@@ -87,6 +87,7 @@ from orcapod.contexts.stored import (
     data_context_field,
     find_stale_tables,
     require_storable,
+    require_storable_path,
     keep_rows_of_data_context,
     require_same_data_context,
     describe_database_table,
@@ -1058,8 +1059,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         With caching on, checks the cache's own columns (``__node_content_hash``,
         ``__data_context``, and the entry id and insertion time every row is stored
-        with, ``_stored_only_fields``); the operator's output columns are checked
-        when they are written. Nothing is computed and nothing changes.
+        with, ``_stored_only_fields``). For writable SpiralDB, it also checks the
+        output columns whose Arrow types are known without reading rows.
 
         Args:
             pipeline_database: The database for the cache.
@@ -1071,6 +1072,11 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         if cache_mode == CacheMode.OFF:
             return
+        require_storable_path(
+            pipeline_database, lambda: self._stored_table_path, node_label=self.label
+        )
+        from orcapod.databases.spiraldb_write_scope import writable_connectors
+
         try:
             require_storable(
                 pipeline_database,
@@ -1082,6 +1088,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     ]
                 ),
             )
+            if writable_connectors((pipeline_database,)):
+                output = self._typed_zero_row_table()
+                if output is not None:
+                    require_storable(pipeline_database, output.schema)
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise

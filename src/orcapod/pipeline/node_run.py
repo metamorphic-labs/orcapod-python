@@ -322,6 +322,7 @@ def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[A
                 pending.append((stream.bound_source, behind_table))
             continue
         if isinstance(stream, CachedSource):
+            stream.require_storable_cache()
             found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the database a run must hold the lease of
         if not load_only and not behind_table and not _is_job_node(stream):
             # A job node's pods: ``write_scope_databases``.
