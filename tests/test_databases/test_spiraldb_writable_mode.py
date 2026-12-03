@@ -81,6 +81,13 @@ def _release_test_leases() -> None:
         raise failure
 
 
+def _forget_run_reads(project: str = "p", dataset: str = "d") -> None:
+    """Forget what the test's run read under its lease, as a lease claimed after an
+    outside change does: the change was made by another writer, which a held lease
+    excludes, so a run sees it only when its lease starts (ITL-1899, ITL-1900)."""
+    _test_leases[(project, dataset)][0].forget_reads()
+
+
 def writable_connector(
     project: str = "p", dataset: str = "d", *, held: bool = True
 ) -> SpiralDBConnector:
@@ -585,6 +592,7 @@ def test_rows_of_another_data_context_are_refused_before_they_are_buffered() -> 
     _table(identity.spiral_table_name(RESULT)).set_metadata(
         identity.table_identity_metadata(RESULT, recorded)
     )
+    _forget_run_reads()
     other = (*RESULT[:-1], "rdb_v9")
     db = ConnectorArrowDatabase(writable_connector())
     db.add_records(other, rows(["valid"]), record_id_column="__record_id")
@@ -615,6 +623,7 @@ def test_a_table_of_another_data_context_made_after_buffering_is_refused_at_flus
     _table(identity.spiral_table_name(RESULT)).set_metadata(
         identity.table_identity_metadata(RESULT, recorded)
     )
+    _forget_run_reads()
     with pytest.raises(InputValidationError) as raised:
         db.flush()
     assert recorded in str(raised.value) and CONTEXT in str(raised.value)
@@ -1887,7 +1896,8 @@ def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
 def test_flush_reuses_keys_and_opens_by_id_after_resolving_the_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The first add indexes stored keys. Later flushes reuse and update the index."""
+    """The first add indexes stored keys. Later flushes reuse and update the index, and
+    open the table by id only to append to it (ITL-1899)."""
     db = ConnectorArrowDatabase(writable_connector(held=False))
     with database_writes([db], owner="seed"):
         _add(db, rows(["r0", "r1"]), flush=True)
@@ -1897,9 +1907,9 @@ def test_flush_reuses_keys_and_opens_by_id_after_resolving_the_name(
         _add(db, rows(["r2", "r3"], offset=2))
         assert counts == {"names": 1, "ids": 0, "key_reads": 1}
         db.flush()
-        assert counts == {"names": 1, "ids": 3, "key_reads": 1}
+        assert counts == {"names": 1, "ids": 2, "key_reads": 1}
         _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
-        assert counts == {"names": 1, "ids": 5, "key_reads": 1}
+        assert counts == {"names": 1, "ids": 3, "key_reads": 1}
     got = _get(db)
     assert got is not None
     assert sorted(_record_ids(got)) == [
@@ -2157,6 +2167,7 @@ def test_an_append_to_a_table_recording_other_stored_names_is_refused() -> None:
             **codec.manifest_entries(other),
         }
     )
+    _forget_run_reads()
     db = ConnectorArrowDatabase(writable_connector())
     with pytest.raises(ValueError, match="other names") as raised:
         _add(db, rows(["r1", "r2"], offset=1), flush=True)
@@ -2433,7 +2444,7 @@ def test_a_table_whose_metadata_cannot_be_read_fails_the_lookup_as_a_read_error(
         raise RuntimeError("the service could not read the metadata")
 
     monkeypatch.setattr(fake.FakeKeyedTable, "get_metadata", unreadable)
-    fresh = ConnectorArrowDatabase(writable_connector())
+    fresh = ConnectorArrowDatabase(writable_connector(held=False))
     with pytest.raises(OrcapodDatabaseReadError) as raised:
         if lookup == "by_id":
             _ = fresh.get_record_by_id(RESULT, b"r0", record_id_column="__record_id")

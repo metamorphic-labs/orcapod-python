@@ -6,7 +6,9 @@ The design is ``docs/dev/specs/itl-1446-round2-spiral-sdk.md`` (PR 588), section
 carried from PR 595 onto ``main``'s database structure.
 
 - A table's name is computed from its full record path (``spiral_database_identity``); a
-  table is found by opening that name, never by listing.
+  table is found by opening that name. Under a writer lease, a name the run's listing of
+  the dataset does not show is absent without an open (ITL-1899): the listing is updated
+  as the run creates and writes tables.
 - Its metadata holds its identity record and its manifest (``spiral_database_codec``):
 the record
   path, layout, data context, and the logical schema with the stored names. They are
@@ -31,7 +33,14 @@ One writer at a time (ITL-1844): every write needs the dataset's writer lease
 checked at the first write; every write with no attached lease is refused
 (``SpiralDBLeaseRequiredError``) before anything is created or written. A first write
 still re-reads the table just before recording it and never overwrites what that read
-shows.
+shows, unless this write's own exclusive create made the table.
+
+Under the lease nothing but the run writes the dataset, so what the run read is kept for
+the run and shared by its connectors (``WriterLease``, ITL-1899): what each table holding
+rows records, the id each name resolved to, the keys each table holds, and the rows of a
+whole read of a table until an append to it starts. A table holding rows whose record is
+known is opened by id only when a call needs the service (``_LazySnapshot``). All of it is
+forgotten when the run's lease ends.
 """
 
 from __future__ import annotations
@@ -70,10 +79,33 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class _Catalog:
-    """One run's view of a dataset, updated as the run writes new tables."""
+    """One run's view of a dataset, updated as the run creates and writes tables.
+
+    Attributes:
+        names: The listed tables' names by table id.
+        records: The record of each listed table that holds rows, and the table format
+            it names, by table id.
+        metadata: The metadata read from each listed table of this format that holds
+            rows, by table id: what it records never changes once it holds rows.
+    """
 
     names: dict[str, str]
     records: dict[str, tuple[identity.TableRecord, str]] = field(default_factory=dict)
+    metadata: dict[str, dict[str, bytes]] = field(default_factory=dict)
+    _listed: set[str] = field(init=False, default_factory=set)
+
+    def __post_init__(self) -> None:
+        self._listed.update(self.names.values())
+
+    def add(self, table_id: str, table_name: str) -> None:
+        """List a table the run created or wrote (kept when listed already)."""
+        if table_id not in self.names:
+            self.names[table_id] = table_name
+            self._listed.add(table_name)
+
+    def shows_absent(self, table_name: str) -> bool:
+        """Whether no listed table has this name."""
+        return table_name not in self._listed
 
 
 @dataclass
@@ -100,6 +132,14 @@ class WriterLease:
         commits: Counts every append's start and its end (odd while one is in
             flight): a snapshot opened at an even count equal to the count now holds
             every append the lease's connectors made.
+        rows_by_table: The stored rows of each table a read of the run read whole,
+            by table id, as the service returned them: kept only from a snapshot that
+            held every append of the run, and dropped when an append to the table
+            starts (ITL-1899), so a read from here is what a fresh read would give.
+        found_by_id: What each table holding rows records, by table id, shared by
+            the run's connectors (a table's key, record and manifest never change once
+            it holds rows).
+        ids_by_name: The table id each name was resolved to in the run.
     """
 
     verify: Callable[[], None]
@@ -108,10 +148,24 @@ class WriterLease:
     table_ids: dict[str, str | None] = field(default_factory=dict)
     catalog: _Catalog | None = None
     commits: int = 0
+    rows_by_table: dict[str, pa.Table] = field(default_factory=dict)
+    found_by_id: dict[str, _Found] = field(default_factory=dict)
+    ids_by_name: dict[str, str] = field(default_factory=dict)
 
     def __call__(self) -> None:
         """Verify the writer lease on first use."""
         self.verify()
+
+    def forget_reads(self) -> None:
+        """Forget everything the run read (``WriterLease`` attributes): the key index,
+        the catalog, the rows read and what the tables record."""
+        with self.lock:
+            self.keys_by_table.clear()
+            self.table_ids.clear()
+            self.catalog = None
+            self.rows_by_table.clear()
+            self.found_by_id.clear()
+            self.ids_by_name.clear()
 
 
 class _Scan(Protocol):
@@ -187,6 +241,63 @@ class _Opened:
     table: _KeyedTable
 
 
+class _LazySnapshot:
+    """A table resolved to its id, opened by id at its first use (ITL-1899).
+
+    Used under a writer lease for a table that holds rows and whose record is known:
+    an operation that answers from the run's key index or rows read opens nothing. A
+    snapshot opened at its first use is at least as recent as one opened when the table
+    was judged, so it holds every append the judgment's snapshot held.
+
+    Args:
+        table_id: The table's id.
+        open_by_id: Opens a table by id.
+    """
+
+    def __init__(self, table_id: str, open_by_id: Callable[[str], _KeyedTable]) -> None:
+        self._table_id: str = table_id
+        self._open_by_id: Callable[[str], _KeyedTable] = open_by_id
+        self._opened: _KeyedTable | None = None
+
+    def _table(self) -> _KeyedTable:
+        if self._opened is None:
+            self._opened = self._open_by_id(self._table_id)
+        return self._opened
+
+    @property
+    def resource_id(self) -> str:
+        return self._table_id
+
+    @property
+    def key_columns(self) -> tuple[str, ...]:
+        return self._table().key_columns
+
+    def schema(self) -> pa.Schema:
+        return self._table().schema()
+
+    def get_metadata(self) -> dict[str, bytes]:
+        """The table's metadata entries, as stored."""
+        return self._table().get_metadata()
+
+    def set_metadata(self, metadata: dict[str, bytes]) -> None:
+        """Record metadata entries (an upsert of the given keys)."""
+        self._table().set_metadata(metadata)
+
+    def scan(
+        self,
+        columns: list[str] | None = None,
+        *,
+        filter: Any = None,  # pyright: ignore[reportExplicitAny]  # an SDK expression
+        limit: int | None = None,
+    ) -> _Scan:
+        """A read of the snapshot (``_KeyedTable.scan``)."""
+        return self._table().scan(columns, filter=filter, limit=limit)
+
+    def append(self, data: pa.Table) -> _KeyedTable:
+        """Write rows (``_KeyedTable.append``)."""
+        return self._table().append(data)
+
+
 _Seen = tuple[str, object]
 """What a table recorded when judged: ``("none", None)``, ``("manifest", manifest)``, or
 ``("unreadable", header bytes)`` for a manifest that cannot be decoded (never equal to
@@ -225,7 +336,8 @@ class SpiralDBTables:
         dataset: The dataset.
         open_table: Opens a keyed table by name; ``None`` when there is none.
         open_table_by_id: Opens a keyed table by its id.
-        create_table: Creates a keyed table in the dataset, by name and key schema.
+        create_table: Creates a keyed table in the dataset, by name and key schema,
+            and returns it.
         list_tables: Lists the dataset's keyed tables: names by table id.
         service_call: A context that notes on a failing SDK call what it was doing.
     """
@@ -237,7 +349,7 @@ class SpiralDBTables:
         dataset: str,
         open_table: Callable[[str], _KeyedTable | None],
         open_table_by_id: Callable[[str], _KeyedTable],
-        create_table: Callable[[str, pa.Schema], object],
+        create_table: Callable[[str, pa.Schema], _KeyedTable],
         list_tables: Callable[[], dict[str, str]],
         service_call: Callable[[str], AbstractContextManager[None]],
     ) -> None:
@@ -246,7 +358,7 @@ class SpiralDBTables:
         self._dataset: str = dataset
         self._open_table: Callable[[str], _KeyedTable | None] = open_table
         self._open_table_by_id: Callable[[str], _KeyedTable] = open_table_by_id
-        self._create_table: Callable[[str, pa.Schema], object] = create_table
+        self._create_table: Callable[[str, pa.Schema], _KeyedTable] = create_table
         self._list_tables: Callable[[], dict[str, str]] = list_tables
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
         self._paths: dict[str, tuple[str, ...]] = {}
@@ -526,24 +638,39 @@ class SpiralDBTables:
         Returns:
             The judgment.
         """
+        lease = self._lease_check
+        resolved = self._resolved_id(table_name)
+        if lease is not None and resolved is not None:
+            known = self._known(resolved)
+            if known is not None and known.record.path == path:
+                # Under the lease nothing but the run writes it: opened when used.
+                return _Opened(known, _LazySnapshot(resolved, self._open_table_by_id))
         table = self._open_snapshot(table_name)
         if table is None:
             return None
         table_id = str(table.resource_id)
-        known = self._found_by_id.get(table_id)
+        known = self._known(table_id)
         if known is not None and known.record.path == path:
-            self._ids_by_name[table_name] = table_id
+            self._resolve(table_name, table_id)
             return _Opened(known, table)
         _require_key(table, self._service_call)
-        with self._service_call("read the metadata of a database table"):
-            metadata = table.get_metadata()
+        catalog = None if lease is None else lease.catalog
+        listed = None if catalog is None else catalog.metadata.get(table_id)
+        if listed is not None:
+            # The run's listing read it, and found it holding rows.
+            metadata = listed
+        else:
+            with self._service_call("read the metadata of a database table"):
+                metadata = table.get_metadata()
         record = identity.read_table_identity_metadata(metadata)
         if record is not None:
             identity.require_table_path(record, path)
-        if not _holds_rows(table, self._service_call, [codec.KEY_COLUMN], metadata):
+        if listed is None and not _holds_rows(
+            table, self._service_call, [codec.KEY_COLUMN], metadata
+        ):
             # New: its first write records it, unless what it saw here changed.
             new = _New(_seen_manifest(metadata, path), record)
-            self._ids_by_name[table_name] = table_id
+            self._resolve(table_name, table_id)
             return new
         try:
             manifest = None if record is None else codec.read_manifest(metadata, path)
@@ -552,14 +679,58 @@ class SpiralDBTables:
         if record is None or manifest is None:
             raise SpiralTableCollisionError("it holds rows but no table manifest")
         found = _Found(table_id, record, manifest)
-        self._found_by_id[found.table_id] = found
-        self._ids_by_name[table_name] = table_id
+        self._remember(found)
+        self._resolve(table_name, table_id)
         return _Opened(found, table)
 
+    def _resolved_id(self, table_name: str) -> str | None:
+        """The id a name was resolved to, by this database or the run."""
+        table_id = self._ids_by_name.get(table_name)
+        lease = self._lease_check
+        if table_id is None and lease is not None:
+            table_id = lease.ids_by_name.get(table_name)
+        return table_id
+
+    def _resolve(self, table_name: str, table_id: str) -> None:
+        """Record the id a name resolved to, here and for the run."""
+        self._ids_by_name[table_name] = table_id
+        if (lease := self._lease_check) is not None:
+            lease.ids_by_name[table_name] = table_id
+
+    def _known(self, table_id: str) -> _Found | None:
+        """What a table holding rows records, as this database or the run read it."""
+        known = self._found_by_id.get(table_id)
+        lease = self._lease_check
+        if known is None and lease is not None:
+            known = lease.found_by_id.get(table_id)
+        return known
+
+    def _remember(self, found: _Found) -> None:
+        """Keep what a table holding rows records, here and for the run."""
+        self._found_by_id[found.table_id] = found
+        if (lease := self._lease_check) is not None:
+            lease.found_by_id[found.table_id] = found
+
+    def _forget(self, table_id: str) -> None:
+        """Forget what a table records, here and for the run."""
+        _ = self._found_by_id.pop(table_id, None)
+        if (lease := self._lease_check) is not None:
+            _ = lease.found_by_id.pop(table_id, None)
+
+    def _shows_absent(self, table_name: str) -> bool:
+        """Whether the run's listing shows no table under the name (ITL-1899): a
+        table the run creates or writes is listed as it is made."""
+        lease = self._lease_check
+        catalog = None if lease is None else lease.catalog
+        return catalog is not None and catalog.shows_absent(table_name)
+
     def _open_snapshot(self, table_name: str) -> _KeyedTable | None:
-        """Open by name until it is resolved, then open snapshots by ID."""
-        if (table_id := self._ids_by_name.get(table_name)) is not None:
+        """Open by name until it is resolved, then open snapshots by ID; nothing for a
+        name the run's listing shows absent."""
+        if (table_id := self._resolved_id(table_name)) is not None:
             return self._open_table_by_id(table_id)
+        if self._shows_absent(table_name):
+            return None
         return self._open_table(table_name)
 
     def has_table(self, table_name: str) -> bool:
@@ -639,7 +810,7 @@ class SpiralDBTables:
             if not table_name.startswith(start):
                 continue
             with self._about(table_name):
-                read = self._record_of(table_id, table_name, catalog.records)
+                read = self._record_of(table_id, table_name, catalog)
             if read is None:
                 continue
             record, table_format = read
@@ -659,7 +830,7 @@ class SpiralDBTables:
         self,
         table_id: str,
         table_name: str,
-        run_records: dict[str, tuple[identity.TableRecord, str]],
+        catalog: _Catalog,
     ) -> tuple[identity.TableRecord, str] | None:
         """The record of a listed table and the table format it names, read once per
         id; ``None`` without one, or when the table holds no rows.
@@ -671,9 +842,15 @@ class SpiralDBTables:
         Args:
             table_id: The listed table's id.
             table_name: The name it is listed under.
-            run_records: Records already judged on another connector this run.
+            catalog: The listing it is in, with the records already judged on
+                another connector this run; the metadata read here of a table of this
+                format that holds rows is kept there for the run's judgment.
         """
+        run_records = catalog.records
         read = self._records_by_id.get(table_id) or run_records.get(table_id)
+        if read is None and (known := self._known(table_id)) is not None:
+            # Judged holding rows already (ITL-1899).
+            read = (known.record, identity.TABLE_FORMAT)
         table: _KeyedTable | None = None
         metadata: dict[str, bytes] = {}
         if read is None:
@@ -703,6 +880,8 @@ class SpiralDBTables:
                 metadata if columns is not None else {},
             ):
                 return None  # never kept: its rows may be written later
+            if columns is not None:
+                catalog.metadata[table_id] = metadata
         self._records_by_id[table_id] = run_records[table_id] = read
         return read
 
@@ -769,6 +948,11 @@ class SpiralDBTables:
         Args:
             table_name: A name ``table_name`` returned.
 
+        Under a writer lease the rows a read returned are kept for the run and read
+        from there again, until an append to the table starts (``WriterLease``,
+        ITL-1899): they are kept only from a snapshot that held every append the run
+        made, so a read from them gives what a fresh read would.
+
         Raises:
             KeyError: If there is no table at the name.
         """
@@ -779,12 +963,38 @@ class SpiralDBTables:
             return  # it exists, with no rows
         found = opened.found
         schema = _live(found.manifest.schema, found.record.data_context_key)
-        with self._about(table_name), self._service_call("read a database table"):
-            stored = opened.table.scan().to_table()
+        lease = self._lease_check
+        stored = None
+        if lease is not None:
+            with lease.lock:
+                stored = lease.rows_by_table.get(found.table_id)
+        if stored is None:
+            with self._about(table_name), self._service_call("read a database table"):
+                stored = opened.table.scan().to_table()
+            if lease is not None:
+                self._keep_read(table_name, found.table_id, stored)
         if stored.num_rows == 0:
             return
         rows = codec.decode_rows(stored, found.manifest, schema)
         yield from rows.to_batches()
+
+    def _keep_read(self, table_name: str, table_id: str, stored: pa.Table) -> None:
+        """Keep the rows a whole read of a table returned, and its keys, for the run,
+        when the snapshot read held every append the run made (``scan``).
+
+        Args:
+            table_name: The name the operation judged.
+            table_id: The table's id.
+            stored: The rows, as the service returned them.
+        """
+        lease = self._lease_check
+        assert lease is not None
+        with lease.lock:
+            if not self._snapshot_is_current(table_name):
+                return
+            lease.rows_by_table[table_id] = stored
+            if table_id not in lease.keys_by_table:
+                lease.keys_by_table[table_id] = _keys_of(stored)
 
     def existing_record_ids(
         self, table_name: str, ids: Collection[bytes]
@@ -900,12 +1110,7 @@ class SpiralDBTables:
         """Every key a snapshot holds: one read of the key column alone."""
         with self._service_call("read the keys of a database table"):
             stored = table.scan([codec.KEY_COLUMN]).to_table()
-        return set(
-            cast(
-                "list[bytes]",
-                stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
-            )
-        )
+        return _keys_of(stored)
 
     # ── writing ──────────────────────────────────────────────────────────────
 
@@ -956,33 +1161,50 @@ class SpiralDBTables:
         check()
         return check
 
-    def _create_or_open(self, table_name: str) -> _KeyedTable:
+    def _create_or_open(self, table_name: str) -> tuple[_KeyedTable, bool]:
         """The table at a computed name, created now if absent.
+
+        A name the run's listing shows absent is created without opening it first
+        (ITL-1899): the create is exclusive, so a table made meanwhile is still found.
 
         Args:
             table_name: A name ``table_name`` returned.
 
         Returns:
-            The table, as opened under the name after any creation.
+            The table, and whether this call created it: then it is the table the
+            create returned, new (no metadata, no rows); otherwise as opened under the
+            name.
 
         Raises:
             KeyError: If no table is under the name even after it was created.
         """
         table = self._open_snapshot(table_name)
         if table is not None:
-            return table
+            return table, False
         key = pa.schema([pa.field(codec.KEY_COLUMN, pa.large_binary(), nullable=False)])
         try:
             with self._service_call(f"create {table_name}"):
-                _ = self._create_table(table_name, key)
+                created = self._create_table(table_name, key)
         except self._sdk.SpiralError as exc:  # pyright: ignore[reportAny]
             if "status 409" not in str(exc):  # pyright: ignore[reportAny]
                 raise
             # Made meanwhile: the caller compares it with what it judged.
-        table = self._open_snapshot(table_name)
+        else:
+            self._listed(str(created.resource_id), table_name)
+            return created, True
+        # Opened by name: a table the listing missed is resolved here.
+        table = self._open_table(table_name)
         if table is None:
             raise KeyError(f"no database table {self._qualified(table_name)}")
-        return table
+        self._listed(str(table.resource_id), table_name)
+        return table, False
+
+    def _listed(self, table_id: str, table_name: str) -> None:
+        """List a table this run created or found under a name in the run's listing."""
+        lease = self._lease_check
+        if lease is not None and lease.catalog is not None:
+            with lease.lock:
+                lease.catalog.add(table_id, table_name)
 
     def _unchanged_since_judged(
         self,
@@ -1171,9 +1393,15 @@ class SpiralDBTables:
         if encoded.num_rows == 0:
             return  # nothing to write, so nothing is created
         self._forget_opened(table_name)
-        table = self._create_or_open(table_name)
-        _require_key(table, self._service_call)
-        first_append = self._unchanged_since_judged(table, path, seen, seen_record)
+        table, created = self._create_or_open(table_name)
+        if created and seen == ("none", None) and seen_record is None:
+            # Judged absent and made by this write's exclusive create: new, with the
+            # key it was given, so as judged; nothing to read back (ITL-1899).
+            first_append = True
+        else:
+            if not created:
+                _require_key(table, self._service_call)
+            first_append = self._unchanged_since_judged(table, path, seen, seen_record)
         if first_append:
             with self._service_call("record a database table"):
                 table.set_metadata(metadata)
@@ -1214,20 +1442,22 @@ class SpiralDBTables:
         # binary child of a list. Arrow's take copies the physical columns and
         # rebases their children before handing the batch to spiral-sdk 0.16.
         batch = encoded.take(pa.array(range(encoded.num_rows), pa.int64()))
+        # The rows a read kept no longer are the table's, whatever the append does.
+        _ = lease.rows_by_table.pop(found.table_id, None)
         lease.commits += 1  # odd while the append is in flight
         try:
             with self._service_call("write a database table"):
                 _ = table.append(batch)
         except BaseException:
             # The service may hold the rows, some, or none: judged again next call.
-            _ = self._found_by_id.pop(found.table_id, None)
+            self._forget(found.table_id)
             _ = lease.keys_by_table.pop(found.table_id, None)
             _ = lease.table_ids.pop(identity.spiral_table_name(found.record.path), None)
             if (catalog := lease.catalog) is not None:
                 # A first append that committed before its reply was lost leaves a
                 # table the run's listing has not seen: list it, unjudged, so the
                 # next listing asks whether it holds rows.
-                _ = catalog.names.setdefault(
+                catalog.add(
                     found.table_id, identity.spiral_table_name(found.record.path)
                 )
             raise
@@ -1235,11 +1465,9 @@ class SpiralDBTables:
             lease.commits += 1
         lease.keys_by_table.setdefault(found.table_id, set()).update(_ids(encoded))
         lease.table_ids[identity.spiral_table_name(found.record.path)] = found.table_id
-        self._found_by_id[found.table_id] = found
+        self._remember(found)
         if (catalog := lease.catalog) is not None:
-            _ = catalog.names.setdefault(
-                found.table_id, identity.spiral_table_name(found.record.path)
-            )
+            catalog.add(found.table_id, identity.spiral_table_name(found.record.path))
             catalog.records[found.table_id] = (found.record, identity.TABLE_FORMAT)
 
 
@@ -1325,6 +1553,16 @@ def _holds_rows(
     with service_call("read a key of a database table"):
         keys = table.scan(columns, limit=1).to_table()
     return keys.num_rows > 0
+
+
+def _keys_of(stored: pa.Table) -> set[bytes]:
+    """Every key of rows read from a database table."""
+    return set(
+        cast(
+            "list[bytes]",
+            stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
+        )
+    )
 
 
 def _ids(records: pa.Table) -> list[bytes]:

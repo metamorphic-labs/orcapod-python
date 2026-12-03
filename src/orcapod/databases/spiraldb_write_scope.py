@@ -212,6 +212,8 @@ def _release_all(
                     tables.let_go_of_lease(check)
                 except BaseException as again:  # noqa: BLE001  # reported with the others
                     failures.append(again)
+        # What the run read under the lease ends with it (ITL-1899).
+        check.forget_reads()
         try:
             release()
         except BaseException as exc:  # noqa: BLE001  # an interrupted release too: every lease is released; failures are reported below
