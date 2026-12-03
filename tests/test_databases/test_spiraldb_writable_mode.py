@@ -2844,3 +2844,26 @@ def test_an_ambiguous_first_append_is_reported_stale_at_once(
     with database_writes([first, second, third], owner="test"):
         asyncio.run(exercise())
     assert stale() == sorted(paths)
+
+
+@pytest.mark.usefixtures("root")
+def test_reused_connector_resolves_replaced_table_on_next_write_scope() -> None:
+    """A replacement between write scopes receives the next scope's writes."""
+    database = ConnectorArrowDatabase(writable_connector(held=False))
+    with database_writes([database], owner="initial write"):
+        _add(database, rows(["old"]), flush=True)
+
+    name = identity.spiral_table_name(RESULT)
+    client = fake.FakeClient()
+    retired_id = client.keyed_table("p", "d", name).resource_id
+    _rename(name, "retired")
+    replacement = ConnectorArrowDatabase(writable_connector(held=False))
+    with database_writes([replacement], owner="replace table"):
+        _add(replacement, rows(["replacement"]), flush=True)
+    with database_writes([database], owner="write to replacement"):
+        _add(database, rows(["new"]), flush=True)
+
+    retired = client.keyed_table_by_id(retired_id).scan().to_table()
+    current = client.keyed_table("p", "d", name).scan().to_table()
+    assert _record_ids(retired) == [b"old"]
+    assert sorted(_record_ids(current)) == [b"new", b"replacement"]

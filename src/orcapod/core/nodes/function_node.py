@@ -126,7 +126,7 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
-from orcapod.protocols.spiraldb_run import InOrderResultFlushProtocol
+from orcapod.protocols.spiraldb_run import InOrderFlushProtocol
 from orcapod.protocols.observability_protocols import (
     DataExecutionLoggerProtocol,
     ExecutionObserverProtocol,
@@ -2485,10 +2485,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Args:
             rows_per_commit: How many processed rows' writes one commit holds.
-            results_in_order: Commit a failed result batch's rows one at a time, in
-                order, up to the first that fails, where the result store can
-                (``InOrderResultFlushProtocol``): the results before the failing
-                row, and their records, stay as a node committing every row keeps.
+            results_in_order: Retry failed result and pipeline-record appends one
+                row at a time up to the first failure, where the store supports
+                ordered retry (``InOrderFlushProtocol``).
 
         Yields:
             Nothing; the node commits in batches while the block runs.
@@ -2525,13 +2524,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             if (
                 result
                 and self._results_in_order
-                and isinstance(database, InOrderResultFlushProtocol)
+                and isinstance(database, InOrderFlushProtocol)
             ):
                 database.flush_result_batch_in_order(
                     path, publish_records=publish_records
                 )
             elif result:
                 database.flush_result_batch(path, publish_records=publish_records)
+            elif self._results_in_order and isinstance(database, InOrderFlushProtocol):
+                database.flush_batch_in_order(path)
             else:
                 database.flush_batch(path)
         except BaseException as exc:

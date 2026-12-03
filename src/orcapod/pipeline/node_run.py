@@ -21,6 +21,11 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from orcapod.core.database_writes import (
+    DatabaseWrites,
+    collect_database_writes,
+    shared_database_queue,
+)
 from orcapod.errors import (
     CachedSourceChangedRowError,
     OrcapodDatabaseError,
@@ -767,25 +772,40 @@ def batches_node_commits(node: Any) -> bool:
 def batch_node_commits(nodes: Sequence[Any], *, load_only: bool) -> Iterator[None]:
     """Commit in batches the writes of the nodes ``batches_node_commits`` names.
 
-    A failed result batch is committed one row at a time, in order, up to the
-    first failing row, so a permanent failure keeps the results and records a node
-    committing every row keeps (``FunctionJobNode._batched_commits``).
+    Failed appends can retry in order. On interruption, withdraw still-pending
+    function writes from this run before relinquishing the write scope.
 
     Args:
         nodes: The nodes the run executes.
         load_only: Whether the run is load-only: it writes nothing, so nothing is
             batched.
     """
-    with contextlib.ExitStack() as stack:
-        if not load_only:
-            for node in nodes:
-                if batches_node_commits(node):
-                    stack.enter_context(
-                        node._batched_commits(  # pyright: ignore[reportPrivateUsage]  # the run sets the commit cadence
-                            DEFAULT_COMMIT_EVERY_ROWS, results_in_order=True
-                        )
-                    )
+    batched = (
+        [] if load_only else [node for node in nodes if batches_node_commits(node)]
+    )
+    if not batched:
         yield
+        return
+    writes = DatabaseWrites(
+        (),
+        shared_queue=shared_database_queue,
+        supports_enrollment=lambda _: True,
+        retry_log_queues=(),
+    )
+    with contextlib.ExitStack() as stack:
+        for node in batched:
+            stack.enter_context(
+                node._batched_commits(  # pyright: ignore[reportPrivateUsage]  # the run sets the commit cadence
+                    DEFAULT_COMMIT_EVERY_ROWS, results_in_order=True
+                )
+            )
+        stack.enter_context(collect_database_writes(writes))
+        try:
+            yield
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                writes.withdraw_pending_function_writes()
+            raise
 
 
 def run_with_dependencies(

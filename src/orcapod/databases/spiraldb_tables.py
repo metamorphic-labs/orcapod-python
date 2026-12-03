@@ -922,6 +922,8 @@ class SpiralDBTables:
             raise RuntimeError(
                 "these database tables are already written under a lease"
             )
+        # A table may have been replaced since this connector last used its name.
+        self._ids_by_name.clear()
         self._lease_check = check
 
     def let_go_of_lease(self, check: WriterLease) -> None:

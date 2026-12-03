@@ -1238,6 +1238,11 @@ class ConnectorArrowDatabase:
         self._flush_by_key(self._get_record_key(record_path))
 
     @_one_spiral_operation
+    def flush_batch_in_order(self, record_path: tuple[str, ...]) -> None:
+        """Commit ready pipeline records, retrying a failed append in row order."""
+        self._flush_by_key(self._get_record_key(record_path), in_order=True)
+
+    @_one_spiral_operation
     def flush_result_batch_in_order(
         self, record_path: tuple[str, ...], *, publish_records: bool
     ) -> None:

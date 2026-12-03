@@ -106,8 +106,15 @@ service accepted beyond that prefix, from the failing row on, can stay stored wi
 no pipeline record pointing to it; a later run finds it by input hash as a cached
 result. No pipeline record ever points to a result that is not stored.
 
+A failed batched pipeline-record append also retries the records in order. The
+records before the first permanent failure stay published. The results were
+committed first, so later runs can reuse them even if publishing their records
+failed. An interrupted node run withdraws its still-pending results and pipeline
+records. Results and records already committed stay stored.
+
 A connection resolves a table by name and checks its recorded path when it finds
-the table. Later operations use the resolved table ID for that connection.
+the table. Later operations use the resolved table ID. Each new write scope
+resolves the names it uses again, so a replacement between runs is picked up.
 
 ### A lease left behind
 

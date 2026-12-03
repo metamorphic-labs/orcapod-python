@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from orcapod.databases._pending_commits import observe_records
+from orcapod.databases._pending_commits import observe_queue, observe_records
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Set
@@ -29,6 +29,13 @@ class WriteDatabase(Protocol):
     def stores_records(self) -> bool:
         """Return whether this database keeps the records it receives."""
         ...
+
+
+def shared_database_queue(database: WriteDatabase) -> PendingCommits | None:
+    """Identify a view's native pending queue through its forwarded path."""
+    with observe_queue() as queues:
+        _ = database.base_path
+    return queues[0] if len(queues) == 1 else None
 
 
 @dataclass
@@ -91,6 +98,12 @@ class DatabaseWrites:
             for (queue, _), write in self._writes.items()
             if write.function
         }
+
+    def withdraw_pending_function_writes(self) -> None:
+        """Withdraw function results and pipeline records still pending from this run."""
+        for (_, (key, _)), write in self._writes.items():
+            if write.function:
+                write.pending.withdraw_pending(key, write.ids)
 
     def logs_to_replay(self, queue: int) -> dict[LogTable, set[bytes]] | None:
         """Keep the IDs from pending logs without querying the store after failure."""
