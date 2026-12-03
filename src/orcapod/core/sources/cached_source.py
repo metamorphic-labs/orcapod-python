@@ -45,7 +45,7 @@ from orcapod.core.streams.view import (
 from orcapod.contexts.stored import (
     data_context_field,
     require_storable,
-    require_storable_path,
+    require_storable_record_path,
     keep_rows_of_data_context,
     require_same_data_context,
     account_for_stale_tables,
@@ -398,15 +398,34 @@ class CachedSource(RootSource):
         return self._unversioned_cache_path + (SOURCE_DB_SCHEMA_VERSION,)
 
     def require_storable_cache(self) -> None:
-        """Check a writable SpiralDB cache against its source's known Arrow types."""
+        """Refuse a cache database that cannot store this source's cache table.
+
+        Called by a run before it takes a lease or writes anything
+        (``node_run.preflight_run_writes``). The cache table's path is checked on every
+        database that declares a path limit (a connector database, whatever its
+        backend; ITL-1871); a writable SpiralDB cache is also checked against the
+        source's Arrow types when they are known without reading rows. Nothing is read
+        or written.
+
+        Raises:
+            ValueError: If the cache table's path is deeper than the database allows,
+                naming this source.
+            UnstorableColumnError: If the database cannot store a column, naming this
+                source.
+        """
         from orcapod.databases.spiraldb_write_scope import writable_connectors
 
         database = self._cache_database
-        if not writable_connectors((database,)) or schema_requires_io(
-            self._source, ColumnConfig()
-        ):
+        schema_unknown = schema_requires_io(self._source, ColumnConfig())
+        if self._explicit_cache_path is not None or not schema_unknown:
+            # The default path holds the source's content hash, which a source that
+            # knows no schema yet cannot give without reading.
+            try:
+                require_storable_record_path(database, lambda: self.cache_path)
+            except ValueError as exc:
+                raise ValueError(f"Cached source {self.label!r}: {exc}") from exc
+        if schema_unknown or not writable_connectors((database,)):
             return
-        require_storable_path(database, lambda: self.cache_path, node_label=self.label)
         try:
             for schema in typed_arrow_schemas(self._source):
                 require_storable(database, schema)

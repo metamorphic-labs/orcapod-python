@@ -588,15 +588,28 @@ class PollingSource(RootSource, Generic[T]):
         return self._get_combined_stream().keys(columns=columns, all_info=all_info)
 
     def _typed_zero_row_table(self) -> pa.Table | None:
-        """The zero-row table of the rows polled so far; ``None`` before a poll.
+        """The zero-row table of the rows polled so far, or, before the first poll, of
+        the declared schema; ``None`` before a poll with no schema declared.
 
-        See ``typed_zero_row_table``. Never polls. Before the first poll the source
-        knows only the Python schema ``impl.schema()`` declares, which cannot say an
-        Arrow type such as ``int8`` (a known limitation, ITL-912).
+        See ``typed_zero_row_table``. Never polls and reads no row. Before the first
+        poll a source that declared its schema (``impl.schema()``) builds the zero-row
+        table a poll would give, from its declared Arrow schema (ITL-1852): every
+        batch is built under that schema, so the types are the rows'.
         """
         batches = list(self._batches)  # snapshot, as in ``_get_combined_stream``
         if not batches:
-            return None
+            if self._declared_arrow is None:
+                return None
+            declared = self._declared_arrow
+            built = SourceStreamBuilder(self.data_context).build(
+                declared.empty_table(),
+                tag_columns=self._tag_columns,
+                source_name=self._source_name,
+                kind_part=self.kind_part(),
+                record_id_columns=self._record_id_columns,
+                input_schema=declared,
+            )
+            return typed_zero_row_table(built.stream)
         # Each batch with no rows, combined as the batches themselves are (the same
         # schema check and promotion), so the cost does not grow with the rows polled.
         result: ArrowTableStream | None = None

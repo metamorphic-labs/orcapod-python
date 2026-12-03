@@ -468,7 +468,9 @@ def test_describing_a_poller_that_has_not_polled_reads_nothing() -> None:
     """L7: ``arrow_schema()`` of a poller that has not polled never fetches.
 
     It answers from the declared schema, the same every time, with each data column's
-    source info, and ``arrow_types_declared`` stays false (Codex on PR #485).
+    source info (Codex on PR #485). The declared schema types the rows a poll gives
+    (every batch is held to it), so ``arrow_types_declared`` is true and the types
+    are those of the polled rows (ITL-1852).
     """
     from orcapod.core.sources import PollingSource
     from orcapod.types import Schema
@@ -507,7 +509,11 @@ def test_describing_a_poller_that_has_not_polled_reads_nothing() -> None:
         "_source_a",
         "_source_b",
     ]
-    assert not poller.arrow_types_declared
+    assert poller.arrow_types_declared
+    assert fetches == []
+    _ = poller.as_table()
+    assert fetches == [1]
+    assert poller.arrow_schema().equals(first)
 
 
 def test_an_operator_stream_declares_its_tags_in_its_rows_order() -> None:

@@ -1570,3 +1570,243 @@ def test_a_cached_source_behind_a_held_table_is_still_leased() -> None:
     databases = node_run.write_scope_databases([node], load_only=False)
     leased = spiraldb_write_scope.writable_connectors(databases)
     assert any(c is connector for c in leased)
+
+
+# ------------------------------------- review of 4715effe3: one preflight (ITL-1871)
+
+# An entry and its keyword arguments: every way a run starts, load-only included.
+PREFLIGHT_ENTRIES = [
+    ("sync", {}),
+    ("run_async", {}),
+    ("second node", {}),
+    ("sync", {"load_only": True}),
+    ("run_async", {"load_only": True}),
+]
+
+
+def _start(job: PipelineJob, entry: str, **kwargs: Any) -> Any:
+    if entry == "second node":
+        return job.nodes["second"].run(**kwargs)
+    return _run(job, entry, **kwargs)
+
+
+def _other_rows() -> pa.Table:
+    """A second table of two tags and two data columns, a source of its own."""
+    rows = _rows()
+    return rows.set_column(
+        2, rows.schema.field("x"), pa.array([10, 20, 30], pa.int64())
+    )
+
+
+def _other_source() -> ArrowTableSource:
+    return ArrowTableSource(
+        _other_rows(),
+        tag_columns=["unit", "trial"],
+        tag_only_columns=True,
+        source_id="other_trials",
+        record_id_columns=["unit", "trial"],
+    )
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
+def test_an_overdeep_sql_cache_path_is_refused_before_any_lease_or_write(
+    entry: str, kwargs: dict[str, Any]
+) -> None:
+    """A cached source whose cache is on a SQL connector database too deep for its
+    path is refused by the run's preflight, naming the cached source, before any
+    lease is taken or any table written, in a job that also writes a writable
+    SpiralDB database."""
+    database = _database()
+    deep = ConnectorArrowDatabase(SQLiteConnector()).at(*"abcdefgh")
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(_cached(database, _rows()), label="first")
+        combine.pod(
+            CachedSource(_other_source(), label="deep cache", cache_database=deep),
+            label="second",
+        )
+    with pytest.raises(ValueError, match=r"'deep cache'.*depth 11 exceeds maximum 10"):
+        _start(job, entry, **kwargs)
+    assert _database_tables() == [] and _lease_tables() == []
+    assert deep.list_table_paths() == []
+    assert calls == []
+
+
+@pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
+def test_an_overdeep_sql_cache_path_is_refused_without_a_writable_database(
+    tmp_path: Path, entry: str, kwargs: dict[str, Any]
+) -> None:
+    """The same refusal on a job with no SpiralDB database at all: the preflight does
+    not depend on a writable SpiralDB connector existing."""
+    calls.clear()
+    database = DeltaTableDatabase(tmp_path / "delta")
+    deep = ConnectorArrowDatabase(SQLiteConnector()).at(*"abcdefgh")
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(_cached(database, _rows()), label="first")
+        combine.pod(
+            CachedSource(_other_source(), label="deep cache", cache_database=deep),
+            label="second",
+        )
+    with pytest.raises(ValueError, match=r"'deep cache'.*depth 11 exceeds maximum 10"):
+        _start(job, entry, **kwargs)
+    assert database.list_table_paths() == []
+    assert deep.list_table_paths() == []
+    assert calls == []
+
+
+def _second_pod(cache: str, database: Any) -> Any:
+    """A second function over the first's outputs, caching in ``database``."""
+
+    def second(total: int, ratio: float) -> float:
+        return total + ratio
+
+    return function_pod(output_keys=("sum",), **{cache: database})(second)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+@pytest.mark.parametrize("backend", ["writable SpiralDB", "SQLite"])
+def test_an_overdeep_function_result_path_is_refused_before_any_write(
+    cache: str, backend: str
+) -> None:
+    """A function's own result database (``result_database`` or ``pod_cache_database``)
+    too deep for the result table's path (six components under a base of five) is
+    refused with the job's own result database, naming the node, before anything is
+    computed or written."""
+    database = _database()
+    if backend == "SQLite":
+        own: Any = ConnectorArrowDatabase(SQLiteConnector())
+    else:
+        own = _database("own")
+    pod = _second_pod(cache, own.at(*"abcde"))
+    with pytest.raises(ValueError, match=r"'second'.*depth 11 exceeds maximum 10"):
+        with PipelineJob(name=JOB, database=database) as job:
+            first = combine.pod(_cached(database, _rows()), label="first")
+            pod.pod(first, label="second")
+        _ = job.run()
+    assert _database_tables() == [] and _lease_tables() == []
+    assert own.list_table_paths() == []
+    assert calls == []
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async", "select node"])
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+def test_an_overdeep_result_path_of_a_pod_built_outside_the_job_is_refused(
+    entry: str, cache: str
+) -> None:
+    """A function pod stream built outside the job and passed in caches in a database
+    too deep for its result table: the run's preflight refuses it, naming the stream,
+    before any lease is taken or anything computed or written."""
+    database = _database()
+    own = _database("own")
+    outside = _second_pod(cache, own.at(*"abcde")).pod(
+        combine.pod(_other_source(), label="outside first"), label="outside second"
+    )
+    with PipelineJob(name=JOB, database=database) as job:
+        combine.pod(_cached(database, _rows()), label="first")
+        SelectDataColumns(["sum"])(outside, label="select")
+    with pytest.raises(ValueError, match=r"depth 11 exceeds maximum 10"):
+        if entry == "select node":
+            _ = job.nodes["select"].run()
+        else:
+            _run(job, entry)
+    assert _database_tables() == [] and _database_tables("own") == []
+    assert _lease_tables() == [] and _lease_tables("own") == []
+    assert calls == []
+
+
+class _DeclaredPolling:
+    """A polling implementation declaring an Arrow schema, fetching one batch."""
+
+    def __init__(self, table: pa.Table) -> None:
+        self._table = table
+
+    def identity(self) -> Any:
+        return ("declared-polling", 1)
+
+    def to_config(self) -> dict[str, Any] | None:
+        return None
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> "_DeclaredPolling":
+        raise NotImplementedError
+
+    def schema(self) -> pa.Schema:
+        return self._table.schema
+
+    async def poll(self, cursor: Any = None) -> bool:
+        return cursor is None
+
+    async def fetch(self, cursor: Any = None) -> Any:
+        from orcapod.types import Cursor
+
+        return Cursor.now(1), self._table
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
+def test_a_polling_sources_declared_unstorable_column_is_refused_before_writes(
+    entry: str, kwargs: dict[str, Any]
+) -> None:
+    """A polling source declaring ``large_list<duration[us]>`` feeds a logging
+    operator on a writable SpiralDB database: its declared schema types the
+    operator's output before any poll, so attaching the cache refuses the column,
+    and nothing is polled, leased or written."""
+    from orcapod.sources import PollingSource
+
+    payload = pa.array([[1], [2, 3], []], type=pa.large_list(pa.duration("us")))
+    table = _rows().append_column(
+        pa.field("payload", payload.type, nullable=False), payload
+    )
+    database = _database()
+
+    class _NeverFetched(_DeclaredPolling):
+        async def fetch(self, cursor: Any = None) -> Any:
+            raise AssertionError("fetched")
+
+    source = PollingSource(
+        _NeverFetched(table),
+        tag_columns=["unit", "trial"],
+        record_id_columns=["unit", "trial"],
+    )
+    with pytest.raises(UnstorableColumnError, match="payload"):
+        with PipelineJob(name=JOB, database=database) as job:
+            combine.pod(_cached(database, _rows()), label="first")
+            SelectDataColumns(["x", "payload"])(source, label="second")
+        job.nodes["second"].attach_databases(
+            pipeline_database=database.at(JOB), cache_mode=CacheMode.LOG
+        )
+        _start(job, entry, **kwargs)
+    assert _database_tables() == [] and _lease_tables() == []
+    assert calls == []
+
+
+def test_a_polling_sources_zero_row_table_before_a_poll_is_its_declared_one() -> None:
+    """Before its first poll a polling source with a declared Arrow schema gives the
+    zero-row table its first poll gives (types, nullability, every column group),
+    without polling."""
+    from orcapod.core.streams.base import typed_zero_row_table
+    from orcapod.sources import PollingSource
+
+    payload = pa.array([[1], [2, 3], []], type=pa.large_list(pa.int32()))
+    table = _rows().append_column(
+        pa.field("payload", payload.type, nullable=False), payload
+    )
+
+    def build() -> PollingSource[int]:
+        return PollingSource(
+            _DeclaredPolling(table),
+            tag_columns=["unit", "trial"],
+            record_id_columns=["unit", "trial"],
+        )
+
+    before = typed_zero_row_table(build())
+    polled = build()
+    _ = polled.as_table()
+    after = typed_zero_row_table(polled)
+    assert before is not None and after is not None
+    assert before.schema == after.schema

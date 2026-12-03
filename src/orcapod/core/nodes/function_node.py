@@ -1004,20 +1004,24 @@ class FunctionNodeBase(StreamBase):
                 persistent result database or an ephemeral one).
 
         Raises:
+            ValueError: If a result table's path (in ``result_database`` or a
+                function's own result database) is deeper than its database allows,
+                naming this node.
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
         if self._function_pod is None:
             return
         try:
-            pod = CachedFunctionPod(self._function_pod, result_database=result_database)
-            require_storable_path(
-                result_database, lambda: pod.record_path, node_label=self.label
-            )
-            pod.require_storable_results()
+            CachedFunctionPod(
+                self._function_pod, result_database=result_database
+            ).require_storable_results()
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
+        except ValueError as exc:
+            # A result table's path deeper than its database allows (ITL-1871).
+            raise ValueError(f"Node {self.label!r}: {exc}") from exc
 
     @abstractmethod
     def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
