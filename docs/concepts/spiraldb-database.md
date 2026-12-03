@@ -165,9 +165,11 @@ read different tables.
 
 ## Limits
 
-- Each check of which rows a table holds reads the table's whole key column, and each
-  read of stored rows reads the whole table, so the cost of a run grows with the
-  table's history.
+- In a writable run, the first key check for an existing table reads its whole
+  key column if the lease has yet to index it. The next check after index
+  invalidation scans it again. Routine checks use the lease's key index, which
+  successful appends update without a rescan. Each read of stored rows reads the
+  whole table, so these reads grow with the table's history.
 - Only a job run writes the SpiralDB database: a cached source over it is read within a
   run. A
   way to hold the lease outside a run is planned (ITL-1849).
