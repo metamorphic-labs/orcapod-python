@@ -40,19 +40,32 @@ and writes only the tables it made: it does not take over a table it did not wri
 
 ## One writer at a time
 
-The SpiralDB database has one writer at a time. Every run of a job (`job.run()`, `job.run_async()`,
-a job node's `run()`, and a load-only run that reads a cached source) takes the
-dataset's **writer lease** before it checks a source, computes or writes anything, and
-releases it when it ends, also when it fails. A run whose database and result database
-are on one dataset takes one lease.
+The SpiralDB database has one writer at a time. Every run of a job (`job.run()`,
+`job.run_async()`, a job node's `run()`) that writes the dataset holds its **writer
+lease** while it writes, and releases it when the run ends, also when it fails. A run
+whose database and result database are on one dataset takes one lease.
 
-While one run holds the lease, a second writer, in this process or another, is refused
-when its run starts, with `LeaseBusyError`. Nothing of its run has happened then: no
-source was checked, nothing computed, no data table made. (A run that writes
-several datasets takes their leases one after another, so a dataset whose lease it took
-before the refusal may hold a new lease table, released.) The error names the lease's table
-id and who holds it. The lease is refuse-only: the second writer does not wait and never
-takes the lease over, and a lease does not expire.
+The lease is taken at the run's first write, not when the run starts:
+
+- **When the run starts**, it looks at the dataset's newest lease (one listing of the
+  dataset and one open, about half a second on the service; nothing is read from the
+  lease). It reads the stored tables as it needs them, with no lease.
+- **At its first write** to the dataset (a table created or rows appended), the run takes
+  the lease. A run that writes nothing (a rerun with nothing new, a `REPLAY` run, a
+  load-only run) takes no lease: only the look at the start.
+- **A side-effect node** (a `SideEffectPod` node, or a function node whose pod takes the
+  invocation context) reads its invocation log without the lease and takes it just
+  before its first delivery, or its function's first call. With nothing to deliver it
+  takes no lease.
+
+The lease is refused, with nothing written by that write, nothing delivered and no
+function called, in two cases. Another run holds it: `LeaseBusyError`, naming the
+lease's table id and who holds it. Or another writer took the lease after this run
+started (and may have written since): `LeaseChangedError`, a `LeaseBusyError`, because
+what the run read may be out of date; run again. So what a run decided from its reads
+is what the store held when it wrote. Rows the run wrote to another dataset before the
+refusal stay stored, under that dataset's lease. The lease is refuse-only: the second
+writer does not wait and never takes the lease over, and a lease does not expire.
 
 <!-- docs-test: skip -->
 ```python
@@ -72,8 +85,9 @@ connector of its own or over a `share_client()` copy, flushed directly) raises `
 anything is written, also while a run holds the dataset's lease. A write through a
 running job's own databases from outside the run (another thread, an observer) is not
 told apart from the run's own: do not write through them while the job runs. A
-load-only run of a job writes no node's table, so it takes a lease only for a cached
-source it reads. A run takes one lease per dataset of one service: writable connectors
+load-only run of a job writes no node's table, so it takes a lease only when a cached
+source it reads stores new rows. A run takes one lease per dataset of one service, also
+when several of its writes start at once on several threads: writable connectors
 whose client reaches the same service share it, whether their address was left to the
 default or given (`overrides={"server.url": ...}`).
 
@@ -135,8 +149,8 @@ make the client for that same address, with a sign-in allowed to update the data
 a client of another service does not find the table id. Only the dataset's newest lease
 table can be cleared: any other table id is refused and nothing is written.
 
-The run verifies each acquired lease at its first write. Clearing a lease while its
-writer is still running is unsupported and can let a second writer in while the first
+The run verifies each lease when it takes it, and once more before its first write.
+Clearing a lease while its writer is still running is unsupported and can let a second writer in while the first
 is still writing. Each lease is a small keyed table of the dataset. Keep all generations,
 including released ones, because removing a generation by hand can let two writers in.
 

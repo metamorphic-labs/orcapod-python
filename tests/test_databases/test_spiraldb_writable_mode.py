@@ -1867,19 +1867,23 @@ def test_rows_with_the_same_older_identifier_append(
 
 
 def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
-    """Count the fake's name opens, ID opens and full key reads."""
+    """Count the fake's name opens, ID opens and full key reads of database tables
+    (a writer lease generation's are the lease's, claimed at the first write)."""
     counts = {"names": 0, "ids": 0, "key_reads": 0}
     keyed_table = fake.FakeClient.keyed_table
     keyed_table_by_id = fake.FakeClient.keyed_table_by_id
     scan = fake.FakeKeyedTable.scan
 
     def open_by_name(self: Any, *args: Any, **kwargs: Any) -> Any:
-        counts["names"] += 1
+        if not is_spiral_lease_table_name(args[2]):
+            counts["names"] += 1
         return keyed_table(self, *args, **kwargs)
 
     def open_by_id(self: Any, *args: Any, **kwargs: Any) -> Any:
-        counts["ids"] += 1
-        return keyed_table_by_id(self, *args, **kwargs)
+        table = keyed_table_by_id(self, *args, **kwargs)
+        if not is_spiral_lease_table_name(table._table["name"]):
+            counts["ids"] += 1
+        return table
 
     def counted_scan(self: Any, *args: Any, **kwargs: Any) -> Any:
         if args and kwargs.get("limit") is None:
@@ -1907,9 +1911,9 @@ def test_flush_reuses_keys_and_opens_by_id_after_resolving_the_name(
         _add(db, rows(["r2", "r3"], offset=2))
         assert counts == {"names": 1, "ids": 0, "key_reads": 1}
         db.flush()
-        assert counts == {"names": 1, "ids": 2, "key_reads": 1}
+        assert counts == {"names": 1, "ids": 1, "key_reads": 1}
         _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
-        assert counts == {"names": 1, "ids": 3, "key_reads": 1}
+        assert counts == {"names": 1, "ids": 2, "key_reads": 1}
     got = _get(db)
     assert got is not None
     assert sorted(_record_ids(got)) == [

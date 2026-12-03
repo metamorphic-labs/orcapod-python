@@ -103,6 +103,11 @@ class ExtensionAwareDatabase:
             return self._db.spiral_completion_lookup(record_path)
         return None
 
+    def spiral_claim_writer_lease(self) -> None:
+        """Delegate the claim when the wrapped store supports it."""
+        if isinstance(self._db, SpiralDBRunLookupProtocol):
+            self._db.spiral_claim_writer_lease()
+
     def get_record_by_id(
         self,
         record_path: tuple[str, ...],

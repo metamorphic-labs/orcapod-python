@@ -51,6 +51,11 @@ class _KeyedTable(Protocol):
         """Return the ordered primary-key names."""
         ...
 
+    @property
+    def version_id(self) -> object:
+        """Return the snapshot's version."""
+        ...
+
     def scan(self, *, limit: int) -> _Scan:
         """Plan a scan of the lease rows."""
         ...
@@ -135,6 +140,50 @@ class LeaseBusyError(LeaseError):
         super().__init__(
             f"{conflict} ({description}, table ID {table_id!r}). {recovery}"
         )
+
+
+class LeaseChangedError(LeaseBusyError):
+    """Another writer took the dataset's writer lease while a run read the dataset.
+
+    A run reads before it claims the lease, at its first write (ITL-1900): it observed
+    the newest lease generation when it started (``observe``) and claims only if no
+    writer took or released a lease since, so nothing it read can have changed. The
+    run is refused at its first write, with nothing written, and is run again.
+
+    Attributes:
+        table_id: Immutable ID of the newest generation found at the claim (``""``
+            when the dataset has none).
+    """
+
+    def __init__(self, project_id: str, dataset: str, table_id: str) -> None:
+        """Explain that the dataset changed during the run and how to proceed.
+
+        Args:
+            project_id: Project containing the dataset.
+            dataset: Dataset where the claim was refused.
+            table_id: Immutable ID of the newest generation found.
+        """
+        self.table_id = table_id
+        LeaseError.__init__(
+            self,
+            f"Another writer wrote SpiralDB dataset {project_id}/{dataset} while this "
+            "run was reading it (its writer lease changed since the run started), so "
+            "what the run read may be out of date. Nothing was written. Run again.",
+        )
+
+
+@dataclass(frozen=True)
+class Observed:
+    """The newest writer lease generation of a dataset as a run found it when it
+    started (``observe``).
+
+    Attributes:
+        generation: The newest generation's number, 0 when there is none.
+        version: The version of its latest snapshot then; ``None`` without one.
+    """
+
+    generation: int
+    version: str | None
 
 
 @dataclass(frozen=True)
@@ -341,6 +390,22 @@ def _release_if_claimed(
         )
 
 
+def observe(client: _Client, project_id: str, dataset: str) -> Observed:
+    """Find the newest writer lease generation of a dataset and its snapshot version,
+    without reading its state: a run that claims later gives it to ``acquire``.
+
+    Args:
+        client: SDK client used for the lease.
+        project_id: Project containing the dataset.
+        dataset: The dataset.
+
+    Returns:
+        What was found.
+    """
+    generation, latest = _newest(client, project_id, dataset)
+    return Observed(generation, None if latest is None else str(latest.version_id))
+
+
 def acquire(
     client: _Client,
     project_id: str,
@@ -348,6 +413,7 @@ def acquire(
     *,
     owner: str,
     on_claim: Callable[[Lease], None] | None = None,
+    expected: Observed | None = None,
 ) -> Lease:
     """Claim a dataset for one writer or raise before any database data can be written.
 
@@ -360,11 +426,17 @@ def acquire(
             guard: if it raises or is interrupted, the claim is released before the
             error propagates. A caller records the lease for its own cleanup there, so
             no point after the verified claim leaves it unrecorded and unreleased.
+        expected: Optional: the newest generation as the caller observed it before it
+            read the dataset (``observe``). If another generation is the newest now,
+            or the same one at another snapshot version (its writer released it, or a
+            writer took the lease meanwhile), nothing is claimed.
 
     Returns:
         The verified lease for this process.
 
     Raises:
+        LeaseChangedError: If ``expected`` is not what the dataset's newest
+            generation is now.
         LeaseBusyError: If another claim prevents acquisition.
         LeaseError: If the claim or its state cannot be verified.
         TimeoutError: If the generation lookup before the claim (a listing of the
@@ -376,6 +448,13 @@ def acquire(
             leaves the generation held until it is cleared.
     """
     generation, latest = _newest(client, project_id, dataset)
+    if expected is not None and (
+        generation != expected.generation
+        or (None if latest is None else str(latest.version_id)) != expected.version
+    ):
+        raise LeaseChangedError(
+            project_id, dataset, "" if latest is None else latest.resource_id
+        )
     if latest is not None:
         state = _state(latest, _key(latest))
         if not state.released:

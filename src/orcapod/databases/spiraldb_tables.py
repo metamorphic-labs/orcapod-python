@@ -1129,6 +1129,17 @@ class SpiralDBTables:
             )
         self._lease_check = check
 
+    def claim_lease(self) -> None:
+        """Claim the attached writer lease now, as a first write would (ITL-1900);
+        nothing when no lease is attached.
+
+        Raises:
+            LeaseBusyError: If another writer holds the dataset.
+            LeaseError: If the lease cannot be claimed or verified.
+        """
+        if (check := self._lease_check) is not None:
+            check()
+
     def let_go_of_lease(self, check: WriterLease) -> None:
         """Stop writing under the lease ``hold_lease`` was given ``check`` for.
 
@@ -1139,7 +1150,9 @@ class SpiralDBTables:
             self._lease_check = None
 
     def _require_lease(self) -> WriterLease:
-        """Require an attached writer lease and verify it at its first use.
+        """Require an attached writer lease; it is claimed by the write's first create
+        or append (``_claim``), so a write that sends nothing claims nothing
+        (ITL-1900).
 
         The lease is held by the writable connectors of the run that took it: a write
         through any other connector to the dataset is refused, also while that run
@@ -1148,7 +1161,6 @@ class SpiralDBTables:
 
         Raises:
             SpiralDBLeaseRequiredError: If no run holds the lease.
-            LeaseError: If the lease is no longer held (``spiraldb_lease.check``).
         """
         check = self._lease_check
         if check is None:
@@ -1158,8 +1170,19 @@ class SpiralDBTables:
                 "written only through the connectors of a job run (job.run(), job.run_async() or a "
                 "job node's run()), which takes the lease; nothing was written"
             )
-        check()
         return check
+
+    def _claim(self) -> None:
+        """Claim the attached lease, or verify it, before a create or an append.
+
+        Raises:
+            LeaseBusyError: If another writer holds the dataset, or wrote it since the
+                run observed it (``LeaseChangedError``); nothing is written.
+            LeaseError: If the lease is no longer held (``spiraldb_lease.check``).
+        """
+        check = self._lease_check
+        assert check is not None  # required by ``write`` before
+        check()
 
     def _create_or_open(self, table_name: str) -> tuple[_KeyedTable, bool]:
         """The table at a computed name, created now if absent.
@@ -1312,7 +1335,8 @@ class SpiralDBTables:
         """
         path = self._path_of(table_name)
         context = _one_data_context(records)
-        # Before anything is created or written: one writer per dataset (ITL-1844).
+        # One writer per dataset (ITL-1844): the lease is required now and claimed
+        # by the first create or append (ITL-1900).
         lease = self._require_lease()
         with lease.lock:
             self._write(table_name, path, context, records)
@@ -1359,7 +1383,8 @@ class SpiralDBTables:
             held = self._held_ids(opened.table, _ids(records), fresh=True)
             encoded = _encoded(_without_ids(records, held))
             if encoded.num_rows == 0:
-                return  # a write of no rows is never sent
+                return  # a write of no rows is never sent, and claims nothing
+            self._claim()
             self._forget_opened(table_name)
             self._append(opened.table, found, encoded)
 
@@ -1391,7 +1416,8 @@ class SpiralDBTables:
         }
         encoded = _encoded(records)
         if encoded.num_rows == 0:
-            return  # nothing to write, so nothing is created
+            return  # nothing to write, so nothing is created or claimed
+        self._claim()
         self._forget_opened(table_name)
         table, created = self._create_or_open(table_name)
         if created and seen == ("none", None) and seen_record is None:

@@ -122,7 +122,10 @@ from orcapod.protocols.core_protocols import (
 )
 from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.protocols.hashing_protocols import IdentityWalkProtocol
-from orcapod.protocols.spiraldb_run import InOrderResultFlushProtocol
+from orcapod.protocols.spiraldb_run import (
+    InOrderResultFlushProtocol,
+    SpiralDBRunLookupProtocol,
+)
 from orcapod.protocols.observability_protocols import (
     DataExecutionLoggerProtocol,
     ExecutionObserverProtocol,
@@ -1623,6 +1626,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._current_tables_checked = False
             self._account_for_stale_tables()
 
+    def _claim_writer_leases(self) -> None:
+        """Claim the run's writer leases of the writable SpiralDB databases this node
+        writes, before its function is called for a row it does not hold (ITL-1900);
+        a later claim only verifies the lease once."""
+        databases = [self._pipeline_database]
+        databases.extend(
+            pod.result_database
+            for pod in (self._cached_function_pod, self._ephemeral_cached_pod)
+            if pod is not None
+        )
+        for database in databases:
+            if isinstance(database, SpiralDBRunLookupProtocol):
+                database.spiral_claim_writer_lease()
+
     def _refresh_stored_tables(self) -> None:
         """Read this node's stored tables from the store's current version (ITL-1408).
 
@@ -3029,6 +3046,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if isinstance(data, EmptyData):
             return self._empty_data_cache_hit(tag, data, instance_id)
 
+        if self._delivers_side_effects:
+            # Before the function can be called (ITL-1900): the claim is refused if
+            # another writer wrote since the run observed the dataset, so what the
+            # run read to decide this call is still what the store holds.
+            self._claim_writer_leases()
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
 
@@ -3174,6 +3196,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if isinstance(data, EmptyData):
             return self._empty_data_cache_hit(tag, data, instance_id)
 
+        if self._delivers_side_effects:
+            # Before the function can be called (ITL-1900): the claim is refused if
+            # another writer wrote since the run observed the dataset, so what the
+            # run read to decide this call is still what the store holds.
+            self._claim_writer_leases()
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
 
@@ -4924,6 +4951,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                         (stamped_tag, found)
                                     )
                                     continue
+                                if self._delivers_side_effects:
+                                    # Before the function can be called for the
+                                    # row (ITL-1900), as on the sync path.
+                                    self._claim_writer_leases()
                                 # The function takes the row without its
                                 # fall-through columns (ITL-1023).
                                 await compute_channel.writer.send(

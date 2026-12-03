@@ -13,7 +13,7 @@ import asyncio
 import json
 import warnings
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -269,7 +269,9 @@ def test_a_separate_result_database_is_stored_as_on_delta(
         _same_tables(spiral_db, delta)
         _same_tables(results, delta_results)
         assert len(_lease_tables("d")) == LEASES[entry]
-        assert len(_lease_tables("r")) == LEASES[entry]
+        # The lease is taken at a database's first write (ITL-1900): in node runs, only
+        # the function's node writes results.
+        assert len(_lease_tables("r")) == 1
     else:
         on_delta = sorted(
             [*delta.list_table_paths(), *delta_results.list_table_paths()]
@@ -458,13 +460,14 @@ def test_a_loaded_job_reads_and_load_only_runs_take_no_lease(root: Path) -> None
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_a_load_only_run_over_a_cached_source_holds_its_lease(entry: str) -> None:
     """A cached source writes its cache when checked or read, so a load-only run takes
-    the lease of the cache's database; it writes no node's table."""
+    the lease of the cache's database, once, at that write (ITL-1900); it writes no
+    node's table."""
     spiral_db = _database()
     _ = _job(spiral_db).run()
     before = {p: spiral_db.get_all_records(p) for p in spiral_db.list_table_paths()}
     job = _job(spiral_db, table=_rows(4))
     _ = _run(job, entry, load_only=True)
-    assert len(_lease_tables()) == 1 + LEASES[entry]
+    assert len(_lease_tables()) == 2  # the first run's, then the cache write's
     for path, rows in before.items():
         now = spiral_db.get_all_records(path)
         assert now is not None and rows is not None
@@ -609,9 +612,12 @@ def _held_by_another_writer(dataset: str = "d") -> Callable[[], None]:
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ENTRIES)
 @pytest.mark.parametrize("load_only", [False, True])
-def test_a_second_writer_is_refused_before_anything(
+def test_a_second_writer_is_refused_at_its_first_write(
     entry: str, load_only: bool
 ) -> None:
+    """The run claims the lease at its first write (ITL-1900): here the cached source
+    writing its cache when it is checked. It is refused there, with nothing written,
+    computed or delivered."""
     release = _held_by_another_writer()
     job = _job(_database())
     checks = _count_source_checks(job)
@@ -619,8 +625,8 @@ def test_a_second_writer_is_refused_before_anything(
         _ = _run(job, entry, load_only=load_only)
     assert _database_tables() == []
     assert calls == [] and delivered == []
-    # Refused before any source was checked (a cached source writes its cache then).
-    assert checks == []
+    # Refused at the source check, the cached source's first write.
+    assert checks == [None]
     # Once the other writer releases, the run goes ahead.
     release()
     if not load_only:
@@ -631,11 +637,15 @@ def test_a_second_writer_is_refused_before_anything(
 
 @pytest.mark.usefixtures("root")
 def test_a_second_writer_on_the_result_database_is_refused() -> None:
+    """Each dataset's lease is taken at its first write (ITL-1900): the cached source
+    writes its cache on its own dataset, and the run is refused at its first write to
+    the result database, with nothing written there."""
     release = _held_by_another_writer("r")
     job = _job(_database(), result_database=_database("r"))
     with pytest.raises(spiraldb_lease.LeaseBusyError):
         _ = job.run()
-    assert _database_tables("d") == [] and _database_tables("r") == []
+    assert [p[-1] for p in _database().list_table_paths()] == ["sdb_v2"]
+    assert _database_tables("r") == []
     # The lease the run took on its own database was released.
     _, own = take_lease(SpiralDBConnector("p", "d", writable=True), "check")
     own()
@@ -773,7 +783,8 @@ def test_a_job_run_on_a_database_raises_no_keyed_table_deprecation(entry: str) -
         for _ in range(2):
             _ = _run(_job(_database(), result_database=_database("r")), entry)
     assert sorted(p[-1] for p in _database().list_table_paths()) != []
-    assert len(_lease_tables("d")) == 2 * LEASES[entry]
+    # The second run writes nothing, so takes no lease (ITL-1900).
+    assert len(_lease_tables("d")) == LEASES[entry]
 
 
 @pytest.mark.usefixtures("root")
@@ -833,7 +844,14 @@ def test_a_retried_attachment_flush_runs_under_its_dataset_lease() -> None:
     _ = job.run()
     # The retry wrote the old attachment's operator cache, under a lease of its dataset.
     assert [p[-1] for p in _database("a").list_table_paths()] == ["odb_v3"]
-    assert len(_lease_tables("a")) == 2
+    # The failed flush wrote nothing, so took no lease (ITL-1900); the retry took one.
+    assert len(_lease_tables("a")) == 1
+
+
+def _claim(databases: Iterable[Any]) -> None:
+    """Claim each database's writer lease, as its first write would (ITL-1900)."""
+    for database in databases:
+        database.spiral_claim_writer_lease()
 
 
 def _wrapped(database: Any) -> ExtensionAwareDatabase:
@@ -891,7 +909,7 @@ def test_a_job_on_a_wrapped_database_holds_its_lease_and_stores_as_on_delta(
     _same_tables(spiral_db, delta)
     release = _held_by_another_writer()
     with pytest.raises(spiraldb_lease.LeaseBusyError):
-        _ = _job(_wrapped(_database())).run()
+        _ = _job(_wrapped(_database()), table=_rows(4)).run()
     release()
 
 
@@ -931,6 +949,10 @@ def test_connectors_reaching_one_service_share_one_lease(given: str) -> None:
     assert addressed._writer_lease_key() == key  # pyright: ignore[reportPrivateUsage]
     assert other._writer_lease_key() != key  # pyright: ignore[reportPrivateUsage]
     with spiraldb_write_scope.database_writes(databases[:2], owner="test"):
+        # The lease is taken at the first write (ITL-1900): claim it from both.
+        assert _lease_tables() == []
+        for database in databases[:2]:
+            database.spiral_claim_writer_lease()
         assert len(_lease_tables()) == 1
         held = [c._writable_tables()._lease_check for c in (plain, addressed)]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
         assert held[0] is not None and held[0] is held[1]
@@ -971,7 +993,10 @@ def test_first_write_checks_a_shared_lease_once(
                     record_id_column="__record_id",
                     flush=True,
                 )
-            assert len(reads) == 1
+            # The lease is claimed at the first write (ITL-1900), inside this count:
+            # the acquisition reads the previous generation's state (none at first)
+            # and verifies its claim, then the first write checks the claim once.
+            assert len(reads) == 2 + count
 
     with database_writes([first, second], owner="no writes"):
         reads.clear()
@@ -1055,13 +1080,14 @@ def test_an_interrupted_release_still_releases_every_other_lease(
     if body_fails:
         with pytest.raises(KeyboardInterrupt) as raised:
             with database_writes(databases, owner="test"):
+                _claim(databases)
                 raise RuntimeError("body")
         cause = raised.value.__cause__
         assert isinstance(cause, RuntimeError) and str(cause) == "body"
     else:
         with pytest.raises(KeyboardInterrupt):
             with database_writes(databases, owner="test"):
-                pass
+                _claim(databases)
     monkeypatch.undo()
     # The lease released after the interruption (the first one taken, released last
     # in reverse order) can be taken again.
@@ -1272,9 +1298,10 @@ def test_a_release_interruption_outranks_an_earlier_release_error(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(spiraldb_lease, "release", fail_then_interrupt)
+    databases = [_database("d"), _database("r")]
     with pytest.raises(KeyboardInterrupt) as raised:
-        with database_writes([_database("d"), _database("r")], owner="test"):
-            pass
+        with database_writes(databases, owner="test"):
+            _claim(databases)
     assert len(seen) == 2
     assert any("first release failed" in note for note in raised.value.__notes__)
 
@@ -1479,23 +1506,31 @@ def test_a_load_only_run_reading_an_outside_pod_through_a_live_wrapper_is_refuse
 
 @pytest.mark.usefixtures("root")
 def test_a_run_refused_its_lease_keeps_the_last_runs_save_state(root: Path) -> None:
-    """A run refused with ``LeaseBusyError`` changes nothing: a save afterwards records
-    the last completed run's row counts as a save before it did (review of
-    de39bbc4c)."""
+    """A run refused with ``LeaseBusyError`` keeps the last run's save state (review of
+    de39bbc4c). The lease is claimed at the first write (ITL-1900), inside the run, so
+    the refusal is a failure of a started run: the advisory row counts (ITL-1043) are
+    no longer certain and are left out, as after any failed run; the rest is kept. A
+    held rerun writes nothing and takes no lease, so the operator node is attached
+    to another dataset, which the run writes and another writer holds."""
     job = _job(_database())
     _ = job.run()
     before, after = root / "before.json", root / "after.json"
+    job.nodes["select"].attach_databases(
+        pipeline_database=_database("x").at(JOB), cache_mode=CacheMode.LOG
+    )
     job.save(before)
-    expected = json.loads(before.read_text())["run"]["expected_rows"]
-    assert expected
-    release = _held_by_another_writer()
+    kept = json.loads(before.read_text())["run"]
+    assert kept.pop("expected_rows")
+    delivered.clear()
+    release = _held_by_another_writer("x")
     try:
         with pytest.raises(spiraldb_lease.LeaseBusyError):
             _ = job.run()
     finally:
         release()
     job.save(after)
-    assert json.loads(after.read_text())["run"].get("expected_rows") == expected
+    assert json.loads(after.read_text())["run"] == kept
+    assert delivered == []
 
 
 # ------------------------------------------------- review of e1581afe9 (ITL-1844)
@@ -1535,7 +1570,7 @@ def test_an_interruption_once_the_lease_is_taken_still_releases_it(
     """An interruption right after the lease is acquired (before the scope goes on)
     still releases it: the claim was recorded inside the acquisition. Every dataset is
     free afterwards."""
-    real = spiraldb_write_scope.take_lease
+    real = spiraldb_lease.acquire
     taken: list[None] = []
 
     def take_then_interrupt(*args: Any, **kwargs: Any) -> Any:
@@ -1545,11 +1580,11 @@ def test_an_interruption_once_the_lease_is_taken_still_releases_it(
             raise KeyboardInterrupt
         return result
 
-    monkeypatch.setattr(spiraldb_write_scope, "take_lease", take_then_interrupt)
+    monkeypatch.setattr(spiraldb_lease, "acquire", take_then_interrupt)
     databases = [_database(dataset) for dataset in datasets]
     with pytest.raises(KeyboardInterrupt):
         with database_writes(databases, owner="interrupted"):
-            pass
+            _claim(databases)
     monkeypatch.undo()
     for dataset in datasets:
         _, release = take_lease(SpiralDBConnector("p", dataset, writable=True), "after")
@@ -1577,8 +1612,10 @@ def test_a_release_interruption_after_an_interrupted_body_is_raised(
 
     monkeypatch.setattr(spiraldb_lease, "release", fail_then_interrupt)
     stopped = body("body stopped")
+    databases = [_database("d"), _database("r")]
     with pytest.raises(KeyboardInterrupt) as raised:
-        with database_writes([_database("d"), _database("r")], owner="test"):
+        with database_writes(databases, owner="test"):
+            _claim(databases)
             raise stopped
     assert raised.value is released
     assert raised.value.__cause__ is stopped

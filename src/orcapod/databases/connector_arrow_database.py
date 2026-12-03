@@ -1522,6 +1522,13 @@ class ConnectorArrowDatabase:
             pending is None or tables.data_context(pending) == current
         )
 
+    def spiral_claim_writer_lease(self) -> None:
+        """Claim the writer lease the run attached to this writable SpiralDB database
+        now, as its first write would (ITL-1900); nothing for another database or
+        without an attached lease."""
+        if (tables := self._spiral) is not None:
+            tables.claim_lease()
+
     def spiral_completion_lookup(
         self, record_path: tuple[str, ...]
     ) -> Callable[[bytes], bool] | None:
