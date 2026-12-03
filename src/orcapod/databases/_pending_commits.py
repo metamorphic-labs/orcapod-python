@@ -221,8 +221,17 @@ class PendingCommits:
         self._batches[key] = batch if held is None else pa.concat_tables([batch, held])
         self._ids.setdefault(key, set()).update(ids)
 
-    def forget(self, key: str, ids: set[bytes]) -> None:
-        """Forget dependencies for records that are leaving the queue."""
+    def forget(
+        self, key: str, ids: set[bytes], *, keep_schema_check: bool = False
+    ) -> None:
+        """Forget dependencies for records leaving the queue.
+
+        Args:
+            key: The table's record key.
+            ids: The rows leaving the queue.
+            keep_schema_check: Keep the check while more rows from a taken batch
+                are still being retried.
+        """
         with self._receipt_lock:
             receipts = self._receipts.get(key)
             if receipts is not None:
@@ -235,7 +244,7 @@ class PendingCommits:
                     _ = evidence.pop(record_id, None)
                 if not evidence:
                     del self._peer_receipts[key]
-        if key not in self._batches:
+        if not keep_schema_check and key not in self._batches:
             self._schema_checks.pop(key, None)
         guards = self._guards.get(key)
         if guards is not None:

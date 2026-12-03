@@ -44,7 +44,7 @@ from orcapod.errors import RowFailuresWarning, SpiralDBScopeOpenError
 from orcapod.pipeline import AsyncPipelineOrchestrator
 from orcapod.pipeline import node_run
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
-from orcapod.side_effects import SideEffectPod, sink_pod
+from orcapod.side_effects import InvocationContext, SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.protocols.core_protocols import StreamProtocol
 from orcapod.types import CacheMode, ColumnConfig
@@ -347,6 +347,44 @@ def test_stale_checks_share_the_dataset_listing_during_each_run(
         separate_connector = _database().at(JOB, "results")
         _ = _run(_job(database, result_database=separate_connector, order=order), entry)
         assert listings == [("p", "d")] * (2 if entry == "node run" else 1)
+
+
+@pytest.mark.usefixtures("root")
+def test_a_context_taking_node_stops_calling_after_a_failed_result_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed result write stops the run before another external call starts."""
+    from orcapod.errors import OrcapodDatabaseWriteError
+
+    invoked: list[int] = []
+
+    @function_pod(output_keys="sent", ctx_arg="ctx")
+    def send(x: int, ctx: InvocationContext) -> int:
+        invoked.append(x)
+        return x
+
+    append = fake.FakeKeyedTable.append
+
+    def refuse_second_result(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        record = spiral_database_identity.read_table_identity_metadata(
+            table.get_metadata()
+        )
+        if record is not None and record.path[-1] == "rdb_v1" and len(invoked) >= 2:
+            sent_column = next(
+                column for column in batch.column_names if column.endswith("sent")
+            )
+            if invoked[1] in batch[sent_column].to_pylist():
+                raise fake.SpiralError("second result was refused")
+        return append(table, batch)
+
+    database = _database()
+    job = PipelineJob(name=JOB, database=database)
+    with job:
+        send.pod(_cached(database, _rows()), label="send")
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse_second_result)
+    with pytest.raises(OrcapodDatabaseWriteError, match="second result was refused"):
+        _ = job.nodes["send"].run()
+    assert len(invoked) == 2
 
 
 @pytest.mark.usefixtures("root")
@@ -1522,8 +1560,9 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     # One batch of three, then one row at a time up to the failing row.
     batch, *single = attempted
     assert sorted(batch) == [6, 8, 10]
-    assert [len(s) for s in single] == [1] * len(single) and single[-1] == [8]
-    kept = sorted(s[0] for s in single[:-1])
+    failure = batch.index(8)
+    assert single == [[total] for total in batch[: failure + 1]]
+    kept = sorted(batch[:failure])
     fresh = _database()
     stored = {
         path[-1]: table
