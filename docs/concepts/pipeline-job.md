@@ -276,10 +276,8 @@ structs, dates or timestamps on SQLite, narrower integers and floats, logical ty
 refused. PostgreSQL also refuses column names and explicit table identifiers longer than
 63 bytes, which it would truncate (`UnstorableTableNameError` for a table).
 SQLite and PostgreSQL stores generate table names within 63 bytes from the node's
-path, using a readable hint and a digest of the full path. A database on
-`SpiralDBKeyedConnector` refuses every write (`SpiralDBWriteNotSupportedError`) unless it is opened
-writable, `SpiralDBKeyedConnector(..., writable=True)`: see
-[Keyed SpiralDB as a Job's Database](spiraldb-keyed-database.md). The full list,
+path, using a readable hint and a digest of the full path. Use `SpiralDatabase` to
+store job tables in SpiralDB. See [Keyed SpiralDB as a Job's Database](spiraldb-keyed-database.md). The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds

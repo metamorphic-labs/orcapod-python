@@ -568,8 +568,8 @@ whose calls failed, gives the next new source a new client. Closing a source aff
 the client goes with the last source that uses it, and a forked process starts with none.
 
 A plain `SpiralDBKeyedConnector` only reads: a write through it (or a job whose database is on
-one) raises `SpiralDBWriteNotSupportedError`. A job can keep its tables in SpiralDB through
-a writable SpiralDB database, `SpiralDBKeyedConnector(..., writable=True)`: see
+one) raises `SpiralDBWriteNotSupportedError`. Use `SpiralDatabase` to store job tables
+in SpiralDB. See
 [Keyed SpiralDB as a Job's Database](spiraldb-keyed-database.md).
 
 Replace the example project, dataset and table names with identifiers you can access.

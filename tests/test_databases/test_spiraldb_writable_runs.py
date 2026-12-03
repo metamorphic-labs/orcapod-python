@@ -29,6 +29,7 @@ from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
     InMemoryArrowDatabase,
+    SpiralDatabase,
     SpiralDBKeyedConnector,
     spiraldb_lease,
 )
@@ -110,12 +111,14 @@ def _rows(n: int = 3) -> pa.Table:
 
 
 def _cached(cache: Any, table: pa.Table, *, order: str = "as given") -> CachedSource:
+    tags = ["unit", "trial"]
     if order == "reversed":
         table = table.select(list(reversed(table.column_names)))
+        tags.reverse()
     return CachedSource(
         ArrowTableSource(
             table,
-            tag_columns=["unit", "trial"],
+            tag_columns=tags,
             tag_only_columns=True,
             source_id="trials",
             record_id_columns=["unit", "trial"],
@@ -228,6 +231,26 @@ LEASES = {"sync": 1, "async orchestrator": 1, "run_async": 1, "node run": 2}
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+@pytest.mark.parametrize("order", ["as given", "reversed"])
+def test_spiral_database_stores_every_role_like_the_explicit_backend(
+    entry: str, order: str
+) -> None:
+    database = SpiralDatabase("p", "factory")
+    explicit = _database("explicit")
+    for backend in (database, explicit):
+        calls.clear()
+        delivered.clear()
+        _ = _run(_job(backend, order=order), entry)
+        assert sorted(calls) == [(1, 5), (2, 6), (3, 7)]
+        assert sorted(delivered) == [6, 8, 10]
+
+    assert sorted(path[-1] for path in database.list_table_paths()) == sorted(LAYOUTS)
+    _same_tables(database, explicit)
+    assert _database_tables("factory") == _database_tables("explicit")
+
+
+@pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ENTRIES)
 @pytest.mark.parametrize("order", ["as given", "reversed"])
 def test_every_table_kind_is_stored_as_on_delta(
@@ -306,6 +329,54 @@ def test_a_new_input_and_a_replay_are_stored_as_on_delta(
 
 
 # ------------------------------------------------------------------ load only
+
+
+def test_spiral_database_job_round_trip_records_the_concrete_backend(
+    root: Path,
+) -> None:
+    overrides = {"server.url": "https://example.invalid"}
+    database = SpiralDatabase(project_id="p", dataset="d", overrides=overrides)
+    results = SpiralDatabase(overrides=overrides, dataset="r", project_id="p")
+    job = _job(database, result_database=results)
+    _ = job.run()
+    saved = root / "job.json"
+    job.save(saved)
+    bindings = json.loads(saved.read_text())["bindings"]
+
+    explicit = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "d", overrides=overrides, writable=True)
+    )
+    explicit_results = ConnectorArrowDatabase(
+        SpiralDBKeyedConnector("p", "r", overrides=overrides, writable=True)
+    )
+    for slot, dataset, backend in (
+        ("database", "d", explicit),
+        ("result_database", "r", explicit_results),
+    ):
+        assert bindings[slot] == backend.to_config()
+        assert bindings[slot]["type"] == "connector_arrow_database"
+        assert bindings[slot]["connector"] == {
+            "connector_type": "spiraldb_keyed",
+            "project_id": "p",
+            "dataset": dataset,
+            "overrides": overrides,
+            "writable": True,
+        }
+
+    loaded = PipelineJob.load(
+        saved, database=explicit, result_database=explicit_results
+    )
+    _ = loaded.run(load_only=True)
+    for label in ("combine", "select"):
+        original = job.nodes[label].as_source().as_table()
+        restored = loaded.nodes[label].as_source().as_table()
+        assert restored.num_rows == 3
+        assert _comparable(restored) == _comparable(original)
+    saved_again = root / "loaded.json"
+    loaded.save(saved_again)
+    recorded = json.loads(saved_again.read_text())["bindings"]
+    for slot in ("database", "result_database"):
+        assert recorded[slot] == bindings[slot]
 
 
 @pytest.mark.usefixtures("root")
