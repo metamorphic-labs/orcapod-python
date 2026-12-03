@@ -151,11 +151,10 @@ class _RowValues:
     are what converting the row's one-row table alone gives (the conversion is the
     same row by row: one converter per column type, read from the same values).
 
-    Used only for the small columns every row converts as it is built (system
-    tags, meta, source info: short strings and lists of them), never for data
-    values: those can be wide (a binary column of a megabyte a row), and converting
-    them can run user code (a user class's constructor), so a row converts its own
-    data values, and only when they are asked for (``arrow_row_converter``).
+    Used for system tags and source info (strings and lists of them). Metadata
+    and data can contain wide values, so they are converted one row at a time.
+    A row's data values can also run user code and are converted only when asked
+    for (``arrow_row_converter``).
 
     Only the window last converted is held, as one immutable pair of its start
     and its values, replaced whole: a call never reads the start of one window
@@ -221,7 +220,7 @@ class Datagram(ContentIdentifiableBase):
 
     # A datagram read from a table by ``_rows_of_table`` converts its own row's
     # data values (its one-row ``_data_table``), the first time they are asked for,
-    # through a converter of its table's rows prepared once for them all
+    # through a converter shared by its table's rows and prepared on first use
     # (``arrow_row_converter``). The converter holds no table, so an unread
     # datagram keeps only its own row's table alive.
     _row_converter: Callable[[pa.Table], dict[str, DataValue]] | None = None
@@ -366,9 +365,6 @@ class Datagram(ContentIdentifiableBase):
         meta_info: Mapping[str, DataValue] | None,
         data_context: str | contexts.DataContext | None,
         record_uuid: uuid.UUID | None,
-        *,
-        meta_values: dict[str, DataValue] | None = None,
-        meta_python_schema: Schema | None = None,
     ) -> None:
         """Set the state of a datagram held as Arrow, from one prepared row.
 
@@ -382,11 +378,6 @@ class Datagram(ContentIdentifiableBase):
             meta_info: Meta values to add to those of ``meta_table``.
             data_context: The row's data context.
             record_uuid: The datagram's id, if it has one.
-            meta_values: The Python values of ``meta_table``, already converted
-                with the rows of its table; ``None`` converts them here.
-            meta_python_schema: The Python schema of ``meta_table``, given with
-                ``meta_values``; with no ``meta_table``, the empty schema to hold
-                (``Schema`` is immutable, so the rows of a table share one).
         """
         super().__init__(data_context=data_context)
         self._datagram_uuid = record_uuid
@@ -428,19 +419,14 @@ class Datagram(ContentIdentifiableBase):
         # dict {} would infer as dict[Any, Any] but the Arrow schema knows
         # it's dict[str, str]).
         if meta_table is not None and meta_table.num_columns > 0:
-            if meta_values is None or meta_python_schema is None:
-                meta_values = self.converter.arrow_table_to_python_dicts(meta_table)[0]
-                meta_python_schema = self.converter.arrow_schema_to_python_schema(
-                    meta_table.schema
-                )
-            self._meta = meta_values
-            self._meta_python_schema = meta_python_schema
+            self._meta = self.converter.arrow_table_to_python_dicts(meta_table)[0]
+            self._meta_python_schema = self.converter.arrow_schema_to_python_schema(
+                meta_table.schema
+            )
             self._meta_table = meta_table
         else:
             self._meta = {}
-            self._meta_python_schema = (
-                meta_python_schema if meta_python_schema is not None else Schema.empty()
-            )
+            self._meta_python_schema = Schema.empty()
             self._meta_table = None
         self._context_table = None
 
@@ -459,15 +445,12 @@ class Datagram(ContentIdentifiableBase):
         table ``table.slice(i, 1)``. What that does to every row alike is done here
         once for the whole table (ITL-1348): the normalization to the large types of a
         datagram, and the split into data, meta and data-context columns. A row is
-        then a slice of each, however the table is chunked. The Python values of
-        the small columns a row converts as it is built (meta, and the columns kept
-        apart or read beside) are converted a window of rows at a time
-        (``_RowValues``, ITL-1793). A row's data values are converted from that row
-        alone, the first time they are asked for, through a converter of the
-        table's rows prepared once (``arrow_row_converter``): reading one
-        row's data never converts another row's. Rows that read their data context
-        from the table each convert their own values, since their converters may
-        differ.
+        then a slice of each, however the table is chunked. The columns kept apart
+        or read beside are converted a window of rows at a time (``_RowValues``,
+        ITL-1793). Metadata is converted as each row is built. Data values are
+        converted only when asked for, from that row alone, through a shared
+        converter prepared on first use (``arrow_row_converter``). Rows that read
+        their data context from the table each use their own context's converter.
 
         Args:
             table: The rows, of any Arrow types a datagram accepts.
@@ -521,8 +504,6 @@ class Datagram(ContentIdentifiableBase):
         # Built with the first row, from the converter of the one data context every
         # row has here (rows with a context of their own convert their own values).
         data_values: Callable[[pa.Table], dict[str, DataValue]] | None = None
-        meta_values: _RowValues | None = None
-        meta_schema: Schema | None = None
         apart_values: _RowValues | None = None
         apart_schema: Schema | None = None
         rows = _one_row_tables(data_table, *(t for t in optional if t is not None))
@@ -536,15 +517,6 @@ class Datagram(ContentIdentifiableBase):
                 if i == 0:
                     converter = contexts.resolve_context(data_context).type_converter
                     data_values = converter.arrow_row_converter(data_table.schema)
-                    if meta_table is None:
-                        meta_schema = Schema.empty()
-                    else:
-                        meta_values = _RowValues(
-                            meta_table, converter.arrow_table_to_python_dicts
-                        )
-                        meta_schema = converter.arrow_schema_to_python_schema(
-                            meta_table.schema
-                        )
                     if apart_table is not None:
                         apart_values = _RowValues(
                             apart_table, converter.arrow_table_to_python_dicts
@@ -553,17 +525,13 @@ class Datagram(ContentIdentifiableBase):
                             converter.arrow_schema_to_python_schema(apart_table.schema)
                         )
                 row._row_converter = data_values
-                row._init_from_row(
-                    parts[0],
-                    meta_row,
-                    None,
-                    data_context,
-                    None,
-                    meta_values=meta_values.row(i) if meta_values else None,
-                    meta_python_schema=meta_schema,
-                )
-            else:
-                row._init_from_row(parts[0], meta_row, None, row_contexts[i], None)
+            row._init_from_row(
+                parts[0],
+                meta_row,
+                None,
+                data_context if row_contexts is None else row_contexts[i],
+                None,
+            )
             yield _PreparedRow(
                 row,
                 apart_row,
@@ -583,8 +551,9 @@ class Datagram(ContentIdentifiableBase):
         """
         if self._data_dict is None:
             assert self._data_table is not None
-            if self._row_converter is not None:
-                self._data_dict = self._row_converter(self._data_table)
+            row_converter = self._row_converter
+            if row_converter is not None:
+                self._data_dict = row_converter(self._data_table)
                 self._row_converter = None
             else:
                 self._data_dict = self.converter.arrow_table_to_python_dicts(

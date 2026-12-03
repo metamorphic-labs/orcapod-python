@@ -604,7 +604,7 @@ def test_iterating_rows_twice_gives_the_same_objects(tmp_path: Path) -> None:
     assert all(a[0] is b[0] and a[1] is b[1] for a, b in zip(first, second))
 
 
-# --- Python values: system tags, meta and source info a window of rows at a time, data
+# --- Python values: system tags and source info a window of rows at a time, data
 # --- values row by row, only when asked for (ITL-1793) -----------------------------------
 
 
@@ -690,7 +690,7 @@ def test_values_are_the_constructors_in_any_order_of_asking() -> None:
 def test_conversions_are_per_window_not_per_row() -> None:
     """Iterating rows and reading each row's values prepares once per window.
 
-    The system tags and meta are converted a window at a time, and each table's
+    The system tags are converted a window at a time, and each table's
     converter of data rows is prepared once; a row converts only its own data.
     """
 
@@ -733,13 +733,8 @@ def _refusing_row(marker: str) -> Callable[..., list[dict[str, Any]]]:
     return refusing
 
 
-def test_a_failing_meta_window_leaves_the_error_to_its_row() -> None:
-    """A meta value a window's conversion refuses raises at its own row only.
-
-    The window holding it is converted row by row: the other rows of that window
-    and of every other window give their values, and the refused row raises the
-    conversion's own error when it is built.
-    """
+def test_a_failing_meta_value_raises_when_its_row_is_built() -> None:
+    """Rows before the refused metadata value are yielded with their metadata."""
     n = ROW_VALUES_WINDOW + 10
     table = _wide_rows(n).select(DATA_COLUMNS)
     bad = 7

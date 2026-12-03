@@ -1604,13 +1604,12 @@ class UniversalTypeConverter:
     ) -> Callable[[pa.Table], dict[str, Any]]:
         """Return a function giving the Python values of a one-row table.
 
-        The function takes a one-row table whose columns are fields of
-        ``arrow_schema`` (all of them, or some, in any order) and gives what
+        The function takes a one-row table with schema ``arrow_schema`` and gives what
         ``arrow_table_to_python_dicts(row)[0]`` gives, raising what it raises. The
-        converters are looked up once, here, so a caller holding many rows of one
-        table converts each row when, and only when, its values are asked for
-        (ITL-1793). The function holds no table: a row converted with it keeps
-        only its own one-row table alive.
+        converters are looked up on first use and reused by subsequent calls.
+        Preparation errors surface when the caller asks for a row's Python
+        values (ITL-1793). The function retains the schema and the converters,
+        so a row converted with it keeps only its own one-row table alive.
 
         Args:
             arrow_schema: The schema of the rows to convert.
@@ -1618,18 +1617,14 @@ class UniversalTypeConverter:
         Returns:
             The function of a one-row table giving that row's values by column name.
         """
-        converters = self._arrow_to_python_converters_of(arrow_schema)
+        converters: dict[str, Callable[[Any], Any]] | None = None
 
         def row(table: pa.Table) -> dict[str, Any]:
-            return _python_values(
-                (
-                    (name, column[0].as_py())
-                    for name, column in zip(
-                        table.column_names, table.columns, strict=True
-                    )
-                ),
-                converters,
-            )
+            nonlocal converters
+            if converters is None:
+                converters = self._arrow_to_python_converters_of(arrow_schema)
+            # Read all Arrow scalars before running any semantic converter.
+            return _python_values(table.to_pylist()[0].items(), converters)
 
         return row
 

@@ -47,7 +47,9 @@ class TypeConverterProtocol(Protocol):
 
     def arrow_row_converter(
         self, arrow_schema: "pa.Schema"
-    ) -> "Callable[[pa.Table], dict[str, Any]]": ...
+    ) -> "Callable[[pa.Table], dict[str, Any]]":
+        """Return a one-row converter that prepares semantic converters on first use."""
+        ...
 
     def get_python_to_arrow_converter(
         self, python_type: type
