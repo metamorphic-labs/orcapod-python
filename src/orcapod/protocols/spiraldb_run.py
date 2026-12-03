@@ -20,10 +20,9 @@ class SpiralDBRunLookupProtocol(Protocol):
         """Return an execution-scoped lookup for a writable SpiralDB invocation log."""
         ...
 
-    def spiral_claim_writer_lease(self) -> None:
-        """Claim the writer lease a run attached to this database now, as its first
-        write would (ITL-1900): a node that delivers side effects claims before it
-        decides what to deliver. Nothing without an attached lease."""
+    def spiral_acquire_write_lock(self) -> None:
+        """Acquire the run's write lock before delivering effects or calling a
+        context-taking function. Do nothing outside a write scope."""
         ...
 
 

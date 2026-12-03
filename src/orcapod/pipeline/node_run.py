@@ -131,7 +131,7 @@ def refuse_unloadable_source_checks(streams: Iterable[Any]) -> None:
     source that reads another stream live (``live_source_inputs``: a ``CachedSource``
     over a source that reads a function pod's stream) reads that input when checked.
     So a load-only run is refused, as ``refuse_unloadable_inputs`` refuses a node,
-    before any lease is taken, any source checked or anything written.
+    before a write scope opens, a source is checked or anything is written.
 
     Args:
         streams: The nodes of the run, or the node whose ``run()`` it is.
@@ -274,9 +274,9 @@ def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[A
     ``pod_result_databases``). Behind an ``ArrowTableStream`` no pod is read: the
     table holds its rows, whatever its ``upstreams`` name (ITL-1121), so only the
     caches of the sources there are collected. A load-only run reads no function pod
-    stream (``refuse_unloadable_inputs`` refuses one), so it leases none of their
-    databases: the refusal is the error it gives, never a busy lease. Each stream is
-    visited at most twice, behind a table and not (linear in the size of the graph).
+    stream (``refuse_unloadable_inputs`` refuses one), so it opens no write scopes for
+    those databases. The walk visits each stream at most twice, depending on whether
+    it is behind a held table.
     """
     from orcapod.core.nodes.source_node import SourceJobNode
     from orcapod.core.sources.cached_source import CachedSource
@@ -295,7 +295,7 @@ def _source_side_databases(streams: Iterable[Any], *, load_only: bool) -> list[A
                 pending.append((stream.bound_source, behind_table))
             continue
         if isinstance(stream, CachedSource):
-            found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the database a run must hold the lease of
+            found.append(stream._cache_database)  # pyright: ignore[reportPrivateUsage]  # the database the run may write
         if not load_only and not behind_table and not _is_job_node(stream):
             # A job node's pods: ``write_scope_databases``.
             found.extend(db for db in pod_result_databases(stream) if db is not None)
@@ -329,7 +329,7 @@ def _job_nodes_under(targets: Iterable[Any]) -> list[Any]:
 def write_scope_databases(
     streams: Sequence[Any], *, load_only: bool, databases: Iterable[Any] = ()
 ) -> list[Any]:
-    """The databases a run may write, for its writer leases (``database_write_scope``).
+    """The databases a run may write, for its write scopes (``database_write_scope``).
 
     A full run may write ``databases`` (a job's database and result database), the
     databases of the job nodes in ``streams`` and of every job node they depend on
@@ -366,10 +366,8 @@ def database_write_scope(
     *,
     load_only: bool,
     databases: Iterable[Any] = (),
-    owner: str | None = None,
 ) -> AbstractContextManager[None]:
-    """The writer leases a run holds on the writable SpiralDB databases it may write
-    (ITL-1844).
+    """The write scopes a run holds on the writable SpiralDB databases it may write.
 
     The run may write the databases ``write_scope_databases`` lists. Entered before the
     run checks its sources (``spiraldb_write_scope.database_writes``). A load-only run
@@ -382,11 +380,9 @@ def database_write_scope(
         streams: The nodes of the run, or the node whose ``run()`` it is.
         load_only: Whether the run is load-only.
         databases: The job's own databases, for a full run.
-        owner: Who holds the leases, shown to a refused second writer; by default
-            the job of the first of ``streams`` (``run_owner``).
 
     Returns:
-        The context manager that holds the leases.
+        The context manager that holds the scopes.
 
     Raises:
         ValueError: As ``refuse_unloadable_source_checks``, for a load-only run.
@@ -394,24 +390,15 @@ def database_write_scope(
     from orcapod.databases.spiraldb_writable_registry import any_writable_connector
 
     if load_only:
-        # Before any lease is taken or source checked: a load-only run never reads an
-        # input that computes or delivers, also through a source's live inputs.
+        # Reject inputs that compute or deliver before opening scopes or checking
+        # sources, including when they are reached through a source's live inputs.
         refuse_unloadable_source_checks(streams)
     if not any_writable_connector():
         return contextlib.nullcontext()
     from orcapod.databases.spiraldb_write_scope import database_writes
 
     written = write_scope_databases(streams, load_only=load_only, databases=databases)
-    if owner is None:
-        owner = run_owner(_job_name(streams[0]) if streams else "")
-    return database_writes(written, owner=owner)
-
-
-def run_owner(name: str) -> str:
-    """The owner text of a run's writer leases: the job and the process."""
-    import os
-
-    return f"orcapod job {name or '(unnamed)'} run, process {os.getpid()}"
+    return database_writes(written)
 
 
 def check_sources(streams: Iterable[Any]) -> tuple[str, ...]:

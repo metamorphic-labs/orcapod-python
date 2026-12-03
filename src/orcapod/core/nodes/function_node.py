@@ -391,9 +391,8 @@ def run_job_node(
     # source, is refused before any source is checked and before anything is
     # computed or written (ITL-1218).
     refuse_restriction_conflicts([node])
-    # The writer leases of the writable SpiralDB databases the run may write are held
-    # from the source check to the end of the run; a second writer is refused
-    # (ITL-1844).
+    # The write scopes of the writable SpiralDB databases the run may write are held
+    # from the source check to the end of the run.
     with database_write_scope([node], load_only=load_only):
         # Every source feeding the run first takes in any new data (ITL-1102).
         unchecked = check_sources([node])
@@ -1627,10 +1626,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._current_tables_checked = False
             self._account_for_stale_tables()
 
-    def _claim_writer_leases(self) -> None:
-        """Claim the run's writer leases of the writable SpiralDB databases this node
-        writes, before its function is called for a row it does not hold (ITL-1900);
-        a later claim only verifies the lease once."""
+    def _acquire_write_locks(self) -> None:
+        """Acquire the run's write locks before calling a context-taking function
+        for an uncached row."""
         databases = [self._pipeline_database]
         databases.extend(
             pod.result_database
@@ -1642,7 +1640,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         databases.extend(pod_result_databases(self))
         for database in databases:
             if isinstance(database, SpiralDBRunLookupProtocol):
-                database.spiral_claim_writer_lease()
+                database.spiral_acquire_write_lock()
 
     def _refresh_stored_tables(self) -> None:
         """Read this node's stored tables from the store's current version (ITL-1408).
@@ -3051,10 +3049,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return self._empty_data_cache_hit(tag, data, instance_id)
 
         if self._delivers_side_effects:
-            # Before the function can be called (ITL-1900): the claim is refused if
-            # another writer wrote since the run observed the dataset, so what the
-            # run read to decide this call is still what the store holds.
-            self._claim_writer_leases()
+            # Acquire the write lock before the function can be called.
+            self._acquire_write_locks()
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
 
@@ -3201,10 +3197,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             return self._empty_data_cache_hit(tag, data, instance_id)
 
         if self._delivers_side_effects:
-            # Before the function can be called (ITL-1900): the claim is refused if
-            # another writer wrote since the run observed the dataset, so what the
-            # run read to decide this call is still what the store holds.
-            self._claim_writer_leases()
+            # Acquire the write lock before the function can be called.
+            self._acquire_write_locks()
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
 
@@ -4957,8 +4951,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                     continue
                                 if self._delivers_side_effects:
                                     # Before the function can be called for the
-                                    # row (ITL-1900), as on the sync path.
-                                    self._claim_writer_leases()
+                                    # row, as on the sync path.
+                                    self._acquire_write_locks()
                                 # The function takes the row without its
                                 # fall-through columns (ITL-1023).
                                 await compute_channel.writer.send(

@@ -451,7 +451,7 @@ def _execute_side_effect_row(
         table_path: Path tuple for the invocation log table.
         completion_lookup: Optional execution-scoped lookup for a SpiralDB log.
         before_delivery: Optional: called before the row is delivered (the writer
-            lease's claim, ITL-1900); not called for a row already delivered.
+            write lock); not called for a row already delivered.
 
     Returns:
         ``(tag, data)`` to emit downstream, or ``None`` to drop the row.
@@ -1317,21 +1317,18 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
                 pipeline_database=self._pipeline_database,
                 table_path=self._table_path,
                 completion_lookup=lookup,
-                before_delivery=self._claim_writer_lease,
+                before_delivery=self._acquire_write_lock,
             )
             if result is not None:
                 results.append(result)
         return results
 
-    def _claim_writer_lease(self) -> None:
-        """Claim the run's writer lease of a writable SpiralDB invocation log before a
-        delivery (ITL-1900). The log is read before the claim; the claim is refused if
-        another writer wrote the dataset since the run observed it, before any of the
-        run's reads, so a delivery is decided from what the store holds. A run with
-        nothing to deliver claims nothing."""
+    def _acquire_write_lock(self) -> None:
+        """Acquire the run's write lock for a writable SpiralDB invocation log before a
+        delivery, after reading the log."""
         database = self._pipeline_database
         if isinstance(database, SpiralDBRunLookupProtocol):
-            database.spiral_claim_writer_lease()
+            database.spiral_acquire_write_lock()
 
     def _completion_lookup(self) -> Callable[[bytes], bool] | None:
         """Index a writable SpiralDB invocation log for this execution."""
@@ -1600,7 +1597,7 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
                         pipeline_database=self._pipeline_database,
                         table_path=self._table_path,
                         completion_lookup=lookup,
-                        before_delivery=self._claim_writer_lease,
+                        before_delivery=self._acquire_write_lock,
                     )
                     if result is not None:
                         async with send_lock:

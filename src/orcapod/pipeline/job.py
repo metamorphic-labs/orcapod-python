@@ -50,7 +50,6 @@ from orcapod.pipeline.node_run import (
     check_sources,
     clear_run_rows,
     plan_run,
-    run_owner,
     database_write_scope,
 )
 from orcapod.pipeline.observer_losses import RunLosses
@@ -1409,18 +1408,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 whatever the orchestrator's ``error_policy``, also when the read
                 was needed to write a node's results. Its rows are not recomputed
                 and the table is not overwritten.
-            LeaseBusyError: If another writer holds a writable SpiralDB database the
-                run would write (ITL-1844): refused before any source is checked and
-                before anything is computed or written. The leases a run takes are
-                released when it ends, also when it fails.
-            LeaseError: If a SpiralDB writer lease cannot be verified, or released
-                at the end of a run that succeeded (its writes are committed).
+            SpiralDBScopeOpenError: If a writable dataset already has an open
+                write scope in this process.
         """
-        # The writer leases of the writable SpiralDB databases the run writes are held
+        # The write scopes of the writable SpiralDB databases the run writes are held
         # from the source check to the end of the run (ITL-1844).
-        with contextlib.ExitStack() as leases:
+        with contextlib.ExitStack() as write_scopes:
             summary = self._run_holding(
-                leases,
+                write_scopes,
                 orchestrator,
                 observer,
                 materialize_results,
@@ -1434,7 +1429,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     def _run_holding(
         self,
-        leases: contextlib.ExitStack,
+        write_scopes: contextlib.ExitStack,
         orchestrator: "SyncPipelineOrchestrator | AsyncPipelineOrchestrator | None",
         observer: "ExecutionObserverProtocol | None",
         materialize_results: bool,
@@ -1442,11 +1437,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         load_only: bool,
     ) -> RunSummary:
-        """``run``, with the run's writer leases entered on ``leases``."""
+        """``run``, with the run's write scopes entered on ``write_scopes``."""
         from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 
         prepared = self._prepare_run(
-            commit_every_rows, load_only=load_only, leases=leases
+            commit_every_rows, load_only=load_only, write_scopes=write_scopes
         )
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
@@ -1527,8 +1522,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: As for ``run``.
             OrcapodDatabaseWriteError: As for ``run``.
             OrcapodDatabaseReadError: As for ``run``.
-            LeaseBusyError: As for ``run``.
-            LeaseError: As for ``run``.
+            SpiralDBScopeOpenError: As for ``run``.
         """
         from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 
@@ -1540,11 +1534,11 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{type(orchestrator).__name__}. Use job.run(orchestrator=...) to run "
                 "it."
             )
-        # The writer leases of the writable SpiralDB databases the run writes
+        # The write scopes of the writable SpiralDB databases the run writes
         # (ITL-1844).
-        with contextlib.ExitStack() as leases:
+        with contextlib.ExitStack() as write_scopes:
             summary = await self._run_async_holding(
-                leases,
+                write_scopes,
                 orchestrator,
                 observer,
                 materialize_results,
@@ -1558,7 +1552,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
 
     async def _run_async_holding(
         self,
-        leases: contextlib.ExitStack,
+        write_scopes: contextlib.ExitStack,
         orchestrator: "AsyncPipelineOrchestrator",
         observer: "ExecutionObserverProtocol | None",
         materialize_results: bool,
@@ -1566,9 +1560,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         *,
         load_only: bool,
     ) -> RunSummary:
-        """``run_async``, with the run's writer leases entered on ``leases``."""
+        """``run_async``, with the run's write scopes entered on ``write_scopes``."""
         prepared = self._prepare_run(
-            commit_every_rows, load_only=load_only, leases=leases
+            commit_every_rows, load_only=load_only, write_scopes=write_scopes
         )
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
@@ -1601,14 +1595,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         commit_every_rows: int,
         *,
         load_only: bool = False,
-        leases: contextlib.ExitStack | None = None,
+        write_scopes: contextlib.ExitStack | None = None,
     ) -> "_PreparedRun":
         """Check the job can run and build what a run needs; shared by both run forms.
 
         Args:
             commit_every_rows: As for ``run``.
             load_only: As for ``run``: a loaded job can run only this way.
-            leases: Where the run's SpiralDB writer leases are entered (ITL-1844),
+            write_scopes: Where the run's SpiralDB write scopes are entered (ITL-1844),
                 just before its sources are checked; ``None`` takes none.
 
         Returns:
@@ -1810,12 +1804,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts(exec_dag.nodes())
-        # One writer per SpiralDB database (ITL-1844): the run takes the writer lease of
-        # every database it may write before a source is checked (a cached source writes
-        # its cache then) and before anything is computed or written. A second writer
-        # is refused here.
-        if leases is not None:
-            leases.enter_context(
+        # Open the scopes before source checks, which can write cached source rows.
+        if write_scopes is not None:
+            write_scopes.enter_context(
                 database_write_scope(
                     list(exec_dag.nodes()),
                     load_only=load_only,
@@ -1828,11 +1819,10 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                         self._database,
                         *(r.database for r in self._retry_attachment_flushes.values()),
                     ),
-                    owner=run_owner("/".join(self._name)),
                 )
             )
-        # Once preflight passes and the leases are held, stored row counts may change
-        # during the run. A run refused its lease keeps the last run's save state.
+        # Once preflight passes and the write scopes are open, stored row counts may change
+        # during the run.
         self._last_run_finished = False
         # Every source first takes in any new data, moving its modified time, before
         # the state rule judges any node (ITL-1102).

@@ -16,9 +16,8 @@ import pyarrow as pa
 import pytest
 
 from orcapod.databases import ConnectorArrowDatabase, spiraldb_connector
-from orcapod.databases.spiraldb_tables import SpiralDBTables, WriterLease
+from orcapod.databases.spiraldb_tables import SpiralDBTables, RunState
 from orcapod.databases.spiraldb_write_scope import database_writes
-from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.types import CacheMode
 from tests.test_databases import fake_spiral_sdk as fake
 from tests.test_databases.test_spiraldb_writable_runs import (
@@ -40,7 +39,7 @@ pytestmark = [
 
 @dataclass(frozen=True)
 class Call:
-    """One SDK call on a database table (not a lease generation).
+    """One SDK call on a database table.
 
     Attributes:
         kind: What it did: ``open by name``, ``open by id``, ``create``,
@@ -72,12 +71,10 @@ def sdk_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Call]]:
                 result = original(self, *args, **kwargs)
             except Exception:
                 name = table_of(self, args, None)
-                if not is_spiral_lease_table_name(name):
-                    calls.append(Call(kind, name, ok=False))
+                calls.append(Call(kind, name, ok=False))
                 raise
             name = table_of(self, args, result)
-            if not is_spiral_lease_table_name(name):
-                calls.append(Call(kind, name))
+            calls.append(Call(kind, name))
             return result
 
         monkeypatch.setattr(cls, method, recorded)
@@ -106,19 +103,18 @@ def sdk_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Call]]:
         **kwargs: Any,  # pyright: ignore[reportExplicitAny]
     ) -> Any:  # pyright: ignore[reportExplicitAny]
         columns = args[0] if args else kwargs.get("columns")
-        if not is_spiral_lease_table_name(_name(table)):
-            kind = (
-                "one-row read"
-                if kwargs.get("limit") is not None
-                else "full read"
-                if columns is None
-                else "key read"
-            )
-            calls.append(Call(kind, _name(table)))
+        kind = (
+            "one-row read"
+            if kwargs.get("limit") is not None
+            else "full read"
+            if columns is None
+            else "key read"
+        )
+        calls.append(Call(kind, _name(table)))
         return scan(table, *args, **kwargs)
 
     monkeypatch.setattr(fake.FakeKeyedTable, "scan", scanned)
-    # Every listing of a dataset: the lease's observation and the catalog's alike.
+    # Every listing of a dataset: the scope's catalog.
     listing = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
 
     def listed(client: Any, project: str, dataset: str) -> dict[str, str]:  # pyright: ignore[reportExplicitAny]
@@ -146,7 +142,7 @@ def _first_run(entry: str, calls: list[Call], rows: int = 3) -> None:
 def test_a_first_run_opens_no_name_its_listing_shows_absent(
     entry: str, sdk_calls: list[Call]
 ) -> None:
-    """The run lists its dataset once, when it starts (the writer lease's observation),
+    """The run lists its dataset once, when it starts,
     and never opens a name that listing does not show: it is created at once
     (exclusive create), and judged absent until then. Before ITL-1899 the first run
     failed 28 opens by name on the fake, one or more per computed row and table."""
@@ -162,7 +158,7 @@ def test_a_table_the_run_creates_is_found_after_its_listing_showed_it_absent() -
     name finds it, through any connector of the run."""
     db, other = _database(), _database()
     path = ("fn", "rdb_v1")
-    with database_writes([db, other], owner="test"):
+    with database_writes([db, other]):
         assert db.list_table_paths(("fn",)) == []
         assert not other.table_exists(path)
         db.add_records(
@@ -203,7 +199,7 @@ def test_new_rows_read_each_table_whole_once_per_batch_of_writes(
 
 @pytest.mark.usefixtures("root")
 def test_kept_rows_are_what_a_fresh_read_gives() -> None:
-    """Rows kept by a read under the lease are what a read of the service gives, also
+    """Rows kept by a read in the scope are what a read of the service gives, also
     after another connector of the run appends to the table: an append drops them."""
     db, other = _database(), _database()
     path = ("fn", "rdb_v1")
@@ -229,7 +225,7 @@ def test_kept_rows_are_what_a_fresh_read_gives() -> None:
         assert read is not None
         return sorted(cast("list[bytes]", read.column("__record_id").to_pylist()))
 
-    with database_writes([db, other], owner="test"):
+    with database_writes([db, other]):
         db.add_records(path, rows("a"), record_id_column="__record_id", flush=True)
         assert kept(db) == kept(other) == fresh() == [b"a"]
         other.add_records(path, rows("b"), record_id_column="__record_id", flush=True)
@@ -253,19 +249,19 @@ def test_rows_read_from_a_snapshot_older_than_an_append_are_not_kept(
             "__data_context": ["std:v1:default"],
         }
     )
-    with database_writes([db], owner="test"):
+    with database_writes([db]):
         db.add_records(path, first, record_id_column="__record_id", flush=True)
         tables = db._spiral  # pyright: ignore[reportPrivateUsage]
         assert isinstance(tables, SpiralDBTables)
-        lease = tables._lease_check  # pyright: ignore[reportPrivateUsage]
-        assert isinstance(lease, WriterLease)
-        lease.rows_by_table.clear()
+        state = tables._run_state  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(state, RunState)
+        state.rows_by_table.clear()
         name = tables.table_name(path)
         with tables.operation():
             _ = tables.has_table(name)
-            lease.commits += 2  # an append of the run committed meanwhile
+            state.commits += 2  # an append of the run committed meanwhile
             assert len(list(tables.scan(name))) == 1
-        assert lease.rows_by_table == {}
+        assert state.rows_by_table == {}
 
 
 # ── item 4: what the run already knows ───────────────────────────────────────
@@ -311,7 +307,7 @@ def test_each_existing_table_is_identified_once_per_run(
 
 
 @pytest.mark.usefixtures("root")
-def test_what_a_run_read_is_forgotten_when_its_lease_ends() -> None:
+def test_what_a_run_read_is_forgotten_when_its_scope_ends() -> None:
     """The run's shared reads (key index, listing, rows, records) end with the run."""
     db = _database()
     path = ("fn", "rdb_v1")
@@ -324,14 +320,14 @@ def test_what_a_run_read_is_forgotten_when_its_lease_ends() -> None:
     )
     tables = db._spiral  # pyright: ignore[reportPrivateUsage]
     assert isinstance(tables, SpiralDBTables)
-    with database_writes([db], owner="test"):
+    with database_writes([db]):
         db.add_records(path, rows, record_id_column="__record_id", flush=True)
         _ = db.list_table_paths(("fn",))
         _ = db.get_all_records(path)
-        lease = tables._lease_check  # pyright: ignore[reportPrivateUsage]
-        assert isinstance(lease, WriterLease)
-        assert lease.rows_by_table and lease.found_by_id and lease.catalog
-    assert tables._lease_check is None  # pyright: ignore[reportPrivateUsage]
-    assert not lease.rows_by_table and not lease.found_by_id
-    assert not lease.keys_by_table and not lease.ids_by_name
-    assert lease.catalog is None
+        state = tables._run_state  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(state, RunState)
+        assert state.rows_by_table and state.found_by_id and state.catalog
+    assert tables._run_state is None  # pyright: ignore[reportPrivateUsage]
+    assert not state.rows_by_table and not state.found_by_id
+    assert not state.keys_by_table and not state.ids_by_name
+    assert state.catalog is None

@@ -1,7 +1,7 @@
 """The result databases a function node's own pods write on a cache miss.
 
 A leaf module, read by the run's write scope (``pipeline.node_run``) and by a function
-node that claims its writer leases before its function is called (ITL-1900).
+node that acquires its write locks before its function is called.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ def pod_result_databases(node: Any) -> list[Any]:  # pyright: ignore[reportExpli
     (``@function_pod(pod_cache_database=...)``), of each data function under them
     (``@function_pod(result_database=...)``), and the node's ephemeral result database
     (``set_ephemeral_database``, through the pod that writes it). Not the job's result
-    database (``_databases``); not committed at the end of a run, only leased.
+    database (``_databases``); not committed at the end of a run, only included in the write scope.
     """
     found: list[Any] = []
     pods: list[Any] = [

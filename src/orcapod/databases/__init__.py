@@ -6,6 +6,7 @@ from .noop_database import NoOpArrowDatabase
 from .postgresql_connector import PostgreSQLConnector
 from .spiraldb_connector import SpiralDBConnector
 from .sqlite_connector import SQLiteConnector
+from .write_lock import NoWriteLock, WriteLock
 
 __all__ = [
     "ConnectorArrowDatabase",
@@ -14,6 +15,8 @@ __all__ = [
     "InMemoryArrowDatabase",
     "NoOpArrowDatabase",
     "SpiralDBConnector",
+    "NoWriteLock",
+    "WriteLock",
     "SQLiteConnector",
     "PostgreSQLConnector",
 ]

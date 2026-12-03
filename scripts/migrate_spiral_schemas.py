@@ -300,7 +300,7 @@ def dry_run(args: argparse.Namespace) -> None:
         ]
         message = (
             f"table(s) {named} have names reserved for writer lease generations but "
-            "are not lease generations; Orcapod on spiral-sdk does not read them. "
+            "are not lease generations. "
             "Rename them before migrating"
         )
         if migrated := [d for d in collisions if d in schema_tables]:
@@ -415,7 +415,7 @@ def require_unchanged(
 ) -> None:
     """Refuse unless every table of the dataset is as the plan found it."""
     from orcapod.databases.spiraldb_connector import (
-        _list_keyed_tables,
+        _list_dataset,
         _open_keyed_table,
     )
     from orcapod.databases.spiraldb_schema_table import (
@@ -424,8 +424,12 @@ def require_unchanged(
     )
 
     # Not the connector's listing: it refuses a dataset whose migration was interrupted.
-    listed = _list_keyed_tables(client, project, dataset)
-    names = sorted(name for name in listed.values() if name != SCHEMA_TABLE)
+    listed = _list_dataset(client, project, dataset)
+    names = sorted(
+        name
+        for name in listed.values()
+        if name != SCHEMA_TABLE and LEASE_TABLE_PATTERN.fullmatch(name) is None
+    )
     planned = sorted(row.table_name for row in rows)
     if names != planned:
         raise MigrationError(

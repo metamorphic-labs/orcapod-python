@@ -103,10 +103,10 @@ class ExtensionAwareDatabase:
             return self._db.spiral_completion_lookup(record_path)
         return None
 
-    def spiral_claim_writer_lease(self) -> None:
-        """Delegate the claim when the wrapped store supports it."""
+    def spiral_acquire_write_lock(self) -> None:
+        """Delegate write lock acquisition when the wrapped store supports it."""
         if isinstance(self._db, SpiralDBRunLookupProtocol):
-            self._db.spiral_claim_writer_lease()
+            self._db.spiral_acquire_write_lock()
 
     def get_record_by_id(
         self,
@@ -375,7 +375,7 @@ def unwrap_database_views(database: object) -> object:
     """The database under every ``ExtensionAwareDatabase`` wrapping ``database``.
 
     The one unwrap of the library's database views, for code that must see the
-    backend: which SpiralDB connector a database writes through (its writer lease) and
+    backend: which SpiralDB connector a database writes through (its write scope) and
     in which mode (a saved job's binding).
 
     Args:

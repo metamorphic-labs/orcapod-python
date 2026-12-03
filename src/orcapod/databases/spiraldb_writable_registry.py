@@ -1,6 +1,6 @@
 """Which writable SpiralDB connectors exist in this process (ITL-1844).
 
-A run takes the writer lease of every writable SpiralDB database it may write
+A run opens a write scope for every writable SpiralDB database it may write
 (``spiraldb_write_scope.database_writes``), found by walking the run's graph. A writable
 database always holds its writable connector, so when no writable connector exists in
 the process no run can write one, and the run skips the walk
