@@ -763,6 +763,49 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
         """Check recording provenance without comparing stream hashes."""
         return any(recording() is tracker for recording in self._recording_trackers)
 
+    # The pipelines and jobs that captured this stream as an input, or a stream
+    # above it (ITL-1848). Their compiled graphs hold the slot this stream names.
+    _capturing_graphs: tuple[ReferenceType[TrackerProtocol], ...] = ()
+
+    def _hold_for_capture(self, graph: TrackerProtocol) -> None:
+        """Keep this stream's inputs as they are while *graph* holds the capture."""
+        held = tuple(entry for entry in self._capturing_graphs if entry() is not None)
+        if not any(entry() is graph for entry in held):
+            self._capturing_graphs = (*held, ref(graph))
+
+    def _captured_rewire_is_noop(self, inputs: tuple[StreamProtocol, ...]) -> bool:
+        """Refuse new inputs for a stream a live pipeline or job captured (ITL-1848).
+
+        A captured stream names its slot by its content, so new inputs would rename
+        a slot a compiled graph already holds. Following such a change is ITL-1847.
+
+        Args:
+            inputs: The proposed inputs.
+
+        Returns:
+            ``True`` when the stream is held and *inputs* are its current inputs, in
+            the same positions: assigning them again changes nothing. ``False`` when
+            no live pipeline or job holds the stream.
+
+        Raises:
+            InconsistentSourceError: If a live pipeline or job holds the stream and
+                *inputs* differ from its current inputs.
+        """
+        if not any(entry() is not None for entry in self._capturing_graphs):
+            return False
+        current = self.upstreams
+        if len(inputs) == len(current) and all(
+            new is old for new, old in zip(inputs, current, strict=True)
+        ):
+            return True
+        from orcapod.errors import InconsistentSourceError
+
+        raise InconsistentSourceError(
+            f"Cannot rewire {self.label!r} because a pipeline or job captured it as "
+            "an input (ITL-1559). Create a new descriptor for the new inputs; "
+            "rewiring a captured input is ITL-1847."
+        )
+
     @property
     def _identity_hasher(self) -> SemanticHasherProtocol:
         """Use the stream's structural hasher for the walk."""

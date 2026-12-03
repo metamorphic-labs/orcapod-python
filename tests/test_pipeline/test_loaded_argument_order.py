@@ -18,7 +18,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Collection
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -28,6 +28,7 @@ from orcapod.core.operators.base import BinaryOperator, NonZeroInputOperator
 from orcapod.databases import DeltaTableDatabase
 from orcapod.pipeline.serialization import OPERATOR_INPUTS_KEY, register_operator
 from orcapod.types import CacheMode
+from orcapod.types.argument_groups import SymmetricGroup
 
 ORDERED = {"MergeJoin", "SemiJoin"}
 COMMUTATIVE = {"Join", "Rejoin"}
@@ -46,7 +47,8 @@ def test_every_multi_input_operator_is_classified() -> None:
         ):
             continue
         # Placeholders stand for two different streams: only the kind of the
-        # returned group (tuple: ordered, frozenset: commutative) is read.
+        # returned group (tuple: ordered; SymmetricGroup, or a frozenset, which
+        # collapses repeated inputs: commutative) is read.
         two_inputs: Any = ("a", "b")
         symmetry = cls().argument_symmetry(two_inputs)
         (ordered if isinstance(symmetry, tuple) else commutative).add(name)
@@ -266,7 +268,67 @@ class NestedMergeJoin(MergeJoin):
         return frozenset((tuple(streams),))
 
 
+class CommutativeBinaryJoin(BinaryOperator):
+    """A custom commutative binary operator: ``is_commutative()`` is true, so the
+    inherited ``argument_symmetry`` declares a flat ``frozenset`` of the streams (the
+    form the saved-job order check still accepts besides a ``SymmetricGroup``)."""
+
+    def validate_binary_inputs(self, left_stream: Any, right_stream: Any) -> None:
+        Join().validate_inputs(left_stream, right_stream)
+
+    def binary_static_process(self, left_stream: Any, right_stream: Any) -> Any:
+        return Join().static_process(left_stream, right_stream)
+
+    def binary_output_schema(
+        self,
+        left_stream: Any,
+        right_stream: Any,
+        *,
+        columns: Any = None,
+        all_info: bool = False,
+    ) -> Any:
+        return Join().output_schema(
+            left_stream, right_stream, columns=columns, all_info=all_info
+        )
+
+    def is_commutative(self) -> bool:
+        return True
+
+    def identity_structure(self) -> Any:
+        return self.__class__.__name__
+
+
+class OccurrenceJoin(Join):
+    """A commutative custom operator that accepts a repeated input: it keeps the input
+    that comes first in pipeline-hash order, so its rows do not depend on the order or
+    the repeats of its inputs. It declares a ``SymmetricGroup`` of every occurrence;
+    with ``miscount`` set it declares one occurrence too many of its last input (for
+    ``op(a, c)``: ``{a, c, c}``), the same inputs with the wrong multiplicity."""
+
+    miscount: ClassVar[bool] = False
+
+    def argument_symmetry(self, streams: Collection[Any]) -> Any:
+        members = tuple(streams)
+        if self.miscount:
+            members += members[-1:]
+        return SymmetricGroup(members)
+
+    def validate_inputs(self, *streams: Any) -> None:
+        pass
+
+    def output_schema(
+        self, *streams: Any, columns: Any = None, all_info: bool = False
+    ) -> Any:
+        first = self.order_input_streams(*streams)[0]
+        return super().output_schema(first, columns=columns, all_info=all_info)
+
+    def static_process(self, *streams: Any) -> Any:
+        return super().static_process(self.order_input_streams(*streams)[0])
+
+
 register_operator("SchemaAwareJoin", SchemaAwareJoin)
+register_operator("OccurrenceJoin", OccurrenceJoin)
+register_operator("CommutativeBinaryJoin", CommutativeBinaryJoin)
 register_operator("SchemaAwareSemiJoin", SchemaAwareSemiJoin)
 register_operator("NestedMergeJoin", NestedMergeJoin)
 
@@ -309,6 +371,80 @@ def test_a_legacy_custom_commutative_operator_that_reads_its_streams_loads(
         loaded = PipelineJob.load(path, database=DeltaTableDatabase(db_path))
         loaded.run(load_only=True)
         assert _rows(loaded.step.as_table()) == _rows(job.step.as_table())
+
+
+@pytest.mark.parametrize("blueprint", [False, True], ids=["job", "blueprint"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["a_c", "c_a"])
+def test_a_legacy_custom_operator_declaring_a_frozenset_loads(
+    reverse: bool, blueprint: bool, tmp_path: Path
+) -> None:
+    """A custom operator still declaring commutativity as a flat ``frozenset`` (here a
+    commutative ``BinaryOperator``) is positively commutative: its legacy file loads in
+    either argument order and gives the live rows, as on main (ITL-1854 review)."""
+    assert isinstance(
+        CommutativeBinaryJoin().argument_symmetry(("a", "c")),  # pyright: ignore[reportArgumentType]  # Placeholders; only the kind is read.
+        frozenset,
+    )
+
+    def make(s: dict[str, Any]) -> Any:
+        pair = (s["a"].select_data_columns(["y"]), s["c"])
+        first, second = reversed(pair) if reverse else pair
+        return CommutativeBinaryJoin()(first, second, label="step")
+
+    path, db_path, job = _legacy_custom(tmp_path, make, blueprint)
+    if blueprint:
+        assert "step" in Pipeline.load(path).nodes
+    else:
+        loaded = PipelineJob.load(path, database=DeltaTableDatabase(db_path))
+        loaded.run(load_only=True)
+        assert _rows(loaded.step.as_table()) == _rows(job.step.as_table())
+
+
+def _occurrence_join(reverse: bool) -> Callable[[dict[str, Any]], Any]:
+    """``OccurrenceJoin`` over a repeated input, ``(a, a, c)`` or ``(c, a, a)``."""
+
+    def make(s: dict[str, Any]) -> Any:
+        a = s["a"].select_data_columns(["y"])
+        inputs = (s["c"], a, a) if reverse else (a, a, s["c"])
+        return OccurrenceJoin()(*inputs, label="step")
+
+    return make
+
+
+@pytest.mark.parametrize("blueprint", [False, True], ids=["job", "blueprint"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["a_a_c", "c_a_a"])
+def test_a_legacy_custom_symmetric_group_with_a_repeated_input_loads(
+    reverse: bool, blueprint: bool, tmp_path: Path
+) -> None:
+    """A ``SymmetricGroup`` that counts every occurrence of the rebuilt inputs is
+    positively commutative: the legacy file loads in either argument order and gives
+    the live rows (ITL-1854, CodeRabbit on PR 694)."""
+    path, db_path, job = _legacy_custom(tmp_path, _occurrence_join(reverse), blueprint)
+    if blueprint:
+        assert "step" in Pipeline.load(path).nodes
+    else:
+        loaded = PipelineJob.load(path, database=DeltaTableDatabase(db_path))
+        loaded.run(load_only=True)
+        assert _rows(loaded.step.as_table()) == _rows(job.step.as_table())
+
+
+@pytest.mark.parametrize("blueprint", [False, True], ids=["job", "blueprint"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["a_a_c", "c_a_a"])
+def test_a_legacy_custom_symmetric_group_with_the_wrong_multiplicity_is_refused(
+    reverse: bool, blueprint: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``SymmetricGroup`` naming the same inputs with the wrong number of occurrences
+    does not establish that the operator is commutative over exactly its inputs: the
+    legacy check compares occurrence counts, not the set of inputs (ITL-1590,
+    ITL-1854, CodeRabbit on PR 694). The file is saved with a correct declaration;
+    the miscount applies at load."""
+    path, db_path, _ = _legacy_custom(tmp_path, _occurrence_join(reverse), blueprint)
+    monkeypatch.setattr(OccurrenceJoin, "miscount", True)
+    with pytest.raises(ValueError, match=LEGACY_REFUSAL):
+        if blueprint:
+            Pipeline.load(path)
+        else:
+            PipelineJob.load(path, database=DeltaTableDatabase(db_path))
 
 
 @pytest.mark.parametrize("blueprint", [False, True], ids=["job", "blueprint"])

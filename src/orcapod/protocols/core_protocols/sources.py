@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Collection, Iterator
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 from orcapod.protocols.core_protocols.streams import StreamProtocol
-from orcapod.types import Condition, Cursor
+from orcapod.types import ColumnConfig, Condition, Cursor
 
 T = TypeVar("T")
 
@@ -45,6 +46,42 @@ class SourceProtocol(StreamProtocol, Protocol):
     @property
     def row_limit(self) -> int | None:
         """The most rows the source reads, or ``None`` for no limit."""
+        ...
+
+    def projected_table(
+        self,
+        data_columns: Collection[str],
+        *,
+        columns: ColumnConfig | dict[str, Any] | None = None,
+    ) -> pa.Table | None:
+        """The source's table read with only the columns ``data_columns`` needs.
+
+        ``as_table(columns=columns)`` without the data columns (other than tags)
+        not in ``data_columns`` and their source-info columns, or ``None`` when the
+        source is read whole. An execution detail asked by a column selection on
+        the source (ITL-1776): it changes no identity, schema or record id.
+        """
+        ...
+
+    def projected_batch_streams(
+        self, data_columns: Collection[str]
+    ) -> Iterator[StreamProtocol] | None:
+        """This source's rows in batches without the data columns not in
+        ``data_columns``, or ``None`` when this kind reads every column.
+
+        A job's async route sends a source node's rows from them, one batch held at a
+        time, as it sends a whole read's (ITL-1798).
+        """
+        ...
+
+    def pinned_snapshot(self) -> SourceProtocol | None:
+        """A source that reads this source's current version, whatever a later check
+        pins, or ``None`` when this kind cannot keep a version.
+
+        A job reads a source node's source with fewer columns (``projected_table``)
+        only from such a snapshot, and reads its whole rows, when asked, from the same
+        snapshot: both are of the version the run used (ITL-1798).
+        """
         ...
 
     def to_config(

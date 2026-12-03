@@ -510,13 +510,8 @@ class Join(NonZeroInputOperator):
         return sorted(streams, key=lambda s: s.pipeline_hash().to_hex())
 
     def argument_symmetry(self, streams: Collection) -> ArgumentGroup:
-        return frozenset(streams)
-
-    def structural_argument_symmetry(
-        self, streams: tuple[StreamProtocol, ...]
-    ) -> ArgumentGroup:
         """Declare every interchangeable occurrence without comparing the streams."""
-        return SymmetricGroup(streams)
+        return SymmetricGroup(tuple(streams))
 
     def output_schema(
         self,

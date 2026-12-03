@@ -11,7 +11,7 @@ import pytest
 
 from orcapod.databases import ConnectorArrowDatabase, SQLiteConnector
 from orcapod.databases._sql_store import STORE_PATH_CATALOG
-from orcapod.errors import OrcapodDatabaseError
+from orcapod.errors import OrcapodDatabaseError, OrcapodDatabaseReadError
 from orcapod.protocols.db_connector_protocol import DBConnectorProtocol
 from orcapod.types import ColumnInfo
 
@@ -539,3 +539,26 @@ def test_catalog_operation_helper_rejects_unknown_operation() -> None:
                 pa.table({"value": [1]}),
                 "flsuh",
             )
+
+
+@pytest.mark.parametrize("read", ["by_id", "all"])
+def test_a_stored_table_the_connector_cannot_read_raises_a_read_error(
+    read: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing read is ``OrcapodDatabaseReadError``, which fails a run (ITL-1840)."""
+    path = ("fn", "test")
+    with SQLiteConnector(":memory:") as connector:
+        db = ConnectorArrowDatabase(connector)
+        db.add_record(path, b"r1", pa.table({"x": [1]}), flush=True)
+
+        def unreadable(query: str, params: object = None, batch_size: int = 1000):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(connector, "iter_batches", unreadable)
+        with pytest.raises(OrcapodDatabaseReadError) as raised:
+            if read == "by_id":
+                _ = db.get_record_by_id(path, b"r1")
+            else:
+                _ = db.get_all_records(path)
+        assert raised.value.record_path == path
+        assert isinstance(raised.value.__cause__, sqlite3.OperationalError)

@@ -31,6 +31,7 @@ Terminology
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -142,10 +143,9 @@ _EXPECTED = [x * 2 for x in range(_N_DATA)]  # [0, 2, 4, 6, 8]
 _POOL_WORKERS = 2
 _POOL_N_DATA = 6  # 3× the pool size → at least 3 rounds for sync
 _POOL_SLEEP_S = 0.1  # per-data sleep
-# async+async: all 6 run at once → ~0.1 s
-# async+sync:  2 threads × 3 rounds → ~0.3 s
-_POOL_ASYNC_MAX = _POOL_SLEEP_S * 2.0  # generous upper bound for async path
-_POOL_SYNC_MIN = _POOL_SLEEP_S * 2.5  # conservative lower bound for sync path
+# How long one async call waits for every call to be running at once before it gives
+# up. Only a lost concurrency waits this long; it is far above any runner's delay.
+_POOL_GIVE_UP_S = 30.0
 
 
 # ===========================================================================
@@ -488,6 +488,39 @@ class TestAsyncOrchestratorFunctionTypeDifference:
 # ===========================================================================
 
 
+class _ConcurrencyCounter:
+    """Counts the calls of a function that are running, and the most at any moment.
+
+    Safe to use from several threads.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget every call counted so far."""
+        with self._lock:
+            self.running = 0
+            self.most = 0
+            self.gave_up = False
+
+    def enter(self) -> None:
+        """Record that a call started."""
+        with self._lock:
+            self.running += 1
+            self.most = max(self.most, self.running)
+
+    def leave(self) -> None:
+        """Record that a call ended."""
+        with self._lock:
+            self.running -= 1
+
+
+_sync_calls = _ConcurrencyCounter()
+_async_calls = _ConcurrencyCounter()
+
+
 def _loop_sleep_double(x: int) -> int:
     """Sync function: sleeps via a for-loop of time.sleep calls.
 
@@ -495,71 +528,82 @@ def _loop_sleep_double(x: int) -> int:
     function has no way to cooperate with an asyncio event loop.  It occupies
     exactly one thread-pool slot for its entire duration.
     """
-    steps = 5
-    for _ in range(steps):
-        time.sleep(_POOL_SLEEP_S / steps)
-    return x * 2
+    _sync_calls.enter()
+    try:
+        steps = 5
+        for _ in range(steps):
+            time.sleep(_POOL_SLEEP_S / steps)
+        return x * 2
+    finally:
+        _sync_calls.leave()
 
 
 async def _coro_sleep_double(x: int) -> int:
-    """Async function: same total sleep, but via a single asyncio.sleep.
+    """Async function: waits, cooperatively, until every call is running at once.
 
-    Suspends the coroutine cooperatively so the event loop can run other
-    coroutines during the wait — no thread needed.
+    Suspends the coroutine so the event loop can run other coroutines during the
+    wait: no thread needed. It returns once all ``_POOL_N_DATA`` calls are
+    running together, or after ``_POOL_GIVE_UP_S`` if they never are; then no
+    other call waits.
     """
-    await asyncio.sleep(_POOL_SLEEP_S)
-    return x * 2
+    _async_calls.enter()
+    try:
+        deadline = time.monotonic() + _POOL_GIVE_UP_S
+        # ``most`` never decreases: once every call ran at once, none waits.
+        while _async_calls.most < _POOL_N_DATA and not _async_calls.gave_up:
+            if time.monotonic() > deadline:
+                _async_calls.gave_up = True
+                break
+            await asyncio.sleep(0.01)
+        return x * 2
+    finally:
+        _async_calls.leave()
 
 
 class TestAsyncAsyncVsAsyncSync:
-    """Verify that async+async outperforms async+sync when the thread pool
-    is smaller than the number of concurrent data.
+    """Async functions are not limited by the thread pool; sync functions are.
 
-    The sync function sleeps via a ``for`` loop of ``time.sleep`` calls —
-    unambiguously blocking with no event-loop cooperation.  With only
-    ``_POOL_WORKERS`` thread slots available and ``_POOL_N_DATA`` data,
-    the async+sync path must serialise into multiple rounds.  The async+async
-    path runs all coroutines concurrently regardless of the thread pool size.
+    The sync function sleeps via a ``for`` loop of ``time.sleep`` calls,
+    unambiguously blocking with no event-loop cooperation. With only
+    ``_POOL_WORKERS`` thread slots and ``_POOL_N_DATA`` data, at most
+    ``_POOL_WORKERS`` of its calls run at once. The async functions all run at
+    once, whatever the thread pool size.
+
+    The test counts the calls running at once instead of timing the runs, so a
+    slow or busy runner cannot fail it (ITL-1794).
     """
 
     def test_async_async_faster_than_async_sync_under_pool_saturation(self):
-        """async+async finishes in ~1 sleep period; async+sync needs multiple rounds."""
+        """Every async call runs at once; sync calls are capped by the pool."""
         expected = [x * 2 for x in range(_POOL_N_DATA)]
 
         # async+sync: for-loop sleep, thread pool capped at _POOL_WORKERS
+        _sync_calls.reset()
         p_sync = _build_pipeline(
             _loop_sleep_double, n=_POOL_N_DATA, max_concurrency=None
         )
-        results_sync, elapsed_sync = asyncio.run(
+        results_sync, _ = asyncio.run(
             _run_async_with_limited_pool(p_sync, pool_workers=_POOL_WORKERS)
         )
         assert results_sync == expected
+        assert _sync_calls.most <= _POOL_WORKERS, (
+            f"{_sync_calls.most} sync calls ran at once; the thread pool has "
+            f"{_POOL_WORKERS} workers"
+        )
 
-        # async+async: asyncio.sleep, all coroutines run concurrently
+        # async+async: all coroutines run concurrently
+        _async_calls.reset()
         p_async = _build_pipeline(
             _coro_sleep_double, n=_POOL_N_DATA, max_concurrency=None
         )
-        results_async, elapsed_async = asyncio.run(
+        results_async, _ = asyncio.run(
             _run_async_with_limited_pool(p_async, pool_workers=_POOL_WORKERS)
         )
         assert results_async == expected
-
-        # async+async should complete in ~1 sleep period (all concurrent)
-        assert elapsed_async < _POOL_ASYNC_MAX, (
-            f"async+async ({elapsed_async:.2f}s) should complete in ~1 sleep "
-            f"period (< {_POOL_ASYNC_MAX:.2f}s)"
-        )
-
-        # async+sync must take at least 2.5 sleep periods (pool saturated)
-        assert elapsed_sync >= _POOL_SYNC_MIN, (
-            f"async+sync ({elapsed_sync:.2f}s) should be throttled by the "
-            f"thread pool to >= {_POOL_SYNC_MIN:.2f}s"
-        )
-
-        # and async+async must be clearly faster
-        assert elapsed_async < elapsed_sync * 0.6, (
-            f"async+async ({elapsed_async:.2f}s) should be >40% faster than "
-            f"async+sync ({elapsed_sync:.2f}s) under pool saturation"
+        assert _async_calls.most == _POOL_N_DATA, (
+            f"async+async should run all {_POOL_N_DATA} calls at once, whatever "
+            f"the thread pool size ({_POOL_WORKERS} workers); at most "
+            f"{_async_calls.most} ran at once"
         )
 
 
