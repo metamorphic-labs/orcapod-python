@@ -2,11 +2,10 @@
 
 Run after ``spiral login``, from the repository root:
 
-    uv run python superpowers/specs/itl-926-live/error_messages.py edi-sample-v1-855632
+    uv run python docs/dev/specs/itl-926-live/error_messages.py my-project-123456
 
 Each case only lists tables or reads a table's schema; nothing is written. The made-up
-project id is random, so it cannot name a real project (in particular, never a full EDI
-project). Prints the exception type and message for each case, and how long it took.
+project id is generated at random to exercise the missing-project error. Prints the exception type and message for each case, and how long it took.
 """
 
 from __future__ import annotations

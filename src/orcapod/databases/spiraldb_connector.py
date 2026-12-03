@@ -1467,7 +1467,7 @@ class SpiralDBConnector:
         return self.lookup_table(table_name).arrow_schema()
 
     def get_spiral_table_id(self, table_name: str) -> str:
-        """Return SpiralDB's own id of the table (for example ``table_W7C01nkLTmEJ``).
+        """Return SpiralDB's own id of the table (for example ``table_example12345``).
 
         The id stays the same when the table is renamed. A table dropped and created
         again under the same name gets a new one.

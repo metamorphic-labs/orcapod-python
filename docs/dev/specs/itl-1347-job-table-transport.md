@@ -113,7 +113,7 @@ The ITL-1345 profile (workshop-scale notebook on 0.4.0rc1, local Delta copy, no 
 | Warm run: rebuilding Arrow tables from those rows (`_rows_to_table`, `_materialize_as_stream`) | ~32% (~14 s) |
 | Warm run: operator compute / reads / all hashing | ~8% / ~1% / ~0.3% |
 | `Data.__init__` calls; `normalize_schema_to_large_types` calls | 121,139; 363,466 (three per row) |
-| One source of 63,349 rows: `as_table()` / `list(iter_data())` | 0.29 s / 9.1 s |
+| One source of about 60,000 rows: `as_table()` / `list(iter_data())` | 0.29 s / 9.1 s |
 
 About 90% of a warm run converts Arrow tables into rows and back.
 

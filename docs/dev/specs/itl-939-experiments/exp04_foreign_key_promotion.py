@@ -1,6 +1,6 @@
 """ITL-939 experiment 04: the inverse direction, a DATA column wanted as a TAG (foreign key).
 
-EDI ``penetration`` is keyed (subject_id, session_start_datetime, recording_index,
+The synthetic ``inspection`` table is keyed (subject_id, session_start_datetime, recording_index,
 probe_index) and carries ``probe_id`` as data; ``probe`` is keyed by ``probe_id``. Joining
 them needs ``probe_id`` as a tag on both sides. Throwaway spike script, public interface only.
 
@@ -23,7 +23,7 @@ UTC = dt.timezone.utc
 TS = pa.timestamp("us", tz="UTC")
 S1 = dt.datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
 
-penetration = pa.table(
+inspection = pa.table(
     {
         "subject_id": pa.array(["m1", "m1"], pa.large_string()),
         "session_start_datetime": pa.array([S1, S1], TS),
@@ -42,25 +42,25 @@ probe = pa.table(
 PK = ["subject_id", "session_start_datetime", "recording_index", "probe_index"]
 
 pen_pk = ArrowTableSource(
-    penetration, tag_columns=PK, source_id="penetration", infer_nullable=True
+    inspection, tag_columns=PK, source_id="inspection", infer_nullable=True
 )
 probe_src = ArrowTableSource(
     probe, tag_columns=["probe_id"], source_id="probe", infer_nullable=True
 )
 
-print("=== F1. primary keys only: Join(penetration, probe) shares no tag")
+print("=== F1. primary keys only: Join(inspection, probe) shares no tag")
 try:
     j = Join()(pen_pk, probe_src)
     print("keys():", j.keys())
-    print("rows:", j.as_table().num_rows, "(2 penetrations; 4 means a cross product)")
+    print("rows:", j.as_table().num_rows, "(2 inspections; 4 means a cross product)")
 except Exception as exc:  # noqa: BLE001
     print(f"RAISES {type(exc).__name__}: {exc}")
 
 print("\n=== F2. today's recipe: list probe_id among the tag_columns at the source")
 pen_fk = ArrowTableSource(
-    penetration,
+    inspection,
     tag_columns=[*PK, "probe_id"],
-    source_id="penetration",
+    source_id="inspection",
     infer_nullable=True,
 )
 j2 = Join()(pen_fk, probe_src)

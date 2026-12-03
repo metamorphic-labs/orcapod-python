@@ -1774,7 +1774,7 @@ class TestOperatorCacheOverARestriction:
         self, project, tmp_path, mode, restricted
     ):
         """A join of two tables caches only when neither source is restricted."""
-        project.create_table("default.unit", key_schema=_KEYS).write(
+        project.create_table("default.sensor_calibration", key_schema=_KEYS).write(
             pa.table(
                 {
                     "subject_id": ["m1", "m1", "m2"],
@@ -1785,7 +1785,7 @@ class TestOperatorCacheOverARestriction:
         )
         events = self._events()
         units = SpiralDBTableSource(
-            _PROJECT, "unit", source_id="units", tag_only_columns=True
+            _PROJECT, "sensor_calibration", source_id="units", tag_only_columns=True
         )
         sources = {"events": events, "units": units}
         for name in restricted:
