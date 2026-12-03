@@ -1993,3 +1993,107 @@ def test_a_partly_accepted_result_batch_leaves_no_dangling_pipeline_record(
     assert results["total"].to_pylist() == [batch[-1]]
     records = stored.get("pdb_v2")
     assert records is None or records.num_rows == 0
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ORDERS)
+def test_an_ambiguous_batch_reply_publishes_the_accepted_prefix(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Delta review of cb56f9f88: the service accepts the first and last rows of a
+    batched result append and loses the reply; the row-by-row retry then finds the
+    first row stored (no second append), publishes its pipeline record, and fails
+    permanently on the middle row. Only the last row, accepted beyond the retried
+    prefix, stays without a pipeline record; no record dangles, and a later run
+    reuses it as a cached result, appending only the middle row."""
+    from orcapod.errors import OrcapodDatabaseWriteError
+
+    append = fake.FakeKeyedTable.append
+    attempted: list[list[int]] = []
+    batch_order: list[int] = []
+
+    def totals_of(table: fake.FakeKeyedTable, batch: pa.Table) -> list[int] | None:
+        record = spiral_database_identity.read_table_identity_metadata(
+            table.get_metadata()
+        )
+        if record is None or record.path[-1] != "rdb_v1":
+            return None
+        return [
+            value
+            for column in batch.columns
+            for value in column.to_pylist()
+            if value in (6, 8, 10)
+        ]
+
+    def accept_the_edges(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        totals = totals_of(table, batch)
+        if totals is not None:
+            attempted.append(totals)
+            if len(totals) > 1:
+                batch_order.extend(totals)
+                _ = append(table, batch.take(pa.array([0, len(totals) - 1])))
+                raise fake.SpiralError("the reply was lost after a partial append")
+            if totals == batch_order[1:2]:
+                raise fake.SpiralError("permanent failure on the middle row")
+        return append(table, batch)
+
+    def stored() -> dict[str, pa.Table]:
+        fresh = _database()
+        return {
+            path[-1]: table
+            for path in fresh.list_table_paths()
+            if (table := fresh.get_all_records(path, record_id_column="result_id"))
+            is not None
+        }
+
+    def referenced_totals(tables: dict[str, pa.Table]) -> list[int]:
+        """The totals of the stored results that a pipeline record points to; every
+        pipeline record must point to a stored result."""
+        by_id: dict[bytes, int] = dict(
+            zip(
+                cast("list[bytes]", tables["rdb_v1"]["result_id"].to_pylist()),
+                cast("list[int]", tables["rdb_v1"]["total"].to_pylist()),
+            )
+        )
+        records = tables.get("pdb_v2")
+        ids = (
+            []
+            if records is None
+            else cast("list[bytes]", records["__data_id"].to_pylist())
+        )
+        assert all(i in by_id for i in ids)
+        return sorted(by_id[i] for i in ids)
+
+    job = _job(_database(), order=order)
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "append", accept_the_edges)
+        with pytest.raises(OrcapodDatabaseWriteError, match="middle row"):
+            _ = job.nodes["combine"].run()
+    first, middle, last = batch_order
+    # The batch, then only the middle row: the accepted first row is not appended again.
+    assert attempted == [batch_order, [middle]]
+    tables = stored()
+    assert sorted(cast("list[int]", tables["rdb_v1"]["total"].to_pylist())) == sorted(
+        [first, last]
+    )
+    assert referenced_totals(tables) == [first]
+
+    recovery: list[list[int]] = []
+
+    def record_appends(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        totals = totals_of(table, batch)
+        if totals is not None:
+            recovery.append(totals)
+        return append(table, batch)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "append", record_appends)
+        _ = _job(_database(), order=order).nodes["combine"].run()
+    assert recovery == [[middle]]
+    tables = stored()
+    assert sorted(cast("list[int]", tables["rdb_v1"]["total"].to_pylist())) == [
+        6,
+        8,
+        10,
+    ]
+    assert referenced_totals(tables) == [6, 8, 10]

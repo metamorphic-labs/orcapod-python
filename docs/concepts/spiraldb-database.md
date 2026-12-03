@@ -97,9 +97,12 @@ before that row and their pipeline records stay stored, as a node committing aft
 every row keeps them, and the run stops with that row's error. For a definite
 failure, the rows that stay stored are those a node committing after every row
 keeps. After an ambiguous reply (the service may have accepted some of the batch's
-rows before the reply was lost), results the service already accepted stay,
-unreferenced: no pipeline record points to them, and a later run finds them by
-input hash as cached results.
+rows before the reply was lost), the ordered retry still publishes a pipeline record
+for every row before the first failing row, including a row the service had already
+accepted (the retry finds it stored and does not append it again). Only a row the
+service accepted beyond that prefix, from the failing row on, can stay stored with
+no pipeline record pointing to it; a later run finds it by input hash as a cached
+result. No pipeline record ever points to a result that is not stored.
 
 A connection resolves a table by name and checks its recorded path when it finds
 the table. Later operations use the resolved table ID for that connection.

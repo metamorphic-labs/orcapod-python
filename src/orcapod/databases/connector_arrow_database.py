@@ -1236,10 +1236,13 @@ class ConnectorArrowDatabase:
         row the failed batch stored after all is never written twice.
 
         For a definite failure, the durable rows are those a node committing after
-        every row keeps. After an ambiguous reply, results the service already
-        accepted stay, unreferenced: a result after the first failing row may be
-        stored with no pipeline record pointing to it, which is harmless, since
-        results are a cache keyed by input hash and no pipeline record dangles.
+        every row keeps. After an ambiguous reply, every row before the first
+        failing row is published, including a row the service had already accepted
+        (the retry finds it stored and does not append it again). Only a row the
+        service accepted beyond that prefix, from the failing row on, can stay
+        stored with no pipeline record pointing to it, which is harmless: results
+        are a cache keyed by input hash, a later run reuses it, and no pipeline
+        record dangles.
 
         Args:
             record_path: The result table's path.
