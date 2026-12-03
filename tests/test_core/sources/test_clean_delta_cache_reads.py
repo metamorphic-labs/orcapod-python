@@ -41,6 +41,7 @@ def _source(
 def test_clean_delta_cache_reads_match_the_base(
     tmp_path: Path, change: str, read: str
 ) -> None:
+    """Preserve the clean Delta cache output and stored rows."""
     database = DeltaTableDatabase(tmp_path)
     path = ("fixed",)
     if change == "matching_custom_pair":
@@ -91,6 +92,7 @@ def test_a_short_custom_suffix_cannot_impersonate_the_stored_record_id(
     )
 
     def source(*, data_tag: bool) -> ArrowTableSource:
+        """Vary the declaration while keeping the custom provenance pair."""
         built = ArrowTableSource(
             table,
             source_id="readings",

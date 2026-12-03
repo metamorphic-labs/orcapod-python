@@ -3272,6 +3272,7 @@ def test_batches_of_two_cached_versions_of_one_record(
     cache = DeltaTableDatabase(tmp_path / "cache")
 
     def data(x: int) -> DictSource:
+        """Build a row at the same position with the selected payload."""
         return DictSource(
             [{"k": "a", "g": "1", "x": x, "y": 0}],
             tag_columns=["k", "g"],
@@ -3280,6 +3281,7 @@ def test_batches_of_two_cached_versions_of_one_record(
         )
 
     def version(x: int) -> CachedSource:
+        """Wrap the delivery in the shared cache used by the job."""
         return CachedSource(data(x), cache_database=cache, cache_path=("shared",))
 
     version(1).as_table()  # the first version is cached

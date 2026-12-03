@@ -1604,8 +1604,9 @@ data. The rules:
   `CachedSource` refuses, before anything is written, a delivery holding a row whose
   record id the cache holds under another `_record_hash` (`CachedSourceChangedRowError`,
   `_require_no_changed_rows`): one rule for every wrapped source, key columns or
-  position (a reorder or a middle insert of a positional source is refused; an append is
-  not). It is a decided rule, not a stopgap. A cache table that already holds two
+  position. A positional edit, reorder, insertion or removal is refused when it changes
+  the content delivered at a cached position. Rows at new positions are accepted if
+  every delivered cached position keeps its content. A cache table that already holds two
   contents for one record id (two writers that both passed the check and both wrote, or
   a table written by hand) is refused on read, with the same error, when the stored
   schema identifies the generated record-id column

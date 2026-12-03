@@ -261,6 +261,8 @@ def test_append_promotes_queued_rows(backend: str, tmp_path: Path) -> None:
 
 @dataclass
 class _Payload:
+    """An example application value stored through its logical Arrow type."""
+
     value: int
 
 

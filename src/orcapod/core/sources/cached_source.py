@@ -575,7 +575,9 @@ class CachedSource(RootSource):
         path = self._cache_path_for_io()
         if path is not None:
             # Refuse the entire delivery before writing if it changes a held row (ITL-1396).
-            self._require_no_changed_rows(live_with_hash)
+            _ = self._read_cache_table(
+                conflicts_only=True, check_system_tags=True, delivery=live_with_hash
+            )
             self._account_for_stale_tables()
         # When the cache wrote these rows: one time for the whole write, appended
         # after the record hashes like the data context, so in no hash. A row the
@@ -626,7 +628,9 @@ class CachedSource(RootSource):
         self._refresh_source_bindings()
         return super().last_modified
 
-    def _require_no_changed_rows(self, live_with_hash: pa.Table) -> None:
+    def _require_no_changed_rows(
+        self, live_with_hash: pa.Table, records: pa.Table, stored_id_column: str | None
+    ) -> None:
         """Refuse live rows that change a row the cache holds (ITL-1396).
 
         A record id names one row. A live row whose record id is in the cache (rows of
@@ -643,13 +647,9 @@ class CachedSource(RootSource):
             InputValidationError: If a delivered custom tag reuses the cache's
                 generated record-id column.
         """
-        records = self._read_cache_table(conflicts_only=True, check_system_tags=True)
-        if records is None:
-            return
         id_column = getattr(self._source, "_generated_record_id_column", None)
         if id_column is not None and id_column not in live_with_hash.column_names:
             return
-        stored_id_column = self._stored_record_id_column()
         if stored_id_column is None or stored_id_column not in records.column_names:
             return
         if id_column is None:
@@ -822,10 +822,10 @@ class CachedSource(RootSource):
         """The wrapped source's modified time, or ``None`` if it has none."""
         return getattr(self._source, "last_modified", None)
 
-    def _cached_record_hashes(self) -> set[bytes]:
-        """The record hashes of the rows cached under the current data context."""
+    def _cached_record_hashes(self, delivery: pa.Table) -> set[bytes]:
+        """Validate the delivery and get the cached hashes from the same snapshot."""
+        records = self._read_cache_table(delivery=delivery)
         self._account_for_stale_tables()
-        records = self._read_cache_table()
         if records is None:
             return set()
         records = keep_rows_of_data_context(records, self.data_context_key)
@@ -871,7 +871,7 @@ class CachedSource(RootSource):
 
         Raises:
             CachedSourceIdMismatchError: If the cache holds rows of another source id.
-            CachedSourceChangedRowError: If the cache holds a conflicting record id.
+            CachedSourceChangedRowError: If the cache or delivery conflicts with a stored row.
             SourceSpecMismatchError: If the wrapped source reads through a cycle.
         """
         rebound = self._refresh_source_bindings()
@@ -889,7 +889,7 @@ class CachedSource(RootSource):
             return rebound
         token = _CHECKING_CACHE_FRESHNESS.set(True)
         try:
-            live = self._live_records().column(self.HASH_COLUMN_NAME).to_pylist()
+            delivery = self._live_records()
         except _CacheReadRequiresIngestion:
             self._cached_stream = None
             self._update_modified_time()
@@ -898,7 +898,8 @@ class CachedSource(RootSource):
             _CHECKING_CACHE_FRESHNESS.reset(token)
         # The next read presents the cache's rows and the live rows together (the
         # cache keeps every row any source sharing it wrote).
-        cached = self._cached_record_hashes()
+        cached = self._cached_record_hashes(delivery)
+        live = delivery.column(self.HASH_COLUMN_NAME).to_pylist()
         presented = (
             self._presented_hashes if self._presented_hashes is not None else cached
         )
@@ -926,13 +927,15 @@ class CachedSource(RootSource):
         check_source_ids: bool = False,
         check_system_tags: bool = False,
         preview: bool = False,
+        delivery: pa.Table | None = None,
     ) -> pa.Table | None:
         """Read the latest cache snapshot and check the current context for conflicts.
 
         The full read returns physical rows so callers can also account for other
         data contexts. A head, freshness check or delivery check projects only
         the fields it validates, filtering by data context inside the read.
-        A delivery also checks the stored schema and all system-tag fields.
+        When given a hashed delivery, compare it against those same cached rows.
+        The projected write check also validates the schema and system-tag fields.
         """
         if preview:
             # A preview does not claim the path for the current binding. In
@@ -995,6 +998,8 @@ class CachedSource(RootSource):
             else keep_rows_of_data_context(records, self.data_context_key)
         )
         self._require_one_content_per_record_id(current_records, id_column)
+        if delivery is not None:
+            self._require_no_changed_rows(delivery, current_records, id_column)
         if check_source_ids:
             self._require_source_ids(current_records)
         return records

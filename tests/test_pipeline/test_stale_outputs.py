@@ -451,6 +451,7 @@ def test_cached_head_after_rebind_discards_warm_view(run_async: bool) -> None:
 
 
 def test_cold_cached_head_leaves_an_unused_fixed_path_available() -> None:
+    """Leave an empty fixed cache path available after a preview and rebind."""
     _, job, _, b, _, _ = _job(as_function=True)
     job.run()
     origin = job.nodes["step"]

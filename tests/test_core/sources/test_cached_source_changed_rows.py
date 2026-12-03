@@ -47,6 +47,8 @@ from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.sources import ArrowTableSource, CachedSource, CSVSource, DerivedSource
 from orcapod.system_constants import SOURCE_DB_SCHEMA_VERSION, constants
 from tests.test_core.sources.cache_versions import with_custom_provenance
+from tests.test_databases import fake_spiral_sdk as fake
+from tests.test_databases.test_spiraldb_writable_mode import writable_connector
 
 ORCHESTRATORS = {"sync": SyncPipelineOrchestrator, "async": AsyncPipelineOrchestrator}
 
@@ -224,6 +226,7 @@ def _changed(rows: list[Row], *keys: tuple[str, int]) -> list[Row]:
 def test_a_changed_value_under_an_existing_key_is_refused_in_a_new_job(
     tmp_path: Path, orchestrator: str, arrangement: str
 ) -> None:
+    """Refuse a revised payload when a new job opens an existing keyed cache."""
     path = tmp_path / "readings.csv"
     cache, database = InMemoryArrowDatabase(), InMemoryArrowDatabase()
     _write(path, ROWS, arrangement)
@@ -285,7 +288,7 @@ def test_unchanged_cache_io_matches_main_except_conflict_validation(
     one append, and one flush. Warm freshness and reads make zero calls. A
     reopened cache's preview and freshness check each make one projected read,
     one schema check, and one refresh. Reading the reopened cache makes one
-    full read, one projected read, three schema checks, two refreshes, one
+    full read, one projected read, two schema checks, two refreshes, one
     append, and one flush. Each phase makes zero calls of any unlisted kind.
     """
     path = tmp_path / "readings.csv"
@@ -350,7 +353,7 @@ def test_unchanged_cache_io_matches_main_except_conflict_validation(
     assert_calls(projected=1, schema=1, refresh=1)
     assert _presented(reopened) == ROWS
     # Main makes the same write and full readback. Validate before the append.
-    assert_calls(full=1, projected=1, schema=3, refresh=2, writes=1)
+    assert_calls(full=1, projected=1, schema=2, refresh=2, writes=1)
 
 
 def test_warm_refusal_preserves_the_held_stream(
@@ -365,8 +368,7 @@ def test_warm_refusal_preserves_the_held_stream(
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     db = InMemoryArrowDatabase()
-    wrapped = _csv(path)
-    source = CachedSource(wrapped, cache_database=db)
+    source = _csv(path).cached(db, cache_path=("warm",))
     assert _presented(source) == ROWS
     before = _stored_cache(source, db)
     stream = source._cached_stream
@@ -375,28 +377,78 @@ def test_warm_refusal_preserves_the_held_stream(
     seen = source._source_seen
     assert stream is not None
 
-    _write(path, _changed(ROWS, ("s1", 1)))
-    assert wrapped.check_for_new_data()
+    _write(path, _changed(ROWS, ("s1", 2)))
 
     def unexpected_write(*args: object, **kwargs: object) -> None:
         pytest.fail("A changed-row refusal must occur before add_records or flush")
 
     monkeypatch.setattr(type(db), "add_records", unexpected_write)
     monkeypatch.setattr(type(db), "flush", unexpected_write)
-    with pytest.raises(CachedSourceChangedRowError, match='"session":1'):
-        _ = source.as_table()
+    for check in (
+        source.check_for_new_data,
+        source.check_for_new_data,
+        source.as_table,
+    ):
+        with pytest.raises(CachedSourceChangedRowError, match='"session":2'):
+            _ = check()
 
+        assert _stored_cache(source, db).equals(before, check_metadata=True)
+        assert source._source_bindings is bindings
+        assert source.last_modified == modified
+        assert source._source_seen == seen
+        assert source._cached_stream is stream
+
+    new: Row = ("s2", 2, 4.0, 40)
+    _write(path, [*ROWS, new])
+    assert source.check_for_new_data()
+    assert not source.check_for_new_data()
+    assert source._cached_stream is None
     assert _stored_cache(source, db).equals(before, check_metadata=True)
-    assert source._source_bindings is bindings
-    assert source.last_modified == modified
-    assert source._source_seen == seen
-    assert source._cached_stream is stream
+
+
+def test_writable_cache_freshness_refuses_a_mixed_delivery(tmp_path: Path) -> None:
+    """Reject an edit with an append before a job computes or writes either row."""
+    path = tmp_path / "readings.csv"
+    _write(path, ROWS)
+    with fake.install(tmp_path):
+        cache = ConnectorArrowDatabase(writable_connector(held=False))
+        source = _cached(path, cache)
+        results = InMemoryArrowDatabase()
+        job = _job(source, results)
+        _ = asyncio.run(job.run_async())
+        before = _stored_cache(source, cache)
+        stored_before = _stored_tables(results)
+        held = source._cached_stream
+        seen = source._source_seen
+        modified = source.last_modified
+        assert held is not None
+        CALLS.clear()
+
+        new: Row = ("s3", 1, 5.0, 50)
+        _write(path, [*_changed(ROWS, ("s1", 2)), new])
+        for check in (source.check_for_new_data, lambda: asyncio.run(job.run_async())):
+            with pytest.raises(CachedSourceChangedRowError, match='"session":2'):
+                _ = check()
+            assert source._cached_stream is held
+            assert source._source_seen == seen
+            assert source.last_modified == modified
+            assert _stored_cache(source, cache).equals(before, check_metadata=True)
+            assert _stored_tables(results) == stored_before
+            assert CALLS == []
+
+        _write(path, [*ROWS, new])
+        assert source.check_for_new_data()
+        assert _stored_cache(source, cache).equals(before, check_metadata=True)
+        _ = asyncio.run(job.run_async())
+        assert _presented(source) == sorted([*ROWS, new])
+        assert CALLS == [(5.0, 50)]
 
 
 @pytest.mark.parametrize("arrangement", list(ARRANGEMENTS))
 def test_several_changed_keys_are_named_up_to_five_with_their_count(
     tmp_path: Path, arrangement: str
 ) -> None:
+    """Report the total conflict count and name the first five IDs in order."""
     path = tmp_path / "readings.csv"
     cache = InMemoryArrowDatabase()
     rows: list[Row] = [(f"s{i}", i, float(i), i) for i in range(8)]
@@ -465,6 +517,7 @@ def test_changed_delivery_recommends_a_new_source_id_only_for_automatic_paths(
     def cache(
         name: str, value: int, cache_path: tuple[str, ...] | None
     ) -> CachedSource:
+        """Declare a delivery under the selected source ID and cache path."""
         return ArrowTableSource(
             pa.table({"id": [1], "value": [value]}),
             record_id_columns="id",
@@ -517,6 +570,7 @@ def cache_clock(monkeypatch: pytest.MonkeyPatch) -> type[_CacheClock]:
 def test_the_same_rows_delivered_again_write_nothing(
     tmp_path: Path, orchestrator: str, arrangement: str, cache_clock: type[_CacheClock]
 ) -> None:
+    """Reuse cached results when the same keyed rows are delivered again."""
     path = tmp_path / "readings.csv"
     cache, database = InMemoryArrowDatabase(), InMemoryArrowDatabase()
     _write(path, ROWS, arrangement)
@@ -535,6 +589,7 @@ def test_the_same_rows_delivered_again_write_nothing(
 
 
 def test_plain_derived_source_redelivery_writes_nothing(tmp_path: Path) -> None:
+    """Keep the cache and pod calls unchanged on plain derived-source redelivery."""
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     job = _job(_csv(path), InMemoryArrowDatabase())
@@ -560,6 +615,7 @@ def test_plain_derived_source_redelivery_writes_nothing(tmp_path: Path) -> None:
 def test_a_row_under_a_new_key_is_added(
     tmp_path: Path, orchestrator: str, arrangement: str
 ) -> None:
+    """Compute and cache a row whose key has never been delivered."""
     path = tmp_path / "readings.csv"
     cache, database = InMemoryArrowDatabase(), InMemoryArrowDatabase()
     _write(path, ROWS, arrangement)
@@ -576,6 +632,7 @@ def test_a_row_under_a_new_key_is_added(
 
 
 def test_a_row_removed_from_the_source_stays_and_may_come_back(tmp_path: Path) -> None:
+    """Retain a missing key and deduplicate its identical reappearance."""
     path = tmp_path / "readings.csv"
     cache = InMemoryArrowDatabase()
     _write(path, ROWS)
@@ -606,6 +663,7 @@ def test_a_cache_kept_on_disk_refuses_in_a_later_session(
     _write(path, ROWS)
 
     def session() -> tuple[CachedSource, DeltaTableDatabase, PipelineJob]:
+        """Open new source, database and job objects over the same storage."""
         cache = DeltaTableDatabase(str(tmp_path / "cache"))
         source = _cached(path, cache)
         job = _job(source, DeltaTableDatabase(str(tmp_path / "store")))
@@ -631,6 +689,7 @@ def test_a_cache_kept_on_disk_refuses_in_a_later_session(
 
 
 def test_a_reloaded_job_refuses_a_changed_row(tmp_path: Path) -> None:
+    """Apply the changed-row rule after restoring a job from its definition."""
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     cache = DeltaTableDatabase(str(tmp_path / "cache"))
@@ -654,6 +713,7 @@ def test_a_reloaded_job_refuses_a_changed_row(tmp_path: Path) -> None:
 def test_a_delta_writer_checks_a_delivery_against_the_latest_snapshot(
     tmp_path: Path, warm_table: bool
 ) -> None:
+    """Refuse a changed row using the latest Delta snapshot across handles."""
     path = tmp_path / "readings.csv"
     cache_dir = str(tmp_path / "cache")
     first_db = DeltaTableDatabase(cache_dir)
@@ -686,6 +746,7 @@ def test_a_delta_writer_checks_a_delivery_against_the_latest_snapshot(
 def test_a_positional_source_refuses_a_changed_row_at_a_position(
     tmp_path: Path,
 ) -> None:
+    """Refuse changed content at a cached positional record ID."""
     path = tmp_path / "readings.csv"
     cache = InMemoryArrowDatabase()
     _write(path, ROWS)
@@ -704,6 +765,7 @@ def test_a_positional_source_refuses_a_changed_row_at_a_position(
 def test_a_positional_source_accepts_an_append_and_refuses_a_reorder(
     tmp_path: Path,
 ) -> None:
+    """Accept a new position and refuse reordering that changes cached positions."""
     path = tmp_path / "readings.csv"
     cache = InMemoryArrowDatabase()
     _write(path, ROWS)
@@ -731,6 +793,7 @@ def test_an_in_memory_source_is_held_to_the_same_rule() -> None:
     """Not a CSV matter: any wrapped source kind, here an Arrow table with keys."""
 
     def source(value: float) -> ArrowTableSource:
+        """Build two keyed Arrow rows with a configurable second payload."""
         return ArrowTableSource(
             pa.table(
                 {
@@ -810,6 +873,7 @@ class _ReorderedReadDatabase(InMemoryArrowDatabase):
     def get_all_records(
         self, record_path: tuple[str, ...], record_id_column: str | None = None
     ) -> pa.Table | None:
+        """Return a readback with its fields in reverse order."""
         records = super().get_all_records(record_path, record_id_column)
         if records is None:
             return None
@@ -820,6 +884,7 @@ class _ReorderedDeliverySource(ArrowTableSource):
     """Return the same delivered columns in a different order."""
 
     def as_table(self, **kwargs: Any) -> pa.Table:
+        """Present the delivery with its fields in reverse order."""
         table = super().as_table(**kwargs)
         return table.select(sorted(table.column_names))
 
@@ -866,6 +931,8 @@ def test_a_source_adapter_can_cache_custom_provenance_without_a_generated_id(
     )
 
     class CustomProvenanceSource:
+        """Expose custom provenance without declaring a generated record ID."""
+
         def __getattr__(self, name: str) -> Any:
             """Delegate source attributes to the wrapped source."""
             return getattr(source, name)
@@ -915,6 +982,7 @@ def test_a_transparent_adapter_preserves_the_generated_cache_id(
     """Redelivering through an adapter preserves refusal of later changed rows."""
 
     def source(value: int) -> ArrowTableSource:
+        """Build a single keyed row for delivery through the adapter."""
         return ArrowTableSource(
             pa.table({"id": [1], "value": [value]}),
             record_id_columns="id",
@@ -924,6 +992,8 @@ def test_a_transparent_adapter_preserves_the_generated_cache_id(
     original = source(10)
 
     class TransparentSource:
+        """Expose a source's table unchanged through a public adapter."""
+
         def __init__(self, delegate: ArrowTableSource) -> None:
             """Wrap the source for public-interface delegation."""
             self.delegate = delegate
@@ -968,6 +1038,7 @@ def test_a_transparent_adapter_preserves_the_generated_cache_id(
 
 @pytest.mark.parametrize("reordered", ["stored", "delivered", "both"])
 def test_a_changed_row_is_refused_with_reordered_fields(reordered: str) -> None:
+    """Match generated record IDs even when a delivery or readback reorders fields."""
     database = (
         InMemoryArrowDatabase()
         if reordered == "delivered"
@@ -975,6 +1046,7 @@ def test_a_changed_row_is_refused_with_reordered_fields(reordered: str) -> None:
     )
 
     def cached(value: float, *, first: bool = False) -> CachedSource:
+        """Control field order for the initial write and later deliveries."""
         source = (
             ArrowTableSource
             if first or reordered == "stored"
@@ -1000,10 +1072,12 @@ def test_a_changed_row_is_refused_with_reordered_fields(reordered: str) -> None:
 def test_a_refused_read_leaves_the_refusing_nested_cache_unchanged(
     tmp_path: Path, entry: str
 ) -> None:
+    """Leave the refusing cache intact after inner caches accept a delivery."""
     path = tmp_path / "readings.csv"
     inner_db, middle_db, outer_db = (InMemoryArrowDatabase() for _ in range(3))
 
     def outer_source(source: CachedSource) -> CachedSource | SourceProxy:
+        """Route the outer cache directly or through a bound source proxy."""
         if entry != "proxy":
             return source
         tag_schema, data_schema = source.output_schema()
@@ -1084,6 +1158,7 @@ def test_checking_for_new_data_leaves_a_nested_delivery_for_the_read(
 def test_a_nested_conflict_refuses_every_job_rerun(
     tmp_path: Path, orchestrator: str, depth: int
 ) -> None:
+    """Raise on each job retry until a nested source restores the original row."""
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     caches: list[tuple[CachedSource, InMemoryArrowDatabase]] = []
@@ -1097,6 +1172,7 @@ def test_a_nested_conflict_refuses_every_job_rerun(
     job = _job(source, database)
 
     def run() -> None:
+        """Run the job through the selected orchestration mode."""
         if orchestrator == "async":
             _ = asyncio.run(job.run_async())
         else:
@@ -1124,9 +1200,11 @@ def test_a_nested_conflict_refuses_every_job_rerun(
 
 
 def test_a_refused_keyed_derivation_uses_the_origin_caches_readback() -> None:
+    """Keep the origin cache's readback when a keyed derivation refuses a delivery."""
     inner_db, outer_db = InMemoryArrowDatabase(), InMemoryArrowDatabase()
 
     def nested(value: int, database: InMemoryArrowDatabase) -> DerivedSource:
+        """Derive a keyed source over a separately cached origin."""
         origin = ArrowTableSource(
             pa.table({"id": [1], "site": ["lab"], "value": [value]}),
             source_id="origin",
@@ -1173,7 +1251,10 @@ def _without_extra(value: int | None) -> int:
 def test_a_nested_delta_cache_preserves_schema_evolution(
     tmp_path: Path, omit_on_append: bool
 ) -> None:
+    """Read back the nullable field layout negotiated by nested Delta caches."""
+
     def source(key: int, *, extra: bool) -> DerivedSource:
+        """Build a keyed derivation with an optional nullable output."""
         origin = ArrowTableSource(
             pa.table({"id": [key], "value": [10]}),
             source_id="origin",
@@ -1224,6 +1305,7 @@ def test_a_nested_delta_cache_accepts_an_added_nullable_struct_child(
     write, must not hold the stored rows to the new declaration."""
 
     def source(key: int, names: tuple[str, ...]) -> DerivedSource:
+        """Build a derivation with the requested struct children."""
         values = {"x": key * 10, "y": key * 20}
         payload = pa.StructArray.from_arrays(
             [pa.array([values[name]]) for name in names],
@@ -1256,6 +1338,7 @@ def test_a_nested_cache_over_a_wrapped_delta_store_preserves_schema_evolution(
     from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 
     def source(key: int, *, extra: bool) -> DerivedSource:
+        """Build a derivation with or without the extra output field."""
         table = pa.table({"id": [key], "site": ["lab"], "value": [10], "count": [3]})
         return _derived(
             table.drop(["count"]),
@@ -1285,6 +1368,7 @@ def test_a_positional_derivation_uses_the_delta_caches_readback(
     outer_db = InMemoryArrowDatabase()
 
     def nested(ids: list[int]) -> tuple[CachedSource, CachedSource]:
+        """Build a keyed origin cache and a positional derived cache."""
         inner = ArrowTableSource(
             pa.table({"id": ids, "value": ids}),
             source_id="readings",
@@ -1329,9 +1413,11 @@ def test_a_positional_derivation_uses_the_delta_caches_readback(
 def test_a_custom_record_id_like_tag_cannot_mask_a_changed_row(
     name: str, source_tag: str | None
 ) -> None:
+    """Use the generated record ID even when a custom tag looks like one."""
     cache = InMemoryArrowDatabase()
 
     def cached(value: float, tag: str) -> CachedSource:
+        """Attach record-like custom provenance alongside the generated ID."""
         schema = pa.schema(
             [
                 pa.field("subject", pa.large_string()),
@@ -1372,6 +1458,7 @@ def test_a_custom_record_id_like_tag_cannot_mask_a_changed_row(
 def test_sqlite_refuses_the_source_cache_timestamp_at_construction(
     tmp_path: Path,
 ) -> None:
+    """Reject SQLite when it cannot store the cache write timestamp type."""
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     cache = ConnectorArrowDatabase(SQLiteConnector())
@@ -1385,6 +1472,7 @@ def test_sqlite_refuses_the_source_cache_timestamp_at_construction(
 def test_a_prerelease_source_cache_without_recorded_at_requires_rebuild(
     tmp_path: Path, ingest: bool, committed: bool
 ) -> None:
+    """Require a new cache when a stored table lacks the write timestamp."""
     path = tmp_path / "readings.csv"
     _write(path, ROWS)
     current_db = InMemoryArrowDatabase()
@@ -1415,6 +1503,7 @@ def test_a_prerelease_source_cache_without_recorded_at_requires_rebuild(
 def test_every_cached_row_records_when_it_was_written(
     tmp_path: Path, arrangement: str, cache_clock: type[_CacheClock]
 ) -> None:
+    """Keep first-write timestamps across redelivery and give new rows a fresh time."""
     path = tmp_path / "readings.csv"
     cache = InMemoryArrowDatabase()
     _write(path, ROWS, arrangement)
@@ -1445,6 +1534,7 @@ def test_every_cached_row_records_when_it_was_written(
 
 
 def test_the_recorded_at_column_is_in_nothing_a_read_presents(tmp_path: Path) -> None:
+    """Omit the storage timestamp from public cache read formats."""
     path = tmp_path / "readings.csv"
     cache = InMemoryArrowDatabase()
     _write(path, ROWS)
@@ -1479,6 +1569,7 @@ def test_the_time_of_writing_is_in_no_hash(
     plain = _csv(path)
 
     def cached_now() -> tuple[CachedSource, pa.Table, pa.Table]:
+        """Capture public and stored rows at the current test clock time."""
         cache = InMemoryArrowDatabase()
         source = _cached(path, cache)
         presented = source.as_table(all_info=True).sort_by(
@@ -1530,6 +1621,7 @@ def test_downstream_ids_do_not_follow_the_time_of_writing(
     _write(path, ROWS)
 
     def node_rows() -> tuple[Any, list[dict[str, Any]], list[bytes]]:
+        """Capture the node hash, public rows and stored instance IDs."""
         database = InMemoryArrowDatabase()
         job = _job(_cached(path, InMemoryArrowDatabase()), database)
         _ = _run(job, orchestrator)

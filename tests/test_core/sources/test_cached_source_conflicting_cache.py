@@ -58,6 +58,7 @@ def summarize(value: float, count: int) -> tuple[float, int]:
 
 @pytest.fixture(autouse=True)
 def _reset() -> None:
+    """Clear the recorded pod calls before each test."""
     CALLS.clear()
 
 
@@ -69,6 +70,7 @@ def _source(
     extra: bool = False,
     custom: dict[str, str] | None = None,
 ) -> Any:
+    """Build a synthetic source with keyed or positional record IDs."""
     cells = {
         "subject": pa.array([r[0] for r in rows], pa.large_string()),
         "session": pa.array([r[1] for r in rows], pa.int64()),
@@ -93,6 +95,7 @@ def _source(
 
 
 def _database(store: str, tmp_path: Path, name: str = "cache") -> Any:
+    """Create the selected test cache backend."""
     if store == "delta":
         return DeltaTableDatabase(base_path=str(tmp_path / name))
     return InMemoryArrowDatabase()
@@ -149,6 +152,7 @@ READS: dict[str, Any] = {
 def test_every_read_of_a_cache_with_two_contents_for_a_record_id_is_refused(
     tmp_path: Path, arrangement: str, store: str, read: str
 ) -> None:
+    """Refuse all supported reads when storage holds conflicting versions."""
     cache = _database(store, tmp_path)
     _conflicting_cache(cache, arrangement)
     source = CachedSource(_source(ROWS, arrangement), cache_database=cache)
@@ -170,6 +174,7 @@ def test_every_read_of_a_cache_with_two_contents_for_a_record_id_is_refused(
 def test_a_conflicting_cache_uses_its_stored_record_id_column(
     arrangement: str, read: str
 ) -> None:
+    """Find the conflicting ID using the writer's stored field layout."""
     cache = InMemoryArrowDatabase()
     path = ("fixed",)
     seed = _source(ROWS, arrangement).cached(cache, cache_path=path)
@@ -190,6 +195,7 @@ def test_a_conflicting_cache_uses_its_stored_record_id_column(
 def test_a_changed_delivery_compares_record_ids_across_declared_schemas(
     tmp_path: Path, arrangement: str
 ) -> None:
+    """Match a live record to its cached ID across source schemas."""
     cache = DeltaTableDatabase(tmp_path)
     path = ("fixed",)
     seed = _source(ROWS[:1], arrangement).cached(cache, cache_path=path)
@@ -211,6 +217,7 @@ def test_a_changed_delivery_compares_record_ids_across_declared_schemas(
 def test_a_delta_delivery_cannot_alias_the_stored_record_id_as_custom(
     tmp_path: Path, arrangement: str
 ) -> None:
+    """Refuse a live custom tag that would overwrite the stored generated ID."""
     cache = DeltaTableDatabase(tmp_path, allow_schema_evolution=False)
     path = ("fixed",)
     original = _source(ROWS[:1], arrangement)
@@ -246,6 +253,7 @@ def test_a_delta_delivery_cannot_alias_the_stored_record_id_as_custom(
 def test_a_delta_append_cannot_store_custom_provenance_as_generated_record_ids(
     tmp_path: Path, allow_schema_evolution: bool, reuse_existing_id: bool
 ) -> None:
+    """Prevent an append from persisting a custom tag as a generated record ID."""
     cache = DeltaTableDatabase(tmp_path, allow_schema_evolution=allow_schema_evolution)
     path = ("fixed",)
     seed = _source(ROWS[:1]).cached(cache, cache_path=path)
@@ -277,6 +285,7 @@ def test_a_delta_append_cannot_store_custom_provenance_as_generated_record_ids(
 def test_a_clean_delta_cache_is_readable_after_removing_custom_provenance(
     tmp_path: Path, arrangement: str
 ) -> None:
+    """Read a clean cache after a declaration drops custom provenance."""
     cache = DeltaTableDatabase(tmp_path)
     path = ("fixed",)
     custom = {
@@ -314,6 +323,7 @@ def test_the_notebook_preview_shows_the_refusal_and_no_row(arrangement: str) -> 
 def test_a_job_over_such_a_cache_is_refused_and_computes_nothing(
     tmp_path: Path, arrangement: str, store: str, orchestrator: str
 ) -> None:
+    """Stop a job before any pod call when its cached input conflicts."""
     cache = _database(store, tmp_path)
     _conflicting_cache(cache, arrangement)
     source = CachedSource(_source(ROWS, arrangement), cache_database=cache)
@@ -334,6 +344,7 @@ def test_a_job_over_such_a_cache_is_refused_and_computes_nothing(
 def test_a_positional_cache_with_two_contents_for_a_position_is_refused(
     arrangement: str,
 ) -> None:
+    """Refuse a cache storing two payloads for one positional ID."""
     cache = InMemoryArrowDatabase()
     _conflicting_cache(cache, arrangement, keyed=False, keys=(("s1", 2),))
     source = CachedSource(_source(ROWS, arrangement, keyed=False), cache_database=cache)
@@ -343,6 +354,7 @@ def test_a_positional_cache_with_two_contents_for_a_position_is_refused(
 
 
 def test_more_than_five_record_ids_are_named_up_to_five_with_the_count() -> None:
+    """Report all stored conflicts in the count and name the first five IDs."""
     rows: list[Row] = [("s", n, float(n), n) for n in range(8)]
     cache = InMemoryArrowDatabase()
     _conflicting_cache(cache, rows=rows, keys=tuple(("s", n) for n in range(7)))
@@ -361,11 +373,13 @@ class _RepeatingDatabase(InMemoryArrowDatabase):
     """A store that gives every cached row back twice: identical duplicates."""
 
     def get_all_records(self, *args: Any, **kwargs: Any) -> pa.Table | None:
+        """Repeat an identical cached row in the physical readback."""
         records = super().get_all_records(*args, **kwargs)
         return None if records is None else pa.concat_tables([records, records])
 
 
 def test_the_same_row_stored_twice_is_not_a_conflict() -> None:
+    """Accept physically repeated rows that share an ID and content hash."""
     cache = _RepeatingDatabase()
     source = CachedSource(_source(ROWS), cache_database=cache)
 
@@ -397,6 +411,7 @@ def test_a_delivery_to_such_a_cache_writes_nothing(tmp_path: Path, store: str) -
 def test_a_conflict_in_any_nested_cache_refuses_the_read_and_writes_nothing(
     tmp_path: Path, read: str, store: str, conflict: str
 ) -> None:
+    """Reject a nested cache read when either layer holds conflicting rows."""
     inner_cache = _database(store, tmp_path, "inner")
     outer_cache = _database(store, tmp_path, "outer")
     _conflicting_cache(inner_cache if conflict == "inner" else outer_cache)
@@ -421,6 +436,7 @@ def test_a_conflict_in_any_nested_cache_refuses_the_read_and_writes_nothing(
 def test_a_job_over_nested_caches_is_refused_for_a_conflict_in_either(
     conflict: str, orchestrator: str
 ) -> None:
+    """Stop a job for conflicts in either cache layer."""
     inner_cache, outer_cache = InMemoryArrowDatabase(), InMemoryArrowDatabase()
     _conflicting_cache(inner_cache if conflict == "inner" else outer_cache)
     outer = CachedSource(
@@ -469,6 +485,7 @@ def test_another_source_of_the_job_may_write_before_a_refusal_fails_the_run(
     stored for it; a sibling source that accepted its own delivery has written it."""
 
     def other(rows: list[Row]) -> Any:
+        """Build the separate source that the job may ingest first."""
         table = (
             _source(rows)
             .as_table()
@@ -508,7 +525,10 @@ def test_another_source_of_the_job_may_write_before_a_refusal_fails_the_run(
 def test_an_unbound_proxy_refuses_conflicts_with_a_custom_provenance_pair(
     tmp_path: Path, read: str
 ) -> None:
+    """Detect a stored conflict through an unbound proxy with custom provenance."""
+
     def with_custom_pair(value: int) -> ArrowTableSource:
+        """Add a custom provenance pair alongside the generated ID."""
         table = pa.table({"id": [1], "value": [value]})
         source = ArrowTableSource(
             table.cast(pa.schema([f.with_nullable(False) for f in table.schema])),
@@ -536,6 +556,7 @@ def test_an_unbound_proxy_refuses_conflicts_with_a_custom_provenance_pair(
 
 
 def test_freshness_refuses_a_conflicted_cache_over_an_unchanged_source() -> None:
+    """Refuse a cold freshness check on conflicting storage with a stable input."""
     db = InMemoryArrowDatabase()
     _conflicting_cache(db)
     source = CachedSource(_source(ROWS), cache_database=db)
@@ -548,6 +569,7 @@ def test_freshness_refuses_a_conflicted_cache_over_an_unchanged_source() -> None
 def test_an_unchanged_job_reuses_held_rows_until_it_reads_a_new_conflict(
     orchestrator: str,
 ) -> None:
+    """Reuse a held job result until a fresh read discovers a stored conflict."""
     db = InMemoryArrowDatabase()
     source = CachedSource(_source(ROWS), cache_database=db)
     job = PipelineJob(name="unchanged_readings", database=InMemoryArrowDatabase())
@@ -567,6 +589,7 @@ def test_an_unchanged_job_reuses_held_rows_until_it_reads_a_new_conflict(
 def test_a_warm_delta_reader_refuses_conflicts_committed_by_another_handle(
     tmp_path: Path, read: str
 ) -> None:
+    """Detect conflicting rows committed by a separate Delta writer."""
     observer = DeltaTableDatabase(tmp_path)
     writer = DeltaTableDatabase(tmp_path)
     _ = CachedSource(_source(ROWS), cache_database=observer).as_table()
@@ -605,15 +628,20 @@ def test_delta_cache_validation_skips_payload_columns(
     original = delta_lake_databases.delta_to_pyarrow_dataset
 
     class ScanProbe:
+        """Record which columns the Delta reader scans."""
+
         def __init__(self, dataset: Any) -> None:
+            """Keep the backing dataset for delegated scans."""
             self.dataset = dataset
 
         def to_table(self, *args: Any, **kwargs: Any) -> pa.Table:
+            """Record the columns returned by an Arrow table scan."""
             table = self.dataset.to_table(*args, **kwargs)
             scans.append(table.column_names)
             return table
 
         def to_batches(self, *, columns: list[str]) -> Any:
+            """Record the projection passed to the batch scan."""
             scans.append(columns)
             return self.dataset.to_batches(columns=columns)
 
