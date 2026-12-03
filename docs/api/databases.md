@@ -29,3 +29,7 @@ the underlying database classes (ITL-1539), so its public form may change.
 ::: orcapod.databases.PostgreSQLConnector
 
 ::: orcapod.databases.SpiralDBConnector
+
+::: orcapod.databases.WriteLock
+
+::: orcapod.databases.NoWriteLock
