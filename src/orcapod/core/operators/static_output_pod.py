@@ -57,6 +57,7 @@ from orcapod.core.output_bindings import (
 )
 from orcapod.core.streams.arrow_table_stream import (
     ArrowTableStream,
+    WholeRead,
 )
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -266,22 +267,26 @@ class StaticOutputOperatorPod(TraceableBase):
         """Describe symmetry/ordering constraints on input arguments.
 
         Returns a structure encoding which arguments can be reordered:
-        - ``frozenset``: Arguments commute (order doesn't matter).
+        - ``SymmetricGroup``: Arguments commute (order doesn't matter); every
+          occurrence is kept, so an input given twice counts twice.
+        - ``frozenset``: Arguments commute too, but a set collapses repeated inputs
+          and hashes its members (the streams); prefer ``SymmetricGroup``.
         - ``tuple``: Arguments have fixed positions.
         - Nesting expresses partial symmetry.
 
         Examples:
             Full symmetry (Join)::
 
-                return frozenset([a, b, c])
+                return SymmetricGroup((a, b, c))
 
             No symmetry (Concatenate)::
 
                 return (a, b, c)
 
-            Partial symmetry::
+            Partial symmetry (``a`` and ``b`` are interchangeable, ``c`` has a
+            fixed position)::
 
-                return (frozenset([a, b]), c)
+                return (SymmetricGroup((a, b)), c)
         """
         ...
 
@@ -1449,6 +1454,10 @@ class RowsOnRead(MaterializedOutput):
     # Not a stream the row-built form already made: a channel opened on it reads it.
     _orcapod_row_built_output = False
 
+    # A projected source node's output (ITL-1798): its rows are this whole read's,
+    # made when they are first read (``rows_on_read_of``).
+    _row_loader: WholeRead | None = None
+
     def __init__(
         self,
         rows: Iterable[tuple[TagProtocol, DataProtocol]],
@@ -1475,9 +1484,17 @@ class RowsOnRead(MaterializedOutput):
         self._require_current_output()
         if self._stream is None:
             refuse_identity_io("this stream requires materializing rows")
-            stream = StaticOutputOperatorPod._materialize_upstream(
-                self._rows, self._node
-            )
+            # Read once: a concurrent ``iter_data`` clears it after taking the rows.
+            loader = self._row_loader
+            if loader is not None:
+                # Rows not read yet: the stream reads them on its first row access.
+                stream = whole_on_read(
+                    self._node, loader, bindings=self._output_bindings
+                )
+            else:
+                stream = StaticOutputOperatorPod._materialize_upstream(
+                    self._rows, self._node
+                )
             assert isinstance(stream, ArrowTableStream)
             stream._output_bindings = self._output_bindings  # pyright: ignore[reportPrivateUsage]  # The view represents these same rows.
             self._stream = stream
@@ -1495,6 +1512,12 @@ class RowsOnRead(MaterializedOutput):
     def iter_data(self) -> Iterator[tuple[TagProtocol, DataProtocol]]:
         """The rows it holds, unchanged (their meta columns included), as ``main``."""
         self._require_current_output()
+        # Read once: a concurrent reader clears it after taking the rows (the rows
+        # are set first, so a reader that finds no loader finds them).
+        loader = self._row_loader
+        if loader is not None:
+            self._rows = list(loader().iter_data())
+            self._row_loader = None
         if not self._output_bindings:
             return iter(self._rows)
         return self._iter_current_rows()
@@ -1677,6 +1700,54 @@ def rows_on_read(
     # ``RowsOnRead`` stands for the stream it builds; the checker cannot see that
     # through its delegation, so the cast goes through object.
     return cast(StreamProtocol, cast(object, RowsOnRead(rows, node, bindings=bindings)))
+
+
+def whole_on_read(
+    node: StreamProtocol, loader: WholeRead, *, bindings: OutputBindings
+) -> StreamProtocol:
+    """A projected source node's output: main's stream, its rows read when first read.
+
+    The stream the whole read gives (``_output_stream``: the node's table as the
+    node's stream), built now from the node's zero-row table, so that every member
+    that describes it reads nothing; its first row access takes ``loader``'s whole
+    read (ITL-1798).
+
+    Args:
+        node: The source node.
+        loader: The node's whole read.
+        bindings: The bindings at production.
+    """
+    table = typed_zero_row_table(node)
+    if table is None:  # pragma: no cover - a projected node types its rows
+        raise RuntimeError("A projected source node types its rows.")
+    tag_keys, data_keys = loader.keys
+    stream = StaticOutputOperatorPod._as_upstream_stream(
+        StaticOutputOperatorPod._in_row_order(table, tag_keys),
+        tag_keys,
+        data_tag_names(tag_keys, data_keys),
+        node,
+        bindings=bindings,
+    )
+    stream._row_loader = loader  # pyright: ignore[reportPrivateUsage]  # its rows, read when first read
+    return stream
+
+
+def rows_on_read_of(
+    node: StreamProtocol, loader: WholeRead, *, bindings: OutputBindings
+) -> StreamProtocol:
+    """A projected source node's output as the async route collects it (``RowsOnRead``).
+
+    It holds no row: its rows are ``loader``'s whole read, made when they are first
+    read, and its stream, until then, ``whole_on_read`` (ITL-1798).
+
+    Args:
+        node: The source node.
+        loader: The node's whole read.
+        bindings: The bindings at production.
+    """
+    output = RowsOnRead([], node, bindings=bindings)
+    output._row_loader = loader  # pyright: ignore[reportPrivateUsage]  # its rows, read when first read
+    return cast(StreamProtocol, cast(object, output))
 
 
 def at_edge(stream: StreamProtocol) -> StreamProtocol:

@@ -105,6 +105,20 @@ original bindings are restored. InconsistentSourceError names the changed
 slots. Restore the original bindings or build a new job. A job can compile
 and run with its replacement bindings. ITL-1559 tracks capture after rebinding.
 
+A slot holds one source object. Read a source either through an explicit slot
+(`SourceNode.from_stream(source, name="units")`) or directly, never both in one pipeline
+or job: the capture that brings the second form raises `InconsistentSourceError`, under
+the same name or another, and also when the slot takes the source's own name
+(`SourceNode.from_stream(source)`). Likewise, two slots that would have one node hash are
+refused: an explicit slot `units` and another source object named `units`, or a source and
+the slot another pipeline's compile built over it (`other_pipeline.nodes["units"]`). The
+capture that brings the second one raises `InconsistentSourceError`. For two sources, read
+the source through one of them, or give the second its own slot name
+(`SourceNode.from_stream(other, name="units_2")`). For another pipeline's compiled slot,
+which keeps its name, capture the source itself in its place, or read every use through one
+slot declared from the source (`SourceNode.from_stream(source, name="units_2")`). Until source equivalence is
+defined (ITL-1553), a slot holds one source object.
+
 An output stream returned by a run uses the slot bindings that were in effect when
 its rows were produced. Binding any slot that feeds it makes that output stale,
 even if you bind A to B and then back to A, or never hashed the output before
@@ -646,6 +660,28 @@ print(first.row_count_estimate)  # rows in the whole table; reads every key to c
   read scans, and `source.has_newer_version()` says whether the table has a newer one (one
   metadata lookup; it reads no row and moves nothing). `check_for_new_data()`, which every
   run calls first, moves the pin. `head()` and the preview never ask.
+
+**Reading only the columns a selection keeps.** A column selection placed directly on the
+source (`select_data_columns`, `drop_data_columns`, `select_columns`, `drop_columns`, or the
+selection a function pod adds before itself for columns it does not take) asks SpiralDB for
+the columns it keeps, so a wide column it drops (images, long arrays) is never transferred.
+Every tag column, every key column and the columns of a `where` condition are still read.
+This is only how the rows are read: the result, its hashes, schema and record ids are those
+of the whole read followed by the selection. In a pipeline job, a source node reads only
+the columns its steps keep when every step that reads it directly is a `select_data_columns`
+or `select_columns` (several such steps read the union of their columns); any other step on
+the source (a drop, a join, a function pod given the source's every column) means the whole
+table is read. With `run_async()`, the narrowed rows are read and sent batch by batch, as a
+whole read's are: the first row reaches the next step before the scan ends, and one batch
+is held at a time. The job's rows, stored rows, hashes and stored paths are the same either way.
+The source node's own output, as an orchestrator collects it (`node_outputs`), still stands
+for every column: reading it whole (its `as_table()`, its rows, or any read that needs the
+columns the selections left out) reads the source again, whole, the first time, and so
+transfers those columns after all. That read is of the version the run used, also after
+a later check or run has pinned a newer version, so it gives the rows a whole read gave
+when the run made the output. Describing that output reads nothing: its keys, schemas,
+hashes, `explain()` and a `head(0)` that asks for no row hash, and a step built on it reads only when its own rows
+are read.
 
 **The row cap.** One read returns at most `max_rows` rows (default 100,000). A read that
 would return more raises `SourceTooLargeError`, which says so and gives the ways out:

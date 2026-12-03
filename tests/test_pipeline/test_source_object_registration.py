@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 
 from orcapod import Pipeline, PipelineJob, function_pod, side_effect_pod
@@ -18,6 +19,7 @@ from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.side_effects import SideEffectPod
 from orcapod.sources import CSVSource, DictSource
+from orcapod.types import ColumnConfig
 
 Orchestrator = type[AsyncPipelineOrchestrator] | type[SyncPipelineOrchestrator]
 ORCHESTRATORS = [SyncPipelineOrchestrator, AsyncPipelineOrchestrator]
@@ -1571,6 +1573,22 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
         def row_limit(self) -> int | None:
             return None
 
+        def projected_table(
+            self,
+            data_columns: Collection[str],
+            *,
+            columns: ColumnConfig | dict[str, Any] | None = None,
+        ) -> pa.Table | None:
+            return None
+
+        def projected_batch_streams(
+            self, data_columns: Collection[str]
+        ) -> Iterator[StreamProtocol] | None:
+            return None
+
+        def pinned_snapshot(self) -> SourceProtocol | None:
+            return None
+
         def to_config(
             self, db_registry: DatabaseRegistryProtocol | None = None
         ) -> dict[str, Any]:
@@ -1870,8 +1888,9 @@ def test_transitive_stored_result_capture_leaves_active_graphs_unchanged(
         """Snapshot public topology, compiled nodes and registered sources."""
         invocations = pipeline.to_invocations()
         return (
-            tuple(pipeline.graph.nodes),
-            tuple(pipeline.graph.edges),
+            # The capture graph: the ``graph`` property is gone (ITL-1848, R-GRAPH).
+            tuple(pipeline._hash_graph.nodes),  # pyright: ignore[reportPrivateUsage]  # the capture record
+            tuple(pipeline._hash_graph.edges),  # pyright: ignore[reportPrivateUsage]  # the capture record
             {label: id(node) for label, node in pipeline.nodes.items()},
             tuple(invocations.source_streams),
             tuple(invocation.label for invocation in invocations.invocations),

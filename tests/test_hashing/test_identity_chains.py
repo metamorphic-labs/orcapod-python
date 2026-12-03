@@ -1680,17 +1680,32 @@ def test_capture_distinguishes_joins_by_multiplicity(
 
 
 def test_capture_keys_follow_a_rewired_join() -> None:
-    """A key memo must pick up a changed repeat count through a held stream."""
+    """A key memo must pick up a changed repeat count through a held stream.
+
+    Since ITL-1848 a captured input cannot be rewired (REWIRE-87; following it is
+    ITL-1847): the rewire is refused and the graph keeps what it captured. A join
+    rewired before any capture is captured with its new repeat count.
+    """
     from orcapod.core.nodes.operator_node import OperatorNode
+    from orcapod.errors import InconsistentSourceError
 
     a, b = _data_tags("a"), _data_tags("b")
     stream = OperatorNode(Join(), (a, b), label="external")
     graph = Pipeline("rewired")
     with graph:
         _ = stream.select_tag_columns(["region", "item"], label="original")
-        stream.upstreams = (a, b, b)
-        _ = stream.select_tag_columns(["region", "item"], label="rewired")
-    assert {"original", "rewired"} <= set(graph.nodes)
+        with pytest.raises(InconsistentSourceError, match="ITL-1847"):
+            stream.upstreams = (a, b, b)
+    assert len(stream.upstreams) == 2
+    assert "original" in graph.nodes
+
+    fresh = OperatorNode(Join(), (a, b), label="fresh")
+    fresh.upstreams = (a, b, b)
+    other = Pipeline("rewired before capture")
+    with other:
+        _ = fresh.select_tag_columns(["region", "item"], label="rewired")
+    assert len(other.nodes["rewired"].upstreams) == 1
+    assert len(fresh.upstreams) == 3
 
 
 @pytest.mark.parametrize("reverse", [False, True])
