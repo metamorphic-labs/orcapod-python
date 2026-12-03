@@ -14,10 +14,10 @@ opens one of its own for that call (``one_call_scope``). A scope's state
 the catalog (one listing of the dataset when the scope opens) and the kept reads. It is
 shared by the scope's connectors of the dataset, and forgotten when the scope ends.
 
-At most one scope of a dataset is open in a process: two would each hold their own key
-index, and could store one key twice with no other writer involved. A second scope of a
-dataset that is open raises ``SpiralDBScopeOpenError`` before it can read or write
-that dataset.
+At most one scope of a dataset is open in a process. Cache stores used in the same
+invocation join its open scope and share its key index and lock. A different execution
+opening a scope on the same dataset raises ``SpiralDBScopeOpenError`` before it reads
+or writes that dataset.
 
 Each scope calls its dataset's ``WriteLock`` (``write_lock``; ``NoWriteLock`` by
 default): ``acquire`` before the scope's first create or append to the dataset, and
@@ -34,6 +34,7 @@ import contextlib
 import threading
 from asyncio import CancelledError
 from collections.abc import Iterable, Iterator
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from orcapod.databases.spiraldb_tables import RunState, active_run_states
@@ -48,6 +49,12 @@ _open_scopes: set[tuple[str, str]] = set()
 """The (project, dataset) pairs reserved by open scopes in this process."""
 
 _open_scopes_lock = threading.Lock()
+
+
+_invocation_scopes: ContextVar[dict[tuple[str, str, str], _DatasetScope]] = ContextVar(
+    "spiraldb_invocation_scopes", default={}
+)
+"""The dataset scopes that cache writes can join in their current execution."""
 
 
 def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
@@ -106,37 +113,57 @@ def database_writes(databases: Iterable[object]) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def one_call_scope(connector: SpiralDBConnector) -> Iterator[None]:
-    """A write scope of one connector's dataset for one call outside a run: attached
-    to that connector only, its lock acquired at the call's first write and released
-    after, and nothing it read kept past the call.
+def one_call_scope(
+    connector: SpiralDBConnector, *, invocation: bool = False
+) -> Iterator[None]:
+    """Open a scope for one direct call, or join the enclosing invocation's scope.
 
     Args:
         connector: A writable SpiralDB connector.
+        invocation: Whether the call may join its execution's scope.
 
     Raises:
         SpiralDBScopeOpenError: If a scope of the dataset is open in this process.
         Exception: Whatever its ``WriteLock`` raises, unchanged.
     """
-    with _connector_scopes([connector]):
+    with _connector_scopes([connector], join=invocation):
         yield
 
 
+def invocation_writes(
+    databases: Iterable[object],
+) -> contextlib.AbstractContextManager[None]:
+    """Give an invocation one scope per dataset across all of its cache stores."""
+    return _connector_scopes(writable_connectors(databases), join=True)
+
+
 @contextlib.contextmanager
-def _connector_scopes(writable: list[SpiralDBConnector]) -> Iterator[None]:
+def _connector_scopes(
+    writable: list[SpiralDBConnector], *, join: bool = False
+) -> Iterator[None]:
     """``database_writes`` over writable connectors."""
     groups: dict[tuple[str, str, str], list[SpiralDBConnector]] = {}
     for connector in writable:
         groups.setdefault(connector._write_scope_key(), []).append(connector)  # pyright: ignore[reportPrivateUsage]  # scopes are opened by this module only
+    inherited = _invocation_scopes.get() if join else {}
+    owned: dict[tuple[str, str, str], _DatasetScope] = {}
     scopes: list[_DatasetScope] = []
     try:
         for key, connectors in groups.items():
+            enclosing = inherited.get(key)
+            if enclosing is not None and enclosing.join(connectors):
+                continue
             scope = _DatasetScope(key, connectors)
+            owned[key] = scope
             scopes.append(scope)
             scope.open(connectors)
     except BaseException as error:
         _close_all(scopes, error)
         raise
+    if join and not owned:
+        yield
+        return
+    invocation_token = _invocation_scopes.set(inherited | owned)
     token = active_run_states.set(active_run_states.get() | {s.state for s in scopes})
     try:
         try:
@@ -150,6 +177,7 @@ def _connector_scopes(writable: list[SpiralDBConnector]) -> Iterator[None]:
         _close_all(scopes, None)
     finally:
         active_run_states.reset(token)
+        _invocation_scopes.reset(invocation_token)
 
 
 def _refusal_behind(
@@ -197,6 +225,7 @@ class _DatasetScope:
         self._handle: WriteLockHandle | None = None
         self._holding: list[SpiralDBTables] = []
         self._registered = False
+        self._accepting_joins = False
         self.refused: BaseException | None = None
         self.state = RunState(self._acquire)
 
@@ -219,6 +248,35 @@ class _DatasetScope:
             self.state.start_catalog(listing)
         for connector in connectors:
             self._attach(_tables(connector))
+        self._accepting_joins = True
+
+    def join(self, connectors: list[SpiralDBConnector]) -> bool:
+        """Attach cache stores in the same invocation to this scope."""
+        with self.state.lock:
+            if not self._accepting_joins:
+                return False
+            providers = [
+                connector.write_lock
+                for connector in connectors
+                if type(connector.write_lock) is not NoWriteLock
+            ]
+            provider = self._lock
+            if (
+                type(provider) is NoWriteLock
+                and self._handle is None
+                and self.refused is None
+                and providers
+            ):
+                provider = providers[0]
+            if any(given is not provider for given in providers):
+                raise ValueError(
+                    f"Conflicting write lock providers for SpiralDB dataset "
+                    f"{self._project_id}/{self._dataset}"
+                )
+            self._lock = provider
+            for connector in connectors:
+                self._attach(_tables(connector))
+            return True
 
     def _attach(self, tables: SpiralDBTables) -> None:
         """Write ``tables`` in this scope (each object once)."""
@@ -251,6 +309,8 @@ class _DatasetScope:
             The failures, in order.
         """
         failures: list[BaseException] = []
+        with self.state.lock:
+            self._accepting_joins = False
         for tables in self._holding:
             try:
                 tables.detach_run(self.state)

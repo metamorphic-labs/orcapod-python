@@ -12,6 +12,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.channels import Channel
 from orcapod.contexts import get_default_context
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import (
@@ -22,6 +23,7 @@ from orcapod.databases import (
 from orcapod.databases.spiraldb_write_scope import database_writes
 from orcapod.errors import SpiralDBScopeOpenError
 from orcapod.invocation import InvocationContext
+from orcapod.protocols.core_protocols import DataProtocol, TagProtocol
 from orcapod.side_effects import SideEffectJobNode, SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.types import CacheMode, NodeConfig
@@ -640,3 +642,89 @@ def test_direct_context_cache_keeps_its_lock_through_storage(
         < sdk_events.index("append")
         < sdk_events.index("release")
     )
+
+
+def test_direct_nested_context_caches_share_one_dataset_scope(
+    sdk_events: list[str],
+) -> None:
+    lock = RecordingLock(sdk_events)
+    pod_cache = _database().at("outer")
+    result_cache = _database(lock=lock).at("inner")
+
+    def act(x: int, ctx: InvocationContext) -> int:
+        _deliver(x)
+        return x
+
+    pod = function_pod(
+        output_keys="total",
+        ctx_arg="ctx",
+        pod_cache_database=pod_cache,
+        result_database=result_cache,
+    )(act)
+    assert pod.pod(_source(1).select_data_columns(["x"])).as_table().num_rows == 1
+    assert delivered == [1]
+    assert pod_cache.list_table_paths()
+    assert result_cache.list_table_paths()
+    assert sdk_events.count("acquire") == sdk_events.count("release") == 1
+    assert sdk_events.index("acquire") < sdk_events.index("deliver")
+    assert sdk_events[-1] == "release"
+
+    sdk_events.clear()
+    lock.refusal = OSError("a cache hit must skip acquisition")
+    assert pod.pod(_source(1).select_data_columns(["x"])).as_table().num_rows == 1
+    assert delivered == [1]
+    assert "acquire" not in sdk_events
+
+
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+@pytest.mark.parametrize("takes_context", [False, True])
+@pytest.mark.parametrize("refusal_type", [None, OSError, asyncio.CancelledError])
+def test_standalone_async_cache_shares_scope_and_raises_provider_error(
+    cache: str, takes_context: bool, refusal_type: type[BaseException] | None
+) -> None:
+    refusal = refusal_type("cache lock refused") if refusal_type is not None else None
+    lock = RecordingLock([], refusal)
+    database = _database(lock=lock)
+
+    async def act(x: int) -> int:
+        await asyncio.sleep(0)
+        _deliver(x)
+        return x
+
+    async def contextual_act(x: int, ctx: InvocationContext) -> int:
+        return await act(x)
+
+    pod = function_pod(
+        output_keys="total",
+        ctx_arg="ctx" if takes_context else None,
+        result_database=database if cache == "result_database" else None,
+        pod_cache_database=database if cache == "pod_cache_database" else None,
+    )(contextual_act if takes_context else act)
+
+    async def run() -> list[int]:
+        inputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(8)
+        outputs: Channel[tuple[TagProtocol, DataProtocol]] = Channel(8)
+        for item in _source().select_data_columns(["x"]).iter_data():
+            await inputs.writer.send(item)
+        await inputs.writer.close()
+        await pod.pod.async_execute([inputs.reader], outputs.writer)
+        totals: list[int] = []
+        async for _, data in outputs.reader:
+            total = data.as_dict()["total"]
+            assert isinstance(total, int)
+            totals.append(total)
+        return totals
+
+    if refusal is not None:
+        with pytest.raises(type(refusal)) as raised:
+            _ = asyncio.run(run())
+        assert raised.value is refusal
+        assert not _versions()
+        if takes_context:
+            assert not delivered
+        assert lock.events == ["acquire"]
+    else:
+        assert sorted(asyncio.run(run())) == [1, 2, 3]
+        assert sorted(delivered) == [1, 2, 3]
+        assert len(_versions()) == 1
+        assert lock.events == ["acquire", "release"]

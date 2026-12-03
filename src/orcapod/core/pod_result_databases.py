@@ -1,7 +1,6 @@
 """The result databases a function node's own pods write on a cache miss.
 
-A leaf module, read by the run's write scope (``pipeline.node_run``) and by a function
-node that acquires its write locks before its function is called.
+Used for both a job's run scope and a standalone pod execution.
 """
 
 from __future__ import annotations
@@ -18,11 +17,16 @@ def pod_result_databases(node: Any) -> list[Any]:  # pyright: ignore[reportExpli
     (``set_ephemeral_database``, through the pod that writes it). Not the job's result
     database (``_databases``); not committed at the end of a run, only included in the write scope.
     """
-    found: list[Any] = []
-    pods: list[Any] = [
+    return result_databases_of_pods(
         getattr(node, "_function_pod", None),
         getattr(node, "_ephemeral_cached_pod", None),
-    ]
+    )
+
+
+def result_databases_of_pods(*roots: object) -> list[object]:
+    """Find caches attached to the given pods and the functions they wrap."""
+    found: list[object] = []
+    pods = list(roots)
     visited: set[int] = set()
     while pods:
         pod = pods.pop(0)

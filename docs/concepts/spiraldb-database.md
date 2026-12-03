@@ -50,7 +50,8 @@ Connectors in the run that reach the same service, project and dataset share the
 scope. A second scope for the same project and dataset in the process raises
 `SpiralDBScopeOpenError`, including when another thread tries to flush during a
 run. A direct flush or a cache write outside a run opens a scope just for that
-call and discards its state afterward.
+call and discards its state afterward. A standalone async pod execution
+shares one scope per dataset across its nested caches and concurrent rows.
 
 The scope lists the dataset once and shares the resulting table catalog, stored
 key index and recent whole-table reads across its connectors. A commit updates

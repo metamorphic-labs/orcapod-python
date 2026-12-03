@@ -359,8 +359,8 @@ class SpiralDBTables:
             and returns it.
         list_tables: Lists the dataset's keyed tables: names by table id.
         service_call: A context that notes on a failing SDK call what it was doing.
-        one_call_scope: Opens a scope of these tables alone, for a write outside a
-            run (``spiraldb_write_scope``).
+        one_call_scope: Opens a scope for a direct write. Pass ``True`` to join the
+            enclosing invocation's scope when it has one.
     """
 
     def __init__(
@@ -373,7 +373,7 @@ class SpiralDBTables:
         create_table: Callable[[str, pa.Schema], _KeyedTable],
         list_tables: Callable[[], dict[str, str]],
         service_call: Callable[[str], AbstractContextManager[None]],
-        one_call_scope: Callable[[], AbstractContextManager[None]],
+        one_call_scope: Callable[[bool], AbstractContextManager[None]],
     ) -> None:
         self._sdk: Any = sdk  # pyright: ignore[reportExplicitAny]
         self._project_id: str = project_id
@@ -384,7 +384,7 @@ class SpiralDBTables:
         self._list_tables: Callable[[], dict[str, str]] = list_tables
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
         # Opens a scope of these tables alone, for a write outside a run.
-        self._one_call_scope: Callable[[], AbstractContextManager[None]] = (
+        self._one_call_scope: Callable[[bool], AbstractContextManager[None]] = (
             one_call_scope
         )
         self._paths: dict[str, tuple[str, ...]] = {}
@@ -1155,12 +1155,12 @@ class SpiralDBTables:
         return state if state in active_run_states.get() else None
 
     @contextmanager
-    def write_scope(self) -> Iterator[None]:
+    def write_scope(self, *, invocation: bool = False) -> Iterator[None]:
         """Use the current run scope or open one for this write call."""
         if self._run_state is not None:
             yield
         else:
-            with self._one_call_scope():
+            with self._one_call_scope(invocation):
                 yield
 
     def attach_run(self, state: RunState) -> None:
@@ -1178,7 +1178,7 @@ class SpiralDBTables:
 
     def acquire_write_lock(self) -> None:
         """Acquire the scope's write lock before an invocation."""
-        with self.write_scope():
+        with self.write_scope(invocation=True):
             state = self._run_state
             assert state is not None
             state.acquire_lock()

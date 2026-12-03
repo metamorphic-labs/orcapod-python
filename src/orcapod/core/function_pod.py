@@ -37,6 +37,7 @@ from orcapod.core.output_bindings import (
     require_current_bindings,
     require_current_outputs,
 )
+from orcapod.core.pod_result_databases import result_databases_of_pods
 from orcapod.core.provisional_pods import CONTEXT_FUNCTION_POD, warn_provisional_pod
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
@@ -746,6 +747,7 @@ class _FunctionPodBase(TraceableBase):
                 function raised, inside the ``ExceptionGroup`` of the pod's task group.
             OrcapodDatabaseError: A failed database read or write, whatever ``error_policy`` is.
         """
+        from orcapod.databases.spiraldb_write_scope import invocation_writes
         from orcapod.pipeline.observer import NoOpObserver
 
         try:
@@ -796,18 +798,19 @@ class _FunctionPodBase(TraceableBase):
                     if sem is not None:
                         sem.release()
 
-            async with asyncio.TaskGroup() as tg:
-                first_row = True
-                async for tag, data in inputs[0]:
-                    if first_row:
-                        # The sync path checks the input's schema; here the first
-                        # tag is the schema. Raised outside process_one, whose
-                        # handler would skip the row silently.
-                        first_row = False
-                        self._validate_output_keys(tag.keys())
-                    if sem is not None:
-                        await sem.acquire()
-                    tg.create_task(process_one(tag, data))
+            with invocation_writes(result_databases_of_pods(self)):
+                async with asyncio.TaskGroup() as tg:
+                    first_row = True
+                    async for tag, data in inputs[0]:
+                        if first_row:
+                            # The sync path checks the input's schema; here the first
+                            # tag is the schema. Raised outside process_one, whose
+                            # handler would skip the row silently.
+                            first_row = False
+                            self._validate_output_keys(tag.keys())
+                        if sem is not None:
+                            await sem.acquire()
+                        tg.create_task(process_one(tag, data))
         finally:
             await output.close()
 

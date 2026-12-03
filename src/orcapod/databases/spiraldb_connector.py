@@ -1134,7 +1134,7 @@ class SpiralDBConnector:
             ),
             lambda: _list_dataset(client, project_id, dataset),
             lambda doing: _service_call(f"{doing} of {project_id}/{dataset}", health),
-            lambda: one_call_scope(connector),
+            lambda invocation: one_call_scope(connector, invocation=invocation),
         )
 
     @property
