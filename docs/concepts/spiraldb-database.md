@@ -149,7 +149,9 @@ make the client for that same address, with a sign-in allowed to update the data
 a client of another service does not find the table id. Only the dataset's newest lease
 table can be cleared: any other table id is refused and nothing is written.
 
-The run verifies each lease when it takes it, and once more before its first write.
+The run verifies each lease when it takes it, and once more before its first write
+when 60 seconds or more passed since (a lease taken at the first write is verified
+once). This skip is interim, until ITL-1901 settles how a lease is verified.
 Clearing a lease while its writer is still running is unsupported and can let a second writer in while the first
 is still writing. Each lease is a small keyed table of the dataset. Keep all generations,
 including released ones, because removing a generation by hand can let two writers in.

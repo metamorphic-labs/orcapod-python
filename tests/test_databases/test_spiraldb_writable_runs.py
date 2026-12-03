@@ -995,8 +995,9 @@ def test_first_write_checks_a_shared_lease_once(
                 )
             # The lease is claimed at the first write (ITL-1900), inside this count:
             # the acquisition reads the previous generation's state (none at first)
-            # and verifies its claim, then the first write checks the claim once.
-            assert len(reads) == 2 + count
+            # and verifies its claim; the first write does not verify it again so
+            # soon after (ITL-1901).
+            assert len(reads) == 1 + count
 
     with database_writes([first, second], owner="no writes"):
         reads.clear()

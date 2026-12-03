@@ -17,7 +17,10 @@ from typing import Any
 
 import pytest
 
+import pyarrow as pa
+
 from orcapod import PipelineJob, function_pod
+from orcapod.contexts import get_default_context
 from orcapod.core.operators import SelectDataColumns
 from orcapod.databases import ConnectorArrowDatabase, SpiralDBConnector
 from orcapod.databases import spiraldb_lease, spiraldb_write_scope
@@ -497,3 +500,91 @@ def test_racing_first_writes_from_tasks_take_one_lease(
         asyncio.run(race())
         assert len(seen) == 1
         assert len(_lease_tables()) == 1
+
+
+# ------------------------------------------- recently verified leases (ITL-1901)
+
+
+def _clock(monkeypatch: pytest.MonkeyPatch, *times: float) -> None:
+    """The write scope's clock returns ``times`` in turn, then the last one."""
+    left = list(times)
+
+    def now() -> float:
+        return left.pop(0) if len(left) > 1 else left[0]
+
+    monkeypatch.setattr(spiraldb_write_scope, "_clock", now)
+
+
+@pytest.fixture
+def verifications(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    """Every verification of a lease's claim (the acquisition's included)."""
+    seen: list[None] = []
+    real = spiraldb_lease.check
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        seen.append(None)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(spiraldb_lease, "check", counted)
+    return seen
+
+
+def _write(database: ConnectorArrowDatabase, key: bytes) -> None:
+    database.add_records(
+        ("recent", "rdb_v1"),
+        pa.table(
+            {
+                "__record_id": pa.array([key], pa.large_binary()),
+                "value": [1],
+                "__data_context": [get_default_context().context_key],
+            }
+        ),
+        record_id_column="__record_id",
+        flush=True,
+    )
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(
+    ("elapsed", "expected"),
+    [
+        (0.0, 1),
+        (59.9, 1),
+        (spiraldb_write_scope.RECENTLY_VERIFIED_SECONDS, 2),
+        (61.0, 2),
+    ],
+)
+def test_the_first_write_verifies_only_a_lease_not_verified_recently(
+    monkeypatch: pytest.MonkeyPatch,
+    verifications: list[None],
+    elapsed: float,
+    expected: int,
+) -> None:
+    """The lazy claim verifies the lease when it acquires it; its first write verifies
+    it again only when 60 seconds or more passed since (ITL-1901)."""
+    _clock(monkeypatch, 100.0, 100.0 + elapsed)
+    database = _database()
+    with database_writes([database], owner="test"):
+        _write(database, b"a")
+        _write(database, b"b")
+    assert len(verifications) == expected
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize(("elapsed", "expected"), [(30.0, 1), (60.0, 2)])
+def test_a_lease_taken_at_once_verifies_at_its_first_write_after_60_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+    verifications: list[None],
+    elapsed: float,
+    expected: int,
+) -> None:
+    """A lease taken by ``take_lease`` follows the same rule: its first check after
+    the acquisition reads the lease state only after 60 seconds (ITL-1901)."""
+    _clock(monkeypatch, 100.0, 100.0 + elapsed)
+    check, release = take_lease(SpiralDBConnector("p", "d", writable=True), "test")
+    try:
+        check.verify()
+        check.verify()
+    finally:
+        release()
+    assert len(verifications) == expected

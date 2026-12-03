@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import os
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -66,6 +67,29 @@ def writable_connectors(databases: Iterable[object]) -> list[SpiralDBConnector]:
         if connector is not None and not any(connector is c for c in found):
             found.append(connector)
     return found
+
+
+RECENTLY_VERIFIED_SECONDS = 60.0
+"""A lease verified this many seconds ago or less recently is verified again before the
+first write after its acquisition; one verified more recently is not (ITL-1901)."""
+
+_clock: Callable[[], float] = time.monotonic
+"""The clock the time since a lease's verification is read from (tests replace it)."""
+
+
+def _verify_unless_recent(
+    client: Any, lease: spiraldb_lease.Lease, verified_at: float
+) -> None:  # pyright: ignore[reportExplicitAny]  # the SDK client
+    """Verify ``lease`` before the first write after its acquisition, unless its
+    acquisition verified it within ``RECENTLY_VERIFIED_SECONDS``.
+
+    Interim (ITL-1901): the acquisition verifies the claim, so a second read of the
+    lease state moments later finds what it found, and costs a service call. A longer
+    gap verifies again, as every first write did before.
+    """
+    if _clock() - verified_at < RECENTLY_VERIFIED_SECONDS:
+        return
+    spiraldb_lease.check(client, lease)
 
 
 @contextlib.contextmanager
@@ -170,8 +194,9 @@ class _LazyLease:
     Made when the run starts: it observes the dataset's newest lease generation then
     (``spiraldb_lease.observe``). The first call of ``writer`` (the first write, or a
     side-effect node's claim) acquires the lease, only if that generation is unchanged,
-    and verifies it; later calls verify it once more, at the first write after the
-    claim, as an attached lease always was.
+    and verifies it; the same call verifies it once more before the first write,
+    unless the acquisition verified it within ``RECENTLY_VERIFIED_SECONDS``
+    (ITL-1901).
 
     Args:
         connector: A writable connector of the dataset.
@@ -192,6 +217,7 @@ class _LazyLease:
             client, project_id, dataset
         )
         self._lease: spiraldb_lease.Lease | None = None
+        self._verified_at: float = 0.0
         self._checked: bool = False
         # The refusal of the claim, if it was refused: nothing was written then.
         self.refused: spiraldb_lease.LeaseBusyError | None = None
@@ -206,7 +232,9 @@ class _LazyLease:
             if self._lease is None:
 
                 def claimed(lease: spiraldb_lease.Lease) -> None:
+                    # Called once the acquisition verified the claim.
                     self._lease = lease
+                    self._verified_at = _clock()
 
                 try:
                     _ = spiraldb_lease.acquire(
@@ -222,7 +250,9 @@ class _LazyLease:
                     raise
             if not self._checked:
                 assert self._lease is not None
-                spiraldb_lease.check(self._client, self._lease)
+                # Interim (ITL-1901): skipped within RECENTLY_VERIFIED_SECONDS of the
+                # acquisition's own verification.
+                _verify_unless_recent(self._client, self._lease, self._verified_at)
                 self._checked = True
 
     def release(self) -> None:
@@ -248,7 +278,8 @@ def take_lease(
             propagates.
 
     Returns:
-        ``(check, release)``: verifies the lease on first use; releases it.
+        ``(check, release)``: verifies the lease on first use, unless the acquisition
+        verified it within ``RECENTLY_VERIFIED_SECONDS`` (ITL-1901); releases it.
 
     Raises:
         LeaseBusyError: If another writer holds the dataset.
@@ -260,13 +291,17 @@ def take_lease(
     def claimed(lease: spiraldb_lease.Lease) -> None:
         checked = False
         lock = threading.Lock()
+        # Called once the acquisition verified the claim.
+        verified_at = _clock()
 
         def check() -> None:
             nonlocal checked
             require_same_process(lease.pid)
             with lock:
                 if not checked:
-                    spiraldb_lease.check(client, lease)
+                    # Interim (ITL-1901): skipped within RECENTLY_VERIFIED_SECONDS of
+                    # the acquisition's own verification.
+                    _verify_unless_recent(client, lease, verified_at)
                     checked = True
 
         def release() -> None:
