@@ -42,6 +42,7 @@ from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
     graph_hash,
+    isolated_identity_chains,
     track_binding_dependency,
 )
 from orcapod.core.operators.drop_nulls import _without_none  # pyright: ignore[reportPrivateUsage]  # DropNulls' rule for removing None from a type, shared, never copied
@@ -791,7 +792,12 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """Use the declared slot name and follow the binding to a concrete source."""
         if not walk.include_sources:
             return self.name, None
-        bound = self._bound_stream()
+        return self._binding_identity_leaf(walk, self._bound_stream())
+
+    def _binding_identity_leaf(
+        self, walk: IdentityWalkProtocol, bound: StreamProtocol | None
+    ) -> tuple[str, ContentHash | None]:
+        """Resolve the source identity of a slot with the given binding."""
         if bound is None:
             return self.name, None
         if isinstance(bound, RootSource):
@@ -1781,7 +1787,7 @@ def prospective_source_bindings(
         {id(slot): (source, form) for slot, source, form in bindings}
     )
     try:
-        with isolated_schema_predictions():
+        with isolated_schema_predictions(), isolated_identity_chains():
             yield
     finally:
         _prospective_bindings.reset(token)
@@ -1995,7 +2001,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         return self._bound_source
 
     def _schema_binding(self) -> _SourceBinding:
-        """Use the candidate for schema checks while identities keep the live binding."""
+        """Use the candidate for schema checks during storage validation."""
         bindings = _prospective_bindings.get()
         if bindings is not None and (binding := bindings.get(id(self))) is not None:
             return binding
@@ -2155,13 +2161,14 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     def _identity_leaf(
         self, walk: IdentityWalkProtocol
     ) -> tuple[str, ContentHash | None]:
-        """Read the slot's polling digest when it matches the binding's hasher."""
+        """Resolve the proposed or live source identity for this slot."""
+        if not walk.include_sources:
+            return self.name, None
+        bindings = _prospective_bindings.get()
+        if bindings is not None and (binding := bindings.get(id(self))) is not None:
+            return self._binding_identity_leaf(walk, binding[0])
         bound = self._bound_source
-        if (
-            type(self) is SourceJobNode
-            and walk.include_sources
-            and isinstance(bound, RootSource)
-        ):
+        if type(self) is SourceJobNode and isinstance(bound, RootSource):
             cached = self._memoized_polling_content_hash(
                 bound, bound.data_context.semantic_hasher
             )
@@ -2182,7 +2189,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     def identity_structure(self) -> Any:
         """Use the bound source's equality preimage, or the declaration's if unbound."""
         track_binding_dependency(self)
-        source = self._bound_stream()
+        source, _ = self._schema_binding()
         if source is not None:
             return source.identity_structure()
         return super().identity_structure()

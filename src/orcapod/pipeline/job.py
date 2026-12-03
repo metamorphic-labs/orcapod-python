@@ -722,8 +722,9 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         bindings and database as they were.
 
         When *database* or *result_database* is provided and differs from the
-        current one, storage is checked with the proposed source bindings. Once
-        the checks pass, all job nodes receive live database references immediately.
+        current one, storage paths and schemas are checked with the proposed source
+        bindings. Once the checks pass, all job nodes receive live database references
+        immediately.
 
         Args:
             sources: Mapping of ``SourceNode.name`` → concrete source.
@@ -793,8 +794,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         database_views = None
         if database_changed and new_database is not None:
             database_views = self._database_views(new_database, new_result_database)
-            # A replacement can reveal Arrow types that the old source could not
-            # predict. Check the candidate graph before committing any bindings.
+            # A replacement can change content-scoped paths and reveal Arrow types.
+            # Check the candidate graph before committing any bindings.
             with prospective_source_bindings(prepared):
                 self._require_storable_tables(*database_views)
 

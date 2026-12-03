@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.operators import SelectDataColumns
@@ -1791,26 +1792,106 @@ def _arranged(table: pa.Table, reverse: bool) -> pa.Table:
     return table.select(list(reversed(table.column_names))) if reverse else table
 
 
-@pytest.mark.usefixtures("root")
-def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("kind", ["function", "operator"])
+def test_bind_checks_the_replacement_content_scoped_path(
+    kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The candidate path policy sees the replacement source's instance hash."""
+    original = ArrowTableSource(
+        _rows(), tag_columns=["unit", "trial"], tag_only_columns=True, source_id="old"
+    )
+    replacement = ArrowTableSource(
+        _rows(2), tag_columns=["unit", "trial"], tag_only_columns=True, source_id="new"
+    )
+    old_database = InMemoryArrowDatabase()
+    database = InMemoryArrowDatabase().at("replacement")
+    with PipelineJob(name=JOB, database=old_database) as job:
+        if kind == "function":
+            combine.pod(original, label="checked")
+        else:
+            SelectDataColumns(["x", "y"])(original, label="checked")
+
+    slot = next(node for node in job.nodes.values() if isinstance(node, SourceJobNode))
+    node = job.nodes["checked"]
+    assert isinstance(node, (FunctionJobNode, OperatorJobNode))
+    if isinstance(node, OperatorJobNode):
+        node.attach_databases(old_database.at(JOB), cache_mode=CacheMode.LOG)
+    monkeypatch.setattr(node, "_table_scope", "content_hash")
+    monkeypatch.setattr(node, "_node_identity_path_cache", None)
+    old_path = node.node_identity_path
+    old_attachment = node._pipeline_database  # pyright: ignore[reportPrivateUsage]
+    old_generation = slot.binding_generation
+    old_modified = slot.last_modified
+    paths: list[tuple[str, ...]] = []
+    refuse_new_path = True
+
+    def check_path(db: InMemoryArrowDatabase, record_path: tuple[str, ...]) -> None:
+        identity_path = record_path[:-1]
+        if not any(part.startswith("instance:") for part in identity_path):
+            return
+        assert db.base_path == ("replacement", JOB)
+        paths.append(identity_path)
+        if refuse_new_path and identity_path != old_path:
+            raise ValueError("replacement path refused")
+
+    monkeypatch.setattr(
+        InMemoryArrowDatabase, "require_storable_path", check_path, raising=False
+    )
+    with pytest.raises(ValueError, match=r"Node 'checked': replacement path refused"):
+        job.bind({slot.name: replacement}, database)
+
+    assert job.database is old_database
+    assert job.sources[slot.name] is original
+    assert slot.bound_source is original
+    assert slot.binding_generation == old_generation
+    assert slot.last_modified == old_modified
+    assert node.node_identity_path == old_path
+    assert node._pipeline_database is old_attachment  # pyright: ignore[reportPrivateUsage]
+
+    refuse_new_path = False
+    job.bind({slot.name: replacement}, database)
+    assert job.database is database
+    assert job.sources[slot.name] is replacement
+    assert slot.bound_source is replacement
+    assert slot.binding_generation == old_generation + 1
+    new_path = node.node_identity_path
+    assert new_path != old_path
+    assert paths == [new_path, new_path]
+    attachment = node._pipeline_database  # pyright: ignore[reportPrivateUsage]
+    assert attachment is not None
+    assert attachment.base_path == ("replacement", JOB)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+@pytest.mark.parametrize("order", [("first", "second"), ("second", "first")])
+def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
+    entry: str, order: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A storage refusal at the second operator leaves both slots and attachments intact."""
+
     def source(source_id: str, table: pa.Table) -> ArrowTableSource:
+        tags = ["unit", "trial"]
+        if order[0] == "second":
+            table = _arranged(table, True)
+            tags.reverse()
         return ArrowTableSource(
             table,
-            tag_columns=["unit", "trial"],
+            tag_columns=tags,
             tag_only_columns=True,
             source_id=source_id,
         )
 
     table = _rows()
-    original = source("original", table)
+    originals = {name: source(name, table) for name in order}
     marked_field = table.schema.field("x").with_metadata({b"output": b"duration"})
     unsupported = source(
         "unsupported",
         table.set_column(table.schema.get_field_index("x"), marked_field, table["x"]),
     )
-    corrected = source("corrected", table)
+    corrected: dict[str, StreamProtocol] = {
+        name: source(f"{name}-corrected", table) for name in order
+    }
     old_database = InMemoryArrowDatabase()
     old_result_database = InMemoryArrowDatabase()
     old_context = ExecutionContext()
@@ -1823,61 +1904,85 @@ def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
         result_database=old_result_database,
         execution_context=old_context,
     ) as job:
-        SelectDataColumns(["x"])(original, label="selected")
-        combine.pod(original, label="combined")
+        for name, original in originals.items():
+            SelectDataColumns(["x", "y"])(original, label=f"select-{name}")
+        combine.pod(originals["first"], label="combined")
 
-    slot = next(node for node in job.nodes.values() if isinstance(node, SourceJobNode))
-    node = job.nodes["selected"]
-    assert isinstance(node, OperatorJobNode)
+    slots = {
+        node.name: node
+        for node in job.nodes.values()
+        if isinstance(node, SourceJobNode)
+    }
+    assert set(slots) == set(order)
+    operators = {
+        node.label.removeprefix("select-"): node
+        for node in job.nodes.values()
+        if isinstance(node, OperatorJobNode)
+    }
+    checked_order = tuple(operators)
+    assert set(checked_order) == set(order)
     old_attachment = old_database.at(JOB)
-    node.attach_databases(old_attachment, cache_mode=CacheMode.LOG)
-    old_generation = slot.binding_generation
-    old_modified = slot.last_modified
-    old_hash = node.content_hash()
-
-    # The original source cannot predict its rows. For the other sources the
-    # synthetic operator prediction uses field metadata, which preserves slot fit.
-    monkeypatch.setattr(original, "_typed_zero_row_table", lambda: None)
-    predict_normal_output = node._typed_zero_row_table  # pyright: ignore[reportPrivateUsage]
-
-    def predict_output() -> pa.Table | None:
-        zero_rows = typed_zero_row_table(slot)
-        if zero_rows is None:
-            return None
-        if zero_rows.schema.field("x").metadata == {b"output": b"duration"}:
-            return pa.schema(
-                [pa.field("x", pa.large_list(pa.duration("us")))]
-            ).empty_table()
-        return predict_normal_output()
-
-    monkeypatch.setattr(node, "_typed_zero_row_table", predict_output)
-
-    with pytest.raises(UnstorableColumnError, match="'x'"):
-        job.bind(
-            {slot.name: unsupported}, database, context, result_database=result_database
+    old_state = {
+        name: (
+            slot.binding_generation,
+            slot.last_modified,
+            operators[name].content_hash(),
         )
+        for name, slot in slots.items()
+    }
+    checked: list[str] = []
+    for name, node in operators.items():
+        node.attach_databases(old_attachment, cache_mode=CacheMode.LOG)
+        monkeypatch.setattr(originals[name], "_typed_zero_row_table", lambda: None)
 
+        # Arrow metadata changes the synthetic output without changing slot fit.
+        def predict_output(
+            slot: SourceJobNode = slots[name],
+            normal: Callable[[], pa.Table | None] = node._typed_zero_row_table,  # pyright: ignore[reportPrivateUsage]
+        ) -> pa.Table | None:
+            zero_rows = typed_zero_row_table(slot)
+            if zero_rows is None:
+                return None
+            checked.append(slot.name)
+            if zero_rows.schema.field("x").metadata == {b"output": b"duration"}:
+                return pa.schema(
+                    [pa.field("x", pa.large_list(pa.duration("us")))]
+                ).empty_table()
+            return normal()
+
+        monkeypatch.setattr(node, "_typed_zero_row_table", predict_output)
+
+    refused = checked_order[-1]
+    proposed = dict(corrected)
+    proposed[refused] = unsupported
+    with pytest.raises(UnstorableColumnError, match=f"select-{refused}.*'x'"):
+        job.bind(proposed, database, context, result_database=result_database)
+
+    assert tuple(checked) == checked_order
     assert job.database is old_database
     assert job.result_database is old_result_database
     assert job.execution_context is old_context
-    assert job.sources[slot.name] is original
-    assert slot.bound_source is original
-    assert slot.binding_generation == old_generation
-    assert slot.last_modified == old_modified
-    assert node.content_hash() == old_hash
-    assert node._pipeline_database is old_attachment  # pyright: ignore[reportPrivateUsage]
+    for name, slot in slots.items():
+        node = operators[name]
+        assert job.sources[name] is originals[name]
+        assert slot.bound_source is originals[name]
+        assert (slot.binding_generation, slot.last_modified, node.content_hash()) == (
+            old_state[name]
+        )
+        assert node._pipeline_database is old_attachment  # pyright: ignore[reportPrivateUsage]
 
-    job.bind({slot.name: corrected}, database, context, result_database=result_database)
+    job.bind(corrected, database, context, result_database=result_database)
     assert job.database is database
     assert job.result_database is result_database
     assert job.execution_context is context
-    assert job.sources[slot.name] is corrected
-    assert slot.bound_source is corrected
-    assert slot.binding_generation == old_generation + 1
-    attachment = node._pipeline_database  # pyright: ignore[reportPrivateUsage]
-    assert isinstance(attachment, ConnectorArrowDatabase)
-    assert attachment.base_path == (JOB,)
-    _ = job.run()
+    for name, slot in slots.items():
+        assert job.sources[name] is corrected[name]
+        assert slot.bound_source is corrected[name]
+        assert slot.binding_generation == old_state[name][0] + 1
+        attachment = operators[name]._pipeline_database  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(attachment, ConnectorArrowDatabase)
+        assert attachment.base_path == (JOB,)
+    _run(job, entry)
     assert _database_tables()
     assert result_database.list_table_paths()
     assert old_database.list_table_paths() == []
