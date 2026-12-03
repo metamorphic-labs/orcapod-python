@@ -47,6 +47,7 @@ from orcapod.databases.spiraldb_schema_table import (
     SchemaTable,
     compared_columns,
     describe_difference,
+    vortex_encodings,
 )
 from orcapod.databases.spiraldb_sign_in import require_sign_in, saved_login_path
 from orcapod.databases.spiraldb_writable_registry import register_writable_connector
@@ -1579,6 +1580,14 @@ class SpiralDBConnector:
                 f"row in {SCHEMA_TABLE}: "
                 f"{describe_difference(found, row.schema)}"
             )
+        for reported_field, recorded_field in zip(found, row.schema, strict=True):
+            if tuple(vortex_encodings(reported_field)) != tuple(
+                vortex_encodings(recorded_field)
+            ):
+                raise TableSchemaError(
+                    f"Vortex encoding metadata for column {reported_field.name!r} "
+                    f"in version {table.version_id} differs from its row in {SCHEMA_TABLE}"
+                )
         return row.schema
 
     def _reading(

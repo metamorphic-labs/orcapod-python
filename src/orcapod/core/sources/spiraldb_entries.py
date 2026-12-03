@@ -46,6 +46,10 @@ from orcapod.databases.spiraldb_connector import (
     scan_one_key,
     sign_in_scope,
 )
+from orcapod.databases.spiraldb_schema_table import (
+    VORTEX_EXTENSION_PREFIX,
+    vortex_encodings,
+)
 from orcapod.errors import SpiralDBEntryMissingError
 from orcapod.logical_types.spiraldb_entry_type import (
     SPIRALDB_ENTRY_STORAGE,
@@ -55,26 +59,9 @@ from orcapod.logical_types.spiraldb_entry_type import (
 )
 from orcapod.types import ContentHash
 
-ENCODING_PREFIX = "vortex."
-"""The extension names of the encodings presented as references: Vortex's own."""
-
 _EXTENSION_NAME_KEY = b"ARROW:extension:name"
 
 _FRACTION_DIGITS = {"s": 0, "ms": 3, "us": 6, "ns": 9}
-
-
-def _encodings(field: pa.Field[Any]) -> Iterator[str]:
-    """Yield the Vortex encoding names on ``field`` and on its children, at any depth."""
-    name = (field.metadata or {}).get(_EXTENSION_NAME_KEY)
-    if name is not None:
-        text = name.decode("utf-8", errors="backslashreplace")
-        if text.startswith(ENCODING_PREFIX):
-            yield text
-    arrow_type = field.type
-    if isinstance(arrow_type, pa.DictionaryType):
-        yield from _encodings(pa.field(field.name, arrow_type.value_type))
-    for index in range(arrow_type.num_fields):
-        yield from _encodings(arrow_type.field(index))
 
 
 def encoded_columns(schema: pa.Schema) -> dict[str, tuple[str, ...]]:
@@ -92,7 +79,12 @@ def encoded_columns(schema: pa.Schema) -> dict[str, tuple[str, ...]]:
     """
     found: dict[str, tuple[str, ...]] = {}
     for field in schema:
-        names = sorted(set(_encodings(field)))
+        names = sorted(
+            {
+                name.decode("utf-8", errors="backslashreplace")
+                for _, name, _ in vortex_encodings(field)
+            }
+        )
         if names:
             found[field.name] = tuple(names)
     return found
@@ -103,9 +95,7 @@ def _without_encodings(field: pa.Field[Any]) -> pa.Field[Any]:
     depth; every other field, type and metadata unchanged."""
     metadata = dict(field.metadata or {})
     name = metadata.get(_EXTENSION_NAME_KEY)
-    if name is not None and name.decode("utf-8", errors="replace").startswith(
-        ENCODING_PREFIX
-    ):
+    if name is not None and name.startswith(VORTEX_EXTENSION_PREFIX):
         metadata = {k: v for k, v in metadata.items() if not k.startswith(b"ARROW:")}
     arrow_type = field.type
     if pa.types.is_struct(arrow_type):

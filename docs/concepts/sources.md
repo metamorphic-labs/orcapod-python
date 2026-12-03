@@ -1132,7 +1132,9 @@ as **references** to its entries, one per row:
   is made or a credential taken (`SpiralDBEntry.prefetch` included): build a source of
   that service first, or pass a client of it (`entry.read(client=...)`). A process forked
   from one that reached an address trusts it too, as the same program with the same
-  credentials, but holds none of its parent's clients or entries.
+  credentials, but holds none of its parent's clients or entries. The address check controls
+  where Orcapod uses the worker's sign-in. Accept references only from producers you trust
+  to select data the worker can read, including the table, version, key, and column.
 - When the version no longer holds a row with the key, or the table or that exact
   version no longer exists, `entry.read()` raises `orcapod.errors.SpiralDBEntryMissingError`
   (a `LookupError`) naming the reference; a newer version is never read in its place.
@@ -1150,7 +1152,8 @@ import orcapod as op
 from orcapod import function_pod
 from orcapod.sources import SpiralDBTableSource
 
-# "vector" and "embeddings" are encoded; "rate" is a plain column.
+# "vector" and "embeddings" are encoded and this sample requires non-null cells.
+# "rate" is a nullable plain column.
 items = SpiralDBTableSource("my-project-123456", "items")
 
 
@@ -1158,9 +1161,14 @@ items = SpiralDBTableSource("my-project-123456", "items")
 def summarize(
     vector: op.SpiralDBEntry, embeddings: op.SpiralDBEntry, rate: float | None
 ) -> tuple[float, int]:
-    norm = vector.read().column("vector")[0].as_py()["block_0"]["norms"]
-    count = embeddings.read().column("embeddings")[0].as_py()["count"]
-    return norm * (rate or 1.0), count
+    vector_value = vector.read().column("vector")[0].as_py()
+    embedding_value = embeddings.read().column("embeddings")[0].as_py()
+    if vector_value is None:
+        raise ValueError("vector must be non-null")
+    if embedding_value is None:
+        raise ValueError("embeddings must be non-null")
+    norm = vector_value["block_0"]["norms"]
+    return norm * (1.0 if rate is None else rate), embedding_value["count"]
 
 
 summaries = summarize.pod(items.select_data_columns(["vector", "embeddings", "rate"]))
@@ -1175,7 +1183,10 @@ the entry it names (its value, bit for bit, and its encoding's extension name an
 parameters), not of the reference's fields. When a run's check (`check_for_new_data()`)
 pins a newer table version, unchanged entry content keeps the same hash. The function pod
 can reuse a stored result when all inputs used for cache lookup also match, including plain
-inputs such as `rate`. Hashing needs the content, so a job first reads the entries it is
+inputs such as `rate`. References with equal content can reuse a result across different
+keys, versions, or columns. If the result depends on a locator field such as `entry.key`,
+pass that locator field as a separate plain input so it participates in cache lookup.
+Hashing needs the content, so a job first reads the entries it is
 about to hash, together: one SpiralDB scan per table version for the rows a function node
 takes at once (all its input rows on the synchronous path and in a load-only run,
 `run(load_only=True)`, on either path; when an asynchronous run executes, the rows that
@@ -1184,11 +1195,11 @@ of 256 and 1 keys), and hashes those rows from what that scan read. The
 bound is per function-node batch, not per batch a source reads. The references a
 function returns are read the same way before its results are recorded (each result's
 hash is part of its record): one scan per table version for the results a node holds at
-once (up to 256 on the synchronous path under `continue`, one at a time under
-`fail_fast`, so the first failure stops the run before a later row is computed; on the
-asynchronous path the results that have arrived, at most 256, under either policy, so
-under `fail_fast` the results computed beside a failing one are read with it before the
-run stops). Such a row is reported as ended only
+once. Synchronous runs can hold up to 256 results under `continue`. Under `fail_fast`
+or for a function that takes an invocation context to deliver side effects, a synchronous
+run finishes one row before computing the next. An asynchronous run reads up to 256
+results that have arrived under either policy. Under `fail_fast`, this can include
+results computed beside a failing one. A row is reported as ended only
 once its result is hashed and recorded. A node whose inputs hold no reference takes its
 rows one by one, as before. The entries read also stay in a cache for the process, per sign-in (up to a
 million hashes and 256 MiB charged for them, and 512 MiB of values, least recently used
@@ -1215,7 +1226,9 @@ the run); so does a returned reference whose entry cannot be read. Any other err
 failed scan, a refused service address, a reference to a column the table's version does
 not have, which concerns that reference only) stops the run, whatever the policy: for an input,
 at the first row whose hash needs that entry, with the column named; for a returned
-reference, at the row whose result names it, after the rows before it are recorded.
+reference, at the row whose result names it. The run keeps results recorded before it
+stops. On the asynchronous path, results reach the recorder in arrival order, so an
+earlier input row can still be computing when a later row stops the run.
 
 **A source over references needs a source id.** A source built from a table, rows or
 Python values that hold `SpiralDBEntry` references (an `ArrowTableSource`, `DictSource`,

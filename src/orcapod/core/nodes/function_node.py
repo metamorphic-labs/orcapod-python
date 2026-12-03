@@ -117,7 +117,6 @@ from orcapod.utils.database_errors import (
     database_write_path,
     keep_database_error,
     keep_run_error,
-    database_error_of,
 )
 from orcapod.protocols.core_protocols import (
     FunctionPodProtocol,
@@ -3097,8 +3096,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         its place in the node's rows wait until up to ``_PREFETCH_ROWS`` rows (cache
         hits and repeats included) are held, whose results' references are then fetched together, one scan per
         table version. The rows keep their input order. Under ``fail_fast`` each row
-        is finished before the next one runs, so the first failure stops the run
-        before any later row is computed. A repeated input whose first occurrence is
+        is finished before the next one runs. Side-effecting functions also finish
+        each row before delivering the next. A repeated input whose first occurrence is
         still held ends with that occurrence's outcome. Only a result that names a
         missing entry is a failed row; any other error raised while hashing a result
         stops the run, after the rows held before it are finished.
@@ -3107,6 +3106,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             How many rows failed.
         """
         failed = 0
+        finish_each_row = error_policy == "fail_fast" or self._delivers_side_effects
         held: list[_HeldRow] = []
         pending_results: dict[bytes, _HeldRow] = {}
         # The node's end is reported once, by whichever failure ends the run first.
@@ -3203,6 +3203,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 self.data_context.semantic_hasher,
             ):
                 for index, row in enumerate(rows):
+                    row_error = missing.get(row.instance_id)
                     if row.record is not None:
                         deferred = pending[row.record]
                         try:
@@ -3212,22 +3213,26 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         except SpiralDBEntryMissingError as exc:
                             # Not reused: a repeat of this input fails with it.
                             missing[row.instance_id] = exc
-                            crash(row.tag, row.data, exc)
-                            failed += 1
-                            continue
+                            row_error = exc
                         except Exception as exc:
                             stop(row.tag, row.data, exc, rows[index + 1 :])
                             raise
-                        self._cache_output_data(
-                            row.instance_id, row.tag_out, row.result
+                        else:
+                            self._cache_output_data(
+                                row.instance_id, row.tag_out, row.result
+                            )
+                    try:
+                        if row_error is not None:
+                            crash(row.tag, row.data, row_error)
+                            failed += 1
+                            continue
+                        ctx_obs.on_data_end(
+                            node_label, row.tag, row.data, row.result, cached=row.cached
                         )
-                    elif row.instance_id in missing:
-                        crash(row.tag, row.data, missing[row.instance_id])
-                        failed += 1
-                        continue
-                    ctx_obs.on_data_end(
-                        node_label, row.tag, row.data, row.result, cached=row.cached
-                    )
+                    except Exception as exc:
+                        # The current row was already reported to the observer.
+                        abort(rows[index + 1 :], exc)
+                        raise
                     emitted_entry_ids.append(row.instance_id)
                     if row.result is not None:
                         output.append((row.tag_out, row.result))
@@ -3263,7 +3268,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     held.append(
                         _HeldRow(tag, data, instance_id, tag_out, result, None, True)
                     )
-                    if error_policy == "fail_fast" or len(held) >= _PREFETCH_ROWS:
+                    if finish_each_row or len(held) >= _PREFETCH_ROWS:
                         finish()
                     continue
                 pkt_logger = ctx_obs.create_data_logger(tag, data)
@@ -3298,7 +3303,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 held.append(row)
                 if record is not None:
                     pending_results[instance_id] = row
-                if error_policy == "fail_fast" or len(held) >= _PREFETCH_ROWS:
+                if finish_each_row or len(held) >= _PREFETCH_ROWS:
                     finish()
             finish()
         finally:
@@ -5746,13 +5751,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             )
                     held_ends.clear()
                     # The node ends for the observer before it raises, as in execute;
-                    # a failing observer must not replace a database error on its way out.
-                    with keep_database_error(
-                        database_error_of(run_error), "Observer on_node_end"
-                    ):
+                    # a failing observer must preserve the original run error.
+                    with keep_run_error(run_error, "Observer on_node_end"):
                         ctx_obs.on_node_end(node_label, node_hash)
             finally:
-                # Also when the observer raised instead, as execute commits then.
                 self._commit_after_failure(run_error)
                 # A run that raised defines no rows: the node reads as one with no
                 # run, as on the sync path.

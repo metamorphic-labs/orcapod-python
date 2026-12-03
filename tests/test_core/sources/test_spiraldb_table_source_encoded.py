@@ -33,6 +33,7 @@ from orcapod.errors import (
     ProvisionalHashWarning,
     SpiralDBEntryMissingError,
 )
+from orcapod.invocation import InvocationContext
 from orcapod.logical_types.provisional import reset_provisional_warnings
 from orcapod.logical_types.spiraldb_entry_type import (
     LogicalSpiralDBEntry,
@@ -152,6 +153,54 @@ def _source(name: str = "encoded", **kwargs: Any) -> SpiralDBTableSource:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return SpiralDBTableSource(_PROJECT, name, tag_only_columns=True, **kwargs)
+
+
+@pytest.mark.parametrize("column", ["vector", "embeddings"])
+@pytest.mark.parametrize("change", ["missing", "name", "parameters"])
+def test_a_schema_record_cannot_hide_or_change_an_encoding(
+    stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, column: str, change: str
+) -> None:
+    """Reject a conflicting schema record even when the storage types agree."""
+    from orcapod.databases.spiraldb_schema_table import (
+        FROM_SERVICE,
+        SchemaRow,
+        SchemaTable,
+    )
+    from orcapod.errors import TableSchemaError
+
+    external = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.encoded")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        table = fake_spiral_sdk.FakeClient().keyed_table_by_id(external.table_id)
+    reported = table.schema()
+    field = reported.field(column)
+    encoded_field = field if column == "vector" else field.type.field("model_a")
+    metadata: dict[bytes | str, bytes | str] = {**_ENCODING}
+    if change == "missing":
+        metadata.clear()
+    elif change == "name":
+        metadata[b"ARROW:extension:name"] = b"vortex.other"
+    else:
+        metadata[b"ARROW:extension:metadata"] = b"changed"
+    changed = encoded_field.with_metadata(metadata)
+    if column == "embeddings":
+        changed = field.with_type(pa.struct([changed, field.type.field("count")]))
+    recorded = reported.set(reported.get_field_index(column), changed)
+    row = SchemaRow(
+        str(table.resource_id),
+        "encoded",
+        tuple(table.key_columns),
+        recorded.serialize().to_pybytes(),
+        FROM_SERVICE,
+        int(str(table.version_id)),
+    )
+
+    def lookup(_self: SchemaTable, table_id: str) -> SchemaRow | None:
+        return row if table_id == row.table_id else None
+
+    monkeypatch.setattr(SchemaTable, "row", lookup)
+    with pytest.raises(TableSchemaError, match=rf"Vortex encoding metadata.*{column}"):
+        _source()
 
 
 def _table(source: SpiralDBTableSource, **kwargs: Any) -> pa.Table:
@@ -1462,6 +1511,7 @@ def test_a_service_this_process_never_reached_is_refused_before_signing_in(
 
     given = fake_spiral_sdk.FakeClient()
     assert others[0].read(client=given).equals(entries[0].read(client=given))
+    assert "Accept references only from producers you trust" in _source_guide()
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
@@ -1852,12 +1902,23 @@ def test_a_fetch_error_propagates_as_from_the_row_hash(
     )
 
 
-def _documented_sample() -> str:
-    """The SpiralDB reference sample of ``docs/concepts/sources.md``."""
+def _source_guide() -> str:
+    """Read the published source guide from the checkout."""
     page = Path(__file__).parents[3] / "docs" / "concepts" / "sources.md"
-    blocks = page.read_text().split("```python\n")[1:]
+    return page.read_text()
+
+
+def _run_documented_sample() -> dict[str, Any]:
+    """Run the SpiralDB reference sample against the fake service."""
+    blocks = _source_guide().split("```python\n")[1:]
     sample = next(b.split("```")[0] for b in blocks if "op.SpiralDBEntry" in b)
-    return sample
+    assert 'SpiralDBTableSource("my-project-123456", "items")' in sample
+    namespace: dict[str, Any] = {}
+    exec(  # noqa: S102  # the documentation's own sample, against the fake
+        sample.replace('"my-project-123456", "items"', f'"{_PROJECT}", "encoded"'),
+        namespace,
+    )
+    return namespace
 
 
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
@@ -1870,17 +1931,18 @@ def test_the_documented_sample_runs(
     from orcapod import PipelineJob
     from orcapod.databases import DeltaTableDatabase
 
-    sample = _documented_sample()
-    assert 'SpiralDBTableSource("my-project-123456", "items")' in sample
-    namespace: dict[str, Any] = {}
+    _rewrite_column([True, True, True], "rate", pa.array([0.0, None, 2.5]))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        exec(  # noqa: S102  # the documentation's own sample, against the fake
-            sample.replace('"my-project-123456", "items"', f'"{_PROJECT}", "encoded"'),
-            namespace,
-        )
+        namespace = _run_documented_sample()
         table = namespace["summaries"].as_table()
-    assert sorted(table.column("count").to_pylist()) == [10, 20, 30]
+    assert dict(
+        zip(_values(table, "count"), _values(table, "first_norm"), strict=True)
+    ) == {
+        10: 0.0,
+        20: 2.25,
+        30: 0.3125,
+    }
 
     job = PipelineJob(name="doc", database=DeltaTableDatabase(tmp_path / "db"))
     with job:
@@ -1902,7 +1964,7 @@ def test_the_documented_sample_runs(
         original = items.as_table()
         original_version = items.pinned_version
         before = {name: _entries(original, name) for name in ("vector", "embeddings")}
-        _rewrite_column([True, True, True], "rate", pa.array([1.0, 1.5, 2.5]))
+        _rewrite_column([True, True, True], "rate", pa.array([1.0, None, 2.5]))
         assert items.check_for_new_data()
         updated = items.as_table()
         updated_version = items.pinned_version
@@ -1924,7 +1986,66 @@ def test_the_documented_sample_runs(
             result.column("first_norm").to_pylist(),
             strict=True,
         )
-    ) == {10: 1.5, 20: 3.375, 30: 0.3125}
+    ) == {10: 1.5, 20: 2.25, 30: 0.3125}
+
+
+@pytest.mark.parametrize("column", ["vector", "embeddings"])
+def test_the_documented_sample_explains_null_encoded_cells(
+    stored: dict[str, Any], column: str
+) -> None:
+    """Reject a null decoded cell with the sample's column-specific error."""
+    values = stored[column]
+    nullable = pa.array([None], type=values.type)
+    _rewrite_column([True] * 3, column, pa.concat_arrays([nullable, values.slice(1)]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match=rf"{column} must be non-null"):
+            _run_documented_sample()["summaries"].as_table()
+
+
+def test_a_locator_input_distinguishes_equal_entry_content(
+    stored: dict[str, Any], tmp_path: Path
+) -> None:
+    """Pass the locator separately when it changes the result for equal content."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+
+    _rewrite_column([True] * 3, "vector", stored["vector"].take(pa.array([0, 0, 2])))
+    entries = _entries(_table(_source()), "vector")[:2]
+    assert entries[0].key != entries[1].key
+    assert entries[0].content_hash() == entries[1].content_hash()
+    rows: Any = [
+        {"id": i, "vector": entry, "locator": entry.key}
+        for i, entry in enumerate(entries)
+    ]
+
+    @function_pod(output_keys="location")
+    def from_entry(vector: SpiralDBEntry) -> str:
+        return vector.key
+
+    @function_pod(output_keys="location")
+    def from_locator(vector: SpiralDBEntry, locator: str) -> str:
+        assert vector.key == locator
+        return locator
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        source = DictSource(
+            rows, tag_columns=["id"], tag_only_columns=True, source_id="locator"
+        )
+        job = PipelineJob(name="locator", database=DeltaTableDatabase(tmp_path / "db"))
+        with job:
+            from_entry.pod(source.select_data_columns(["vector"]), label="entry")
+            from_locator.pod(source, label="locator")
+        result = _run(job, "sync")
+        locations = job.nodes["locator"].as_table().sort_by("id")
+    assert result.nodes["entry"].computed == 1
+    assert result.nodes["locator"].computed == 2
+    assert _values(locations, "location") == [entry.key for entry in entries]
+    assert "pass that locator field as a separate plain input" in " ".join(
+        _source_guide().split()
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -2687,7 +2808,7 @@ def test_fail_fast_keeps_a_missing_input_error_when_the_crash_observer_raises(
 
         def on_node_end(self, node: str, *args: Any, **kwargs: Any) -> None:
             super().on_node_end(node, *args, **kwargs)
-            if node == "size" and orchestrator == "sync":
+            if node == "size":
                 raise RuntimeError("synthetic node-end observer failure")
 
     job = PipelineJob(
@@ -2705,8 +2826,7 @@ def test_fail_fast_keeps_a_missing_input_error_when_the_crash_observer_raises(
     assert all("synthetic crash observer failure" not in str(error) for error in chain)
     notes = [note for error in chain for note in getattr(error, "__notes__", [])]
     assert any("synthetic crash observer failure" in note for note in notes)
-    if orchestrator == "sync":
-        assert any("synthetic node-end observer failure" in note for note in notes)
+    assert any("synthetic node-end observer failure" in note for note in notes)
     assert events.terminal("size")["1"] == ["data_crash"]
     assert events.ends_last("size")
 
@@ -2969,6 +3089,167 @@ def test_a_hash_that_aborts_a_sync_batch_ends_every_row_held_behind_it(
     assert events.ends_last("pick")
 
 
+@pytest.mark.parametrize("callback", ["on_data_end", "on_data_crash"])
+def test_a_sync_observer_failure_ends_the_held_tail(
+    stored: dict[str, Any], tmp_path: Path, callback: str
+) -> None:
+    """Report each held row once, preserving the observer failure."""
+    entries = _entries(_table(_source()), "vector")
+    if callback == "on_data_crash":
+        entries[0] = _missing_reference(entries[0])
+    calls: list[int] = []
+    job = _picking_job(tmp_path, entries, calls)
+    failure = RuntimeError("synthetic row observer failure")
+
+    class FailingObserver(_CountingEvents):
+        """Record the callback before raising for the first row."""
+
+        def __getattr__(self, name: str) -> Any:
+            record = super().__getattr__(name)
+            if name != callback:
+                return record
+
+            def fail_first(node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+                record(node, tag, *args, **kwargs)
+                if node == "pick" and tag.as_dict()["id"] == 0:
+                    raise failure
+
+            return fail_first
+
+    events = FailingObserver()
+    with pytest.raises(RuntimeError, match="synthetic row observer failure") as raised:
+        _run_observed(job, "sync", "continue", events)
+    assert raised.value is failure
+    assert calls == [0, 1, 2]
+    assert events.terminal("pick") == {
+        "0": [callback.removeprefix("on_")],
+        "1": ["data_crash"],
+        "2": ["data_crash"],
+    }
+    assert events.ends_last("pick")
+
+
+@pytest.mark.parametrize("first_failure", ["record", "missing"])
+def test_a_sync_side_effect_stops_at_its_fatal_record_write(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_failure: str,
+) -> None:
+    """Finish each delivery before invoking the next, honoring the failure policy."""
+    from orcapod import PipelineJob
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.errors import OrcapodDatabaseError
+    from orcapod.sources import DictSource
+
+    entries = _entries(_table(_source()), "vector")
+    delivered: list[int] = []
+    if first_failure == "missing":
+        entries[0] = _missing_reference(entries[0])
+
+    @function_pod(output_keys="ref", ctx_arg="ctx")
+    def deliver(slot: int, ctx: InvocationContext) -> SpiralDBEntry:
+        delivered.append(slot)
+        return entries[slot]
+
+    rows: Any = [{"id": i, "slot": i} for i in range(len(entries))]
+    job = PipelineJob(name="deliver", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        deliver.pod(
+            DictSource(rows, tag_columns=["id"], tag_only_columns=True), label="deliver"
+        )
+    if first_failure == "missing":
+        summary = _run(job, "sync", "continue")
+        assert summary.nodes["deliver"].failed == 1
+        assert delivered == [0, 1, 2]
+    else:
+
+        def fail_record(*args: Any, **kwargs: Any) -> None:
+            raise OrcapodDatabaseError("synthetic record failure")
+
+        monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", fail_record)
+        with pytest.raises(OrcapodDatabaseError, match="synthetic record failure"):
+            _run(job, "sync", "continue")
+        assert delivered == [0]
+
+
+def test_async_transport_failure_keeps_results_already_recorded(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later input can reach the recorder while an earlier input is still waiting."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+    from orcapod import PipelineJob
+    from orcapod.core.function_pod import FunctionPod
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+    from orcapod.types import PodConfig
+
+    table = _table(_source())
+    vector = _entries(table, "vector")[1]
+    embeddings = _entries(table, "embeddings")[2]
+    started = asyncio.Event()
+    recorded = asyncio.Event()
+    wait_for_cancellation = asyncio.Event()
+    interrupted: list[int] = []
+
+    async def pick(slot: int) -> SpiralDBEntry:
+        if slot == 0:
+            started.set()
+            try:
+                await asyncio.wait_for(wait_for_cancellation.wait(), timeout=10)
+            except asyncio.CancelledError:
+                interrupted.append(slot)
+                raise
+        if slot == 2:
+            await asyncio.wait_for(recorded.wait(), timeout=10)
+            return embeddings
+        await asyncio.wait_for(started.wait(), timeout=10)
+        return vector
+
+    class RecordGate(_CountingEvents):
+        """Release the failing result once row 1's record has been written."""
+
+        def on_data_end(self, node: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            self.__getattr__("on_data_end")(node, tag, *args, **kwargs)
+            if node == "pick" and tag.as_dict()["id"] == 1:
+                recorded.set()
+
+    scan_keys = spiraldb_entries.scan_keys
+
+    def fail_embeddings(table: Any, columns: Any, keys: Any) -> Any:
+        if "embeddings" in columns:
+            raise ConnectionError("synthetic transport failure")
+        return scan_keys(table, columns, keys)
+
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", fail_embeddings)
+    rows: Any = [{"id": i, "slot": i} for i in range(3)]
+    source = DictSource(rows, tag_columns=["id"], tag_only_columns=True)
+    job = PipelineJob(name="arrival", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        FunctionPod.from_fn(
+            pick, output_keys="ref", pod_config=PodConfig(max_concurrency=3)
+        )(source, label="pick")
+    events = RecordGate()
+    with pytest.raises(Exception) as raised:
+        _run_observed(job, "async", "continue", events)
+    assert any(
+        isinstance(error, ConnectionError) for error in _error_chain(raised.value)
+    )
+    assert interrupted == [0]
+    assert events.terminal("pick") == {"1": ["data_end"], "2": ["data_crash"]}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        job.run(load_only=True)
+        remaining = job.nodes["pick"].as_table()
+    assert _values(remaining, "id") == [1]
+    assert _entries(remaining, "ref") == [vector]
+    assert (
+        "On the asynchronous path, results reach the recorder in arrival order"
+        in " ".join(_source_guide().split())
+    )
+
+
 @pytest.mark.parametrize("error_policy", ["continue", "fail_fast"])
 def test_a_sync_node_end_observer_cannot_replace_the_hash_failure(
     stored: dict[str, Any],
@@ -3043,6 +3324,14 @@ def test_an_input_read_error_after_a_missing_entry(
     with job:
         size.pod(source, label="size")
     node: Any = job.nodes["size"]
+    real_hash = node.compute_instance_id
+    hashed: list[int] = []
+
+    def record_hash(tag: Any, data: Any) -> bytes:
+        hashed.append(tag.as_dict()["id"])
+        return real_hash(tag, data)
+
+    node.compute_instance_id = record_hash
 
     class Input:
         def __getattr__(self, name: str) -> Any:
@@ -3065,6 +3354,7 @@ def test_an_input_read_error_after_a_missing_entry(
         assert not any("synthetic input read failure" in str(e) for e in chain)
         assert events.terminal("size") == {"0": ["data_end"], "1": ["data_crash"]}
     else:
+        assert hashed == [0, 1]
         assert any("synthetic input read failure" in str(e) for e in chain)
 
 

@@ -1,7 +1,7 @@
 """The schema table of a SpiralDB dataset (ITL-1186).
 
-SpiralDB reports every top-level column and every struct field nullable and keeps no
-Arrow metadata, and spiral-sdk reads no key-value metadata of a table. So the schemas of a
+SpiralDB reports every top-level column and every struct field nullable, and
+spiral-sdk reads no key-value metadata of a table. The schemas of a
 dataset's tables are kept in one keyed table beside them, ``__orcapod_schemas__``, written
 by ``scripts/migrate_spiral_schemas.py``. It is the assumed behaviour: a table that
 disagrees with its row is refused, and nothing else is consulted.
@@ -24,7 +24,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import cached_property
@@ -45,6 +45,7 @@ FORMAT_VERSION = 1
 MARKER_KEY = "__complete__"
 FROM_RECORD = "record"
 FROM_SERVICE = "service"
+VORTEX_EXTENSION_PREFIX = b"vortex."
 
 KEY_SCHEMA = pa.schema([pa.field("table_id", pa.large_string(), nullable=False)])
 ROW_SCHEMA = pa.schema(
@@ -90,6 +91,23 @@ def _compared_type(t: pa.DataType) -> Any:
 def compared_columns(schema: pa.Schema) -> list[Any]:
     """Return the columns of ``schema`` as they are compared, in order."""
     return [[f.name, _compared_type(f.type)] for f in schema]
+
+
+def vortex_encodings(
+    field: pa.Field[Any], path: tuple[int, ...] = ()
+) -> Iterator[tuple[tuple[int, ...], bytes, bytes | None]]:
+    """Yield the relative field path, extension name and parameters of each encoding."""
+    metadata = field.metadata or {}
+    name = metadata.get(b"ARROW:extension:name")
+    if name is not None and name.startswith(VORTEX_EXTENSION_PREFIX):
+        yield path, name, metadata.get(b"ARROW:extension:metadata")
+    arrow_type = field.type
+    if isinstance(arrow_type, pa.DictionaryType):
+        yield from vortex_encodings(
+            pa.field(field.name, arrow_type.value_type), (*path, -1)
+        )
+    for index in range(arrow_type.num_fields):
+        yield from vortex_encodings(arrow_type.field(index), (*path, index))
 
 
 def describe_difference(table: pa.Schema, recorded: pa.Schema) -> str:
