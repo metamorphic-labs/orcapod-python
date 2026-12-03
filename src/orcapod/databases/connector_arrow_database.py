@@ -1359,10 +1359,7 @@ class ConnectorArrowDatabase:
         # Another writer can commit an ID after it was checked at add time.
         # Use the connector's atomic insert-if-missing for both modes.
         if tables is not None:
-            # Writes only the keys the write's fresh key read does not show: a row
-            # visible then is never overwritten (SpiralDB's append replaces a row of
-            # the same key). A key another writer stores after that read can still
-            # be replaced until the one-writer lease (ITL-1452).
+            # Write only keys that are absent from the lease's key index.
             tables.write(table_name, pending)
         elif self._sql_store is None:
             self._connector.create_table_if_not_exists(

@@ -77,6 +77,10 @@ source it reads. A run takes one lease per dataset of one service: writable conn
 whose client reaches the same service share it, whether their address was left to the
 default or given (`overrides={"server.url": ...}`).
 
+The run checks for stored keys using an index shared by its writable connectors.
+Every writer must respect the dataset's lease. Writes from outside the lease can
+invalidate the index and are unsupported.
+
 ### A lease left behind
 
 A process that stops in the middle of a run (killed, or a lost connection) leaves its

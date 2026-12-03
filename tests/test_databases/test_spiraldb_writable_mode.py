@@ -326,7 +326,7 @@ def test_stored_ids_are_answered_by_one_key_column_read(asked: list[bytes]) -> N
         RESULT, rows(["r0", "r1", "r2", "r3"]), record_id_column="__record_id"
     )
     db.flush()
-    tables = tables_of(connector)
+    tables = tables_of(writable_connector(held=False))
     name = tables.table_name(RESULT)
     fake.scan_log.clear()
     fake.count_log.clear()
@@ -1809,20 +1809,18 @@ def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
 def test_one_operation_opens_the_name_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 2, P2: an add opens the table's name once and reads its keys once. The
-    flush that follows opens it once to check the rows and once more at the write,
-    after the caller's schema check, and reads the keys again from that last
-    snapshot (another writer may have stored one since: an append would replace its
-    row)."""
-    db = ConnectorArrowDatabase(writable_connector())
-    _add(db, rows(["r0", "r1"]), flush=True)
-    counts = _counted(monkeypatch)
-    _add(db, rows(["r2", "r3"], offset=2))
-    assert counts == {"opens": 1, "key_reads": 1}
-    db.flush()
-    assert counts == {"opens": 3, "key_reads": 2}
-    _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
-    assert counts == {"opens": 5, "key_reads": 3}
+    """The first add indexes stored keys. Later flushes reuse and update the index."""
+    db = ConnectorArrowDatabase(writable_connector(held=False))
+    with database_writes([db], owner="seed"):
+        _add(db, rows(["r0", "r1"]), flush=True)
+    with database_writes([db], owner="append"):
+        counts = _counted(monkeypatch)
+        _add(db, rows(["r2", "r3"], offset=2))
+        assert counts == {"opens": 1, "key_reads": 1}
+        db.flush()
+        assert counts == {"opens": 3, "key_reads": 1}
+        _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
+        assert counts == {"opens": 5, "key_reads": 1}
     got = _get(db)
     assert got is not None
     assert sorted(_record_ids(got)) == [
@@ -1838,10 +1836,8 @@ def test_one_operation_opens_the_name_once(
 def test_ids_checked_by_two_handles_are_written_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round 2, P2: two databases on one connector both find an id absent; the first
-    flush writes it, and the second reads the keys again and keeps the first row,
-    never replacing it (the handle reused within an operation is never an earlier
-    operation's)."""
+    """Two databases on one connector both find an ID absent. The second flush sees
+    the ID written by the first in the shared lease index and keeps its value."""
     connector = writable_connector()
     first, second = ConnectorArrowDatabase(connector), ConnectorArrowDatabase(connector)
     _add(first, rows(["r0"]), flush=True)

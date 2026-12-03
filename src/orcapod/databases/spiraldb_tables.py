@@ -39,8 +39,8 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
 import pyarrow as pa
@@ -63,6 +63,19 @@ from orcapod.types import ColumnInfo
 
 DATA_CONTEXT_COLUMN = constants.DATA_CONTEXT_COL
 """The column every stored row's data context is in."""
+
+
+@dataclass
+class WriterLease:
+    """A run's verification and key index, shared by its dataset's connectors."""
+
+    verify: Callable[[], None]
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    keys_by_table: dict[str, set[bytes]] = field(default_factory=dict)
+
+    def __call__(self) -> None:
+        """Verify the writer lease on first use."""
+        self.verify()
 
 
 class _Scan(Protocol):
@@ -216,7 +229,7 @@ class SpiralDBTables:
         self._now: threading.local = threading.local()
         # The check of the writer lease a run holds for this dataset
         # (``spiraldb_write_scope``); ``None`` when no run holds one.
-        self._lease_check: Callable[[], None] | None = None
+        self._lease_check: WriterLease | None = None
 
     key_column: str = codec.KEY_COLUMN
     """The key column of every database table."""
@@ -674,10 +687,14 @@ class SpiralDBTables:
         """
         if not ids:
             return set()
-        opened = self._judge(table_name)
-        if opened is None:
-            return set()
-        with self._about(table_name):
+        lease = self._lease_check
+        with (
+            lease.lock if lease is not None else nullcontext(),
+            self._about(table_name),
+        ):
+            opened = self._judge(table_name)
+            if opened is None:
+                return set()
             return self._held_ids(opened.table, ids)
 
     def _held_ids(self, table: _KeyedTable, ids: Collection[bytes]) -> set[bytes]:
@@ -690,17 +707,25 @@ class SpiralDBTables:
         Returns:
             The ids it holds.
         """
-        with self._service_call("read the keys of a database table"):
-            stored = table.scan([codec.KEY_COLUMN]).to_table()
-        held = cast(
-            "list[bytes]",
-            stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
-        )
-        return set(ids).intersection(held)
+        lease = self._lease_check
+        table_id = str(table.resource_id)
+        held = None if lease is None else lease.keys_by_table.get(table_id)
+        if held is None:
+            with self._service_call("read the keys of a database table"):
+                stored = table.scan([codec.KEY_COLUMN]).to_table()
+            held = set(
+                cast(
+                    "list[bytes]",
+                    stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
+                )
+            )
+            if lease is not None:
+                lease.keys_by_table[table_id] = held
+        return held.intersection(ids)
 
     # ── writing ──────────────────────────────────────────────────────────────
 
-    def hold_lease(self, check: Callable[[], None]) -> None:
+    def hold_lease(self, check: WriterLease) -> None:
         """Let this dataset be written under a lease a run holds (``spiraldb_write_scope``).
 
         Args:
@@ -715,7 +740,7 @@ class SpiralDBTables:
             )
         self._lease_check = check
 
-    def let_go_of_lease(self, check: Callable[[], None]) -> None:
+    def let_go_of_lease(self, check: WriterLease) -> None:
         """Stop writing under the lease ``hold_lease`` was given ``check`` for.
 
         Args:
@@ -724,7 +749,7 @@ class SpiralDBTables:
         if self._lease_check is check:
             self._lease_check = None
 
-    def _require_lease(self) -> None:
+    def _require_lease(self) -> WriterLease:
         """Require an attached writer lease and verify it at its first use.
 
         The lease is held by the writable connectors of the run that took it: a write
@@ -745,6 +770,7 @@ class SpiralDBTables:
                 "job node's run()), which takes the lease; nothing was written"
             )
         check()
+        return check
 
     def _create_or_open(self, table_name: str) -> _KeyedTable:
         """The table at a computed name, created now if absent.
@@ -853,13 +879,9 @@ class SpiralDBTables:
 
     def write(self, table_name: str, records: pa.Table) -> None:
         """Write rows whose keys the table does not hold yet; the first write creates the
-        table and records its identity and manifest. Every check runs before anything is
-        created or written. A row the write's fresh key read shows is never overwritten:
-        ``ConnectorArrowDatabase`` refuses a stored id when the rows are added (unless
-        asked to skip it), and a key another writer stored before that read is left as
-        that writer stored it. A key another writer stores after that read can still be
-        replaced (SpiralDB's append replaces a row of the same key) until the one-writer
-        lease (ITL-1452).
+        table and records its identity and manifest. The lease keeps an index of the
+        keys already stored and the keys appended during the run. Concurrent writes
+        through different handles under a shared lease use the same index.
 
         What a table records is kept only once an append to it succeeded; a write that
         fails forgets it, so the next call judges the table again as the service has it
@@ -885,7 +907,18 @@ class SpiralDBTables:
         path = self._path_of(table_name)
         context = _one_data_context(records)
         # Before anything is created or written: one writer per dataset (ITL-1844).
-        self._require_lease()
+        lease = self._require_lease()
+        with lease.lock:
+            self._write(table_name, path, context, records)
+
+    def _write(
+        self,
+        table_name: str,
+        path: tuple[str, ...],
+        context: str,
+        records: pa.Table,
+    ) -> None:
+        """Write records while holding the lease's lock."""
         # Opened by name afresh at the write, never through a handle opened earlier in
         # the operation: a caller's check may have run since (``outside_operation``),
         # and another writer may have stored a key, or the table may have been renamed
@@ -919,9 +952,6 @@ class SpiralDBTables:
                     f"the table stores its columns under other names ({difference}): "
                     + "an append would write columns its manifest does not record"
                 )
-            # The keys are read again at every write, also for ids the add found
-            # absent: the lease keeps other Orcapod writers out, but not a hand-made
-            # write, and an append would replace its row (fewer reads: ITL-1841).
             held = self._held_ids(opened.table, _ids(records))
             encoded = _encoded(_without_ids(records, held))
             if encoded.num_rows == 0:
@@ -986,13 +1016,17 @@ class SpiralDBTables:
             found: What it records.
             encoded: The rows, encoded.
         """
+        lease = self._lease_check
+        assert lease is not None
         try:
             with self._service_call("write a database table"):
                 _ = table.append(encoded)
         except BaseException:
             # The service may hold the rows, some, or none: judged again next call.
             _ = self._found_by_id.pop(found.table_id, None)
+            _ = lease.keys_by_table.pop(found.table_id, None)
             raise
+        lease.keys_by_table.setdefault(found.table_id, set()).update(_ids(encoded))
         self._found_by_id[found.table_id] = found
 
 
