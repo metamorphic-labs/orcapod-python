@@ -1,6 +1,6 @@
 # ITL-939 design spike: a value that is both a tag and data
 
-ITL-1564 supersedes the plain derived-source id and content identity described in this historical document. See the [current hashing reference](../../reference/hashing.md#default-source-ids-and-row-identifiers).
+ITL-1564 supersedes the derived-source ids and content identities described in this historical document, for both forms. A job-backed derivation, plain or with tag copies (`tags_as_data`), takes the default id `derived_v1:<job path>:content_hash_v1:<hex>`. A derivation over another source, tag copies included, has no hash-based default: it requires an explicit `source_id` (ITL-1313). Both forms put their record-id policy into the content hash. See the [current hashing reference](../../reference/hashing.md#default-source-ids-and-row-identifiers).
 
 **Status:** the developer has decided the form (November 11, 2026). Design C, the operator
 `CopyTagsToData`, is **rejected**: "if we have CopyTagToData that cannot be treated as an

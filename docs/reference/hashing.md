@@ -787,10 +787,13 @@ applies to this table and to its row hashes, which are `hash_table` digests. Row
 only in such bits tie in step 2 and get equal row hashes in step 3, so their order is
 arbitrary; that is harmless because the final table hash ignores the same bits.
 
-**Inputs of a commutative operator are a set (kept by decision, ITL-942).** A pipeline hash
+**Inputs of a commutative operator are unordered (ITL-942, ITL-1590).** A pipeline hash
 covers the structure of the pipeline, not only its schemas: a commutative operator's identity
-holds its inputs (`Join`'s) as an unordered set compared by identity, so input order never
-matters, and two inputs with the same source identity count as one input.
+holds its inputs (`Join`'s) in a canonical order by pipeline hash, so changing the order of the
+arguments never changes the hash. Every occurrence counts: an input given twice contributes
+twice, so adding another occurrence of the same source changes the pipeline hash and the
+capture key (see "Structure, source and name chains" above). Whether an operator accepts a repeated input
+when it runs is a separate rule and does not enter its identity.
 
 **Inputs with equal pipeline hashes tie, and argument order never breaks the tie** (developer
 decision, November 16, 2026, ITL-1154). The system-tag column names follow the stable
