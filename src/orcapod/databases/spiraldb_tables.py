@@ -29,7 +29,7 @@ the
 
 One writer at a time (ITL-1844): every write needs the dataset's writer lease
 (``spiraldb_lease``), handed in by the run that holds it (``spiraldb_write_scope``) and
-checked before each write; a write with none is refused
+checked at the first write; every write with no attached lease is refused
 (``SpiralDBLeaseRequiredError``) before anything is created or written. A first write
 still re-reads the table just before recording it and never overwrites what that read
 shows.
@@ -704,7 +704,7 @@ class SpiralDBTables:
         """Let this dataset be written under a lease a run holds (``spiraldb_write_scope``).
 
         Args:
-            check: Verifies the lease is still held; raises if it is not.
+            check: Verifies the lease at its first use; raises if it is not held.
 
         Raises:
             RuntimeError: If a lease is held for these tables already.
@@ -725,7 +725,7 @@ class SpiralDBTables:
             self._lease_check = None
 
     def _require_lease(self) -> None:
-        """Refuse a write unless a run holds the dataset's writer lease, and check it.
+        """Require an attached writer lease and verify it at its first use.
 
         The lease is held by the writable connectors of the run that took it: a write
         through any other connector to the dataset is refused, also while that run

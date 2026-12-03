@@ -17,10 +17,12 @@ lease is refuse-only: no waiting, no taking over, no expiry (``spiraldb_lease``)
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from orcapod.databases import spiraldb_lease
+from orcapod.databases.spiraldb_connector import require_same_process
 
 if TYPE_CHECKING:
     from orcapod.databases.spiraldb_connector import SpiralDBConnector
@@ -130,13 +132,13 @@ def take_lease(
     Args:
         connector: A writable SpiralDB connector.
         owner: Who holds it, shown to a refused second writer.
-        on_taken: Optional: given ``(check, release)`` once the claim is verified,
+        on_taken: Optional: given ``(check, release)`` once the claim is acquired,
             inside the acquisition's guard (``spiraldb_lease.acquire``'s ``on_claim``):
             if it raises or is interrupted, the claim is released before the error
             propagates.
 
     Returns:
-        ``(check, release)``: verifies the lease is still held; releases it.
+        ``(check, release)``: verifies the lease on first use; releases it.
 
     Raises:
         LeaseBusyError: If another writer holds the dataset.
@@ -146,8 +148,16 @@ def take_lease(
     taken: list[tuple[Callable[[], None], Callable[[], None]]] = []
 
     def claimed(lease: spiraldb_lease.Lease) -> None:
+        checked = False
+        lock = threading.Lock()
+
         def check() -> None:
-            spiraldb_lease.check(client, lease)
+            nonlocal checked
+            require_same_process(lease.pid)
+            with lock:
+                if not checked:
+                    spiraldb_lease.check(client, lease)
+                    checked = True
 
         def release() -> None:
             spiraldb_lease.release(client, lease)

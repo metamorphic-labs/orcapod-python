@@ -105,9 +105,10 @@ make the client for that same address, with a sign-in allowed to update the data
 a client of another service does not find the table id. Only the dataset's newest lease
 table can be cleared: any other table id is refused and nothing is written.
 
-Clearing the lease of a writer that is still running lets a second writer in while the
-first is still writing. Each lease is a small keyed table of the dataset; keep every
-one, also released ones: removing one by hand can let two writers in.
+The run verifies each acquired lease at its first write. Clearing a lease while its
+writer is still running is unsupported and can let a second writer in while the first
+is still writing. Each lease is a small keyed table of the dataset. Keep all generations,
+including released ones, because removing a generation by hand can let two writers in.
 
 ## Saving and loading a job
 

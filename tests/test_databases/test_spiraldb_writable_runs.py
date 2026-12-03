@@ -807,6 +807,47 @@ def test_connectors_reaching_one_service_share_one_lease(given: str) -> None:
 
 
 @pytest.mark.usefixtures("root")
+def test_first_write_checks_a_shared_lease_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Count the state reads after acquisition across connectors and successive runs."""
+    reads: list[str] = []
+    scan = fake.FakeKeyedTable.scan
+
+    def counted(table: fake.FakeKeyedTable, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("limit") == 3:
+            reads.append(table.resource_id)
+        return scan(table, *args, **kwargs)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "scan", counted)
+    first, second = _database(), _database()
+    for count, ids in enumerate((["a", "b"], ["d", "c"])):
+        with database_writes([first, second], owner="test"):
+            reads.clear()
+            for database in (first, second, first):
+                path = (f"table_{count}_{len(_database_tables())}", "rdb_v1")
+                database.add_records(
+                    path,
+                    pa.table(
+                        {
+                            "__record_id": pa.array(
+                                [item.encode() for item in ids], pa.large_binary()
+                            ),
+                            "value": [1, 2],
+                            "__data_context": [get_default_context().context_key] * 2,
+                        }
+                    ),
+                    record_id_column="__record_id",
+                    flush=True,
+                )
+            assert len(reads) == 1
+
+    with database_writes([first, second], owner="no writes"):
+        reads.clear()
+        assert reads == []
+
+
+@pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("native", ["missing", "no address"])
 def test_a_client_without_its_resolved_address_is_refused(
     monkeypatch: pytest.MonkeyPatch, native: str
