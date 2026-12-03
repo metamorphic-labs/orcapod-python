@@ -9,7 +9,11 @@ import pyarrow as pa
 from typing_extensions import override
 
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
-from orcapod.core.sources.base import RootSource, saved_tag_only_columns
+from orcapod.core.sources.base import (
+    RootSource,
+    saved_tag_only_columns,
+    source_path_text,
+)
 from orcapod.core.sources.reload import same_rows
 from orcapod.core.sources.source_ids import location_source_name
 from orcapod.core.sources.stream_builder import (
@@ -20,7 +24,6 @@ from orcapod.core.sources.stream_builder import (
     require_live_logical_types,
 )
 from orcapod.databases.storage_utils import delta_to_pyarrow_dataset
-from orcapod.types import PathLike
 from orcapod.utils.lazy_module import LazyModule
 from orcapod.utils.schema_utils import (
     _normalize_column_list,
@@ -60,7 +63,7 @@ class DeltaTableSource(RootSource):
 
     def __init__(
         self,
-        delta_table_path: PathLike,
+        delta_table_path: str | os.PathLike[str],
         tag_columns: str | Collection[str] = (),
         record_id_columns: str | Collection[str] | None = None,
         source_id: str | None = None,
@@ -68,21 +71,20 @@ class DeltaTableSource(RootSource):
         tag_only_columns: TagOnlyColumns = (),
         **kwargs: Any,
     ) -> None:
-        resolved = Path(delta_table_path).resolve()
+        self._delta_table_path = source_path_text(delta_table_path)
+        self._access_path = Path(self._delta_table_path).resolve()
 
         super().__init__(source_id=source_id, **kwargs)
         if self._source_name is None:
             # The table folder's path or URI as passed: a relative path stays relative.
             # A default name is where the data lives, not a name the user gave: it is
             # not checked for a start shaped like a source id (ITL-1425).
-            self._source_name = location_source_name(os.fspath(delta_table_path))
-
-        self._delta_table_path = resolved
+            self._source_name = location_source_name(self._delta_table_path)
 
         try:
-            self._delta_table = deltalake.DeltaTable(str(self._delta_table_path))
+            self._delta_table = deltalake.DeltaTable(str(self._access_path))
         except deltalake.exceptions.TableNotFoundError:
-            raise ValueError(f"Delta table not found at {self._delta_table_path}")
+            raise ValueError(f"Delta table not found at {self._access_path}")
 
         self._tag_columns: Collection[str] = _normalize_column_list(tag_columns)
         self._record_id_columns = normalize_record_id_columns(record_id_columns)
@@ -154,7 +156,7 @@ class DeltaTableSource(RootSource):
         if not table.schema.equals(self._table.schema, check_metadata=True):
             require_live_logical_types(table.schema)
             raise ValueError(
-                f"Delta table {str(self._delta_table_path)!r} changed its columns at "
+                f"Delta table {str(self._access_path)!r} changed its columns at "
                 f"version {version}: the source was built with {self._table.schema}, "
                 f"the table now has {table.schema}. Build a new DeltaTableSource to "
                 "read it"
@@ -174,7 +176,7 @@ class DeltaTableSource(RootSource):
         """Serialize this source's configuration to a JSON-compatible dict."""
         return {
             "source_type": self.SOURCE_KIND,
-            "delta_table_path": str(self._delta_table_path),
+            "delta_table_path": self._delta_table_path,
             "tag_columns": list(self._tag_columns),
             **self._tag_only_config(),
             "record_id_columns": None

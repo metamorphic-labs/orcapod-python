@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import warnings
 from collections.abc import Callable, Collection, Iterator
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
@@ -35,6 +36,18 @@ if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import SourceProtocol
     from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
     from orcapod.protocols.hashing_protocols import SemanticHasherProtocol
+
+
+def source_path_text(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> str:
+    """Return the path text used for a file source's identity and configuration.
+
+    Raises:
+        TypeError: If the path is bytes or its filesystem representation is bytes.
+    """
+    text = os.fspath(path)
+    if isinstance(text, bytes):
+        raise TypeError("Source paths must be str or os.PathLike[str], not bytes")
+    return text
 
 
 def saved_tag_only_columns(config: dict[str, Any]) -> bool | list[str]:

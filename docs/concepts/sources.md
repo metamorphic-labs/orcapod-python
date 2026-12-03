@@ -34,8 +34,11 @@ hashing) and produces the final immutable stream.
 | `DictSource` | `list[dict]` | Each dict becomes one (Tag, Data) pair |
 | `ListSource` | `list[Any]` | Each element stored under the data column given by `name`; the tag defaults to `element_index` |
 | `DataFrameSource` | Pandas or Polars `DataFrame` | Converts via Arrow |
-| `CSVSource` | File path (string) | Reads CSV into Arrow |
+| `CSVSource` | File path | Reads CSV into Arrow |
 | `DeltaTableSource` | Directory path | Reads Delta Lake table |
+
+CSV, Delta, and SQLite sources accept strings and path-like objects such as
+`pathlib.Path`. Saved jobs keep the supplied path text, including relative paths.
 
 `orcapod.sources` also provides database-backed sources (`SQLiteTableSource`,
 `PostgreSQLTableSource`, `SpiralDBTableSource`) and `PollingSource` for data that arrives over
@@ -519,7 +522,7 @@ trial_schema = pa.schema(
     ]
 )
 trials = CSVSource(
-    str(csv_dir / "trials.csv"),
+    csv_dir / "trials.csv",
     tag_columns=["session", "trial"],
     tag_only_columns=True,
     schema=trial_schema,
