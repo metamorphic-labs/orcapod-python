@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.operators.static_output_pod import (
     BatchStreams,
     RowsOnRead,
@@ -1926,3 +1927,49 @@ def test_a_subclass_that_replaces_one_reader_keeps_mains_route(
         # Main reads it through the inherited async reader, never its batches.
         assert calls == []
         assert rows == 6
+
+
+@pytest.mark.parametrize("read", [["x"], ["x", "y", "blob"]], ids=["one", "all"])
+@pytest.mark.parametrize("event", ["refused", "closed"])
+def test_a_source_refused_after_admission_is_refused_at_its_first_scan(
+    project: Any, monkeypatch: pytest.MonkeyPatch, read: list[str], event: str
+) -> None:
+    """A keyed source admitted to the async batch region whose check records a
+    refusal (or which is closed) after admission and before its node's task scans:
+    the first scan raises it, as main's row route does when the source's own reader
+    first scans, and no row reaches the successor's log (CodeRabbit on PR #696)."""
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        source = SpiralDBTableSource("p", "wide", tag_only_columns=True)
+        source.select_data_columns(read, label="sx")
+    log = InMemoryArrowDatabase()
+    job.nodes["sx"].attach_databases(pipeline_database=log, cache_mode=CacheMode.LOG)
+
+    def refused(self: Any) -> bool:
+        raise ValueError("the table is now another table")
+
+    admit = SourceJobNode.region_snapshot_batches
+
+    def admitted_then_changed(self: SourceJobNode) -> Any:
+        streams = admit(self)
+        if event == "closed":
+            source.close()
+        else:
+            with monkeypatch.context() as m:
+                m.setattr(SpiralDBTableSource, "_check_table", refused)
+                with pytest.raises(ValueError, match="now another table"):
+                    _ = source.check_for_new_data()
+        return streams
+
+    monkeypatch.setattr(SourceJobNode, "region_snapshot_batches", admitted_then_changed)
+    expected = (
+        (RuntimeError, "SpiralDBTableSource is closed")
+        if event == "closed"
+        else (ValueError, "now another table")
+    )
+    with pytest.raises(expected[0], match=expected[1]):
+        job.run(orchestrator=AsyncPipelineOrchestrator())
+    assert not any(
+        (log.get_all_records(path) or pa.table({})).num_rows
+        for path in log.list_table_paths()
+    )

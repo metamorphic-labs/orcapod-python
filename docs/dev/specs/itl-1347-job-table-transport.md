@@ -1377,12 +1377,20 @@ Answers to the spec's questions (developer, 2026-11-22, approving the spec as a 
    one column property `arrow_schema()` does not declare, so stored field flags and the
    operator node's record hashes stay as they are.
 6. **Batch and buffer sizes**:
-   - a source sends Arrow record batches of at most 65,536 rows;
+   - a source read whole sends Arrow record batches of at most 65,536 rows
+     (`SOURCE_BATCH_ROWS`); a source that reads in batches (a keyed SpiralDB table)
+     sends one record batch per batch it reads, of at most its own `batch_rows` rows
+     (8,192 by default), so the transport sets no row limit of its own;
    - an operator sends its result's own record batches;
    - an input channel queues 8 batches, fewer when the async orchestrator's
      `buffer_size` is smaller (`min(buffer_size, BATCH_BUFFER_SIZE)` for a region
      output's readers), so lowering it bounds the region's queues too; a `buffer_size` below 1 (unbounded
      row channels) makes them unbounded.
+   - The bound is in record batches, not rows or bytes: the record batch is the unit of
+     delivery. A region reader holds at most `min(buffer_size, 8)` queued batches, each of
+     at most its producer's batch size in rows (`batch_rows` for a batched source), so
+     the rows and bytes it holds depend on that batch size and the columns' width.
+     This holds also in a run that collects no result.
 7. **Signatures change directly in each stage** on `eywalker/job-speed`, with no thin forms
    of the old ones. `main` sees one breaking change, at the branch merge.
 8. **`node_outputs` holds each node's output stream** (refining decision 1).

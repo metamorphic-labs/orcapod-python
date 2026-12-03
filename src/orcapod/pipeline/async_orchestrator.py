@@ -72,7 +72,11 @@ class AsyncPipelineOrchestrator:
        signatures.
 
     Args:
-        buffer_size: Channel buffer size. Defaults to 64.
+        buffer_size: Channel buffer size. Defaults to 64. A row channel queues at
+            most this many rows. A reader of a batch region output queues at most
+            ``min(buffer_size, BATCH_BUFFER_SIZE)`` record batches, each of at most
+            its producer's batch size in rows (a batched source's ``batch_rows``):
+            a bound in batches, not rows or bytes. Below 1: unbounded.
     """
 
     def __init__(

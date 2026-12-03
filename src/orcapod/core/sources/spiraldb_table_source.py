@@ -425,6 +425,10 @@ class SpiralDBTableSource(RootSource):
             # a schema record that cannot be read): every read refuses with it, before
             # scanning, until a check accepts the table again.
             self._refusal: ValueError | InputValidationError | None = None
+            # The source a pinned snapshot was taken of (``pinned_snapshot``): its
+            # snapshot batch streams refuse, before their first scan, what a read of
+            # that source would refuse then. ``None`` for every other source.
+            self._snapshot_of: SpiralDBTableSource | None = None
 
             # The default tags are the primary key, whatever identifies the rows.
             resolved_tags = (
@@ -673,6 +677,7 @@ class SpiralDBTableSource(RootSource):
         duplicate._check_lock = Lock()
         duplicate._content_hash_cache = {}
         duplicate._pipeline_hash_cache = {}
+        duplicate._snapshot_of = None
         return duplicate
 
     def _apply_restriction(self, condition: Condition) -> None:
@@ -1201,9 +1206,21 @@ class SpiralDBTableSource(RootSource):
         at a time, read as they are asked for (ITL-1347, stage 5a).
 
         Nothing is read until the first stream is asked for; the caller closes the
-        generator (on the thread that reads it) when it stops early.
+        generator (on the thread that reads it) when it stops early. On a pinned
+        snapshot (``pinned_snapshot``), the first stream asked for first checks the
+        source it was taken of as that source's own first scan would: a closed source,
+        or a refusal its latest check recorded, raises before anything is scanned, as
+        ``async_iter_data`` of that source raises then.
         """
-        return self._batch_streams()
+        return self._snapshot_streams()
+
+    def _snapshot_streams(self) -> Generator["ArrowTableStream", None, None]:
+        """``snapshot_batch_streams``' generator: the origin's checks, then the scan."""
+        origin = self._snapshot_of
+        if origin is not None:
+            # Closed, another process, or a held refusal: raised as its read would.
+            _ = origin._pinned_table()
+        yield from self._batch_streams()
 
     @override
     def pinned_snapshot(self) -> "SpiralDBTableSource":
@@ -1212,9 +1229,12 @@ class SpiralDBTableSource(RootSource):
         Every read scans the pinned table handle, an immutable snapshot of one
         version; a later ``check_for_new_data`` on this source replaces this source's
         handle and pin, never the copy's. The copy has this source's identity, keys,
-        restriction and modified time.
+        restriction and modified time. Its ``snapshot_batch_streams`` refuse, before
+        their first scan, what a read of this source would refuse then.
         """
-        return self._copy()
+        snapshot = self._copy()
+        snapshot._snapshot_of = self
+        return snapshot
 
     @override
     def projected_table(
