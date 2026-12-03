@@ -64,6 +64,7 @@ from orcapod.system_constants import (
     TRACKING_DB_SCHEMA_VERSION,
     constants,
 )
+from orcapod.protocols.database_protocols import SpiralDBRunLookupProtocol
 from orcapod.types import ColumnConfig
 from orcapod.utils import arrow_utils
 from orcapod.utils.database_errors import flush_best_effort
@@ -1319,11 +1320,8 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
         """Index a writable SpiralDB invocation log for this execution."""
         if not self._pod.pod_config.track_completion or self._table_path is None:
             return None
-        from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
-        from orcapod.databases.extension_aware_database import unwrap_database_views
-
-        database = unwrap_database_views(self._pipeline_database)
-        if isinstance(database, ConnectorArrowDatabase):
+        database = self._pipeline_database
+        if isinstance(database, SpiralDBRunLookupProtocol):
             return database.spiral_completion_lookup(self._table_path)
         return None
 

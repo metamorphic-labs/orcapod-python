@@ -26,7 +26,10 @@ from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
-from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.database_protocols import (
+    ArrowDatabaseProtocol,
+    SpiralDBRunLookupProtocol,
+)
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
@@ -82,6 +85,22 @@ class ExtensionAwareDatabase:
     def get_table_schema(self, record_path: tuple[str, ...]) -> pa.Schema | None:
         """Read the current stored schema from the wrapped database."""
         return self._db.get_table_schema(record_path)
+
+    def spiral_records_match_context(
+        self, record_path: tuple[str, ...], current: str
+    ) -> bool:
+        """Delegate the metadata check when the wrapped store supports it."""
+        return isinstance(
+            self._db, SpiralDBRunLookupProtocol
+        ) and self._db.spiral_records_match_context(record_path, current)
+
+    def spiral_completion_lookup(
+        self, record_path: tuple[str, ...]
+    ) -> Callable[[bytes], bool] | None:
+        """Delegate the completion lookup when the wrapped store supports it."""
+        if isinstance(self._db, SpiralDBRunLookupProtocol):
+            return self._db.spiral_completion_lookup(record_path)
+        return None
 
     def get_record_by_id(
         self,

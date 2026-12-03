@@ -2042,6 +2042,51 @@ def test_a_read_inside_a_schema_check_uses_the_resolved_table_id() -> None:
     assert got is not None and _record_ids(got) == [b"r0"]
 
 
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ["forward", "reversed"])
+def test_append_copies_sliced_empty_string_and_binary_list_children(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    base = rows(["unused", "r1", "r2", "after"])
+    strings = pa.array(
+        [["prefix"], [], [], ["suffix"]], pa.large_list(pa.large_string())
+    )
+    blobs = pa.array(
+        [[b"prefix"], [], [], [b"suffix"]], pa.large_list(pa.large_binary())
+    )
+    nullable = pa.array([["prefix"], None, [], None], pa.large_list(pa.large_string()))
+    nested = pa.StructArray.from_arrays([blobs, nullable], names=["blobs", "optional"])
+    given = (
+        base.append_column("texts", strings).append_column("nested", nested).slice(1, 2)
+    )
+    if order == "reversed":
+        given = _reordered(given)
+
+    append = fake.FakeKeyedTable.append
+    written: list[pa.Table] = []
+
+    def captured(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
+        if "__record_id" in batch.column_names:
+            written.append(batch)
+        return append(table, batch)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", captured)
+    connector = writable_connector()
+    tables = tables_of(connector)
+    # Exercise the store boundary with the slice intact. An Arrow database's
+    # multirow deduplication can copy the batch before forwarding it here.
+    tables.write(tables.table_name(RESULT), given)
+    assert len(written) == 1
+    before = {buf.address for buf in given["__record_id"].chunks[0].buffers() if buf}
+    after = {
+        buf.address for buf in written[0]["__record_id"].chunks[0].buffers() if buf
+    }
+    assert not before & after
+    got = _get(ConnectorArrowDatabase(connector))
+    assert got is not None
+    assert by_id(got.select(given.column_names)).equals(by_id(given))
+
+
 # ------------------------------------------------- review of 6fb1b6e16
 
 

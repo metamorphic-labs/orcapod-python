@@ -242,7 +242,7 @@ class SpiralDBTables:
         self._create_table: Callable[[str, pa.Schema], object] = create_table
         self._list_tables: Callable[[], dict[str, str]] = list_tables
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
-        self._service_address = service_address
+        self._service_address: Callable[[], str] = service_address
         self._paths: dict[str, tuple[str, ...]] = {}
         self._ids_by_name: dict[str, str] = {}
         # What a table that holds rows records, by its id: a table's key, record and
@@ -1088,9 +1088,13 @@ class SpiralDBTables:
         """
         lease = self._lease_check
         assert lease is not None
+        # A full slice can still hold a nonzero offset on an empty string or
+        # binary child of a list. Arrow's take copies the physical columns and
+        # rebases their children before handing the batch to spiral-sdk 0.16.
+        batch = encoded.take(pa.array(range(encoded.num_rows), pa.int64()))
         try:
             with self._service_call("write a database table"):
-                _ = table.append(encoded)
+                _ = table.append(batch)
         except BaseException:
             # The service may hold the rows, some, or none: judged again next call.
             _ = self._found_by_id.pop(found.table_id, None)

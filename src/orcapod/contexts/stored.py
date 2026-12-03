@@ -43,6 +43,7 @@ from orcapod.errors import (
     OrcapodDatabaseContentWarning,
     TableListingNotSupportedError,
 )
+from orcapod.protocols.database_protocols import SpiralDBRunLookupProtocol
 from orcapod.system_constants import (
     OPERATOR_DB_SCHEMA_VERSION,
     PIPELINE_DB_SCHEMA_VERSION,
@@ -502,16 +503,12 @@ def find_stale_tables(
                 )
             )
     if current is not None:
-        from orcapod.databases.connector_arrow_database import ConnectorArrowDatabase
-        from orcapod.databases.extension_aware_database import unwrap_database_views
-
         current_path, current_context = current
-        store = unwrap_database_views(database)
         # SpiralDB records a single data context for the table. Read rows only
         # when the report needs to count them under another context.
         if isinstance(
-            store, ConnectorArrowDatabase
-        ) and store.spiral_records_match_context(current_path, current_context):
+            database, SpiralDBRunLookupProtocol
+        ) and database.spiral_records_match_context(current_path, current_context):
             return found
         for key, rows in sorted(stored_data_contexts(database, current_path).items()):
             if key != current_context:
