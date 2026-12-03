@@ -86,7 +86,7 @@ the shared keys. The correct answer has 5 rows.
 | W1 | `tag_columns` without `session_start_datetime`, so it stays data | 1 changed argument; for a DB source the user lists the other primary keys by hand | **9 rows: silently wrong.** The pod output lost the session identity; the join pairs every `m1` experiment with both sessions | new schema hash, so new `pipeline_hash` and system-tag column names (`_tag_source_id::a7dc…` instead of `::2f50…`) |
 | W2 | copy the column before the source: `t.append_column("session_start", t["session_start_datetime"])` | 1 line, plus pod parameter `session_start` | **5 rows: correct** | new schema hash (extra data column); the copy gets a normal source-info token; record ids unchanged |
 | W2' | same, mid-pipeline: `as_table()`, copy, new `ArrowTableSource` | 3 lines | correct | **lineage cut**: `upstreams == ()`; new root, so the downstream `pipeline_hash` no longer chains to the real sources |
-| W2 on a DB source | `SpiralDBTableSource(...).as_table()`, copy, `ArrowTableSource(..., source_id="experiment")` | 3 lines | correct | the pipeline cannot be reloaded: `ArrowTableSource.from_config` raises `NotImplementedError`. The `source_id` must be passed by hand, or it defaults to the table hash and record ids move with the data |
+| W2 on a DB source | `SpiralDBTableSource(...).as_table()`, copy, `ArrowTableSource(..., source_id="session_event", record_id_columns=EXPERIMENT_KEYS)` | 3 steps | correct | the source has a new identity. Reusing the key columns retains the row keys. `ArrowTableSource.from_config` raises `NotImplementedError` |
 | W3 | read the table twice (once with the column as data), `MapData` to a new name, `Join` | 3 lines | **9 rows: silently wrong.** The two reads share only `subject_id`, `experiment_index` as tags | two sources, two schema hashes |
 | W4 | an operator that copies a tag into data | none exists: `MapTags`/`MapData` rename within a group; Select/Drop only remove; `Pick`/`Index` read data; `InvocationContext` (`ctx_arg`) carries hashes, not tag values | | |
 
@@ -370,7 +370,9 @@ EXPERIMENT_KEYS = [
     "experiment_preprocessing_hash", "subject_id", "session_start_datetime", "experiment_index",
 ]
 
-session = SpiralDBTableSource(PROJECT, "machine_session", dataset=DATASET)
+session = SpiralDBTableSource(
+    PROJECT, "machine_session", dataset=DATASET, tag_only_columns=True
+)
 
 # The example uses nullable keys and data columns.
 @function_pod(output_keys="onset_s")
@@ -386,9 +388,17 @@ def onset_s(session_start: datetime | None, experiment_start_timestamp: int | No
 ```python
 from orcapod.sources import ArrowTableSource
 
-raw = SpiralDBTableSource(PROJECT, "session_event", dataset=DATASET).as_table()
+raw = SpiralDBTableSource(
+    PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+).as_table()
 raw = raw.append_column("session_start", raw["session_start_datetime"])
-experiment = ArrowTableSource(raw, tag_columns=EXPERIMENT_KEYS, source_id="experiment")
+experiment = ArrowTableSource(
+    raw,
+    tag_columns=EXPERIMENT_KEYS,
+    tag_only_columns=True,
+    record_id_columns=EXPERIMENT_KEYS,
+    source_id="session_event",
+)
 
 onsets = onset_s.pod(experiment.select_data_columns(["session_start", "experiment_start_timestamp"]))
 result = onsets.join(session)  # keyed on subject_id, session_start_datetime
@@ -397,7 +407,9 @@ result = onsets.join(session)  # keyed on subject_id, session_start_datetime
 **After** (`CopyTagsToData`):
 
 ```python
-experiment = SpiralDBTableSource(PROJECT, "session_event", dataset=DATASET)
+experiment = SpiralDBTableSource(
+    PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+)
 
 onsets = onset_s.pod(
     experiment.copy_tags_to_data({"session_start_datetime": "session_start"})
@@ -432,7 +444,9 @@ For `SpiralDBTableSource`, the recipe in full (the shared block in 6.1 defines `
 from orcapod.sources import ArrowTableSource, SpiralDBTableSource
 
 # 1. Load the DB table and take its Arrow table (user columns; types and nullability kept).
-raw = SpiralDBTableSource(PROJECT, "session_event", dataset=DATASET).as_table()
+raw = SpiralDBTableSource(
+    PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+).as_table()
 # 2. Copy the key under a second name, which becomes a data column.
 #    (Pass the field, not just a name, when the key is NOT NULL: a bare name makes the
 #    copy nullable, and a pod with a non-optional parameter then rejects it. exp07 #8.)
@@ -440,8 +454,14 @@ raw = raw.append_column(
     raw.schema.field("session_start_datetime").with_name("session_start"),
     raw["session_start_datetime"],
 )
-# 3. Re-root as an in-memory source with the same keys as tags and an explicit source_id.
-experiment = ArrowTableSource(raw, tag_columns=EXPERIMENT_KEYS, source_id="experiment")
+# 3. Re-root as an in-memory source. Reuse the key columns for row identity.
+experiment = ArrowTableSource(
+    raw,
+    tag_columns=EXPERIMENT_KEYS,
+    tag_only_columns=True,
+    record_id_columns=EXPERIMENT_KEYS,
+    source_id="session_event",
+)
 
 onsets = onset_s.pod(experiment.select_data_columns(["session_start", "experiment_start_timestamp"]))
 result = onsets.join(session)
@@ -580,7 +600,9 @@ Otherwise `InputValidationError` naming the column.
 **Before and after, on a Spiral source.** Shared by both (as in section 6.1):
 
 ```python
-session = SpiralDBTableSource(PROJECT, "machine_session", dataset=DATASET)
+session = SpiralDBTableSource(
+    PROJECT, "machine_session", dataset=DATASET, tag_only_columns=True
+)
 
 @function_pod(output_keys="onset_s")
 # This example assumes the event timestamp measures microseconds since the epoch.
@@ -593,20 +615,31 @@ def onset_s(session_start: datetime | None, experiment_start_timestamp: int | No
 Before (the recipe; cannot be reloaded, `source_id` and nullability handled by hand):
 
 ```python
-raw = SpiralDBTableSource(PROJECT, "session_event", dataset=DATASET).as_table()
+raw = SpiralDBTableSource(
+    PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+).as_table()
 raw = raw.append_column(
     raw.schema.field("session_start_datetime").with_name("session_start"),
     raw["session_start_datetime"],
 )
-experiment = ArrowTableSource(raw, tag_columns=EXPERIMENT_KEYS, source_id="experiment")
+experiment = ArrowTableSource(
+    raw,
+    tag_columns=EXPERIMENT_KEYS,
+    tag_only_columns=True,
+    record_id_columns=EXPERIMENT_KEYS,
+    source_id="session_event",
+)
 ```
 
 After:
 
 ```python
 experiment = DerivedSource(
-    SpiralDBTableSource(PROJECT, "session_event", dataset=DATASET),
+    SpiralDBTableSource(
+        PROJECT, "session_event", dataset=DATASET, tag_only_columns=True
+    ),
     tags_as_data={"session_start_datetime": "session_start"},
+    source_id="session_event_with_start",
 )
 ```
 
