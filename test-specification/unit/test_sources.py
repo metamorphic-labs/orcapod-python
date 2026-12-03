@@ -400,10 +400,12 @@ class TestDerivedSource:
 
     def _make_mock_origin(self, records=None):
         """Create a mock origin node for DerivedSource testing."""
+        context = get_default_context()
         mock_origin = MagicMock()
         mock_origin.job_name = ("demo", "stored")
-        mock_origin.content_hash.return_value = (
-            get_default_context().semantic_hasher.hash_object("mock_origin")
+        mock_origin.data_context_key = context.context_key
+        mock_origin.content_hash.return_value = context.semantic_hasher.hash_object(
+            "mock_origin"
         )
         mock_origin.output_schema.return_value = (
             Schema({"tag_col": str}),
