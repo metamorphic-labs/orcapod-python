@@ -2996,6 +2996,39 @@ def test_an_observer_failing_on_a_held_crash_keeps_the_run_error(
     assert events.ends_last("pick")
 
 
+def test_an_observer_failing_on_the_active_async_crash_keeps_the_hash_error(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The active async row's crash observer cannot replace its output hash error."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entry = _entries(_table(_source()), "vector")[0]
+    job = _picking_job(tmp_path, [entry], [])
+
+    def broken_scan(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    class FailsOnCrash(_CountingEvents):
+        """Record the crash before raising from its callback."""
+
+        def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
+            super().__getattr__("on_data_crash")(node, tag, data, exc)
+            raise RuntimeError("synthetic crash observer failure")
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken_scan)
+    events = FailsOnCrash()
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "async", "continue", events)
+    chain = _error_chain(raised.value)
+    assert any("synthetic scan failure" in str(error) for error in chain)
+    assert not any("synthetic crash observer failure" in str(error) for error in chain)
+    notes = [note for error in chain for note in getattr(error, "__notes__", [])]
+    assert any("synthetic crash observer failure" in note for note in notes)
+    assert events.terminal("pick") == {"0": ["data_crash"]}
+    assert events.ends_last("pick")
+
+
 def test_an_observer_failing_on_a_sync_abort_keeps_the_hash_error(
     stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

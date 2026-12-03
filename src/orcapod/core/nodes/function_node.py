@@ -5451,7 +5451,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             if not lookup_crashed(seen_tag, seen_input, exc):
                                 raise
                             return
-                        ctx_obs.on_data_crash(node_label, seen_tag, seen_input, exc)
+                        with keep_run_error(exc, "Observer on_data_crash"):
+                            ctx_obs.on_data_crash(node_label, seen_tag, seen_input, exc)
                         raise
                     try:
                         self._add_pipeline_record(
