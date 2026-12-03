@@ -1585,6 +1585,8 @@ PREFLIGHT_ENTRIES = [
 
 
 def _start(job: PipelineJob, entry: str, **kwargs: Any) -> Any:
+    """Start a run of ``job`` by ``entry``: ``job.run``, ``run_async``, or the run of
+    the node labelled ``second`` (``"second node"``), with ``kwargs`` (``load_only``)."""
     if entry == "second node":
         return job.nodes["second"].run(**kwargs)
     return _run(job, entry, **kwargs)
@@ -1657,10 +1659,10 @@ def test_an_overdeep_sql_cache_path_is_refused_without_a_writable_database(
 def _second_pod(cache: str, database: Any) -> Any:
     """A second function over the first's outputs, caching in ``database``."""
 
-    def second(total: int, ratio: float) -> float:
-        return total + ratio
+    def second(total: int, ratio: float) -> tuple[float, float]:
+        return total + ratio, total - ratio
 
-    return function_pod(output_keys=("sum",), **{cache: database})(second)
+    return function_pod(output_keys=("sum", "difference"), **{cache: database})(second)
 
 
 @pytest.mark.usefixtures("root")
@@ -1692,12 +1694,18 @@ def test_an_overdeep_function_result_path_is_refused_before_any_write(
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("entry", ["sync", "run_async", "select node"])
 @pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+@pytest.mark.parametrize(
+    "selected",
+    [("sum", "difference"), ("difference", "sum")],
+    ids=["given", "reversed"],
+)
 def test_an_overdeep_result_path_of_a_pod_built_outside_the_job_is_refused(
-    entry: str, cache: str
+    entry: str, cache: str, selected: tuple[str, str]
 ) -> None:
     """A function pod stream built outside the job and passed in caches in a database
     too deep for its result table: the run's preflight refuses it, naming the stream,
-    before any lease is taken or anything computed or written."""
+    before any lease is taken or anything computed or written, whichever order its
+    two selected data columns are named in."""
     database = _database()
     own = _database("own")
     outside = _second_pod(cache, own.at(*"abcde")).pod(
@@ -1705,8 +1713,10 @@ def test_an_overdeep_result_path_of_a_pod_built_outside_the_job_is_refused(
     )
     with PipelineJob(name=JOB, database=database) as job:
         combine.pod(_cached(database, _rows()), label="first")
-        SelectDataColumns(["sum"])(outside, label="select")
-    with pytest.raises(ValueError, match=r"depth 11 exceeds maximum 10"):
+        SelectDataColumns(list(selected))(outside, label="select")
+    with pytest.raises(
+        ValueError, match=r"Stream 'outside second'.*depth 11 exceeds maximum 10"
+    ):
         if entry == "select node":
             _ = job.nodes["select"].run()
         else:
@@ -1747,20 +1757,39 @@ class _DeclaredPolling:
         return None
 
 
+# Two arrangements of a polling source of two tags and three data columns: the table's
+# column order, the tag order and the order of the two selected data columns.
+POLLING_ARRANGEMENTS = {
+    "given": (False, ["unit", "trial"], ["x", "payload"]),
+    "reordered": (True, ["trial", "unit"], ["payload", "x"]),
+}
+
+
+def _arranged(table: pa.Table, reverse: bool) -> pa.Table:
+    """``table`` with its columns in reverse order when ``reverse``."""
+    return table.select(list(reversed(table.column_names))) if reverse else table
+
+
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
+@pytest.mark.parametrize("arrangement", sorted(POLLING_ARRANGEMENTS))
 def test_a_polling_sources_declared_unstorable_column_is_refused_before_writes(
-    entry: str, kwargs: dict[str, Any]
+    entry: str, kwargs: dict[str, Any], arrangement: str
 ) -> None:
     """A polling source declaring ``large_list<duration[us]>`` feeds a logging
     operator on a writable SpiralDB database: its declared schema types the
     operator's output before any poll, so attaching the cache refuses the column,
-    and nothing is polled, leased or written."""
+    and nothing is polled, leased or written, in either arrangement of its tags and
+    data columns."""
+    reverse, tags, selected = POLLING_ARRANGEMENTS[arrangement]
     from orcapod.sources import PollingSource
 
     payload = pa.array([[1], [2, 3], []], type=pa.large_list(pa.duration("us")))
-    table = _rows().append_column(
-        pa.field("payload", payload.type, nullable=False), payload
+    table = _arranged(
+        _rows().append_column(
+            pa.field("payload", payload.type, nullable=False), payload
+        ),
+        reverse,
     )
     database = _database()
 
@@ -1769,14 +1798,12 @@ def test_a_polling_sources_declared_unstorable_column_is_refused_before_writes(
             raise AssertionError("fetched")
 
     source = PollingSource(
-        _NeverFetched(table),
-        tag_columns=["unit", "trial"],
-        record_id_columns=["unit", "trial"],
+        _NeverFetched(table), tag_columns=tags, record_id_columns=tags
     )
     with pytest.raises(UnstorableColumnError, match="payload"):
         with PipelineJob(name=JOB, database=database) as job:
             combine.pod(_cached(database, _rows()), label="first")
-            SelectDataColumns(["x", "payload"])(source, label="second")
+            SelectDataColumns(selected)(source, label="second")
         job.nodes["second"].attach_databases(
             pipeline_database=database.at(JOB), cache_mode=CacheMode.LOG
         )
@@ -1785,28 +1812,78 @@ def test_a_polling_sources_declared_unstorable_column_is_refused_before_writes(
     assert calls == []
 
 
-def test_a_polling_sources_zero_row_table_before_a_poll_is_its_declared_one() -> None:
+@pytest.mark.parametrize("arrangement", sorted(POLLING_ARRANGEMENTS))
+def test_a_polling_sources_zero_row_table_before_a_poll_is_its_declared_one(
+    arrangement: str,
+) -> None:
     """Before its first poll a polling source with a declared Arrow schema gives the
     zero-row table its first poll gives (types, nullability, every column group),
-    without polling."""
+    and the same public ``arrow_schema()`` (column by column; column order is
+    presentation), without polling, in either arrangement of its tags and data
+    columns."""
     from orcapod.core.streams.base import typed_zero_row_table
     from orcapod.sources import PollingSource
 
+    reverse, tags, _ = POLLING_ARRANGEMENTS[arrangement]
     payload = pa.array([[1], [2, 3], []], type=pa.large_list(pa.int32()))
-    table = _rows().append_column(
-        pa.field("payload", payload.type, nullable=False), payload
+    table = _arranged(
+        _rows().append_column(
+            pa.field("payload", payload.type, nullable=False), payload
+        ),
+        reverse,
     )
+
+    class _CountedPolling(_DeclaredPolling):
+        fetched = 0
+
+        async def fetch(self, cursor: Any = None) -> Any:
+            _CountedPolling.fetched += 1
+            return await super().fetch(cursor)
 
     def build() -> PollingSource[int]:
         return PollingSource(
-            _DeclaredPolling(table),
-            tag_columns=["unit", "trial"],
-            record_id_columns=["unit", "trial"],
+            _CountedPolling(table), tag_columns=tags, record_id_columns=tags
         )
 
-    before = typed_zero_row_table(build())
+    unpolled = build()
+    before = typed_zero_row_table(unpolled)
+    declared = unpolled.arrow_schema()
+    assert _CountedPolling.fetched == 0
     polled = build()
     _ = polled.as_table()
     after = typed_zero_row_table(polled)
     assert before is not None and after is not None
     assert before.schema == after.schema
+    fetched = polled.arrow_schema()
+    assert {f.name: f for f in declared} == {f.name: f for f in fetched}
+    assert set(declared.names) >= {*tags, "x", "y", "payload"}
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("cache", ["result_database", "pod_cache_database"])
+@pytest.mark.parametrize("backend", ["writable SpiralDB", "SQLite"])
+def test_an_overdeep_result_path_of_a_standalone_function_node_is_refused(
+    cache: str, backend: str
+) -> None:
+    """A function job node built on its own (no pipeline, no ephemeral database),
+    whose function caches in a database too deep for its result table, is refused by
+    its run's preflight, naming the node and the depth, before any lease is taken,
+    the function called or any table written (its input's cache included)."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+
+    if backend == "SQLite":
+        root_database: Any = ConnectorArrowDatabase(SQLiteConnector())
+    else:
+        root_database = _database("own")
+    node = FunctionJobNode(
+        function_pod=_second_pod(cache, root_database.at(*"abcde")).pod,
+        input_stream=combine.pod(_cached(root_database, _rows())),
+        label="standalone",
+    )
+    with pytest.raises(
+        ValueError, match=r"Node 'standalone'.*depth 11 exceeds maximum 10"
+    ):
+        _ = node.run()
+    assert root_database.list_table_paths() == []
+    assert _database_tables("own") == [] and _lease_tables("own") == []
+    assert calls == []

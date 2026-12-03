@@ -240,12 +240,14 @@ def _result_owners(node: Any) -> list[Any]:
 
 
 def _require_storable_result_paths(stream: Any) -> None:
-    """Refuse a function pod stream outside a job whose result table paths are deeper
-    than their databases allow (ITL-1871), naming the stream.
+    """Refuse a function pod stream or function job node whose result table paths are
+    deeper than their databases allow (ITL-1871).
 
-    A job node's pods are checked when the job attaches its databases
-    (``FunctionNodeBase.require_storable_results``); a stream built outside the job is
-    checked here, by the run's preflight. Nothing is read or written.
+    Every result database the stream's or node's own pods write (``_result_owners``)
+    is checked; the caller names the stream or node. Nothing is read or written.
+
+    Raises:
+        ValueError: If a result table's path is deeper than its database allows.
     """
     from orcapod.contexts.stored import require_storable_record_path
 
@@ -253,10 +255,7 @@ def _require_storable_result_paths(stream: Any) -> None:
         database = getattr(owner, "result_database", None)
         if database is None:
             continue
-        try:
-            require_storable_record_path(database, lambda: owner.record_path)  # noqa: B023  # called at once
-        except ValueError as exc:
-            raise ValueError(f"Stream {stream.label!r}: {exc}") from exc
+        require_storable_record_path(database, lambda: owner.record_path)  # noqa: B023  # called at once
 
 
 def _job_name(node: Any) -> str:
@@ -387,9 +386,11 @@ def preflight_run_writes(streams: Sequence[Any], *, load_only: bool) -> None:
     every cache table of a ``CachedSource`` the run checks
     (``CachedSource.require_storable_cache``) and every result table of a function pod
     stream outside the job the run reads (``_require_storable_result_paths``), found by
-    the walk the writer leases use (``_source_side_streams``). The job's own nodes are
-    checked when the job attaches their databases (``require_storable_tables``).
-    Nothing is read or written.
+    the walk the writer leases use (``_source_side_streams``), and, for a full run, the
+    result tables of every job node's own pods (``function_pod(result_database=)``,
+    ``pod_cache_database``, an ephemeral result database): a job checks them when it
+    attaches its databases (``require_storable_tables``), a job node built on its own
+    only here. Nothing is read or written.
 
     Args:
         streams: The nodes of the run, or the node whose ``run()`` it is.
@@ -397,16 +398,27 @@ def preflight_run_writes(streams: Sequence[Any], *, load_only: bool) -> None:
 
     Raises:
         ValueError: If a table's path is deeper than its database allows, naming the
-            cached source or stream.
+            cached source, stream or node.
         UnstorableColumnError: If a writable SpiralDB cache cannot store a column.
     """
     from orcapod.core.sources.cached_source import CachedSource
 
+    if not load_only:
+        # A job node's pods are also checked when a job attaches its databases, but a
+        # job node built on its own (no pipeline, no ephemeral database) never is.
+        for node in _job_nodes_under(streams):
+            try:
+                _require_storable_result_paths(node)
+            except ValueError as exc:
+                raise ValueError(f"Node {node.label!r}: {exc}") from exc
     for stream, reads_pods in _source_side_streams(streams, load_only=load_only):
         if isinstance(stream, CachedSource):
             stream.require_storable_cache()
         if reads_pods:
-            _require_storable_result_paths(stream)
+            try:
+                _require_storable_result_paths(stream)
+            except ValueError as exc:
+                raise ValueError(f"Stream {stream.label!r}: {exc}") from exc
 
 
 def _job_nodes_under(targets: Iterable[Any]) -> list[Any]:
