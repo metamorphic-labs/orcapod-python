@@ -43,7 +43,7 @@ from orcapod.errors import (
     OrcapodDatabaseContentWarning,
     TableListingNotSupportedError,
 )
-from orcapod.protocols.database_protocols import SpiralDBRunLookupProtocol
+from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
 from orcapod.system_constants import (
     OPERATOR_DB_SCHEMA_VERSION,
     PIPELINE_DB_SCHEMA_VERSION,

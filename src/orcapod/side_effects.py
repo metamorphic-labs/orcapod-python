@@ -64,7 +64,7 @@ from orcapod.system_constants import (
     TRACKING_DB_SCHEMA_VERSION,
     constants,
 )
-from orcapod.protocols.database_protocols import SpiralDBRunLookupProtocol
+from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
 from orcapod.types import ColumnConfig
 from orcapod.utils import arrow_utils
 from orcapod.utils.database_errors import flush_best_effort

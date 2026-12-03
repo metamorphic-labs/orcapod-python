@@ -26,10 +26,8 @@ from collections.abc import Callable, Collection, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from orcapod.logical_types.database_hooks import register_discovered_logical_types
-from orcapod.protocols.database_protocols import (
-    ArrowDatabaseProtocol,
-    SpiralDBRunLookupProtocol,
-)
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
+from orcapod.protocols.spiraldb_run import SpiralDBRunLookupProtocol
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager

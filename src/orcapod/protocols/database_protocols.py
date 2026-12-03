@@ -12,23 +12,6 @@ if TYPE_CHECKING:
 
 
 @runtime_checkable
-class SpiralDBRunLookupProtocol(Protocol):
-    """Optional lookup shortcuts for writable SpiralDB databases and their views."""
-
-    def spiral_records_match_context(
-        self, record_path: tuple[str, ...], current: str
-    ) -> bool:
-        """Whether recorded metadata and pending rows rule out another data context."""
-        ...
-
-    def spiral_completion_lookup(
-        self, record_path: tuple[str, ...]
-    ) -> Callable[[bytes], bool] | None:
-        """Return an execution-scoped lookup for a writable SpiralDB invocation log."""
-        ...
-
-
-@runtime_checkable
 class ArrowDatabaseProtocol(Protocol):
     """Internal Arrow store interface, including ordered function commits.
 
