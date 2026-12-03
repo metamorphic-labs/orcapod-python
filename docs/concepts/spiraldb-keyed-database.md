@@ -13,24 +13,32 @@ records, operator caches, cached sources and side-effect logs. Open the dataset 
 
 ## Opening the SpiralDB database
 
-`SpiralDBKeyedConnector(project_id, dataset, writable=True)` opens one dataset as a writable
-SpiralDB database. Wrap it in `ConnectorArrowDatabase` and use it as the job's database, its separate result
-database, or a cached source's database:
+Use `SpiralDatabase(project_id, dataset)` to open a writable database for a job, its
+separate result database, or a cached source. Install `orcapod[spiraldb]` and sign in
+through spiral-sdk before opening the database.
+
+```python
+from orcapod import PipelineJob
+from orcapod.databases import SpiralDatabase
+
+
+def make_job(project_id: str, dataset: str) -> PipelineJob:
+    return PipelineJob(name="experiment", database=SpiralDatabase(project_id, dataset))
+```
+
+Call `make_job` with a project identifier and dataset you can write to.
 
 <!-- docs-test: skip -->
 ```python
-from orcapod import PipelineJob
-from orcapod.databases import ConnectorArrowDatabase, SpiralDBKeyedConnector
-
-database = ConnectorArrowDatabase(
-    SpiralDBKeyedConnector("my-project-123456", "pipeline_results", writable=True)
-)
-job = PipelineJob(name="experiment", database=database)
+job = make_job("my-project-123456", "pipeline_results")
 ```
 
-Signing in is spiral-sdk's: the `SPIRAL_*` environment variables, or a saved
-`spiral login`. Without `writable=True`, a `SpiralDBKeyedConnector` reads existing keyed tables
-(a `SpiralDBTableSource`) and writes nothing.
+Spiral-sdk signs in using the `SPIRAL_*` environment variables or a saved `spiral login`.
+`SpiralDatabase` currently returns a `ConnectorArrowDatabase` backed by
+`SpiralDBKeyedConnector(..., writable=True)` and passes other keyword options, such as
+`overrides`, to the connector. The default backend may change in a later release.
+Orcapod will announce any change one release ahead. Build the database with the explicit
+connector to choose the keyed backend directly.
 
 Each stored table is one keyed table of the dataset, named from its path (a readable
 part of the path and a digest of all of it). Its metadata records the full path, the
@@ -111,12 +119,16 @@ one, also released ones: removing one by hand can let two writers in.
 
 ## Saving and loading a job
 
-A job saved on the keyed SpiralDB database records `connector_type: spiraldb_keyed`
-along with the project, dataset, service address and `writable: true`. It saves no
-credentials. Pass the connector again when loading the job:
+A job saved using `SpiralDatabase` records its concrete backend. A job on the keyed
+backend records `connector_type: spiraldb_keyed` along with the project, dataset,
+connection overrides and `writable: true`. It saves no credentials. A change to the
+default backend leaves that saved configuration intact. Supply the recorded backend
+when loading the job, using the explicit classes to select it directly.
 
 <!-- docs-test: skip -->
 ```python
+from orcapod.databases import ConnectorArrowDatabase, SpiralDBKeyedConnector
+
 loaded = PipelineJob.load(
     "experiment.json",
     database=ConnectorArrowDatabase(
