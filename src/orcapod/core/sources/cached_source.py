@@ -416,15 +416,27 @@ class CachedSource(RootSource):
         from orcapod.databases.spiraldb_write_scope import writable_connectors
 
         database = self._cache_database
-        schema_unknown = schema_requires_io(self._source, ColumnConfig())
-        if self._explicit_cache_path is not None or not schema_unknown:
+        # As every read of this source does first: a rebound wrapped source sets its
+        # earlier cache path aside.
+        _ = self._refresh_source_bindings()
+        if self._explicit_cache_path is None and schema_requires_io(
+            self._source, ColumnConfig()
+        ):
             # The default path holds the source's content hash, which a source that
-            # knows no schema yet cannot give without reading.
-            try:
-                require_storable_record_path(database, lambda: self.cache_path)
-            except ValueError as exc:
-                raise ValueError(f"Cached source {self.label!r}: {exc}") from exc
-        if schema_unknown or not writable_connectors((database,)):
+            # knows no schema yet cannot give without reading; its columns are not
+            # known either.
+            return
+        path = self._cache_path_unless_set_aside()
+        if path is None:
+            # The run serves the live rows and writes no cache table.
+            return
+        try:
+            require_storable_record_path(database, lambda: path)
+        except ValueError as exc:
+            raise ValueError(f"Cached source {self.label!r}: {exc}") from exc
+        if schema_requires_io(self._source, ColumnConfig()) or not writable_connectors(
+            (database,)
+        ):
             return
         try:
             for schema in typed_arrow_schemas(self._source):
@@ -658,10 +670,19 @@ class CachedSource(RootSource):
         self._update_modified_time()
         return True
 
+    def _cache_path_unless_set_aside(self) -> tuple[str, ...] | None:
+        """The cache path a read or write uses now, or ``None`` when an earlier binding
+        of the wrapped source owns it: the live rows are then used and no cache table
+        is read or written. Read by ``_cache_path_for_io`` and by the run's preflight
+        (``require_storable_cache``), so both decide alike.
+        """
+        path = self.cache_path
+        return None if path in self._previous_cache_paths else path
+
     def _cache_path_for_io(self) -> tuple[str, ...] | None:
         """Use live rows when a fixed path would mix two bindings in storage."""
-        path = self.cache_path
-        if path in self._previous_cache_paths:
+        path = self._cache_path_unless_set_aside()
+        if path is None:
             return None
         if self._source_bindings:
             self._active_cache_path = path

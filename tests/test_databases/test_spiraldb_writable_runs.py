@@ -1887,3 +1887,102 @@ def test_an_overdeep_result_path_of_a_standalone_function_node_is_refused(
     assert root_database.list_table_paths() == []
     assert _database_tables("own") == [] and _lease_tables("own") == []
     assert calls == []
+
+
+# ------------------- review of 16ca64e4a: the preflight and a set-aside cache path
+
+
+def _origin_job(rows: pa.Table, tags: list[str]) -> PipelineJob:
+    """A job whose ``combine`` node reads a rebindable slot ``trials`` over ``rows``,
+    run once, so its node's stored results can be wrapped in a cached source."""
+    from orcapod import Pipeline, SourceNode
+
+    source = ArrowTableSource(
+        rows, tag_columns=tags, tag_only_columns=True, source_id="trials"
+    )
+    with Pipeline(name="origin") as pipeline:
+        combine.pod(SourceNode.from_stream(source, name="trials"), label="combine")
+    job = PipelineJob.from_pipeline(
+        pipeline, database=InMemoryArrowDatabase(), sources={"trials": source}
+    )
+    _ = job.run()
+    return job
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ["sync", "run_async"])
+@pytest.mark.parametrize("unstorable", ["overdeep SQLite path", "SpiralDB column"])
+def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
+    entry: str, unstorable: str
+) -> None:
+    """A cached source over another job's stored results, with a fixed cache path its
+    database cannot store (a path too deep for a SQLite database; a duration tag on a
+    writable SpiralDB database). Its cache path is used once (a direct read, which
+    fails at the write), then the
+    origin's slot is rebound, which sets that path aside: the source serves the live
+    rows and writes no cache table. A run over it completes as it did before the
+    preflight existed, and nothing is written to the set-aside path; without the
+    rebind the same run is refused, and a direct read fails at its write as it
+    always did."""
+    rows = _rows().append_column(
+        pa.field("elapsed", pa.duration("us"), nullable=False),
+        pa.array([1, 2, 3], type=pa.duration("us")),
+    )
+    tags = ["unit", "elapsed", "trial"]
+    origin = _origin_job(rows, tags)
+
+    def build() -> tuple[CachedSource, Any, PipelineJob]:
+        from orcapod import Pipeline, SourceNode
+
+        if unstorable == "overdeep SQLite path":
+            cache: Any = ConnectorArrowDatabase(SQLiteConnector()).at(*"abcdefghi")
+        else:
+            cache = _database("cache")
+        cached = CachedSource(
+            origin.nodes["combine"].as_source(),
+            cache_database=cache,
+            cache_path=("stored",),
+            label="cached results",
+        )
+        with Pipeline(name="reader") as pipeline:
+            slot = SourceNode.from_stream(cached, name="stored")
+            SelectDataColumns(["ratio", "total"])(slot, label="selected")
+        job = PipelineJob.from_pipeline(
+            pipeline, database=InMemoryArrowDatabase(), sources={"stored": cached}
+        )
+        return cached, cache, job
+
+    error = (
+        ValueError if unstorable == "overdeep SQLite path" else UnstorableColumnError
+    )
+    # Without a rebind the run would write the cache table: refused before writes.
+    _, cache, job = build()
+    with pytest.raises(error, match="cached results|elapsed"):
+        _ = _run(job, entry)
+    assert cache.list_table_paths() == []
+
+    # A direct read uses the cache path, and fails at its write as before.
+    cached, cache, job = build()
+    with pytest.raises(error, match="exceeds maximum|elapsed"):
+        _ = cached.as_table()
+    other = rows.set_column(
+        rows.column_names.index("x"),
+        rows.schema.field("x"),
+        pa.array([10, 20, 30], pa.int64()),
+    )
+    origin.bind(
+        sources={
+            "trials": ArrowTableSource(
+                other, tag_columns=tags, tag_only_columns=True, source_id="trials"
+            )
+        }
+    )
+    _ = origin.run()
+    _ = _run(job, entry)
+    # The live rows: every result stored for the origin node, both bindings.
+    stored = origin.nodes["combine"].as_source().as_table()["total"].to_pylist()
+    totals = job.nodes["selected"].as_table()["total"].to_pylist()
+    assert sorted(totals) == sorted(stored) and len(totals) == 6
+    assert cache.list_table_paths() == []
+    if unstorable == "SpiralDB column":
+        assert _database_tables("cache") == []
