@@ -54,6 +54,7 @@ from orcapod.contexts.stored import (
     find_stale_tables,
     require_same_data_context,
     require_storable,
+    require_storable_path,
     with_data_context,
 )
 from orcapod.invocation import (
@@ -1197,6 +1198,13 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
     # DB attachment
     # ------------------------------------------------------------------
 
+    def _invocation_log_path(self) -> tuple[str, ...]:
+        """Return the storage path of this node's invocation log."""
+        return self.node_uri + (
+            f"schema:{self.pipeline_hash().to_hex()}",
+            TRACKING_DB_SCHEMA_VERSION,
+        )
+
     def require_storable_tables(self, pipeline_database: ArrowDatabaseProtocol) -> None:
         """Refuse a database that cannot store this node's invocation log (ITL-1162).
 
@@ -1209,6 +1217,9 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
+        require_storable_path(
+            pipeline_database, self._invocation_log_path, node_label=self.label
+        )
         try:
             require_storable(pipeline_database, _stored_invocation_log_schema())
         except UnstorableColumnError as exc:
@@ -1233,16 +1244,16 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             # A database that cannot store the invocation log refuses it now,
             # before anything is delivered or changes (ITL-1162).
             self.require_storable_tables(pipeline_database)
+        self._attach_database(pipeline_database)
+
+    def _attach_database(self, pipeline_database: ArrowDatabaseProtocol | None) -> None:
+        """Install the validated invocation log database."""
         self._pipeline_database = pipeline_database
         self._unlisted_store_reported = False
         self._current_log_checked = False
-        if pipeline_database is not None:
-            self._table_path = self.node_uri + (
-                f"schema:{self.pipeline_hash().to_hex()}",
-                TRACKING_DB_SCHEMA_VERSION,
-            )
-        else:
-            self._table_path = None
+        self._table_path = (
+            self._invocation_log_path() if pipeline_database is not None else None
+        )
 
     # ------------------------------------------------------------------
     # Sync execution

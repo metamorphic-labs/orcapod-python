@@ -26,15 +26,15 @@ from orcapod.core.output_bindings import (
     require_current_bindings,
 )
 from orcapod.core.operators.static_output_pod import (
+    BatchStreams,
     declared_token_types,
     settle_token_types,
-    stream_from_batches,
 )
 from orcapod.core.streams.base import row_built_names
 from orcapod.core.streams.record_batch_input import InputChannel
 from orcapod.errors import UpstreamFailedError
 from orcapod.system_constants import constants
-from orcapod.utils import arrow_utils
+from orcapod.utils import arrow_utils, schema_utils
 
 if TYPE_CHECKING:
     from orcapod.protocols.core_protocols import StreamProtocol
@@ -82,7 +82,7 @@ class _OutputFeed:
                 batch = self.queue.popleft()
                 output._notify()  # pyright: ignore[reportPrivateUsage]  # room for the producer
                 return batch
-            if output._closed:  # pyright: ignore[reportPrivateUsage]
+            if output._end_published:  # pyright: ignore[reportPrivateUsage]
                 return None
             await output._changed.wait()  # pyright: ignore[reportPrivateUsage]
         return None
@@ -124,6 +124,11 @@ class OutputChannel:
             and ``result`` raises.
         buffer_size: Without ``retain``, how many record batches each reader queues
             before ``send`` waits.
+        hold_end: Hold the end back from the readers after ``close``, until
+            ``release_end``: the producer's own work after its last batch (a job
+            node's kept output, store, modified time and end hook) can still fail the
+            output, so no reader takes it for complete before that work succeeded.
+            ``result`` is available from ``close`` on.
     """
 
     def __init__(
@@ -132,6 +137,7 @@ class OutputChannel:
         *,
         retain: bool = True,
         buffer_size: int = BATCH_BUFFER_SIZE,
+        hold_end: bool = False,
     ) -> None:
         """Make an output channel for ``stream``'s rows (the arguments: see the class).
 
@@ -151,6 +157,9 @@ class OutputChannel:
         self._sending = 0
         self._send_lock = asyncio.Lock()
         self._closed = False
+        # Whether readers see the end: at ``close``, or at ``release_end`` when held.
+        self._hold_end = hold_end
+        self._end_published = False
         self._error: BaseException | None = None
         self._result: StreamProtocol | None = None
         # The schema every record batch must have: the description's, or the first
@@ -160,14 +169,23 @@ class OutputChannel:
         # Concrete token types, or the types settled by the populated batches.
         self._token_types: dict[str, pa.DataType] = {}
         self._has_declared_tokens = False
+        # The stream's data keys (data-tags included), for the token-shape check.
+        self._data_keys: tuple[str, ...] = ()
         # The column order of the channel's batches: the first batch with rows'.
         self._order: list[str] | None = None
         self._changed = asyncio.Event()
+        # The maker of streams of its batches, shared by every reader.
+        self._batch_streams = BatchStreams(stream)
 
     @property
     def stream(self) -> StreamProtocol:
         """The stream whose rows are written here: the description."""
         return self._stream
+
+    @property
+    def sent_rows(self) -> bool:
+        """Whether a record batch with rows was sent."""
+        return self._sent > 0
 
     def _notify(self) -> None:
         """Wake everything waiting on this channel: readers and a waiting ``send``."""
@@ -215,11 +233,7 @@ class OutputChannel:
                 f"A record batch sent as {_named(self._stream)} has a column more than "
                 + f"once: {repeated}."
             )
-        if not self._schema_known:
-            self._schema = _description(self._stream)
-            self._token_types = declared_token_types(self._stream, self._schema)
-            self._has_declared_tokens = bool(self._token_types)
-            self._schema_known = True
+        self.read_description()
         schema = self._schema
         if schema is None:
             # No Arrow types in the description: the first batch that passes sets them
@@ -243,6 +257,14 @@ class OutputChannel:
         token_types = settle_token_types(
             batch, self._token_types, check_empty=self._has_declared_tokens
         )
+        # The token-shape rule (ITL-1491), as a stream built from a table checks it
+        # (ITL-1526): each batch on its own, the first and an empty one included, after
+        # the token types are settled, from
+        # the columns' types and the token columns' null counts; no value is read.
+        sent = pa.Table.from_batches([batch])
+        data_columns = [n for n in self._data_keys if n in sent.column_names]
+        if found := schema_utils.token_shape_violations(sent, sent, data_columns):
+            raise schema_utils.token_shape_error(found)
         self._schema = schema
         self._token_types = token_types
         fields = []
@@ -263,6 +285,24 @@ class OutputChannel:
             elif names != self._order:
                 batch = batch.select(self._order)
         return batch
+
+    def read_description(self) -> None:
+        """Read what the channel's stream declares for its batches, once.
+
+        Its Arrow schema and token types, which every batch sent is checked against,
+        and the description its readers make streams of their batches with. Done by
+        the first send, or before (a job reads every description of its batch region
+        in one zero-row derivation, ITL-1347); reads no row.
+        """
+        if self._schema_known:
+            return
+        self._schema = _description(self._stream)
+        self._token_types = declared_token_types(self._stream, self._schema)
+        self._has_declared_tokens = bool(self._token_types)
+        self._data_keys = tuple(self._stream.keys()[1])
+        self._schema_known = True
+        # The readers' streams take the same declared token types.
+        self._batch_streams.read_description(dict(self._token_types))
 
     async def send(self, batch: pa.RecordBatch) -> None:
         """Send one Arrow record batch of the stream's transport columns.
@@ -330,6 +370,10 @@ class OutputChannel:
         and readers never complete normally with different inputs. The channel fails
         instead: the waiting send raises ``ChannelClosed``, and every reader's next
         read raises ``UpstreamFailedError`` whose cause is a ``ChannelClosed``.
+
+        An output that holds its end (``hold_end``) is complete for its producer
+        (no more sends, ``result`` available); its readers see the end at
+        ``release_end``.
         """
         if self._closed or self._error is not None:
             return
@@ -340,7 +384,18 @@ class OutputChannel:
             )
         else:
             self._closed = True
+            self._end_published = not self._hold_end
         self._notify()
+
+    def release_end(self) -> None:
+        """Let the readers see the end of a closed output that holds it (``hold_end``).
+
+        Does nothing on an output that is not closed, failed, or already shows its
+        end.
+        """
+        if self._closed and self._error is None and not self._end_published:
+            self._end_published = True
+            self._notify()
 
     def fail(self, error: BaseException) -> None:
         """End the output with the producer's failure or cancellation.
@@ -348,12 +403,14 @@ class OutputChannel:
         Every reader's next read raises ``UpstreamFailedError`` (its cause is
         ``error``), never a normal end. The failure is seen at once: record batches a
         reader has not yet read are not delivered first, so no consumer acts on part of
-        a failed output. Does nothing on a channel already closed or failed.
+        a failed output. Does nothing on a channel already failed, or closed with its
+        end shown to the readers; a closed output that holds its end (``hold_end``)
+        fails.
 
         Args:
             error: The producer's error.
         """
-        if not self._closed and self._error is None:
+        if not self._end_published and self._error is None:
             self._error = error
             self._notify()
 
@@ -373,7 +430,7 @@ class OutputChannel:
         feed = _OutputFeed(self)
         if not self._retain:
             self._readers.append(feed)
-        return InputChannel(self._stream, feed)
+        return InputChannel(self._stream, feed, batch_streams=self._batch_streams)
 
     def result(self) -> StreamProtocol:
         """Return the output as a stream, once the channel is closed.
@@ -402,9 +459,8 @@ class OutputChannel:
             )
         require_current_bindings(self._bindings)
         if self._result is None:
-            result = stream_from_batches(
-                self._stream, self._batches, declared_schema=self._schema
-            )
+            # ``stream_from_batches``, with the description its readers read.
+            result = self._batch_streams(self._batches, declared_schema=self._schema)
             require_current_bindings(self._bindings)
             self._result = result
         return self._result

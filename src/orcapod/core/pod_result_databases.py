@@ -25,6 +25,13 @@ def pod_result_databases(node: Any) -> list[Any]:  # pyright: ignore[reportExpli
 
 def result_databases_of_pods(*roots: object) -> list[object]:
     """Find caches attached to the given pods and the functions they wrap."""
+    return [
+        getattr(owner, "result_database", None) for owner in result_cache_owners(*roots)
+    ]
+
+
+def result_cache_owners(*roots: object) -> list[object]:
+    """Find the pods and data functions that can own a result database."""
     found: list[object] = []
     pods = list(roots)
     visited: set[int] = set()
@@ -33,11 +40,11 @@ def result_databases_of_pods(*roots: object) -> list[object]:
         if pod is None or id(pod) in visited:
             continue
         visited.add(id(pod))
-        found.append(getattr(pod, "result_database", None))
+        found.append(pod)
         pods.append(getattr(pod, "_function_pod", None))  # a wrapping pod's inner pod
         function = getattr(pod, "data_function", None)
         while function is not None and id(function) not in visited:
             visited.add(id(function))
-            found.append(getattr(function, "result_database", None))
+            found.append(function)
             function = getattr(function, "_data_function", None)  # a wrapper's inner
     return found

@@ -49,6 +49,7 @@ from orcapod.core.streams.view import (
 from orcapod.contexts.stored import (
     data_context_field,
     require_storable,
+    require_storable_record_path,
     keep_rows_of_data_context,
     require_same_data_context,
     account_for_stale_tables,
@@ -427,6 +428,10 @@ class CachedSource(RootSource):
     # Cache path — scoped to source's content hash
     # -------------------------------------------------------------------------
 
+    def _automatic_unversioned_cache_path(self, node_component: str) -> tuple[str, ...]:
+        """Give the automatic path shape for a known or pending content hash."""
+        return self._cache_path_prefix + ("source", node_component)
+
     @property
     def _unversioned_cache_path(self) -> tuple[str, ...]:
         """The cache path without its layout component.
@@ -435,9 +440,8 @@ class CachedSource(RootSource):
         """
         if self._explicit_cache_path is not None:
             return self._explicit_cache_path
-        return self._cache_path_prefix + (
-            "source",
-            f"node:{self._source.content_hash().to_hex()}",
+        return self._automatic_unversioned_cache_path(
+            f"node:{self._source.content_hash().to_hex()}"
         )
 
     @property
@@ -448,6 +452,53 @@ class CachedSource(RootSource):
         explicit ``cache_path`` was given.
         """
         return self._unversioned_cache_path + (SOURCE_DB_SCHEMA_VERSION,)
+
+    def require_storable_cache(self) -> None:
+        """Refuse a cache database that cannot store this source's cache table.
+
+        Called by a run before it takes a lease or writes anything
+        (``node_run.preflight_run_writes``). The cache table's path is checked on every
+        database that declares a path limit (a connector database, whatever its
+        backend; ITL-1871); a writable SpiralDB cache is also checked against the
+        source's Arrow types when they are known without reading rows. Nothing is read
+        or written.
+
+        Raises:
+            ValueError: If the cache table's path is deeper than the database allows,
+                naming this source.
+            UnstorableColumnError: If the database cannot store a column, naming this
+                source.
+        """
+        from orcapod.databases.spiraldb_write_scope import writable_connectors
+
+        database = self._cache_database
+        # As every read of this source does first: a rebound wrapped source sets its
+        # earlier cache path aside.
+        _ = self._refresh_source_bindings()
+        schema_needs_io = schema_requires_io(self._source, ColumnConfig())
+        if self._explicit_cache_path is None and schema_needs_io:
+            # An unpolled source may have to fetch rows to compute its hash.
+            # The hash is one path component regardless of its value.
+            path = self._automatic_unversioned_cache_path("node:<pending>") + (
+                SOURCE_DB_SCHEMA_VERSION,
+            )
+        else:
+            path = self._cache_path_unless_set_aside()
+            if path is None:
+                # The run serves the live rows and writes no cache table.
+                return
+        try:
+            require_storable_record_path(database, lambda: path)
+        except ValueError as exc:
+            raise ValueError(f"Cached source {self.label!r}: {exc}") from exc
+        if schema_needs_io or not writable_connectors((database,)):
+            return
+        try:
+            for schema in typed_arrow_schemas(self._source):
+                require_storable(database, schema)
+        except UnstorableColumnError as exc:
+            exc.add_context(node_label=self.label)
+            raise
 
     def _account_for_stale_tables(self) -> None:
         """Report, once per source object, cache tables of another layout.
@@ -837,6 +888,14 @@ class CachedSource(RootSource):
         }
 
     @override
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """``None``: a ``CachedSource`` has no per-batch snapshot read of its own, so a job's
+        async route reads it whole (ITL-1347, stage 5a). It answers for itself, never
+        by asking what it wraps.
+        """
+        return None
+
+    @override
     def check_for_new_data(self) -> bool:
         """Check the wrapped source; move only if the next read shows new rows (ITL-1102).
 
@@ -911,10 +970,19 @@ class CachedSource(RootSource):
         self._update_modified_time()
         return True
 
+    def _cache_path_unless_set_aside(self) -> tuple[str, ...] | None:
+        """The cache path a read or write uses now, or ``None`` when an earlier binding
+        of the wrapped source owns it: the live rows are then used and no cache table
+        is read or written. Read by ``_cache_path_for_io`` and by the run's preflight
+        (``require_storable_cache``), so both decide alike.
+        """
+        path = self.cache_path
+        return None if path in self._previous_cache_paths else path
+
     def _cache_path_for_io(self) -> tuple[str, ...] | None:
         """Use live rows when a fixed path would mix two bindings in storage."""
-        path = self.cache_path
-        if path in self._previous_cache_paths:
+        path = self._cache_path_unless_set_aside()
+        if path is None:
             return None
         if self._source_bindings:
             self._active_cache_path = path

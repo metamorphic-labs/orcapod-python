@@ -81,14 +81,6 @@ With polars, keep the frame `with_columns` returns:
 a pandas or polars `DataFrame` stored whole in one column is a library value, not a dictionary
 column. See [Arrow types of a source](concepts/sources.md#arrow-types-of-a-source).
 
-### `TypeError: 'PosixPath' object is not iterable` from `CSVSource`
-
-**Cause.** `CSVSource` was given a `pathlib.Path` and no `source_id`. The file path is
-typed as a string; without a `source_id` it is used to build the default one, which fails
-for a `Path`. This is a known defect.
-
-**Fix.** `CSVSource(str(path), ...)`.
-
 ### `ValueError: Parameter 'x' has no type annotation and is not specified in input_types.`
 
 **Cause.** A function passed to `@function_pod` has a parameter without a type annotation.
