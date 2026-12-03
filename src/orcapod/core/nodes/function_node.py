@@ -3250,8 +3250,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 ctx_obs.on_data_start(node_label, tag, data)
                 if isinstance(instance_id, SpiralDBEntryMissingError):
                     # No input hash: a failed row (see ``execute``).
-                    if error_policy == "fail_fast":
-                        finish()
+                    finish()
                     crash(tag, data, instance_id)
                     failed += 1
                     continue
@@ -3293,8 +3292,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         stop(tag, data, exc)
                     raise
                 except Exception as exc:
-                    if error_policy == "fail_fast":
-                        finish()
+                    # An observer can raise while reporting the failed row.
+                    finish()
                     crash(tag, data, exc)
                     failed += 1
                     continue

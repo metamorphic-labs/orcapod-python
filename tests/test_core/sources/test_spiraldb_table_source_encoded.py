@@ -161,6 +161,7 @@ def test_a_schema_record_cannot_hide_or_change_an_encoding(
     stored: dict[str, Any], monkeypatch: pytest.MonkeyPatch, column: str, change: str
 ) -> None:
     """Reject a conflicting schema record even when the storage types agree."""
+    from orcapod.databases.spiraldb_connector import SpiralDBConnector
     from orcapod.databases.spiraldb_schema_table import (
         FROM_SERVICE,
         SchemaRow,
@@ -168,11 +169,11 @@ def test_a_schema_record_cannot_hide_or_change_an_encoding(
     )
     from orcapod.errors import TableSchemaError
 
-    external = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.encoded")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        table = fake_spiral_sdk.FakeClient().keyed_table_by_id(external.table_id)
-    reported = table.schema()
+        connector = SpiralDBConnector(_PROJECT)
+        table = connector.lookup_table("encoded")
+        reported = table.arrow_schema()
     field = reported.field(column)
     encoded_field = field if column == "vector" else field.type.field("model_a")
     metadata: dict[bytes | str, bytes | str] = {**_ENCODING}
@@ -187,19 +188,46 @@ def test_a_schema_record_cannot_hide_or_change_an_encoding(
         changed = field.with_type(pa.struct([changed, field.type.field("count")]))
     recorded = reported.set(reported.get_field_index(column), changed)
     row = SchemaRow(
-        str(table.resource_id),
+        table.table_id,
         "encoded",
         tuple(table.key_columns),
         recorded.serialize().to_pybytes(),
         FROM_SERVICE,
-        int(str(table.version_id)),
+        table.version(),
     )
 
     def lookup(_self: SchemaTable, table_id: str) -> SchemaRow | None:
         return row if table_id == row.table_id else None
 
     monkeypatch.setattr(SchemaTable, "row", lookup)
+    with connector:
+        assert sum(b.num_rows for b in table.scan_batches(columns=["rate"])) == 3
+        with pytest.raises(
+            TableSchemaError, match=rf"Vortex encoding metadata.*{column}"
+        ):
+            connector.lookup_table("encoded").arrow_schema()
     with pytest.raises(TableSchemaError, match=rf"Vortex encoding metadata.*{column}"):
+        _source()
+    fragment = Path(__file__).parents[3] / "changelog.d" / "ITL-1789.md"
+    assert "when it prepares a snapshot" in " ".join(fragment.read_text().split())
+
+
+def test_dictionary_wrapped_vortex_columns_report_an_unsupported_layout(
+    stored: dict[str, Any],
+) -> None:
+    """Name the unsupported physical layout before presenting a source schema."""
+    from orcapod.errors import TableSchemaError
+
+    values = pa.StructArray.from_arrays(
+        [stored["vector"]], fields=[pa.field("encoded", _STORAGE, metadata=_ENCODING)]
+    )
+    wrapped = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 2], pa.int16()), values, ordered=True
+    )
+    table = fake_spiral_sdk.ExternalProject(_PROJECT).table("default.encoded")
+    table.write_encoded("wrapped", wrapped, pa.field("wrapped", wrapped.type))
+
+    with pytest.raises(TableSchemaError, match=r"'wrapped'.*dictionary-wrapped"):
         _source()
 
 
@@ -1921,6 +1949,33 @@ def _run_documented_sample() -> dict[str, Any]:
     return namespace
 
 
+@pytest.mark.parametrize(
+    ("column", "field_path"),
+    [
+        ("vector", ("block_0",)),
+        ("vector", ("block_0", "norms")),
+        ("embeddings", ("count",)),
+    ],
+)
+def test_the_documented_sample_rejects_null_nested_fields(
+    stored: dict[str, Any], column: str, field_path: tuple[str, ...]
+) -> None:
+    """Report the field that the example requires before using its value."""
+    values = stored[column].to_pylist()
+    parent = values[0]
+    for field in field_path[:-1]:
+        parent = parent[field]
+    parent[field_path[-1]] = None
+    _rewrite_column([True] * 3, column, pa.array(values, stored[column].type))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        namespace = _run_documented_sample()
+        name = ".".join((column, *field_path))
+        with pytest.raises(ValueError, match=rf"{name} must be non-null"):
+            namespace["summaries"].as_table()
+
+
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
 def test_the_documented_sample_runs(
     stored: dict[str, Any], tmp_path: Path, orchestrator: str
@@ -2786,6 +2841,66 @@ class _CountingEvents(_Events):
         return self.node_ends.count(node) == 1 and at[-1] == f"node_end {node} -"
 
 
+@pytest.mark.parametrize("failure", ["function", "missing_input"])
+def test_a_sync_crash_observer_cannot_discard_prior_held_rows(
+    stored: dict[str, Any], tmp_path: Path, failure: str
+) -> None:
+    """Under continue, finish the preceding row before reporting either failure."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.sources import DictSource
+
+    entries = _entries(_table(_source()), "vector")
+    inputs = list(entries)
+    if failure == "missing_input":
+        inputs[1] = _missing_reference(entries[1])
+    calls: list[int] = []
+
+    @function_pod(output_keys="ref")
+    def pick(slot: int, ref_in: SpiralDBEntry) -> SpiralDBEntry:
+        calls.append(slot)
+        if slot == 1:
+            raise ValueError("synthetic function failure")
+        return ref_in
+
+    class FailsOnCrash(_CountingEvents):
+        """Raise after recording the row's crash."""
+
+        def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
+            self.__getattr__("on_data_crash")(node, tag, data, exc)
+            if node == "pick":
+                raise RuntimeError("synthetic crash observer failure")
+
+    rows: Any = [
+        {"id": i, "slot": i, "ref_in": entry} for i, entry in enumerate(inputs)
+    ]
+    root = tmp_path / "db"
+    job = PipelineJob(name="held", database=DeltaTableDatabase(root))
+    with job:
+        source = DictSource(
+            rows, tag_columns=["id"], tag_only_columns=True, source_id="refs"
+        )
+        pick.pod(source, label="pick")
+    events = FailsOnCrash()
+    with pytest.raises(RuntimeError, match="synthetic crash observer failure"):
+        _run_observed(job, "sync", "continue", events)
+
+    assert calls == ([0, 1] if failure == "function" else [0])
+    terminal = [
+        e for e in events.events if e.startswith(("data_end pick", "data_crash pick"))
+    ]
+    assert terminal == ["data_end pick 0", "data_crash pick 1"]
+    reopened = DeltaTableDatabase(root)
+    [path] = [
+        p
+        for p in reopened.list_table_paths()
+        if p[1] == "pick" and p[-1].startswith("pdb")
+    ]
+    written = reopened.get_all_records(path)
+    assert written is not None
+    assert _values(written, "id") == [0]
+
+
 @pytest.mark.parametrize("orchestrator", ["sync", "async"])
 def test_fail_fast_keeps_a_missing_input_error_when_the_crash_observer_raises(
     stored: dict[str, Any], tmp_path: Path, orchestrator: str
@@ -3225,7 +3340,8 @@ def test_async_transport_failure_keeps_results_already_recorded(
     monkeypatch.setattr(spiraldb_entries, "scan_keys", fail_embeddings)
     rows: Any = [{"id": i, "slot": i} for i in range(3)]
     source = DictSource(rows, tag_columns=["id"], tag_only_columns=True)
-    job = PipelineJob(name="arrival", database=DeltaTableDatabase(tmp_path / "db"))
+    root = tmp_path / "db"
+    job = PipelineJob(name="arrival", database=DeltaTableDatabase(root))
     with job:
         FunctionPod.from_fn(
             pick, output_keys="ref", pod_config=PodConfig(max_concurrency=3)
@@ -3238,6 +3354,15 @@ def test_async_transport_failure_keeps_results_already_recorded(
     )
     assert interrupted == [0]
     assert events.terminal("pick") == {"1": ["data_end"], "2": ["data_crash"]}
+    reopened = DeltaTableDatabase(root)
+    [path] = [
+        p
+        for p in reopened.list_table_paths()
+        if p[1] == "pick" and p[-1].startswith("pdb")
+    ]
+    written = reopened.get_all_records(path)
+    assert written is not None
+    assert _values(written, "id") == [1]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         job.run(load_only=True)

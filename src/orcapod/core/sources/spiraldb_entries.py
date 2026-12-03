@@ -50,7 +50,7 @@ from orcapod.databases.spiraldb_schema_table import (
     VORTEX_EXTENSION_PREFIX,
     vortex_encodings,
 )
-from orcapod.errors import SpiralDBEntryMissingError
+from orcapod.errors import SpiralDBEntryMissingError, TableSchemaError
 from orcapod.logical_types.spiraldb_entry_type import (
     SPIRALDB_ENTRY_STORAGE,
     LogicalSpiralDBEntry,
@@ -128,11 +128,20 @@ def require_only_encodings(schema: pa.Schema, columns: Sequence[str]) -> None:
         columns: The encoded columns (``encoded_columns``).
 
     Raises:
+        TableSchemaError: If a Vortex encoding is wrapped by a dictionary.
         InputValidationError: If one of ``columns`` holds a stored logical type other
             than a Vortex encoding.
     """
+    fields = [schema.field(column) for column in columns]
+    for field in fields:
+        # A -1 path step denotes a dictionary's value type.
+        if any(-1 in path for path, _, _ in vortex_encodings(field)):
+            raise TableSchemaError(
+                f"Column {field.name!r} uses a dictionary-wrapped Vortex encoding, "
+                "which is not supported yet"
+            )
     require_live_logical_types(
-        pa.schema([_without_encodings(schema.field(c)) for c in columns])
+        pa.schema([_without_encodings(field) for field in fields])
     )
 
 

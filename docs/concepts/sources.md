@@ -1152,7 +1152,7 @@ import orcapod as op
 from orcapod import function_pod
 from orcapod.sources import SpiralDBTableSource
 
-# "vector" and "embeddings" are encoded and this sample requires non-null cells.
+# The encoded cells and their block_0, norms, and count fields must be non-null.
 # "rate" is a nullable plain column.
 items = SpiralDBTableSource("my-project-123456", "items")
 
@@ -1167,8 +1167,16 @@ def summarize(
         raise ValueError("vector must be non-null")
     if embedding_value is None:
         raise ValueError("embeddings must be non-null")
-    norm = vector_value["block_0"]["norms"]
-    return norm * (1.0 if rate is None else rate), embedding_value["count"]
+    block = vector_value["block_0"]
+    if block is None:
+        raise ValueError("vector.block_0 must be non-null")
+    norm = block["norms"]
+    if norm is None:
+        raise ValueError("vector.block_0.norms must be non-null")
+    count = embedding_value["count"]
+    if count is None:
+        raise ValueError("embeddings.count must be non-null")
+    return norm * (1.0 if rate is None else rate), count
 
 
 summaries = summarize.pod(items.select_data_columns(["vector", "embeddings", "rate"]))
