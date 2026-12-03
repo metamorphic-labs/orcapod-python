@@ -1149,20 +1149,24 @@ class CachedSource(RootSource):
         self._require_declared_types(records)
         return records
 
-    def _require_rows_of_this_source(self) -> None:
-        """Refuse a cache table holding rows of another source id (ITL-1425).
+    def _require_rows_of_this_source(self, seen: datetime | None) -> None:
+        """Refuse cached rows of another source ID or record-ID policy.
 
         Called before the wrapped source's rows are read, so once a cache is found to
-        hold another id no row of the wrapped source is read or returned and nothing
-        is written. Building the wrapped source
-        (``from_config``) may read it before the first check. The cache table is read once per
-        source object, until it is found to hold this source's rows; a table not yet
-        written holds no other id.
+        hold incompatible IDs no row of the wrapped source is read or returned and
+        nothing is written. A fixed path is checked again when the source changes:
+        an unbound proxy may have served cached rows before its live policy was available.
+
+        Args:
+            seen: The current modification time of the wrapped source, if known.
 
         Raises:
-            CachedSourceIdMismatchError: If a stored row names another source id.
+            CachedSourceIdMismatchError: If a stored row uses a foreign ID or policy.
         """
-        if self._source_ids_checked:
+        if self._source_ids_checked and (
+            self._explicit_cache_path is None
+            or (seen is not None and seen == self._source_seen)
+        ):
             return
         records = self._read_cache_table()
         if records is None:
@@ -1225,8 +1229,7 @@ class CachedSource(RootSource):
         seen = self._source_modified_time()
         stored = None
         try:
-            # Refuse another source's cache before reading any live rows (ITL-1425).
-            self._require_rows_of_this_source()
+            self._require_rows_of_this_source(seen)
             delivery = self._live_records()
         except NotImplementedError:
             logger.info(

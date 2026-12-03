@@ -480,7 +480,9 @@ class _SourceWithRepeatedLineage(DictSource):
     "route", ["table", "head", "column_only_head", "nested_head", "preview", "async"]
 )
 @pytest.mark.parametrize(
-    "key_columns", [None, (), ("cohort",)], ids=["folded", "positional", "keyed"]
+    "key_columns",
+    [None, (), ("cohort",), ("cohort", "id"), ("id", "cohort")],
+    ids=["folded", "positional", "keyed", "cohort-id", "id-cohort"],
 )
 @pytest.mark.parametrize("problem", ["missing", "repeated"])
 async def test_source_lineage_is_required_for_every_key_policy(
@@ -488,7 +490,9 @@ async def test_source_lineage_is_required_for_every_key_policy(
 ) -> None:
     if problem == "missing":
         origin = _SourceWithoutSystemTags(
-            [{"cohort": "a", "x": 5}], tag_columns=["cohort"], tag_only_columns=True
+            [{"id": 1, "cohort": "a", "x": 5}],
+            tag_columns=["id", "cohort"],
+            tag_only_columns=True,
         )
         expected_error = "no complete system-tag pair"
     else:

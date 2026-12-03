@@ -29,6 +29,8 @@ from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import CachedSourceIdMismatchError, InputValidationError
 from orcapod.operators import MapData
 
+from ..operators.several_items import LAYOUTS, MAIN, ROLES, Arrangement, make_source
+
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
 
 COPIES = {"k": "k_copy", "l": "l_copy"}
@@ -245,38 +247,93 @@ def test_cold_fixed_cache_head_does_not_hash_a_deleted_file(tmp_path: Path) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_read", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("roles", ROLES)
 async def test_fixed_cache_selects_exact_tag_copies_in_either_mapping_order(
     async_read: bool,
     reverse: bool,
+    layout: str,
+    roles: str,
 ) -> None:
     database = InMemoryArrowDatabase()
     path = ("fixed", "cache")
-    origin = DictSource(
-        [{"k": 1, "l": 2, "m": 3, "value": 4}],
-        tag_columns=["k", "l", "m"],
-        tag_only_columns=True,
-        source_id="inputs",
-    )
-    copies = [("k", "k_copy"), ("l", "l_copy"), ("m", "m_copy")]
+    origin = make_source(MAIN, Arrangement(MAIN.tags, layout, roles))
+    origin_columns = origin.as_table().column_names
+    _, origin_data = origin.keys()
+    copies = [("t1", "z1"), ("t2", "y2"), ("t3", "x3")]
 
     def cache(items: list[tuple[str, str]]) -> CachedSource:
         source = DerivedSource(origin, source_id="stored", tags_as_data=dict(items))
         return CachedSource(source, database, cache_path=path)
 
-    async def read(cache: CachedSource) -> list[tuple[str, ...]]:
+    async def read(cache: CachedSource) -> list[tuple[tuple[str, ...], dict[str, Any]]]:
         if async_read:
-            return [data.keys() async for _, data in cache.async_iter_data()]
-        return [data.keys() for _, data in cache.iter_data()]
+            return [
+                (data.keys(), data.as_dict())
+                async for _, data in cache.async_iter_data()
+            ]
+        return [(data.keys(), data.as_dict()) for _, data in cache.iter_data()]
 
     for size in (2, 3) if reverse else (3, 2):
         items = copies[:size]
         written = cache(items)
-        expected = [("value", *(target for _, target in items))]
-        assert await read(written) == expected
+        columns = sorted(target for _, target in items)
+        rows = await read(written)
+        assert len(rows) == 6
+        assert all(keys == (*origin_data, *columns) for keys, _ in rows)
+        table = written.as_table()
+        assert table.column_names == [*origin_columns, *columns]
+        for tag, target in items:
+            assert table[target].equals(table[tag])
         reordered = cache(items[::-1])
         assert reordered.cache_path == written.cache_path
-        assert await read(reordered) == expected
+        assert await read(reordered) == rows
     assert cache(copies[:2]).cache_path != cache(copies).cache_path
+
+
+def _proxy(source: DerivedSource, *, save_config: bool) -> SourceProxy:
+    tags, data = source.output_schema()
+    return SourceProxy(
+        source.source_id,
+        source.content_hash().to_string(),
+        source.pipeline_hash().to_string(),
+        tags,
+        data,
+        source_config=source.to_config() if save_config else None,
+    )
+
+
+def test_an_explicit_cache_rechecks_policy_after_a_proxy_binds(tmp_path: Path) -> None:
+    path = ("fixed", "cache")
+    _write_pre_fold_cache(tmp_path, path)
+    source = _derived(tmp_path)
+    proxy = _proxy(source, save_config=True)
+    cache = CachedSource(proxy, DeltaTableDatabase(tmp_path / "cache"), cache_path=path)
+    assert _read(cache) == ["row_0"]
+
+    proxy.bind(source)
+    with pytest.raises(CachedSourceIdMismatchError, match="record-id policy"):
+        _ = _read(cache)
+    assert _stored(tmp_path / "cache", cache.cache_path[:-1]) == ["row_0"]
+
+
+def test_a_bound_proxy_without_config_reads_the_tag_copy_history(
+    tmp_path: Path,
+) -> None:
+    path = ("fixed", "cache")
+    database = DeltaTableDatabase(tmp_path / "cache")
+    written = CachedSource(_derived(tmp_path), database, cache_path=path)
+    assert written.as_table()["k"].to_pylist() == [1]
+
+    _ = (tmp_path / "inputs.csv").write_text("a,k,b,l\n30,3,40,4\n")
+    source = _derived(tmp_path)
+    proxy = _proxy(source, save_config=False)
+    reopened = CachedSource(proxy, database, cache_path=path)
+    proxy.bind(source)
+    assert reopened.cache_path == written.cache_path
+    table = reopened.as_table()
+    assert table.num_rows == 2
+    assert set(table["k_copy"].to_pylist()) == {1, 3}
 
 
 @pytest.mark.parametrize("alteration", ["swapped", "missing"])

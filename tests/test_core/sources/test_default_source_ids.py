@@ -324,6 +324,9 @@ def test_latest_operator_history_keeps_earlier_other_inputs():
     second = run([{"id": 1, "x": 100}])
     records = second.get_all_records()
     assert records is not None and records.num_rows == 3
+    preview = second.as_source().head(1, columns={"sort_by_tags": True})
+    assert preview.total_rows == 2
+    assert preview.table["renamed_x"].to_pylist() == [100]
     derived = second.as_source()
     after = derived.as_table(all_info=True)
     assert {r["id"]: r["renamed_x"] for r in after.to_pylist()} == {1: 100, 2: 20}

@@ -309,24 +309,22 @@ class DerivedSource(RootSource):
 
     @classmethod
     def require_saved_source_id(cls, config: Mapping[str, Any]) -> None:
-        """Refuse a saved ``tags_as_data`` config without a saved name (ITL-1313).
+        """Validate saved names in ``tags_as_data`` configs (ITL-1313).
 
         Checks the config and every source config nested in it (under the keys of
         ``serialization.NESTED_SOURCE_CONFIG_KEYS``: a derived source's ``origin``, a
-        cached source's ``inner_source``), without rebuilding anything. A missing id is
-        an invalid config, not an unavailable source, so ``PipelineJob.load`` calls this
-        before it rebuilds the sources best-effort, and ``from_config`` before it
-        rebuilds the origin.
+        cached source's ``inner_source``), without rebuilding anything. A job-backed
+        config with no embedded ``origin`` may use its default name, recorded as
+        ``source_name=None`` and ``source_name_given=False``. This config passes name
+        validation. ``from_config`` cannot reconstruct the job node from that config.
+        ``PipelineJob.load`` checks names before it attempts to rebuild its sources.
 
         Args:
             config: A source config, as ``to_config`` writes it.
 
         Raises:
-            ValueError: If the config, or a config nested in it, is a derived source
-                with ``tags_as_data`` but no saved name (``source_name`` absent or
-                null), or one saved before ITL-1425 (a ``source_id`` without a
-                ``source_name``, refused by ``require_saved_name_fields`` with its
-                own message).
+            ValueError: If a tag-copy config requires a name and lacks one, or if
+                it has the legacy ``source_id`` field without ``source_name``.
         """
         from orcapod.pipeline.serialization import NESTED_SOURCE_CONFIG_KEYS
 
@@ -591,8 +589,7 @@ class DerivedSource(RootSource):
         Raises:
             NotImplementedError: If the config holds no origin: a derived source
                 over a job node cannot be rebuilt from a config.
-            ValueError: If the config has ``tags_as_data`` but no ``source_id``,
-                before the origin is rebuilt.
+            ValueError: If a tag-copy config requires a name and lacks one.
         """
         from orcapod.pipeline.serialization import resolve_source_from_config
 
@@ -654,7 +651,7 @@ class DerivedSource(RootSource):
         if (cached := self._current_cached_stream()) is not None:
             return cached
         if self._zero_row_stream is None:
-            self._zero_row_stream = self._derive_from(self._empty_origin_table())
+            self._zero_row_stream, _ = self._derive_from(self._empty_origin_table())
         return self._zero_row_stream
 
     def _data_tags(self) -> tuple[str, ...]:
@@ -986,7 +983,10 @@ class DerivedSource(RootSource):
     def _build_derived_stream(self) -> ArrowTableStream:
         """Read the origin and enrich its selected rows without computing it."""
         table = self._origin_records()
-        return self._derive_from(self._empty_origin_table() if table is None else table)
+        stream, _ = self._derive_from(
+            self._empty_origin_table() if table is None else table
+        )
+        return stream
 
     def _derive_from(
         self,
@@ -994,22 +994,33 @@ class DerivedSource(RootSource):
         *,
         limit: int | None = None,
         with_source_info: bool = True,
-    ) -> ArrowTableStream:
+    ) -> tuple[ArrowTableStream, int]:
         """Give the selected rows this source's system tags and data tokens.
 
         Args:
             table: The origin rows and their provenance columns.
-            limit: Maximum number of rows to enrich after validating lineage.
+            limit: Maximum number of rows to enrich after validating lineage and keys.
             with_source_info: Whether to build source-info tokens for the data columns.
+
+        Returns:
+            The enriched stream and the total number of selected rows before limiting.
         """
         table, lineages = self._select_origin_rows(table)
+        total_rows = table.num_rows
         tags, data = self._origin.keys()
         table = table.select(_user_columns_in_table_order(table, (*tags, *data)))
         for tag, name in (self._tags_as_data or {}).items():
             table = table.append_column(
                 table.schema.field(tag).with_name(name), table.column(tag)
             )
-        if self._record_id_columns is None:
+        key_columns = self._record_id_columns
+        # Validate explicit keys over all selected rows, including keys that are tag copies.
+        keyed_ids = row_identifiers(table, key_columns) if key_columns else None
+        if limit is not None:
+            table = table.slice(0, limit)
+        if keyed_ids is not None:
+            identifiers = keyed_ids[:limit]
+        elif key_columns is None:
             identifiers = [
                 arrow_utils.fold_system_tag_values(
                     lineage, label=DERIVED_ROW_FOLD_LABEL
@@ -1017,13 +1028,11 @@ class DerivedSource(RootSource):
                 for lineage in lineages[:limit]
             ]
         else:
-            identifiers = row_identifiers(table, self._record_id_columns)[:limit]
-        if limit is not None:
-            table = table.slice(0, limit)
+            identifiers = row_identifiers(table, ())
         schema_hash = schema_utils.compute_schema_hash(
             *self.arrow_schemas, self.data_context
         )
-        return SourceStreamBuilder(self.data_context)._attach_provenance(  # pyright: ignore[reportPrivateUsage]  # derived rows already have identifiers
+        stream = SourceStreamBuilder(self.data_context)._attach_provenance(  # pyright: ignore[reportPrivateUsage]  # derived rows already have identifiers
             table,
             tag_columns=tags,
             schema_hash=schema_hash,
@@ -1032,6 +1041,7 @@ class DerivedSource(RootSource):
             data_tags=self._data_tags(),
             with_source_info=with_source_info,
         )
+        return stream, total_rows
 
     def _current_cached_stream(self) -> ArrowTableStream | None:
         """Return cached rows if they reflect the origin's latest run after rebinding."""
@@ -1135,6 +1145,8 @@ class DerivedSource(RootSource):
         self._refresh_origin_bindings()
         if (cached := self._current_cached_stream()) is not None:
             return cached.head(n, columns=config).for_stream(self, origin=origin_kind)
+        limit = None if config.sort_by_tags else n
+        with_source_info = bool(config.source or config.content_hash)
         if isinstance(self._origin, RootSource):
             origin_columns = {"system_tags": True}
             origin_head = self._origin.head(n, columns=origin_columns)
@@ -1155,7 +1167,7 @@ class DerivedSource(RootSource):
                     return origin_head.for_stream(self)
                 # No rows: this source's own columns (tag copies included), with the
                 # origin's status and explanation.
-                empty = self._derive_from(origin_head.table.slice(0, 0))
+                empty, _ = self._derive_from(origin_head.table.slice(0, 0))
                 return dataclasses.replace(
                     StreamView.without_rows(
                         self,
@@ -1168,10 +1180,10 @@ class DerivedSource(RootSource):
                     total_is_estimate=origin_head.total_is_estimate,
                     description=origin_head.description,
                 )
-            stream = self._derive_from(
+            stream, _ = self._derive_from(
                 origin_head.table,
-                limit=None if config.sort_by_tags else n,
-                with_source_info=bool(config.source or config.content_hash),
+                limit=limit,
+                with_source_info=with_source_info,
             )
             return dataclasses.replace(
                 stream.head(n, columns=config).for_stream(self),
@@ -1180,8 +1192,13 @@ class DerivedSource(RootSource):
                 origin=origin_head.origin,
                 note=origin_head.note,
             )
-        stream = self._build_derived_stream()
-        if not stream.as_table().num_rows:
+        records = self._origin_records()
+        stream, total_rows = self._derive_from(
+            self._empty_origin_table() if records is None else records,
+            limit=limit,
+            with_source_info=with_source_info,
+        )
+        if not total_rows:
             return StreamView.without_rows(
                 self,
                 ViewStatus.NOTHING_STORED,
@@ -1189,7 +1206,10 @@ class DerivedSource(RootSource):
                 tag_columns=stream.keys(columns=config)[0],
                 note="nothing stored: its origin has not run",
             )
-        return stream.head(n, columns=config).for_stream(self, origin="stored")
+        return dataclasses.replace(
+            stream.head(n, columns=config).for_stream(self, origin="stored"),
+            total_rows=total_rows,
+        )
 
     def iter_data(self):
         stream = self._get_stream()

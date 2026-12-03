@@ -1509,9 +1509,11 @@ print(len({s.source_id for s in as_given}))
 # 3
 ```
 
-A named root source uses the content hash recipe `(full source id, Arrow schema identity, key columns)`.
+A named root source uses the base content hash recipe `(full source id, Arrow schema identity, key columns)`.
 The full ID includes the source kind and implementation version. With the same name and key
 columns, a change to the rows affects the content hash only if it changes the Arrow schema.
+See [`DerivedSource`](#derivedsource) for how the tag-copy mapping and record-ID policy
+extend this recipe.
 This recipe applies to `ListSource` too (developer,
 November 21, 2026, ITL-1272): its elements and its tag function enter its identity only through
 its default `source_id` and its output schema.

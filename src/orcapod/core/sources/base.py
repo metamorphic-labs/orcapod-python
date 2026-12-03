@@ -527,7 +527,7 @@ class RootSource(StreamBase):
 
     @property
     def _cache_tag_copies(self) -> Mapping[str, str]:
-        """Tag-to-data copies whose stored values must agree at a fixed path."""
+        """Tag-to-data copies that scope an explicit cache path."""
         return {}
 
     def identity_structure(self) -> Any:

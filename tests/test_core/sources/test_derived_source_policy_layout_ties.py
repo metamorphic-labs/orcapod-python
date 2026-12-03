@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,10 @@ import pytest
 from orcapod import PipelineJob
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes import function_node
+from orcapod.core.nodes.operator_node import OperatorJobNode
 from orcapod.core.sources import DerivedSource, DictSource
+from orcapod.core.sources import derived_source as derived_source_module
+from orcapod.core.streams.view import ViewStatus
 from orcapod.databases import DeltaTableDatabase, InMemoryArrowDatabase
 from orcapod.errors import RowIdentifierError
 from orcapod.operators import MapData
@@ -49,46 +53,90 @@ def _record_ids(table: pa.Table) -> list[str]:
 
 
 @pytest.mark.parametrize("source_info", [False, True])
+@pytest.mark.parametrize("n", [0, 1])
+@pytest.mark.parametrize("origin_kind", ["source", "job"])
 def test_short_derived_preview_only_builds_requested_source_tokens(
-    monkeypatch: pytest.MonkeyPatch, source_info: bool
+    monkeypatch: pytest.MonkeyPatch, source_info: bool, n: int, origin_kind: str
 ) -> None:
-    origin = DictSource(
-        data=[
-            {"key": key, "group": key % 2, "value": key + 10, "count": key + 20}
-            for key in range(5)
-        ],
-        tag_columns=["key", "group"],
-        tag_only_columns=True,
-        source_id="origin",
-    )
-    _ = origin.as_table()
-    copies = {"key": "key_copy", "group": "group_copy"}
+    if origin_kind == "job":
+        origin = _logged_map_node(InMemoryArrowDatabase(), nrows=5)
+    else:
+        origin = DictSource(
+            data=[{"k": k, "l": k % 2, "a": k + 10, "b": k + 20} for k in range(5)],
+            tag_columns=["k", "l"],
+            tag_only_columns=True,
+            source_id="origin",
+        )
+        _ = origin.as_table()
+    copies = {"k": "k_copy", "l": "l_copy"}
     derived = DerivedSource(origin, source_id="derived", tags_as_data=copies)
     columns = {"source": source_info, "system_tags": True}
-    expected = derived.as_table(columns=columns).slice(0, 1)
+    expected = derived.as_table(columns=columns).slice(0, n)
     preview = DerivedSource(origin, source_id="derived", tags_as_data=copies)
     row_counts: list[int] = []
     add_source_info = arrow_utils.add_source_info
+    fold = arrow_utils.fold_system_tag_values
+    fold_count = 0
 
     def counted(table: pa.Table, *args: Any, **kwargs: Any) -> pa.Table:
         if table.num_rows:
             row_counts.append(table.num_rows)
         return add_source_info(table, *args, **kwargs)
 
+    def counted_fold(values: Sequence[object], *, label: str) -> str:
+        nonlocal fold_count
+        if label == derived_source_module.DERIVED_ROW_FOLD_LABEL:
+            fold_count += 1
+        return fold(values, label=label)
+
     monkeypatch.setattr(arrow_utils, "add_source_info", counted)
-    head = preview.head(1, columns=columns)
+    monkeypatch.setattr(arrow_utils, "fold_system_tag_values", counted_fold)
+    head = preview.head(n, columns=columns)
     assert head.table.equals(expected)
+    assert head.status is ViewStatus.ROWS
     assert head.total_rows == 5
-    assert row_counts == ([1] if source_info else [])
+    assert row_counts == ([n] if source_info and n else [])
+    assert fold_count == n
+
+
+@pytest.mark.parametrize("n", [0, 1])
+def test_a_positional_preview_only_allocates_ids_for_displayed_rows(
+    monkeypatch: pytest.MonkeyPatch, n: int
+) -> None:
+    origin = make_source(MAIN)
+    _ = origin.as_table()
+    source = DerivedSource(
+        origin,
+        source_id="derived",
+        tags_as_data={"t1": "first_copy", "t2": "second_copy"},
+        record_id_columns=(),
+    )
+    counts: list[int] = []
+    row_identifiers = derived_source_module.row_identifiers
+
+    def counted(table: pa.Table, key_columns: tuple[str, ...]) -> list[str]:
+        identifiers = row_identifiers(table, key_columns)
+        counts.append(len(identifiers))
+        return identifiers
+
+    monkeypatch.setattr(derived_source_module, "row_identifiers", counted)
+    head = source.head(n, columns={"system_tags": True})
+    assert head.total_rows == 6
+    assert _record_ids(head.table) == [f"row_{i}" for i in range(n)]
+    assert counts == [n]
 
 
 # ── 1. the record-id policy is part of the identity ─────────────────────────
 
 
-def _logged_map_node(database: InMemoryArrowDatabase):
+def _logged_map_node(
+    database: InMemoryArrowDatabase, *, nrows: int = 1
+) -> OperatorJobNode:
     """The review's job: a logged ``MapData`` over a keyed source, run once."""
     origin = DictSource(
-        data=[{"k": 1, "l": 2, "a": 10, "b": 20}],
+        data=[
+            {"k": i, "l": i + 1, "a": i * 10, "b": i * 20} for i in range(1, nrows + 1)
+        ],
         tag_columns=["k", "l"],
         tag_only_columns=True,
         record_id_columns=["k", "l"],
@@ -96,8 +144,9 @@ def _logged_map_node(database: InMemoryArrowDatabase):
     )
     job = PipelineJob(name=("group", "phase"), database=database)
     with job:
-        MapData({"b": "out"})(origin, label="map")
+        _ = MapData({"b": "out"})(origin, label="map")
     node = job.nodes["map"]
+    assert isinstance(node, OperatorJobNode)
     node.attach_databases(database.at(*job.name), cache_mode=CacheMode.LOG)
     job.run()
     return node
@@ -219,21 +268,36 @@ async def test_tag_copies_keep_the_origin_layout_sync_and_async(
     keys and every row (sync and async) list the origin's columns as the origin does,
     then ``x3``, ``y2``, ``z1``.
     """
-    origin = make_source(MAIN, Arrangement(MAIN.tags, layout, roles))
-    origin_columns = origin.as_table().column_names
-    origin_tags, origin_data = origin.keys()
-    for order in itertools.permutations(_COPIES):
-        source = DerivedSource(
-            origin, tags_as_data=dict(order), source_id="with_tags_as_data"
-        )
-        assert source.as_table().column_names == [*origin_columns, "x3", "y2", "z1"]
-        assert source.keys() == (origin_tags, (*origin_data, "x3", "y2", "z1"))
-        sync_rows = [(t.keys(), d.keys()) for t, d in source.iter_data()]
-        async_rows = [(t.keys(), d.keys()) async for t, d in source.async_iter_data()]
-        assert sync_rows == async_rows
-        assert {r for r in sync_rows} == {
-            (origin_tags, (*origin_data, "x3", "y2", "z1"))
-        }
+    content_hashes, pipeline_hashes = set(), set()
+    for tag_order in (MAIN.tags, MAIN.tags[::-1]):
+        origin = make_source(MAIN, Arrangement(tag_order, layout, roles))
+        origin_table = origin.as_table()
+        origin_tags, origin_data = origin.keys()
+        for order in itertools.permutations(_COPIES):
+            source = DerivedSource(
+                origin, tags_as_data=dict(order), source_id="with_tags_as_data"
+            )
+            content_hashes.add(source.content_hash())
+            pipeline_hashes.add(source.pipeline_hash())
+            table = source.as_table()
+            assert table.column_names == [*origin_table.column_names, "x3", "y2", "z1"]
+            for tag, target in _COPIES:
+                assert table[target].equals(origin_table[tag])
+            assert source.keys() == (origin_tags, (*origin_data, "x3", "y2", "z1"))
+            sync_rows = [
+                (t.keys(), d.keys(), d.as_dict()) for t, d in source.iter_data()
+            ]
+            async_rows = [
+                (t.keys(), d.keys(), d.as_dict())
+                async for t, d in source.async_iter_data()
+            ]
+            assert sync_rows == async_rows
+            for index, (tags, data, values) in enumerate(sync_rows):
+                assert tags == origin_tags
+                assert data == (*origin_data, "x3", "y2", "z1")
+                for tag, target in _COPIES:
+                    assert values[target] == origin_table[tag][index].as_py()
+    assert len(content_hashes) == len(pipeline_hashes) == 1
 
 
 def test_the_review_layout_keeps_its_order() -> None:
