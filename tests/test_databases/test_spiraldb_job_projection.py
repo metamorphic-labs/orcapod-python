@@ -1822,18 +1822,26 @@ def test_a_run_that_keeps_no_result_keeps_no_whole_source_batches(
     assert len(list(job.nodes["sy"].iter_data())) == 6
 
 
+@pytest.mark.parametrize("read", [["x"], ["x", "y", "blob"]], ids=["one", "all"])
+@pytest.mark.parametrize("declares_rows", [False, True])
 @pytest.mark.parametrize("replaced", ["async_iter_data", "snapshot_batch_streams"])
 def test_a_subclass_that_replaces_one_reader_keeps_mains_route(
-    project: Any, replaced: str
+    project: Any, replaced: str, declares_rows: bool, read: list[str]
 ) -> None:
     """A keyed source subclass that replaces only its async reader, or only its
     snapshot batches, is not read through its batches in an async job: it stays on
     main's row route, so its own async reader runs, as on main (CodeRabbit on PR
-    #696). ``reads_snapshot_batches`` admits only a library source kind's exact
-    class (``table_is_rows``), so any subclass keeps main's route."""
+    #696). A subclass is kept off the batch route by ``table_is_rows`` (a library
+    source kind's exact class), and, when it declares ``TABLE_IS_ROWS`` itself, by
+    the rule that its async reader and its snapshot batches come from one class
+    (CodeRabbit on PR #696: such a subclass was sent the inherited scan); read with
+    one column and with every column."""
     calls: list[str] = []
 
     class OwnReader(SpiralDBTableSource):
+        if declares_rows:
+            TABLE_IS_ROWS = True
+
         if replaced == "async_iter_data":
 
             async def async_iter_data(  # pyright: ignore[reportImplicitOverride]  # the reader under test
@@ -1854,11 +1862,17 @@ def test_a_subclass_that_replaces_one_reader_keeps_mains_route(
     job = PipelineJob(name="j", database=InMemoryArrowDatabase())
     with job:
         OwnReader("p", "wide", tag_only_columns=True).select_data_columns(
-            ["x"], label="sx"
+            read, label="sx"
         )
     job.run(orchestrator=AsyncPipelineOrchestrator())
     rows = len(list(job.nodes["sx"].iter_data()))
-    if replaced == "async_iter_data":
+    if replaced == "async_iter_data" and declares_rows and read == ["x"]:
+        # Main's behaviour, kept: with column demand, a subclass that declares
+        # ``TABLE_IS_ROWS`` is projected past its own reader on main's route too
+        # (ITL-1798's gate; pre-existing, ITL-1879).
+        assert calls == []
+        assert rows == 6
+    elif replaced == "async_iter_data":
         assert calls == ["async"]
         assert rows == 2
     else:

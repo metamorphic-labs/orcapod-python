@@ -1677,7 +1677,8 @@ data. The rules:
   channel, never per batch; read it when wiring, inside `shared_zero_row_memo()`.
   A source with its own `async_iter_data` joins only where its batches are read exactly as
   `snapshot_batch_streams` gives them, asked once when the region is decided, before it is
-  wired (`SourceJobNode.region_snapshot_batches`; the streams are what it sends); `None`
+  wired (`SourceJobNode.region_snapshot_batches`; the streams are what it sends), and only
+  when one class defines both its `async_iter_data` and its `snapshot_batch_streams`; `None`
   keeps it on main's row route, its own reader; never read it whole in place of that reader. Every region
   output holds its end (`OutputChannel(hold_end=True)`) until its node's work after the last
   batch (kept output, `LOG` store, modified time, end hook) returned; the orchestrator then

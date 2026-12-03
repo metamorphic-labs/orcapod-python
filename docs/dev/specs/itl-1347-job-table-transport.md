@@ -1229,7 +1229,10 @@ the corrections are listed below). Scope, as landed:
     read exactly as `snapshot_batch_streams` gives them, asked once when the region is
     decided, before the source is wired (`SourceJobNode.region_snapshot_batches`: the
     table route, no declared form, the node's data context, a pinned version, and
-    streams, not `None`, from the method; the streams are what the node sends);
+    streams, not `None`, from the method; the streams are what the node sends), and
+    only when one class defines both its `async_iter_data` and its
+    `snapshot_batch_streams` (a subclass that replaces one and inherits the other
+    keeps `main`'s route);
     otherwise it stays on `main`'s row route, its own reader, and is never read whole
     in its place;
   - a library unary operator job node whose one input is a region node with declared

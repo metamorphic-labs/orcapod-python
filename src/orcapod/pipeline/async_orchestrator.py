@@ -885,9 +885,16 @@ def _batch_region(
             if not reads_as_its_class(source, kind):
                 continue
             reads_whole = kind.async_iter_data is StreamBase.async_iter_data
-            in_batches = isinstance(source, RootSource) and (
-                type(source).snapshot_batch_streams
+            # A source's own reader and its snapshot batches must come from one
+            # class: a subclass that replaces one of them and inherits the other
+            # (its reader filtering what the inherited scan sends) stays on main's
+            # row route.
+            in_batches = (
+                isinstance(source, RootSource)
+                and type(source).snapshot_batch_streams
                 is not RootSource.snapshot_batch_streams
+                and _defined_by(kind, "async_iter_data")
+                is _defined_by(kind, "snapshot_batch_streams")
             )
             if reads_whole:
                 region.add(node)
@@ -915,6 +922,11 @@ def _batch_region(
                 region.add(node)
                 declared[id(node)] = operator_node.arrow_types_declared
     return region, snapshots
+
+
+def _defined_by(kind: type, name: str) -> type | None:
+    """The class of ``kind``'s method resolution order that defines ``name``."""
+    return next((base for base in kind.__mro__ if name in vars(base)), None)
 
 
 def _library_unary_operators() -> frozenset[type]:
