@@ -1,4 +1,4 @@
-"""The codec of a SpiralDB store table: names, types, rows and the manifest (ITL-1446, ITL-1497).
+"""The codec of a writable SpiralDB database table: names, types, rows and the manifest (ITL-1446, ITL-1497).
 
 No SpiralDB and no fake: ``as_spiral_returns`` does to encoded rows what SpiralDB does
 (columns and struct fields sorted by name, rows in another order and other chunks, other
@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from orcapod.contexts import get_default_context
-from orcapod.databases import spiral_store as store
+from orcapod.databases import spiral_database_codec as spiral_db
 from orcapod.logical_types.canonical_form import declaration_form_schema
 from orcapod.utils.arrow_utils import normalize_to_large_types
 from tests.test_databases.type_matrix import (
@@ -38,7 +38,7 @@ from tests.test_databases.type_matrix import (
     _same_values as same_values,  # pyright: ignore[reportPrivateUsage]
 )
 
-KEY = store.KEY_COLUMN
+KEY = spiral_db.KEY_COLUMN
 NAME_KEY, METADATA_KEY = b"ARROW:extension:name", b"ARROW:extension:metadata"
 
 chunked: Any = pa.chunked_array  # the stubs type ``type=`` as None
@@ -122,7 +122,7 @@ def as_spiral_returns(rows: pa.Table, seed: int = 0, small: bool = False) -> pa.
 
 
 def by_id(rows: pa.Table) -> pa.Table:
-    """Rows sorted by key: a store is a set of rows."""
+    """Rows sorted by key: a database is a set of rows."""
     keys = rows.column(KEY).to_pylist()
     return rows.take(
         pa.array(sorted(range(len(keys)), key=lambda i: keys[i]), pa.int64())
@@ -132,24 +132,24 @@ def by_id(rows: pa.Table) -> pa.Table:
 PATH = ("run", "fn", "pdb_v1")
 
 
-def new(schema: pa.Schema, path: tuple[str, ...] = PATH) -> store.StoreManifest:
+def new(schema: pa.Schema, path: tuple[str, ...] = PATH) -> spiral_db.TableManifest:
     """A manifest of a table of ``schema`` at ``path``, in memory (not serialized)."""
-    return store.new_manifest(path, "function_pipeline", schema)
+    return spiral_db.new_manifest(path, "function_pipeline", schema)
 
 
 def entries(schema: pa.Schema, path: tuple[str, ...] = PATH) -> bytes:
     """The recorded manifest of a table of ``schema`` at ``path``."""
-    return store.manifest_bytes(new(schema, path))
+    return spiral_db.manifest_bytes(new(schema, path))
 
 
-def read(recorded: bytes, path: tuple[str, ...] = PATH) -> store.StoreManifest:
+def read(recorded: bytes, path: tuple[str, ...] = PATH) -> spiral_db.TableManifest:
     """Parse a raw manifest payload (``manifest_bytes``), not a table's metadata."""
-    return store.read_manifest_bytes(recorded, path)
+    return spiral_db.read_manifest_bytes(recorded, path)
 
 
 def decode(rows: pa.Table, schema: pa.Schema) -> pa.Table:
     """Decode through a manifest read back, giving ``schema`` (live types kept)."""
-    return store.decode_rows(rows, read(entries(schema)), large(schema))
+    return spiral_db.decode_rows(rows, read(entries(schema)), large(schema))
 
 
 def large_type(arrow_type: Any) -> Any:
@@ -219,14 +219,14 @@ def round_trip(rows: pa.Table, *, live: bool = False) -> pa.Table:
     for piece in (rows, rows.slice(1), rows.slice(0, 1)):
         if not piece.num_rows:
             continue
-        encoded = store.encode_rows(piece)
+        encoded = spiral_db.encode_rows(piece)
         assert encoded.schema.equals(
-            store.physical_schema(rows.schema), check_metadata=True
+            spiral_db.physical_schema(rows.schema), check_metadata=True
         )
         _assert_physical(encoded.schema)
         encoded.validate()  # full: pyarrow refuses a date64 off midnight
         for seed, small in ((1, False), (2, True)):
-            got = store.decode_rows(
+            got = spiral_db.decode_rows(
                 as_spiral_returns(encoded, seed, small), manifest, schema
             )
             want = pa.Table.from_arrays(
@@ -280,7 +280,7 @@ def _assert_physical(schema: pa.Schema) -> None:
         walk(f, True)
 
 
-def refused(rows: pa.Table, *words: str) -> store.UnstorableInSpiralError:
+def refused(rows: pa.Table, *words: str) -> spiral_db.UnstorableInSpiralError:
     """Check that ``encode_rows`` refuses ``rows`` with a message holding every word.
 
     Args:
@@ -290,8 +290,8 @@ def refused(rows: pa.Table, *words: str) -> store.UnstorableInSpiralError:
     Returns:
         The error, for assertions on what it says (``error.path``).
     """
-    with pytest.raises(store.UnstorableInSpiralError) as info:
-        _ = store.encode_rows(rows)
+    with pytest.raises(spiral_db.UnstorableInSpiralError) as info:
+        _ = spiral_db.encode_rows(rows)
     for word in words:
         assert word in str(info.value)
     return info.value
@@ -319,7 +319,7 @@ def refused(rows: pa.Table, *words: str) -> store.UnstorableInSpiralError:
     ],
 )
 def test_the_names_of_the_design(name: str, stored: str) -> None:
-    assert store.encode_name(name) == stored
+    assert spiral_db.encode_name(name) == stored
     assert decoded(stored) == name
 
 
@@ -347,7 +347,7 @@ def adversarial_names(count: int) -> set[str]:
 def test_names_round_trip_and_are_injective() -> None:
     names = adversarial_names(210_000)
     assert len(names) >= 200_000
-    encoded = {name: store.encode_name(name) for name in names}
+    encoded = {name: spiral_db.encode_name(name) for name in names}
     assert len(set(encoded.values())) == len(names)
     for name, stored in encoded.items():
         assert decoded(stored) == name
@@ -357,8 +357,8 @@ def test_names_round_trip_and_are_injective() -> None:
 
 def test_an_already_stored_name_is_itself_encoded_injectively() -> None:
     names = sorted(adversarial_names(5_000))
-    once = [store.encode_name(n) for n in names]
-    twice = [store.encode_name(n) for n in once]
+    once = [spiral_db.encode_name(n) for n in names]
+    twice = [spiral_db.encode_name(n) for n in once]
     assert len(set(twice)) == len(names)
     assert [decoded(decoded(t)) for t in twice] == names
 
@@ -405,19 +405,19 @@ def test_the_key_is_not_a_value_column_of_the_same_name() -> None:
     got = round_trip(table)
     assert got.column(KEY).to_pylist() == ids(1).to_pylist()
     assert got.column("ox_" + KEY).to_pylist() == [1]
-    encoded = store.encode_rows(table)
+    encoded = spiral_db.encode_rows(table)
     renamed = encoded.rename_columns(
         ["ox_" + KEY if n == KEY else n for n in encoded.column_names]
     )
-    with pytest.raises(store.StoredRowsError, match="missing"):
+    with pytest.raises(spiral_db.StoredRowsError, match="missing"):
         _ = decode(renamed, table.schema)
 
 
 @pytest.mark.parametrize("name", ["\ud800", "a\udfff", "__\ud800.b"])
 def test_a_lone_surrogate_is_refused(name: str) -> None:
-    with pytest.raises(store.UnstorableInSpiralError, match="UTF-8"):
-        _ = store.encode_name(name)
-    with pytest.raises(store.UnstorableInSpiralError, match="UTF-8"):
+    with pytest.raises(spiral_db.UnstorableInSpiralError, match="UTF-8"):
+        _ = spiral_db.encode_name(name)
+    with pytest.raises(spiral_db.UnstorableInSpiralError, match="UTF-8"):
         _ = new(schema_of([("a", pa.int8()), (KEY, pa.large_binary())]), (name,))
 
 
@@ -429,8 +429,8 @@ def test_a_name_that_is_not_utf8_is_refused_at_every_depth() -> None:
         pa.field("l", pa.list_(pa.struct([bad]))),
         pa.field("i", pa.list_(bad)),
     ):
-        with pytest.raises(store.UnstorableInSpiralError, match="UTF-8"):
-            _ = store.logical_schema(schema_of([field, (KEY, pa.large_binary())]))
+        with pytest.raises(spiral_db.UnstorableInSpiralError, match="UTF-8"):
+            _ = spiral_db.logical_schema(schema_of([field, (KEY, pa.large_binary())]))
 
 
 def wrappings(inner: Any) -> list[Any]:
@@ -447,10 +447,12 @@ def wrappings(inner: Any) -> list[Any]:
 def test_duplicate_sibling_names_are_refused_at_every_depth() -> None:
     twice = pa.struct([("a.b", pa.int8()), ("c", pa.int8()), ("a.b", pa.int8())])
     for ty in wrappings(twice):
-        with pytest.raises(store.UnstorableInSpiralError, match="more than once"):
-            _ = store.logical_schema(schema_of([("x", ty), (KEY, pa.large_binary())]))
+        with pytest.raises(spiral_db.UnstorableInSpiralError, match="more than once"):
+            _ = spiral_db.logical_schema(
+                schema_of([("x", ty), (KEY, pa.large_binary())])
+            )
     same_in_two_structs = pa.struct([("a", pa.struct([("a", pa.int8())]))])
-    _ = store.logical_schema(
+    _ = spiral_db.logical_schema(
         schema_of([("a", same_in_two_structs), (KEY, pa.large_binary())])
     )
 
@@ -694,7 +696,7 @@ def test_zone_aware_timestamps_are_exact(unit: str, zone: str) -> None:
     got = by_id(round_trip(keyed(columns)))
     assert got.column("t").cast(pa.int64()).to_pylist() == values
     assert got.schema.field("t").type == ts
-    encoded = store.encode_rows(keyed(columns))
+    encoded = spiral_db.encode_rows(keyed(columns))
     # Written as they are (measured live with spiral-sdk 0.16.78: every int64, every
     # unit, zoned or not, bit for bit).
     assert encoded.schema.field("t").type == ts
@@ -788,7 +790,7 @@ def test_what_a_null_list_or_map_hides_is_not_written() -> None:
     maps = pa.MapArray.from_arrays(offsets, pa.array(["hidden", "b"]), raw, mask=mask)
     table = keyed({"l": lists, "m": maps})
     _ = round_trip(table)
-    encoded: Any = store.encode_rows(table)
+    encoded: Any = spiral_db.encode_rows(table)
     assert len(encoded.column("l").chunk(0).values) == 1
     assert encoded.column("m").chunk(0).keys.to_pylist() == ["b"]
 
@@ -866,7 +868,7 @@ def test_a_null_list_over_non_null_items_is_kept() -> None:
     ],
     ids=str,
 )
-def test_a_type_the_store_does_not_keep_is_refused_at_every_depth(
+def test_a_type_the_database_does_not_keep_is_refused_at_every_depth(
     arrow_type: pa.DataType,
 ) -> None:
     for wrapped in (
@@ -878,13 +880,13 @@ def test_a_type_the_store_does_not_keep_is_refused_at_every_depth(
         schema = schema_of(
             [("a", pa.int64()), ("bad", wrapped), (KEY, pa.large_binary())]
         )
-        for call in (store.physical_schema, store.logical_schema, entries):
-            with pytest.raises(store.UnstorableInSpiralError, match="'bad'"):
+        for call in (spiral_db.physical_schema, spiral_db.logical_schema, entries):
+            with pytest.raises(spiral_db.UnstorableInSpiralError, match="'bad'"):
                 _ = call(schema)
 
 
 def test_every_refusal_is_in_one_table() -> None:
-    assert [r.what for r in store.REFUSALS] == [
+    assert [r.what for r in spiral_db.REFUSALS] == [
         "a null struct",
         "a struct with no fields",
         "a write of no rows",
@@ -895,7 +897,7 @@ def test_every_refusal_is_in_one_table() -> None:
         "a duration",
         "an interval",
     ]
-    assert all(r.why for r in store.REFUSALS)
+    assert all(r.why for r in spiral_db.REFUSALS)
 
 
 def test_lifting_a_type_is_one_entry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -904,13 +906,13 @@ def test_lifting_a_type_is_one_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     table = keyed({"d": pa.array([1, None, -2], duration("us"))})
     _ = refused(table, "duration", "refuses")
     monkeypatch.setattr(
-        store,
+        spiral_db,
         "REFUSALS",
-        tuple(r for r in store.REFUSALS if r.matches is not matches),
+        tuple(r for r in spiral_db.REFUSALS if r.matches is not matches),
     )
     _ = refused(table, "keeps no type duration")
-    monkeypatch.setattr(store, "_NATIVE", (*store._NATIVE, matches))  # pyright: ignore[reportPrivateUsage]
-    encoded = store.encode_rows(table)
+    monkeypatch.setattr(spiral_db, "_NATIVE", (*spiral_db._NATIVE, matches))  # pyright: ignore[reportPrivateUsage]
+    encoded = spiral_db.encode_rows(table)
     assert_same(decode(as_spiral_returns(encoded), table.schema), table)
 
 
@@ -931,7 +933,7 @@ def test_a_null_key_is_refused_whatever_the_schema_says(nullable: bool) -> None:
     schema = schema_of([pa.field(KEY, pa.large_binary(), nullable), ("a", pa.int8())])
     column = pa.array([1, 2], pa.int8())
     _ = refused(pa.Table.from_arrays([key, column], schema=schema), KEY)
-    with pytest.raises(store.StoredRowsError, match="null key"):
+    with pytest.raises(spiral_db.StoredRowsError, match="null key"):
         _ = decode(pa.table({KEY: key, "a": column}), schema)
 
 
@@ -952,9 +954,9 @@ def test_a_null_key_is_refused_whatever_the_schema_says(nullable: bool) -> None:
         ),
     ],
 )
-def test_a_table_the_store_cannot_hold_is_refused(fields: Any, words: str) -> None:
-    with pytest.raises(store.UnstorableInSpiralError, match=words):
-        _ = store.physical_schema(schema_of(fields))
+def test_a_table_the_database_cannot_hold_is_refused(fields: Any, words: str) -> None:
+    with pytest.raises(spiral_db.UnstorableInSpiralError, match=words):
+        _ = spiral_db.physical_schema(schema_of(fields))
 
 
 # ------------------------------------------------------------------- logical types
@@ -1009,12 +1011,12 @@ def test_a_logical_type_is_kept_by_its_identifier(
         two = keyed(
             {"c": stored, "d": pa.array([1, 2])}, [annotated, pa.field("d", pa.int64())]
         )
-        assert store.encode_rows(one).equals(store.encode_rows(two))
+        assert spiral_db.encode_rows(one).equals(spiral_db.encode_rows(two))
         assert_same(round_trip(one), round_trip(two))
         schema = read(entries(one.schema)).schema
         assert schema.field("c").metadata == annotated.metadata
         assert pa.types.is_struct(schema.field("c").type)
-        back = decode(as_spiral_returns(store.encode_rows(one)), one.schema)
+        back = decode(as_spiral_returns(spiral_db.encode_rows(one)), one.schema)
         assert by_id(back).column("c").chunk(0).type == live
     finally:
         if registered:
@@ -1027,9 +1029,9 @@ def test_another_identifier_is_another_schema() -> None:
         return schema_of([("c", live), (KEY, pa.large_binary())])
 
     base = schema("n", b"1")
-    assert store.schema_difference(base, schema("n", b"1")) is None
+    assert spiral_db.schema_difference(base, schema("n", b"1")) is None
     for other in (schema("n", b"2"), schema("m", b"1"), schema("n", b"")):
-        difference = store.schema_difference(base, other)
+        difference = spiral_db.schema_difference(base, other)
         assert difference is not None and "'c'" in difference
 
 
@@ -1045,19 +1047,19 @@ def test_a_logical_type_below_a_plain_type_is_refused() -> None:
             map_of(pa.string(), inner),
         ):
             schema = schema_of([("c", arrow_type), (KEY, pa.large_binary())])
-            with pytest.raises(store.UnstorableInSpiralError, match="nested"):
-                _ = store.logical_schema(schema)
+            with pytest.raises(spiral_db.UnstorableInSpiralError, match="nested"):
+                _ = spiral_db.logical_schema(schema)
     # A live type whose field is annotated as another one is two logical types.
     both = pa.field("c", live, metadata={NAME_KEY: b"n"})
-    with pytest.raises(store.UnstorableInSpiralError, match="nested"):
-        _ = store.logical_schema(schema_of([both, (KEY, pa.large_binary())]))
+    with pytest.raises(spiral_db.UnstorableInSpiralError, match="nested"):
+        _ = spiral_db.logical_schema(schema_of([both, (KEY, pa.large_binary())]))
 
 
 # ------------------------------------------------------------------- rows, as read
 
 
 def _stored(table: pa.Table) -> pa.Table:
-    return as_spiral_returns(store.encode_rows(table))
+    return as_spiral_returns(spiral_db.encode_rows(table))
 
 
 def large_table(table: pa.Table) -> pa.Table:
@@ -1088,15 +1090,15 @@ def test_rows_that_are_not_what_was_written_are_refused() -> None:
     schema, good = table.schema, _stored(table)
     manifest = new(schema)
     assert_same(decode(good, schema), large_table(table))
-    store.require_stored_schema(good.schema, manifest)
+    spiral_db.require_stored_schema(good.schema, manifest)
 
     def bad(name: str, array: Any, *words: str, value: bool = False) -> None:
         rows = good.set_column(good.column_names.index(name), name, array)
         calls: list[Any] = [lambda: decode(rows, schema)]
         if not value:
-            calls.append(lambda: store.require_stored_schema(rows.schema, manifest))
+            calls.append(lambda: spiral_db.require_stored_schema(rows.schema, manifest))
         for call in calls:
-            with pytest.raises(store.StoredRowsError) as info:
+            with pytest.raises(spiral_db.StoredRowsError) as info:
                 call()
             assert all(w in str(info.value) for w in (f"'{name}'", *words))
 
@@ -1127,12 +1129,12 @@ def test_rows_that_are_not_what_was_written_are_refused() -> None:
     bad("m", pa.array([[(b"a", 1)]], pa.map_(pa.binary(), pa.int8())), "binary")
     bad("m", pa.array([1]), "int64")
     for rows in (good.drop_columns(["n"]), good.append_column("m", pa.array([1]))):
-        with pytest.raises(store.StoredRowsError, match="'(n|m)'"):
+        with pytest.raises(spiral_db.StoredRowsError, match="'(n|m)'"):
             _ = decode(rows, schema)
     repeated = pa.Table.from_arrays(
         [*good.columns, good.column("n")], names=[*good.column_names, "n"]
     )
-    with pytest.raises(store.StoredRowsError, match="repeated"):
+    with pytest.raises(spiral_db.StoredRowsError, match="repeated"):
         _ = decode(repeated, schema)
 
 
@@ -1145,15 +1147,15 @@ def test_rows_are_given_the_recorded_schema_only() -> None:
         schema_of(list(reversed(list(table.schema)))),
         table.schema.set(0, pa.field("a", pa.int64(), metadata={"k": "v"})),
     ):
-        with pytest.raises(store.ManifestError, match="not the recorded schema"):
-            _ = store.decode_rows(stored, manifest, schema)
+        with pytest.raises(spiral_db.ManifestError, match="not the recorded schema"):
+            _ = spiral_db.decode_rows(stored, manifest, schema)
 
 
 def test_a_table_with_a_manifest_and_no_rows_reads_as_no_rows() -> None:
     schema = wide_schema(20)
-    rows = store.empty_rows(read(entries(schema)))
+    rows = spiral_db.empty_rows(read(entries(schema)))
     assert rows.num_rows == 0
-    assert rows.schema.equals(store.logical_schema(schema), check_metadata=True)
+    assert rows.schema.equals(spiral_db.logical_schema(schema), check_metadata=True)
 
 
 # ------------------------------------------------------------------------ manifest
@@ -1187,8 +1189,8 @@ def test_a_manifest_of_200_columns_with_metadata() -> None:
     assert manifest == new(schema, path)
     assert manifest.record_path == path
     assert manifest.kind == "function_pipeline"
-    assert manifest.schema.equals(store.logical_schema(schema), check_metadata=True)
-    for a, b in zip(store.logical_schema(schema), manifest.schema):
+    assert manifest.schema.equals(spiral_db.logical_schema(schema), check_metadata=True)
+    for a, b in zip(spiral_db.logical_schema(schema), manifest.schema):
         assert field_difference(a, b, a.name) is None
 
 
@@ -1206,9 +1208,9 @@ def test_a_payload_of_another_pyarrow_is_the_same_schema(monkeypatch: Any) -> No
         metadata = dict(reversed(list((field.metadata or {}).items())))
         return pa.field(field.name, t, field.nullable, cast(Any, metadata or None))
 
-    original = store.logical_schema
+    original = spiral_db.logical_schema
     monkeypatch.setattr(
-        store,
+        spiral_db,
         "logical_schema",
         lambda s: schema_of([reordered(f) for f in original(s)], metadata=s.metadata),
     )
@@ -1217,7 +1219,7 @@ def test_a_payload_of_another_pyarrow_is_the_same_schema(monkeypatch: Any) -> No
     assert first != second
     one, two = read(first).schema, read(second).schema
     assert list(one.field(1).metadata or {}) != list(two.field(1).metadata or {})
-    assert store.schema_difference(one, two) is None
+    assert spiral_db.schema_difference(one, two) is None
 
 
 def test_every_row_of_the_matrix_round_trips_in_one_manifest(tmp_path: Path) -> None:
@@ -1237,7 +1239,7 @@ def test_every_row_of_the_matrix_round_trips_in_one_manifest(tmp_path: Path) -> 
         schema = schema_of(order)
         got = read(entries(schema)).schema
         assert got.names == schema.names
-        for a, b in zip(store.logical_schema(schema), got):
+        for a, b in zip(spiral_db.logical_schema(schema), got):
             assert field_difference(a, b, a.name) is None
 
 
@@ -1267,7 +1269,7 @@ MAPPED: list[Any] = [*BASE, pa.field("x", map_of(pa.string(), pa.int8()))]
 def test_the_order_of_columns_is_no_difference() -> None:
     for order in ([3, 2, 1, 0], [1, 0, 3, 2]):
         other = schema_of([BASE[i] for i in order])
-        assert store.schema_difference(schema_of(BASE), other) is None
+        assert spiral_db.schema_difference(schema_of(BASE), other) is None
 
 
 @pytest.mark.parametrize(
@@ -1303,7 +1305,7 @@ def test_another_schema_is_a_difference(changed: Any) -> None:
     fields[index] = changed
     one, other = read(entries(schema_of(MAPPED))).schema, schema_of(fields)
     for a, b in ((one, other), (other, one)):
-        assert store.schema_difference(a, b) is not None
+        assert spiral_db.schema_difference(a, b) is not None
 
 
 def test_schema_metadata_and_more_columns_are_a_difference() -> None:
@@ -1312,19 +1314,19 @@ def test_schema_metadata_and_more_columns_are_a_difference() -> None:
         schema.with_metadata({"k": "v"}),
         schema_of([*BASE, ("more", pa.int8())]),
     ):
-        assert store.schema_difference(schema, other) is not None
+        assert spiral_db.schema_difference(schema, other) is not None
 
 
 def test_a_manifest_of_another_path_is_refused() -> None:
     recorded = entries(schema_of(BASE), ("a", "b"))
     for path in (("a",), ("b", "a"), ("a", "b", ""), ("a_b",), ()):
-        with pytest.raises(store.ManifestError, match="recorded as"):
-            _ = store.read_manifest_bytes(recorded, path)
+        with pytest.raises(spiral_db.ManifestError, match="recorded as"):
+            _ = spiral_db.read_manifest_bytes(recorded, path)
 
 
 @pytest.mark.parametrize("part", ["a/b", "a\0", "\udc00"])
-def test_a_path_component_the_store_cannot_name_is_refused(part: str) -> None:
-    with pytest.raises(store.UnstorableInSpiralError):
+def test_a_path_component_the_database_cannot_name_is_refused(part: str) -> None:
+    with pytest.raises(spiral_db.UnstorableInSpiralError):
         _ = new(schema_of(BASE), ("x", part))
 
 
@@ -1344,10 +1346,10 @@ def test_stored_names_come_from_the_manifest_not_from_the_rule(
     def renamed(name: str) -> str:
         return "new_" + name.encode().hex()
 
-    monkeypatch.setattr(store, "encode_name", renamed)
+    monkeypatch.setattr(spiral_db, "encode_name", renamed)
     manifest = read(metadata)
     assert "ox_a;2Eb" in manifest.physical.names
-    got = store.decode_rows(stored, manifest)
+    got = spiral_db.decode_rows(stored, manifest)
     assert [got.column(n)[0].as_py() for n in table.column_names if n != KEY] == [
         1, 2, {"c.d": 3},
     ]  # fmt: skip
@@ -1371,7 +1373,7 @@ _L = pa.large_list(timestamp("us"))
 
 def _physical(index: int, field: Any) -> Any:
     """The stored schema of ``BASE`` with one column changed."""
-    return store.physical_schema(schema_of(BASE)).set(index, field)
+    return spiral_db.physical_schema(schema_of(BASE)).set(index, field)
 
 
 def test_the_changed_payload_helper_builds_a_readable_manifest() -> None:
@@ -1411,8 +1413,8 @@ def test_a_manifest_that_cannot_be_read_in_full_is_an_error(
     make: Callable[[bytes], bytes],
 ) -> None:
     recorded = make(entries(schema_of(BASE)))
-    with pytest.raises(store.ManifestError):
-        _ = store.read_manifest_bytes(recorded, PATH)
+    with pytest.raises(spiral_db.ManifestError):
+        _ = spiral_db.read_manifest_bytes(recorded, PATH)
 
 
 def test_a_large_manifest_is_kept() -> None:
@@ -1427,12 +1429,12 @@ def test_a_large_manifest_is_kept() -> None:
 def test_writing_the_same_manifest_twice_changes_nothing() -> None:
     one = entries(wide_schema())
     assert entries(wide_schema()) == one
-    assert store.manifest_bytes(read(one)) == one
+    assert spiral_db.manifest_bytes(read(one)) == one
 
 
 def test_the_codec_needs_no_spiral_client() -> None:
     code = (
-        "import sys, orcapod.databases.spiral_store\n"
+        "import sys, orcapod.databases.spiral_database_codec\n"
         "assert not [m for m in sys.modules if m.split('.')[0] == 'spiral']"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
@@ -1440,19 +1442,19 @@ def test_the_codec_needs_no_spiral_client() -> None:
 
 _NARROWED_MAP = """
 import pyarrow as pa
-from orcapod.databases import spiral_store as store
+from orcapod.databases import spiral_database_codec as codec
 
 maps = pa.map_(pa.string(), pa.int64())
 rows = pa.table(
     {
-        store.KEY_COLUMN: pa.array([b"a", b"b", b"c"], pa.large_binary()),
+        codec.KEY_COLUMN: pa.array([b"a", b"b", b"c"], pa.large_binary()),
         "m": pa.array([[("x", 1), ("y", None)], None, []], maps),
         "s": pa.array([{"m": [("x", 1)]}] * 3, pa.struct([("m", maps)])),
         "l": pa.array([[[("x", 1)]], None, [[]]], pa.list_(maps)),
     }
 )
-manifest = store.new_manifest(("p", "rdb_v1"), "k", rows.schema)
-got = store.decode_rows(store.encode_rows(rows), manifest, rows.schema)
+manifest = codec.new_manifest(("p", "rdb_v1"), "k", rows.schema)
+got = codec.decode_rows(codec.encode_rows(rows), manifest, rows.schema)
 assert got.schema == rows.schema, got.schema
 assert got.to_pylist() == rows.to_pylist(), got.to_pylist()
 """
@@ -1484,26 +1486,26 @@ def test_a_record_id_repeated_in_one_write_is_refused() -> None:
 
 def test_a_manifest_in_chunks_round_trips_within_the_entry_limit() -> None:
     manifest = new(wide_schema(), PATH)
-    entries_ = store.manifest_entries(manifest)
+    entries_ = spiral_db.manifest_entries(manifest)
     assert len(entries_) > 2  # several chunks and the header
     for key, value in entries_.items():
         assert len(key.encode()) + len(value) <= 8192
     others = {"orcapod.path": b"[]", "someone.else": b"x"}
-    assert store.read_manifest({**others, **entries_}, PATH) == manifest
+    assert spiral_db.read_manifest({**others, **entries_}, PATH) == manifest
 
 
 def test_a_table_without_a_manifest_header_has_none() -> None:
-    entries_ = store.manifest_entries(new(schema_of(BASE)))
-    chunks = {k: v for k, v in entries_.items() if k != store.MANIFEST_KEY}
-    assert store.read_manifest({}, PATH) is None
-    assert store.read_manifest(chunks, PATH) is None
+    entries_ = spiral_db.manifest_entries(new(schema_of(BASE)))
+    chunks = {k: v for k, v in entries_.items() if k != spiral_db.MANIFEST_KEY}
+    assert spiral_db.read_manifest({}, PATH) is None
+    assert spiral_db.read_manifest(chunks, PATH) is None
 
 
 def test_chunks_of_an_earlier_longer_manifest_are_not_read() -> None:
-    longer = store.manifest_entries(new(wide_schema(), PATH))
-    shorter = store.manifest_entries(new(schema_of(BASE), PATH))
+    longer = spiral_db.manifest_entries(new(wide_schema(), PATH))
+    shorter = spiral_db.manifest_entries(new(schema_of(BASE), PATH))
     assert len(longer) > len(shorter)
-    assert store.read_manifest({**longer, **shorter}, PATH) == new(schema_of(BASE))
+    assert spiral_db.read_manifest({**longer, **shorter}, PATH) == new(schema_of(BASE))
 
 
 def _header_changed(entries_: dict[str, bytes], **changes: Any) -> dict[str, bytes]:
@@ -1516,15 +1518,18 @@ def _header_changed(entries_: dict[str, bytes], **changes: Any) -> dict[str, byt
     Returns:
         The entries with the header rewritten.
     """
-    header = {**json.loads(entries_[store.MANIFEST_KEY]), **changes}
-    return {**entries_, store.MANIFEST_KEY: json.dumps(header).encode()}
+    header = {**json.loads(entries_[spiral_db.MANIFEST_KEY]), **changes}
+    return {**entries_, spiral_db.MANIFEST_KEY: json.dumps(header).encode()}
 
 
 _BROKEN_ENTRIES: list[Callable[[dict[str, bytes]], dict[str, bytes]]] = [
-    lambda e: {k: v for k, v in e.items() if k != f"{store.MANIFEST_KEY}/0"},
-    lambda e: {**e, f"{store.MANIFEST_KEY}/0": e[f"{store.MANIFEST_KEY}/0"] + b" "},
-    lambda e: {**e, store.MANIFEST_KEY: b"\xff"},
-    lambda e: {**e, store.MANIFEST_KEY: b"[]"},
+    lambda e: {k: v for k, v in e.items() if k != f"{spiral_db.MANIFEST_KEY}/0"},
+    lambda e: {
+        **e,
+        f"{spiral_db.MANIFEST_KEY}/0": e[f"{spiral_db.MANIFEST_KEY}/0"] + b" ",
+    },
+    lambda e: {**e, spiral_db.MANIFEST_KEY: b"\xff"},
+    lambda e: {**e, spiral_db.MANIFEST_KEY: b"[]"},
     lambda e: _header_changed(e, format="other"),
     lambda e: _header_changed(e, chunks=0),
     lambda e: _header_changed(e, chunks="1"),
@@ -1537,21 +1542,23 @@ _BROKEN_ENTRIES: list[Callable[[dict[str, bytes]], dict[str, bytes]]] = [
 def test_a_manifest_in_chunks_that_cannot_be_read_is_an_error(
     make: Callable[[dict[str, bytes]], dict[str, bytes]],
 ) -> None:
-    with pytest.raises(store.ManifestError):
-        _ = store.read_manifest(make(store.manifest_entries(new(wide_schema()))), PATH)
+    with pytest.raises(spiral_db.ManifestError):
+        _ = spiral_db.read_manifest(
+            make(spiral_db.manifest_entries(new(wide_schema()))), PATH
+        )
 
 
 # --------------------------------------- CodeRabbit on PR 590 (b433047e)
 
 
-def test_a_schema_override_that_is_not_a_store_schema_is_a_manifest_error() -> None:
+def test_a_schema_override_that_is_not_a_database_schema_is_a_manifest_error() -> None:
     """``decode_rows`` raises its documented ``ManifestError``, also for a schema that
-    is no store schema at all (no key column)."""
+    is no database table schema at all (no key column)."""
     table = keyed({"a": pa.array([1])})
     manifest = new(table.schema)
     without_key = table.schema.remove(table.schema.get_field_index(KEY))
-    with pytest.raises(store.ManifestError):
-        _ = store.decode_rows(_stored(table), manifest, without_key)
+    with pytest.raises(spiral_db.ManifestError):
+        _ = spiral_db.decode_rows(_stored(table), manifest, without_key)
 
 
 @pytest.mark.parametrize("where", ["schema", "physical"])
@@ -1563,11 +1570,11 @@ def test_a_recorded_name_that_is_not_utf8_is_a_manifest_error(where: str) -> Non
         bad: Any = pa.field(cast(Any, b"a\xff"), pa.int8())
         recorded = _payload(schema=_ipc(schema_of([bad, (KEY, pa.large_binary())])))
     else:
-        first = store.physical_schema(schema_of(BASE)).field(0)
+        first = spiral_db.physical_schema(schema_of(BASE)).field(0)
         renamed: Any = pa.field(cast(Any, b"a\xff"), first.type, first.nullable)
         recorded = _payload(physical=_ipc(_physical(0, renamed)))
-    with pytest.raises(store.ManifestError, match="UTF-8"):
-        _ = store.read_manifest_bytes(recorded, PATH)
+    with pytest.raises(spiral_db.ManifestError, match="UTF-8"):
+        _ = spiral_db.read_manifest_bytes(recorded, PATH)
 
 
 # --------------------------------------- CodeRabbit on PR 595 (49f1642d)
@@ -1578,7 +1585,7 @@ def test_an_impossible_chunk_count_is_refused_before_any_key_is_listed(
 ) -> None:
     """A header naming more chunks than the metadata holds entries is refused at once:
     no key is built for each (a count of 10**12 would exhaust memory)."""
-    entries_ = store.manifest_entries(new(schema_of(BASE)))
+    entries_ = spiral_db.manifest_entries(new(schema_of(BASE)))
     real_range = range
 
     def bounded(*args: Any) -> Any:
@@ -1587,28 +1594,28 @@ def test_an_impossible_chunk_count_is_refused_before_any_key_is_listed(
             raise AssertionError(f"a key listed for each of {stop} declared chunks")
         return real_range(*args)
 
-    monkeypatch.setattr(store, "range", bounded, raising=False)
-    with pytest.raises(store.ManifestError, match="10000000000"):
-        _ = store.read_manifest(_header_changed(entries_, chunks=10**10), PATH)
+    monkeypatch.setattr(spiral_db, "range", bounded, raising=False)
+    with pytest.raises(spiral_db.ManifestError, match="10000000000"):
+        _ = spiral_db.read_manifest(_header_changed(entries_, chunks=10**10), PATH)
     monkeypatch.undo()
     # A complete manifest of many chunks still reads, and a surplus chunk of an earlier
     # manifest beside it is still ignored.
-    longer = store.manifest_entries(new(wide_schema(), PATH))
-    assert store.read_manifest(longer, PATH) == new(wide_schema())
+    longer = spiral_db.manifest_entries(new(wide_schema(), PATH))
+    assert spiral_db.read_manifest(longer, PATH) == new(wide_schema())
 
 
 @pytest.mark.parametrize("version", [1, -1, "0", 0.0, None, True])
 def test_a_manifest_header_of_another_version_is_refused(version: Any) -> None:
     """The header's version is checked as the payload's is: an exact integer."""
-    entries_ = store.manifest_entries(new(schema_of(BASE)))
+    entries_ = spiral_db.manifest_entries(new(schema_of(BASE)))
     changed = _header_changed(entries_, version=version)
-    with pytest.raises(store.ManifestError, match="header version"):
-        _ = store.read_manifest(changed, PATH)
-    without = json.loads(entries_[store.MANIFEST_KEY])
+    with pytest.raises(spiral_db.ManifestError, match="header version"):
+        _ = spiral_db.read_manifest(changed, PATH)
+    without = json.loads(entries_[spiral_db.MANIFEST_KEY])
     del without["version"]
-    missing = {**entries_, store.MANIFEST_KEY: json.dumps(without).encode()}
-    with pytest.raises(store.ManifestError, match="header version"):
-        _ = store.read_manifest(missing, PATH)
+    missing = {**entries_, spiral_db.MANIFEST_KEY: json.dumps(without).encode()}
+    with pytest.raises(spiral_db.ManifestError, match="header version"):
+        _ = spiral_db.read_manifest(missing, PATH)
 
 
 @pytest.mark.parametrize("annotated", [False, True])
@@ -1623,8 +1630,8 @@ def test_a_dictionary_of_a_logical_types_values_is_refused_as_unstorable(
     metadata = {NAME_KEY: b"test.dictionary", METADATA_KEY: b""} if annotated else None
     field = pa.field("bad", values, True, cast(Any, metadata))
     schema = schema_of([("a", pa.int64()), field, (KEY, pa.large_binary())])
-    for call in (store.physical_schema, store.logical_schema, entries):
-        with pytest.raises(store.UnstorableInSpiralError, match="'bad'"):
+    for call in (spiral_db.physical_schema, spiral_db.logical_schema, entries):
+        with pytest.raises(spiral_db.UnstorableInSpiralError, match="'bad'"):
             _ = call(schema)
 
 
@@ -1654,16 +1661,16 @@ def test_extension_metadata_without_a_name_round_trips_through_chunks() -> None:
         ],
         schema=schema,
     )
-    loaded = store.read_manifest(store.manifest_entries(new(schema)), PATH)
+    loaded = spiral_db.read_manifest(spiral_db.manifest_entries(new(schema)), PATH)
     assert loaded is not None
     assert loaded.schema.equals(schema, check_metadata=True)
-    got = store.decode_rows(store.encode_rows(rows), loaded)
+    got = spiral_db.decode_rows(spiral_db.encode_rows(rows), loaded)
     assert got.schema.equals(schema, check_metadata=True)
     assert got.schema.field("x").metadata == plain
     assert got.to_pylist() == rows.to_pylist()
     # The entry counts in a comparison: a schema without it is another schema.
     without = schema.set(1, pa.field("x", pa.int64()))
-    assert store.schema_difference(loaded.schema, without) is not None
+    assert spiral_db.schema_difference(loaded.schema, without) is not None
 
 
 @pytest.mark.parametrize("target", [7_999, 8_000, 8_001, 15_999, 16_000, 16_001])
@@ -1675,32 +1682,32 @@ def test_the_manifest_is_cut_every_8000_bytes(target: int) -> None:
     import hashlib
 
     schema = schema_of(BASE)
-    base = len(store.manifest_bytes(store.new_manifest(PATH, "", schema)))
-    manifest = store.new_manifest(PATH, "k" * (target - base), schema)
-    payload = store.manifest_bytes(manifest)
+    base = len(spiral_db.manifest_bytes(spiral_db.new_manifest(PATH, "", schema)))
+    manifest = spiral_db.new_manifest(PATH, "k" * (target - base), schema)
+    payload = spiral_db.manifest_bytes(manifest)
     assert len(payload) == target
-    entries_ = store.manifest_entries(manifest)
+    entries_ = spiral_db.manifest_entries(manifest)
     count = -(-target // 8_000)
-    chunks = [entries_[f"{store.MANIFEST_KEY}/{i}"] for i in range(count)]
+    chunks = [entries_[f"{spiral_db.MANIFEST_KEY}/{i}"] for i in range(count)]
     assert [len(c) for c in chunks] == [8_000] * (count - 1) + [
         target - 8_000 * (count - 1)
     ]
     assert set(entries_) == {
-        store.MANIFEST_KEY,
-        *(f"{store.MANIFEST_KEY}/{i}" for i in range(count)),
+        spiral_db.MANIFEST_KEY,
+        *(f"{spiral_db.MANIFEST_KEY}/{i}" for i in range(count)),
     }
-    header = json.loads(entries_[store.MANIFEST_KEY])
+    header = json.loads(entries_[spiral_db.MANIFEST_KEY])
     assert header["chunks"] == count
     assert header["payload_digest"] == hashlib.sha256(payload).hexdigest()
     assert b"".join(chunks) == payload
     backwards = dict(reversed(list(entries_.items())))
-    assert store.read_manifest(backwards, PATH) == manifest
-    last = f"{store.MANIFEST_KEY}/{count - 1}"
+    assert spiral_db.read_manifest(backwards, PATH) == manifest
+    last = f"{spiral_db.MANIFEST_KEY}/{count - 1}"
     missing = {k: v for k, v in entries_.items() if k != last}
     modified = {**entries_, last: entries_[last][:-1] + b"#"}
     for broken in (missing, modified):
-        with pytest.raises(store.ManifestError):
-            _ = store.read_manifest(broken, PATH)
+        with pytest.raises(spiral_db.ManifestError):
+            _ = spiral_db.read_manifest(broken, PATH)
 
 
 # ------------------------------------- CodeRabbit review of PR 691 (216f1982d)
@@ -1723,10 +1730,10 @@ def _decimal128(coefficients: list[int], precision: int) -> Any:
 def test_a_stored_decimal_over_its_precision_is_refused(
     logical: Any, precision: int, over: int
 ) -> None:
-    """Thread on spiral_store.py:789: a stored coefficient with more digits than the
-    logical decimal's precision is a ``StoredRowsError`` naming the column, never a raw
-    Arrow error, and never a wrapped value (pyarrow's narrowing cast lets 10**12 into a
-    decimal32 as -7273799.68)."""
+    """Thread on spiral_database_codec.py:789: a stored coefficient with more digits
+    than the logical decimal's precision is a ``StoredRowsError`` naming the column,
+    never a raw Arrow error, and never a wrapped value (pyarrow's narrowing cast lets
+    10**12 into a decimal32 as -7273799.68)."""
     D = decimal.Decimal
     table = keyed({"d": pa.array([D("1.25"), D("-3.50")], logical)})
     good = _stored(table)
@@ -1735,28 +1742,28 @@ def test_a_stored_decimal_over_its_precision_is_refused(
     rows = good.set_column(
         good.column_names.index("d"), "d", _decimal128([125, wide], precision)
     )
-    with pytest.raises(store.StoredRowsError, match="'d'"):
+    with pytest.raises(spiral_db.StoredRowsError, match="'d'"):
         _ = decode(rows, table.schema)
 
 
 def test_a_small_list_over_its_offset_range_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Thread on spiral_store.py:748: a decoded large list of maps rebuilt as a small
-    list whose items do not fit 32-bit offsets is a ``StoredRowsError``, never wrapped
-    offsets. Reaching it for real takes more than 2**31 map items in one chunk (some
-    16 GB), so the large list's offsets are made to say so."""
+    """Thread on spiral_database_codec.py:748: a decoded large list of maps rebuilt as a
+    small list whose items do not fit 32-bit offsets is a ``StoredRowsError``, never
+    wrapped offsets. Reaching it for real takes more than 2**31 map items in one chunk
+    (some 16 GB), so the large list's offsets are made to say so."""
     entry = pa.map_(pa.large_string(), pa.int8())
     given: Any = pa.array([[[("a", 1)]]], pa.large_list(entry))
     target = pa.list_(pa.map_(pa.string(), pa.int8()))
-    real = store._offsets  # pyright: ignore[reportPrivateUsage]
+    real = spiral_db._offsets  # pyright: ignore[reportPrivateUsage]
 
     def offsets(array: Any) -> Any:
         if pa.types.is_large_list(array.type):
             return np.array([0, 2**31], np.int64)
         return real(array)
 
-    assert store._retyped(given, target).to_pylist() == given.to_pylist()  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(store, "_offsets", offsets)
-    with pytest.raises(store.StoredRowsError, match="2147483648 items"):
-        _ = store._retyped(given, target)  # pyright: ignore[reportPrivateUsage]
+    assert spiral_db._retyped(given, target).to_pylist() == given.to_pylist()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(spiral_db, "_offsets", offsets)
+    with pytest.raises(spiral_db.StoredRowsError, match="2147483648 items"):
+        _ = spiral_db._retyped(given, target)  # pyright: ignore[reportPrivateUsage]

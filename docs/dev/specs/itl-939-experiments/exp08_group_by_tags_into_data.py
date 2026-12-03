@@ -2,7 +2,7 @@
 
 The developer's criterion (November 11, 2026) separating an operator from a derived source:
 does any data element come from a tag value, or from anywhere other than the input data
-elements? This script shows, on the EDI-shaped ``experiment`` table, where the non-key tag
+elements? This script shows, on the synthetic ``experiment`` table, where the non-key tag
 values go after ``GroupBy``, and after ``Batch`` for contrast.
 
 Run:

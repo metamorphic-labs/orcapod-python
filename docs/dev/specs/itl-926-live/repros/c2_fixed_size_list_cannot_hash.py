@@ -7,9 +7,7 @@ Run from the repository root:
 No SpiralDB needed. Observed with starfix 0.4.0 on main (ebf2511b): ``NotImplementedError:
 Unsupported leaf type: fixed_size_list<item: uint8>[3]`` from ``arrow_hasher.hash_table``.
 Since PR #305 the source names the column: ``cannot hash column 'rgb' of type
-fixed_size_list<item: uint8>[3]: ...``. EDI sample tables
-with such columns: experiment_display_params, experiment_freeviewing_params,
-experiment_screen_capture_event, lfp_timeseries (``fixed_size_list(f32)[384]``).
+fixed_size_list<item: uint8>[3]: ...``. A sensor time series with a fixed-size vector column exercises the same error.
 """
 
 import pyarrow as pa

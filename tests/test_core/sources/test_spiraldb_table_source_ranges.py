@@ -247,27 +247,29 @@ class TestRows:
         (sample,) = (
             block.source
             for block in extract_blocks(page.read_text(encoding="utf-8"))
-            if "first_hour = events.where(" in block.source
+            if "first_hour = " in block.source
         )
         hour = 3_600_000_000
         project.create_table(
-            "default.events", key_schema=[("timestamp", pa.uint64())]
+            "default.sensor_reading", key_schema=[("timestamp", pa.uint64())]
         ).write(
             pa.table(
                 {
                     "timestamp": pa.array([0, hour - 1, hour, 2 * hour], pa.uint64()),
-                    "unit_id": [106, 107, 106, 106],
+                    "sensor_id": [106, 107, 106, 106],
                 }
             )
         )
         scope: dict[str, Any] = {
-            "events": SpiralDBTableSource(_PROJECT, "events", tag_only_columns=True)
+            "readings": SpiralDBTableSource(
+                _PROJECT, "sensor_reading", tag_only_columns=True
+            )
         }
         exec(sample, scope)
 
         assert scope["first_hour"].as_table()["timestamp"].to_pylist() == [0, hour - 1]
         assert scope["second_hour"].as_table()["timestamp"].to_pylist() == [hour]
-        assert scope["one_unit"].as_table()["timestamp"].to_pylist() == [0]
+        assert scope["one_sensor"].as_table()["timestamp"].to_pylist() == [0]
 
     def test_both_ends_of_an_integer_type(self, project):
         assert _keys(_source().where(col("n") >= 0, col("n") <= 255)) == _keys(

@@ -108,7 +108,7 @@ dicts, which ignore order, so they keep passing; one new test compares the JSON 
 
 ## Tests (opt-in, live)
 
-- `tests/test_core/sources/test_spiraldb_table_source_live.py` (`ORCAPOD_SPIRAL_LIVE_PROJECT`, read-only): a
+- `tests/test_core/sources/test_spiraldb_table_source_live.py` (`ORCAPOD_SPIRALDB_TEST_PROJECT`, read-only): a
   window, and a window with an equality, equal the local selection of the full read; record ids a subset;
   arguments reversed; `limit`; `head`; an empty window.
 - `tests/test_databases/test_spiraldb_connector_integration.py` (`SPIRAL_INTEGRATION_TESTS`, writes its own

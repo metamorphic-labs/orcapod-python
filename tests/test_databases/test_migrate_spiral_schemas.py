@@ -186,10 +186,17 @@ def test_lease_name_recognizers_agree(tool: ModuleType) -> None:
         ("k", False),
     ]
     for key, expected in keys:
-        assert tool.is_lease_generation([key]) == expected, repr(key)
+        assert tool.is_lease_generation([(key, pa.large_string())]) == expected, repr(
+            key
+        )
         assert (spiral_lease_key_column([key]) is not None) == expected, repr(key)
     lease_key = keys[0][0]
-    assert not tool.is_lease_generation([lease_key, "k"])
+    assert tool.is_lease_generation([(lease_key, pa.string())])
+    assert not tool.is_lease_generation([(lease_key, pa.int64())])
+    assert not tool.is_lease_generation([(lease_key, pa.large_binary())])
+    assert not tool.is_lease_generation(
+        [(lease_key, pa.large_string()), ("k", pa.large_string())]
+    )
     assert spiral_lease_key_column([lease_key, "k"]) is None
 
 
@@ -197,17 +204,17 @@ def _legacy_listing(
     tool: ModuleType,
     args: argparse.Namespace,
     monkeypatch: pytest.MonkeyPatch,
-    reserved: list[tuple[str, str, list[str]]],
+    reserved: list[tuple[str, str, list[pa.Field[Any]]]],
     schema_tables: tuple[str, ...] = (),
-) -> tuple[dict[str, Any], list[str]]:
-    """List the planned tables and ``reserved`` (dataset, name, key columns) as the
-    pyspiral client would, and return the plan and the reserved names opened.
+) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+    """List the planned tables and ``reserved`` (dataset, name, key fields) as the
+    pyspiral client would, and return the plan and the reserved tables opened.
 
-    Each reserved name is used in one dataset only. ``schema_tables`` names the
-    datasets whose listing also holds a schema table.
+    ``schema_tables`` names the datasets whose listing also holds a schema table.
 
-    The tables under reserved names are made on the fake; the dry run's table
-    descriptions are the plan's, and the key columns it reads are recorded.
+    Each dataset's connector serves its own reserved tables (``lookup_table``), so the
+    dry run's own ``table_key_fields`` reads them; every lookup is recorded as a
+    ``(dataset, name)`` pair. The dry run's table descriptions are the plan's.
     """
     plan = tool.read_plan(args.plan)
     descriptions = {
@@ -220,25 +227,30 @@ def _legacy_listing(
         for (dataset, name), table in descriptions.items()
     ]
     project = fake.FakeClient().project(args.project)
-    keys: dict[str, list[str]] = {}
-    for dataset, name, key_columns in reserved:
-        made = project.create_keyed_table(
-            dataset,
-            name,
-            pa.schema([pa.field(k, pa.large_string(), False) for k in key_columns]),
-        )
-        assert name not in keys, "reserved names are distinct across datasets here"
-        keys[name] = key_columns
+    served: dict[tuple[str, str], list[pa.Field[Any]]] = {}
+    for dataset, name, key_fields in reserved:
+        made = project.create_keyed_table(dataset, name, pa.schema(key_fields))
+        served[dataset, name] = key_fields
         listed.append(SimpleNamespace(dataset=dataset, table=name, id=made.resource_id))
     listed.extend(
         SimpleNamespace(dataset=dataset, table=st.SCHEMA_TABLE, id=f"schemas-{dataset}")
         for dataset in schema_tables
     )
-    opened: list[str] = []
+    opened: list[tuple[str, str]] = []
 
-    def key_columns_of(_connector: Any, name: str) -> list[str]:
-        opened.append(name)
-        return keys[name]
+    class LegacyConnector(SpiralDBConnector):
+        """The connector of one dataset, serving that dataset's reserved tables."""
+
+        def lookup_table(self, table_name: str) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]  # a stand-in handle
+            key = (self._dataset, table_name)  # pyright: ignore[reportPrivateUsage]  # which dataset this connector reads
+            if key not in served:
+                return super().lookup_table(table_name)
+            opened.append(key)
+            fields = served[key]
+            return SimpleNamespace(
+                key_columns=[field.name for field in fields],
+                arrow_schema=lambda: pa.schema(fields),
+            )
 
     legacy = SimpleNamespace(
         authn=SimpleNamespace(token=lambda: None),
@@ -252,13 +264,20 @@ def _legacy_listing(
         "describe_table",
         lambda _connector, _project, dataset, name: descriptions[dataset, name],
     )
-    monkeypatch.setattr(tool, "table_key_columns", key_columns_of)
+    monkeypatch.setattr(
+        "orcapod.databases.spiraldb_connector.SpiralDBConnector", LegacyConnector
+    )
     return plan, opened
 
 
-def _lease_key(n: int) -> list[str]:
-    """Return the key columns of a writer lease generation with a synthetic token."""
-    return [f"{SPIRAL_LEASE_KEY_PREFIX}{n:032x}"]
+def _key(name: str, arrow_type: pa.DataType | None = None) -> list[pa.Field[Any]]:
+    """Return the key fields of a table with one key column (a large string)."""
+    return [pa.field(name, arrow_type or pa.large_string(), False)]
+
+
+def _lease_key(n: int, arrow_type: pa.DataType | None = None) -> list[pa.Field[Any]]:
+    """Return the key fields of a writer lease generation with a synthetic token."""
+    return _key(f"{SPIRAL_LEASE_KEY_PREFIX}{n:032x}", arrow_type)
 
 
 def test_dry_run_and_write_skip_lease_generations(
@@ -267,8 +286,10 @@ def test_dry_run_and_write_skip_lease_generations(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Writer lease generations (lease-signature keys) in selected datasets are
-    skipped and reported; the plan, the write and the verify are unchanged."""
+    """Writer lease generations (lease-signature keys of a string type, either width)
+    in selected datasets are skipped and reported; the plan, the write and the verify
+    are unchanged. Each generation is read through its own dataset's connector: one
+    generation name is in both datasets."""
     first, second = args.dataset[:2]
     plan, opened = _legacy_listing(
         tool,
@@ -276,13 +297,19 @@ def test_dry_run_and_write_skip_lease_generations(
         monkeypatch,
         [
             (first, spiral_lease_table_name(2), _lease_key(2)),
-            (second, spiral_lease_table_name(3), _lease_key(3)),
+            (second, spiral_lease_table_name(1), _lease_key(3, pa.string())),
             (first, spiral_lease_table_name(1), _lease_key(1)),
         ],
     )
     tool.dry_run(args)
     assert tool.read_plan(args.plan) == plan
-    assert sorted(opened) == [spiral_lease_table_name(n) for n in (1, 2, 3)]
+    assert sorted(opened) == sorted(
+        [
+            (first, spiral_lease_table_name(1)),
+            (first, spiral_lease_table_name(2)),
+            (second, spiral_lease_table_name(1)),
+        ]
+    )
     printed = capsys.readouterr().out
     assert "skipped 2 writer lease generation(s)" in printed
     assert "skipped 1 writer lease generation(s)" in printed
@@ -303,10 +330,10 @@ def test_dry_run_refuses_a_reserved_name_table_without_a_lease_key(
         args,
         monkeypatch,
         [
-            (second, spiral_lease_table_name(3), ["k"]),
+            (second, spiral_lease_table_name(3), _key("k")),
             (first, spiral_lease_table_name(1), _lease_key(1)),
-            (first, spiral_lease_table_name(2), ["k", "j"]),
-            ("unselected", spiral_lease_table_name(4), ["k"]),
+            (first, spiral_lease_table_name(2), _key("k") + _key("j")),
+            ("unselected", spiral_lease_table_name(4), _key("k")),
         ],
     )
     with pytest.raises(tool.MigrationError, match="Rename them") as refused:
@@ -317,9 +344,72 @@ def test_dry_run_refuses_a_reserved_name_table_without_a_lease_key(
     assert f"{args.project}/{first}/{spiral_lease_table_name(2)}" in message
     assert f"{args.project}/{second}/{spiral_lease_table_name(3)}" in message
     assert spiral_lease_table_name(1) not in message
-    assert spiral_lease_table_name(4) not in opened
+    assert ("unselected", spiral_lease_table_name(4)) not in opened
     assert spiral_lease_table_name(4) not in message
     assert Path(args.plan).read_text() == before
+
+
+def test_dry_run_refuses_a_lease_shaped_key_of_another_type(
+    tool: ModuleType, args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reserved-name table whose one key has the lease signature but is not a
+    string is not a lease generation: the dry run refuses it, to be renamed."""
+    first = args.dataset[0]
+    before = Path(args.plan).read_text()
+    _ = _legacy_listing(
+        tool,
+        args,
+        monkeypatch,
+        [(first, spiral_lease_table_name(1), _lease_key(1, pa.int64()))],
+    )
+    with pytest.raises(tool.MigrationError, match="Rename them") as refused:
+        tool.dry_run(args)
+    assert f"{args.project}/{first}/{spiral_lease_table_name(1)}" in str(refused.value)
+    assert Path(args.plan).read_text() == before
+
+
+def test_a_dataset_holding_only_a_reserved_name_table_is_told_to_rename_it(
+    tool: ModuleType, args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A selected dataset whose only listed table is a reserved name that is not a
+    lease generation gets the rename guidance, not "no table"; a selected dataset
+    with only lease generations, or nothing listed, still gets "no table"."""
+    args.dataset = [*args.dataset, "reserved-only"]
+    _ = _legacy_listing(
+        tool,
+        args,
+        monkeypatch,
+        [("reserved-only", spiral_lease_table_name(1), _key("k"))],
+    )
+    with pytest.raises(tool.MigrationError, match="Rename them") as refused:
+        tool.dry_run(args)
+    assert f"{args.project}/reserved-only/{spiral_lease_table_name(1)}" in str(
+        refused.value
+    )
+
+
+@pytest.mark.parametrize("listed", ["only a lease generation", "nothing"])
+def test_a_dataset_without_an_ordinary_table_has_no_table(
+    tool: ModuleType,
+    args: argparse.Namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    listed: str,
+) -> None:
+    """A selected dataset with no ordinary table, after the reserved names are
+    checked, is refused with "no table"."""
+    args.dataset = [*args.dataset, "empty"]
+    _ = _legacy_listing(
+        tool,
+        args,
+        monkeypatch,
+        [("empty", spiral_lease_table_name(1), _lease_key(1))]
+        if listed == "only a lease generation"
+        else [],
+    )
+    with pytest.raises(
+        tool.MigrationError, match=r"no table in dataset\(s\) \['empty'\]"
+    ):
+        tool.dry_run(args)
 
 
 def test_the_dry_run_reads_raise_no_keyed_table_deprecation(
@@ -667,8 +757,8 @@ def test_dry_run_refusal_names_the_existing_schema_row_limitation(
         args,
         monkeypatch,
         [
-            (first, spiral_lease_table_name(1), ["k"]),
-            (second, spiral_lease_table_name(2), ["k"]),
+            (first, spiral_lease_table_name(1), _key("k")),
+            (second, spiral_lease_table_name(2), _key("k")),
         ],
         schema_tables=(second,),
     )

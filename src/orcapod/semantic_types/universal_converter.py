@@ -1594,29 +1594,48 @@ class UniversalTypeConverter:
 
         This uses the main conversion logic and caches results for performance.
         """
-        # Prepare converters for each field
-        converters = {
+        converters = self._arrow_to_python_converters_of(arrow_table.schema)
+        return [
+            _python_values(row.items(), converters) for row in arrow_table.to_pylist()
+        ]
+
+    def arrow_row_converter(
+        self, arrow_schema: pa.Schema
+    ) -> Callable[[pa.Table], dict[str, Any]]:
+        """Return a function giving the Python values of a one-row table.
+
+        The function takes a one-row table with schema ``arrow_schema`` and gives what
+        ``arrow_table_to_python_dicts(row)[0]`` gives, raising what it raises. The
+        converters are looked up on first use and reused by subsequent calls.
+        Preparation errors surface when the caller asks for a row's Python
+        values (ITL-1793). The function retains the schema and the converters,
+        so a row converted with it keeps only its own one-row table alive.
+
+        Args:
+            arrow_schema: The schema of the rows to convert.
+
+        Returns:
+            The function of a one-row table giving that row's values by column name.
+        """
+        converters: dict[str, Callable[[Any], Any]] | None = None
+
+        def row(table: pa.Table) -> dict[str, Any]:
+            nonlocal converters
+            if converters is None:
+                converters = self._arrow_to_python_converters_of(arrow_schema)
+            # Read all Arrow scalars before running any semantic converter.
+            return _python_values(table.to_pylist()[0].items(), converters)
+
+        return row
+
+    def _arrow_to_python_converters_of(
+        self, schema: pa.Schema
+    ) -> dict[str, Callable[[Any], Any]]:
+        """The Arrow-to-Python converter of each field of ``schema``, by name."""
+        return {
             field.name: self.get_arrow_to_python_converter(field.type)
-            for field in arrow_table.schema
+            for field in schema
         }
-
-        python_dicts = []
-        for row in arrow_table.to_pylist():
-            python_dict = {}
-            for field_name, value in row.items():
-                if value is not None:
-                    try:
-                        python_dict[field_name] = converters[field_name](value)
-                    except NestedNoneNotRestorableError as exc:
-                        raise with_context(f"Column {field_name!r}", exc) from exc
-                    except RepeatedDictKeyError as exc:
-                        # The dict's own conversion cannot say which column it was in.
-                        raise exc.in_column(field_name) from exc
-                else:
-                    python_dict[field_name] = None
-            python_dicts.append(python_dict)
-
-        return python_dicts
 
     def get_python_to_arrow_converter(
         self, python_type: DataType
@@ -2547,3 +2566,30 @@ def get_conversion_functions(
     arrow_to_python = converter.get_arrow_to_python_converter(arrow_type)
 
     return python_to_arrow, arrow_to_python
+
+
+def _python_values(
+    items: Iterable[tuple[str, Any]], converters: Mapping[str, Callable[[Any], Any]]
+) -> dict[str, Any]:
+    """Convert one row's Arrow Python values (``as_py``) by their columns' converters.
+
+    Args:
+        items: The row's ``(column name, value)`` pairs, as ``to_pylist`` gives them.
+        converters: The converter of each column, by name.
+
+    Returns:
+        The row's Python values by column name; a null stays ``None``.
+    """
+    python_dict: dict[str, Any] = {}
+    for field_name, value in items:
+        if value is not None:
+            try:
+                python_dict[field_name] = converters[field_name](value)
+            except NestedNoneNotRestorableError as exc:
+                raise with_context(f"Column {field_name!r}", exc) from exc
+            except RepeatedDictKeyError as exc:
+                # The dict's own conversion cannot say which column it was in.
+                raise exc.in_column(field_name) from exc
+        else:
+            python_dict[field_name] = None
+    return python_dict

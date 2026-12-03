@@ -3,7 +3,7 @@
 SpiralDB needs network access and credentials, so these tests run against the
 disk-backed pyspiral fake (``tests/test_databases/fake_spiral_sdk.py``): the source goes
 through the real ``SpiralDBConnector``. Reading in batches, restrictions, the row cap and
-record identity are in ``test_spiraldb_table_source_streaming.py``; the workshop path is in
+record identity are in ``test_spiraldb_table_source_streaming.py``; the end-to-end test is in
 ``test_spiraldb_table_source_fake.py``.
 
 Test sections:

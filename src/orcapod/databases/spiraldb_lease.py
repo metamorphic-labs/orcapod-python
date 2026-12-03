@@ -1,4 +1,4 @@
-"""Internal one-writer leases for SpiralDB stores.
+"""Internal one-writer leases for writable SpiralDB databases.
 
 Generation discovery requires a contiguous sequence. Deleting a generation
 table by hand can admit a second holder while a newer generation is still
@@ -9,6 +9,7 @@ newest generation.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol, cast
@@ -314,14 +315,25 @@ def _release_if_claimed(
         )
 
 
-def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Lease:
-    """Claim a dataset for one writer or raise before any store data can be written.
+def acquire(
+    client: _Client,
+    project_id: str,
+    dataset: str,
+    *,
+    owner: str,
+    on_claim: Callable[[Lease], None] | None = None,
+) -> Lease:
+    """Claim a dataset for one writer or raise before any database data can be written.
 
     Args:
         client: SDK client used for the lease.
         project_id: Project containing the dataset.
         dataset: Dataset to claim.
         owner: Operator-visible description of the writer.
+        on_claim: Optional: given the lease once its claim is verified, inside the
+            guard: if it raises or is interrupted, the claim is released before the
+            error propagates. A caller records the lease for its own cleanup there, so
+            no point after the verified claim leaves it unrecorded and unreleased.
 
     Returns:
         The verified lease for this process.
@@ -364,10 +376,12 @@ def acquire(client: _Client, project_id: str, dataset: str, *, owner: str) -> Le
                 raise
         else:
             check(client, lease)
+        if on_claim is not None:
+            on_claim(lease)
     except BaseException as exc:
         if claimed is None:
             raise
-        # The claim token was verified and no store writes could start. The release
+        # The claim token was verified and no database writes could start. The release
         # row can be written even if reading the current lease state failed.
         try:
             _write_release(client, claimed, key)

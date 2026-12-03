@@ -2171,7 +2171,11 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
             ValueError: If ``load_only`` and the bound stream computes or delivers
                 when read (``node_run.refuse_unloadable_inputs``).
         """
-        from orcapod.pipeline.node_run import check_sources, refuse_unloadable_inputs
+        from orcapod.pipeline.node_run import (
+            check_sources,
+            refuse_unloadable_inputs,
+            database_write_scope,
+        )
         from orcapod.pipeline.source_consistency import (
             require_consistent_sources,
             require_live_source_bindings,
@@ -2179,10 +2183,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
         require_live_source_bindings([self])
         require_consistent_sources([(f"node {self.label!r}", self)])
-        _ = check_sources([self])
-        if load_only:
-            refuse_unloadable_inputs(self)
-        return super().run()
+        # A cached source writes its cache when checked or read: its store's writer
+        # lease is held for the run (ITL-1844).
+        with database_write_scope([self], load_only=load_only):
+            _ = check_sources([self])
+            if load_only:
+                refuse_unloadable_inputs(self)
+            return super().run()
 
     @property
     def bound_source(self) -> StreamProtocol | None:

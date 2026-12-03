@@ -3,7 +3,7 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use sensei:executing-plans to implement this
 > plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** `SpiralDBTableSource(project, table, tags_as_data={"timestamp": "spike_time_us"})`
+**Goal:** `SpiralDBTableSource(project, table, tags_as_data={"timestamp": "reading_time_us"})`
 also offers named key columns as data columns, copied per batch in Arrow.
 
 **Architecture:** The copy is one function on the class, applied to the zero-row template at
@@ -28,16 +28,16 @@ main; then merge main and push once.
   Absent: structure exactly as today. pipeline hash stays schema-only. PR body has a
   "What enters identity" heading with the measurement.
 * (d) `to_config` writes `tags_as_data` (dict or None); `from_config` reads it.
-* (e) Docs use the caveat: `group_by(["unit_id"])` alone sorts members by
-  spike_extraction_hash, subject, session, recording, probe, then timestamp, so time order
-  holds only within one session/probe; group on the full unit key.
+* (e) Docs use the caveat: `group_by(["sensor_id"])` alone sorts members by
+  the other key columns before the timestamp, so chronological order holds within each
+  key prefix. Group on the full sensor key to retain that order.
 
 ## Measurements (prototype, scratch only)
 
 Fake: 0 scans at construction; source_id, record ids, `_tag_source_id` values and
 `_source_amplitude` tokens equal with and without; content/pipeline hash differ; tag datagram
 hash equal, data datagram hash differs; system-tag column names differ (schema hash).
-Live `edi-tutorial-v1-841226` `spike_event`, `limit=20000`: 32 units, every `spike_time_us`
+On a live keyed table with `limit=20000`, every `reading_time_us`
 list ascending after `group_by(all keys but timestamp).drop_tag_columns("timestamp")`.
 
 ## Files
@@ -57,14 +57,15 @@ list ascending after `group_by(all keys but timestamp).drop_tag_columns("timesta
   differ in content hash, equal pipeline hash; absent option identical to a source built
   without the argument); copy token `<source_id>::<key token>::<name>`; data hash moves, tag
   hash does not; `to_config`/`from_config` and job save/load; preview shows the copy;
-  `limit`/`where`/`max_rows`; workshop order with rows written out of order over 2 subjects.
+  `limit`/`where`/`max_rows`; ordering with rows written out of order across two sites.
   Run: `uv run pytest tests/test_core/sources/test_spiraldb_table_source_tags_as_data.py` → FAIL
   (unexpected keyword `tags_as_data`). Commit WIP.
 - [ ] 2. Implement: constructor arg, validation, `_with_tag_copies(table)`, template, read path,
   identity, config, docstrings. Run the new file and all `test_spiraldb_table_source*` → PASS.
   Commit.
-- [ ] 3. Opt-in live test (read-only, `limit=20000`): workshop case ascending per unit. Run with
-  `ORCAPOD_SPIRAL_LIVE_PROJECT=edi-tutorial-v1-841226 uv run --extra spiraldb pytest ... -k tags_as_data`.
+- [ ] 3. Opt-in live test (read-only, `limit=20000`): timestamps ascending within each sensor group.
+  Set the live project, dataset and table settings described in the test module, then run
+  `uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py -k tags_as_data`.
 - [ ] 4. Docs section in `docs/concepts/sources.md` (convenience methods, caveat (e)); run
   `uv run pytest tests/test_docs`. Changelog fragment + `--check`; design-issue file + `--check`.
 - [ ] 5. ruff check/format, basedpyright (exit code), full `uv run pytest tests/`. Commit.

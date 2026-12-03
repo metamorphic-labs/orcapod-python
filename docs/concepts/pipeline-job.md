@@ -63,7 +63,7 @@ Among `job.run()`'s optional arguments, the tutorial
 `SyncPipelineOrchestrator(error_policy="fail_fast")` to stop at the first failing row; the
 default policy skips failed rows and continues) and `observer=` (`StatusObserver`,
 `LoggingObserver`) to record what happened during the run. Both observers raise
-`SpiralDBObserverNotSupportedError` at setup if given a SpiralDB store, so give them
+`SpiralDBObserverNotSupportedError` at setup if given a SpiralDB database, so give them
 another database such as Delta (ITL-1540). If a built-in observer cannot encode or write
 an event, the failure is logged, the run continues, the summary counts the lost events
 per observer kind in `lost_observer_events`, and one `ObserverEventsLostWarning` is
@@ -277,8 +277,9 @@ refused. PostgreSQL also refuses column names and explicit table identifiers lon
 63 bytes, which it would truncate (`UnstorableTableNameError` for a table).
 SQLite and PostgreSQL stores generate table names within 63 bytes from the node's
 path, using a readable hint and a digest of the full path. A database on
-`SpiralDBConnector` refuses every write for now (`SpiralDBWriteNotSupportedError`): Orcapod
-reads SpiralDB only. The full list,
+`SpiralDBConnector` refuses every write (`SpiralDBWriteNotSupportedError`) unless it is opened
+writable, `SpiralDBConnector(..., writable=True)`: see
+[SpiralDB as a Job's Database](spiraldb-database.md). The full list,
 type by type, is [Data types per database](../reference/database-types.md).
 
 Orcapod's own stored tables hold such columns. A function node's result table holds
@@ -292,7 +293,8 @@ is attached to them, before anything runs:
 - every side-effect node, on SQLite;
 - every operator node with caching on (`CacheMode.LOG` or `REPLAY`), on SQLite: the SQLite
   connector has no column type for a timestamp (adding one is ITL-1482);
-- every node that stores anything, on SpiralDB.
+- every node that stores anything, on a plain SpiralDB connector (a writable SpiralDB database
+  keeps them all).
 
 An operator cache or cached source on a SQL connector is also refused when it is written, before
 anything is stored, if one of its own columns has a type or name the connector does not store. On
