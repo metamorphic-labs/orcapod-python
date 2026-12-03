@@ -88,8 +88,12 @@ def has_invocation_write_scope() -> bool:
 
 
 @runtime_checkable
-class InOrderResultFlushProtocol(Protocol):
-    """A store that can commit a failed result batch's rows one at a time."""
+class InOrderFlushProtocol(Protocol):
+    """A store that can commit a failed batch's rows one at a time."""
+
+    def flush_batch_in_order(self, record_path: tuple[str, ...]) -> None:
+        """Commit ready pipeline records, retrying a failed append in row order."""
+        ...
 
     def flush_result_batch_in_order(
         self, record_path: tuple[str, ...], *, publish_records: bool

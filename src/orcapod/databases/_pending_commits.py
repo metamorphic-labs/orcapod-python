@@ -183,6 +183,19 @@ class PendingCommits:
         guards = self._guards.get(key, {})
         ids = {record_id for record_id in ids if guards.get(record_id) is attempt}
         self.forget(key, ids)
+        self._remove_pending(key, ids)
+
+    def withdraw_pending(self, key: str, ids: set[bytes]) -> None:
+        """Withdraw still-pending rows enqueued by an interrupted caller."""
+        pending = ids.intersection(self._ids.get(key, ()))
+        if not pending:
+            return
+        self.forget(key, pending)
+        self._remove_pending(key, pending)
+        self.finish(key, committed=False, ids=pending if key in self._batches else None)
+
+    def _remove_pending(self, key: str, ids: set[bytes]) -> None:
+        """Remove queued rows and clear table-level state if the queue is empty."""
         held_ids = self._ids.get(key)
         if held_ids is None or not held_ids.intersection(ids):
             return

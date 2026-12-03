@@ -65,6 +65,7 @@ from orcapod.side_effects import (
 )
 from orcapod.sources import ArrowTableSource
 from orcapod.protocols.core_protocols import StreamProtocol
+from orcapod.protocols.database_protocols import ArrowDatabaseProtocol
 from orcapod.types import CacheMode, ColumnConfig, ContentHash, NodeConfig
 from tests.test_databases import fake_spiral_sdk as fake
 
@@ -2953,3 +2954,115 @@ def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
     assert cache.list_table_paths() == []
     if unstorable == "SpiralDB column":
         assert _database_tables("cache") == []
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("reject_single_row", [False, True])
+def test_node_run_retries_rejected_pipeline_records_in_order(
+    monkeypatch: pytest.MonkeyPatch, reject_single_row: bool
+) -> None:
+    """A failed pipeline append retries its ready rows through the first rejection."""
+    from orcapod.errors import OrcapodDatabaseWriteError
+
+    append = fake.FakeKeyedTable.append
+    attempts: list[list[bytes]] = []
+
+    def reject(table: fake.FakeKeyedTable, batch: pa.Table) -> fake.FakeKeyedTable:
+        record = spiral_database_identity.read_table_identity_metadata(
+            table.get_metadata()
+        )
+        if record is not None and record.path[-1] == "pdb_v2":
+            keys = cast("list[bytes]", batch["__record_id"].to_pylist())
+            attempts.append(keys)
+            if len(keys) > 1:
+                raise fake.SpiralError("rejected batch")
+            if reject_single_row and keys == attempts[0][1:2]:
+                raise fake.SpiralError("rejected second row")
+        return append(table, batch)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", reject)
+    node = cast("FunctionJobNode", _job(_database()).nodes["combine"])
+    if reject_single_row:
+        with pytest.raises(OrcapodDatabaseWriteError, match="rejected second row"):
+            _ = node.run()
+    else:
+        _ = node.run()
+
+    batch, *single_rows = attempts
+    assert len(batch) == 3
+    assert single_rows == [[key] for key in batch[: 2 if reject_single_row else 3]]
+    fresh = _database()
+    paths = {path[-1]: path for path in fresh.list_table_paths()}
+    results = fresh.get_all_records(paths["rdb_v1"], record_id_column="__record_id")
+    records = fresh.get_all_records(paths["pdb_v2"], record_id_column="__record_id")
+    assert results is not None and results.num_rows == 3
+    assert records is not None
+    assert set(records["__record_id"].to_pylist()) == set(
+        batch[: 1 if reject_single_row else 3]
+    )
+    assert set(records["__data_id"].to_pylist()) <= set(
+        results["__record_id"].to_pylist()
+    )
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("before", ["rdb_v1", "pdb_v2"])
+@pytest.mark.parametrize("in_memory_results", [False, True])
+def test_interrupted_batched_node_run_withdraws_its_pending_writes(
+    monkeypatch: pytest.MonkeyPatch, before: str, in_memory_results: bool
+) -> None:
+    """An interruption may retain durable results but never leaves run-owned batches."""
+    database = _database()
+    result_store = InMemoryArrowDatabase() if in_memory_results else database
+    job = _job(database, result_database=result_store)
+    node = cast("FunctionJobNode", job.nodes["combine"])
+    unrelated = ("unrelated", "rdb_v1")
+    flush = FunctionJobNode._flush_node_table  # pyright: ignore[reportPrivateUsage]
+
+    def interrupt(
+        self: FunctionJobNode,
+        store: ArrowDatabaseProtocol,
+        path: tuple[str, ...],
+        *,
+        result: bool = False,
+        publish_records: bool = True,
+    ) -> None:
+        if self is node and path[-1] == before:
+            database.add_records(
+                unrelated,
+                pa.table(
+                    {
+                        "__record_id": pa.array([b"keep"], pa.large_binary()),
+                        "__data_context": [get_default_context().context_key],
+                    }
+                ),
+                record_id_column="__record_id",
+            )
+            raise KeyboardInterrupt("interrupted between flushes")
+        flush(self, store, path, result=result, publish_records=publish_records)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FunctionJobNode, "_flush_node_table", interrupt)
+        with pytest.raises(KeyboardInterrupt, match="interrupted between flushes"):
+            _ = node.run()
+
+    fresh = _database()
+    assert unrelated in database.list_table_paths()
+    assert unrelated not in fresh.list_table_paths()
+    assert all(path[-1] != "pdb_v2" for path in database.list_table_paths())
+
+    def result_paths(store: ArrowDatabaseProtocol) -> set[tuple[str, ...]]:
+        return {
+            path
+            for path in store.list_table_paths()
+            if path[-1] == "rdb_v1" and path != unrelated
+        }
+
+    assert bool(result_paths(result_store)) == (before == "pdb_v2")
+    with database_writes([database]):
+        result_store.flush()
+        if result_store is not database:
+            database.flush()
+    assert unrelated in fresh.list_table_paths()
+    assert all(path[-1] != "pdb_v2" for path in fresh.list_table_paths())
+    assert bool(result_paths(result_store)) == (before == "pdb_v2")

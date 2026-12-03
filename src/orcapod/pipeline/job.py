@@ -14,7 +14,11 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
 import orcapod
-from orcapod.core.database_writes import DatabaseWrites, collect_database_writes
+from orcapod.core.database_writes import (
+    DatabaseWrites,
+    collect_database_writes,
+    shared_database_queue,
+)
 from orcapod.core.identity_chains import graph_hash
 from orcapod.core.nodes import JobNode
 from orcapod.core.nodes.function_node import FunctionJobNode
@@ -25,7 +29,6 @@ from orcapod.core.sources.base import RootSource
 from orcapod.core.sources.derived_source import DerivedSource
 from orcapod.core.streams.base import StreamBase
 from orcapod.core.tracker import AutoRegisteringContextBasedTracker
-from orcapod.databases._pending_commits import observe_queue
 from orcapod.databases.utils import as_table_committing
 from orcapod.errors import (
     InconsistentSourceError,
@@ -91,7 +94,6 @@ if TYPE_CHECKING:
     from orcapod.core.nodes.source_node import (
         _DeclaredForm,  # pyright: ignore[reportPrivateUsage]  # shared binding transaction
     )
-    from orcapod.databases._pending_commits import PendingCommits
     from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
     from orcapod.pipeline.execution_context import ExecutionContext
     from orcapod.pipeline.graph import Pipeline
@@ -142,13 +144,6 @@ def _supports_attachment_enrollment(database: WriteDatabase) -> bool:
             orcapod.databases.ConnectorArrowDatabase,
         ),
     )
-
-
-def _shared_queue(database: WriteDatabase) -> PendingCommits | None:
-    """Identify an owned view's queue through its forwarded path property."""
-    with observe_queue() as queues:
-        _ = database.base_path
-    return queues[0] if len(queues) == 1 else None
 
 
 class _Unchanged(enum.Enum):
@@ -1838,7 +1833,7 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             (pipeline_db, result_db, *self._node_database_views, self._database)
             if plan.to_run and not load_only
             else (),
-            shared_queue=_shared_queue,
+            shared_queue=shared_database_queue,
             supports_enrollment=_supports_attachment_enrollment,
             retry_log_queues={
                 queue

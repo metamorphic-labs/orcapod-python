@@ -14,6 +14,7 @@ from typing_extensions import override
 
 import orcapod.pipeline.job as job_module
 from orcapod import PipelineJob, function_pod
+from orcapod.core.database_writes import shared_database_queue
 from orcapod.core.function_pod import FunctionPod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
@@ -1077,8 +1078,8 @@ async def test_load_only_skips_opaque_queue_probe(
     with job:
         total.pod(source, label="sum")
 
-    probe = Mock(wraps=job_module._shared_queue)  # pyright: ignore[reportPrivateUsage]  # observe the job's queue probe
-    monkeypatch.setattr(job_module, "_shared_queue", probe)
+    probe = Mock(wraps=shared_database_queue)
+    monkeypatch.setattr(job_module, "shared_database_queue", probe)
     await _run(job, runner, load_only=True)
     probe.assert_not_called()
 

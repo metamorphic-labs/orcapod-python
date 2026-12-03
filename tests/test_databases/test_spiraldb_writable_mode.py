@@ -1669,20 +1669,21 @@ def test_an_older_identifier_found_only_at_flush_is_refused(
 def test_a_resolved_table_is_read_and_written_by_its_id(
     through: str,
 ) -> None:
-    """A connection keeps the original ID. A fresh connection checks the current name."""
+    """A scope keeps its resolved ID. A fresh connection checks the current name."""
     db = ConnectorArrowDatabase(writable_connector())
-    _add(db, rows(["r0"]), flush=True)
-    name = identity.spiral_table_name(RESULT)
-    _rename(name, "renamed_away")
-    fake.FakeClient().project("p").create_keyed_table(
-        "d", name, pa.schema([pa.field("foreign", pa.int64(), nullable=False)])
-    )
-    with pytest.raises(SpiralTableCollisionError):
-        _get(ConnectorArrowDatabase(writable_connector()))
-    db.refresh_table(RESULT)
-    if through == "write":
-        _add(db, rows(["r1"]), flush=True)
-    got = _get(db)
+    with database_writes([db]):
+        _add(db, rows(["r0"]), flush=True)
+        name = identity.spiral_table_name(RESULT)
+        _rename(name, "renamed_away")
+        fake.FakeClient().project("p").create_keyed_table(
+            "d", name, pa.schema([pa.field("foreign", pa.int64(), nullable=False)])
+        )
+        with pytest.raises(SpiralTableCollisionError):
+            _get(ConnectorArrowDatabase(writable_connector()))
+        db.refresh_table(RESULT)
+        if through == "write":
+            _add(db, rows(["r1"]), flush=True)
+        got = _get(db)
     assert got is not None
     assert sorted(_record_ids(got)) == (
         [b"r0", b"r1"] if through == "write" else [b"r0"]
@@ -1691,7 +1692,7 @@ def test_a_resolved_table_is_read_and_written_by_its_id(
 
 @pytest.mark.usefixtures("root")
 def test_a_fresh_connection_resolves_a_replacement_by_name() -> None:
-    """Only a fresh connection resolves the name to the replacement."""
+    """A fresh connection resolves the name while an unscoped read keeps its ID."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     name = identity.spiral_table_name(RESULT)
@@ -2959,3 +2960,26 @@ def test_an_ambiguous_first_append_is_reported_stale_at_once(
     with database_writes([first, second, third]):
         asyncio.run(exercise())
     assert stale() == sorted(paths)
+
+
+@pytest.mark.usefixtures("root")
+def test_reused_connector_resolves_replaced_table_on_next_write_scope() -> None:
+    """A replacement between write scopes receives the next scope's writes."""
+    database = ConnectorArrowDatabase(writable_connector())
+    with database_writes([database]):
+        _add(database, rows(["old"]), flush=True)
+
+    name = identity.spiral_table_name(RESULT)
+    client = fake.FakeClient()
+    retired_id = client.keyed_table("p", "d", name).resource_id
+    _rename(name, "retired")
+    replacement = ConnectorArrowDatabase(writable_connector())
+    with database_writes([replacement]):
+        _add(replacement, rows(["replacement"]), flush=True)
+    with database_writes([database]):
+        _add(database, rows(["new"]), flush=True)
+
+    retired = client.keyed_table_by_id(retired_id).scan().to_table()
+    current = client.keyed_table("p", "d", name).scan().to_table()
+    assert _record_ids(retired) == [b"old"]
+    assert sorted(_record_ids(current)) == [b"new", b"replacement"]

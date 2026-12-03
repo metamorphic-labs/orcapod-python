@@ -1212,6 +1212,8 @@ class SpiralDBTables:
         """
         if self._attached_run is not None:
             raise RuntimeError("these database tables are already in a write scope")
+        # A table may have been replaced since this connector last used its name.
+        self._ids_by_name.clear()
         self._attached_run = state
 
     def acquire_write_lock(self) -> None:
