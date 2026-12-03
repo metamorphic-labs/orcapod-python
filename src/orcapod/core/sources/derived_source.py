@@ -1022,7 +1022,9 @@ class DerivedSource(RootSource):
                 # missing keys to row_identifiers so it reports the full layout.
                 key_table = table
                 if set(key_columns).issubset(table.column_names):
-                    key_table = table.select(key_columns).take(indices)
+                    key_table = table.select(list(dict.fromkeys(key_columns))).take(
+                        indices
+                    )
             table = table.take(indices[:limit])
         keyed_ids = (
             row_identifiers(table if key_table is None else key_table, key_columns)

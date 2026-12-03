@@ -1183,8 +1183,13 @@ both candidates' stored row indices, recording times, and result IDs when availa
 - a function's rows of one lineage that share both the recording time and the result id
   (one result stored for two versions of the lineage in the same instant).
 
-Older rows of other lineages still appear. Other selection
-rules are planned. A nonempty origin read must supply complete, non-null source/record pairs.
+Older rows of other lineages still appear. Other selection rules are planned. A nonempty
+origin read must supply complete, non-null source/record pairs.
+
+With the default lineage-based record IDs, a
+`CachedSource` over `node.as_source()` refuses the entire delivery with
+`CachedSourceChangedRowError` if a newer stored result changes a lineage the cache already
+holds, so use a new cache path for the updated results.
 
 **Using a tag value as an input to a computation.** Tags identify a row and data is what a
 function computes on. A data-tag (the default for a declared tag) is both: a function

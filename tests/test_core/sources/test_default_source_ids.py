@@ -32,7 +32,7 @@ from orcapod.core.sources import (
 )
 from orcapod.core.sources.source_ids import derived_source_name
 from orcapod.databases import InMemoryArrowDatabase
-from orcapod.errors import RowIdentifierError
+from orcapod.errors import CachedSourceChangedRowError, RowIdentifierError
 from orcapod.system_constants import constants
 from orcapod.types import CacheMode
 
@@ -336,6 +336,64 @@ def test_latest_operator_history_keeps_earlier_other_inputs():
     assert {r["id"]: r["renamed_x"] for r in after.to_pylist()} == {1: 100, 2: 20}
     (record_key,) = [c for c in after.column_names if c.startswith("_tag_record_id")]
     assert earlier.sort_by("id")[record_key].equals(after.sort_by("id")[record_key])
+
+
+def test_a_cache_refuses_a_changed_lineage_and_writes_none_of_the_delivery() -> None:
+    database = InMemoryArrowDatabase()
+    cache_db = InMemoryArrowDatabase()
+    first = _log_operator_rows(database, [{"id": 1, "x": 10}])
+    cached = first.as_source().cached(cache_db)
+    assert cached.as_table()["renamed_x"].to_pylist() == [10]
+    stored = cache_db.get_all_records(
+        cached.cache_path, record_id_column="_record_hash"
+    )
+    assert stored is not None and stored.num_rows == 1
+
+    second = _log_operator_rows(database, [{"id": 1, "x": 100}, {"id": 2, "x": 20}])
+    derived = second.as_source()
+    live = derived.as_table(columns={"system_tags": True}).sort_by("id")
+    assert live.select(["id", "renamed_x"]).to_pylist() == [
+        {"id": 1, "renamed_x": 100},
+        {"id": 2, "renamed_x": 20},
+    ]
+    (record_key,) = [c for c in live.column_names if c.startswith("_tag_record_id")]
+    assert live[record_key][0].as_py() == stored[record_key][0].as_py()
+    assert live[record_key][1].as_py() != stored[record_key][0].as_py()
+
+    reopened = derived.cached(cache_db)
+    assert reopened.cache_path == cached.cache_path
+    with pytest.raises(CachedSourceChangedRowError, match="Nothing was written"):
+        _ = reopened.as_table()
+    after = cache_db.get_all_records(
+        reopened.cache_path, record_id_column="_record_hash"
+    )
+    assert after is not None and after.equals(stored)
+
+
+def test_derived_previews_preserve_record_ids_with_repeated_key_columns() -> None:
+    database = InMemoryArrowDatabase()
+    _ = _log_operator_rows(database, [{"id": 2, "x": 20}, {"id": 1, "x": 10}])
+    node = _log_operator_rows(database, [{"id": 2, "x": 200}])
+    source = DerivedSource(
+        node,
+        tags_as_data={"id": "id_copy"},
+        record_id_columns=("id_copy", "id", "id_copy"),
+    )
+    columns = {"system_tags": True}
+
+    full = source.head(2, columns=columns)
+    assert full.table["renamed_x"].to_pylist() == [200, 10]
+    (record_key,) = [
+        c for c in full.table.column_names if c.startswith("_tag_record_id")
+    ]
+    assert full.table[record_key].to_pylist() == [
+        '{"id_copy":2,"id":2}',
+        '{"id_copy":1,"id":1}',
+    ]
+
+    limited = source.head(1, columns=columns)
+    assert limited.total_rows == 2
+    assert limited.table.equals(full.table.slice(0, 1))
 
 
 @pytest.mark.parametrize("keyed", [False, True], ids=["lineage", "explicit-key"])
