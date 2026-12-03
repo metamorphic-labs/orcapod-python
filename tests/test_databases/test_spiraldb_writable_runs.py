@@ -15,7 +15,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from typing_extensions import override
 
@@ -25,7 +25,7 @@ import pytest
 from orcapod import PipelineJob, function_pod
 from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.core.nodes.operator_node import OperatorJobNode
-from orcapod.core.nodes.source_node import SourceJobNode
+from orcapod.core.nodes.source_node import SourceJobNode, SourceNode
 from orcapod.core.operators import SelectDataColumns
 from orcapod.core.sources.cached_source import CachedSource, SOURCE_RECORDED_AT_COL
 from orcapod.core.streams.base import typed_zero_row_table
@@ -46,7 +46,11 @@ from orcapod.databases import (
 from orcapod.databases.extension_aware_database import ExtensionAwareDatabase
 from orcapod.databases.spiraldb_write_scope import database_writes, take_lease
 from orcapod.databases.store_table_names import is_spiral_lease_table_name
-from orcapod.errors import SpiralDBLeaseRequiredError, UnstorableColumnError
+from orcapod.errors import (
+    SpiralDBLeaseRequiredError,
+    UnboundSourceError,
+    UnstorableColumnError,
+)
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import node_run
 from orcapod.pipeline.execution_context import ExecutionContext
@@ -54,7 +58,7 @@ from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
 from orcapod.protocols.core_protocols import StreamProtocol
-from orcapod.types import CacheMode, ColumnConfig
+from orcapod.types import CacheMode, ColumnConfig, ContentHash
 from tests.test_databases import fake_spiral_sdk as fake
 
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
@@ -1860,6 +1864,187 @@ def test_bind_checks_the_replacement_content_scoped_path(
     attachment = node._pipeline_database  # pyright: ignore[reportPrivateUsage]
     assert attachment is not None
     assert attachment.base_path == ("replacement", JOB)
+
+
+def _hash_source(n: int) -> ArrowTableSource:
+    """Make a distinct source with the same declared schema."""
+    return ArrowTableSource(
+        _rows(n),
+        tag_columns=["unit", "trial"],
+        tag_only_columns=True,
+        source_id=f"input-{n}",
+    )
+
+
+def _job_for_binding_hashes(
+    source: ArrowTableSource, monkeypatch: pytest.MonkeyPatch
+) -> tuple[PipelineJob, SourceJobNode, OperatorJobNode]:
+    """Build a slot feeding a content-scoped operator and a downstream function."""
+    database = InMemoryArrowDatabase()
+    with PipelineJob(name=JOB, database=database) as job:
+        declaration = SourceNode(
+            "input", *source.output_schema(), arrow_schemas=source.arrow_schemas
+        )
+        selected = SelectDataColumns(["x", "y"])(declaration, label="selected")
+        combine.pod(selected, label="out")
+
+    slot = next(node for node in job.nodes.values() if isinstance(node, SourceJobNode))
+    job.bind({slot.name: source})
+    operator = job.nodes["selected"]
+    assert isinstance(operator, OperatorJobNode)
+    operator.attach_databases(database.at(JOB), cache_mode=CacheMode.LOG)
+    monkeypatch.setattr(operator, "_table_scope", "content_hash")
+    monkeypatch.setattr(operator, "_node_identity_path_cache", None)
+    return job, slot, operator
+
+
+def _binding_hashes(job: PipelineJob, slot: SourceJobNode) -> tuple[object, ...]:
+    """Read the public hashes and identity chains across the job."""
+    return tuple(
+        (
+            node.pipeline_hash(),
+            node.content_hash(),
+            node.name_chain(),
+            node.source_chain(),
+            node.node_hash(),
+            hash(node),
+        )
+        for node in (slot, job.nodes["selected"], job.nodes["out"])
+    )
+
+
+@pytest.mark.parametrize("prime", [False, True], ids=["cold", "warm"])
+def test_bind_hashes_match_fresh_jobs(
+    monkeypatch: pytest.MonkeyPatch, prime: bool
+) -> None:
+    """Check candidate identity and compare live hashes after refusal and acceptance."""
+    original, replacement = _hash_source(3), _hash_source(2)
+    fresh_a, slot_a, operator_a = _job_for_binding_hashes(_hash_source(3), monkeypatch)
+    fresh_b, slot_b, operator_b = _job_for_binding_hashes(_hash_source(2), monkeypatch)
+    expected_a = _binding_hashes(fresh_a, slot_a)
+    expected_b = _binding_hashes(fresh_b, slot_b)
+    job, slot, operator = _job_for_binding_hashes(original, monkeypatch)
+    if prime:
+        assert _binding_hashes(job, slot) == expected_a
+
+    refuse = True
+    candidate_reads: list[tuple[object, ...]] = []
+    candidate_paths: list[tuple[str, ...]] = []
+
+    def check_path(_db: InMemoryArrowDatabase, path: tuple[str, ...]) -> None:
+        if any(part.startswith("instance:") for part in path):
+            candidate_paths.append(path[:-1])
+            assert slot == slot_b
+            candidate_reads.append(_binding_hashes(job, slot))
+            if refuse:
+                raise ValueError("candidate refused")
+
+    monkeypatch.setattr(
+        InMemoryArrowDatabase, "require_storable_path", check_path, raising=False
+    )
+    database = InMemoryArrowDatabase()
+    with pytest.raises(ValueError, match="candidate refused"):
+        job.bind({slot.name: replacement}, database)
+    assert slot.bound_source is original
+    assert _binding_hashes(job, slot) == expected_a
+    assert operator.node_identity_path == operator_a.node_identity_path
+
+    refuse = False
+    job.bind({slot.name: replacement}, database)
+    assert slot.bound_source is replacement
+    assert _binding_hashes(job, slot) == expected_b
+    assert operator.node_identity_path == operator_b.node_identity_path
+    assert candidate_paths == [operator_b.node_identity_path] * 2
+    assert candidate_reads == [expected_b] * 2
+
+    job.bind({slot.name: original})
+    assert _binding_hashes(job, slot) == expected_a
+
+
+def test_refused_candidate_does_not_fill_unbound_python_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A structural path check leaves an unbound slot's Python hash intact."""
+    original, replacement = _hash_source(3), _hash_source(2)
+    _, fresh_slot, _ = _job_for_binding_hashes(original, monkeypatch)
+    fresh_slot.bound_source = None
+    expected = hash(fresh_slot)
+    job, slot, operator = _job_for_binding_hashes(original, monkeypatch)
+    slot.bound_source = None
+    monkeypatch.setattr(operator, "_table_scope", "pipeline_hash")
+    slot_memo: dict[str, ContentHash] = {}
+    replacement_memo: dict[str, ContentHash] = {}
+    pipeline_memo: dict[str, ContentHash] = {}
+    monkeypatch.setattr(slot, "_content_hash_cache", slot_memo)
+    monkeypatch.setattr(replacement, "_content_hash_cache", replacement_memo)
+    monkeypatch.setattr(operator, "_pipeline_hash_cache", pipeline_memo)
+
+    def check_path(_db: InMemoryArrowDatabase, _path: tuple[str, ...]) -> None:
+        _ = hash(slot)
+        _ = operator.node_identity_path
+        raise ValueError("candidate refused")
+
+    monkeypatch.setattr(
+        InMemoryArrowDatabase, "require_storable_path", check_path, raising=False
+    )
+    with pytest.raises(ValueError, match="candidate refused"):
+        job.bind({slot.name: replacement}, InMemoryArrowDatabase())
+    assert slot.bound_source is None
+    assert slot_memo == replacement_memo == pipeline_memo == {}
+    assert operator._node_identity_path_cache is None  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(UnboundSourceError):
+        _ = slot.content_hash()
+    assert hash(slot) == expected
+
+
+class _StreamProxy:
+    """Expose the stream protocol through a wrapper with no base-class ancestry."""
+
+    def __init__(self, source: ArrowTableSource) -> None:
+        self._source = source
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._source, name)
+
+
+@pytest.mark.parametrize("wrap_replacement", [False, True], ids=["concrete", "proxy"])
+def test_refused_candidate_preserves_protocol_binding_python_hash(
+    monkeypatch: pytest.MonkeyPatch, wrap_replacement: bool
+) -> None:
+    """Refusing a replacement preserves the Python hash of a protocol-backed slot."""
+    original, replacement = _hash_source(3), _hash_source(2)
+    # The proxy forwards the protocol dynamically via __getattr__.
+    wrapped = cast(StreamProtocol, cast(object, _StreamProxy(original)))
+    candidate = (
+        cast(StreamProtocol, cast(object, _StreamProxy(replacement)))
+        if wrap_replacement
+        else replacement
+    )
+    job, slot, _ = _job_for_binding_hashes(original, monkeypatch)
+    job.bind({slot.name: wrapped})
+    fresh, fresh_slot, _ = _job_for_binding_hashes(original, monkeypatch)
+    fresh.bind({fresh_slot.name: wrapped})
+    expected = hash(fresh_slot)
+    candidate_job, candidate_slot, _ = _job_for_binding_hashes(replacement, monkeypatch)
+    candidate_job.bind({candidate_slot.name: candidate})
+    expected_candidate = hash(candidate_slot)
+    slot_memo: dict[str, ContentHash] = {}
+    monkeypatch.setattr(slot, "_content_hash_cache", slot_memo)
+
+    def check_path(_db: InMemoryArrowDatabase, path: tuple[str, ...]) -> None:
+        if any(part.startswith("instance:") for part in path):
+            assert slot == candidate_slot
+            assert hash(slot) == expected_candidate
+            raise ValueError("candidate refused")
+
+    monkeypatch.setattr(
+        InMemoryArrowDatabase, "require_storable_path", check_path, raising=False
+    )
+    with pytest.raises(ValueError, match="candidate refused"):
+        job.bind({slot.name: candidate}, InMemoryArrowDatabase())
+    assert slot.bound_source is wrapped
+    assert slot_memo == {}
+    assert hash(slot) == expected
 
 
 @pytest.mark.usefixtures("root")

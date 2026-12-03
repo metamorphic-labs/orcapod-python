@@ -29,6 +29,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from orcapod import contexts
+from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.data_tags import (
     mark_data_tags,
@@ -597,13 +598,15 @@ class OperatorNodeBase(StreamBase):
         """
         if self._operator is None:
             return self._stored_pipeline_path
-        if self._node_identity_path_cache is not None:
+        isolated = isolating_identity_hashes()
+        if not isolated and self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
         # Hashes inside a path are bare hex digests: a label never enters a name.
         path = self.node_uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope != "pipeline_hash":
             return path + (f"instance:{self.content_hash().to_hex()}",)
-        self._node_identity_path_cache = path
+        if not isolated:
+            self._node_identity_path_cache = path
         return path
 
     @property

@@ -37,7 +37,11 @@ from orcapod.semantic_types.narrow_float_keys import (
 )
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.config import OrcapodConfig
-from orcapod.core.base import ContentIdentifiableBase, TraceableBase
+from orcapod.core.base import (
+    ContentIdentifiableBase,
+    TraceableBase,
+    isolated_identity_hashes,
+)
 from orcapod.core.datagrams import Data, Tag
 from orcapod.core.identity_chains import (
     IdentityChainsMixin,
@@ -811,13 +815,17 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
         """The concrete stream bound to this slot; a declaration has none."""
         return None
 
+    def _schema_binding(self) -> _SourceBinding:
+        """Return the binding used for schema and Python identity reads."""
+        return self._bound_stream(), None
+
     def content_hash(self, hasher=None) -> ContentHash:
         """Return the identity of the declared schema with the slot's live binding."""
         return IdentityChainsMixin.content_hash(self, hasher)
 
     def _object_hash(self) -> ContentHash:
         """Preserve the Python key identity shared by a bound slot and its stream."""
-        bound = self._bound_stream()
+        bound, _ = self._schema_binding()
         if isinstance(bound, ContentIdentifiableBase):
             return bound._object_hash()
         return ContentIdentifiableBase.content_hash(self)
@@ -1787,7 +1795,11 @@ def prospective_source_bindings(
         {id(slot): (source, form) for slot, source, form in bindings}
     )
     try:
-        with isolated_schema_predictions(), isolated_identity_chains():
+        with (
+            isolated_schema_predictions(),
+            isolated_identity_chains(),
+            isolated_identity_hashes(),
+        ):
             yield
     finally:
         _prospective_bindings.reset(token)
