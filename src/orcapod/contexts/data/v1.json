@@ -262,8 +262,8 @@
         "provisional": {
             "arrow.json": "02bcc0c62d70f002336a54976a8dccee7c61dffd66a29a7a74c9fb3178d7a1b1",
             "datagram.json": "6dfd07810f954d7ba1a0e17db337643e6f5a1a579b982c3bc327a256e5e70665",
-            "pipeline.json": "e8116441a1cd426ce959ecca82fda58af9df722306eda2958411faba264f713d",
-            "schema.json": "470ad4ae62ebe6d47c1ed5b84c3b46b618eb0e8fb9b6bdf6400ad6cdb602c60f",
+            "pipeline.json": "2463c94ea9413daf65effa570a0d887619fef506d0277a59dd3bb1e48709bdf7",
+            "schema.json": "3f56e9565673ac959511a30431a4cc1d82db3b6a4f45a4a183882424334dfe5f",
             "semantic.json": "20bf56643b67baadb3fc62dd5d3c9f016bba5f642b3b69cb63d14561772a0dc5",
             "torch.json": "cdfb873bb0c0404ff57a1cf085517c8610cb7b41f1c87ec045f3e27ea1cde451"
         }
