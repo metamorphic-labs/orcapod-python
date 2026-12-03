@@ -38,11 +38,16 @@ hashing) and produces the final immutable stream.
 | `DeltaTableSource` | Directory path | Reads Delta Lake table |
 
 CSV, Delta, and SQLite sources accept strings and path-like objects such as
-`pathlib.Path`. An open source keeps reading the local file or table it found at
-construction, even if the working directory changes. Saved jobs keep the supplied
-path text. When a job is loaded, a relative path is interpreted from the working
-directory at load time. Delta also accepts table URIs such as `s3://bucket/table`
-and passes them through unchanged.
+`pathlib.Path`. A local path is resolved once, when the source is built, following
+symbolic links: the first read and every later check open that file or table, even
+if the working directory changes. Saved jobs keep the supplied path text. When a
+job is loaded, a relative path is interpreted from the working directory at load
+time.
+
+CSV and SQLite sources read local file-system paths only. A URI (a scheme followed
+by `://`, such as `s3://bucket/data.csv`, or SQLite's `file:` form) raises
+`ValueError` when the source is built. Delta also accepts table URIs such as
+`s3://bucket/table` and passes them to `deltalake` unchanged.
 
 `orcapod.sources` also provides database-backed sources (`SQLiteTableSource`,
 `PostgreSQLTableSource`, `SpiralDBTableSource`) and `PollingSource` for data that arrives over

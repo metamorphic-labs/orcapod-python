@@ -279,3 +279,56 @@ def test_source_refuses_bytes_path(
     build, _, _ = file_source
     with pytest.raises(TypeError, match="Source paths must be str or os.PathLike"):
         _ = build(cast(PathLike[str], path))
+
+
+def test_source_follows_a_symlink_before_a_parent_segment(
+    file_source: tuple[SourceFactory, Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read the file the path names, and keep that file after a directory change.
+
+    ``alias`` links to a folder inside ``other``, so ``alias/..`` is ``other``, not
+    the working directory: removing ``..`` before following the link would read the
+    working directory's file.
+    """
+    build, path, config_key = file_source
+    (tmp_path / "other" / "target").mkdir()
+    Path("alias").symlink_to(tmp_path / "other" / "target", target_is_directory=True)
+    text = f"alias/../{path}"
+
+    source = build(text)
+    assert_path_contract(source, config_key, text)
+    assert sorted_values(source.as_table(), "reading") == [15, 50]
+
+    monkeypatch.chdir(tmp_path)
+    assert source.check_for_new_data() is False
+    assert sorted_values(source.as_table(), "reading") == [15, 50]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    ["file:///data/readings", "s3://bucket/readings"],
+    ids=["file-uri", "s3-uri"],
+)
+@pytest.mark.parametrize("kind", ["csv", "sqlite"])
+def test_local_file_source_refuses_a_uri(kind: str, uri: str) -> None:
+    """CSV and SQLite read local paths: a URI is refused at construction."""
+    with pytest.raises(ValueError, match="local file-system path"):
+        if kind == "csv":
+            _ = CSVSource(uri, tag_columns=["station"], tag_only_columns=True)
+        else:
+            _ = SQLiteTableSource(uri, "readings", tag_columns=["station"])
+
+
+def test_sqlite_source_refuses_a_sqlite_uri(tmp_path: Path) -> None:
+    """SQLite's own ``file:`` form is a URI, refused before the database is opened."""
+    write_readings(
+        "sqlite", tmp_path / "readings.sqlite", [12, 15], alternate_layout=False
+    )
+    with pytest.raises(ValueError, match="SQLite URI"):
+        _ = SQLiteTableSource(
+            f"file:{tmp_path / 'readings.sqlite'}?mode=ro",
+            "readings",
+            tag_columns=["station"],
+        )

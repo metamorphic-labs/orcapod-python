@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Collection
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import pyarrow as pa
@@ -12,6 +10,8 @@ from typing_extensions import override
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.base import (
     RootSource,
+    is_uri,
+    resolved_local_path,
     saved_tag_only_columns,
     source_path_text,
 )
@@ -73,13 +73,12 @@ class DeltaTableSource(RootSource):
         **kwargs: Any,
     ) -> None:
         self._delta_table_path = source_path_text(delta_table_path)
-        if (
-            re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", self._delta_table_path)
-            and not os.path.splitdrive(self._delta_table_path)[0]
-        ):
+        # A table URI is passed through; a local path is resolved once, symbolic
+        # links followed, and every read opens that location.
+        if is_uri(self._delta_table_path):
             self._access_path = self._delta_table_path
         else:
-            self._access_path = str(Path(self._delta_table_path).resolve())
+            self._access_path = resolved_local_path(self._delta_table_path)
 
         super().__init__(source_id=source_id, **kwargs)
         if self._source_name is None:

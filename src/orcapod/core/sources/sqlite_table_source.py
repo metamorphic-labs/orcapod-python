@@ -31,7 +31,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from typing_extensions import override
 
 from orcapod.core.data_tags import TagOnlyColumns
-from orcapod.core.sources.base import saved_tag_only_columns, source_path_text
+from orcapod.core.sources.base import (
+    require_local_path,
+    resolved_local_path,
+    saved_tag_only_columns,
+    source_path_text,
+)
 from orcapod.core.sources.db_table_source import DBTableSource
 from orcapod.core.sources.source_ids import joined_location
 from orcapod.core.sources.stream_builder import normalize_record_id_columns
@@ -45,13 +50,21 @@ if TYPE_CHECKING:
 
 
 def _access_path(db_path: str) -> str:
-    """The path a later read opens: a file path made absolute, a special name as given.
+    """The location every read opens: a file path resolved once, ``:memory:`` as given.
 
-    ``":memory:"`` and ``file:`` URIs are not file system paths.
+    Raises:
+        ValueError: If the path is a URI (``file:`` or a scheme followed by ``://``):
+            the source reads a local file-system path.
     """
-    if db_path == ":memory:" or db_path.startswith("file:"):
+    if db_path.startswith("file:"):
+        raise ValueError(
+            f"{db_path!r} is a SQLite URI; SQLiteTableSource reads a local "
+            "file-system path. Pass the path of the database file"
+        )
+    require_local_path(db_path)
+    if db_path == ":memory:":
         return db_path
-    return os.path.abspath(db_path)
+    return resolved_local_path(db_path)
 
 
 class SQLiteTableSource(DBTableSource):
@@ -118,10 +131,11 @@ class SQLiteTableSource(DBTableSource):
         tag_only_columns: TagOnlyColumns = (),
     ) -> None:
         self._db_path = source_path_text(db_path)
-        # A check (ITL-1102) reopens the database found now, whatever the working
-        # directory is then; an in-memory database or a URI is kept as given.
+        # The first read and every check (ITL-1102) open the database the path names
+        # now, symbolic links followed, whatever the working directory is then; an
+        # in-memory database is kept as given.
         self._access_path = _access_path(self._db_path)
-        connector = SQLiteConnector(self._db_path)
+        connector = SQLiteConnector(self._access_path)
 
         try:
             # A missing table is reported as missing, not as a table without a key.

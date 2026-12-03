@@ -14,6 +14,8 @@ from typing_extensions import override
 from orcapod.core.data_tags import TagOnlyColumns, source_data_tags
 from orcapod.core.sources.base import (
     RootSource,
+    require_local_path,
+    resolved_local_path,
     saved_tag_only_columns,
     source_path_text,
 )
@@ -356,15 +358,17 @@ class CSVSource(RootSource):
         **kwargs: Any,
     ) -> None:
         self._file_path = source_path_text(file_path)
+        require_local_path(self._file_path)
         super().__init__(source_id=source_id, **kwargs)
         if self._source_name is None:
             # A default name is where the data lives, not a name the user gave: it is
             # not checked for a start shaped like a source id (ITL-1425).
             self._source_name = location_source_name(self._file_path)
 
-        # Every later read (a check, ITL-1102) opens the file found now, whatever the
-        # working directory is then.
-        self._access_path = os.path.abspath(self._file_path)
+        # The first read and every later one (a check, ITL-1102) open the file the
+        # path names now, symbolic links followed, whatever the working directory is
+        # then.
+        self._access_path = resolved_local_path(self._file_path)
         self._schema = schema
         self._tag_columns: Collection[str] = _normalize_column_list(tag_columns)
         self._record_id_columns = normalize_record_id_columns(record_id_columns)
