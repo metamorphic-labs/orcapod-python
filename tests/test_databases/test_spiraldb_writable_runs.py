@@ -33,6 +33,7 @@ from orcapod.databases import (
 )
 from orcapod.contexts import get_default_context
 from orcapod.databases import (
+    spiral_database_identity,
     spiraldb_connector,
     spiraldb_lease,
     spiraldb_writable_registry,
@@ -297,6 +298,35 @@ def test_a_new_input_and_a_replay_are_stored_as_on_delta(
         replayed.append(_comparable(job.nodes["select"].as_table()))
     assert replayed[0] == replayed[1] and len(replayed[0]) == 4
     _same_tables(spiral_db, delta)
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("order", ["as given", "reversed"])
+def test_replayed_completions_read_the_tracking_table_once(
+    monkeypatch: pytest.MonkeyPatch, entry: str, order: str
+) -> None:
+    database = _database()
+    job = _job(database, order=order)
+    _ = _run(job, entry)
+    delivered.clear()
+    job.nodes["sink"].clear_cache()
+    tracking_path = next(p for p in database.list_table_paths() if p[-1] == "tdb_v2")
+    name = spiral_database_identity.spiral_table_name(tracking_path)
+    table_id = fake.ExternalProject("p").table(f"d.{name}").table_id
+    scan = fake.FakeKeyedTable.scan
+    reads: list[str] = []
+
+    def counted(table_handle: fake.FakeKeyedTable, *args: Any, **kwargs: Any) -> Any:
+        if table_handle.resource_id == table_id and not args and not kwargs:
+            reads.append(table_handle.resource_id)
+        return scan(table_handle, *args, **kwargs)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "scan", counted)
+    _ = _run(job, entry)
+    assert len(reads) == 1
+    assert delivered == []
+    assert job.nodes["sink"].as_table().num_rows == 3
 
 
 # ------------------------------------------------------------------ load only

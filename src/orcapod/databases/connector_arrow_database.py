@@ -1399,6 +1399,49 @@ class ConnectorArrowDatabase:
 
     # ── Read methods ──────────────────────────────────────────────────────────
 
+    def spiral_completion_lookup(
+        self, record_path: tuple[str, ...]
+    ) -> Callable[[bytes], bool] | None:
+        """Create a completion lookup for one execution of a side-effect node.
+
+        Keep stored IDs from the first lookup that needs them and consult the live
+        queue for each lookup. Receipts added during delivery enter that queue.
+
+        Args:
+            record_path: The invocation log's path.
+
+        Returns:
+            An existence lookup for a writable SpiralDB log, or None for other stores.
+        """
+        tables = self._spiral
+        if tables is None:
+            return None
+        record_key = self._get_record_key(record_path)
+        stored_ids: set[bytes] | None = None
+
+        def completed(record_id: bytes) -> bool:
+            nonlocal stored_ids
+            if record_id in self._pending_record_ids.get(record_key, ()):
+                return True
+            if stored_ids is None:
+                with tables.operation():
+                    committed = self._get_committed_table(record_path, schema=None)
+                stored_ids = (
+                    set()
+                    if committed is None
+                    else set(
+                        cast(
+                            "list[bytes]", committed[self.RECORD_ID_COLUMN].to_pylist()
+                        )
+                    )
+                )
+            if record_id in stored_ids:
+                report_records(record_key, added=set(), durable={record_id})
+                return True
+            return False
+
+        return completed
+
     @_one_spiral_operation
     def get_record_by_id(
         self,
