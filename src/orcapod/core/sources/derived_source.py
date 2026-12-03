@@ -523,6 +523,15 @@ class DerivedSource(RootSource):
             columns=columns, all_info=all_info
         )
 
+    @property
+    @override
+    def _generated_record_id_column(self) -> str | None:
+        """Return the derived field's exact name, if the derivation generates one."""
+        if self._tags_as_data is None:
+            return None
+        self._require_origin_bindings()
+        return self._columns_stream(self._tags_as_data).generated_record_id_column
+
     def _columns_stream(self, tags_as_data: Mapping[str, str]) -> ArrowTableStream:
         """A stream with this ``tags_as_data`` source's columns, read without its rows.
 
@@ -813,8 +822,8 @@ class DerivedSource(RootSource):
         if (cached := self._current_cached_stream()) is not None:
             return cached
         if self._tags_as_data is not None:
-            seen = self._origin.last_modified
             stream, has_rows = self._build_derived_stream(self._tags_as_data)
+            seen = self._origin.last_modified
             require_current_bindings(bindings)
             self._origin_seen = seen
             # An origin node that has not run yet is not cached, so the rows
