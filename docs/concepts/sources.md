@@ -38,7 +38,8 @@ hashing) and produces the final immutable stream.
 | `DeltaTableSource` | Directory path | Reads Delta Lake table |
 
 CSV, Delta, and SQLite sources accept strings and path-like objects such as
-`pathlib.Path`. Saved jobs keep the supplied path text, including relative paths.
+`pathlib.Path`. Saved jobs keep the supplied path text for CSV and SQLite, and the
+resolved absolute path for Delta.
 
 `orcapod.sources` also provides database-backed sources (`SQLiteTableSource`,
 `PostgreSQLTableSource`, `SpiralDBTableSource`) and `PollingSource` for data that arrives over

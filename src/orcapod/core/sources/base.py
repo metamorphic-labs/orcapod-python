@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 
 def source_path_text(path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> str:
-    """Return the path text used for a file source's identity and configuration.
+    """Return the filesystem representation of a source path as text.
 
     Raises:
         TypeError: If the path is bytes or its filesystem representation is bytes.

@@ -1,97 +1,128 @@
-"""File sources use the same path text for identity, reads, and saved jobs."""
+"""File sources preserve the string-path behavior for equivalent path-like inputs."""
 
 from __future__ import annotations
 
-import os
+import csv
 import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from functools import partial
+from os import PathLike
 from pathlib import Path
-from typing import cast, final
+from typing import Literal, cast, final
 
 import pyarrow as pa
 import pytest
 from deltalake import write_deltalake
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.nodes.function_node import FunctionJobNode
 from orcapod.databases import InMemoryArrowDatabase
 from orcapod.sources import CSVSource, DeltaTableSource, SQLiteTableSource
+from orcapod.types import ContentHash
 
-SourceFactory = Callable[
-    [str | os.PathLike[str]], CSVSource | DeltaTableSource | SQLiteTableSource
-]
+FileSource = CSVSource | DeltaTableSource | SQLiteTableSource
+SourceFactory = Callable[[str | PathLike[str]], FileSource]
+SourceKind = Literal["csv", "delta", "sqlite"]
+
+
+def write_readings(
+    kind: SourceKind, path: Path, readings: list[int], *, alternate_layout: bool
+) -> None:
+    """Write two rows with two tags and two data columns in the requested layout."""
+    columns: dict[str, list[str] | list[int]] = {
+        "station": ["a", "b"],
+        "trial": [1, 2],
+        "reading": readings,
+        "offset": [2, 3],
+    }
+    if alternate_layout:
+        columns = {
+            name: columns[name] for name in ("offset", "trial", "reading", "station")
+        }
+    if kind == "csv":
+        with path.open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(columns)
+            writer.writerows(zip(*columns.values(), strict=True))
+    elif kind == "delta":
+        write_deltalake(
+            path, pa.table({name: pa.array(values) for name, values in columns.items()})
+        )
+    else:
+        if alternate_layout:
+            definition = "offset INTEGER NOT NULL, trial INTEGER PRIMARY KEY, reading INTEGER NOT NULL, station TEXT"
+        else:
+            definition = "station TEXT, trial INTEGER PRIMARY KEY, reading INTEGER NOT NULL, offset INTEGER NOT NULL"
+        with closing(sqlite3.connect(path)) as conn, conn:
+            _ = conn.execute(f"CREATE TABLE readings ({definition})")
+            _ = conn.executemany(
+                "INSERT INTO readings VALUES (?, ?, ?, ?)",
+                zip(*columns.values(), strict=True),
+            )
+
+
+@pytest.fixture(params=[False, True], ids=["standard-layout", "alternate-layout"])
+def alternate_layout(request: pytest.FixtureRequest) -> bool:
+    """Exercise both tag orders and both physical column layouts."""
+    return cast(bool, request.param)
 
 
 @pytest.fixture(params=["csv", "delta", "sqlite"])
 def file_source(
-    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alternate_layout: bool,
 ) -> tuple[SourceFactory, Path, str]:
-    """Create two rows with two tags and two data columns for each format."""
-    monkeypatch.chdir(tmp_path)
-    kind = cast(str, request.param)
-    tags = ["station", "trial"]
+    """Create fixtures with the same file name and different data in two directories."""
+    kind = cast(SourceKind, request.param)
+    tags = ["trial", "station"] if alternate_layout else ["station", "trial"]
     if kind == "csv":
         path = Path("readings.csv")
-        _ = path.write_text("station,trial,reading,offset\na,1,12,2\nb,2,15,3\n")
-        return (
-            partial(CSVSource, tag_columns=tags, tag_only_columns=True),
-            path,
-            "file_path",
+        build: SourceFactory = partial(
+            CSVSource, tag_columns=tags, tag_only_columns=True
         )
-    if kind == "delta":
+        config_key = "file_path"
+    elif kind == "delta":
         path = Path("readings")
-        write_deltalake(
-            path,
-            pa.table(
-                {
-                    "station": ["a", "b"],
-                    "trial": [1, 2],
-                    "reading": [12, 15],
-                    "offset": [2, 3],
-                }
-            ),
-        )
-        return (
-            partial(DeltaTableSource, tag_columns=tags, tag_only_columns=True),
-            path,
-            "delta_table_path",
-        )
-    path = Path("readings.sqlite")
-    with sqlite3.connect(path) as conn:
-        _ = conn.execute("""
-            CREATE TABLE readings (
-                station TEXT, trial INTEGER PRIMARY KEY,
-                reading INTEGER NOT NULL, offset INTEGER NOT NULL
-            )
-        """)
-        _ = conn.executemany(
-            "INSERT INTO readings VALUES (?, ?, ?, ?)",
-            [("a", 1, 12, 2), ("b", 2, 15, 3)],
-        )
-    return (
-        partial(
+        build = partial(DeltaTableSource, tag_columns=tags, tag_only_columns=True)
+        config_key = "delta_table_path"
+    else:
+        path = Path("readings.sqlite")
+        build = partial(
             SQLiteTableSource,
             table_name="readings",
             tag_columns=tags,
             tag_only_columns=True,
-        ),
-        path,
-        "db_path",
+        )
+        config_key = "db_path"
+
+    for directory, readings in (("original", [12, 15]), ("other", [50, 15])):
+        folder = tmp_path / directory
+        folder.mkdir()
+        write_readings(kind, folder / path, readings, alternate_layout=alternate_layout)
+    monkeypatch.chdir(tmp_path / "original")
+    return build, path, config_key
+
+
+@pytest.fixture(params=[False, True], ids=["relative", "absolute"])
+def path_text(
+    request: pytest.FixtureRequest, file_source: tuple[SourceFactory, Path, str]
+) -> str:
+    """Supply the same path as either relative or absolute text."""
+    _, path, _ = file_source
+    return str(path.resolve() if cast(bool, request.param) else path)
+
+
+def assert_main_path_contract(source: FileSource, config_key: str, text: str) -> None:
+    """Check the default source name and saved path used by string callers on main."""
+    expected_name = f"{text}:main.readings" if config_key == "db_path" else text
+    expected_path = (
+        str(Path(text).resolve()) if config_key == "delta_table_path" else text
     )
-
-
-def test_string_and_path_sources_match(
-    file_source: tuple[SourceFactory, Path, str],
-) -> None:
-    """A relative path's text survives in the config, and both forms read the same."""
-    build, path, config_key = file_source
-    from_string = build(str(path))
-    from_path = build(path)
-
-    assert from_path.source_id == from_string.source_id
-    assert from_path.to_config() == from_string.to_config()
-    assert from_path.to_config()[config_key] == str(path)
-    assert from_path.as_table().equals(from_string.as_table())
+    assert source.source_name == expected_name
+    assert source.to_config()[config_key] == expected_path
 
 
 @final
@@ -111,12 +142,15 @@ class TextPath:
 def test_source_converts_path_like_input_once(
     file_source: tuple[SourceFactory, Path, str],
 ) -> None:
-    """Identity and config use the filesystem representation as given."""
+    """Use the filesystem spelling for identity and apply the string config rules."""
     build, path, config_key = file_source
     path_like = TextPath(f"./{path}")
     source = build(path_like)
-    assert source.source_id == build(path_like.text).source_id
-    assert source.to_config()[config_key] == path_like.text
+    from_string = build(path_like.text)
+    assert_main_path_contract(from_string, config_key, path_like.text)
+    assert source.source_id == from_string.source_id
+    assert source.to_config() == from_string.to_config()
+    assert source.as_table().equals(from_string.as_table())
     assert path_like.calls == 1
 
 
@@ -128,21 +162,90 @@ def adjust(reading: int | None, offset: int | None) -> int | None:
     return reading + offset
 
 
-def test_job_round_trips_a_path_source(
-    file_source: tuple[SourceFactory, Path, str],
-) -> None:
-    """Loading a saved job rebuilds its file source without rebinding it."""
-    build, path, _ = file_source
-    source = build(path)
-    database = InMemoryArrowDatabase()
-    with PipelineJob(name="readings", database=database) as job:
-        _ = adjust.pod(source)
-    job.save("job.json")
+def sorted_values(table: pa.Table, column: str) -> list[int]:
+    """Read the fixture's non-null integer values in sorted order."""
+    return sorted(cast(list[int], table[column].to_pylist()))
 
-    loaded = PipelineJob.load("job.json", database=database)
-    restored = loaded.sources[source.source_name]
-    assert restored.content_hash() == source.content_hash()
-    assert restored.as_table().equals(source.as_table())
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_completed_job_round_trips_a_path_source(
+    file_source: tuple[SourceFactory, Path, str],
+    path_text: str,
+    tmp_path: Path,
+    asynchronous: bool,
+) -> None:
+    """Save completed jobs and replay both input forms from persisted results."""
+    build, _, config_key = file_source
+    from_string = build(path_text)
+    from_path = build(Path(path_text))
+    assert_main_path_contract(from_string, config_key, path_text)
+    assert from_path.source_id == from_string.source_id
+    assert from_path.to_config() == from_string.to_config()
+    assert from_path.content_hash() == from_string.content_hash()
+    assert from_path.as_table().equals(from_string.as_table())
+
+    pipeline_hashes: list[ContentHash] = []
+    for source, filename in ((from_string, "string.json"), (from_path, "path.json")):
+        database = InMemoryArrowDatabase()
+        with PipelineJob(name="readings", database=database) as job:
+            _ = adjust.pod(source)
+        summary = await job.run_async() if asynchronous else job.run()
+        assert summary.ok
+        output = cast(FunctionJobNode, job.nodes["adjust"])
+        assert sorted_values(output.as_table(), "adjusted") == [14, 18]
+        pipeline_hashes.append(output.pipeline_hash())
+        saved = tmp_path / filename
+        job.save(saved)
+
+        loaded = PipelineJob.load(saved, database=database)
+        summary = (
+            await loaded.run_async(load_only=True)
+            if asynchronous
+            else loaded.run(load_only=True)
+        )
+        assert summary.ok
+        restored = loaded.sources[source.source_name]
+        assert restored.content_hash() == source.content_hash()
+        assert restored.as_table().equals(source.as_table())
+        replayed = cast(FunctionJobNode, loaded.nodes["adjust"])
+        assert replayed.pipeline_hash() == output.pipeline_hash()
+        assert replayed.content_hash() == output.content_hash()
+        assert sorted_values(replayed.as_table(), "adjusted") == [14, 18]
+    assert pipeline_hashes[0] == pipeline_hashes[1]
+
+
+def test_refresh_and_job_load_after_working_directory_change(
+    file_source: tuple[SourceFactory, Path, str],
+    path_text: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refresh the original source and load the job using each format's saved path."""
+    build, _, config_key = file_source
+    from_string = build(path_text)
+    from_path = build(Path(path_text))
+    assert_main_path_contract(from_string, config_key, path_text)
+    expected_rows = [12, 15]
+    if not Path(path_text).is_absolute() and config_key != "delta_table_path":
+        expected_rows = [15, 50]
+
+    saved_jobs: list[tuple[FileSource, Path, InMemoryArrowDatabase]] = []
+    for source, filename in ((from_string, "string.json"), (from_path, "path.json")):
+        database = InMemoryArrowDatabase()
+        with PipelineJob(name="readings", database=database) as job:
+            _ = adjust.pod(source)
+        saved = tmp_path / filename
+        job.save(saved)
+        saved_jobs.append((source, saved, database))
+
+    monkeypatch.chdir(tmp_path / "other")
+    for source, saved, database in saved_jobs:
+        assert source.check_for_new_data() is False
+        assert sorted_values(source.as_table(), "reading") == [12, 15]
+        loaded = PipelineJob.load(saved, database=database)
+        restored = loaded.sources[source.source_name]
+        assert sorted_values(restored.as_table(), "reading") == expected_rows
 
 
 class BytesPath:
@@ -162,4 +265,4 @@ def test_source_refuses_bytes_path(
     """Reject bytes from either form before using the path."""
     build, _, _ = file_source
     with pytest.raises(TypeError, match="Source paths must be str or os.PathLike"):
-        _ = build(cast(os.PathLike[str], path))
+        _ = build(cast(PathLike[str], path))
