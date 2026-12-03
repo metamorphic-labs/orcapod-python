@@ -1,4 +1,4 @@
-"""File sources preserve the string-path behavior for equivalent path-like inputs."""
+"""File sources save the filesystem spelling and pin their open inputs."""
 
 from __future__ import annotations
 
@@ -115,14 +115,11 @@ def path_text(
     return str(path.resolve() if cast(bool, request.param) else path)
 
 
-def assert_main_path_contract(source: FileSource, config_key: str, text: str) -> None:
-    """Check the default source name and saved path used by string callers on main."""
+def assert_path_contract(source: FileSource, config_key: str, text: str) -> None:
+    """Check that the default name and saved path preserve the supplied text."""
     expected_name = f"{text}:main.readings" if config_key == "db_path" else text
-    expected_path = (
-        str(Path(text).resolve()) if config_key == "delta_table_path" else text
-    )
     assert source.source_name == expected_name
-    assert source.to_config()[config_key] == expected_path
+    assert source.to_config()[config_key] == text
 
 
 @final
@@ -147,7 +144,7 @@ def test_source_converts_path_like_input_once(
     path_like = TextPath(f"./{path}")
     source = build(path_like)
     from_string = build(path_like.text)
-    assert_main_path_contract(from_string, config_key, path_like.text)
+    assert_path_contract(from_string, config_key, path_like.text)
     assert source.source_id == from_string.source_id
     assert source.to_config() == from_string.to_config()
     assert source.as_table().equals(from_string.as_table())
@@ -167,6 +164,24 @@ def sorted_values(table: pa.Table, column: str) -> list[int]:
     return sorted(cast(list[int], table[column].to_pylist()))
 
 
+def test_delta_source_preserves_table_uri(
+    tmp_path: Path, alternate_layout: bool
+) -> None:
+    """A Delta table URI can be opened, saved, and restored verbatim."""
+    path = tmp_path / "table with spaces"
+    write_readings("delta", path, [12, 15], alternate_layout=alternate_layout)
+    uri = path.as_uri()
+    tags = ["trial", "station"] if alternate_layout else ["station", "trial"]
+    from_string = DeltaTableSource(uri, tag_columns=tags, tag_only_columns=True)
+    from_path = DeltaTableSource(TextPath(uri), tag_columns=tags, tag_only_columns=True)
+
+    assert_path_contract(from_string, "delta_table_path", uri)
+    assert from_path.to_config() == from_string.to_config()
+    restored = DeltaTableSource.from_config(from_path.to_config())
+    assert restored.source_id == from_string.source_id
+    assert sorted_values(restored.as_table(), "reading") == [12, 15]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_completed_job_round_trips_a_path_source(
@@ -179,7 +194,7 @@ async def test_completed_job_round_trips_a_path_source(
     build, _, config_key = file_source
     from_string = build(path_text)
     from_path = build(Path(path_text))
-    assert_main_path_contract(from_string, config_key, path_text)
+    assert_path_contract(from_string, config_key, path_text)
     assert from_path.source_id == from_string.source_id
     assert from_path.to_config() == from_string.to_config()
     assert from_path.content_hash() == from_string.content_hash()
@@ -221,14 +236,12 @@ def test_refresh_and_job_load_after_working_directory_change(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Refresh the original source and load the job using each format's saved path."""
+    """Refresh the original source and load using the saved path from the new directory."""
     build, _, config_key = file_source
     from_string = build(path_text)
     from_path = build(Path(path_text))
-    assert_main_path_contract(from_string, config_key, path_text)
-    expected_rows = [12, 15]
-    if not Path(path_text).is_absolute() and config_key != "delta_table_path":
-        expected_rows = [15, 50]
+    assert_path_contract(from_string, config_key, path_text)
+    expected_rows = [12, 15] if Path(path_text).is_absolute() else [15, 50]
 
     saved_jobs: list[tuple[FileSource, Path, InMemoryArrowDatabase]] = []
     for source, filename in ((from_string, "string.json"), (from_path, "path.json")):

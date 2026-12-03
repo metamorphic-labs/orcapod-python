@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -71,22 +72,26 @@ class DeltaTableSource(RootSource):
         tag_only_columns: TagOnlyColumns = (),
         **kwargs: Any,
     ) -> None:
-        path_text = source_path_text(delta_table_path)
-        resolved = Path(path_text).resolve()
+        self._delta_table_path = source_path_text(delta_table_path)
+        if (
+            re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", self._delta_table_path)
+            and not os.path.splitdrive(self._delta_table_path)[0]
+        ):
+            self._access_path = self._delta_table_path
+        else:
+            self._access_path = str(Path(self._delta_table_path).resolve())
 
         super().__init__(source_id=source_id, **kwargs)
         if self._source_name is None:
             # The table folder's path or URI as passed: a relative path stays relative.
             # A default name is where the data lives, not a name the user gave: it is
             # not checked for a start shaped like a source id (ITL-1425).
-            self._source_name = location_source_name(path_text)
-
-        self._delta_table_path = resolved
+            self._source_name = location_source_name(self._delta_table_path)
 
         try:
-            self._delta_table = deltalake.DeltaTable(str(self._delta_table_path))
+            self._delta_table = deltalake.DeltaTable(self._access_path)
         except deltalake.exceptions.TableNotFoundError:
-            raise ValueError(f"Delta table not found at {self._delta_table_path}")
+            raise ValueError(f"Delta table not found at {self._access_path}")
 
         self._tag_columns: Collection[str] = _normalize_column_list(tag_columns)
         self._record_id_columns = normalize_record_id_columns(record_id_columns)
@@ -158,7 +163,7 @@ class DeltaTableSource(RootSource):
         if not table.schema.equals(self._table.schema, check_metadata=True):
             require_live_logical_types(table.schema)
             raise ValueError(
-                f"Delta table {str(self._delta_table_path)!r} changed its columns at "
+                f"Delta table {self._access_path!r} changed its columns at "
                 f"version {version}: the source was built with {self._table.schema}, "
                 f"the table now has {table.schema}. Build a new DeltaTableSource to "
                 "read it"
@@ -178,7 +183,7 @@ class DeltaTableSource(RootSource):
         """Serialize this source's configuration to a JSON-compatible dict."""
         return {
             "source_type": self.SOURCE_KIND,
-            "delta_table_path": str(self._delta_table_path),
+            "delta_table_path": self._delta_table_path,
             "tag_columns": list(self._tag_columns),
             **self._tag_only_config(),
             "record_id_columns": None
