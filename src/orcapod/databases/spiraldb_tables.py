@@ -95,7 +95,8 @@ class WriterLease:
             looked up, ``None`` for a name that held no rows then: updated by every
             committed append, forgotten by a failed one.
         catalog: The dataset's listing, taken at the first listing of the run and
-            updated by every committed append; ``None`` until then.
+            updated by every committed append; a failed append lists its table
+            unjudged, since it may hold rows; ``None`` until then.
         commits: Counts every append's start and its end (odd while one is in
             flight): a snapshot opened at an even count equal to the count now holds
             every append the lease's connectors made.
@@ -1222,6 +1223,13 @@ class SpiralDBTables:
             _ = self._found_by_id.pop(found.table_id, None)
             _ = lease.keys_by_table.pop(found.table_id, None)
             _ = lease.table_ids.pop(identity.spiral_table_name(found.record.path), None)
+            if (catalog := lease.catalog) is not None:
+                # A first append that committed before its reply was lost leaves a
+                # table the run's listing has not seen: list it, unjudged, so the
+                # next listing asks whether it holds rows.
+                _ = catalog.names.setdefault(
+                    found.table_id, identity.spiral_table_name(found.record.path)
+                )
             raise
         finally:
             lease.commits += 1

@@ -1936,3 +1936,60 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     assert stored["sdb_v2"].num_rows == 3
     with database_writes([fresh], owner="recovery"):
         pass
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_partly_accepted_result_batch_leaves_no_dangling_pipeline_record(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Delta review of 1c7e53036: the service accepts the last row of a batched
+    result append and loses the reply; the row-by-row retry then fails permanently
+    on the batch's first row. The accepted result stays, unreferenced: the run
+    fails with the first row's error, no pipeline record is written, so none
+    dangles, and the result is a cache entry keyed by its input hash."""
+    from orcapod.errors import OrcapodDatabaseWriteError
+
+    append = fake.FakeKeyedTable.append
+    attempted: list[list[int]] = []
+    first_of_batch: list[int] = []
+
+    def partly_accept(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        record = spiral_database_identity.read_table_identity_metadata(
+            table.get_metadata()
+        )
+        if record is not None and record.path[-1] == "rdb_v1":
+            totals = [
+                value
+                for column in batch.columns
+                for value in column.to_pylist()
+                if value in (6, 8, 10)
+            ]
+            attempted.append(totals)
+            if len(totals) > 1:
+                first_of_batch.append(totals[0])
+                _ = append(table, batch.slice(len(totals) - 1, 1))
+                raise fake.SpiralError("the reply was lost after a partial append")
+            if totals == first_of_batch:
+                raise fake.SpiralError("permanent failure on the first row")
+        return append(table, batch)
+
+    job = _job(_database(), order=order)
+    with monkeypatch.context() as patch:
+        patch.setattr(fake.FakeKeyedTable, "append", partly_accept)
+        with pytest.raises(OrcapodDatabaseWriteError, match="first row"):
+            _ = job.nodes["combine"].run()
+    batch, *single = attempted
+    assert sorted(batch) == [6, 8, 10]
+    assert single == [batch[:1]]
+    fresh = _database()
+    stored = {
+        path[-1]: table
+        for path in fresh.list_table_paths()
+        if (table := fresh.get_all_records(path)) is not None
+    }
+    results = stored.get("rdb_v1")
+    assert results is not None
+    assert results["total"].to_pylist() == [batch[-1]]
+    records = stored.get("pdb_v2")
+    assert records is None or records.num_rows == 0

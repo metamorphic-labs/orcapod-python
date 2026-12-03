@@ -1235,6 +1235,12 @@ class ConnectorArrowDatabase:
         withdrawn. A write of one row reads the keys the table holds again, so a
         row the failed batch stored after all is never written twice.
 
+        For a definite failure, the durable rows are those a node committing after
+        every row keeps. After an ambiguous reply, results the service already
+        accepted stay, unreferenced: a result after the first failing row may be
+        stored with no pipeline record pointing to it, which is harmless, since
+        results are a cache keyed by input hash and no pipeline record dangles.
+
         Args:
             record_path: The result table's path.
             publish_records: As for ``flush_result_batch`` (this store publishes

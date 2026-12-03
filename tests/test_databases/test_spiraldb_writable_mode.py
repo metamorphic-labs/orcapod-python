@@ -2641,3 +2641,56 @@ def test_sliced_nested_lists_are_written_and_read_through_the_database(
     got = _get(ConnectorArrowDatabase(writable_connector()))
     assert got is not None
     assert by_id(got.select(given.column_names)).equals(by_id(given))
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("order", ["forward", "reversed"])
+def test_an_ambiguous_first_append_is_reported_stale_at_once(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Delta review of 1c7e53036: after the run's listing is taken, another connector
+    of the run makes the first append to a new table from a thread; the service
+    stores the rows and the reply is lost. The next stale report lists the table,
+    as main does, and so does a report after another table is written."""
+    import asyncio
+
+    first, second, third = (
+        ConnectorArrowDatabase(writable_connector(held=False)) for _ in range(3)
+    )
+    paths = [(*RESULT[:-2], revision, "rdb_v1") for revision in ("rev0", "rev2")]
+    append = fake.FakeKeyedTable.append
+
+    def lost_reply(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        result = append(table, batch)
+        if "__record_id" in batch.column_names:
+            raise fake.SpiralError("the reply was lost")
+        return result
+
+    def stale() -> list[tuple[str, ...]]:
+        found = find_stale_tables(first, name_path=RESULT[:1], result_revision="rev1")
+        return sorted(entry.record_path for entry in found.tables)
+
+    def write(db: ConnectorArrowDatabase, path: tuple[str, ...]) -> None:
+        given = rows(["key"])
+        _ = db.add_records(
+            path,
+            _reordered(given) if order == "reversed" else given,
+            record_id_column="__record_id",
+            flush=True,
+        )
+
+    async def exercise() -> None:
+        assert stale() == []
+        with monkeypatch.context() as lost:
+            lost.setattr(fake.FakeKeyedTable, "append", lost_reply)
+            with pytest.raises(Exception, match="reply was lost"):
+                await asyncio.to_thread(write, second, paths[0])
+        assert (got := first.get_all_records(paths[0])) is not None
+        assert got.num_rows == 1
+        assert stale() == [paths[0]]
+        await asyncio.create_task(asyncio.to_thread(write, third, paths[1]))
+        assert stale() == sorted(paths)
+
+    with database_writes([first, second, third], owner="test"):
+        asyncio.run(exercise())
+    assert stale() == sorted(paths)

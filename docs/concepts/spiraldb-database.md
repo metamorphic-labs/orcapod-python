@@ -94,7 +94,12 @@ SQL, PostgreSQL) keeps the node committing after every row, so another reader of
 store sees each result as soon as it is stored. If a batched result append fails, its
 rows are appended one at a time, in order, up to the first that fails: the results
 before that row and their pipeline records stay stored, as a node committing after
-every row keeps them, and the run stops with that row's error.
+every row keeps them, and the run stops with that row's error. For a definite
+failure, the rows that stay stored are those a node committing after every row
+keeps. After an ambiguous reply (the service may have accepted some of the batch's
+rows before the reply was lost), results the service already accepted stay,
+unreferenced: no pipeline record points to them, and a later run finds them by
+input hash as cached results.
 
 A connection resolves a table by name and checks its recorded path when it finds
 the table. Later operations use the resolved table ID for that connection.
