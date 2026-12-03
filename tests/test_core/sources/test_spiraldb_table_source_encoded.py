@@ -2517,3 +2517,220 @@ def test_a_fork_while_a_nested_batch_reads_its_entries_inherits_nothing(
         monkeypatch.setattr(spiraldb_entries.os, "getpid", lambda: parent)
         with pytest.raises(ValueError, match="synthetic transient failure"):
             entries[0].content_hash()
+
+
+class _CountingEvents(_Events):
+    """``_Events`` that also records the node-end reports, by node label."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.node_ends: list[str] = []
+
+    def on_node_end(self, node: str, *args: Any, **kwargs: Any) -> None:
+        self.node_ends.append(node)
+
+
+def test_fail_fast_reports_the_first_missing_input_entry_not_a_later_error(
+    stored: dict[str, Any], tmp_path: Path
+):
+    """CodeRabbit on b271b70 (function_node.py:2806): under ``fail_fast`` a sync run
+    stops hashing its inputs at the first row whose entry is missing, so that row's
+    failure is the one reported and raised; a later row whose hash would raise
+    another error is never hashed. Three rows, the missing one in the middle."""
+    from orcapod import PipelineJob
+    from orcapod.databases import DeltaTableDatabase
+
+    @function_pod(output_keys=("size",))
+    def size(vector: SpiralDBEntry) -> int:
+        return len(vector.key)
+
+    source = _source_with_a_missing_entry()
+    job = PipelineJob(name="first", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        size.pod(source, label="size")
+    node: Any = job.nodes["size"]
+    real = node.compute_instance_id
+    hashed: list[int] = []
+
+    def hash_or_fail_later(tag: Any, data: Any) -> bytes:
+        hashed.append(tag.as_dict()["id"])
+        if tag.as_dict()["id"] == 2:
+            raise ValueError("synthetic later hash failure")
+        return real(tag, data)
+
+    node.compute_instance_id = hash_or_fail_later
+    events = _Events()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(BaseException) as raised:
+            node.execute(source, observer=events, error_policy="fail_fast")
+    chain = _error_chain(raised.value)
+    assert any(isinstance(e, SpiralDBEntryMissingError) for e in chain)
+    assert not any("synthetic later hash failure" in str(e) for e in chain)
+    assert hashed == [0, 1]
+    assert events.terminal("size") == {"0": ["data_end"], "1": ["data_crash"]}
+
+
+def test_a_fatal_row_error_during_a_failing_batch_ends_the_node_once(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on b271b70 (function_node.py:3100): when a row's database write
+    fails while a held row's result cannot be hashed (a failing scan), both rows are
+    reported as crashed, the database error is the one raised, and the node's end is
+    reported once."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.errors import OrcapodDatabaseError
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entries[0], entries[1], entries[2]], calls)
+    real = FunctionJobNode._process_data_internal  # pyright: ignore[reportPrivateUsage]
+
+    def failing_second(self: Any, tag: Any, data: Any, **kwargs: Any) -> Any:
+        if tag.as_dict()["id"] == 1:
+            raise OrcapodDatabaseError("synthetic write failure")
+        return real(self, tag, data, **kwargs)
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    spiraldb_entries.clear_entry_cache()
+    monkeypatch.setattr(FunctionJobNode, "_process_data_internal", failing_second)
+    monkeypatch.setattr(spiraldb_entries, "scan_keys", broken)
+    events = _CountingEvents()
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "sync", "continue", events)
+    chain = _error_chain(raised.value)
+    assert isinstance(chain[0], OrcapodDatabaseError)
+    notes = "\n".join(getattr(chain[0], "__notes__", []))
+    assert "synthetic scan failure" in notes
+    assert events.terminal("pick") == {"0": ["data_crash"], "1": ["data_crash"]}
+    assert events.node_ends.count("pick") == 1
+
+
+def test_a_sync_batch_is_bounded_by_its_held_rows(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on b271b70 (function_node.py:3172): the rows a sync run holds
+    before their results are hashed are bounded by ``_PREFETCH_ROWS`` counting every
+    held row, so repeats of one computed input (cache hits that add no record) end
+    in batches of that size, not all at the end of the input."""
+    from orcapod.core.nodes import function_node
+    from orcapod.core.streams.arrow_table_stream import ArrowTableStream
+
+    monkeypatch.setattr(function_node, "_PREFETCH_ROWS", 2)
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entries[0], entries[1]], calls)
+    node = job.nodes["pick"]
+    repeated = ArrowTableStream(
+        pa.table({"id": [0, 0, 1, 1, 0], "slot": [0, 0, 1, 1, 0], "count": [0] * 5}),
+        tag_columns=["id"],
+    )
+    events = _Events()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ = node.execute(repeated, observer=events, error_policy="continue")  # pyright: ignore[reportArgumentType]
+    kinds = [event.split(" ")[0] for event in events.events]
+    assert kinds == [
+        "data_start",
+        "data_start",
+        "data_end",
+        "data_end",
+        "data_start",
+        "data_start",
+        "data_end",
+        "data_end",
+        "data_start",
+        "data_end",
+    ]
+    assert sorted(calls) == [0, 1]
+
+
+def test_an_async_record_write_failure_ends_a_held_row_in_a_crash(
+    stored: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit on b271b70 (function_node.py:5380): on the async path, a row whose
+    end was held for its pipeline record, and whose record write fails, is reported
+    as crashed, and the database error is the one raised."""
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.errors import OrcapodDatabaseError
+
+    entries = _entries(_table(_source()), "vector")
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entries[0], entries[1], entries[2]], calls)
+    real = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
+
+    def failing_second(self: Any, tag: Any, *args: Any, **kwargs: Any) -> Any:
+        if tag.as_dict()["id"] == 1:
+            raise OrcapodDatabaseError("synthetic record failure")
+        return real(self, tag, *args, **kwargs)
+
+    monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", failing_second)
+    events = _Events()
+    with pytest.raises(BaseException) as raised:
+        _run_observed(job, "async", "continue", events)
+    assert any("synthetic record failure" in str(e) for e in _error_chain(raised.value))
+    assert events.terminal("pick").get("1") == ["data_crash"]
+
+
+@pytest.mark.parametrize("failure", ["record", "hash"])
+def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+):
+    """CodeRabbit on b271b70 (review body, function_node.py:5382): on the async path,
+    a computed row whose end was held for its result's record, and whose record
+    write or result hash fails, is reported as crashed with the input its start was
+    reported with: the function's input, without the data-tags that fall through
+    it. Two data-tags, two parameters."""
+    from orcapod import PipelineJob
+    from orcapod.core.nodes.function_node import FunctionJobNode
+    from orcapod.databases import DeltaTableDatabase
+    from orcapod.errors import OrcapodDatabaseError
+    from orcapod.sources import DictSource
+
+    entries = _entries(_table(_source()), "vector")
+    returned = [entries[0], entries[1], entries[2]]
+    if failure == "hash":
+        returned[1] = _missing_reference(entries[0])
+    rows: Any = [
+        {"id": i, "group": f"g{i % 2}", "batch": i // 2, "slot": i, "count": i}
+        for i in range(3)
+    ]
+    source = DictSource(rows, tag_columns=["id", "group", "batch"])
+
+    @function_pod(output_keys=("ref", "count"))
+    def pick(slot: int, count: int) -> tuple[SpiralDBEntry, int]:
+        return returned[slot], count
+
+    job = PipelineJob(name="seen", database=DeltaTableDatabase(tmp_path / "db"))
+    with job:
+        pick.pod(source, label="pick")
+    if failure == "record":
+        real = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
+
+        def failing_second(self: Any, tag: Any, *args: Any, **kwargs: Any) -> Any:
+            if tag.as_dict()["id"] == 1:
+                raise OrcapodDatabaseError("synthetic record failure")
+            return real(self, tag, *args, **kwargs)
+
+        monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", failing_second)
+    seen: dict[str, list[str]] = {}
+
+    class Seen(_Events):
+        def on_data_start(self, node: str, tag: Any, data: Any) -> None:
+            if node == "pick" and tag.as_dict()["id"] == 1:
+                seen["start"] = sorted(data.keys())
+
+        def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
+            if node == "pick" and tag.as_dict()["id"] == 1:
+                seen["crash"] = sorted(data.keys())
+
+    with contextlib.suppress(BaseException):
+        _run_observed(job, "async", "continue", Seen())
+    assert seen["start"] == ["count", "slot"]
+    assert seen["crash"] == seen["start"]

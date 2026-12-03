@@ -1592,7 +1592,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         self._rows_since_commit = 0
         self._commit_failed = False
         # Pipeline records waiting for their outputs' hashes, while a sync run holds
-        # a batch whose outputs fetch (``_record_after_batch``; ITL-1789).
+        # a batch whose outputs fetch; ``finish`` inside ``_execute_fetching_outputs``
+        # records them and empties the list (ITL-1789).
         self._deferred_records: list[_DeferredRecord] | None = None
 
         self.attach_databases(
@@ -2803,7 +2804,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         output: list[tuple[TagProtocol, DataProtocol]] = []
         try:
             # Collect upstream entries and resolve their instance ids.
-            upstream_entries = self._input_entries(input_stream.iter_data())
+            upstream_entries = self._input_entries(
+                input_stream.iter_data(), stop_at_missing=error_policy == "fail_fast"
+            )
             instance_ids = [
                 eid for _, _, eid in upstream_entries if isinstance(eid, bytes)
             ]
@@ -3054,8 +3057,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         Each row starts, and its function runs and its result is stored, as on the
         other path; its pipeline record (which holds its result's hash), its end and
-        its place in the node's rows wait until up to ``_PREFETCH_ROWS`` computed rows
-        are held, whose results' references are then fetched together, one scan per
+        its place in the node's rows wait until up to ``_PREFETCH_ROWS`` rows (cache
+        hits and repeats included) are held, whose results' references are then fetched together, one scan per
         table version. The rows keep their input order. Under ``fail_fast`` each row
         is finished before the next one runs, so the first failure stops the run
         before any later row is computed. A repeated input whose first occurrence is
@@ -3068,6 +3071,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         failed = 0
         held: list[_HeldRow] = []
+        # The node's end is reported once, by whichever failure ends the run first.
+        node_ended = False
+
+        def end_node(kept: OrcapodDatabaseError | TypeIdentityError | None) -> None:
+            """Report the node's end, unless it was already reported; an observer
+            error cannot replace ``kept``, the database error on its way out."""
+            nonlocal node_ended
+            if node_ended:
+                return
+            node_ended = True
+            with keep_database_error(kept, "Observer on_node_end"):
+                ctx_obs.on_node_end(node_label, node_hash)
 
         def crash(tag: TagProtocol, data: DataProtocol, exc: Exception) -> None:
             """Report a failed row; raise under ``fail_fast`` (the caller re-raises
@@ -3080,7 +3095,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
             ctx_obs.on_data_crash(node_label, tag, data, exc)
             if error_policy == "fail_fast":
-                ctx_obs.on_node_end(node_label, node_hash)
+                end_node(None)
                 raise exc
 
         def stop(tag: TagProtocol, data: DataProtocol, exc: Exception) -> None:
@@ -3096,13 +3111,12 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 exc.add_context(node_label=node_label, tag=tag.as_dict())
             with keep_database_error(kept, "Observer on_data_crash"):
                 ctx_obs.on_data_crash(node_label, tag, data, exc)
-            with keep_database_error(kept, "Observer on_node_end"):
-                ctx_obs.on_node_end(node_label, node_hash)
+            end_node(kept)
 
         def finish() -> None:
             """Fetch the held results' references together, then record, end and
             emit the held rows in order."""
-            nonlocal failed
+            nonlocal failed, node_ended
             pending = self._deferred_records or []
             self._deferred_records = []
             rows = list(held)
@@ -3144,9 +3158,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     if row.result is not None:
                         output.append((row.tag_out, row.result))
                     if not row.cached:
-                        self._commit_or_end_node(
-                            self._row_processed, ctx_obs, node_label, node_hash
-                        )
+                        try:
+                            self._commit_or_end_node(
+                                self._row_processed, ctx_obs, node_label, node_hash
+                            )
+                        except BaseException:
+                            node_ended = True  # reported by ``_commit_or_end_node``
+                            raise
 
         self._deferred_records = []
         try:
@@ -3167,7 +3185,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     held.append(
                         _HeldRow(tag, data, instance_id, tag_out, result, None, True)
                     )
-                    if error_policy == "fail_fast":
+                    if error_policy == "fail_fast" or len(held) >= _PREFETCH_ROWS:
                         finish()
                     continue
                 pkt_logger = ctx_obs.create_data_logger(tag, data)
@@ -3197,10 +3215,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 held.append(
                     _HeldRow(tag, data, instance_id, tag_out, result, record, False)
                 )
-                if (
-                    error_policy == "fail_fast"
-                    or len(self._deferred_records) >= _PREFETCH_ROWS
-                ):
+                if error_policy == "fail_fast" or len(held) >= _PREFETCH_ROWS:
                     finish()
             finish()
         finally:
@@ -3213,8 +3228,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         record: Callable[..., None],
     ) -> None:
         """Record a result's pipeline row: now, or, while a sync run holds a batch
-        whose outputs fetch, once the batch's outputs are fetched together
-        (``_record_after_batch``).
+        whose outputs fetch, once the batch's outputs are fetched together: ``finish``
+        inside ``_execute_fetching_outputs`` records the held rows and empties the
+        list.
 
         Args:
             output_data: The result, as hashed into the row (before fall-through).
@@ -3541,7 +3557,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         )
 
     def _input_entries(
-        self, rows: Iterable[tuple[TagProtocol, DataProtocol]]
+        self,
+        rows: Iterable[tuple[TagProtocol, DataProtocol]],
+        *,
+        stop_at_missing: bool = False,
     ) -> list[tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]]:
         """Return each input row with its instance id, in input order.
 
@@ -3550,6 +3569,9 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         rows' entries fetched together (``_instance_ids_of``); otherwise each row's
         id is computed as the row arrives, before the next row is asked for, so an
         error hashing a row is raised before anything after it is read (ITL-1789).
+        With ``stop_at_missing`` (a ``fail_fast`` run), the rows end at the first one
+        whose entry is missing: the run stops there, so no later row is hashed and no
+        later error can take its place.
         """
         entries: list[
             tuple[TagProtocol, DataProtocol, bytes | SpiralDBEntryMissingError]
@@ -3561,10 +3583,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 fetching = self._inputs_fetch(data)
                 if fetching:
                     pairs = [(tag, data), *rows]
+                    ids = self._instance_ids_of(pairs, stop_at_missing=stop_at_missing)
                     entries += [
                         (pair_tag, pair_data, eid)
                         for (pair_tag, pair_data), eid in zip(
-                            pairs, self._instance_ids_of(pairs), strict=True
+                            pairs[: len(ids)], ids, strict=True
                         )
                     ]
                     return entries
@@ -3596,14 +3619,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         return entries
 
     def _instance_ids_of(
-        self, pairs: Sequence[tuple[TagProtocol, DataProtocol]]
+        self,
+        pairs: Sequence[tuple[TagProtocol, DataProtocol]],
+        *,
+        stop_at_missing: bool = False,
     ) -> list[bytes | SpiralDBEntryMissingError]:
         """Return each row's instance id, its entries fetched together first.
 
         A row that names a SpiralDB entry its table version does not hold has no input
         hash: its place holds the ``SpiralDBEntryMissingError``, which the caller treats
         as that row's failure. Any other error raises, as from ``compute_instance_id``,
-        at the first row it concerns.
+        at the first row it concerns. With ``stop_at_missing``, the ids end at the first
+        missing entry: no later row is hashed.
         """
         ids: list[bytes | SpiralDBEntryMissingError] = []
         with self._prefetched_inputs([data for _, data in pairs]):
@@ -3612,6 +3639,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     ids.append(self.compute_instance_id(tag, data))
                 except SpiralDBEntryMissingError as exc:
                     ids.append(exc)
+                    if stop_at_missing:
+                        break
         return ids
 
     def compute_instance_id(
@@ -5339,6 +5368,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         )
                     )
                     held_end = held_ends.pop(cast(bytes, correlation_key), None)
+                    # A held row ends, or crashes, with the input its start was
+                    # reported with: the function's input for a computed row.
+                    seen_tag, seen_input = (
+                        (held_end[0], held_end[1])
+                        if held_end is not None
+                        else (original_tag, input_data)
+                    )
                     try:
                         output_hash = output_data.content_hash()
                     except Exception as exc:
@@ -5354,10 +5390,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                                 TypeIdentityError,
                             ),
                         ):
-                            if not lookup_crashed(original_tag, input_data, exc):
+                            if not lookup_crashed(seen_tag, seen_input, exc):
                                 raise
                             return
-                        ctx_obs.on_data_crash(node_label, original_tag, input_data, exc)
+                        ctx_obs.on_data_crash(node_label, seen_tag, seen_input, exc)
                         raise
                     try:
                         self._add_pipeline_record(
@@ -5377,6 +5413,13 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         exc.add_context(
                             node_label=node_label, tag=original_tag.as_dict()
                         )
+                        if held_end is not None:
+                            # The row's end was held for this record: it ends in a
+                            # crash instead (ITL-1789).
+                            with keep_database_error(exc, "Observer on_data_crash"):
+                                ctx_obs.on_data_crash(
+                                    node_label, seen_tag, seen_input, exc
+                                )
                         raise
                     persistent_hits.discard(cast(bytes, correlation_key))
                     if held_end is not None:
