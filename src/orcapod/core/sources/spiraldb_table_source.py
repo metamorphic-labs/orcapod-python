@@ -438,6 +438,10 @@ class SpiralDBTableSource(RootSource):
             # a schema record that cannot be read): every read refuses with it, before
             # scanning, until a check accepts the table again.
             self._refusal: ValueError | InputValidationError | None = None
+            # The source a pinned snapshot was taken of (``pinned_snapshot``): its
+            # snapshot batch streams refuse, before their first scan, what a read of
+            # that source would refuse then. ``None`` for every other source.
+            self._snapshot_of: SpiralDBTableSource | None = None
 
             # The default tags are the primary key, whatever identifies the rows.
             resolved_tags = (
@@ -782,6 +786,7 @@ class SpiralDBTableSource(RootSource):
         duplicate._check_lock = Lock()
         duplicate._content_hash_cache = {}
         duplicate._pipeline_hash_cache = {}
+        duplicate._snapshot_of = None
         return duplicate
 
     def _apply_restriction(self, condition: Condition) -> None:
@@ -1330,15 +1335,43 @@ class SpiralDBTableSource(RootSource):
     PROJECTS_COLUMNS: ClassVar[bool] = True
 
     @override
+    def snapshot_batch_streams(self) -> "Iterator[ArrowTableStream]":
+        """The table's rows as ``async_iter_data`` reads them: streams of at most
+        ``batch_rows`` rows, the pinned version scanned once, one SpiralDB batch held
+        at a time, read as they are asked for (ITL-1347, stage 5a).
+
+        Nothing is read until the first stream is asked for; the caller closes the
+        generator (on the thread that reads it) when it stops early. On a pinned
+        snapshot (``pinned_snapshot``), the first stream asked for first checks the
+        source it was taken of as that source's own first scan would: a closed source,
+        or a refusal its latest check recorded, raises before anything is scanned, as
+        ``async_iter_data`` of that source raises then.
+        """
+        return self._snapshot_streams()
+
+    def _snapshot_streams(
+        self, *, table_columns: Sequence[str] | None = None
+    ) -> Generator["ArrowTableStream", None, None]:
+        """Check the origin before scanning this source's pinned handle in batches."""
+        origin = self._snapshot_of
+        if origin is not None:
+            # Closed, another process, or a held refusal: raised as its read would.
+            _ = origin._pinned_table()
+        yield from self._batch_streams(table_columns=table_columns)
+
+    @override
     def pinned_snapshot(self) -> "SpiralDBTableSource":
         """A copy of this source that reads its pinned version (``_copy``).
 
         Every read scans the pinned table handle, an immutable snapshot of one
         version; a later ``check_for_new_data`` on this source replaces this source's
         handle and pin, never the copy's. The copy has this source's identity, keys,
-        restriction and modified time.
+        restriction and modified time. Its full and projected batch readers refuse,
+        before their first scan, what a read of this source would refuse then.
         """
-        return self._copy()
+        snapshot = self._copy()
+        snapshot._snapshot_of = self
+        return snapshot
 
     @override
     def projected_table(
@@ -1424,10 +1457,10 @@ class SpiralDBTableSource(RootSource):
     def _narrowed_streams(
         self, table_columns: list[str], unread: set[str]
     ) -> Generator["ArrowTableStream", None, None]:
-        """``_batch_streams`` over ``table_columns``, each without ``unread``."""
+        """Snapshot batches over ``table_columns``, each without ``unread``."""
         dropped = unread | {f"{constants.SOURCE_PREFIX}{c}" for c in unread}
         enriched = {"source": True, "system_tags": True}
-        for stream in self._batch_streams(table_columns=table_columns):
+        for stream in self._snapshot_streams(table_columns=table_columns):
             table = stream.as_table(columns=enriched)
             yield ArrowTableStream._from_derived_table(
                 table=table.drop_columns(

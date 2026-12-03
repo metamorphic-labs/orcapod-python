@@ -796,12 +796,13 @@ def _decode(array: Any, field: pa.Field[Any], physical: pa.Field[Any]) -> Any:
         restored = array.cast(stored)
         if t.is_time(logical):
             restored = restored.view(logical)  # the same integers
-        elif restored.type != logical:
-            # A decimal32 or decimal64. A coefficient over the precision is refused
-            # before the cast: pyarrow's narrowing cast lets some through, wrapped.
+        elif t.is_decimal(logical):
+            # Validate even when the stored width already matches. Arrow's narrowing
+            # cast can also wrap a coefficient that exceeds the declared precision.
             try:
                 restored.validate(full=True)
-                restored = restored.cast(logical)
+                if restored.type != logical:
+                    restored = restored.cast(logical)
             except pa.ArrowInvalid as exc:
                 raise StoredRowsError(f"not a {logical} value: {exc}") from exc
     if not field.nullable and restored.null_count:

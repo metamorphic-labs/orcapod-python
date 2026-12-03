@@ -169,6 +169,22 @@ _ZERO_ROW_MEMO: ContextVar[dict[int, tuple[object, pa.Table | None]] | None] = (
 )
 """The zero-row tables derived during one outermost ``typed_zero_row_table`` call."""
 
+_SCOPED_OUTPUT_SCHEMAS: ContextVar[
+    dict[int, tuple[object, dict[ColumnConfig, tuple[Schema, Schema]]]] | None
+] = ContextVar("_SCOPED_OUTPUT_SCHEMAS", default=None)
+
+
+@contextmanager
+def isolated_schema_predictions() -> Iterator[None]:
+    """Read and memoize candidate schemas without using or changing live predictions."""
+    zero_rows = _ZERO_ROW_MEMO.set({})
+    schemas = _SCOPED_OUTPUT_SCHEMAS.set({})
+    try:
+        yield
+    finally:
+        _SCOPED_OUTPUT_SCHEMAS.reset(schemas)
+        _ZERO_ROW_MEMO.reset(zero_rows)
+
 
 @contextmanager
 def shared_zero_row_memo() -> Iterator[None]:
@@ -1567,9 +1583,13 @@ class StreamBase(TraceableBase, IdentityChainsMixin):
             hash(config)
         except TypeError:
             return predict()
-        if self._output_schema_memo is None:
-            self._output_schema_memo = {}
-        memo = self._output_schema_memo
+        scoped = _SCOPED_OUTPUT_SCHEMAS.get()
+        if scoped is None:
+            if self._output_schema_memo is None:
+                self._output_schema_memo = {}
+            memo = self._output_schema_memo
+        else:
+            _, memo = scoped.setdefault(id(self), (self, {}))
         if config not in memo:
             memo[config] = predict()
         return memo[config]

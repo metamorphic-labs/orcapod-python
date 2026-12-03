@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import (
     AsyncIterator,
+    Callable,
     Coroutine,
     Collection,
     Iterable,
@@ -716,6 +717,15 @@ class RecordBatchInput(Protocol):
         """
         ...
 
+    def batch_streams(self) -> Callable[[Sequence[pa.RecordBatch]], StreamProtocol]:
+        """Makes streams of some of the channel's record batches (``BatchStreams``).
+
+        Each call of the returned maker gives what ``stream_from_batches`` gives for
+        its batches and the channel's stream; the description is read once per
+        channel, or once per output channel for all of its readers (ITL-1347).
+        """
+        ...
+
     def to_stream(self) -> Coroutine[Any, Any, StreamProtocol]:
         """Return what the channel delivers, as a stream: the one such conversion.
 
@@ -743,6 +753,15 @@ class RecordBatchOutput(Protocol):
     The Arrow-record-batch form of ``WritableChannel`` (``orcapod.channels``); ``OutputChannel`` of
     ``orcapod.core.record_batch_channels`` is the implementation.
     """
+
+    @property
+    def stream(self) -> StreamProtocol:
+        """The stream whose rows are written here: the description."""
+        ...
+
+    def result(self) -> StreamProtocol:
+        """The output as a stream, once closed (a retaining output only)."""
+        ...
 
     async def send(self, batch: pa.RecordBatch) -> None:
         """Send one Arrow record batch of the stream's transport columns."""

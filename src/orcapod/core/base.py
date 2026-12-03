@@ -14,9 +14,13 @@ from orcapod.types import ContentHash
 
 logger = logging.getLogger(__name__)
 
-_live_content_hashes: ContextVar[
-    dict[int, tuple[object, dict[str, ContentHash]]] | None
-] = ContextVar("live_content_hashes", default=None)
+_HashMemo = dict[int, tuple[object, dict[str, ContentHash]]]
+_live_content_hashes: ContextVar[_HashMemo | None] = ContextVar(
+    "live_content_hashes", default=None
+)
+_isolated_pipeline_hashes: ContextVar[_HashMemo | None] = ContextVar(
+    "isolated_pipeline_hashes", default=None
+)
 _pipeline_hash_probe: ContextVar[object] = ContextVar(
     "pipeline_hash_probe", default=None
 )
@@ -33,11 +37,31 @@ class _UncachedPipelineHash(Exception):
 @contextmanager
 def live_content_hashes() -> Iterator[None]:
     """Compute content hashes in a temporary cache for a live binding read."""
+    if isolating_identity_hashes():
+        yield
+        return
     token = _live_content_hashes.set({})
     try:
         yield
     finally:
         _live_content_hashes.reset(token)
+
+
+@contextmanager
+def isolated_identity_hashes() -> Iterator[None]:
+    """Keep all legacy hash memo entries local to a candidate binding check."""
+    content = _live_content_hashes.set({})
+    pipeline = _isolated_pipeline_hashes.set({})
+    try:
+        yield
+    finally:
+        _isolated_pipeline_hashes.reset(pipeline)
+        _live_content_hashes.reset(content)
+
+
+def isolating_identity_hashes() -> bool:
+    """Whether a candidate binding check is using isolated legacy hash memos."""
+    return _isolated_pipeline_hashes.get() is not None
 
 
 # Base classes for Orcapod core components, providing common functionality.
@@ -212,7 +236,10 @@ class ContentIdentifiableBase(DataContextMixin, ABC):
         cache_key = hasher.hasher_id
         cache = self._content_hash_cache
         live_cache = _live_content_hashes.get()
-        if live_cache is not None and self._content_hash_depends_on_bindings:
+        if live_cache is not None and (
+            self._content_hash_depends_on_bindings
+            or (isolating_identity_hashes() and cache_key not in cache)
+        ):
             # Keep each object alive for the read so its id stays unique.
             cache = live_cache.setdefault(id(self), (self, {}))[1]
 
@@ -322,7 +349,15 @@ class PipelineElementBase(DataContextMixin, ABC):
         if hasher is None:
             hasher = self.data_context.semantic_hasher
         cache_key = hasher.hasher_id
-        cached = self._pipeline_hash_cache.get(cache_key)
+        scoped = _isolated_pipeline_hashes.get()
+
+        def cache_for(element: PipelineElementBase) -> dict[str, ContentHash]:
+            if scoped is not None:
+                return scoped.setdefault(id(element), (element, {}))[1]
+            return element._pipeline_hash_cache
+
+        cache = cache_for(self)
+        cached = cache.get(cache_key)
         if cached is not None:
             return cached
         if _pipeline_hash_probe.get() is hasher:
@@ -355,10 +390,10 @@ class PipelineElementBase(DataContextMixin, ABC):
                 pending.append((upstream, upstream.pipeline_identity_structure()))
                 active.add(identity)
             else:
-                element._pipeline_hash_cache[cache_key] = digest
+                cache_for(element)[cache_key] = digest
                 active.remove(id(element))
                 pending.pop()
-        return self._pipeline_hash_cache[cache_key]
+        return cache[cache_key]
 
     def _invalidate_pipeline_hash_cache(self) -> None:
         """Invalidate the cached pipeline hash.
