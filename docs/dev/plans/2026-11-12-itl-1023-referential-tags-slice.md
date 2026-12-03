@@ -79,7 +79,7 @@ keeps chosen tags plain, exactly v0.3. Hash terms enter only when a reference ex
 
 ## Tasks (in the order of the brief; keep every step green; push after each)
 
-### Task 0: failing end-to-end EDI-shaped test
+### Task 0: failing end-to-end synthetic test
 - [ ] `tests/test_core/referential_tags/test_edi_end_to_end.py`: spikes (k1..k5, spike_time,
   amplitude) and gaze (k1..k5, gaze_time, gx) as `DictSource` with tag_columns keys + time
   (referential by default); `trials` keyed on (k1, k2) with explicit `tag_only_columns`;
@@ -142,7 +142,7 @@ keeps chosen tags plain, exactly v0.3. Hash terms enter only when a reference ex
 - 2026-11-12: developer: option is `tag_only_columns`; references become plain tags at a pod boundary.
 - Task 0 done: fc22de6a, draft PR #342.
 - 2026-11-12: Tasks 1-8 implemented (02b62358, c3c5e995, c42eece8, 853da828). Developer rename
-  rule implemented (map_tags both roles, tag_only=True, map_data data-only). EDI test uses
+  rule implemented (map_tags both roles, tag_only=True, map_data data-only). The synthetic test uses
   `timestamp` in both series. Existing tests pinned to `tag_only_columns=True` (79 files, 569
   call sites). Remaining: full suite on 3.11/3.12/3.13, basedpyright, final report.
 - 2026-11-13: fall-through (ReferenceFallThroughPod) per developer ruling; format 0.3.0 with

@@ -190,27 +190,34 @@ def first_rows_digest(connector: Any, name: str) -> str | None:
     return get_default_context().arrow_hasher.hash_table(rows).to_string()
 
 
-def table_key_columns(connector: Any, name: str) -> list[str]:
-    """Return a table's key columns as the dry run's connector reads them.
+def table_key_fields(connector: Any, name: str) -> list[tuple[str, Any]]:
+    """Return a table's key columns and their Arrow types, as the dry run reads them.
 
     Args:
         connector: The connector of the table's dataset.
         name: The table.
     """
-    return list(connector.lookup_table(name).key_columns)
+    handle = connector.lookup_table(name)
+    schema = handle.arrow_schema()
+    return [(key, schema.field(key).type) for key in handle.key_columns]
 
 
-def is_lease_generation(key_columns: list[str]) -> bool:
+def is_lease_generation(key_fields: list[tuple[str, Any]]) -> bool:
     """Return whether a table under a reserved name is a writer lease generation.
 
-    A generation has exactly one key column, carrying the lease signature.
+    A generation has exactly one key column, carrying the lease signature, of a string
+    type (the lease writer makes it a large string; a client may report either width).
 
     Args:
-        key_columns: The table's key columns.
+        key_fields: The table's key columns with their Arrow types.
     """
-    return (
-        len(key_columns) == 1
-        and LEASE_KEY_PATTERN.fullmatch(key_columns[0]) is not None
+    import pyarrow as pa
+
+    if len(key_fields) != 1:
+        return False
+    name, arrow_type = key_fields[0]
+    return LEASE_KEY_PATTERN.fullmatch(name) is not None and (
+        pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
     )
 
 
@@ -270,13 +277,12 @@ def dry_run(args: argparse.Namespace) -> None:
             reserved.setdefault(found.dataset, []).append(found.table)
         else:
             tables.setdefault(found.dataset, []).append(found.table)
-    if missing := [d for d in args.dataset if d not in tables]:
-        raise MigrationError(
-            f"no table in dataset(s) {missing}; the project has {sorted(tables)}"
-        )
+    # Every selected dataset that lists a table, a reserved name included: a dataset
+    # whose only table is a reserved name reaches the reserved-name check below.
     connectors = {
         dataset: SpiralDBConnector(args.project, dataset)
         for dataset in sorted(set(args.dataset))
+        if dataset in tables or dataset in reserved
     }
     # A reserved name holds a writer lease generation, which is not migrated, or a
     # table the upgraded connector no longer reads: refuse before planning anything.
@@ -284,7 +290,7 @@ def dry_run(args: argparse.Namespace) -> None:
     collisions: dict[str, list[str]] = {}
     for dataset, connector in connectors.items():
         for name in sorted(reserved.get(dataset, [])):
-            if is_lease_generation(table_key_columns(connector, name)):
+            if is_lease_generation(table_key_fields(connector, name)):
                 generations.setdefault(dataset, []).append(name)
             else:
                 collisions.setdefault(dataset, []).append(name)
@@ -304,6 +310,10 @@ def dry_run(args: argparse.Namespace) -> None:
                 "yet (ITL-1860)"
             )
         raise MigrationError(message)
+    if missing := [d for d in args.dataset if d not in tables]:
+        raise MigrationError(
+            f"no table in dataset(s) {missing}; the project has {sorted(tables)}"
+        )
     plan: dict[str, Any] = {
         "format": PLAN_FORMAT,
         "version": PLAN_VERSION,

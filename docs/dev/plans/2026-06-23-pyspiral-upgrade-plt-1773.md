@@ -133,7 +133,7 @@ integration tests.
 
 Project and server URL are configurable via env vars:
 
-- ``SPIRAL_PROJECT_ID`` (default: ``test-orcapod-362211``)
+- ``SPIRAL_PROJECT_ID`` (the configured integration test project)
 - ``SPIRAL_SERVER_URL`` (default: ``http://api.spiraldb.dev``)
 
 Version compatibility note (PLT-1773)

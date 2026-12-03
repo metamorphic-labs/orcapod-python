@@ -35,22 +35,22 @@ def spiral_lease_key_column(keys: Sequence[str]) -> str | None:
 
 
 def require_store_path_domain(path: Sequence[str]) -> tuple[str, ...]:
-    """Refuse a path outside the SpiralDB store's component syntax.
+    """Refuse a path outside the SpiralDB database's component syntax.
 
-    A SpiralDB store table's full path is at least one component, and every component
-    is a non-empty ``str`` (not a subclass) with a UTF-8 form that holds neither ``/``
-    nor NUL. Every writer and reader of a SpiralDB store table's identity record and
-    manifest applies it, so they accept and refuse the same component syntax. It is
-    the SpiralDB store's rule only: the other databases keep their own path rules (the
-    in-memory store accepts a lone surrogate or a ``str`` subclass, the Delta store
-    refuses a quoted component). Naming (``store_table_path_json``) encodes any path of
-    strings.
+    A SpiralDB database table's full path is at least one component, and every
+    component is a non-empty ``str`` (not a subclass) with a UTF-8 form that holds
+    neither ``/`` nor NUL. Every writer and reader of a SpiralDB database table's
+    identity record and manifest applies it, so they accept and refuse the same
+    component syntax. It is the SpiralDB database's rule only: the other databases keep
+    their own path rules (the in-memory store accepts a lone surrogate or a ``str``
+    subclass, the Delta store refuses a quoted component). Naming
+    (``store_table_path_json``) encodes any path of strings.
 
     A path inside this syntax can still be refused for its size: each entry of the
     identity record is capped at SpiralDB's entry limit
-    (``spiral_store_identity.MAX_METADATA_ENTRY_BYTES``, 8,192 bytes), so an
+    (``spiral_database_identity.MAX_METADATA_ENTRY_BYTES``, 8,192 bytes), so an
     8,192-character component is valid here, round-trips through the chunked manifest,
-    and is refused by ``spiral_store_identity.store_table_metadata``.
+    and is refused by ``spiral_database_identity.table_identity_metadata``.
 
     Args:
         path: The store's base path followed by its record path.

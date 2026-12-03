@@ -1,4 +1,4 @@
-"""The codec of an Orcapod store table in SpiralDB (ITL-1446, ITL-1837).
+"""The codec of an Orcapod database table in SpiralDB (ITL-1446, ITL-1837).
 
 Pure functions, with no SpiralDB client: they say how a table Orcapod stores is written to
 SpiralDB and how it is read back. Nothing calls them yet, and the format they write is
@@ -16,18 +16,18 @@ spiral-sdk 0.16.78; the measurements and the design are summarized in
 * **The manifest.** One a table, written before its first rows; a table that still has
   no rows may be recorded again (``manifest_entries``, ``read_manifest``): the
   record path, the kind, the logical schema, and the stored names at every depth. It is
-  kept in the table's own metadata, in chunks of at most 8 KiB, beside the table's identity
-  record (``spiral_store_identity``); never in the dataset's schema table, which is all
-  or nothing under one completion marker (decision of 2026-11-26).
+  kept in the table's own metadata, in chunks of at most 8 KiB, beside the table's
+  identity record (``spiral_database_identity``); never in the dataset's schema table,
+  which is all or nothing under one completion marker (decision of 2026-11-26).
 
 Logical types are handled by their identifier (extension name and metadata) alone, as
 ``ARROW:extension:*`` field metadata over the storage type: neither writing nor reading
 a manifest consults the types registered in the process.
 ``canonical_form.declaration_form_schema`` makes them live.
 
-A SpiralDB store is a set of rows: the order of rows is not kept. An order-sensitive
-step (``Batch``) over a stored source may therefore group differently than over a Delta
-store.
+A writable SpiralDB database is a set of rows: the order of rows is not kept. An
+order-sensitive step (``Batch``) over a stored source may therefore group differently
+than over a Delta database.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ KEY_COLUMN = "__record_id"
 # ------------------------------------------------------------------------ errors
 
 
-class SpiralStoreError(ValueError):
+class SpiralDatabaseError(ValueError):
     """A column, value, name or manifest the codec refuses.
 
     Attributes:
@@ -82,15 +82,15 @@ class SpiralStoreError(ValueError):
         return f"column {where}: {self.reason}"
 
 
-class UnstorableInSpiralError(SpiralStoreError):
+class UnstorableInSpiralError(SpiralDatabaseError):
     """Rows or a schema SpiralDB would not give back exactly. Nothing was written."""
 
 
-class StoredRowsError(SpiralStoreError):
+class StoredRowsError(SpiralDatabaseError):
     """Rows read from SpiralDB are not what the manifest says was written."""
 
 
-class ManifestError(SpiralStoreError):
+class ManifestError(SpiralDatabaseError):
     """A manifest cannot be read, is of an unknown format or version, or is not the one
     asked for."""
 
@@ -100,7 +100,7 @@ def _at(segment: str) -> Iterator[None]:
     """Add ``segment`` in front of the path of an error raised inside."""
     try:
         yield
-    except SpiralStoreError as exc:
+    except SpiralDatabaseError as exc:
         exc.path = (segment, *exc.path)
         raise
 
@@ -150,7 +150,7 @@ def _require_utf8(text: str) -> None:
 
 @dataclass(frozen=True)
 class Refusal:
-    """Something the store does not keep.
+    """Something the database does not keep.
 
     Attributes:
         what: What it is.
@@ -166,7 +166,7 @@ class Refusal:
     def error(self) -> UnstorableInSpiralError:
         """The refusal as an error."""
         return UnstorableInSpiralError(
-            f"a SpiralDB store refuses {self.what} ({self.why})"
+            f"a writable SpiralDB database refuses {self.what} ({self.why})"
         )
 
 
@@ -174,7 +174,7 @@ _types = pa.types
 _REFUSED_LIVE = "the service or its client refuses it"
 NULL_STRUCT = Refusal("a null struct", _REFUSED_LIVE)
 EMPTY_STRUCT = Refusal("a struct with no fields", _REFUSED_LIVE)
-NO_ROWS = Refusal("a write of no rows", "it publishes nothing; the store sends none")
+NO_ROWS = Refusal("a write of no rows", "it publishes nothing; the database sends none")
 RENAMED_MAP = Refusal(
     "a map whose fields are not named key and value", "Arrow IPC renames them"
 )
@@ -192,7 +192,7 @@ REFUSALS: tuple[Refusal, ...] = (
     # Substitutes that held live, not used yet: large_binary, int64.
     Refusal("a fixed-size binary", _REFUSED_LIVE, _types.is_fixed_size_binary),
     # spiral-sdk 0.16.80 accepts a duration column (0.16.78 refused it); whether the
-    # store keeps durations is decided apart (ITL-1852).
+    # database keeps durations is decided apart (ITL-1852).
     Refusal("a duration", "its encoding is not decided (ITL-1852)", _types.is_duration),
     Refusal("an interval", _REFUSED_LIVE, _types.is_interval),
 )
@@ -253,7 +253,9 @@ def _logical_field(field: pa.Field[Any]) -> pa.Field[Any]:
     if pa.types.is_dictionary(arrow_type):
         # An encoding, not a type: refused here, before a dictionary of a logical
         # type's values is taken for that type (``identity_node`` looks through it).
-        raise UnstorableInSpiralError(f"a SpiralDB store keeps no type {arrow_type}")
+        raise UnstorableInSpiralError(
+            f"a writable SpiralDB database keeps no type {arrow_type}"
+        )
     if node.identifier is not None and EXTENSION_NAME_KEY not in (field.metadata or {}):
         arrow_type = arrow_type.storage_type
     _refuse_nested_identifier(arrow_type)
@@ -421,7 +423,9 @@ def _physical_type(arrow_type: pa.DataType) -> pa.DataType:
             raise refusal.error()
     if any(matches(arrow_type) for matches in _NATIVE):
         return arrow_type
-    raise UnstorableInSpiralError(f"a SpiralDB store keeps no type {arrow_type}")
+    raise UnstorableInSpiralError(
+        f"a writable SpiralDB database keeps no type {arrow_type}"
+    )
 
 
 def physical_schema(schema: pa.Schema) -> pa.Schema:
@@ -601,7 +605,7 @@ def _large_list(array: Any, items: Any, target: Any) -> Any:
 # ------------------------------------------------------------------- rows, as read
 
 
-def require_stored_schema(found: pa.Schema, manifest: StoreManifest) -> None:
+def require_stored_schema(found: pa.Schema, manifest: TableManifest) -> None:
     """Refuse a table whose stored columns are not exactly the ones the manifest lists.
 
     For rows as read, and for the first commit of a table read back.
@@ -659,7 +663,7 @@ def _require_type(found: Any, logical: Any, stored: Any) -> None:
 
 
 def decode_rows(
-    rows: pa.Table, manifest: StoreManifest, schema: pa.Schema | None = None
+    rows: pa.Table, manifest: TableManifest, schema: pa.Schema | None = None
 ) -> pa.Table:
     """Return rows read from SpiralDB as the logical rows they were written from.
 
@@ -706,7 +710,7 @@ def decode_rows(
     return pa.Table.from_arrays(columns, schema=target)
 
 
-def empty_rows(manifest: StoreManifest) -> pa.Table:
+def empty_rows(manifest: TableManifest) -> pa.Table:
     """Return zero rows of the recorded schema.
 
     What a table with a manifest and no value columns reads as (a crash before its first
@@ -807,10 +811,10 @@ def _decode(array: Any, field: pa.Field[Any], physical: pa.Field[Any]) -> Any:
 
 # ---------------------------------------------------------------------- the manifest
 
-# A draft, written only while no public way opens a store: the persisted format and
-# version are fixed when the store is switched on, with a decision then on reading the
+# A draft, provisional in 0.4.0: the persisted format and version are fixed in a later
+# version, with a decision then on reading the
 # tables written in this draft format. Provisional: outside the 0.4.0 freeze.
-MANIFEST_FORMAT = "orcapod.spiral_store.draft"
+MANIFEST_FORMAT = "orcapod.spiral_database.draft"
 MANIFEST_VERSION = 0
 # In the recorded Arrow schema an ``ARROW:extension:*`` key is written behind this
 # mark (and a key that starts with the mark too, so the marking is reversible), so
@@ -820,8 +824,8 @@ _EXTENSION_KEYS = b"ARROW:extension:"
 
 
 @dataclass(frozen=True)
-class StoreManifest:
-    """What a store table's manifest says. Make one with ``new_manifest``.
+class TableManifest:
+    """What a database table's manifest says. Make one with ``new_manifest``.
 
     Attributes:
         record_path: The table's full record path, each component exact.
@@ -839,7 +843,7 @@ class StoreManifest:
 
 def new_manifest(
     record_path: tuple[str, ...], kind: str, schema: pa.Schema
-) -> StoreManifest:
+) -> TableManifest:
     """Return the manifest of a table to be created.
 
     Args:
@@ -852,20 +856,21 @@ def new_manifest(
 
     Raises:
         UnstorableInSpiralError: If the schema cannot be stored, or the path is outside
-            the store path domain (``store_table_names.require_store_path_domain``,
-            which the table's identity record applies too).
+            the database table path domain
+            (``store_table_names.require_store_path_domain``, which the table's identity
+            record applies too).
     """
     try:
         _ = require_store_path_domain(record_path)
     except ValueError as exc:
         raise UnstorableInSpiralError(str(exc)) from exc
     _require_utf8(kind)
-    return StoreManifest(
+    return TableManifest(
         record_path, kind, logical_schema(schema), physical_schema(schema)
     )
 
 
-def manifest_bytes(manifest: StoreManifest) -> bytes:
+def manifest_bytes(manifest: TableManifest) -> bytes:
     """Return the payload that records ``manifest``.
 
     ``manifest_entries`` cuts it into a table's metadata entries. Writing the same
@@ -911,7 +916,7 @@ def _schema_of(text: object) -> pa.Schema:
         raise ManifestError(f"a schema cannot be read ({exc})") from exc
 
 
-def read_manifest_bytes(recorded: bytes, record_path: tuple[str, ...]) -> StoreManifest:
+def read_manifest_bytes(recorded: bytes, record_path: tuple[str, ...]) -> TableManifest:
     """Return the manifest ``manifest_bytes`` recorded.
 
     Args:
@@ -924,7 +929,7 @@ def read_manifest_bytes(recorded: bytes, record_path: tuple[str, ...]) -> StoreM
 
     Raises:
         ManifestError: If the bytes are not a manifest, of an unknown format or version,
-            or of another path; or the recorded schemas are not a store table's.
+            or of another path; or the recorded schemas are not a database table's.
     """
     try:
         body = json.loads(recorded.decode("ascii"))
@@ -957,7 +962,9 @@ def read_manifest_bytes(recorded: bytes, record_path: tuple[str, ...]) -> StoreM
     try:
         _ = require_store_path_domain(cast("list[str]", path))
     except ValueError as exc:
-        raise ManifestError(f"the recorded path is not a store path: {exc}") from exc
+        raise ManifestError(
+            f"the recorded path is not a database table path: {exc}"
+        ) from exc
     if tuple(cast("list[str]", path)) != record_path:
         raise ManifestError(
             f"the table is recorded as {path}, not as {list(record_path)}"
@@ -969,7 +976,7 @@ def read_manifest_bytes(recorded: bytes, record_path: tuple[str, ...]) -> StoreM
         expected = physical_schema(schema)
     except UnstorableInSpiralError as exc:
         raise ManifestError(
-            f"the recorded schema is not a store schema: {exc}"
+            f"the recorded schema is not a database table schema: {exc}"
         ) from exc
     except UnicodeDecodeError as exc:
         # pyarrow holds a name of any bytes, and fails where it is read as text.
@@ -984,7 +991,7 @@ def read_manifest_bytes(recorded: bytes, record_path: tuple[str, ...]) -> StoreM
         _require_distinct(physical)
     except UnicodeDecodeError as exc:
         raise ManifestError(f"a recorded name is not UTF-8 text ({exc})") from exc
-    return StoreManifest(record_path, kind, usable, physical)
+    return TableManifest(record_path, kind, usable, physical)
 
 
 MANIFEST_KEY = "orcapod.manifest"
@@ -995,7 +1002,7 @@ MANIFEST_KEY = "orcapod.manifest"
 _CHUNK_BYTES = 8_000
 
 
-def manifest_entries(manifest: StoreManifest) -> dict[str, bytes]:
+def manifest_entries(manifest: TableManifest) -> dict[str, bytes]:
     """Return the metadata entries that record ``manifest`` in its table.
 
     The chunks of the payload, then the header: the format, the version, the number of
@@ -1028,7 +1035,7 @@ def manifest_entries(manifest: StoreManifest) -> dict[str, bytes]:
 
 def read_manifest(
     metadata: Mapping[str, bytes], record_path: tuple[str, ...]
-) -> StoreManifest | None:
+) -> TableManifest | None:
     """Return the manifest in a table's metadata.
 
     Args:

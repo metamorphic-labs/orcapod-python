@@ -1,13 +1,13 @@
 """ITL-939 experiment 02: every way to get a tag value into a function pod TODAY.
 
-Throwaway spike script; public interface only. EDI-shaped fixtures:
+Throwaway spike script; public interface only. synthetic fixtures:
 
 * ``session``    keys (subject_id, session_start_datetime); data session_end_datetime, booth
 * ``experiment`` keys (subject_id, session_start_datetime, experiment_index);
   data experiment_start_timestamp (u64, microseconds since the epoch), task_id
 
 Subject m1 has two sessions, each with experiment_index 0, so experiment_index alone does
-not identify an experiment (as in the real EDI tables).
+not identify an experiment.
 
 The computation: elapsed seconds from session start to experiment start, then a Join with
 ``session`` on the shared keys, as a workshop pipeline would do.
@@ -40,7 +40,7 @@ def us(t: dt.datetime) -> int:
 
 
 def session_table() -> pa.Table:
-    """Return the EDI-shaped ``session`` table (m1 has two sessions)."""
+    """Return the synthetic ``session`` table (m1 has two sessions)."""
     return pa.table(
         {
             "subject_id": pa.array(["m1", "m1", "m2"], pa.large_string()),
@@ -59,7 +59,7 @@ def session_table() -> pa.Table:
 
 
 def experiment_table() -> pa.Table:
-    """Return the EDI-shaped ``experiment`` table (two experiments per session)."""
+    """Return the synthetic ``experiment`` table (two experiments per session)."""
     starts = [S1, S1, S2, S2, S3]
     offsets_s = [60, 900, 120, 1500, 30]
     return pa.table(

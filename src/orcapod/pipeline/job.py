@@ -49,6 +49,8 @@ from orcapod.pipeline.node_run import (
     check_sources,
     clear_run_rows,
     plan_run,
+    run_owner,
+    database_write_scope,
 )
 from orcapod.pipeline.observer_losses import RunLosses
 from orcapod.pipeline.restrictions import (
@@ -1405,10 +1407,45 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 whatever the orchestrator's ``error_policy``, also when the read
                 was needed to write a node's results. Its rows are not recomputed
                 and the table is not overwritten.
+            LeaseBusyError: If another writer holds a writable SpiralDB database the
+                run would write (ITL-1844): refused before any source is checked and
+                before anything is computed or written. The leases a run takes are
+                released when it ends, also when it fails.
+            LeaseError: If a SpiralDB writer lease cannot be verified, or released
+                at the end of a run that succeeded (its writes are committed).
         """
+        # The writer leases of the writable SpiralDB databases the run writes are held
+        # from the source check to the end of the run (ITL-1844).
+        with contextlib.ExitStack() as leases:
+            summary = self._run_holding(
+                leases,
+                orchestrator,
+                observer,
+                materialize_results,
+                commit_every_rows,
+                load_only=load_only,
+            )
+        # Warned from here: the warnings point at the caller's line.
+        if not summary.ok or summary.lost_observer_events:
+            _warn_run_completion(summary)
+        return summary
+
+    def _run_holding(
+        self,
+        leases: contextlib.ExitStack,
+        orchestrator: "SyncPipelineOrchestrator | AsyncPipelineOrchestrator | None",
+        observer: "ExecutionObserverProtocol | None",
+        materialize_results: bool,
+        commit_every_rows: int,
+        *,
+        load_only: bool,
+    ) -> RunSummary:
+        """``run``, with the run's writer leases entered on ``leases``."""
         from orcapod.pipeline.sync_orchestrator import SyncPipelineOrchestrator
 
-        prepared = self._prepare_run(commit_every_rows, load_only=load_only)
+        prepared = self._prepare_run(
+            commit_every_rows, load_only=load_only, leases=leases
+        )
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
         counter = RunCountingObserver()
@@ -1450,8 +1487,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             asynchronous=not is_sync,
             lost_observer_events=losses.by_kind(),
         )
-        if not summary.ok or summary.lost_observer_events:
-            _warn_run_completion(summary)
         return summary
 
     async def run_async(
@@ -1490,6 +1525,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             RuntimeError: As for ``run``.
             OrcapodDatabaseWriteError: As for ``run``.
             OrcapodDatabaseReadError: As for ``run``.
+            LeaseBusyError: As for ``run``.
+            LeaseError: As for ``run``.
         """
         from orcapod.pipeline.async_orchestrator import AsyncPipelineOrchestrator
 
@@ -1501,7 +1538,36 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{type(orchestrator).__name__}. Use job.run(orchestrator=...) to run "
                 "it."
             )
-        prepared = self._prepare_run(commit_every_rows, load_only=load_only)
+        # The writer leases of the writable SpiralDB databases the run writes
+        # (ITL-1844).
+        with contextlib.ExitStack() as leases:
+            summary = await self._run_async_holding(
+                leases,
+                orchestrator,
+                observer,
+                materialize_results,
+                commit_every_rows,
+                load_only=load_only,
+            )
+        # Warned from here: the warnings point at the caller's line.
+        if not summary.ok or summary.lost_observer_events:
+            _warn_run_completion(summary)
+        return summary
+
+    async def _run_async_holding(
+        self,
+        leases: contextlib.ExitStack,
+        orchestrator: "AsyncPipelineOrchestrator",
+        observer: "ExecutionObserverProtocol | None",
+        materialize_results: bool,
+        commit_every_rows: int,
+        *,
+        load_only: bool,
+    ) -> RunSummary:
+        """``run_async``, with the run's writer leases entered on ``leases``."""
+        prepared = self._prepare_run(
+            commit_every_rows, load_only=load_only, leases=leases
+        )
         # The state rule (ITL-1095): a node that holds a current run is not run again.
         plan = prepared.plan
         counter = RunCountingObserver()
@@ -1526,18 +1592,22 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             asynchronous=True,
             lost_observer_events=losses.by_kind(),
         )
-        if not summary.ok or summary.lost_observer_events:
-            _warn_run_completion(summary)
         return summary
 
     def _prepare_run(
-        self, commit_every_rows: int, *, load_only: bool = False
+        self,
+        commit_every_rows: int,
+        *,
+        load_only: bool = False,
+        leases: contextlib.ExitStack | None = None,
     ) -> "_PreparedRun":
         """Check the job can run and build what a run needs; shared by both run forms.
 
         Args:
             commit_every_rows: As for ``run``.
             load_only: As for ``run``: a loaded job can run only this way.
+            leases: Where the run's SpiralDB writer leases are entered (ITL-1844),
+                just before its sources are checked; ``None`` takes none.
 
         Returns:
             The execution DAG, run id, pipeline URI and the database views of the run.
@@ -1700,8 +1770,6 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             if key not in excluded_hashes
         ]
         _refuse_shadowed_steps(runnable_nodes)
-        # Once preflight passes, stored row counts may change during the run.
-        self._last_run_finished = False
 
         # --- Build execution OrcaDAG from existing node objects (no cloning) ---
         exec_dag: OrcaDAG = OrcaDAG()
@@ -1740,6 +1808,30 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
         # source, is refused before any source is checked and before anything is
         # computed or written (ITL-1218).
         refuse_restriction_conflicts(exec_dag.nodes())
+        # One writer per SpiralDB database (ITL-1844): the run takes the writer lease of
+        # every database it may write before a source is checked (a cached source writes
+        # its cache then) and before anything is computed or written. A second writer
+        # is refused here.
+        if leases is not None:
+            leases.enter_context(
+                database_write_scope(
+                    list(exec_dag.nodes()),
+                    load_only=load_only,
+                    # Every database a full run's flushes may write: its own, the
+                    # node views and the attachments whose failed flush it retries.
+                    databases=(
+                        pipeline_db,
+                        result_db,
+                        *self._node_database_views,
+                        self._database,
+                        *(r.database for r in self._retry_attachment_flushes.values()),
+                    ),
+                    owner=run_owner("/".join(self._name)),
+                )
+            )
+        # Once preflight passes and the leases are held, stored row counts may change
+        # during the run. A run refused its lease keeps the last run's save state.
+        self._last_run_finished = False
         # Every source first takes in any new data, moving its modified time, before
         # the state rule judges any node (ITL-1102).
         unchecked = check_sources(exec_dag.nodes())
@@ -2254,11 +2346,14 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             path: Path to the JSON file produced by ``save()``.
             database: Optional database override. When provided, takes precedence
                 over any database configuration in the file. Required when the file's
-                database is a connector database.
+                database is a connector database. When the saved and the given databases
+                are both SpiralDB, their modes (writable or plain) must match; any
+                other database may be given.
             result_database: Optional override of the separate function-result
                 database (ITL-1408), required when the file names a connector
                 database. When provided, it is used whatever the file
-                says. Otherwise the one the file names is rebuilt from its saved
+                says, except that when the saved and the given databases are both
+                SpiralDB, their modes (writable or plain) must match. Otherwise the one the file names is rebuilt from its saved
                 configuration, as the job's database is; a file that names none
                 keeps the results in the job's database (``<name>/_result``). When
                 the file names one that cannot be rebuilt, the function nodes get no
@@ -2283,7 +2378,15 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 such a file then loads. Also if the file's database or result
                 database is a connector database (SQLite, PostgreSQL, SpiralDB) and
                 the argument that gives it is missing: a connector is not rebuilt
-                from a file. The message names each such binding.
+                from a file. The message names each such binding. Also if a
+                SpiralDB database was saved writable
+                (``SpiralDBConnector(..., writable=True)``) and the one given is a
+                plain SpiralDB connector database, or the other way round
+                (ITL-1844). Only a SpiralDB database of the other kind is refused:
+                a database that is not a SpiralDB one may stand for a saved
+                SpiralDB database. A saved SpiralDB connector with a ``store`` key
+                or a ``writable`` that is not a boolean is refused whatever
+                database is given, also when none is (checked first).
         """
         import json as _json
         import os
@@ -2302,6 +2405,8 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             saved_connector_kind,
             saved_database_kind,
             saved_source_kind,
+            spiraldb_saved_config_refusal,
+            spiraldb_writable_mismatch,
             warn_saved_tags_as_data,
         )
 
@@ -2318,6 +2423,21 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
             exc.add_note(f"Loading the job file {path}")
             raise
 
+        # A saved SpiralDB connector configuration this version does not read (a
+        # ``store`` key, a ``writable`` that is not a boolean) is refused first, given
+        # a connector or not, so an old file is told about writable=True (ITL-1844).
+        unreadable = [
+            f"bindings.{slot_name}: {reason}"
+            for slot_name in ("database", "result_database")
+            if (
+                reason := spiraldb_saved_config_refusal(
+                    data.get("bindings", {}).get(slot_name)
+                )
+            )
+            is not None
+        ]
+        if unreadable:
+            raise ValueError(f"{path}: " + "; ".join(unreadable) + ".")
         # A connector is supplied by the user, never rebuilt from the file (ITL-1391):
         # refused before anything is rebuilt. Nothing of the saved configuration is
         # shown.
@@ -2337,6 +2457,23 @@ class PipelineJob(AbstractPipelineBase[JobNode]):
                 f"{path}: a database connector is not rebuilt from a saved job; it "
                 "must be given to PipelineJob.load. " + "; ".join(missing) + "."
             )
+        # A writable SpiralDB database and a plain SpiralDB connector read different
+        # tables (ITL-1844).
+        mismatched = [
+            f"bindings.{slot_name}: {reason}"
+            for slot_name, given in (
+                ("database", database),
+                ("result_database", result_database),
+            )
+            if (
+                reason := spiraldb_writable_mismatch(
+                    data.get("bindings", {}).get(slot_name), given
+                )
+            )
+            is not None
+        ]
+        if mismatched:
+            raise ValueError(f"{path}: " + "; ".join(mismatched) + ".")
 
         # Reconstruct pipeline from embedded blueprint data
         with tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w") as tmp:

@@ -112,11 +112,10 @@ no golden value moves; no new term in any hash.
 
 ### (f) Measurement
 
-The workshop notebook needs Spiral: not run here. Synthetic stream of the same shape
-(`bench_workshop_shape.py`, scratchpad): gaze 28,780 rows by 4 experiment keys, `drop_nulls`,
-`group_by` to 1 row, spikes 63,349 rows to 32 neurons, `onsets` and `psth` pods, Delta store, sync, one
-job run twice; wall time first / re-run, store size, `_source_*` token count in `psth`. Referential before
-/ after, plain as reference.
+The local benchmark uses two synthetic keyed sources, `drop_nulls` and `group_by`, two
+function pods, and a Delta store. It runs one job twice synchronously and measures wall
+time, store size and the number of `_source_*` tokens on the final node. Compare referential
+tags before and after the change, with plain tags as the reference.
 
 ---
 

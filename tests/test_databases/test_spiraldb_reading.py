@@ -676,7 +676,7 @@ def test_every_write_is_refused_and_writes_nothing(project: Any) -> None:
         lambda: connector.validate_records(_rows()),
         lambda: connector.unstorable_column_reason("v", pa.int64(), primary_key=False),
     ):
-        with pytest.raises(SpiralDBWriteNotSupportedError, match="ITL-1186"):
+        with pytest.raises(SpiralDBWriteNotSupportedError, match=r"writable=True"):
             write()
     assert connector.get_table_names() == ["swapped", "units"]
     assert connector.get_row_count_estimate("units") == 3

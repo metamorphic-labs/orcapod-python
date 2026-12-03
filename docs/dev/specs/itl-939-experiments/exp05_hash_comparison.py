@@ -1,6 +1,6 @@
 """ITL-939 experiment 05: hashes of the CopyTagsToData route vs the W2 recipe, and divergence.
 
-Compares, for the same elapsed-time computation on the EDI-shaped ``experiment`` table:
+Compares, for the same elapsed-time computation on the synthetic ``experiment`` table:
 
 * route W2:   copy the column before building the source (today's recipe)
 * route copy: the out-of-tree ``CopyTagsToData`` prototype from exp03
