@@ -396,6 +396,7 @@ def test_context_function_acquires_its_nested_store_before_call(entry: str) -> N
 
 
 def _queue(database: ConnectorArrowDatabase, path: tuple[str, ...], key: bytes) -> None:
+    """Buffer a row for the test to flush separately."""
     database.add_records(
         path,
         pa.table(

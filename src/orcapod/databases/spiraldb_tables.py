@@ -136,8 +136,9 @@ class RunState:
     Attributes:
         acquire_lock: Acquires the scope's write lock, on first use only.
         lock: Guards the key index and the catalog, and serializes writes.
-        keys_by_table: The keys each table holds, by table id: filled from a snapshot
-            taken under ``lock`` and updated by every committed append.
+        keys_by_table: The keys each table holds, by table id. A first append keeps
+            its Arrow key column. The first lookup builds a set from that column,
+            kept rows or a current snapshot. Later appends update the set.
         table_ids: The id of the table under each name that ``holds_record_id`` has
             looked up, ``None`` for a name that held no rows then: updated by every
             committed append, forgotten by a failed one.
@@ -160,7 +161,9 @@ class RunState:
 
     acquire_lock: Callable[[], None]
     lock: threading.RLock = field(default_factory=threading.RLock)
-    keys_by_table: dict[str, set[bytes]] = field(default_factory=dict)
+    keys_by_table: dict[str, set[bytes] | pa.ChunkedArray[Any]] = field(
+        default_factory=dict
+    )
     table_ids: dict[str, str | None] = field(default_factory=dict)
     catalog: _Catalog | None = None
     commits: int = 0
@@ -285,13 +288,16 @@ class _LazySnapshot:
 
     @property
     def resource_id(self) -> str:
+        """Return the known table ID without opening the snapshot."""
         return self._table_id
 
     @property
     def key_columns(self) -> tuple[str, ...]:
+        """Return the key columns, opening the snapshot on first use."""
         return self._table().key_columns
 
     def schema(self) -> pa.Schema:
+        """Return the schema, opening the snapshot on first use."""
         return self._table().schema()
 
     def get_metadata(self) -> dict[str, bytes]:
@@ -849,6 +855,7 @@ class SpiralDBTables:
                 found.add((*record.path[:-1], last))
 
     def _list_dataset(self) -> dict[str, str]:
+        """List the dataset's table names by ID from the service."""
         with self._service_call("list the database tables"):
             return self._list_tables()
 
@@ -1005,7 +1012,7 @@ class SpiralDBTables:
         yield from rows.to_batches()
 
     def _keep_read(self, table_name: str, table_id: str, stored: pa.Table) -> None:
-        """Keep the rows a whole read of a table returned, and its keys, for the run,
+        """Keep the rows a whole read of a table returned for the run,
         when the snapshot read held every append the run made (``scan``).
 
         Args:
@@ -1028,8 +1035,6 @@ class SpiralDBTables:
                     break
                 total -= kept.pop(oldest).nbytes
             kept[table_id] = stored
-            if table_id not in run.keys_by_table:
-                run.keys_by_table[table_id] = _keys_of(stored)
 
     def existing_record_ids(
         self, table_name: str, ids: Collection[bytes]
@@ -1099,13 +1104,7 @@ class SpiralDBTables:
             table_id = run.table_ids[table_name]
             if table_id is None:
                 return False
-            held = run.keys_by_table.get(table_id)
-            if held is None:
-                # Forgotten after an ambiguous append: read again from a snapshot
-                # opened now, under the lock.
-                held = self._scan_keys(self._open_table_by_id(table_id))
-                run.keys_by_table[table_id] = held
-            return record_id in held
+            return record_id in self._indexed_keys(run, table_id)
 
     def _held_ids(
         self, table: _KeyedTable, ids: Collection[bytes], *, fresh: bool
@@ -1114,8 +1113,9 @@ class SpiralDBTables:
 
         Under a run, the answer comes from the run-wide key index, which every
         committed append of the scope's connectors updates. On a miss the index is
-        filled from a snapshot taken under the scope's lock: ``table`` itself when the
-        caller opened it under that lock (``fresh``), a newly opened one otherwise.
+        filled from kept rows or a snapshot taken under the scope's lock: ``table``
+        itself when the caller opened it under that lock (``fresh``), a newly opened
+        one otherwise.
 
         Args:
             table: The snapshot opened under the table's name.
@@ -1131,21 +1131,36 @@ class SpiralDBTables:
             return self._scan_keys(table).intersection(ids)
         table_id = str(table.resource_id)
         with run.lock:
-            held = run.keys_by_table.get(table_id)
-            if held is None:
-                # The run-wide index is filled from a snapshot opened now, under
-                # the lock: never from one this operation opened earlier, which
-                # can predate a commit (an ambiguous append) by another connector.
-                current = table if fresh else self._open_table_by_id(table_id)
-                held = self._scan_keys(current)
-                run.keys_by_table[table_id] = held
-            return held.intersection(ids)
+            return self._indexed_keys(
+                run, table_id, table if fresh else None
+            ).intersection(ids)
+
+    def _indexed_keys(
+        self, run: RunState, table_id: str, fresh: _KeyedTable | None = None
+    ) -> set[bytes]:
+        """Build a missing key index on demand while the caller holds the run lock."""
+        keys = run.keys_by_table.get(table_id)
+        if isinstance(keys, set):
+            return keys
+        if keys is None:
+            stored = run.rows_by_table.get(table_id)
+            if stored is not None:
+                held = _keys_of(stored.column(codec.KEY_COLUMN))
+            else:
+                snapshot = (
+                    fresh if fresh is not None else self._open_table_by_id(table_id)
+                )
+                held = self._scan_keys(snapshot)
+        else:
+            held = _keys_of(keys)
+        run.keys_by_table[table_id] = held
+        return held
 
     def _scan_keys(self, table: _KeyedTable) -> set[bytes]:
         """Every key a snapshot holds: one read of the key column alone."""
         with self._service_call("read the keys of a database table"):
             stored = table.scan([codec.KEY_COLUMN]).to_table()
-        return _keys_of(stored)
+        return _keys_of(stored.column(codec.KEY_COLUMN))
 
     # ── writing ──────────────────────────────────────────────────────────────
 
@@ -1504,7 +1519,12 @@ class SpiralDBTables:
             raise
         finally:
             run.commits += 1
-        run.keys_by_table.setdefault(found.table_id, set()).update(_ids(encoded))
+        keys = run.keys_by_table.get(found.table_id)
+        if isinstance(keys, set):
+            keys.update(_ids(encoded))
+        else:
+            # The first append has no stored keys to merge.
+            run.keys_by_table[found.table_id] = batch.column(codec.KEY_COLUMN)
         run.table_ids[identity.spiral_table_name(found.record.path)] = found.table_id
         self._remember(found)
         if (catalog := run.catalog) is not None:
@@ -1596,14 +1616,9 @@ def _holds_rows(
     return keys.num_rows > 0
 
 
-def _keys_of(stored: pa.Table) -> set[bytes]:
-    """Every key of rows read from a database table."""
-    return set(
-        cast(
-            "list[bytes]",
-            stored.column(codec.KEY_COLUMN).cast(pa.large_binary()).to_pylist(),
-        )
-    )
+def _keys_of(column: pa.ChunkedArray[Any]) -> set[bytes]:
+    """Convert a stored key column to a membership set."""
+    return set(cast("list[bytes]", column.cast(pa.large_binary()).to_pylist()))
 
 
 def _ids(records: pa.Table) -> list[bytes]:

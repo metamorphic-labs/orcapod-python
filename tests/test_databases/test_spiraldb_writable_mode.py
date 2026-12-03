@@ -717,6 +717,7 @@ def test_stale_layouts_are_found_by_their_recorded_paths() -> None:
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("kind", ["absent", "empty", "pending", "stored"])
 def test_stale_context_counts_match_the_rows(kind: str) -> None:
+    """Count pending and stored rows for a stale context and omit empty tables."""
     db = ConnectorArrowDatabase(writable_connector())
     if kind == "empty":
         _make_table(
@@ -1392,6 +1393,7 @@ def _failing_append(monkeypatch: pytest.MonkeyPatch, *, after_commit: bool) -> N
     append = fake.FakeKeyedTable.append
 
     def fail(self: Any, data: pa.Table) -> Any:
+        """Raise before storage, or after the service commits when requested."""
         if after_commit:
             _ = append(self, data)
         raise fake.SpiralError("injected append failure")
@@ -2324,6 +2326,7 @@ def test_a_table_left_empty_by_a_failed_first_write_is_not_listed(
     def failing(
         self: SpiralDBTables, table: Any, found: Any, encoded: pa.Table
     ) -> None:
+        """Fail before calling the service to append any rows."""
         raise RuntimeError("the append failed")
 
     with monkeypatch.context() as patched:
@@ -2426,6 +2429,7 @@ def test_the_schema_guard_checks_each_ordered_retry(
     append = fake.FakeKeyedTable.append
 
     def refuse_batch(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Reject a multirow append before storage so single-row retries run."""
         if batch.num_rows > 1:
             raise fake.SpiralError("retry each row")
         return append(table, batch)
@@ -2565,6 +2569,7 @@ def test_an_ambiguous_append_never_lets_another_connector_overwrite_its_key(
     check = SpiralDBTables.existing_record_ids
 
     def lost_reply(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Commit the rows before simulating a lost reply for the selected key."""
         result = append(table, batch)
         if b"r1" in batch.column("__record_id").to_pylist():
             raise fake.SpiralError("the reply was lost")
@@ -2697,6 +2702,7 @@ def test_an_ambiguous_first_append_is_reported_stale_at_once(
     append = fake.FakeKeyedTable.append
 
     def lost_reply(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        """Commit the keyed rows before simulating a lost reply."""
         result = append(table, batch)
         if "__record_id" in batch.column_names:
             raise fake.SpiralError("the reply was lost")

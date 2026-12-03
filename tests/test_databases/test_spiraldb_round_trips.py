@@ -55,6 +55,7 @@ class Call:
 
 
 def _name(table: fake.FakeKeyedTable) -> str:
+    """Return the name of a fake table from its listing record."""
     return table._table["name"]  # pyright: ignore[reportPrivateUsage]
 
 
@@ -64,9 +65,11 @@ def sdk_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Call]]:
     calls: list[Call] = []
 
     def record(cls: Any, method: str, kind: str, table_of: Any) -> None:  # pyright: ignore[reportExplicitAny]
+        """Wrap an SDK method to record its successes and failures."""
         original = getattr(cls, method)
 
         def recorded(self: Any, *args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]
+            """Record the call and its outcome, then return or raise as usual."""
             try:
                 result = original(self, *args, **kwargs)
             except Exception:
@@ -102,6 +105,7 @@ def sdk_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Call]]:
         *args: Any,
         **kwargs: Any,  # pyright: ignore[reportExplicitAny]
     ) -> Any:  # pyright: ignore[reportExplicitAny]
+        """Record a whole-table, projected key, or one-row scan."""
         columns = args[0] if args else kwargs.get("columns")
         kind = (
             "one-row read"
@@ -118,6 +122,7 @@ def sdk_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Call]]:
     listing = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
 
     def listed(client: Any, project: str, dataset: str) -> dict[str, str]:  # pyright: ignore[reportExplicitAny]
+        """Record a dataset listing before calling the service."""
         calls.append(Call("listing", ""))
         return listing(client, project, dataset)
 
@@ -126,10 +131,12 @@ def sdk_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Call]]:
 
 
 def _counts(calls: list[Call]) -> Counter[str]:
+    """Count the successful and failed calls of each kind separately."""
     return Counter(c.kind if c.ok else f"{c.kind} (failed)" for c in calls)
 
 
 def _first_run(entry: str, calls: list[Call], rows: int = 3) -> None:
+    """Seed the dataset and discard the SDK calls made during seeding."""
     _ = _run(_job(_database(), table=_rows(rows)), entry)
     calls.clear()
 
@@ -197,6 +204,17 @@ def test_new_rows_read_each_table_whole_once_per_batch_of_writes(
     assert sorted(reads.values()) == [1, 1, 2]
 
 
+def _key_rows(*ids: str) -> pa.Table:
+    """Make one database row for each synthetic ID."""
+    return pa.table(
+        {
+            "__record_id": pa.array([i.encode() for i in ids], pa.large_binary()),
+            "x": pa.array(range(len(ids)), pa.int64()),
+            "__data_context": ["std:v1:default"] * len(ids),
+        }
+    )
+
+
 @pytest.mark.usefixtures("root")
 def test_kept_rows_are_what_a_fresh_read_gives() -> None:
     """Rows kept by a read in the scope are what a read of the service gives, also
@@ -204,16 +222,8 @@ def test_kept_rows_are_what_a_fresh_read_gives() -> None:
     db, other = _database(), _database()
     path = ("fn", "rdb_v1")
 
-    def rows(*ids: str) -> pa.Table:
-        return pa.table(
-            {
-                "__record_id": pa.array([i.encode() for i in ids], pa.large_binary()),
-                "x": pa.array(range(len(ids)), pa.int64()),
-                "__data_context": ["std:v1:default"] * len(ids),
-            }
-        )
-
     def fresh() -> list[bytes]:
+        """Read IDs from the service through a connector outside the scope."""
         read = ConnectorArrowDatabase(
             spiraldb_connector.SpiralDBConnector("p", "d", writable=True)
         ).get_all_records(path, record_id_column="__record_id")
@@ -221,16 +231,19 @@ def test_kept_rows_are_what_a_fresh_read_gives() -> None:
         return sorted(cast("list[bytes]", read.column("__record_id").to_pylist()))
 
     def kept(database: ConnectorArrowDatabase) -> list[bytes]:
+        """Read IDs through a scoped connector that can reuse the kept rows."""
         read = database.get_all_records(path, record_id_column="__record_id")
         assert read is not None
         return sorted(cast("list[bytes]", read.column("__record_id").to_pylist()))
 
     with database_writes([db, other]):
-        db.add_records(path, rows("a"), record_id_column="__record_id", flush=True)
+        db.add_records(path, _key_rows("a"), record_id_column="__record_id", flush=True)
         assert kept(db) == kept(other) == fresh() == [b"a"]
-        other.add_records(path, rows("b"), record_id_column="__record_id", flush=True)
+        other.add_records(
+            path, _key_rows("b"), record_id_column="__record_id", flush=True
+        )
         assert kept(db) == kept(other) == fresh() == [b"a", b"b"]
-        db.add_records(path, rows("c"), record_id_column="__record_id", flush=True)
+        db.add_records(path, _key_rows("c"), record_id_column="__record_id", flush=True)
         assert kept(other) == kept(db) == fresh() == [b"a", b"b", b"c"]
 
 
@@ -240,28 +253,73 @@ def test_rows_read_from_a_snapshot_older_than_an_append_are_not_kept(
 ) -> None:
     """A read whose snapshot was opened before an append of the run committed keeps
     nothing: the next read reads the table again."""
-    db = _database()
+    db, other = _database(), _database()
     path = ("fn", "rdb_v1")
-    first = pa.table(
-        {
-            "__record_id": pa.array([b"a"], pa.large_binary()),
-            "x": pa.array([1], pa.int64()),
-            "__data_context": ["std:v1:default"],
-        }
-    )
-    with database_writes([db]):
-        db.add_records(path, first, record_id_column="__record_id", flush=True)
+    db.add_records(path, _key_rows("a"), record_id_column="__record_id", flush=True)
+    scan = fake.FakeKeyedTable.scan
+
+    def scan_then_append(
+        table: fake.FakeKeyedTable, columns: list[str] | None = None, **kwargs: Any
+    ) -> fake.FakeScan:
+        """Hold the first whole scan at its original version while the peer appends."""
+        old = scan(table, columns, **kwargs)
+        if columns is None and kwargs.get("limit") is None:
+            monkeypatch.setattr(fake.FakeKeyedTable, "scan", scan)
+            other.add_records(
+                path, _key_rows("b"), record_id_column="__record_id", flush=True
+            )
+        return old
+
+    with database_writes([db, other]):
         tables = db._spiral  # pyright: ignore[reportPrivateUsage]
         assert isinstance(tables, SpiralDBTables)
         state = tables._run_state  # pyright: ignore[reportPrivateUsage]
         assert isinstance(state, RunState)
-        state.rows_by_table.clear()
-        name = tables.table_name(path)
-        with tables.operation():
-            _ = tables.has_table(name)
-            state.commits += 2  # an append of the run committed meanwhile
-            assert len(list(tables.scan(name))) == 1
+        monkeypatch.setattr(fake.FakeKeyedTable, "scan", scan_then_append)
+        old = db.get_all_records(path, record_id_column="__record_id")
+        assert old is not None and old["__record_id"].to_pylist() == [b"a"]
         assert state.rows_by_table == {}
+        current = db.get_all_records(path, record_id_column="__record_id")
+        assert current is not None
+        assert sorted(cast("list[bytes]", current["__record_id"].to_pylist())) == [
+            b"a",
+            b"b",
+        ]
+
+
+@pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("new_table", [False, True])
+def test_the_first_key_lookup_indexes_keys_without_a_second_read(
+    new_table: bool, sdk_calls: list[Call]
+) -> None:
+    """Kept rows and first appends supply keys without allocating an eager Python set."""
+    db = _database()
+    path = ("fn", "rdb_v1")
+    if not new_table:
+        db.add_records(path, _key_rows("a"), record_id_column="__record_id", flush=True)
+    with database_writes([db]):
+        tables = db._spiral  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(tables, SpiralDBTables)
+        state = tables._run_state  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(state, RunState)
+        if new_table:
+            db.add_records(
+                path, _key_rows("a"), record_id_column="__record_id", flush=True
+            )
+            (keys,) = state.keys_by_table.values()
+            assert isinstance(keys, pa.ChunkedArray)
+        else:
+            assert db.get_all_records(path, record_id_column="__record_id") is not None
+            assert state.rows_by_table and not state.keys_by_table
+        name = tables.table_name(path)
+        sdk_calls.clear()
+        assert tables.holds_record_id(name, b"a") is True
+        assert list(state.keys_by_table.values()) == [{b"a"}]
+        assert not [
+            c for c in sdk_calls if c.kind in {"full read", "key read", "one-row read"}
+        ]
+        db.add_records(path, _key_rows("b"), record_id_column="__record_id", flush=True)
+        assert tables.holds_record_id(name, b"b") is True
 
 
 # ── item 4: what the run already knows ───────────────────────────────────────
