@@ -1642,12 +1642,10 @@ def test_an_older_identifier_found_only_at_flush_is_refused(
 
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize("through", ["read", "write"])
-def test_a_table_renamed_away_is_never_used_through_its_earlier_name(
+def test_a_resolved_table_is_read_and_written_by_its_id(
     through: str,
 ) -> None:
-    """Finding 4: after the table is renamed and a foreign table made under its name,
-    the handle that knew it refuses the foreign table on read and on write, as a fresh
-    handle does: the name is resolved on every call."""
+    """A connection keeps the original ID. A fresh connection checks the current name."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     name = identity.spiral_table_name(RESULT)
@@ -1658,17 +1656,18 @@ def test_a_table_renamed_away_is_never_used_through_its_earlier_name(
     with pytest.raises(SpiralTableCollisionError):
         _get(ConnectorArrowDatabase(writable_connector()))
     db.refresh_table(RESULT)
-    with pytest.raises(SpiralTableCollisionError):
-        if through == "read":
-            _get(db)
-        else:
-            _add(db, rows(["r1"]), flush=True)
+    if through == "write":
+        _add(db, rows(["r1"]), flush=True)
+    got = _get(db)
+    assert got is not None
+    assert sorted(_record_ids(got)) == (
+        [b"r0", b"r1"] if through == "write" else [b"r0"]
+    )
 
 
 @pytest.mark.usefixtures("root")
-def test_a_table_replaced_under_its_name_is_read_as_the_replacement() -> None:
-    """Finding 4: what a table records is kept by its id, never by its name: another
-    database table of the same path made under the name is read as itself."""
+def test_a_fresh_connection_resolves_a_replacement_by_name() -> None:
+    """Only a fresh connection resolves the name to the replacement."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     name = identity.spiral_table_name(RESULT)
@@ -1677,7 +1676,9 @@ def test_a_table_replaced_under_its_name_is_read_as_the_replacement() -> None:
         ConnectorArrowDatabase(writable_connector()), rows(["r5"], offset=5), flush=True
     )
     got = _get(db)
-    assert got is not None and got.column("__record_id").to_pylist() == [b"r5"]
+    assert got is not None and _record_ids(got) == [b"r0"]
+    fresh = _get(ConnectorArrowDatabase(writable_connector()))
+    assert fresh is not None and _record_ids(fresh) == [b"r5"]
 
 
 @pytest.mark.usefixtures("root")
@@ -1851,14 +1852,19 @@ def test_rows_with_the_same_older_identifier_append(
 
 
 def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
-    """Count the fake's name opens and full key reads."""
-    counts = {"opens": 0, "key_reads": 0}
+    """Count the fake's name opens, ID opens and full key reads."""
+    counts = {"names": 0, "ids": 0, "key_reads": 0}
     keyed_table = fake.FakeClient.keyed_table
+    keyed_table_by_id = fake.FakeClient.keyed_table_by_id
     scan = fake.FakeKeyedTable.scan
 
     def open_by_name(self: Any, *args: Any, **kwargs: Any) -> Any:
-        counts["opens"] += 1
+        counts["names"] += 1
         return keyed_table(self, *args, **kwargs)
+
+    def open_by_id(self: Any, *args: Any, **kwargs: Any) -> Any:
+        counts["ids"] += 1
+        return keyed_table_by_id(self, *args, **kwargs)
 
     def counted_scan(self: Any, *args: Any, **kwargs: Any) -> Any:
         if args and kwargs.get("limit") is None:
@@ -1866,26 +1872,28 @@ def _counted(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         return scan(self, *args, **kwargs)
 
     monkeypatch.setattr(fake.FakeClient, "keyed_table", open_by_name)
+    monkeypatch.setattr(fake.FakeClient, "keyed_table_by_id", open_by_id)
     monkeypatch.setattr(fake.FakeKeyedTable, "scan", counted_scan)
     return counts
 
 
 @pytest.mark.usefixtures("root")
-def test_one_operation_opens_the_name_once(
+def test_flush_reuses_keys_and_opens_by_id_after_resolving_the_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The first add indexes stored keys. Later flushes reuse and update the index."""
     db = ConnectorArrowDatabase(writable_connector(held=False))
     with database_writes([db], owner="seed"):
         _add(db, rows(["r0", "r1"]), flush=True)
+    db = ConnectorArrowDatabase(writable_connector(held=False))
     with database_writes([db], owner="append"):
         counts = _counted(monkeypatch)
         _add(db, rows(["r2", "r3"], offset=2))
-        assert counts == {"opens": 1, "key_reads": 1}
+        assert counts == {"names": 1, "ids": 0, "key_reads": 1}
         db.flush()
-        assert counts == {"opens": 3, "key_reads": 1}
+        assert counts == {"names": 1, "ids": 3, "key_reads": 1}
         _add(db, rows(["r3", "r4"], offset=3), skip_duplicates=True, flush=True)
-        assert counts == {"opens": 5, "key_reads": 1}
+        assert counts == {"names": 1, "ids": 5, "key_reads": 1}
     got = _get(db)
     assert got is not None
     assert sorted(_record_ids(got)) == [
@@ -1895,6 +1903,25 @@ def test_one_operation_opens_the_name_once(
         b"r3",
         b"r4",
     ]
+
+
+@pytest.mark.usefixtures("root")
+def test_name_misses_are_retried_until_the_table_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = ConnectorArrowDatabase(writable_connector(held=False))
+    with monkeypatch.context() as patch:
+        counts = _counted(patch)
+        assert _get(reader) is None
+        assert _get(reader) is None
+        assert counts["names"] == 2 and counts["ids"] == 0
+
+    writer = ConnectorArrowDatabase(writable_connector())
+    _add(writer, rows(["r1", "r0"]), flush=True)
+    counts = _counted(monkeypatch)
+    assert _get(reader) is not None
+    assert _get(reader) is not None
+    assert counts["names"] == 1 and counts["ids"] == 1
 
 
 @pytest.mark.usefixtures("root")
@@ -1980,10 +2007,8 @@ def test_a_key_committed_during_the_schema_check_is_kept() -> None:
 
 
 @pytest.mark.usefixtures("root")
-def test_a_table_replaced_during_the_schema_check_is_refused() -> None:
-    """Round 3, finding 2: the table is renamed away and a foreign table made under
-    its name while the caller's schema check runs; the flush refuses the replacement
-    and never appends to the table renamed away."""
+def test_a_schema_check_does_not_change_the_resolved_table_id() -> None:
+    """A replacement made in a schema check does not redirect a flush."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     _add(db, rows(["r1"], offset=1))
@@ -1992,32 +2017,29 @@ def test_a_table_replaced_during_the_schema_check_is_refused() -> None:
         _replace_with_a_foreign_table()
 
     with db.guard_table_schema(RESULT, replace_table):
-        with pytest.raises(SpiralTableCollisionError):
-            db.flush()
+        db.flush()
     old = fake.FakeClient().keyed_table("p", "d", "renamed_away")
-    assert old.scan().to_table().num_rows == 1
+    assert old.scan().to_table().num_rows == 2
 
 
 @pytest.mark.usefixtures("root")
-def test_a_read_inside_the_schema_check_looks_the_name_up_again() -> None:
-    """Round 3, finding 3: a public read made by the caller's schema check never
-    reuses the enclosing flush's handle: after the table is replaced it refuses the
-    replacement, as a read after the flush does."""
+def test_a_read_inside_a_schema_check_uses_the_resolved_table_id() -> None:
+    """Reads in schema checks also open the resolved ID."""
     db = ConnectorArrowDatabase(writable_connector())
     _add(db, rows(["r0"]), flush=True)
     _add(db, rows(["r1"], offset=1))
 
     def read_after_replacing(_schema: pa.Schema) -> None:
         _replace_with_a_foreign_table()
-        with pytest.raises(SpiralTableCollisionError):
-            _ = _get(db)
+        got = _get(db)
+        assert got is not None and _record_ids(got) == [b"r0"]
         raise RuntimeError("stop before the write")
 
     with db.guard_table_schema(RESULT, read_after_replacing):
         with pytest.raises(RuntimeError, match="stop before the write"):
             db.flush()
-    with pytest.raises(SpiralTableCollisionError):
-        _ = _get(db)
+    got = _get(db)
+    assert got is not None and _record_ids(got) == [b"r0"]
 
 
 # ------------------------------------------------- review of 6fb1b6e16

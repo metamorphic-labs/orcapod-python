@@ -19,9 +19,8 @@ the record
 - Which of a set of record ids a table holds is answered by one read of the key column
   alone and a set intersection (``existing_record_ids``): never by a range of ids, which
   would rely on how the service orders binary values.
-- A table's name is opened on every call (a table can be renamed and another made under
-  its name); what a table holding rows records is kept by its table id, and only once an
-  append to it succeeded or a read found its rows.
+- A table is resolved by name until found and checked. Its ID is then used for
+  the life of the connection. What a table holding rows records is kept by ID.
 - The database's tables are listed by one listing of the dataset, narrowed by name, and
 the
   metadata of each candidate (cached by table id): that is how stale layouts are found
@@ -245,9 +244,9 @@ class SpiralDBTables:
         self._service_call: Callable[[str], AbstractContextManager[None]] = service_call
         self._service_address = service_address
         self._paths: dict[str, tuple[str, ...]] = {}
+        self._ids_by_name: dict[str, str] = {}
         # What a table that holds rows records, by its id: a table's key, record and
-        # manifest never change once it holds rows. Which table a name opens is asked
-        # on every call (a table can be renamed, and another made under its name).
+        # manifest never change once it holds rows.
         self._found_by_id: dict[str, _Found] = {}
         # The record of a listed table that holds rows and the table format it names,
         # by its id (a table that holds rows never loses them).
@@ -393,11 +392,10 @@ class SpiralDBTables:
     @contextmanager
     def operation(self) -> Iterator[None]:
         """One public operation of ``ConnectorArrowDatabase`` (an add, a flush, a read):
-        each name is opened and judged once inside it, and that handle reused for
-        reads; a write always opens its name afresh. Operations nest; the handles are
-        forgotten when the outermost ends, so the next operation opens each name again
-        (a table can be renamed, and another made under its name, between them). Code
-        the database does not control runs ``outside_operation``.
+        each table is opened and judged once inside it, and that snapshot reused for
+        reads. A write opens a fresh snapshot. Operations nest and the snapshots are
+        forgotten when the outermost ends. Code the database does not control runs
+        ``outside_operation``.
         """
         depth = cast(int, getattr(self._now, "depth", 0))
         if depth == 0:
@@ -412,11 +410,7 @@ class SpiralDBTables:
 
     @contextmanager
     def outside_operation(self) -> Iterator[None]:
-        """Run code this database does not control (a caller's callback) outside the
-        current operation: a public call it makes opens every name afresh in an
-        operation of its own, and the enclosing operation forgets every handle it held
-        once the code returns, since that code may have renamed or replaced a table.
-        """
+        """Give a caller's callback its own operation and discard previous snapshots."""
         depth = cast(int, getattr(self._now, "depth", 0))
         judged = self._judged_now()
         self._now.depth = 0
@@ -459,10 +453,8 @@ class SpiralDBTables:
         """What the name holds now: a table with rows of this path, a table with none
         (``_New``, with what it recorded), or no table (``None``).
 
-        The name is opened once per public operation (``operation``; on every call
-        outside one), so a table renamed away, or replaced by another under the name, is
-        never read or written through an earlier operation's answer; what a table
-        holding rows records is read once per table id.
+        Open a fresh snapshot per public operation, by ID after the name has been
+        resolved. The record of a table holding rows is read once per table ID.
 
         Args:
             table_name: A name ``table_name`` returned.
@@ -493,11 +485,13 @@ class SpiralDBTables:
         Returns:
             The judgment.
         """
-        table = self._open_table(table_name)
+        table = self._open_snapshot(table_name)
         if table is None:
             return None
-        known = self._found_by_id.get(str(table.resource_id))
+        table_id = str(table.resource_id)
+        known = self._found_by_id.get(table_id)
         if known is not None and known.record.path == path:
+            self._ids_by_name[table_name] = table_id
             return _Opened(known, table)
         _require_key(table, self._service_call)
         with self._service_call("read the metadata of a database table"):
@@ -507,16 +501,25 @@ class SpiralDBTables:
             identity.require_table_path(record, path)
         if not _holds_rows(table, self._service_call, [codec.KEY_COLUMN], metadata):
             # New: its first write records it, unless what it saw here changed.
-            return _New(_seen_manifest(metadata, path), record)
+            new = _New(_seen_manifest(metadata, path), record)
+            self._ids_by_name[table_name] = table_id
+            return new
         try:
             manifest = None if record is None else codec.read_manifest(metadata, path)
         except codec.ManifestError as exc:
             raise SpiralTableCollisionError(str(exc)) from exc
         if record is None or manifest is None:
             raise SpiralTableCollisionError("it holds rows but no table manifest")
-        found = _Found(str(table.resource_id), record, manifest)
+        found = _Found(table_id, record, manifest)
         self._found_by_id[found.table_id] = found
+        self._ids_by_name[table_name] = table_id
         return _Opened(found, table)
+
+    def _open_snapshot(self, table_name: str) -> _KeyedTable | None:
+        """Open by name until it is resolved, then open snapshots by ID."""
+        if (table_id := self._ids_by_name.get(table_name)) is not None:
+            return self._open_table_by_id(table_id)
+        return self._open_table(table_name)
 
     def has_table(self, table_name: str) -> bool:
         """Whether the database table at a computed name holds rows (and a manifest).
@@ -843,7 +846,7 @@ class SpiralDBTables:
         Raises:
             KeyError: If no table is under the name even after it was created.
         """
-        table = self._open_table(table_name)
+        table = self._open_snapshot(table_name)
         if table is not None:
             return table
         key = pa.schema([pa.field(codec.KEY_COLUMN, pa.large_binary(), nullable=False)])
@@ -854,7 +857,7 @@ class SpiralDBTables:
             if "status 409" not in str(exc):  # pyright: ignore[reportAny]
                 raise
             # Made meanwhile: the caller compares it with what it judged.
-        table = self._open_table(table_name)
+        table = self._open_snapshot(table_name)
         if table is None:
             raise KeyError(f"no database table {self._qualified(table_name)}")
         return table
@@ -978,10 +981,8 @@ class SpiralDBTables:
         records: pa.Table,
     ) -> None:
         """Write records while holding the lease's lock."""
-        # Opened by name afresh at the write, never through a handle opened earlier in
-        # the operation: a caller's check may have run since (``outside_operation``),
-        # and another writer may have stored a key, or the table may have been renamed
-        # away and another made under its name. The keys are read from this snapshot.
+        # A caller's schema check may have written rows since the earlier snapshot
+        # in this operation. Open a current snapshot under the resolved identity.
         self._forget_opened(table_name)
         opened = self._judgment(table_name)
         with self._about(table_name):
@@ -1065,6 +1066,7 @@ class SpiralDBTables:
             # Another writer may have written these keys meanwhile.
             held = self._held_ids(table, _ids(records))
             encoded = _encoded(_without_ids(records, held))
+        self._ids_by_name[table_name] = recorded.table_id
         if encoded.num_rows > 0:
             self._append(table, recorded, encoded)
             if first_append:

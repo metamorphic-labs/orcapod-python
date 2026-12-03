@@ -1319,8 +1319,8 @@ class ConnectorArrowDatabase:
             if tables is None:
                 check(schema_now)
             else:
-                # The caller's check runs outside this operation: a public call it
-                # makes looks every name up again, and the write opens its table again.
+                # The caller's check runs outside this operation. Its public calls
+                # and the following write each open a fresh snapshot.
                 with tables.outside_operation():
                     check(schema_now)
         if existing is not None:

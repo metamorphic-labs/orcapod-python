@@ -81,6 +81,9 @@ The run checks for stored keys using an index shared by its writable connectors.
 Every writer must respect the dataset's lease. Writes from outside the lease can
 invalidate the index and are unsupported.
 
+A connection resolves a table by name and checks its recorded path when it finds
+the table. Later operations use the resolved table ID for that connection.
+
 ### A lease left behind
 
 A process that stops in the middle of a run (killed, or a lost connection) leaves its
