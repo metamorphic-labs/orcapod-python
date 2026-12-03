@@ -1112,12 +1112,14 @@ class SourceStreamBuilder:
             source_id,
             row_identifiers,
         )
+        _, record_id_column = arrow_utils.system_tag_column_names(schema_hash)
         # Nullable flags are already correct — the caller set them.
         return _source_stream(
             table,
             self._data_context.type_converter,
             tag_columns=tag_columns,
             data_tags=data_tags,
+            generated_record_id_column=record_id_column,
             data_context=self._data_context,
         )
 
@@ -1129,6 +1131,7 @@ def _source_stream(
     tag_columns: Collection[str],
     data_tags: Collection[str] = (),
     data_context: DataContext | None = None,
+    generated_record_id_column: str | None = None,
 ) -> ArrowTableStream:
     """Validate and wrap a source's rows, including batches and stored records.
 
@@ -1150,4 +1153,5 @@ def _source_stream(
         tag_columns=tag_columns,
         data_tags=data_tags,
         data_context=data_context,
+        generated_record_id_column=generated_record_id_column,
     )
