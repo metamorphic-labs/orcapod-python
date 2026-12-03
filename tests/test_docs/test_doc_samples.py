@@ -277,6 +277,24 @@ def test_doc_pages_are_discovered():
         assert expected in DOC_PAGES
 
 
+def test_spiraldb_limits_describe_when_key_scans_are_needed():
+    """The key index and full-row reads have different scan costs."""
+    page = (REPO_ROOT / "docs/concepts/spiraldb-database.md").read_text(
+        encoding="utf-8"
+    )
+    limits = " ".join(page.split("## Limits\n", 1)[1].split("\n## ", 1)[0].split())
+
+    assert (
+        "reads the whole key column when the scope has neither an index nor keys from an earlier read"
+        in limits
+    )
+    assert "after a failed write invalidates the scope's cached reads" in limits
+    assert "Successful appends update the index" in limits
+    assert "each nonempty key check on an existing table scans the key column" in limits
+    assert "Reads of stored rows load the whole table" in limits
+    assert "lease" not in limits
+
+
 @pytest.mark.parametrize("page", DOC_PAGES)
 def test_doc_page_samples_run(page: str, tmp_path: Path):
     """Every python sample on the page runs and prints what the page shows.

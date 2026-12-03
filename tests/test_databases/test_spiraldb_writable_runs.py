@@ -1536,21 +1536,43 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
     append = fake.FakeKeyedTable.append
     attempted: list[list[int]] = []
 
-    def refuse_total_8(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+    def trace_results(table: fake.FakeKeyedTable, batch: pa.Table) -> list[int]:
         record = spiral_database_identity.read_table_identity_metadata(
             table.get_metadata()
         )
-        if record is not None and record.path[-1] == "rdb_v1":
-            totals = [
-                value
-                for column in batch.columns
-                for value in column.to_pylist()
-                if value in (6, 8, 10)
-            ]
+        if record is None or record.path[-1] != "rdb_v1":
+            return []
+        return [
+            value
+            for column in batch.columns
+            for value in column.to_pylist()
+            if value in (6, 8, 10)
+        ]
+
+    def record_per_row_append(
+        table: fake.FakeKeyedTable, batch: pa.Table
+    ) -> fake.FakeKeyedTable:
+        totals = trace_results(table, batch)
+        if totals:
+            attempted.append(totals)
+        return append(table, batch)
+
+    def refuse_total_8(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        totals = trace_results(table, batch)
+        if totals:
             attempted.append(totals)
             if 8 in totals:
                 raise fake.SpiralError("permanent failure writing total=8")
         return append(table, batch)
+
+    reference_job = _job(_database("per-row"), order=order)
+    with monkeypatch.context() as patch:
+        patch.setattr(node_run, "batches_node_commits", lambda _node: False)
+        patch.setattr(fake.FakeKeyedTable, "append", record_per_row_append)
+        _ = reference_job.nodes[target].run()
+    reference = [total for (total,) in attempted]
+    assert sorted(reference) == [6, 8, 10]
+    attempted.clear()
 
     job = _job(_database(), order=order)
     with monkeypatch.context() as patch:
@@ -1559,21 +1581,28 @@ def test_a_permanent_result_failure_keeps_the_rows_before_it(
             _ = job.nodes[target].run()
     # One batch of three, then one row at a time up to the failing row.
     batch, *single = attempted
-    assert sorted(batch) == [6, 8, 10]
-    failure = batch.index(8)
-    assert single == [[total] for total in batch[: failure + 1]]
-    kept = sorted(batch[:failure])
+    assert batch == reference
+    failure = reference.index(8)
+    assert single == [[total] for total in reference[: failure + 1]]
+    kept = sorted(reference[:failure])
     fresh = _database()
     stored = {
         path[-1]: table
         for path in fresh.list_table_paths()
-        if (table := fresh.get_all_records(path)) is not None
+        if (table := fresh.get_all_records(path, record_id_column="result_id"))
+        is not None
     }
     results = stored.get("rdb_v1")
     totals = [] if results is None else cast("list[int]", results["total"].to_pylist())
     assert sorted(totals) == kept
     records = stored.get("pdb_v2")
-    assert (0 if records is None else records.num_rows) == len(kept)
+    result_ids = (
+        [] if results is None else cast("list[bytes]", results["result_id"].to_pylist())
+    )
+    referenced_ids = (
+        [] if records is None else cast("list[bytes]", records["__data_id"].to_pylist())
+    )
+    assert sorted(referenced_ids) == sorted(result_ids)
     assert stored["sdb_v2"].num_rows == 3
     # A recovery run can open a new scope after the failure.
     with database_writes([fresh]):
