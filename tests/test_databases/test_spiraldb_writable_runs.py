@@ -2390,12 +2390,10 @@ def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
     """A cached source over another job's stored results, with a fixed cache path its
     database cannot store (a path too deep for a SQLite database; a duration tag on a
     writable SpiralDB database). Its cache path is used once (a direct read, which
-    fails at the write), then the
-    origin's slot is rebound, which sets that path aside: the source serves the live
-    rows and writes no cache table. A run over it completes as it did before the
-    preflight existed, and nothing is written to the set-aside path; without the
-    rebind the same run is refused, and a direct read fails at its write as it
-    always did."""
+    fails at the write), then the origin's slot is rebound. The rebind sets that path
+    aside, so the next run serves the latest live row per lineage and writes no cache
+    table. Before the rebind, preflight refuses the run and a direct read fails at its
+    write."""
     rows = _rows().append_column(
         pa.field("elapsed", pa.duration("us"), nullable=False),
         pa.array([1, 2, 3], type=pa.duration("us")),
@@ -2453,10 +2451,11 @@ def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
     )
     _ = origin.run()
     _ = _run(job, entry)
-    # The live rows: every result stored for the origin node, both bindings.
+    # Both bindings share the same upstream lineage. The derived source selects
+    # the latest stored result for each row (ITL-1564).
     stored = origin.nodes["combine"].as_source().as_table()["total"].to_pylist()
     totals = job.nodes["selected"].as_table()["total"].to_pylist()
-    assert sorted(totals) == sorted(stored) and len(totals) == 6
+    assert sorted(totals) == sorted(stored) == [15, 26, 37]
     assert cache.list_table_paths() == []
     if unstorable == "SpiralDB column":
         assert _database_tables("cache") == []
