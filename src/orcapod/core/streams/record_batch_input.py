@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import weakref
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 from orcapod.channels import ChannelClosed
@@ -66,15 +66,25 @@ class InputChannel:
     directly.
     """
 
-    def __init__(self, stream: StreamProtocol, feed: BatchFeed) -> None:
+    def __init__(
+        self,
+        stream: StreamProtocol,
+        feed: BatchFeed,
+        *,
+        batch_streams: Callable[[Sequence[pa.RecordBatch]], StreamProtocol]
+        | None = None,
+    ) -> None:
         """Make an input channel; use ``open_channel`` or ``open_reader``.
 
         Args:
             stream: The stream whose rows the channel delivers: its description.
             feed: Where the record batches come from.
+            batch_streams: The maker of streams of its batches, shared by the readers
+                of one output channel; ``None`` makes one for this channel.
         """
         self._stream = stream
         self._feed = feed
+        self._batch_streams = batch_streams
         self._received = 0
         # The producer's end was reached (the feed returned ``None``).
         self._ended = False
@@ -311,6 +321,23 @@ class InputChannel:
             f"The input channel of {_named(self._stream)} was closed before its "
             + "producer completed; it has no complete input to give."
         )
+
+    def batch_streams(self) -> Callable[[Sequence[pa.RecordBatch]], StreamProtocol]:
+        """Makes streams of some of this channel's record batches (``BatchStreams``).
+
+        Each call of the maker gives exactly what ``stream_from_batches`` gives for
+        its batches and this channel's stream; the description is read once, by the
+        first stream made (once per output channel for all its readers).
+
+        Returns:
+            The maker.
+        """
+        if self._batch_streams is None:
+            # Imported here, as in ``_to_stream``: the operators sit above the streams.
+            from orcapod.core.operators.static_output_pod import BatchStreams
+
+            self._batch_streams = BatchStreams(self._stream)
+        return self._batch_streams
 
     def to_stream(self) -> Coroutine[Any, Any, StreamProtocol]:
         """Return what the channel delivers, as a stream: the one such conversion.

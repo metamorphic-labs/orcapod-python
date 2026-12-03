@@ -29,6 +29,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from orcapod import contexts
+from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.nodes.provenance_methods import ProvenanceMethods
 from orcapod.core.data_tags import (
     mark_data_tags,
@@ -87,6 +88,7 @@ from orcapod.contexts.stored import (
     data_context_field,
     find_stale_tables,
     require_storable,
+    require_storable_path,
     keep_rows_of_data_context,
     require_same_data_context,
     describe_database_table,
@@ -130,6 +132,10 @@ def _stored_only_fields() -> "tuple[pa.Field[Any], pa.Field[Any]]":
 
 
 if TYPE_CHECKING:
+    from orcapod.protocols.core_protocols.streams import (
+        RecordBatchInput,
+        RecordBatchOutput,
+    )
     from orcapod.protocols.observability_protocols import ExecutionObserverProtocol
 
 
@@ -596,13 +602,15 @@ class OperatorNodeBase(StreamBase):
         """
         if self._operator is None:
             return self._stored_pipeline_path
-        if self._node_identity_path_cache is not None:
+        isolated = isolating_identity_hashes()
+        if not isolated and self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
         # Hashes inside a path are bare hex digests: a label never enters a name.
         path = self.node_uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope != "pipeline_hash":
             return path + (f"instance:{self.content_hash().to_hex()}",)
-        self._node_identity_path_cache = path
+        if not isolated:
+            self._node_identity_path_cache = path
         return path
 
     @property
@@ -1058,8 +1066,8 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
 
         With caching on, checks the cache's own columns (``__node_content_hash``,
         ``__data_context``, and the entry id and insertion time every row is stored
-        with, ``_stored_only_fields``); the operator's output columns are checked
-        when they are written. Nothing is computed and nothing changes.
+        with, ``_stored_only_fields``). For writable SpiralDB, it also checks the
+        output columns whose Arrow types are known without reading rows.
 
         Args:
             pipeline_database: The database for the cache.
@@ -1071,6 +1079,12 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         if cache_mode == CacheMode.OFF:
             return
+        require_database_keeps_marker(pipeline_database, stream_data_tags(self))
+        require_storable_path(
+            pipeline_database, lambda: self._stored_table_path, node_label=self.label
+        )
+        from orcapod.databases.spiraldb_write_scope import writable_connectors
+
         try:
             require_storable(
                 pipeline_database,
@@ -1082,6 +1096,10 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                     ]
                 ),
             )
+            if writable_connectors((pipeline_database,)):
+                output = self._typed_zero_row_table()
+                if output is not None:
+                    require_storable(pipeline_database, output.schema)
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
@@ -1110,14 +1128,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, cache_mode)
-        if cache_mode != CacheMode.OFF:
-            # A stored table states its data-tags; refuse a database that
-            # cannot, before anything runs or is written (ITL-1019).
-            require_database_keeps_marker(pipeline_database, stream_data_tags(self))
-
-        # A database that cannot store the cache refuses it now, before anything
-        # runs or changes (ITL-1162).
         self.require_storable_tables(pipeline_database, cache_mode)
+        self._attach_databases(pipeline_database, cache_mode)
+
+    def _attach_databases(
+        self, pipeline_database: ArrowDatabaseProtocol, cache_mode: CacheMode
+    ) -> None:
+        """Install a database and cache mode that have passed attachment checks."""
         self._skipped_rows_reported = False
         self._stale_tables_checked = False
         self._row_count_checked = False
@@ -2634,3 +2651,160 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
                 # A close that raises or is cancelled fails the run: no rows.
                 self.clear_cache()
                 raise
+
+    async def async_execute_batches(
+        self,
+        inputs: Sequence[RecordBatchInput],
+        output: RecordBatchOutput,
+        *,
+        observer: "ExecutionObserverProtocol | None" = None,
+        load_only: bool = False,
+    ) -> None:
+        """Run the node over input channels of Arrow record batches (ITL-1347, stage 5a).
+
+        The record-batch form of ``async_execute``, for a unary operator whose every
+        output row comes from one input row (``ROW_BY_ROW``) or that reads its whole
+        input first (a barrier), in a job's async run. Everything ``async_execute``
+        does is done here, at the same points: the loaded and restricted-cache
+        refusals, the observer hooks, ``REPLAY`` (the stored rows sent while every
+        input is read to its end), the data-context check of a ``LOG`` node before the
+        first batch, the kept output, the ``LOG`` store and the modified time.
+
+        The operator runs its record-batch form (``async_execute_batches``): a
+        row-by-row operator sends each input batch's result as it arrives, a barrier
+        reads all of its input first (``InputChannel.to_stream``). The kept output is
+        what was sent (``output.result()``, the output retains its batches). A
+        failure of an input's producer, also one after its last batch (its store,
+        modified time or end hook), reaches the operator as ``UpstreamFailedError``,
+        never as a normal end: the producer's output holds its end until its node's
+        work succeeded (``hold_end``). The operator then fails, so the node keeps and
+        stores nothing, by construction. A failure or cancellation fails ``output``
+        (also once closed, while it holds its end) and closes every input.
+
+        Args:
+            inputs: The input channels, one per upstream, in the operator's order.
+            output: The node's output channel (retaining); its stream is this node.
+            observer: Optional execution observer for hooks.
+            load_only: As for ``execute``: a ``LOG`` node stores nothing (ITL-1095).
+
+        Raises:
+            ValueError: If the node caches (``LOG`` or ``REPLAY``) and a source
+                feeding its ``upstreams`` is restricted (ITL-1218); nothing is
+                read or written, and the output fails.
+        """
+        from orcapod.core.operators.static_output_pod import close_inputs
+        from orcapod.pipeline.observer import NoOpObserver
+        from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
+
+        try:
+            # A loaded node runs only in a load-only run, with its rebuilt operator.
+            if self._loaded and (not load_only or self._operator is None):
+                raise self._cannot_compute_error()
+            refuse_restricted_operator_cache(self, self._cache_mode)
+        except BaseException as error:
+            output.fail(error)
+            await close_inputs(inputs, error)
+            raise
+
+        obs = observer if observer is not None else NoOpObserver()
+        try:
+            require_current_outputs(self)
+            node_label = self.label
+            node_hash = self.content_hash().to_string()
+            ctx_obs = obs.contextualize(*self.node_identity_path)
+            ctx_obs.on_node_start(node_label, node_hash)
+            self._run_load_only = load_only
+
+            if (
+                self._pipeline_database is not None
+                and self._cache_mode == CacheMode.REPLAY
+            ):
+                await self._replay_batches(inputs, output)
+                ctx_obs.on_node_end(node_label, node_hash)
+                await output.close()
+                return
+
+            should_store = (
+                not load_only
+                and self._pipeline_database is not None
+                and self._cache_mode == CacheMode.LOG
+            )
+            if should_store:
+                # Batches are sent while the operator runs, so an input this node
+                # will refuse to store must be refused before the first batch leaves.
+                for input_stream in self._input_streams:
+                    require_same_data_context(
+                        input_stream.data_context_key, self.data_context_key
+                    )
+            operator = cast(StaticOutputOperatorPod, self._operator)
+            # The operator closes its inputs, then the output, once it is done; it
+            # fails the output if it fails. The output holds its end from its readers
+            # until the orchestrator releases it after this method returned: a failure
+            # of the bookkeeping below fails the output, and a reader raises
+            # ``UpstreamFailedError``, never ends normally (e7).
+            await operator.async_execute_batches(inputs, output)
+            kept = output.result()
+            if kept.as_table(columns=ZERO_ROW_INPUT_COLUMNS).num_rows:
+                self._cached_output_stream = kept
+                if should_store:
+                    self._store_output_stream(kept)
+            else:
+                # A completed run with no rows keeps the operator's result over its
+                # inputs with no rows, typed as their rows are (ITL-1080, ITL-912), in
+                # the column order of a run with rows (ITL-1131). Nothing is stored.
+                empty_result = operator.process(
+                    *(
+                        StaticOutputOperatorPod._materialize_upstream(
+                            [], channel.stream, zero_rows=True
+                        )
+                        for channel in inputs
+                    )
+                )
+                _ = list(empty_result.iter_data())
+                self._cached_output_stream = (
+                    StaticOutputOperatorPod._zero_rows_in_row_order(empty_result)
+                )
+            self._update_modified_time()
+            ctx_obs.on_node_end(node_label, node_hash)
+        except BaseException as error:
+            # A run that raised or was cancelled defines no rows; no reader takes the
+            # output for complete.
+            self.clear_cache()
+            output.fail(error)
+            await close_inputs(inputs, error)
+            raise
+
+    async def _replay_batches(
+        self, inputs: Sequence[RecordBatchInput], output: RecordBatchOutput
+    ) -> None:
+        """``REPLAY`` in the record-batch form: send the stored rows, reading every
+        input to its end meanwhile, so the upstream nodes run over every row, as with
+        the sync orchestrator.
+
+        The stored rows are sent as ``execute`` hands them on (the stored table, under
+        this node's identity). The node is stamped once every input has ended.
+        """
+        from orcapod.core.operators.static_output_pod import close_inputs
+
+        async def read_to_end(channel: RecordBatchInput) -> None:
+            """Read ``channel`` to its end, discarding its batches; an input's
+            failure (``UpstreamFailedError``) is raised, which is why the replay
+            awaits these reads after it has sent every stored batch."""
+            async for _ in channel:
+                pass
+
+        reads = [asyncio.ensure_future(read_to_end(channel)) for channel in inputs]
+        try:
+            self._replay_from_cache()
+            assert self._cached_output_stream is not None
+            table = self._cached_output_stream.as_table(columns=ZERO_ROW_INPUT_COLUMNS)
+            for batch in table.to_batches():
+                if batch.num_rows:
+                    await output.send(batch)
+            _ = await asyncio.gather(*reads)
+            self._update_modified_time()
+        finally:
+            for read in reads:
+                _ = read.cancel()
+            _ = await asyncio.gather(*reads, return_exceptions=True)
+        await close_inputs(inputs)

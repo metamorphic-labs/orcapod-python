@@ -1585,6 +1585,11 @@ def test_live_derived_source_refuses_a_wrapped_foreign_slot(
         def pinned_snapshot(self) -> SourceProtocol | None:
             return None
 
+        def snapshot_batch_streams(self) -> Iterator[StreamProtocol] | None:
+            """None: this slot implements the source protocol for the test, with no
+            per-batch snapshot read."""
+            return None
+
         def to_config(
             self, db_registry: DatabaseRegistryProtocol | None = None
         ) -> dict[str, Any]:

@@ -50,6 +50,7 @@ from orcapod.core.streams.view import (
 from orcapod.contexts.stored import (
     data_context_field,
     require_storable,
+    require_storable_record_path,
     keep_rows_of_data_context,
     require_same_data_context,
     account_for_stale_tables,
@@ -508,10 +509,8 @@ class CachedSource(RootSource):
             self._cache_path_prefix, self._source.content_hash().to_hex()
         )
 
-    @property
-    def _cache_table_base_path(self) -> tuple[str, ...]:
+    def _cache_table_base_path(self, path: tuple[str, ...]) -> tuple[str, ...]:
         """Scope a fixed path by its tag-copy mapping before adding the layout."""
-        path = self._unversioned_cache_path
         # A loaded automatic cache also has a saved path, but its content hash
         # already distinguishes tag-copy mappings.
         if self._cache_path_given and (copies := self._cache_tag_copies):
@@ -521,6 +520,10 @@ class CachedSource(RootSource):
             return (*path, f"tag_copies_{digest.to_hex()}")
         return path
 
+    def _cache_table_path(self, base_path: tuple[str, ...]) -> tuple[str, ...]:
+        """Build the stored path from a known or pending base path."""
+        return self._cache_table_base_path(base_path) + (SOURCE_DB_SCHEMA_VERSION,)
+
     @property
     def cache_path(self) -> tuple[str, ...]:
         """Cache table path ending in the layout version.
@@ -528,7 +531,54 @@ class CachedSource(RootSource):
         An automatic path is scoped to the source's content hash. An explicit
         path adds a component for a nonempty tag-copy mapping.
         """
-        return self._cache_table_base_path + (SOURCE_DB_SCHEMA_VERSION,)
+        return self._cache_table_path(self._unversioned_cache_path)
+
+    def require_storable_cache(self) -> None:
+        """Refuse a cache database that cannot store this source's cache table.
+
+        Called by a run before it takes a lease or writes anything
+        (``node_run.preflight_run_writes``). The cache table's path is checked on every
+        database that declares a path limit (a connector database, whatever its
+        backend; ITL-1871); a writable SpiralDB cache is also checked against the
+        source's Arrow types when they are known without reading rows. Nothing is read
+        or written.
+
+        Raises:
+            ValueError: If the cache table's path is deeper than the database allows,
+                naming this source.
+            UnstorableColumnError: If the database cannot store a column, naming this
+                source.
+        """
+        from orcapod.databases.spiraldb_write_scope import writable_connectors
+
+        database = self._cache_database
+        # As every read of this source does first: a rebound wrapped source sets its
+        # earlier cache path aside.
+        _ = self._refresh_source_bindings()
+        schema_needs_io = schema_requires_io(self._source, ColumnConfig())
+        if self._explicit_cache_path is None and schema_needs_io:
+            # An unpolled source may have to fetch rows to compute its hash.
+            # The hash is one path component regardless of its value.
+            path = self._cache_table_path(
+                _automatic_cache_path(self._cache_path_prefix, "<pending>")
+            )
+        else:
+            path = self._cache_path_unless_set_aside()
+            if path is None:
+                # The run serves the live rows and writes no cache table.
+                return
+        try:
+            require_storable_record_path(database, lambda: path)
+        except ValueError as exc:
+            raise ValueError(f"Cached source {self.label!r}: {exc}") from exc
+        if schema_needs_io or not writable_connectors((database,)):
+            return
+        try:
+            for schema in typed_arrow_schemas(self._source):
+                require_storable(database, schema)
+        except UnstorableColumnError as exc:
+            exc.add_context(node_label=self.label)
+            raise
 
     def _account_for_stale_tables(self) -> None:
         """Report, once per source object, cache tables of another layout.
@@ -546,7 +596,7 @@ class CachedSource(RootSource):
         account_for_stale_tables(
             find_stale_tables(
                 self._cache_database,
-                name_path=self._cache_table_base_path
+                name_path=self._cache_table_base_path(self._explicit_cache_path)
                 if self._explicit_cache_path is not None
                 else self._cache_path_prefix + ("source",),
             ),
@@ -919,6 +969,14 @@ class CachedSource(RootSource):
         }
 
     @override
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """``None``: a ``CachedSource`` has no per-batch snapshot read of its own, so a job's
+        async route reads it whole (ITL-1347, stage 5a). It answers for itself, never
+        by asking what it wraps.
+        """
+        return None
+
+    @override
     def check_for_new_data(self) -> bool:
         """Check the wrapped source; move only if the next read shows new rows (ITL-1102).
 
@@ -993,10 +1051,19 @@ class CachedSource(RootSource):
         self._update_modified_time()
         return True
 
+    def _cache_path_unless_set_aside(self) -> tuple[str, ...] | None:
+        """The cache path a read or write uses now, or ``None`` when an earlier binding
+        of the wrapped source owns it: the live rows are then used and no cache table
+        is read or written. Read by ``_cache_path_for_io`` and by the run's preflight
+        (``require_storable_cache``), so both decide alike.
+        """
+        path = self.cache_path
+        return None if path in self._previous_cache_paths else path
+
     def _cache_path_for_io(self) -> tuple[str, ...] | None:
         """Use live rows when a fixed path would mix two bindings in storage."""
-        path = self.cache_path
-        if path in self._previous_cache_paths:
+        path = self._cache_path_unless_set_aside()
+        if path is None:
             return None
         if self._source_bindings:
             self._active_cache_path = path

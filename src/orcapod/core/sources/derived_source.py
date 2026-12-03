@@ -55,6 +55,8 @@ from orcapod.utils import arrow_utils, schema_utils
 from orcapod.utils.provisional import provisional_class_name
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.core.nodes.operator_node import OperatorJobNode
     from orcapod.core.streams.arrow_table_stream import ArrowTableStream
@@ -1065,6 +1067,14 @@ class DerivedSource(RootSource):
         self._cached_stream = stream if stream.as_table().num_rows else None
         self._origin_seen = seen
         return stream
+
+    @override
+    def snapshot_batch_streams(self) -> "Iterator[StreamProtocol] | None":
+        """``None``: a ``DerivedSource`` has no per-batch snapshot read of its own, so a job's
+        async route reads it whole (ITL-1347, stage 5a). It answers for itself, never
+        by asking what it wraps.
+        """
+        return None
 
     @override
     def check_for_new_data(self) -> bool:

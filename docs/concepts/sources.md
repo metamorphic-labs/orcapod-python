@@ -34,8 +34,20 @@ hashing) and produces the final immutable stream.
 | `DictSource` | `list[dict]` | Each dict becomes one (Tag, Data) pair |
 | `ListSource` | `list[Any]` | Each element stored under the data column given by `name`; the tag defaults to `element_index` |
 | `DataFrameSource` | Pandas or Polars `DataFrame` | Converts via Arrow |
-| `CSVSource` | File path (string) | Reads CSV into Arrow |
+| `CSVSource` | File path | Reads CSV into Arrow |
 | `DeltaTableSource` | Directory path | Reads Delta Lake table |
+
+CSV, Delta, and SQLite sources accept strings and path-like objects such as
+`pathlib.Path`. A local path is resolved once, when the source is built, following
+symbolic links: the first read and every later check open that file or table, even
+if the working directory changes. Saved jobs keep the supplied path text. When a
+job is loaded, a relative path is interpreted from the working directory at load
+time.
+
+CSV and SQLite sources read local file-system paths only. A URI (a scheme followed
+by `://`, such as `s3://bucket/data.csv`, or SQLite's `file:` form) raises
+`ValueError` when the source is built. Delta also accepts table URIs such as
+`s3://bucket/table` and passes them to `deltalake` unchanged.
 
 `orcapod.sources` also provides database-backed sources (`SQLiteTableSource`,
 `PostgreSQLTableSource`, `SpiralDBTableSource`) and `PollingSource` for data that arrives over
@@ -521,7 +533,7 @@ trial_schema = pa.schema(
     ]
 )
 trials = CSVSource(
-    str(csv_dir / "trials.csv"),
+    csv_dir / "trials.csv",
     tag_columns=["session", "trial"],
     tag_only_columns=True,
     schema=trial_schema,

@@ -33,6 +33,7 @@ import polars as pl
 import pyarrow as pa
 
 from orcapod import contexts
+from orcapod.core.base import isolating_identity_hashes
 from orcapod.core.result_cache import read_stored_result_table
 from orcapod.core.output_bindings import (
     OutputBindings,
@@ -64,7 +65,9 @@ from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     StreamBase,
     check_head_size,
+    schema_requires_io,
     short_stream_repr,
+    typed_arrow_schemas,
 )
 from orcapod.core.streams.view import (
     BLUEPRINT_NOTE,
@@ -104,6 +107,7 @@ from orcapod.contexts.stored import (
     report_rows_of_other_data_contexts,
     report_unexpected_row_count,
     require_storable,
+    require_storable_path,
 )
 from orcapod.utils.database_errors import (
     commit_best_effort,
@@ -716,14 +720,16 @@ class FunctionNodeBase(StreamBase):
                     f"instance:{self.content_hash().to_hex()}",
                 )
             return self._stored_pipeline_path
-        if self._node_identity_path_cache is not None:
+        isolated = isolating_identity_hashes()
+        if not isolated and self._node_identity_path_cache is not None:
             return self._node_identity_path_cache
         pf = self._function_pod
         # Hashes inside a path are bare hex digests: a label never enters a name.
         path = pf.uri + (f"schema:{self.pipeline_hash().to_hex()}",)
         if self._table_scope != "pipeline_hash":
             return path + (f"instance:{self.content_hash().to_hex()}",)
-        self._node_identity_path_cache = path
+        if not isolated:
+            self._node_identity_path_cache = path
         return path
 
     @property
@@ -1001,6 +1007,9 @@ class FunctionNodeBase(StreamBase):
                 persistent result database or an ephemeral one).
 
         Raises:
+            ValueError: If a result table's path (in ``result_database`` or a
+                function's own result database) is deeper than its database allows,
+                naming this node.
             UnstorableColumnError: If the database cannot store a column, naming
                 this node.
         """
@@ -1013,6 +1022,9 @@ class FunctionNodeBase(StreamBase):
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
+        except ValueError as exc:
+            # A result table's path deeper than its database allows (ITL-1871).
+            raise ValueError(f"Node {self.label!r}: {exc}") from exc
 
     @abstractmethod
     def set_ephemeral_database(self, database: "ArrowDatabaseProtocol | None") -> None:
@@ -1740,6 +1752,11 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         if self._function_pod is None:
             return
+        require_storable_path(
+            pipeline_database,
+            lambda: self._versioned_pipeline_path,
+            node_label=self.label,
+        )
         # A table must state its data-tags (ITL-1019): a database that cannot
         # is refused first, with the two ways out, as ``attach_databases`` refuses it.
         require_database_keeps_marker(
@@ -1748,8 +1765,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         if result_database is None:
             result_database = pipeline_database.at("_result")
         self.require_storable_results(result_database)
+        from orcapod.databases.spiraldb_write_scope import writable_connectors
+
         try:
             require_storable(pipeline_database, _pipeline_meta_schema())
+            if writable_connectors((pipeline_database,)) and not schema_requires_io(
+                self._input_stream, ColumnConfig()
+            ):
+                tags, _ = typed_arrow_schemas(self._input_stream)
+                require_storable(pipeline_database, tags)
         except UnstorableColumnError as exc:
             exc.add_context(node_label=self.label)
             raise
@@ -1796,6 +1820,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.require_storable_tables(pipeline_database, result_database)
         if ephemeral_database is not None:
             self.require_storable_results(ephemeral_database)
+        self._attach_databases(pipeline_database, result_database)
+        if ephemeral_database is not None:
+            self.set_ephemeral_database(ephemeral_database)
+
+    def _attach_databases(
+        self,
+        pipeline_database: ArrowDatabaseProtocol | None,
+        result_database: ArrowDatabaseProtocol | None,
+    ) -> None:
+        """Install the validated pipeline and result databases."""
         # Another database has its own tables of other generations to account for.
         self._stale_tables_checked = False
         self._current_tables_checked = False
@@ -1812,11 +1846,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 result_database = pipeline_database.at("_result")
 
             if self._function_pod is not None:
-                # A table must state its data-tags: refuse a database that
-                # cannot, before anything is written (ITL-1019).
-                require_database_keeps_marker(
-                    pipeline_database, fall_through_tags(self._function_pod)
-                )
                 # Normal path: wrap in CachedFunctionPod for compute + cache.
                 # A fall-through pod's results are its plain pod's (ITL-1023).
                 self._cached_function_pod = CachedFunctionPod(
@@ -1844,9 +1873,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.clear_cache()
             self._invalidate_content_hash_cache()
             self._invalidate_pipeline_hash_cache()
-
-        if ephemeral_database is not None:
-            self.set_ephemeral_database(ephemeral_database)
 
     # ------------------------------------------------------------------
     # from_descriptor — read-only stub for loaded jobs
