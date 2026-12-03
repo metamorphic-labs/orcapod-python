@@ -695,7 +695,7 @@ def test_the_lease_raises_no_keyed_table_deprecation() -> None:
         )
         _, again = take_lease(connector, "third")
         again()
-        release()  # cleared already: its release reopens it by id and finds it released
+        release()  # cleared already: writing the same marker is harmless
     # The SDK itself still warns on an open Orcapod did not make.
     with pytest.warns(DeprecationWarning, match="Keyed tables are deprecated"):
         _ = fake.FakeClient().keyed_table("p", "d", _lease_tables()[0])
