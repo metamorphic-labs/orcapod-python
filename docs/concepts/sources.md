@@ -1160,10 +1160,10 @@ This sample needs a SpiralDB service. The test suite runs it against a fake Spir
 
 **A reference is hashed by its entry's content.** The hash of a reference is the hash of
 the entry it names (its value, bit for bit, and its encoding's extension name and
-parameters), not of the reference's fields. So when a run's check (`check_for_new_data()`)
-pins a newer version of the table, a function pod computes again only for the entries whose
-content changed: an entry that is the same in both versions has the same hash, and its
-stored result is used. Hashing needs the content, so a job first reads the entries it is
+parameters), not of the reference's fields. When a run's check (`check_for_new_data()`)
+pins a newer table version, unchanged entry content keeps the same hash. The function pod
+can reuse a stored result when all inputs used for cache lookup also match, including plain
+inputs such as `rate`. Hashing needs the content, so a job first reads the entries it is
 about to hash, together: one SpiralDB scan per table version for the rows a function node
 takes at once (all its input rows on the synchronous path and in a load-only run,
 `run(load_only=True)`, on either path; when an asynchronous run executes, the rows that

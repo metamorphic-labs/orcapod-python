@@ -1727,6 +1727,11 @@ def test_a_returned_reference_to_a_missing_entry_fails_its_row(
         assert any(
             isinstance(e, SpiralDBEntryMissingError) for e in _error_chain(raised.value)
         )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            job.run(load_only=True)
+            table = job.nodes["pick"].as_table()
+        assert sorted(table.column("id").to_pylist()) == [0, 1]
         return
     summary = _run(job, orchestrator, error_policy)
     assert summary.nodes["pick"].failed == 1
@@ -1882,6 +1887,29 @@ def test_the_documented_sample_runs(
     assert summary.nodes["summarize"].failed == 0
     assert sum(s.key_ranges for s in _entry_scans()) == 3
 
+    items = namespace["items"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        original = items.as_table()
+        before = {name: _entries(original, name) for name in ("vector", "embeddings")}
+        _rewrite_column([True, True, True], "rate", pa.array([1.0, 1.5, 2.5]))
+        assert items.check_for_new_data()
+        updated = items.as_table()
+        for name, entries in before.items():
+            assert [entry.content_hash() for entry in entries] == [
+                entry.content_hash() for entry in _entries(updated, name)
+            ]
+        refreshed = _run(job, orchestrator).nodes["summarize"]
+        result = job.nodes["summarize"].as_table()
+    assert (refreshed.computed, refreshed.reused) == (1, 2)
+    assert dict(
+        zip(
+            result.column("count").to_pylist(),
+            result.column("first_norm").to_pylist(),
+            strict=True,
+        )
+    ) == {10: 1.5, 20: 3.375, 30: 0.3125}
+
 
 # --------------------------------------------------------------------------------------
 # CodeRabbit on 4ce0a09 (PR 680).
@@ -2001,6 +2029,51 @@ def test_a_repeated_input_does_not_reuse_a_result_that_failed_its_hash(
         "0": ["data_end"],
     }
     assert sorted(calls) == [0, 1]
+
+
+def test_sync_cache_exposes_held_results_only_after_recording(
+    stored: dict[str, Any], tmp_path: Path
+):
+    """An observer sees neither a valid nor a missing result before hashing."""
+    entry = _entries(_table(_source()), "vector")[0]
+    calls: list[int] = []
+    job = _picking_job(tmp_path, [entry, _missing_reference(entry), entry], calls)
+    node = job.nodes["pick"]
+    instances: dict[int, bytes] = {}
+    seen: dict[str, set[int]] = {}
+
+    class ReadsCache(_Events):
+        """Record what the cache exposes during each row event."""
+
+        def snapshot(self, event: str) -> None:
+            """Read the results for every instance seen so far."""
+            found = node.get_cached_results(list(instances.values()))
+            seen[event] = {row for row, eid in instances.items() if eid in found}
+
+        def on_data_start(self, label: str, tag: Any, data: Any) -> None:
+            if label == "pick":
+                row = tag.as_dict()["id"]
+                instances[row] = node.compute_instance_id(tag, data)
+                self.snapshot(f"start {row}")
+
+        def on_data_end(self, label: str, tag: Any, *args: Any, **kwargs: Any) -> None:
+            if label == "pick":
+                self.snapshot(f"end {tag.as_dict()['id']}")
+
+        def on_data_crash(self, label: str, tag: Any, data: Any, exc: Any) -> None:
+            if label == "pick":
+                self.snapshot(f"crash {tag.as_dict()['id']}")
+
+    summary = _run_observed(job, "sync", "continue", ReadsCache())
+    assert summary.nodes["pick"].failed == 1
+    assert seen == {
+        "start 0": set(),
+        "start 1": set(),
+        "start 2": set(),
+        "end 0": {0},
+        "crash 1": {0},
+        "end 2": {0, 2},
+    }
 
 
 def test_a_fatal_error_keeps_the_records_of_the_rows_held_before_it(
@@ -2721,7 +2794,7 @@ def test_an_async_record_write_failure_ends_a_held_row_in_a_crash(
     assert events.terminal("pick").get("1") == ["data_crash"]
 
 
-@pytest.mark.parametrize("failure", ["record", "hash"])
+@pytest.mark.parametrize("failure", ["record", "record_validation", "hash"])
 def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
     stored: dict[str, Any],
     tmp_path: Path,
@@ -2736,7 +2809,7 @@ def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
     from orcapod import PipelineJob
     from orcapod.core.nodes.function_node import FunctionJobNode
     from orcapod.databases import DeltaTableDatabase
-    from orcapod.errors import OrcapodDatabaseError
+    from orcapod.errors import InputValidationError, OrcapodDatabaseError
     from orcapod.sources import DictSource
 
     entries = _entries(_table(_source()), "vector")
@@ -2756,16 +2829,20 @@ def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
     job = PipelineJob(name="seen", database=DeltaTableDatabase(tmp_path / "db"))
     with job:
         pick.pod(source, label="pick")
-    if failure == "record":
+    error_type = (
+        InputValidationError if failure == "record_validation" else OrcapodDatabaseError
+    )
+    if failure != "hash":
         real = FunctionJobNode._add_pipeline_record  # pyright: ignore[reportPrivateUsage]
 
         def failing_second(self: Any, tag: Any, *args: Any, **kwargs: Any) -> Any:
             if tag.as_dict()["id"] == 1:
-                raise OrcapodDatabaseError("synthetic record failure")
+                raise error_type("synthetic record failure")
             return real(self, tag, *args, **kwargs)
 
         monkeypatch.setattr(FunctionJobNode, "_add_pipeline_record", failing_second)
     seen: dict[str, dict[str, Any]] = {}
+    crashes: list[Exception] = []
 
     class Seen(_Events):
         def on_data_start(self, node: str, tag: Any, data: Any) -> None:
@@ -2774,18 +2851,27 @@ def test_an_async_held_row_crashes_with_the_input_its_start_was_reported_with(
 
         def on_data_crash(self, node: str, tag: Any, data: Any, exc: Any) -> None:
             if node == "pick" and tag.as_dict()["id"] == 1:
+                crashes.append(exc)
                 seen["crash"] = data.as_dict()
+                if failure == "record_validation":
+                    raise RuntimeError("synthetic crash observer failure")
 
-    if failure == "record":
+    if failure != "hash":
         with pytest.raises(BaseException) as raised:
             _run_observed(job, "async", "continue", Seen())
         assert any(
-            isinstance(e, OrcapodDatabaseError) and "synthetic record failure" in str(e)
+            isinstance(e, error_type) and "synthetic record failure" in str(e)
             for e in _error_chain(raised.value)
         )
     else:
         summary = _run_observed(job, "async", "continue", Seen())
         assert summary.nodes["pick"].failed == 1
+    assert len(crashes) == 1
+    if failure == "record_validation":
+        assert any(
+            "synthetic crash observer failure" in note
+            for note in getattr(crashes[0], "__notes__", [])
+        )
     assert seen["start"] == {"slot": 1, "count": 1}
     assert seen["crash"] == seen["start"]
 
@@ -2818,6 +2904,54 @@ def test_a_hash_that_aborts_a_sync_batch_ends_every_row_held_behind_it(
         "1": ["data_crash"],
         "2": ["data_crash"],
     }
+    assert events.ends_last("pick")
+
+
+@pytest.mark.parametrize("error_policy", ["continue", "fail_fast"])
+def test_a_sync_node_end_observer_cannot_replace_the_hash_failure(
+    stored: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_policy: str,
+):
+    """Preserve the original error in both the abort and fail-fast paths."""
+    import orcapod.core.sources.spiraldb_entries as spiraldb_entries
+
+    entry = _entries(_table(_source()), "vector")[0]
+
+    def broken_scan(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("synthetic scan failure")
+
+    if error_policy == "continue":
+        spiraldb_entries.clear_entry_cache()
+        monkeypatch.setattr(spiraldb_entries, "scan_keys", broken_scan)
+    else:
+        entry = _missing_reference(entry)
+
+    class FailsOnEnd(_CountingEvents):
+        """Record the node's end before raising from its observer."""
+
+        def on_node_end(self, node: str, *args: Any, **kwargs: Any) -> None:
+            super().on_node_end(node, *args, **kwargs)
+            if node == "pick":
+                raise RuntimeError("synthetic node-end observer failure")
+
+    job = _picking_job(tmp_path, [entry], [])
+    events = FailsOnEnd()
+    expected = RuntimeError if error_policy == "continue" else SpiralDBEntryMissingError
+    with pytest.raises(expected) as raised:
+        _run_observed(job, "sync", error_policy, events)
+    if error_policy == "continue":
+        assert (
+            str(raised.value)
+            == "Failed to process column 'ref': synthetic scan failure"
+        )
+        assert isinstance(raised.value.__cause__, ValueError)
+    assert any(
+        "synthetic node-end observer failure" in note
+        for note in getattr(raised.value, "__notes__", [])
+    )
+    assert events.terminal("pick") == {"0": ["data_crash"]}
     assert events.ends_last("pick")
 
 

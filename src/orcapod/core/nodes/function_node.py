@@ -3077,20 +3077,20 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """
         failed = 0
         held: list[_HeldRow] = []
+        pending_results: dict[bytes, _HeldRow] = {}
         # The node's end is reported once, by whichever failure ends the run first.
         node_ended = False
         # The row whose database or identity error the run raises, while the rows held
         # before it are finished: its crash is reported before the node's end.
         fatal: tuple[TagProtocol, DataProtocol, Exception] | None = None
 
-        def end_node(kept: OrcapodDatabaseError | TypeIdentityError | None) -> None:
-            """Report the node's end, unless it was already reported; an observer
-            error cannot replace ``kept``, the database error on its way out."""
+        def end_node(run_error: Exception) -> None:
+            """Report the failed node's end once, preserving its error."""
             nonlocal node_ended
             if node_ended:
                 return
             node_ended = True
-            with keep_database_error(kept, "Observer on_node_end"):
+            with keep_run_error(run_error, "Observer on_node_end"):
                 ctx_obs.on_node_end(node_label, node_hash)
 
         def crash(tag: TagProtocol, data: DataProtocol, exc: Exception) -> None:
@@ -3104,7 +3104,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             )
             ctx_obs.on_data_crash(node_label, tag, data, exc)
             if error_policy == "fail_fast":
-                end_node(None)
+                end_node(exc)
                 raise exc
 
         def stop(
@@ -3151,7 +3151,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     )
                 with keep_run_error(run_error, "Observer on_data_crash"):
                     ctx_obs.on_data_crash(node_label, fatal_tag, fatal_data, fatal_exc)
-            end_node(database_error_of(run_error))
+            end_node(run_error)
 
         def finish() -> None:
             """Fetch the held results' references together, then record, end and
@@ -3161,6 +3161,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self._deferred_records = []
             rows = list(held)
             held.clear()
+            pending_results.clear()
             # The instances whose held result names a missing entry, with the error.
             missing: dict[bytes, SpiralDBEntryMissingError] = {}
             with prefetched_rows(
@@ -3178,15 +3179,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                         except SpiralDBEntryMissingError as exc:
                             # Not reused: a repeat of this input fails with it.
                             missing[row.instance_id] = exc
-                            _ = self._cached_output_datas.pop(row.instance_id, None)
-                            self._cached_output_table = None
-                            self._cached_content_hash_column = None
                             crash(row.tag, row.data, exc)
                             failed += 1
                             continue
                         except Exception as exc:
                             stop(row.tag, row.data, exc, rows[index + 1 :])
                             raise
+                        self._cache_output_data(
+                            row.instance_id, row.tag_out, row.result
+                        )
                     elif row.instance_id in missing:
                         crash(row.tag, row.data, missing[row.instance_id])
                         failed += 1
@@ -3216,11 +3217,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     crash(tag, data, instance_id)
                     failed += 1
                     continue
-                if instance_id in self._cached_output_datas and not isinstance(
-                    self._cached_output_datas[instance_id][1], EmptyData
+                pending_result = pending_results.get(instance_id)
+                cached_result = (
+                    (pending_result.tag_out, pending_result.result)
+                    if pending_result is not None
+                    else self._cached_output_datas.get(instance_id)
+                )
+                if cached_result is not None and not isinstance(
+                    cached_result[1], EmptyData
                 ):
-                    tag_out, result = self._cached_output_datas[instance_id]
-                    # Ends in ``finish``: its result may be a held one not yet hashed.
+                    tag_out, result = cached_result
                     held.append(
                         _HeldRow(tag, data, instance_id, tag_out, result, None, True)
                     )
@@ -3255,9 +3261,10 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                     failed += 1
                     continue
                 record = before if len(self._deferred_records) > before else None
-                held.append(
-                    _HeldRow(tag, data, instance_id, tag_out, result, record, False)
-                )
+                row = _HeldRow(tag, data, instance_id, tag_out, result, record, False)
+                held.append(row)
+                if record is not None:
+                    pending_results[instance_id] = row
                 if error_policy == "fail_fast" or len(held) >= _PREFETCH_ROWS:
                     finish()
             finish()
@@ -3311,7 +3318,8 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
         """Core compute + persist + cache.
 
         Used by ``execute_data`` and ``execute``.
-        Stores result in ``_cached_output_datas`` keyed by instance_id.
+        Caches the result by instance id once its record is written, or immediately
+        when there is no pipeline record to write.
         Exceptions propagate to the caller — no error handling here.
 
         Args:
@@ -3348,6 +3356,7 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
 
         self._preflight_pipeline_write_schema()
         ephemeral_result = bool(self._node_config.is_result_ephemeral)
+        records_before = len(self._deferred_records or ())
 
         if ephemeral_result:
             if self._ephemeral_cached_pod is None:
@@ -3423,12 +3432,18 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             # through onto it, as the pod does (ITL-1023).
             output_data = with_fall_through(self._function_pod, data, output_data)
 
-        # Store by instance id (the same for every result of one instance) and invalidate caches
+        if len(self._deferred_records or ()) == records_before:
+            self._cache_output_data(instance_id, tag_out, output_data)
+
+        return tag_out, output_data
+
+    def _cache_output_data(
+        self, instance_id: bytes, tag_out: TagProtocol, output_data: DataProtocol | None
+    ) -> None:
+        """Store the result in memory and invalidate its derived views."""
         self._cached_output_datas[instance_id] = (tag_out, output_data)
         self._cached_output_table = None
         self._cached_content_hash_column = None
-
-        return tag_out, output_data
 
     def get_cached_results(
         self, instance_ids: list[bytes]
@@ -5466,16 +5481,15 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                             output_data_hash=output_hash,
                             run_id=run_id,
                         )
-                    except OrcapodDatabaseError as exc:
-                        # This runs outside the pod's per-row handler: name the
-                        # node and row here.
-                        exc.add_context(
-                            node_label=node_label, tag=original_tag.as_dict()
-                        )
+                    except Exception as exc:
+                        if isinstance(exc, OrcapodDatabaseError):
+                            exc.add_context(
+                                node_label=node_label, tag=original_tag.as_dict()
+                            )
                         if held_end is not None:
                             # The row's end was held for this record: it ends in a
                             # crash instead (ITL-1789).
-                            with keep_database_error(exc, "Observer on_data_crash"):
+                            with keep_run_error(exc, "Observer on_data_crash"):
                                 ctx_obs.on_data_crash(
                                     node_label, seen_tag, seen_input, exc
                                 )
