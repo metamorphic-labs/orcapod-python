@@ -1213,9 +1213,10 @@ Things to know:
   system tags by default, just like the plain form. Set `record_id_columns` to choose key
   columns, or pass `()` to keep positional IDs. The record-id policy is part of the
   `content_hash` (folded, positional or the key columns), so each has its own default cache
-  path. When a saved `CachedSource` rebuilds its live source under the same source ID,
-  it recomputes an automatic cache path using the rebuilt source's content hash.
-  Cache-only reconstruction keeps the saved path. A fixed path is checked against the
+  path. A `CachedSource` config saved before its path was recorded as automatic or
+  given, whose automatic path followed a derived source with default record IDs, opens
+  the path of the rebuilt source's content hash when the source ID is unchanged; every
+  other saved cache, and a cache-only reconstruction, keeps the saved path. A fixed path is checked against the
   stored derived record IDs in the current data context before ingest. If their encoding
   indicates a different policy, use a new cache path. The pipeline hash is schema-only.
 - When the origin source holds several rows with the same lineage, derived reads refuse

@@ -25,7 +25,7 @@ from orcapod import PipelineJob
 from orcapod.core.sources import CachedSource, CSVSource, DerivedSource
 from orcapod.core.sources.source_proxy import SourceProxy
 from orcapod.databases import DeltaTableDatabase
-from orcapod.errors import CachedSourceIdMismatchError
+from orcapod.errors import CachedSourceIdMismatchError, InputValidationError
 from orcapod.operators import MapData
 
 pytestmark = pytest.mark.filterwarnings("ignore::orcapod.errors.ProvisionalHashWarning")
@@ -208,6 +208,34 @@ def test_each_policy_refuses_the_others_rows(
     assert foreign in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    ("record_id_columns", "expected"),
+    [
+        (["k", "k"], '{"k":1}'),
+        (["l", "k", "l"], '{"l":2,"k":1}'),
+    ],
+    ids=["one-key-repeated", "two-keys-one-repeated"],
+)
+def test_repeated_key_columns_read_their_own_rows_at_an_explicit_path(
+    tmp_path: Path, record_id_columns: list[str], expected: str
+) -> None:
+    """A repeated key column is written once in the id, and the policy check agrees."""
+    explicit = ("explicit", "cache")
+
+    def cache() -> CachedSource:
+        return CachedSource(
+            _derived(tmp_path, record_id_columns=record_id_columns),
+            cache_database=DeltaTableDatabase(tmp_path / "cache"),
+            cache_path=explicit,
+        )
+
+    assert _read(cache()) == [expected]
+    assert _read(cache()) == [expected]
+    reloaded = CachedSource.from_config(cache().to_config())
+    assert _read(reloaded) == [expected]
+    assert _stored(tmp_path / "cache", explicit) == [expected]
+
+
 def test_an_explicit_path_of_the_same_policy_reads_its_rows(tmp_path: Path) -> None:
     explicit = ("explicit", "cache")
 
@@ -272,3 +300,29 @@ def test_a_legacy_explicit_path_with_a_different_hash_stays_fixed(
     assert reloaded.cache_path == original.cache_path
     assert reloaded.to_config()["cache_path_given"] is True
     assert _read(reloaded) == expected
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_an_ordinary_source_whose_schema_drifted_is_refused_at_its_saved_path(
+    tmp_path: Path, flag: bool | None
+) -> None:
+    """An ordinary source never moves to a new cache table on reload.
+
+    Its inferred schema drifts (a column now holds text), its source id stays: the
+    saved automatic path is read, and its cache is refused before anything is added.
+    """
+    cache = _csv(tmp_path).cached(DeltaTableDatabase(tmp_path / "cache"))
+    expected = _read(cache)
+    config = cache.to_config()
+    if flag is None:
+        del config["cache_path_given"]
+    else:
+        assert config["cache_path_given"] is flag
+    saved_path = cache.cache_path
+    _ = (tmp_path / "inputs.csv").write_text("a,k,b,l\ntext,1,20,2\n")
+
+    reloaded = CachedSource.from_config(config)
+    assert reloaded.cache_path == saved_path
+    with pytest.raises(InputValidationError):
+        _ = reloaded.as_table()
+    assert _stored(tmp_path / "cache", saved_path[:-1]) == expected

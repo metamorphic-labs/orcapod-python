@@ -507,6 +507,16 @@ class RootSource(StreamBase):
         """
         return self._key_columns
 
+    @property
+    def _automatic_cache_path_moved_with_policy(self) -> bool:
+        """Whether an automatic cache path saved before ``cache_path_given`` moves.
+
+        True only for a source whose record-id policy changed under the same
+        source id, so a cache written at its earlier automatic path holds rows of
+        another policy. Every other source's saved cache reloads at its saved path.
+        """
+        return False
+
     def _foreign_record_id(self, record_ids: pa.ChunkedArray[Any]) -> str | None:
         """Return a cached record id incompatible with this source, if any.
 

@@ -494,9 +494,21 @@ class DerivedSource(RootSource):
         if not record_id.startswith("{"):
             return False
         try:
-            return tuple(json.loads(record_id)) == keys
+            members = tuple(json.loads(record_id))
         except json.JSONDecodeError:
             return False
+        # The row builder writes each key column once, in key order.
+        return members == tuple(dict.fromkeys(keys))
+
+    @property
+    @override
+    def _automatic_cache_path_moved_with_policy(self) -> bool:
+        """Whether record ids are the lineage fold (the default policy).
+
+        Before the fold, this policy wrote positional ids, so a cache an earlier
+        version wrote at the automatic path holds rows of another policy.
+        """
+        return self._record_id_columns is None
 
     # -------------------------------------------------------------------------
     # Serialization

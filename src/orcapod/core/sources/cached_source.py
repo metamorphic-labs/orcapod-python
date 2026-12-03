@@ -256,12 +256,15 @@ class CachedSource(RootSource):
         ``SourceProxy`` preserving the original source's identity.  The
         CachedSource can still serve data from its cache database.
 
-        A cache path given when the cache was built is kept. An automatic path
-        follows the rebuilt source's content hash. Cache-only sources keep the
-        saved path. A change of source id also keeps the saved path so that the
-        source-id check can refuse rows written under the old id. For configs
-        saved before the flag, a path matching the saved hash is inferred to
-        be automatic.
+        The saved cache path is kept, with one exception: a config saved before
+        ``cache_path_given`` existed, whose path followed the content hash of a
+        ``DerivedSource`` (directly or through another cache) with lineage-fold
+        record ids, follows the rebuilt source's content hash, because that
+        policy wrote positional ids before the fold. A path matching the saved
+        hash is inferred to be automatic. Cache-only sources and a change of
+        source id keep the saved path, so the source-id check can refuse rows
+        written under the old id. Every other source reads the path it was
+        saved with, and a cache there that no longer fits it is refused.
 
         Args:
             config: Dict as produced by ``to_config``.
@@ -273,7 +276,6 @@ class CachedSource(RootSource):
         Returns:
             A new CachedSource constructed from the config.
         """
-        from orcapod.core.sources.source_proxy import SourceProxy
         from orcapod.pipeline.serialization import (
             resolve_database_from_config,
             resolve_source_from_config,
@@ -307,6 +309,7 @@ class CachedSource(RootSource):
         prefix = tuple(config.get("cache_path_prefix", ()))
         saved_path = tuple(config["cache_path"]) if "cache_path" in config else None
         identities = dict(saved_source_identifiers(config["inner_source"]))
+        legacy = "cache_path_given" not in config
         given = config.get("cache_path_given")
         if given is None:
             saved_hash = identities.get("content_hash", "")
@@ -317,9 +320,13 @@ class CachedSource(RootSource):
         live_source = inner_source
         while isinstance(live_source, CachedSource):
             live_source = live_source.cached_source
+        # Only a derivation whose record-id policy changed under its automatic path
+        # moves to its new path; every other source reads the path it was saved with.
         if (
-            not given
-            and not isinstance(live_source, SourceProxy)
+            legacy
+            and not given
+            and isinstance(live_source, RootSource)
+            and live_source._automatic_cache_path_moved_with_policy
             and identities.get("source_id", inner_source.source_id)
             == inner_source.source_id
         ):
