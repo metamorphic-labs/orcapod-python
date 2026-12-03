@@ -215,7 +215,7 @@ class AsyncPipelineOrchestrator:
     ) -> OrchestratorResult:
         """Core async logic: wire channels, launch tasks, collect results."""
         from orcapod.core.nodes.operator_node import ordered_operator_inputs
-        from orcapod.core.record_batch_channels import OutputChannel
+        from orcapod.core.record_batch_channels import BATCH_BUFFER_SIZE, OutputChannel
         from orcapod.core.streams.base import shared_zero_row_memo
         from orcapod.core.operators.static_output_pod import (
             rows_on_read,
@@ -279,9 +279,15 @@ class AsyncPipelineOrchestrator:
                         description = node
                         retain = True
                     # The end is shown to the readers only once the node's own work
-                    # after its last batch succeeded (``_start_region_node``).
+                    # after its last batch succeeded (``_start_region_node``). A
+                    # reader of an output that keeps no batch queues at most
+                    # ``BATCH_BUFFER_SIZE`` batches, fewer when the orchestrator's
+                    # buffer size is smaller, so lowering it bounds the region too.
                     batch_outputs[node] = OutputChannel(
-                        description, retain=retain, hold_end=True
+                        description,
+                        retain=retain,
+                        buffer_size=min(buf, BATCH_BUFFER_SIZE),
+                        hold_end=True,
                     )
                     try:
                         batch_outputs[node].read_description()

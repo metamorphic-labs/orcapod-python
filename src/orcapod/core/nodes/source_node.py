@@ -1862,17 +1862,24 @@ class SourceNodeBase(TraceableBase, IdentityChainsMixin, ABC):
                             await output.send(piece)
                 if whole_streams is not None and kept is not None:
                     whole = whole_streams(kept)
+            # Streams the node was admitted with and did not send (a projected read
+            # was sent): an unstarted scan, closed before the end hook, so a failure
+            # to close fails the output like any other.
+            unsent, snapshot_streams = snapshot_streams, None
+            _close_unsent(unsent)
             if observer is not None:
                 observer.on_node_end(node_label, node_hash)
         except BaseException as error:
+            if snapshot_streams is not None:
+                try:
+                    _close_unsent(snapshot_streams)
+                except Exception as cleanup:  # noqa: BLE001  # the node's own failure is raised
+                    error.add_note(
+                        "Closing the unsent snapshot batch streams also failed: "
+                        + f"{type(cleanup).__name__}: {cleanup}"
+                    )
             output.fail(error)
             raise
-        finally:
-            # Streams the node was admitted with and did not send (a projected read
-            # was sent): an unstarted scan, closed here.
-            close = getattr(snapshot_streams, "close", None)
-            if callable(close):
-                close()
         await output.close()
         return whole
 
@@ -3070,6 +3077,14 @@ def _without_columns(table: pa.Table, unread: frozenset[str]) -> pa.Table:
     return table.drop_columns([c for c in table.column_names if c in dropped])
 
 
+def _close_unsent(streams: Iterator[StreamProtocol] | None) -> None:
+    """Close snapshot batch streams a source node was admitted with and did not
+    send (a generator: ``close``), if any."""
+    close = getattr(streams, "close", None)
+    if callable(close):
+        _ = close()
+
+
 async def _send_record_batches(
     streams: Iterator[StreamProtocol],
     output: RecordBatchOutput,
@@ -3100,6 +3115,12 @@ async def _send_record_batches(
     loop = asyncio.get_running_loop()
 
     def next_table() -> pa.Table | None:
+        """Advance ``streams`` and convert the stream it gives, both on the reader
+        thread that owns the scan.
+
+        Returns:
+            The next table to send, or ``None`` only when ``streams`` is exhausted.
+        """
         stream = next(streams, None)
         return None if stream is None else convert(stream)
 

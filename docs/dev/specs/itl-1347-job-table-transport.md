@@ -1376,7 +1376,9 @@ Answers to the spec's questions (developer, 2026-11-22, approving the spec as a 
 6. **Batch and buffer sizes**:
    - a source sends Arrow record batches of at most 65,536 rows;
    - an operator sends its result's own record batches;
-   - an input channel queues 8 batches.
+   - an input channel queues 8 batches, fewer when the async orchestrator's
+     `buffer_size` is smaller (`min(buffer_size, BATCH_BUFFER_SIZE)` for a region
+     output's readers), so lowering it bounds the region's queues too.
 7. **Signatures change directly in each stage** on `eywalker/job-speed`, with no thin forms
    of the old ones. `main` sees one breaking change, at the branch merge.
 8. **`node_outputs` holds each node's output stream** (refining decision 1).

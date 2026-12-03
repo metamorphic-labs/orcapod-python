@@ -40,6 +40,7 @@ from orcapod.pipeline import (
 from orcapod.core.streams.base import schema_requires_io, typed_zero_row_table
 from orcapod.core.streams.view import display_name
 from orcapod.pipeline.dag import OrcaDAG
+from orcapod.pipeline.observer import NoOpObserver
 from orcapod.protocols.core_protocols import SourceProtocol, StreamProtocol
 from orcapod.sources import SpiralDBTableSource
 from orcapod.types import CacheMode, ColumnConfig, Condition
@@ -1440,11 +1441,16 @@ def test_a_logging_operator_stores_nothing_after_its_source_fails_mid_scan(
     its input ended normally and the run's cancellation came first."""
     if not projected:
         _read_whole(monkeypatch)
+    monkeypatch.setattr(fake, "scan_batch_rows", 1)
     original = fake.FakeReader.read_next_batch
+    data_batches: list[int] = []
 
     def failing(self: Any) -> Any:
-        if self._record.batches_read == 2:
-            raise RuntimeError("the scan failed on its third batch")
+        """Fail a scan of the table's rows (never a count) on its third batch."""
+        if _reads_rows(self._record):
+            if self._record.batches_read == 2:
+                raise RuntimeError("the scan failed on its third batch")
+            data_batches.append(self._record.batches_read)
         return original(self)
 
     monkeypatch.setattr(fake.FakeReader, "read_next_batch", failing)
@@ -1459,6 +1465,9 @@ def test_a_logging_operator_stores_nothing_after_its_source_fails_mid_scan(
         asyncio.run(
             job.run_async(orchestrator=AsyncPipelineOrchestrator(error_policy=policy))
         )
+    # The data scan delivered two batches before it failed (CodeRabbit on PR #696:
+    # the failure must not come from the count's reads).
+    assert data_batches == [0, 1]
     assert not any(
         (log.get_all_records(path) or pa.table({})).num_rows
         for path in log.list_table_paths()
@@ -1472,6 +1481,8 @@ X_CALLED = threading.Event()
 
 @function_pod(output_keys="x2")
 def x_twice(x: float) -> float:
+    """Twice ``x``; records the call (``X_CALLS``, ``X_CALLED``): a function call
+    began, not that its result was committed."""
     X_CALLS.append(x)
     X_CALLED.set()
     return 2 * x
@@ -1553,6 +1564,8 @@ def test_a_failing_scan_leaves_the_rows_before_it_computed(
     )
 
     def fail_after_two() -> None:
+        """Before the scan reads its third batch, wait until the function node has
+        been called twice, then fail the scan."""
         while len(X_CALLS) < 2:
             assert X_CALLED.wait(timeout=60)
             X_CALLED.clear()
@@ -1590,6 +1603,8 @@ def test_cancelling_a_run_mid_scan_closes_the_scan_on_its_thread(
     threads: dict[str, int] = {}
 
     def wait_for_release() -> None:
+        """Record the reading thread, signal that the scan reached the gate
+        (``reading``) and hold it until the test releases it."""
         threads["read"] = threading.get_ident()
         reading.set()
         assert release.wait(timeout=60)
@@ -1598,6 +1613,8 @@ def test_cancelling_a_run_mid_scan_closes_the_scan_on_its_thread(
     original_close = fake.FakeReader.close
 
     def recorded_close(self: Any) -> None:
+        """Record the thread that closes a scan of the table's rows, and signal
+        the close (``closed``)."""
         if _reads_rows(self._record):
             threads["close"] = threading.get_ident()
             closed.set()
@@ -1608,10 +1625,19 @@ def test_cancelling_a_run_mid_scan_closes_the_scan_on_its_thread(
 
     async def main() -> set[asyncio.Task[Any]]:
         run = asyncio.ensure_future(job.run_async())
-        while not reading.is_set():
-            await asyncio.sleep(0.01)
-        run.cancel()
-        release.set()
+        try:
+            # The gate or the run's end, whichever comes first, within a deadline.
+            deadline = asyncio.get_running_loop().time() + 60
+            while not reading.is_set():
+                if run.done():
+                    run.result()  # raises the run's own error, if any
+                    pytest.fail("the run ended before the scan reached the gate")
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail("the scan did not reach the gate within 60 s")
+                await asyncio.sleep(0.01)
+            run.cancel()
+        finally:
+            release.set()
         with pytest.raises(asyncio.CancelledError):
             await run
         return asyncio.all_tasks() - {asyncio.current_task()}
@@ -1656,10 +1682,13 @@ def test_every_scan_layout_shows_the_sync_runs_rows(
             .as_table(all_info=True)
             .equals(sync.nodes[label].as_table(all_info=True))
         ), label
-    # The function node keeps main's async form: rows in completion order.
+    # The function node keeps main's async form: rows in completion order. Its
+    # rows are compared as (tags, values) pairs, in no order.
     assert sorted(
-        repr(_pair(t, d)[0]) for t, d in got.nodes["fn"].iter_data()
-    ) == sorted(repr(_pair(t, d)[0]) for t, d in sync.nodes["fn"].iter_data())
+        repr((_pair(t, d)[0], d.as_dict())) for t, d in got.nodes["fn"].iter_data()
+    ) == sorted(
+        repr((_pair(t, d)[0], d.as_dict())) for t, d in sync.nodes["fn"].iter_data()
+    )
 
 
 @pytest.mark.parametrize("whole", [False, True])
@@ -1708,6 +1737,56 @@ def test_a_source_that_sends_no_row_collects_every_column(
     assert got.num_rows == expected.num_rows == 0
     assert {"y", "blob", "_source_y", "_source_blob"} <= set(got.column_names)
     assert got.schema.equals(expected.schema)
+
+
+def test_a_failure_to_close_unsent_snapshot_streams_fails_the_source(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source admitted with its snapshot batch streams that sends a projected read
+    instead closes the unsent streams before its end hook: a failure to close them
+    fails the source's output like any other failure, so its successor raises and
+    the source's end is never reported (CodeRabbit on PR #696)."""
+
+    class Unsent:
+        """Snapshot batch streams that are never read, and fail to close."""
+
+        def __iter__(self) -> "Unsent":
+            return self
+
+        def __next__(self) -> Any:
+            raise AssertionError("the unsent streams were read")
+
+        def close(self) -> None:
+            raise OSError("closing the unsent scan failed")
+
+    monkeypatch.setattr(
+        SpiralDBTableSource, "snapshot_batch_streams", lambda self: Unsent()
+    )
+    ends: list[str] = []
+
+    class Ends(NoOpObserver):
+        """Records each node's end."""
+
+        def contextualize(self, *identity_path: str) -> "Ends":
+            return self
+
+        def on_node_end(self, node_label: str, node_hash: str) -> None:
+            ends.append(node_label)
+
+    job = PipelineJob(name="j", database=InMemoryArrowDatabase())
+    with job:
+        SpiralDBTableSource("p", "wide", tag_only_columns=True).select_data_columns(
+            ["x"], label="sx"
+        )
+    log = InMemoryArrowDatabase()
+    job.nodes["sx"].attach_databases(pipeline_database=log, cache_mode=CacheMode.LOG)
+    with pytest.raises(OSError, match="closing the unsent scan failed"):
+        job.run(orchestrator=AsyncPipelineOrchestrator(), observer=Ends())
+    assert ends == []
+    assert not any(
+        (log.get_all_records(path) or pa.table({})).num_rows
+        for path in log.list_table_paths()
+    )
 
 
 @pytest.mark.parametrize("materialize_results", [True, False])

@@ -650,6 +650,54 @@ def test_observer_events_keep_mains_invariants(
         )
 
 
+@pytest.mark.parametrize("buffer_size", [1, 3, 64])
+def test_region_readers_queue_no_more_than_the_orchestrators_buffer_size(
+    monkeypatch: pytest.MonkeyPatch, buffer_size: int
+) -> None:
+    """A region output's readers queue at most ``BATCH_BUFFER_SIZE`` record batches,
+    fewer when the orchestrator's buffer size is smaller, and the run shows the sync
+    run's rows (CodeRabbit on PR #696: a lowered buffer size did not bound the
+    region's queues)."""
+    import orcapod.core.streams.base as stream_base
+    from orcapod.core.record_batch_channels import BATCH_BUFFER_SIZE, OutputChannel
+
+    monkeypatch.setattr(stream_base, "SOURCE_BATCH_ROWS", 2)
+    sizes: list[int] = []
+    original = OutputChannel.__init__
+
+    def recorded(self: Any, stream: Any, **kwargs: Any) -> None:
+        sizes.append(kwargs.get("buffer_size", BATCH_BUFFER_SIZE))
+        original(self, stream, **kwargs)
+
+    monkeypatch.setattr(OutputChannel, "__init__", recorded)
+
+    def build() -> PipelineJob:
+        source = DictSource(
+            [{"k": i, "d1": i, "d3": f"v{i % 3}"} for i in range(12)],
+            tag_columns=["k"],
+            tag_only_columns=True,
+            source_id="numbers",
+        )
+        job = PipelineJob(name="buffered", database=InMemoryArrowDatabase())
+        with job:
+            selected = source.select_data_columns(["d1", "d3"], label="selected")
+            selected.select_data_columns(["d1"], label="left")
+            selected.select_data_columns(["d3"], label="right")
+        return job
+
+    expected = build()
+    _run(expected, SyncPipelineOrchestrator())
+    got = build()
+    _run(got, AsyncPipelineOrchestrator(buffer_size=buffer_size))
+    assert sizes and set(sizes) == {min(buffer_size, BATCH_BUFFER_SIZE)}
+    for label in ("selected", "left", "right"):
+        assert (
+            got.nodes[label]
+            .as_table(all_info=True)
+            .equals(expected.nodes[label].as_table(all_info=True))
+        ), label
+
+
 def test_a_source_whose_instance_replaces_its_reader_keeps_mains_route(
     batch_nodes: list[str],
 ) -> None:

@@ -2744,6 +2744,9 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.core.operators.static_output_pod import close_inputs
 
         async def read_to_end(channel: RecordBatchInput) -> None:
+            """Read ``channel`` to its end, discarding its batches; an input's
+            failure (``UpstreamFailedError``) is raised, which is why the replay
+            awaits these reads after it has sent every stored batch."""
             async for _ in channel:
                 pass
 
