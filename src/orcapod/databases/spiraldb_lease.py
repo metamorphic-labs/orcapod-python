@@ -1,6 +1,7 @@
 """Internal one-writer leases for writable SpiralDB databases.
 
-Generation discovery requires a contiguous sequence. Deleting a generation
+Generation discovery requires a contiguous sequence: one listing of the dataset gives
+where it ends, confirmed by opening that generation and the next ones by name. Deleting a generation
 table by hand can admit a second holder while a newer generation is still
 held. Keep every generation table and use ``clear`` by ID to release a stale
 newest generation.
@@ -168,7 +169,32 @@ def _open(
 def _newest(
     client: _Client, project_id: str, dataset: str
 ) -> tuple[int, _KeyedTable | None]:
-    """Bracket the end of the contiguous generation sequence, then bisect."""
+    """Return the end of the contiguous generation sequence and its latest snapshot.
+
+    One listing of the dataset gives a starting point: the end of the run of listed
+    generations from 1. That generation is opened by name, and the next ones are opened
+    by name while they exist, so a listing that lags the service still ends at the
+    newest generation. A listed generation that does not open falls back to the search
+    by name alone (``_search``).
+    """
+    listed = sdk._list_lease_generations(client, project_id, dataset)
+    start = 0
+    while spiral_lease_table_name(start + 1) in listed:
+        start += 1
+    newest = None
+    if start > 0:
+        newest = _open(client, project_id, dataset, start)
+        if newest is None:
+            return _search(client, project_id, dataset)
+    while (table := _open(client, project_id, dataset, start + 1)) is not None:
+        start, newest = start + 1, table
+    return start, newest
+
+
+def _search(
+    client: _Client, project_id: str, dataset: str
+) -> tuple[int, _KeyedTable | None]:
+    """Bracket the end of the contiguous generation sequence by name, then bisect."""
     low, high = 0, 1
     newest = None
     while (table := _open(client, project_id, dataset, high)) is not None:
@@ -341,8 +367,8 @@ def acquire(
     Raises:
         LeaseBusyError: If another claim prevents acquisition.
         LeaseError: If the claim or its state cannot be verified.
-        TimeoutError: If the generation lookup before the claim, or a state read
-            of a generation, times out. Other SDK errors from those calls also
+        TimeoutError: If the generation lookup before the claim (a listing of the
+            dataset and opens by name), or a state read of a generation, times out. Other SDK errors from those calls also
             propagate unchanged. A failed create and a failed reopen by ID are
             wrapped as ``LeaseError``. After claiming,
             acquisition attempts release before re-raising. The one unguarded point

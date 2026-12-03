@@ -9,7 +9,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from orcapod.databases import spiraldb_lease
+from orcapod.databases import spiraldb_connector, spiraldb_lease
 from orcapod.databases.spiraldb_connector import SpiralDBConnector
 from orcapod.databases.spiraldb_lease import (
     LeaseBusyError,
@@ -665,12 +665,8 @@ def test_create_that_arrives_after_timeout_never_grants_a_second_lease(
         check(other, holder)
 
 
-def test_generation_search_uses_logarithmic_probes(
-    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Finding the newest of 19 generations takes a logarithmic number of opens."""
-    for _ in range(19):
-        release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
+def _count_opens_by_name(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the name of every open by name from now on."""
     open_by_name = fake.FakeClient.keyed_table
     probes: list[str] = []
 
@@ -686,11 +682,101 @@ def test_generation_search_uses_logarithmic_probes(
         return open_by_name(instance, project, dataset, name, asof=asof)
 
     monkeypatch.setattr(fake.FakeClient, "keyed_table", count_open)
+    return probes
+
+
+def _count_listings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every page request of the dataset listing from now on."""
+    listing = fake.fake_http_get_json
+    pages: list[str] = []
+
+    def count(url: str, token: str | None) -> dict[str, object]:
+        pages.append(url)
+        return listing(url, token)
+
+    monkeypatch.setattr(spiraldb_connector, "_http_get_json", count)
+    return pages
+
+
+@pytest.mark.parametrize("past_generations", [0, 1, 19, 40])
+def test_generation_search_opens_the_newest_and_probes_the_next(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, past_generations: int
+) -> None:
+    """Finding the newest generation takes one listing of the dataset, an open of the
+    newest generation it shows and one probe of the next: never a search by name
+    (ITL-1899: 17 opens for about 380 generations before)."""
+    for _ in range(past_generations):
+        release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
+    probes = _count_opens_by_name(monkeypatch)
+    pages = _count_listings(monkeypatch)
     current = acquire(client, _PROJECT, _DATASET, owner="current")
-    assert len(probes) <= 11
+    newest = [spiral_lease_table_name(past_generations)] if past_generations else []
+    assert probes == [*newest, spiral_lease_table_name(past_generations + 1)]
+    # One listing (of one or more pages), no other.
+    assert pages and all("pageToken" in page for page in pages[1:])
     assert (
-        client.keyed_table(_PROJECT, _DATASET, spiral_lease_table_name(20)).resource_id
+        client.keyed_table(
+            _PROJECT, _DATASET, spiral_lease_table_name(past_generations + 1)
+        ).resource_id
         == current.table_id
+    )
+
+
+@pytest.mark.parametrize("hidden", [1, 3])
+def test_a_lagging_listing_still_finds_the_newest_generation(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch, hidden: int
+) -> None:
+    """A listing that does not show the newest generations yet ends where it ends: the
+    generations after it are found by name, so a held newest generation still refuses
+    and a released one is followed by the next."""
+    for _ in range(4):
+        release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
+    holder = acquire(client, _PROJECT, _DATASET, owner="holder")
+    listed = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
+    lagging = {spiral_lease_table_name(5 - i) for i in range(hidden)}
+
+    def lag(client: object, project_id: str, dataset: str) -> dict[str, str]:
+        return {
+            table_id: name
+            for table_id, name in listed(client, project_id, dataset).items()
+            if name not in lagging
+        }
+
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset", lag)
+    other = fake.FakeClient()
+    with pytest.raises(LeaseBusyError, match=holder.table_id):
+        _ = acquire(other, _PROJECT, _DATASET, owner="second")
+    release(client, holder)
+    after = acquire(other, _PROJECT, _DATASET, owner="after")
+    assert (
+        client.keyed_table(_PROJECT, _DATASET, spiral_lease_table_name(6)).resource_id
+        == after.table_id
+    )
+    with pytest.raises(LeaseError, match="not the newest"):
+        clear(other, _PROJECT, _DATASET, holder.table_id, confirm_writer_stopped=True)
+    clear(other, _PROJECT, _DATASET, after.table_id, confirm_writer_stopped=True)
+
+
+def test_a_listed_generation_that_does_not_open_falls_back_to_the_search(
+    client: fake.FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listing that shows a generation the service then does not open is not trusted:
+    the generation sequence is searched by name, as before the listing."""
+    for _ in range(3):
+        release(client, acquire(client, _PROJECT, _DATASET, owner="past"))
+    listed = spiraldb_connector._list_dataset  # pyright: ignore[reportPrivateUsage]
+
+    def ahead(client: object, project_id: str, dataset: str) -> dict[str, str]:
+        return {
+            **listed(client, project_id, dataset),
+            "table_ahead": spiral_lease_table_name(4),
+        }
+
+    monkeypatch.setattr(spiraldb_connector, "_list_dataset", ahead)
+    lease = acquire(client, _PROJECT, _DATASET, owner="current")
+    assert (
+        client.keyed_table(_PROJECT, _DATASET, spiral_lease_table_name(4)).resource_id
+        == lease.table_id
     )
 
 

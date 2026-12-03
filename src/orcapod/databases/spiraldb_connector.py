@@ -553,8 +553,8 @@ def _service_address(client: Any) -> str:
     return address.rstrip("/")
 
 
-def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, str]:
-    """Return keyed table names by ID, omitting writer lease generations.
+def _list_dataset(client: Any, project_id: str, dataset: str) -> dict[str, str]:
+    """Return every keyed table name of a dataset by ID, writer lease generations too.
 
     spiral-sdk offers no listing of keyed tables, so this is the documented endpoint
     (docs.spiraldb.com, "List Keyed tables"), called with the client's address and
@@ -583,10 +583,8 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
         # A page can be empty before the last one.
         entries = cast("list[dict[str, str]]", page["items"])
         for entry in entries:
-            name = entry["table"]
-            if entry["dataset"] != dataset or is_spiral_lease_table_name(name):
-                continue
-            names[entry["id"]] = name
+            if entry["dataset"] == dataset:
+                names[entry["id"]] = entry["table"]
         following = page.get("nextPageToken")
         if following is None:
             return names
@@ -594,6 +592,34 @@ def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, 
             raise RuntimeError("SpiralDB's table listing does not advance")
         seen.add(following)
         token = following
+
+
+def _list_keyed_tables(client: Any, project_id: str, dataset: str) -> dict[str, str]:
+    """Return keyed table names by ID, omitting writer lease generations.
+
+    Args:
+        client: A spiral-sdk client.
+        project_id: The project.
+        dataset: The dataset; matched exactly by the service.
+    """
+    return {
+        table_id: name
+        for table_id, name in _list_dataset(client, project_id, dataset).items()
+        if not is_spiral_lease_table_name(name)
+    }
+
+
+def _list_lease_generations(client: Any, project_id: str, dataset: str) -> set[str]:
+    """Return the names of the writer lease generations a listing of the dataset shows.
+
+    Args:
+        client: A spiral-sdk client.
+        project_id: The project.
+        dataset: The dataset.
+    """
+    with _service_call(f"list the writer lease generations of {project_id}/{dataset}"):
+        listed = _list_dataset(client, project_id, dataset)
+    return {name for name in listed.values() if is_spiral_lease_table_name(name)}
 
 
 def _literal(value: Any, arrow_type: pa.DataType) -> Any:
