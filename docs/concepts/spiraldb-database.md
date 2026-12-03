@@ -45,6 +45,11 @@ writers are unsupported. If two processes write to the same dataset, they can
 store duplicate results, deliver side effects twice, or overwrite a cached
 source where a conflicting write would previously have been refused.
 
+Within one process, starting a second independent execution on the same dataset
+while a run holds its write scope is also unsupported. This includes starting it
+inside a function or a task it starts, or calling `execute()` directly on another
+job's sink. Orcapod does not always refuse the second execution.
+
 A job run opens one write scope per writable dataset before checking sources.
 Connectors in the run that reach the same service, project and dataset share the
 scope. A second scope for the same project and dataset in the process raises
