@@ -338,10 +338,17 @@ replace the secret as above. The job fails in between; that is the price of cont
 
 The read-only `SpiralDBTableSource` tests are opt-in. Sign in with spiral-sdk and set
 `ORCAPOD_SPIRALDB_TEST_PROJECT`, `ORCAPOD_SPIRALDB_TEST_DATASET` and
-`ORCAPOD_SPIRALDB_TEST_TABLE` to select a keyed table you can read. The table needs
-`sensor_id` in its key, with `timestamp` as the last key column, and a floating-point
-`reading_value` data column. For full coverage, use more than 1,000 rows across
-multiple sensors and at least eight timestamps for the first key prefix.
+`ORCAPOD_SPIRALDB_TEST_TABLE` to select a keyed table you can read. Set these optional
+variables to match the table's column names.
+
+| Variable | Default | Role |
+|---|---|---|
+| `ORCAPOD_SPIRALDB_TEST_PREFIX_COLUMN` | `sensor_id` | A key column for the equality filter |
+| `ORCAPOD_SPIRALDB_TEST_TIME_COLUMN` | `timestamp` | The time key column for range filters |
+| `ORCAPOD_SPIRALDB_TEST_VALUE_COLUMN` | `reading_value` | A floating-point data column |
+
+The first row supplies the values used in the prefix filters. For full coverage, use more
+than 1,000 rows and at least eight timestamps for the first full key prefix.
 
 ```sh
 uv run --extra spiraldb pytest tests/test_core/sources/test_spiraldb_table_source_live.py
