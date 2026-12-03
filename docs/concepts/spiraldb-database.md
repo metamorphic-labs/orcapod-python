@@ -86,12 +86,14 @@ Every writer must respect the dataset's lease. Writes from outside the lease can
 invalidate the index and are unsupported.
 
 A job node's `run()` commits a function node's writes in batches (every 100 rows and
-at the node's end, as `job.run()` does) when every database the node commits to (its
-pipeline database, its result database, and its ephemeral result database when its
-results are ephemeral) is a writable SpiralDB database or an `InMemoryArrowDatabase`,
+at the node's end, as `job.run()` does) for pods without an invocation context when
+every database the node commits to (its pipeline database, its result database, and
+its ephemeral result database when its results are ephemeral) is a writable SpiralDB
+database or an `InMemoryArrowDatabase`,
 and at least one is a writable SpiralDB database. Any other store among them (Delta,
 SQL, PostgreSQL) keeps the node committing after every row, so another reader of that
-store sees each result as soon as it is stored. If a batched result append fails, its
+store sees each result as soon as it is stored. A context-taking function node commits
+each result before starting the next call. If a batched result append fails, its
 rows are appended one at a time, in order, up to the first that fails: the results
 before that row and their pipeline records stay stored, as a node committing after
 every row keeps them, and the run stops with that row's error. For a definite

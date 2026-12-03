@@ -2415,6 +2415,73 @@ def test_the_commit_guard_is_given_the_recorded_schema_with_its_metadata() -> No
     assert seen[0].equals(recorded, check_metadata=True)
 
 
+@pytest.mark.usefixtures("root")
+def test_a_partial_flush_releases_only_the_written_rows() -> None:
+    """A blocked result and the whole table remain pending after a partial flush."""
+    from orcapod.databases._pending_commits import PendingCommit
+
+    db = ConnectorArrowDatabase(writable_connector())
+    fresh = ConnectorArrowDatabase(writable_connector())
+    prerequisite = PendingCommit()
+    with db.guard_record(RESULT, b"blocked", prerequisite):
+        _add(db, rows(["ready", "blocked"]))
+    ready = db.pending_result(RESULT, b"ready")
+    blocked = db.pending_result(RESULT, b"blocked")
+    assert ready is not None and blocked is not None
+    # The whole-table attempt has no public factory on this backend.
+    key = db._get_record_key(RESULT)  # pyright: ignore[reportPrivateUsage]
+    whole = db._pending_commits.attempt(key)  # pyright: ignore[reportPrivateUsage]
+
+    db.flush_batch(RESULT)
+    assert ready.committed
+    assert not blocked.committed
+    assert not whole.committed
+    assert (stored := _get(fresh)) is not None
+    assert stored["__record_id"].to_pylist() == [b"ready"]
+
+    prerequisite.finish(committed=True)
+    db.flush_batch(RESULT)
+    assert blocked.committed
+    assert whole.committed
+    assert (stored := _get(fresh)) is not None
+    assert by_id(stored)["__record_id"].to_pylist() == [b"blocked", b"ready"]
+
+
+@pytest.mark.usefixtures("root")
+def test_the_schema_guard_checks_each_ordered_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A schema guard can reject the next retry after the first row commits."""
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, rows(["first", "second", "third"]))
+    first = db.pending_result(RESULT, b"first")
+    second = db.pending_result(RESULT, b"second")
+    assert first is not None and second is not None
+    append = fake.FakeKeyedTable.append
+
+    def refuse_batch(table: fake.FakeKeyedTable, batch: pa.Table) -> Any:
+        if batch.num_rows > 1:
+            raise fake.SpiralError("retry each row")
+        return append(table, batch)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "append", refuse_batch)
+
+    def check(schema: pa.Schema) -> None:
+        if first.committed:
+            raise ValueError("schema guard refused the second retry")
+
+    with (
+        db.guard_table_schema(RESULT, check),
+        pytest.raises(ValueError, match="schema guard refused the second retry"),
+    ):
+        db.flush_result_batch_in_order(RESULT, publish_records=True)
+    assert first.committed
+    assert not second.committed
+    fresh = ConnectorArrowDatabase(writable_connector())
+    assert (stored := _get(fresh)) is not None
+    assert stored["__record_id"].to_pylist() == [b"first"]
+
+
 # ------------------------------------- review round 7 (PR 692): CodeRabbit, final head
 
 
@@ -2685,9 +2752,9 @@ def test_an_ambiguous_first_append_is_reported_stale_at_once(
             lost.setattr(fake.FakeKeyedTable, "append", lost_reply)
             with pytest.raises(Exception, match="reply was lost"):
                 await asyncio.to_thread(write, second, paths[0])
+        assert stale() == [paths[0]]
         assert (got := first.get_all_records(paths[0])) is not None
         assert got.num_rows == 1
-        assert stale() == [paths[0]]
         await asyncio.create_task(asyncio.to_thread(write, third, paths[1]))
         assert stale() == sorted(paths)
 

@@ -1311,7 +1311,11 @@ class ConnectorArrowDatabase:
     def _committed(self, record_key: str, ids: set[bytes]) -> None:
         """Release committed rows' dependents and tell the receipt peers."""
         self._pending_commits.forget(record_key, ids)
-        self._pending_commits.finish(record_key, committed=True)
+        self._pending_commits.finish(
+            record_key,
+            committed=True,
+            ids=ids if record_key in self._pending_batches else None,
+        )
         if self._receipt_peers is not None:
             with _receipt_queue_lock:
                 peers = tuple(self._receipt_peers.items())
@@ -1394,7 +1398,9 @@ class ConnectorArrowDatabase:
                     ids.difference(row_ids[:position]),
                 )
                 raise
-            self._pending_commits.forget(record_key, {record_id})
+            self._pending_commits.forget(
+                record_key, {record_id}, keep_schema_check=True
+            )
             self._pending_commits.finish(record_key, committed=True, ids={record_id})
 
     def _write_ready_batch(
