@@ -1470,6 +1470,41 @@ def test_a_failed_first_append_leaves_no_table_known(
 
 
 @pytest.mark.usefixtures("root")
+@pytest.mark.parametrize("mark_succeeds", [True, False])
+def test_first_append_marks_that_the_table_holds_rows(
+    monkeypatch: pytest.MonkeyPatch, mark_succeeds: bool
+) -> None:
+    mark = "orcapod.holds_rows"
+    set_metadata = fake.FakeKeyedTable.set_metadata
+    sets: list[dict[str, bytes]] = []
+
+    def recorded(table: fake.FakeKeyedTable, metadata: dict[str, bytes]) -> None:
+        sets.append(metadata)
+        if mark in metadata and not mark_succeeds:
+            raise fake.SpiralError("metadata write failed")
+        set_metadata(table, metadata)
+
+    monkeypatch.setattr(fake.FakeKeyedTable, "set_metadata", recorded)
+    db = ConnectorArrowDatabase(writable_connector())
+    _add(db, rows(["r0", "r1"]), flush=True)
+    _add(db, rows(["r3", "r2"]), flush=True)
+    assert len(sets) == 2
+    assert mark not in sets[0]
+    assert sets[1] == {mark: b"1"}
+
+    fake.count_log.clear()
+    by_name = ConnectorArrowDatabase(writable_connector(held=False))
+    by_listing = ConnectorArrowDatabase(writable_connector(held=False))
+    assert by_name.get_table_schema(RESULT) is not None
+    assert by_listing.list_table_paths(("my_fn",)) == [RESULT]
+    assert len([scan for scan in fake.count_log if scan.limit == 1]) == (
+        0 if mark_succeeds else 2
+    )
+    got = _get(by_name)
+    assert got is not None and len(got) == 4
+
+
+@pytest.mark.usefixtures("root")
 def test_a_failed_first_append_lets_another_writer_record_the_table_anew(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

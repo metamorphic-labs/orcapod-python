@@ -37,6 +37,7 @@ shows.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -64,6 +65,9 @@ from orcapod.types import ColumnInfo
 
 DATA_CONTEXT_COLUMN = constants.DATA_CONTEXT_COL
 """The column every stored row's data context is in."""
+
+_HOLDS_ROWS = "orcapod.holds_rows"
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -501,7 +505,7 @@ class SpiralDBTables:
         record = identity.read_table_identity_metadata(metadata)
         if record is not None:
             identity.require_table_path(record, path)
-        if not _holds_rows(table, self._service_call, [codec.KEY_COLUMN]):
+        if not _holds_rows(table, self._service_call, [codec.KEY_COLUMN], metadata):
             # New: its first write records it, unless what it saw here changed.
             return _New(_seen_manifest(metadata, path), record)
         try:
@@ -610,6 +614,7 @@ class SpiralDBTables:
         """
         read = self._records_by_id.get(table_id) or run_records.get(table_id)
         table: _KeyedTable | None = None
+        metadata: dict[str, bytes] = {}
         if read is None:
             table = self._open_table_by_id(table_id)
             with self._service_call("read the metadata of a database table"):
@@ -630,7 +635,12 @@ class SpiralDBTables:
             columns = (
                 [codec.KEY_COLUMN] if table_format == identity.TABLE_FORMAT else None
             )
-            if not _holds_rows(table, self._service_call, columns):
+            if not _holds_rows(
+                table,
+                self._service_call,
+                columns,
+                metadata if columns is not None else {},
+            ):
                 return None  # never kept: its rows may be written later
         self._records_by_id[table_id] = run_records[table_id] = read
         return read
@@ -889,7 +899,7 @@ class SpiralDBTables:
         return (
             record == seen_record
             and _same_seen(now, seen)
-            and not _holds_rows(table, self._service_call, [codec.KEY_COLUMN])
+            and not _holds_rows(table, self._service_call, [codec.KEY_COLUMN], metadata)
         )
 
     def _require_same_manifest(
@@ -1040,7 +1050,8 @@ class SpiralDBTables:
         self._forget_opened(table_name)
         table = self._create_or_open(table_name)
         _require_key(table, self._service_call)
-        if self._unchanged_since_judged(table, path, seen, seen_record):
+        first_append = self._unchanged_since_judged(table, path, seen, seen_record)
+        if first_append:
             with self._service_call("record a database table"):
                 table.set_metadata(metadata)
             recorded = _Found(
@@ -1056,6 +1067,14 @@ class SpiralDBTables:
             encoded = _encoded(_without_ids(records, held))
         if encoded.num_rows > 0:
             self._append(table, recorded, encoded)
+            if first_append:
+                try:
+                    with self._service_call("mark a database table as holding rows"):
+                        table.set_metadata({_HOLDS_ROWS: b"1"})
+                except Exception:  # noqa: BLE001  # the append committed and legacy reads can check for rows
+                    logger.debug(
+                        "Could not mark SpiralDB table as holding rows", exc_info=True
+                    )
 
     def _append(self, table: _KeyedTable, found: _Found, encoded: pa.Table) -> None:
         """Append encoded rows; keep what the table records only once that succeeded.
@@ -1155,6 +1174,7 @@ def _holds_rows(
     table: _KeyedTable,
     service_call: Callable[[str], AbstractContextManager[None]],
     columns: list[str] | None,
+    metadata: Mapping[str, bytes],
 ) -> bool:
     """Whether a keyed table has a row.
 
@@ -1162,7 +1182,10 @@ def _holds_rows(
         table: The table.
         service_call: The database's ``service_call``.
         columns: The columns of the one row read (``None`` for all of them).
+        metadata: Metadata of a database table using this format.
     """
+    if metadata.get(_HOLDS_ROWS) == b"1":
+        return True
     with service_call("read a key of a database table"):
         keys = table.scan(columns, limit=1).to_table()
     return keys.num_rows > 0
