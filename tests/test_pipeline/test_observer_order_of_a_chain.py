@@ -125,6 +125,23 @@ def _assert_async_follows_main(events: list[str], expected: list[str], policy: s
             assert f"data_start {node} {row}" in events[:index], event
 
 
+def _in_delivered_order(expected: list[str], delivered: list[str]) -> list[str]:
+    """Return ``expected`` with its rows (by id) placed in the order ``delivered``
+    gives them: the i-th row of ``expected`` becomes the i-th of ``delivered`` that
+    ``expected`` holds, and every other event stays where it is."""
+    rows = [event.split(" ")[2] for event in expected if event.startswith("data_start")]
+    ordered = [row for row in delivered if row in rows]
+    assert sorted(ordered) == sorted(rows), (delivered, rows)
+    moved = dict(zip(rows, ordered))
+    out: list[str] = []
+    for event in expected:
+        parts = event.split(" ")
+        if len(parts) > 2:
+            parts[2] = moved[parts[2]]
+        out.append(" ".join(parts))
+    return out
+
+
 def _job(failing_second: bool) -> PipelineJob:
     source = DictSource(
         [{"id": i, "group": "g", "n": i, "s": str(i)} for i in (3, 1, 4, 0, 2)],
@@ -383,6 +400,8 @@ def test_observer_events_of_a_chain_follow_main(
 
     monkeypatch.setattr(function_node, "_with_waiting_rows", recording_drain)
     job = _job(failing_second)
+    # The first node's rows in the order it delivered them in the async run.
+    delivered: list[str] = []
     orchestrator_class = (
         AsyncPipelineOrchestrator if mode == "async" else SyncPipelineOrchestrator
     )
@@ -423,9 +442,19 @@ def test_observer_events_of_a_chain_follow_main(
                     want_failed,
                 ]
         expected = _MAIN_TRACES[key]
+        if mode == "async" and load_only:
+            # The load-only run reads the second node's input from the first node's
+            # held rows, kept in the order the async run finished them, which varies
+            # from run to run on main too. Every event is main's, with the rows in
+            # the order the first node delivered them in the run before.
+            expected = _in_delivered_order(expected, delivered)
         if mode == "sync" or load_only:
             assert recorder.events == expected
             continue
+        delivered = [
+            end.split(" ")[0]
+            for end in _per_node(recorder.events, "data_end").get("first", [])
+        ]
         # On the async orchestrator rows are computed concurrently, so main's own
         # trace interleaves differently from run to run (more so under load); what
         # it fixes must be main's.
