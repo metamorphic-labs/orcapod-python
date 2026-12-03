@@ -1227,6 +1227,10 @@ class SideEffectJobNode(RunHoldingNode, SideEffectNode):
             # A database that cannot store the invocation log refuses it now,
             # before anything is delivered or changes (ITL-1162).
             self.require_storable_tables(pipeline_database)
+        self._attach_database(pipeline_database)
+
+    def _attach_database(self, pipeline_database: ArrowDatabaseProtocol | None) -> None:
+        """Install the validated invocation log database."""
         self._pipeline_database = pipeline_database
         self._unlisted_store_reported = False
         self._current_log_checked = False

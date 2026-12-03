@@ -25,6 +25,7 @@ from collections.abc import (
     Sequence,
 )
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -49,6 +50,7 @@ from orcapod.core.streams.arrow_table_stream import ArrowTableStream
 from orcapod.core.streams.base import (
     ZERO_ROW_INPUT_COLUMNS,
     CompleteStreamFeed,
+    isolated_schema_predictions,
     keys_of_rows,
     reads_as_its_class,
     system_tags_as_rows_give,
@@ -1759,6 +1761,32 @@ class SourceNode(SourceNodeBase):
     _built_by_compile: bool = False
 
 
+_SourceBinding = tuple["StreamProtocol | None", "_DeclaredForm | None"]
+_prospective_bindings: ContextVar[Mapping[int, _SourceBinding] | None] = ContextVar(
+    "_prospective_bindings", default=None
+)
+
+
+@contextlib.contextmanager
+def prospective_source_bindings(
+    bindings: Sequence[
+        tuple[SourceJobNode, StreamProtocol | None, _DeclaredForm | None]
+    ],
+) -> Iterator[None]:
+    """Expose validated candidate bindings to storage checks in the current context."""
+    if not bindings:
+        yield
+        return
+    token = _prospective_bindings.set(
+        {id(slot): (source, form) for slot, source, form in bindings}
+    )
+    try:
+        with isolated_schema_predictions():
+            yield
+    finally:
+        _prospective_bindings.reset(token)
+
+
 class SourceJobNode(ProvenanceMethods, SourceNodeBase):
     """Execution-ready source node wrapping an optional concrete stream.
 
@@ -1965,6 +1993,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         if self._bound_source is not None:
             require_live_source_bindings((self,))
         return self._bound_source
+
+    def _schema_binding(self) -> _SourceBinding:
+        """Use the candidate for schema checks while identities keep the live binding."""
+        bindings = _prospective_bindings.get()
+        if bindings is not None and (binding := bindings.get(id(self))) is not None:
+            return binding
+        return self._bound_stream(), self._declared_form
 
     def _bind(self, value: StreamProtocol | None) -> None:
         """Check and install a binding once its independence from slots is checked.
@@ -2430,13 +2465,13 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         table (ITL-1112, ITL-912). ``None`` when unbound or when the source cannot type
         its rows without rows. See ``typed_zero_row_table``.
         """
-        source = self._bound_stream()
+        source, form = self._schema_binding()
         if source is None:
             return self._declared_zero_row_table()
         table = typed_zero_row_table(source)
-        if table is None or self._declared_form is None:
+        if table is None or form is None:
             return table
-        return self._declared_form.apply(table)
+        return form.apply(table)
 
     def _display_name(self) -> str:
         """The name a preview header shows: the bound source's assigned label, else the
@@ -2450,7 +2485,7 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
 
     def _schema_requires_io(self, config: ColumnConfig) -> bool:
         """Whether reading the schema with ``config`` would poll: as for the bound source."""
-        source = self._bound_stream()
+        source, _ = self._schema_binding()
         return source is not None and schema_requires_io(source, config)
 
     def head(
@@ -2550,8 +2585,8 @@ class SourceJobNode(ProvenanceMethods, SourceNodeBase):
         Returns:
             Tuple of ``(tag_schema, data_schema)``.
         """
-        source = self._bound_stream()
-        if source is None or self._declared_form is not None:
+        source, form = self._schema_binding()
+        if source is None or form is not None:
             # Unbound, or bound to a narrower source given as the declared schema.
             return super().output_schema(columns=columns, all_info=all_info)
         return source.output_schema(columns=columns, all_info=all_info)

@@ -1072,6 +1072,7 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         """
         if cache_mode == CacheMode.OFF:
             return
+        require_database_keeps_marker(pipeline_database, stream_data_tags(self))
         require_storable_path(
             pipeline_database, lambda: self._stored_table_path, node_label=self.label
         )
@@ -1120,14 +1121,13 @@ class OperatorJobNode(ProvenanceMethods, RunHoldingNode, OperatorNodeBase):
         from orcapod.pipeline.restrictions import refuse_restricted_operator_cache
 
         refuse_restricted_operator_cache(self, cache_mode)
-        if cache_mode != CacheMode.OFF:
-            # A stored table states its data-tags; refuse a database that
-            # cannot, before anything runs or is written (ITL-1019).
-            require_database_keeps_marker(pipeline_database, stream_data_tags(self))
-
-        # A database that cannot store the cache refuses it now, before anything
-        # runs or changes (ITL-1162).
         self.require_storable_tables(pipeline_database, cache_mode)
+        self._attach_databases(pipeline_database, cache_mode)
+
+    def _attach_databases(
+        self, pipeline_database: ArrowDatabaseProtocol, cache_mode: CacheMode
+    ) -> None:
+        """Install a database and cache mode that have passed attachment checks."""
         self._skipped_rows_reported = False
         self._stale_tables_checked = False
         self._row_count_checked = False

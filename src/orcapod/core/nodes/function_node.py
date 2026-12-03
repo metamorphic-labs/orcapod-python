@@ -1817,6 +1817,16 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.require_storable_tables(pipeline_database, result_database)
         if ephemeral_database is not None:
             self.require_storable_results(ephemeral_database)
+        self._attach_databases(pipeline_database, result_database)
+        if ephemeral_database is not None:
+            self.set_ephemeral_database(ephemeral_database)
+
+    def _attach_databases(
+        self,
+        pipeline_database: ArrowDatabaseProtocol | None,
+        result_database: ArrowDatabaseProtocol | None,
+    ) -> None:
+        """Install the validated pipeline and result databases."""
         # Another database has its own tables of other generations to account for.
         self._stale_tables_checked = False
         self._current_tables_checked = False
@@ -1833,11 +1843,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
                 result_database = pipeline_database.at("_result")
 
             if self._function_pod is not None:
-                # A table must state its data-tags: refuse a database that
-                # cannot, before anything is written (ITL-1019).
-                require_database_keeps_marker(
-                    pipeline_database, fall_through_tags(self._function_pod)
-                )
                 # Normal path: wrap in CachedFunctionPod for compute + cache.
                 # A fall-through pod's results are its plain pod's (ITL-1023).
                 self._cached_function_pod = CachedFunctionPod(
@@ -1865,9 +1870,6 @@ class FunctionJobNode(ProvenanceMethods, RunHoldingNode, FunctionNodeBase):
             self.clear_cache()
             self._invalidate_content_hash_cache()
             self._invalidate_pipeline_hash_cache()
-
-        if ephemeral_database is not None:
-            self.set_ephemeral_database(ephemeral_database)
 
     # ------------------------------------------------------------------
     # from_descriptor — read-only stub for loaded jobs

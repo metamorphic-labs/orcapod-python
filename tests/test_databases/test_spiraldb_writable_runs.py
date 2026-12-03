@@ -23,8 +23,11 @@ import pyarrow as pa
 import pytest
 
 from orcapod import PipelineJob, function_pod
+from orcapod.core.nodes.operator_node import OperatorJobNode
+from orcapod.core.nodes.source_node import SourceJobNode
 from orcapod.core.operators import SelectDataColumns
-from orcapod.core.sources.cached_source import CachedSource
+from orcapod.core.sources.cached_source import CachedSource, SOURCE_RECORDED_AT_COL
+from orcapod.core.streams.base import typed_zero_row_table
 from orcapod.databases import (
     ConnectorArrowDatabase,
     DeltaTableDatabase,
@@ -45,6 +48,7 @@ from orcapod.databases.store_table_names import is_spiral_lease_table_name
 from orcapod.errors import SpiralDBLeaseRequiredError, UnstorableColumnError
 from orcapod.pipeline import AsyncPipelineOrchestrator, SyncPipelineOrchestrator
 from orcapod.pipeline import node_run
+from orcapod.pipeline.execution_context import ExecutionContext
 from orcapod.semantic_types.universal_converter import UniversalTypeConverter
 from orcapod.side_effects import SideEffectPod, sink_pod
 from orcapod.sources import ArrowTableSource
@@ -235,7 +239,10 @@ def test_overdeep_pipeline_path_is_refused_before_writes(entry: str) -> None:
 def test_sqlite_job_checks_the_pipeline_path_at_compile_time() -> None:
     database = ConnectorArrowDatabase(SQLiteConnector()).at("a", "b", "c", "d", "e")
     with pytest.raises(ValueError, match=r"combine.*depth \d+ exceeds maximum 10"):
-        _ = _job(database, result_database=InMemoryArrowDatabase())
+        with PipelineJob(
+            name=JOB, database=database, result_database=InMemoryArrowDatabase()
+        ):
+            combine.pod(_other_source(), label="combine")
 
 
 @pytest.mark.usefixtures("root")
@@ -1610,6 +1617,20 @@ def _other_source() -> ArrowTableSource:
     )
 
 
+class _SQLiteForCachePathTests(SQLiteConnector):
+    """Allow cache construction so the test reaches the path check before any write."""
+
+    @override
+    def unstorable_column_reason(
+        self, name: str, arrow_type: pa.DataType, *, primary_key: bool
+    ) -> str | None:
+        if name == SOURCE_RECORDED_AT_COL:
+            return None
+        return super().unstorable_column_reason(
+            name, arrow_type, primary_key=primary_key
+        )
+
+
 @pytest.mark.usefixtures("root")
 @pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
 def test_an_overdeep_sql_cache_path_is_refused_before_any_lease_or_write(
@@ -1620,7 +1641,7 @@ def test_an_overdeep_sql_cache_path_is_refused_before_any_lease_or_write(
     lease is taken or any table written, in a job that also writes a writable
     SpiralDB database."""
     database = _database()
-    deep = ConnectorArrowDatabase(SQLiteConnector()).at(*"abcdefgh")
+    deep = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(*"abcdefgh")
     with PipelineJob(name=JOB, database=database) as job:
         combine.pod(_cached(database, _rows()), label="first")
         combine.pod(
@@ -1642,7 +1663,7 @@ def test_an_overdeep_sql_cache_path_is_refused_without_a_writable_database(
     not depend on a writable SpiralDB connector existing."""
     calls.clear()
     database = DeltaTableDatabase(tmp_path / "delta")
-    deep = ConnectorArrowDatabase(SQLiteConnector()).at(*"abcdefgh")
+    deep = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(*"abcdefgh")
     with PipelineJob(name=JOB, database=database) as job:
         combine.pod(_cached(database, _rows()), label="first")
         combine.pod(
@@ -1771,6 +1792,99 @@ def _arranged(table: pa.Table, reverse: bool) -> pa.Table:
 
 
 @pytest.mark.usefixtures("root")
+def test_refused_bind_preserves_bindings_and_corrected_retry_attaches_databases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def source(source_id: str, table: pa.Table) -> ArrowTableSource:
+        return ArrowTableSource(
+            table,
+            tag_columns=["unit", "trial"],
+            tag_only_columns=True,
+            source_id=source_id,
+        )
+
+    table = _rows()
+    original = source("original", table)
+    marked_field = table.schema.field("x").with_metadata({b"output": b"duration"})
+    unsupported = source(
+        "unsupported",
+        table.set_column(table.schema.get_field_index("x"), marked_field, table["x"]),
+    )
+    corrected = source("corrected", table)
+    old_database = InMemoryArrowDatabase()
+    old_result_database = InMemoryArrowDatabase()
+    old_context = ExecutionContext()
+    database = _database()
+    result_database = InMemoryArrowDatabase()
+    context = ExecutionContext()
+    with PipelineJob(
+        name=JOB,
+        database=old_database,
+        result_database=old_result_database,
+        execution_context=old_context,
+    ) as job:
+        SelectDataColumns(["x"])(original, label="selected")
+        combine.pod(original, label="combined")
+
+    slot = next(node for node in job.nodes.values() if isinstance(node, SourceJobNode))
+    node = job.nodes["selected"]
+    assert isinstance(node, OperatorJobNode)
+    old_attachment = old_database.at(JOB)
+    node.attach_databases(old_attachment, cache_mode=CacheMode.LOG)
+    old_generation = slot.binding_generation
+    old_modified = slot.last_modified
+    old_hash = node.content_hash()
+
+    # The original source cannot predict its rows. For the other sources the
+    # synthetic operator prediction uses field metadata, which preserves slot fit.
+    monkeypatch.setattr(original, "_typed_zero_row_table", lambda: None)
+    predict_normal_output = node._typed_zero_row_table  # pyright: ignore[reportPrivateUsage]
+
+    def predict_output() -> pa.Table | None:
+        zero_rows = typed_zero_row_table(slot)
+        if zero_rows is None:
+            return None
+        if zero_rows.schema.field("x").metadata == {b"output": b"duration"}:
+            return pa.schema(
+                [pa.field("x", pa.large_list(pa.duration("us")))]
+            ).empty_table()
+        return predict_normal_output()
+
+    monkeypatch.setattr(node, "_typed_zero_row_table", predict_output)
+
+    with pytest.raises(UnstorableColumnError, match="'x'"):
+        job.bind(
+            {slot.name: unsupported}, database, context, result_database=result_database
+        )
+
+    assert job.database is old_database
+    assert job.result_database is old_result_database
+    assert job.execution_context is old_context
+    assert job.sources[slot.name] is original
+    assert slot.bound_source is original
+    assert slot.binding_generation == old_generation
+    assert slot.last_modified == old_modified
+    assert node.content_hash() == old_hash
+    assert node._pipeline_database is old_attachment  # pyright: ignore[reportPrivateUsage]
+
+    job.bind({slot.name: corrected}, database, context, result_database=result_database)
+    assert job.database is database
+    assert job.result_database is result_database
+    assert job.execution_context is context
+    assert job.sources[slot.name] is corrected
+    assert slot.bound_source is corrected
+    assert slot.binding_generation == old_generation + 1
+    attachment = node._pipeline_database  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(attachment, ConnectorArrowDatabase)
+    assert attachment.base_path == (JOB,)
+    _ = job.run()
+    assert _database_tables()
+    assert result_database.list_table_paths()
+    assert old_database.list_table_paths() == []
+    assert old_result_database.list_table_paths() == []
+
+
+@pytest.mark.usefixtures("root")
 @pytest.mark.parametrize(("entry", "kwargs"), PREFLIGHT_ENTRIES)
 @pytest.mark.parametrize("arrangement", sorted(POLLING_ARRANGEMENTS))
 def test_a_polling_sources_declared_unstorable_column_is_refused_before_writes(
@@ -1873,11 +1987,13 @@ def test_an_overdeep_result_path_of_a_standalone_function_node_is_refused(
 
     if backend == "SQLite":
         root_database: Any = ConnectorArrowDatabase(SQLiteConnector())
+        cache_database = InMemoryArrowDatabase()
     else:
         root_database = _database("own")
+        cache_database = root_database
     node = FunctionJobNode(
         function_pod=_second_pod(cache, root_database.at(*"abcde")).pod,
-        input_stream=combine.pod(_cached(root_database, _rows())),
+        input_stream=combine.pod(_cached(cache_database, _rows())),
         label="standalone",
     )
     with pytest.raises(
@@ -1885,6 +2001,7 @@ def test_an_overdeep_result_path_of_a_standalone_function_node_is_refused(
     ):
         _ = node.run()
     assert root_database.list_table_paths() == []
+    assert cache_database.list_table_paths() == []
     assert _database_tables("own") == [] and _lease_tables("own") == []
     assert calls == []
 
@@ -1935,7 +2052,9 @@ def test_a_cache_path_set_aside_by_a_rebind_is_not_checked_by_the_preflight(
         from orcapod import Pipeline, SourceNode
 
         if unstorable == "overdeep SQLite path":
-            cache: Any = ConnectorArrowDatabase(SQLiteConnector()).at(*"abcdefghi")
+            cache: Any = ConnectorArrowDatabase(_SQLiteForCachePathTests()).at(
+                *"abcdefghi"
+            )
         else:
             cache = _database("cache")
         cached = CachedSource(
